@@ -632,31 +632,23 @@ impl App {
     /// (resized for a scale, else moved, turned or slanted with the
     /// selection).
     pub fn shown_text_frames(&self, preview: Option<Affine>) -> Vec<ShownFrame> {
-        let doc = self.doc();
-        let Ok(page) = doc.page(self.page) else {
-            return Vec::new();
-        };
         let editing = self.text_edit.as_ref().map(|te| te.shape);
+        if !self.settings.show_text_frames && editing.is_none() && self.selection.is_empty() {
+            return Vec::new();
+        }
+        let isolated = self.symbol_edit_index().is_some();
         let mut out = Vec::new();
-        for s in page
-            .layers
-            .iter()
-            .filter(|l| l.visible)
-            .flat_map(|l| &l.shapes)
-            .filter(|s| s.visible)
-        {
-            if self.symbol_edit_index().is_some() && self.outside_clip_edit(s.id) {
-                continue;
+        self.for_canvas_marker(true, |s| {
+            if isolated && self.outside_clip_edit(s.id) {
+                return;
             }
-            // Only text frames: asking every object whether it is selected
-            // cost a search of the selection each (#367).
             let Some(mut c) = s.text_frame_corners() else {
-                continue;
+                return;
             };
             let selected = self.selection.contains(&s.id);
             let chosen = selected || editing == Some(s.id);
             if !(self.settings.show_text_frames || chosen) {
-                continue;
+                return;
             }
             // A frame being resized tells whether its text fits as it
             // flows in it now.
@@ -684,7 +676,7 @@ impl App {
                 editing: editing == Some(s.id),
                 overflow: live.map_or_else(|| self.text_overflows(s), |l| l.overflow),
             });
-        }
+        });
         out
     }
 }
@@ -704,6 +696,27 @@ mod tests {
         app.finish_text();
         app.select(vec![id]);
         id
+    }
+
+    #[test]
+    fn canvas_marker_index_tracks_visibility_and_document_changes() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        let marked = |app: &App| {
+            let mut ids = Vec::new();
+            app.for_canvas_marker(true, |shape| ids.push(shape.id));
+            ids
+        };
+        assert_eq!(marked(&app), vec![id]);
+        assert_eq!(marked(&app), vec![id]);
+        app.run(tracedraw_core::Command::SetVisible { shapes: vec![id], visible: false });
+        assert!(marked(&app).is_empty());
+        app.engine.undo().expect("undo visibility");
+        assert_eq!(marked(&app), vec![id]);
+        let mut doc = app.doc().clone();
+        doc.page_mut(app.page).expect("page").layers[0].shapes.clear();
+        app.engine = tracedraw_core::Engine::new(doc);
+        assert!(marked(&app).is_empty());
     }
 
     /// An empty paragraph text frame shows a hint on screen, until it

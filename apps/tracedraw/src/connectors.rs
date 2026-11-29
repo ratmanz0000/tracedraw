@@ -260,19 +260,47 @@ impl App {
     /// connector of the same kind, outline and anchors from that object to
     /// the copy. Their ids come from the engine; add them with the copies.
     pub fn connector_copies(&mut self, originals: &[ShapeId], copies: &[Shape]) -> Vec<Shape> {
-        let copy_of = |id: ShapeId| {
-            originals
-                .iter()
-                .position(|o| *o == id)
-                .and_then(|i| copies.get(i))
-        };
-        let connectors: Vec<(Shape, Connection)> = self
-            .page_layers()
-            .iter()
-            .flat_map(|l| &l.shapes)
-            .filter(|s| !originals.contains(&s.id))
-            .filter_map(|s| Connection::of(s).map(|c| (s.clone(), c)))
+        self.connector_copies_matching(originals.iter().copied(), copies, |_, _| true)
+    }
+
+    pub fn pasted_connector_copies(&mut self, originals: &[Shape], copies: &[Shape]) -> Vec<Shape> {
+        self.connector_copies_matching(originals.iter().take(copies.len()).map(|s| s.id), copies, |doc, i| {
+            originals.get(i).is_some_and(|original| {
+                doc.find_shape(original.id).is_some_and(|s| s.uid == original.uid)
+            })
+        })
+    }
+
+    fn connector_copies_matching(
+        &mut self,
+        originals: impl Iterator<Item = ShapeId>,
+        copies: &[Shape],
+        belongs_here: impl Fn(&tracedraw_core::Document, usize) -> bool,
+    ) -> Vec<Shape> {
+        let layers = self.page_layers();
+        let connectors: Vec<_> = layers.iter().flat_map(|l| &l.shapes)
+            .filter_map(|s| Connection::of(s).map(|c| (s, c)))
             .collect();
+        if connectors.is_empty() {
+            return Vec::new();
+        }
+        // Check provenance only for ids which can affect connector copying.
+        let relevant: std::collections::HashSet<_> = connectors.iter()
+            .flat_map(|(shape, c)| [shape.id, c.from, c.to]).collect();
+        let doc = self.doc();
+        let mut positions = std::collections::HashMap::new();
+        for (i, id) in originals.enumerate() {
+            if relevant.contains(&id) && belongs_here(doc, i) {
+                positions.entry(id).or_insert(i);
+            }
+        }
+        if positions.is_empty() {
+            return Vec::new();
+        }
+        let copy_of = |id| positions.get(&id).and_then(|&i| copies.get(i));
+        let connectors = connectors.into_iter()
+            .filter(|(s, c)| !positions.contains_key(&s.id) && (copy_of(c.from).is_some() != copy_of(c.to).is_some()))
+            .map(|(s, c)| (s.clone(), c)).collect::<Vec<_>>();
         let mut out = Vec::new();
         for (s, c) in connectors {
             // Exactly one end copied: the other end stays where it is.
@@ -295,13 +323,14 @@ impl App {
                 ..c.clone()
             };
             let id = self.engine.new_shape_id();
-            let mut copy = crate::app::reid_pub(s.clone(), id, &mut self.engine);
+            let data = with_connection(s.data.clone(), Some(&joined));
+            let mut copy = crate::app::reid_pub(s, id, &mut self.engine);
             copy.transform = tracedraw_core::geometry::Affine::IDENTITY;
             copy.kind = ShapeKind::Path {
                 path: joined.path(pa, pb),
                 closed: false,
             };
-            copy.data = with_connection(s.data.clone(), Some(&joined));
+            copy.data = data;
             out.push(copy);
         }
         out
@@ -646,6 +675,19 @@ mod tests {
         app.select(vec![b, c]);
         app.duplicate();
         assert_eq!(connectors(&app).len(), 3);
+
+        // A copied object from another drawing can collide on its numeric
+        // id but must not attach to this drawing's connectors.
+        let source = app.doc().find_shape(b).expect("source").clone();
+        assert!(source.uid.is_some());
+        let mut pasted = source.clone();
+        pasted.id = app.engine.new_shape_id();
+        assert!(!app.pasted_connector_copies(
+            std::slice::from_ref(&source), std::slice::from_ref(&pasted),
+        ).is_empty());
+        let mut foreign = source;
+        foreign.uid = None;
+        assert!(app.pasted_connector_copies(&[foreign], &[pasted]).is_empty());
     }
 
     /// #3860: an end of a connector dragged onto another anchor (of the

@@ -1621,6 +1621,7 @@ pub struct App {
     pub selected_cache: std::cell::RefCell<Option<SelectedCache>>,
     /// Mesh guides flattened at the current zoom, reused while panning
     /// and between frames; only changed edges need new subdivision.
+    pub(crate) canvas_markers: std::cell::RefCell<crate::canvas::CanvasMarkers>,
     pub mesh_grid_cache: std::cell::RefCell<crate::canvas::MeshGridCache>,
     /// The selection's outlines flattened for Mask Outside Page, with the
     /// gathered selection and the zoom they were made for (see
@@ -3678,6 +3679,7 @@ impl App {
             recolor_preview: false,
             fx_preview: Default::default(),
             selected_cache: std::cell::RefCell::new(None),
+            canvas_markers: Default::default(),
             mesh_grid_cache: Default::default(),
             outline_cache: std::cell::RefCell::new(None),
             view_anchor: None,
@@ -8390,20 +8392,7 @@ impl App {
         // their connectors (#476).
         // Only objects of this drawing count (the same id and identity):
         // another drawing's ids may name other objects here.
-        let originals: Vec<ShapeId> = cb
-            .shapes
-            .iter()
-            .zip(&copies)
-            .map(|(o, c)| {
-                let here = self.doc().find_shape(o.id).is_some_and(|s| s.uid == o.uid);
-                if here {
-                    o.id
-                } else {
-                    c.id
-                }
-            })
-            .collect();
-        let connectors = self.connector_copies(&originals, &copies);
+        let connectors = self.pasted_connector_copies(&cb.shapes, &copies);
         let mut copies: Vec<Shape> = copies.into_iter().chain(connectors).collect();
         self.bring_into_edited_frame(&mut copies);
         // Pasted wholly beside the page, with the desktop taking such

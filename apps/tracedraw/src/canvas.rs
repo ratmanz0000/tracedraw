@@ -3311,35 +3311,64 @@ fn draw_edited_clip_frame(app: &App, painter: &Painter) {
     }
 }
 
+/// Positions in an immutable document revision, not copies of the shapes.
+#[derive(Default)]
+pub(crate) struct CanvasMarkers {
+    key: Option<(u64, u64, tracedraw_core::PageId)>,
+    text: Vec<(usize, usize)>,
+    clips: Vec<(usize, usize)>,
+}
+
+impl App {
+    pub(crate) fn for_canvas_marker(&self, text: bool, mut visit: impl FnMut(&tracedraw_core::Shape)) {
+        let Ok(page) = self.doc().page(self.page) else {
+            return;
+        };
+        let key = (self.engine.instance(), self.engine.revision(), self.page);
+        let mut index = self.canvas_markers.borrow_mut();
+        if index.key != Some(key) {
+            index.key = Some(key);
+            index.text.clear();
+            index.clips.clear();
+            for (layer, l) in page.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+                for (i, s) in l.shapes.iter().enumerate().filter(|(_, s)| s.visible) {
+                    match &s.kind {
+                        ShapeKind::Text { frame: Some(_), on_path: None, .. } => {
+                            index.text.push((layer, i));
+                        }
+                        ShapeKind::ClipFrame { contents, .. } if contents.is_empty() => {
+                            index.clips.push((layer, i));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let entries = if text { &index.text } else { &index.clips };
+        for &(layer, i) in entries {
+            if let Some(shape) = page.layers.get(layer).and_then(|l| l.shapes.get(i)) {
+                visit(shape);
+            }
+        }
+    }
+}
+
 /// Empty clip frames show two grey diagonals on screen (Options >
 /// Clip Frames > Show lines in empty clip frames).
 fn draw_empty_clip_frames(app: &App, painter: &Painter) {
     if !app.settings.clip_frame.empty_lines {
         return;
     }
-    let Ok(page) = app.doc().page(app.page) else {
-        return;
-    };
     let stroke = EStroke::new(1.0, Color32::from_gray(160));
-    for s in page
-        .layers
-        .iter()
-        .filter(|l| l.visible)
-        .flat_map(|l| &l.shapes)
-    {
-        if app.symbol_edit_index().is_some() && app.outside_clip_edit(s.id) {
-            continue;
+    let isolated = app.symbol_edit_index().is_some();
+    app.for_canvas_marker(false, |s| {
+        if isolated && app.outside_clip_edit(s.id) {
+            return;
         }
-        if let ShapeKind::ClipFrame { contents, .. } = &s.kind {
-            if contents.is_empty() && s.visible {
-                for (a, b) in
-                    empty_frame_marks(&s.page_path(), 0.25 / app.view.zoom.max(0.05) as f64)
-                {
-                    painter.line_segment([app.view.to_screen(a), app.view.to_screen(b)], stroke);
-                }
-            }
+        for (a, b) in empty_frame_marks(&s.page_path(), 0.25 / app.view.zoom.max(0.05) as f64) {
+            painter.line_segment([app.view.to_screen(a), app.view.to_screen(b)], stroke);
         }
-    }
+    });
 }
 
 /// The two diagonals of an empty clip frame's box, kept to the parts that
