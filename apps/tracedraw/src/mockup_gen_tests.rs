@@ -4,7 +4,7 @@
 //! JPEG.
 
 use crate::app::App;
-use crate::mockup::{self, Blend, MockupSettings, Surface, OWN_PHOTO, TEMPLATES};
+use crate::mockup::{self, AreaShape, Blend, Clip, MockupSettings, PhotoFile, Surface, FILE_PHOTO, OWN_PHOTO, TEMPLATES};
 use tracedraw_core::geometry::{Point, Rect, Shape as _};
 use tracedraw_core::live::{Effect, MergeMode};
 use tracedraw_core::{Color, Fill, ShapeId, ShapeKind};
@@ -137,7 +137,8 @@ fn a_mockup_lays_the_design_on_the_shirt_in_one_undo_step() {
         assert!(app.doc().find_shape(*id).is_some(), "the design's objects are kept, inside");
     }
     let g = app.doc().find_shape(m).expect("mockup").clone();
-    assert_eq!(g.data, vec![(mockup::DATA_KEY.to_string(), "shirt-white".to_string())]);
+    assert_eq!(g.data[0], (mockup::DATA_KEY.to_string(), "shirt-white".to_string()));
+    assert_eq!(g.data[1].0, mockup::SETTINGS_KEY);
     let (photo, design) = parts(&app, m);
     assert!(matches!(photo.kind, ShapeKind::Bitmap { width_px: 1600, height_px: 1200, .. }));
     let page = app.page_rect();
@@ -229,8 +230,8 @@ fn a_selected_mockup_takes_another_template_and_the_same_design() {
     let first = app.selection[0];
     let photo_rect = parts(&app, first).0.bounds();
     let mut s = settings("tote");
-    s.size = 0.5;
-    s.blend = Blend::Normal;
+    s.areas[0].size = 0.5;
+    s.areas[0].blend = Blend::Mode(MergeMode::Normal);
     app.apply_mockup(&s);
     let [second] = app.selection[..] else {
         panic!("{:?}", app.selection);
@@ -304,6 +305,296 @@ fn the_approval_jpeg_is_the_photo_with_its_caption() {
     assert!(band.iter().any(|v| *v < 120), "the caption is written");
 }
 
+/// A grey photo of a wall, 400 by 300 pixels, placed on the page.
+fn wall(app: &mut App) -> ShapeId {
+    let img = image::RgbaImage::from_fn(400, 300, |x, y| {
+        let v = (150 + (x / 4 + y / 3) % 90) as u8;
+        image::Rgba([v, v, v, 255])
+    });
+    app.place_image_at(img, Some("Wall".into()), Some((150.0, 150.0))).expect("picture")
+}
+
+/// The mockup's children.
+fn children(app: &App, id: ShapeId) -> Vec<tracedraw_core::Shape> {
+    let g = app.doc().find_shape(id).expect("mockup");
+    let ShapeKind::Group { children } = &g.kind else {
+        panic!("a group");
+    };
+    children.clone()
+}
+
+/// A design group of a mockup child (in a clip frame or not).
+fn design_of(c: &tracedraw_core::Shape) -> tracedraw_core::Shape {
+    match &c.kind {
+        ShapeKind::Group { .. } => c.clone(),
+        ShapeKind::ClipFrame { contents, .. } => contents[0].clone(),
+        k => panic!("a design: {k:?}"),
+    }
+}
+
+#[test]
+fn a_drawn_object_chosen_as_background_carries_the_design() {
+    let mut app = App::headless();
+    let ids = design(&mut app);
+    // A drawn product: a light grey rounded box under the design.
+    let bg = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(10.0, 10.0, 160.0, 120.0),
+            radius: 6.0,
+            corners: None,
+        })
+        .expect("box");
+    app.select(vec![bg]);
+    app.apply_fill(Fill::Solid(Color::rgb8(225, 225, 225)));
+    app.choose_mockup_background();
+    assert_eq!(app.mockup.template, OWN_PHOTO);
+    assert_eq!(app.mockup.background, Some(bg));
+    let mut sel = ids.clone();
+    sel.push(bg);
+    app.select(sel);
+    let s = app.mockup.clone();
+    app.apply_mockup(&s);
+    let m = app.selection[0];
+    let ch = children(&app, m);
+    assert_eq!(ch.len(), 2);
+    assert_eq!(ch[0].id, bg, "the drawn box is the background");
+    let ShapeKind::Group { children: parts } = &ch[1].kind else {
+        panic!("design");
+    };
+    assert_eq!(parts.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+    // Light background: the ink multiplies.
+    assert!(ch[1].effects.iter().any(|e| matches!(e, Effect::Transparency { merge: MergeMode::Multiply, .. })));
+    let shown = tracedraw_core::live::evaluate(&ch[1]).main.page_path().bounding_box();
+    assert!(ch[0].bounds().inflate(1.0, 1.0).contains(shown.origin()), "{shown:?}");
+    // Its settings come back when it is selected.
+    let back = app.mockup_settings_of(m, &MockupSettings::default()).expect("settings");
+    assert_eq!(back.template, OWN_PHOTO);
+    assert_eq!(back.areas, s.areas());
+}
+
+#[test]
+fn a_picture_file_is_the_background() {
+    let mut app = App::headless();
+    design(&mut app);
+    let img = image::RgbaImage::from_fn(300, 600, |x, _| image::Rgba([200, 180, (x % 255) as u8, 255]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let f = PhotoFile::from_bytes(&png, "tall").expect("reads");
+    assert_eq!((f.width, f.height), (300, 600));
+    let mut s = settings(FILE_PHOTO);
+    s.apply_mockup_without_file_is_refused(&mut app);
+    s.file = Some(f);
+    app.apply_mockup(&s);
+    let ch = children(&app, app.selection[0]);
+    let b = ch[0].bounds();
+    assert!(matches!(ch[0].kind, ShapeKind::Bitmap { .. }));
+    assert!((b.height() / b.width() - 2.0).abs() < 0.01, "keeps its proportions: {b:?}");
+    assert_eq!(ch[0].name.as_deref(), Some("tall"));
+}
+
+trait Refused {
+    fn apply_mockup_without_file_is_refused(&self, app: &mut App);
+}
+
+impl Refused for MockupSettings {
+    fn apply_mockup_without_file_is_refused(&self, app: &mut App) {
+        let before = app.selection.clone();
+        app.apply_mockup(self);
+        assert_eq!(app.status, crate::i18n::tr("status.mockup_open_picture"));
+        assert_eq!(app.selection, before);
+    }
+}
+
+#[test]
+fn several_print_areas_take_the_design_or_one_object_each() {
+    for per_area in [false, true] {
+        let mut app = App::headless();
+        let ids = design(&mut app);
+        let pic = wall(&mut app);
+        app.select(ids.clone());
+        let mut s = settings(OWN_PHOTO);
+        s.background = Some(pic);
+        s.areas[0].shape = AreaShape::Quad {
+            corners: [(0.05, 0.1), (0.45, 0.1), (0.45, 0.9), (0.05, 0.9)],
+            bulge: 0.0,
+            wrap: 0.0,
+            arc: 0.0,
+        };
+        let mut second = s.areas[0].clone();
+        second.shape = AreaShape::Quad {
+            corners: [(0.55, 0.1), (0.95, 0.1), (0.95, 0.9), (0.55, 0.9)],
+            bulge: 0.0,
+            wrap: 0.0,
+            arc: 0.0,
+        };
+        second.clip = Clip::Area;
+        s.areas.push(second);
+        s.one_per_area = per_area;
+        app.apply_mockup(&s);
+        let ch = children(&app, app.selection[0]);
+        assert_eq!(ch.len(), 3, "the background and two designs");
+        assert!(matches!(ch[2].kind, ShapeKind::ClipFrame { .. }), "the second is clipped");
+        let count = |c: &tracedraw_core::Shape| match &design_of(c).kind {
+            ShapeKind::Group { children } => children.len(),
+            _ => 0,
+        };
+        let expected = if per_area { 1 } else { 2 };
+        assert_eq!((count(&ch[1]), count(&ch[2])), (expected, expected), "per area {per_area}");
+        // Every id stays unique.
+        let mut all = Vec::new();
+        fn walk(s: &tracedraw_core::Shape, out: &mut Vec<ShapeId>) {
+            out.push(s.id);
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, out)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    walk(frame, out);
+                    contents.iter().for_each(|c| walk(c, out));
+                }
+                _ => {}
+            }
+        }
+        for c in &ch {
+            walk(c, &mut all);
+        }
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n, "unique ids");
+        // The left design lies on the left half of the wall, the right one on the right.
+        let wb = ch[0].bounds();
+        let l = tracedraw_core::live::evaluate(&design_of(&ch[1])).main.page_path().bounding_box();
+        let r = tracedraw_core::live::evaluate(&design_of(&ch[2])).main.page_path().bounding_box();
+        assert!(l.x1 <= wb.center().x + 1.0 && r.x0 >= wb.center().x - 1.0, "{l:?} {r:?} {wb:?}");
+        // Applying again keeps two areas and the same objects.
+        let s2 = app.mockup_settings_of(app.selection[0], &s).expect("settings");
+        app.apply_mockup(&s2);
+        assert_eq!(children(&app, app.selection[0]).len(), 3);
+        let _ = &ids;
+    }
+}
+
+#[test]
+fn the_quad_area_lands_on_its_corners_and_wraps_like_the_mug() {
+    let q = Surface::Quad {
+        corners: [(100.0, 200.0), (500.0, 220.0), (520.0, 600.0), (90.0, 580.0)],
+        bulge: 0.0,
+        wrap: 0.0,
+        arc: 0.0,
+    };
+    for (u, v, c) in [(0.0, 0.0, (100.0, 200.0)), (1.0, 0.0, (500.0, 220.0)), (1.0, 1.0, (520.0, 600.0)), (0.0, 1.0, (90.0, 580.0))] {
+        let p = q.at(u, v);
+        assert!((p.0 - c.0).abs() < 0.01 && (p.1 - c.1).abs() < 0.01, "{p:?} {c:?}");
+    }
+    // The mug's cylinder as four corners with wrap and arc is the same surface.
+    let mug = mockup::template("mug-white").expect("mug").surface;
+    let AreaShape::Quad { corners, bulge, wrap, arc } = mug.to_quad() else {
+        panic!("quad");
+    };
+    let same = Surface::Quad {
+        corners: corners.map(|(x, y)| (x * crate::mockup_photos::REF_W, y * crate::mockup_photos::REF_H)),
+        bulge,
+        wrap,
+        arc,
+    };
+    for i in 0..=4 {
+        for j in 0..=4 {
+            let (u, v) = (i as f32 / 4.0, j as f32 / 4.0);
+            let (a, b) = (mug.at(u, v), same.at(u, v));
+            assert!((a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05, "{u} {v}: {a:?} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn merge_mode_opacity_light_and_grain_go_on_the_print() {
+    let mut app = App::headless();
+    design(&mut app);
+    let mut s = settings("shirt-black");
+    s.areas[0].blend = Blend::Mode(MergeMode::Screen);
+    s.areas[0].opacity = 0.6;
+    s.areas[0].light = mockup::Light::Shadows;
+    s.areas[0].grain = 0.3;
+    s.areas[0].angle = 30.0;
+    app.apply_mockup(&s);
+    let (_, d) = parts(&app, app.selection[0]);
+    assert!(d.effects.iter().any(|e| matches!(
+        e,
+        Effect::Displace { shade: tracedraw_core::live::SurfaceShade::Multiply, .. }
+    )));
+    assert!(d.effects.iter().any(|e| matches!(e, Effect::Grain { .. })));
+    let t = d.effects.iter().find_map(|e| match e {
+        Effect::Transparency { merge, mask, .. } => Some((*merge, mask.clone())),
+        _ => None,
+    });
+    let (merge, mask) = t.expect("transparency");
+    assert_eq!(merge, MergeMode::Screen);
+    let Fill::Solid(c) = mask else { panic!() };
+    assert!((c.to_rgb_f32()[0] - 0.6).abs() < 0.01, "60 % opaque: {c:?}");
+    // Turned: the mesh's bottom row climbs.
+    let Some(Effect::MeshEnvelope { points, cols, .. }) = d.effects.first() else {
+        panic!();
+    };
+    let w = usize::from(*cols) + 1;
+    assert!(points[w - 1].y > points[0].y + 1.0, "{:?} {:?}", points[0], points[w - 1]);
+}
+
+#[test]
+fn an_area_from_a_selected_rectangle_and_the_live_preview() {
+    let mut app = App::headless();
+    let ids = design(&mut app);
+    let pic = wall(&mut app);
+    app.select(vec![pic]);
+    app.choose_mockup_background();
+    let wb = app.doc().find_shape(pic).unwrap().bounds();
+    // A rectangle over the wall's right half.
+    let r = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(wb.center().x, wb.y0, wb.x1, wb.y1),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+    app.select(vec![r]);
+    app.mockup_area_from_selection();
+    let AreaShape::Quad { corners, .. } = app.mockup.areas[0].shape else {
+        panic!("{:?}", app.mockup.areas[0].shape);
+    };
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+    assert!(near(corners[0], (0.5, 0.0)) && near(corners[2], (1.0, 1.0)), "{corners:?}");
+    app.select(ids);
+    let s = app.mockup.clone();
+    let (img, area) = app.mockup_preview(&s, 300).expect("preview");
+    assert_eq!(img.width(), 300);
+    assert!((area.width() - wb.width()).abs() < 1e-6);
+    // The preview built nothing in the drawing.
+    assert!(app.doc().find_shape(pic).is_some());
+    assert!(app.selected_mockup().is_none());
+}
+
+#[test]
+fn a_template_keeps_its_picture_and_areas_and_png_export_is_see_through() {
+    let mut app = App::headless();
+    design(&mut app);
+    let mut s = settings("mug-white");
+    s.areas[0].opacity = 0.8;
+    let t = app.mockup_template_from(&s, "Mug").expect("template");
+    assert!(matches!(t.areas[0].shape, AreaShape::Quad { wrap, .. } if wrap > 100.0));
+    let back = mockup::saved::from_json(&mockup::saved::to_json(&t)).expect("reads back");
+    assert_eq!(back.name, "Mug");
+    assert_eq!((back.width, back.height), (t.width, t.height));
+    assert_eq!(back.areas, t.areas);
+    app.use_saved_mockup(&back);
+    assert_eq!(app.mockup.source(), mockup::Source::File);
+    let s = app.mockup.clone();
+    app.apply_mockup(&s);
+    assert!(app.selected_mockup().is_some());
+    let png = app.mockup_image(600, "", mockup::Format::Png, 90).expect("png");
+    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).expect("decodes");
+    assert!(img.color().has_alpha());
+}
+
 /// Every template with the test design, into `$MOCKUP_SHOTS`, to look at.
 #[test]
 #[ignore]
@@ -321,4 +612,51 @@ fn mockup_shots() {
         let bytes = app.mockup_jpeg(800, "").expect("jpeg");
         std::fs::write(dir.join(format!("{}.jpg", t.id)), bytes).unwrap();
     }
+}
+
+/// The new kinds of mockup into `$MOCKUP_SHOTS`: a wall with two areas,
+/// one wrapped and clipped, and a black shirt with Screen.
+#[test]
+#[ignore]
+fn mockup_shots_areas() {
+    let Some(dir) = std::env::var_os("MOCKUP_SHOTS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::headless();
+    let ids = design(&mut app);
+    let pic = wall(&mut app);
+    app.select(ids.clone());
+    let mut s = settings(OWN_PHOTO);
+    s.background = Some(pic);
+    s.areas[0].shape = AreaShape::Quad {
+        corners: [(0.08, 0.15), (0.42, 0.2), (0.44, 0.85), (0.06, 0.8)],
+        bulge: 0.0,
+        wrap: 0.0,
+        arc: 0.0,
+    };
+    let mut b = s.areas[0].clone();
+    b.shape = AreaShape::Quad {
+        corners: [(0.55, 0.2), (0.95, 0.2), (0.95, 0.8), (0.55, 0.8)],
+        bulge: 0.0,
+        wrap: 140.0,
+        arc: 0.08,
+    };
+    b.clip = Clip::Area;
+    b.fit = mockup::Fit::Stretch;
+    b.angle = 0.0;
+    s.areas.push(b);
+    let (img, _) = app.mockup_preview(&s, 800).expect("preview");
+    img.save(dir.join("areas-preview.png")).unwrap();
+    app.apply_mockup(&s);
+    std::fs::write(dir.join("areas.jpg"), app.mockup_jpeg(800, "").unwrap()).unwrap();
+    let mut app = App::headless();
+    design(&mut app);
+    let mut s = settings("shirt-black");
+    s.areas[0].blend = Blend::Mode(MergeMode::Screen);
+    s.areas[0].grain = 0.4;
+    s.areas[0].angle = -12.0;
+    app.apply_mockup(&s);
+    std::fs::write(dir.join("shirt-screen.jpg"), app.mockup_jpeg(800, "").unwrap()).unwrap();
 }

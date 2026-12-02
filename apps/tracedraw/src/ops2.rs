@@ -13,6 +13,27 @@ use tracedraw_core::{
     Color, Command, Fill, LeadingUnit, ShapeId, Stroke, TextSpan,
 };
 
+type TextPathHit = (ShapeId, std::rc::Rc<BezPath>);
+
+#[derive(Clone, Copy, PartialEq)]
+struct TextPathHoverKey {
+    point: Point,
+    document: u64,
+    revision: u64,
+    fonts: u64,
+    page: tracedraw_core::PageId,
+    zoom: f32,
+    pick_tolerance: f64,
+    picked_layer: Option<tracedraw_core::LayerId>,
+    across_layers: bool,
+    treat_all_filled: bool,
+}
+
+pub(crate) struct TextPathHover {
+    key: TextPathHoverKey,
+    hit: Option<TextPathHit>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageNumberWhere {
     Active,
@@ -207,6 +228,10 @@ pub struct CopyProperties {
     /// stretched about its centre to them (#3825); off at first.
     pub width: bool,
     pub height: bool,
+    /// The drop shadow and the effects (contour, extrusion, bevel, lens,
+    /// distortion and the others but a blend), each carried to the
+    /// target's box (#4492); off at first.
+    pub effects: bool,
 }
 
 impl Default for CopyProperties {
@@ -218,6 +243,7 @@ impl Default for CopyProperties {
             text: true,
             width: false,
             height: false,
+            effects: false,
         }
     }
 }
@@ -225,8 +251,37 @@ impl Default for CopyProperties {
 impl CopyProperties {
     /// Something is ticked.
     pub fn any(self) -> bool {
-        self.outline_pen || self.outline_color || self.fill || self.text || self.width || self.height
+        self.outline_pen
+            || self.outline_color
+            || self.fill
+            || self.text
+            || self.width
+            || self.height
+            || self.effects
     }
+}
+
+/// The height a paragraph frame `width` wide needs to hold `spans`: from
+/// the frame's top to the bottom of its last line, measured in a frame
+/// too tall to overflow, lines from the top.
+fn text_flow_height(
+    spans: &[tracedraw_core::document::TextSpan],
+    width: f64,
+    align: tracedraw_core::document::TextAlign,
+    para: &tracedraw_core::document::ParagraphStyle,
+) -> Option<f64> {
+    let mut para = para.clone();
+    para.vertical_align = tracedraw_core::document::VerticalAlign::Top;
+    let req = tracedraw_core::document::text_outline::TextRequest {
+        spans,
+        frame: Some(Size::new(width, 1.0e5)),
+        align,
+        para: &para,
+        on_path: None,
+    };
+    let layout = tracedraw_text::fonts().layout(&req);
+    let h = -layout.bounds.y0;
+    (h.is_finite() && h > 0.0 && !layout.overflow && layout.glyphs > 0).then_some(h + 0.01)
 }
 
 impl App {
@@ -528,12 +583,12 @@ impl App {
             let i = pages
                 .iter()
                 .position(|(_, p)| *p == active)
-                .filter(|i| master_layer.applies_to(*i) && self.page_numbers.field().numbers_in(*i, pages.len()))
+                .filter(|i| self.doc().layer_shows_on(master_layer, *i) && self.page_numbers.field().numbers_in(*i, pages.len()))
                 .or_else(|| {
                     let first = self.page_numbers.first_page.max(1) - 1;
                     (first..pages.len())
                         .chain(0..first)
-                        .find(|i| master_layer.applies_to(*i))
+                        .find(|i| self.doc().layer_shows_on(master_layer, *i))
                 })
                 .unwrap_or(0);
             let size = pages
@@ -928,6 +983,13 @@ impl App {
     /// Measured from the size made 100% with
     /// [`set_scale_as_100`](Self::set_scale_as_100) when it was (#2761).
     pub fn scale_shown(&self) -> (f64, f64) {
+        self.scale_shown_with(None)
+    }
+
+    /// [`Self::scale_shown`] with `live` (the move, scale or turn being
+    /// dragged) applied, so the bar reads the size before the release
+    /// (#4468).
+    pub fn scale_shown_with(&self, live: Option<Affine>) -> (f64, f64) {
         // Asked each frame: more than one object shows 100% without a
         // copy of each.
         if self.selection.len() != 1 {
@@ -936,6 +998,16 @@ impl App {
         let shapes = self.selected_shapes();
         let [s] = shapes.as_slice() else {
             return (100.0, 100.0);
+        };
+        let moved;
+        let s = match live {
+            Some(t) => {
+                let mut c = s.clone();
+                c.transform = t * c.transform;
+                moved = c;
+                &moved
+            }
+            None => s,
         };
         let Some((sx, sy)) = transform_scale(s) else {
             return (100.0, 100.0);
@@ -1744,6 +1816,21 @@ impl App {
             return;
         }
         if mark.begins != undone {
+            // A layer move may have changed the current page since the edit
+            // finished. Restore its page before finding extracted contents.
+            if mark.symbol.is_none() {
+                if let Some(top) = self.doc().top_level_of(mark.frame) {
+                    if let Some(index) = self.doc().pages.iter().position(|page| {
+                        page.layers
+                            .iter()
+                            .any(|layer| layer.shapes.iter().any(|s| s.id == top))
+                    }) {
+                        if self.page_index() != index {
+                            self.goto_page(index);
+                        }
+                    }
+                }
+            }
             // Back into a clip frame inside the one being edited (#4110).
             if mark.symbol.is_none() && self.editing_clip_contents() {
                 if let Some((f, o)) = self.clip_frame_edit.take().filter(|(f, _)| *f != mark.frame) {
@@ -2055,17 +2142,19 @@ impl App {
     }
 
     /// What the renderer draws in full while the rest fades: the object
-    /// in focus (focus mode), the frame and contents of a clip frame
-    /// edit, or a symbol's objects alone on a clean sheet (visibility 0
-    /// skips the page background and every other object, #981).
+    /// in focus (focus mode), the contents of a clip frame edit (the
+    /// frame fades with the rest), or a symbol's objects alone on a
+    /// clean sheet (visibility 0 skips the page background and every
+    /// other object, #981).
     pub fn render_focus(&self) -> Option<(Vec<ShapeId>, f32)> {
-        if let Some((frame, _)) = &self.clip_frame_edit {
+        if self.clip_frame_edit.is_some() {
             if self.symbol_edit_index().is_some() {
                 return Some((self.clip_edit_contents(), 0.0));
             }
-            let mut all = vec![*frame];
-            all.extend(self.clip_edit_contents());
-            return Some((all, self.focus_visibility()));
+            // The frame fades with everything else (at 0 % visibility
+            // only its dashed outline shows), so the contents show over
+            // it whole (#4375).
+            return Some((self.clip_edit_contents(), self.focus_visibility()));
         }
         self.focus_target()
             .map(|id| (vec![id], self.focus_visibility()))
@@ -2468,6 +2557,39 @@ impl App {
                 }
             }
         }
+        // The drop shadow and the effects (#4492): the targets' own go,
+        // the source's take their place, carried to each target's box.
+        // A blend joins two objects of its own and is left alone.
+        if c.effects {
+            use crate::copy_effect::carried;
+            use tracedraw_core::live::Effect;
+            let is_blend = |e: &Effect| matches!(e, Effect::Blend { .. });
+            let from: Vec<(Effect, bool)> = src
+                .effect_stack()
+                .into_iter()
+                .filter(|(e, _)| !is_blend(e))
+                .collect();
+            for t in &targets {
+                if t.shadow != src.shadow {
+                    cmds.push(Command::SetShadow {
+                        shapes: vec![t.id],
+                        shadow: src.shadow,
+                    });
+                }
+                let own = t.effect_stack();
+                let mut stack: Vec<(Effect, bool)> =
+                    own.iter().filter(|(e, _)| is_blend(e)).cloned().collect();
+                stack.extend(from.iter().map(|(e, on)| (carried(e, src, t), *on)));
+                if stack != own {
+                    let (effects, parked) = Shape::split_stack(stack);
+                    cmds.push(Command::SetEffectStack {
+                        shape: t.id,
+                        effects,
+                        parked,
+                    });
+                }
+            }
+        }
         // The size: each target stretched about the centre of its box to
         // the width and/or height of the object clicked (#3825).
         if c.width || c.height {
@@ -2520,11 +2642,15 @@ impl App {
     /// objects placed, become the selection.
     pub fn fit_objects_to_path(&mut self) {
         let shapes = self.selected_shapes();
-        let plan = self.fit_path_plan(&shapes);
+        self.fit_shapes_to_path(&shapes, Vec::new());
+    }
+
+    /// Fit existing or newly inserted sources using one atomic command batch.
+    pub(crate) fn fit_shapes_to_path(&mut self, shapes: &[Shape], mut cmds: Vec<Command>) -> bool {
+        let plan = self.fit_path_plan(shapes);
         if plan.is_empty() {
-            return;
+            return false;
         }
-        let mut cmds = Vec::with_capacity(plan.len());
         let mut placed = Vec::with_capacity(plan.len());
         let mut copied = false;
         for p in &plan {
@@ -2550,6 +2676,10 @@ impl App {
                 .locate(top)
                 .ok()
                 .map(|(l, _)| l)
+                .or_else(|| cmds.iter().find_map(|c| match c {
+                    Command::AddShape { layer, shape } if shape.id == src.id => Some(*layer),
+                    _ => None,
+                }))
                 .or_else(|| self.active_layer())
             else {
                 continue;
@@ -2578,21 +2708,22 @@ impl App {
         }
         if let Err(e) = self.engine.run_batch("Fit Objects to Path", &cmds) {
             self.status = e.to_string();
-            return;
+            return false;
         }
         // Live: the path keeps the fit, which follows it from now on.
         if self.fit_path.live {
-            self.link_live_fit(&shapes, &plan, &placed);
+            self.link_live_fit(shapes, &plan, &placed);
         }
         if group {
             if let Some(g) = self.doc().ancestors(grouped[0]).first().copied() {
                 self.select(vec![g]);
-                return;
+                return true;
             }
         }
         if copied {
             self.select(placed);
         }
+        true
     }
 
     /// [`crate::fit_path::fit_to_path_plan_with`] for `shapes` with the panel's settings and the
@@ -3433,6 +3564,57 @@ impl App {
         self.last_trace = Some((preset, settings));
     }
 
+    /// Image > Trace > Quick Silhouette Trace (#4720): for each selected
+    /// picture with see-through pixels, one black curve covering exactly
+    /// what shows (its holes open), laid just above the picture and
+    /// selected, so an outline or a contour can go round it. One undo
+    /// step; pictures without transparency are left alone and the status
+    /// line says so.
+    pub fn quick_silhouette_trace(&mut self) {
+        let mut cmds = Vec::new();
+        let mut made = Vec::new();
+        for s in self.selected_shapes() {
+            let ShapeKind::Bitmap { rect, png, .. } = &s.kind else {
+                continue;
+            };
+            let Some(path) = tracedraw_core::alpha_outline::opaque_outline(png, *rect) else {
+                continue;
+            };
+            let id = self.engine.new_shape_id();
+            let mut curve = Shape::new(id, ShapeKind::Path { path, closed: true });
+            curve.transform = s.transform;
+            curve.fill = Fill::Solid(tracedraw_core::Color::BLACK);
+            curve.stroke = None;
+            curve.name = Some(tr("trace.silhouette_name"));
+            match self.doc().shape(s.id).map(|(l, _)| l.id) {
+                Ok(layer) => {
+                    cmds.push(Command::AddShape { layer, shape: curve });
+                    cmds.push(Command::OrderRelative {
+                        shapes: vec![id],
+                        reference: s.id,
+                        in_front: true,
+                    });
+                }
+                Err(_) => {
+                    let Some(layer) = self.active_layer() else {
+                        continue;
+                    };
+                    cmds.push(Command::AddShape { layer, shape: curve });
+                }
+            }
+            made.push(id);
+        }
+        if made.is_empty() {
+            self.status = tr("trace.silhouette_none");
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Quick Silhouette Trace", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.select(made);
+    }
+
     /// The Trace dialog on `preset` (Centerline and Outline Trace).
     pub fn open_trace(&mut self, preset: crate::trace::Preset) {
         self.dialog = crate::ui::dialogs::Dialog::Trace(crate::ui::dialogs::TraceState::new(
@@ -3532,55 +3714,12 @@ impl App {
                 continue;
             };
             let transform = src.transform;
-            let mut children = Vec::new();
-            for t in traced {
-                let sid = self.engine.new_shape_id();
-                let path = crate::trace::to_rect(&t.path, w, h, rect);
-                let path_box = tracedraw_core::geometry::Shape::bounding_box(&path);
-                let mut s = Shape::new(
-                    sid,
-                    ShapeKind::Path {
-                        path,
-                        closed: t.closed,
-                    },
-                );
-                if t.closed {
-                    s.fill = match t.blend {
-                        Some(blend) => crate::trace::blend_fill(&blend, &path_box, w, h, rect),
-                        None => Fill::Solid(t.color),
-                    };
-                    s.stroke = None;
-                } else {
-                    s.fill = Fill::None;
-                    let mm = stroke_px * rect.width() / w.max(1) as f64;
-                    s.stroke = Some(tracedraw_core::Stroke::new(t.color, mm.max(0.1)));
-                }
-                children.push(s);
-            }
+            let engine = &mut self.engine;
+            let children = traced_shapes(settings, traced, w, h, rect, stroke_px, &mut || {
+                engine.new_shape_id()
+            });
             if children.is_empty() {
                 continue;
-            }
-            // Group by color: the curves of each colour in a group of their
-            // own, in the order the colours stack. With Merge adjacent
-            // every colour is one curve already: the box is greyed in the
-            // dialog and no groups are made.
-            if settings.group_by_color && !settings.merge_adjacent {
-                let mut by_color: Vec<(Color, Vec<Shape>)> = Vec::new();
-                for s in children.drain(..) {
-                    let c = match (&s.fill, &s.stroke) {
-                        (Fill::Solid(c), _) => *c,
-                        (_, Some(st)) => st.color,
-                        _ => Color::BLACK,
-                    };
-                    match by_color.iter_mut().find(|(k, _)| *k == c) {
-                        Some((_, v)) => v.push(s),
-                        None => by_color.push((c, vec![s])),
-                    }
-                }
-                for (_, shapes) in by_color {
-                    let gid = self.engine.new_shape_id();
-                    children.push(Shape::new(gid, ShapeKind::Group { children: shapes }));
-                }
             }
             let gid = self.engine.new_shape_id();
             let mut group = Shape::new(gid, ShapeKind::Group { children });
@@ -3853,10 +3992,17 @@ impl App {
                             para.leading_pct / 100.0 * size_pt * MM_PER_PT
                         }
                     };
-                    Some(Size::new(
-                        local.width().max(10.0) + 2.0,
-                        local.height().max(line_mm).max(5.0) + 2.0,
-                    ))
+                    let width = local.width().max(10.0) + 2.0;
+                    // As tall as the lines laid out in it: from the top of
+                    // the first line to the bottom of the last (its
+                    // descent), no empty band under the text; the glyph
+                    // box plus a line of room left one.
+                    let fitted = (!para.vertical && on_path.is_none())
+                        .then(|| text_flow_height(&spans, width, align, &para))
+                        .flatten();
+                    let height =
+                        fitted.unwrap_or_else(|| local.height().max(line_mm).max(5.0) + 2.0);
+                    Some(Size::new(width, height))
                 }
             };
             // A first guess from the box, then the first letter's place.
@@ -4176,6 +4322,21 @@ impl App {
     /// a text with a bullet of its own gets it back, and one that never
     /// had one gets the default bullet. Nothing happens without paragraph
     /// text.
+    /// Whether the paragraphs Text > Bullets On/Off would change have
+    /// bullets now: its menu row says Remove Bullets or Add Bullets
+    /// (#4570). `None` with no paragraph text to change.
+    pub fn bullets_shown(&self) -> Option<bool> {
+        let first = match &self.text_edit {
+            Some(te) => self.doc().find_shape(te.shape).cloned(),
+            None => self.selected_shapes().into_iter().next(),
+        }
+        .filter(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }))?;
+        Some(
+            self.paragraph_style_of(&first)
+                .is_some_and(|(_, p)| p.bullets),
+        )
+    }
+
     pub fn toggle_bullets(&mut self) {
         let targets: Vec<Shape> = match &self.text_edit {
             Some(te) => self
@@ -4590,6 +4751,41 @@ impl App {
     /// the Text tool would start a text on: not a text, a picture or a
     /// group.
     pub fn text_tool_path_at(&self, p: Point) -> Option<ShapeId> {
+        self.text_tool_path_geometry_at(p).map(|(id, _)| id)
+    }
+
+    /// The status bar, canvas and click path can ask for the same
+    /// pointer position. Share the hit (or miss), including its outline.
+    pub(crate) fn text_tool_path_geometry_at(&self, p: Point) -> Option<TextPathHit> {
+        // These modes change the picking scope independently of the
+        // document revision. Keep their queries on the normal hit path.
+        if !self.focus.is_empty() || self.clip_frame_edit.is_some()
+            || self.symbol_edit.is_some() || self.symmetry_edit.is_some()
+        {
+            return self.find_text_tool_path(p);
+        }
+        let key = TextPathHoverKey {
+            point: p,
+            document: self.engine.instance(),
+            revision: self.engine.revision(),
+            fonts: tracedraw_text::fonts().generation(),
+            page: self.page,
+            zoom: self.view.zoom,
+            pick_tolerance: self.object_pick_tol(),
+            picked_layer: self.picked_layer,
+            across_layers: self.settings.edit_across_layers,
+            treat_all_filled: self.settings.treat_all_filled,
+        };
+        let mut cached = self.text_path_hover.borrow_mut();
+        if let Some(entry) = cached.as_ref().filter(|entry| entry.key == key) {
+            return entry.hit.clone();
+        }
+        let hit = self.find_text_tool_path(p);
+        *cached = Some(TextPathHover { key, hit: hit.clone() });
+        hit
+    }
+
+    fn find_text_tool_path(&self, p: Point) -> Option<TextPathHit> {
         let tolerance = 4.0 / f64::from(self.view.zoom).max(1e-6);
         let id = self.hit_test(p)?;
         let (_, top) = self.doc().shape(id).ok()?;
@@ -4599,9 +4795,9 @@ impl App {
             top.kind,
             ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. }
         ) {
-            self.leaf_of(id, p)?
+            std::borrow::Cow::Owned(self.leaf_of(id, p)?)
         } else {
-            top.clone()
+            std::borrow::Cow::Borrowed(top)
         };
         if matches!(
             s.kind,
@@ -4616,7 +4812,7 @@ impl App {
         let near = path.segments().any(|seg| {
             kurbo::ParamCurveNearest::nearest(&seg, p, 1e-3).distance_sq <= tolerance * tolerance
         });
-        near.then_some(s.id)
+        near.then(|| (s.id, std::rc::Rc::new(path)))
     }
 
     /// The Text tool clicked on the outline of a path (not a text): a new
@@ -4817,6 +5013,38 @@ impl App {
             });
             return;
         }
+        // While editing with the caret alone in a text that has
+        // characters, what the bar changed is kept for the characters
+        // typed next there, the rest of the text as it is (#4822).
+        if let Some(te) = self.text_edit.as_ref().filter(|te| !te.has_selection()) {
+            let caret = te.caret;
+            let scale = self.text_scale(te.shape);
+            let has_chars = self
+                .edit_spans()
+                .is_some_and(|sp| sp.iter().any(|s| s.char_count() > 0));
+            if has_chars {
+                let base = te
+                    .typing
+                    .as_ref()
+                    .filter(|(at, _)| *at == caret)
+                    .map(|(_, s)| s.clone())
+                    .or_else(|| self.text_span_at_caret());
+                if let Some(mut style) = base {
+                    style.font_family = self.text_font.clone();
+                    if ((style.size_pt * scale) - self.text_size_pt).abs() > 0.005 {
+                        style.size_pt = self.text_size_pt / scale;
+                    }
+                    style.bold = self.text_bold;
+                    style.italic = self.text_italic;
+                    style.underline = self.text_underline.into();
+                    style.strikethrough = self.text_strikethrough.into();
+                    if let Some(te) = self.text_edit.as_mut() {
+                        te.typing = Some((caret, style));
+                    }
+                    return;
+                }
+            }
+        }
         let selected = self.selected_text_objects();
         // The fields the bar shows were read from one text object (the
         // first selected); only those changed since go to every selected
@@ -4987,6 +5215,15 @@ impl App {
             return;
         };
         let id = crate::settings::palette_id(p);
+        // The default bar closed: its palette is not on screen, so the
+        // tick shows it again rather than giving the bar to the next
+        // palette (#4827: the default palette closed, a tick on it put
+        // the other palette in its place).
+        if self.visible_palettes.first() == Some(&i) && !self.settings.palette.show_palette {
+            self.settings.palette.show_palette = true;
+            self.settings.save();
+            return;
+        }
         if self.visible_palettes.first() == Some(&i) {
             let Some(k) = self
                 .settings
@@ -5017,12 +5254,19 @@ impl App {
     /// the default palette is docked (at the bottom while that floats),
     /// with its swatch size. A palette shown already is not opened twice.
     pub fn open_palette_bar(&mut self, id: &str) {
-        let shown = self.settings.palette_bars.iter().any(|b| b.palette == id)
-            || self
-                .visible_palettes
-                .first()
-                .and_then(|i| self.palettes.get(*i))
-                .is_some_and(|p| crate::settings::palette_id(p) == id);
+        let in_default_bar = self
+            .visible_palettes
+            .first()
+            .and_then(|i| self.palettes.get(*i))
+            .is_some_and(|p| crate::settings::palette_id(p) == id);
+        // The default bar's palette while that bar is closed: the bar
+        // opens again (#4827).
+        if in_default_bar && !self.settings.palette.show_palette {
+            self.settings.palette.show_palette = true;
+            self.settings.save();
+            return;
+        }
+        let shown = self.settings.palette_bars.iter().any(|b| b.palette == id) || in_default_bar;
         if shown || id.is_empty() {
             return;
         }
@@ -5041,6 +5285,18 @@ impl App {
                 ..Default::default()
             });
         self.rebuild_palette();
+    }
+
+    /// Whether palette `i` shows in a bar: in a palette bar of its own,
+    /// or in the default bar while that bar is open (#4827: the default
+    /// bar closed, its palette was still ticked in Window > Color
+    /// Palettes and could not be opened as a bar).
+    pub fn palette_on_screen(&self, i: usize) -> bool {
+        match self.visible_palettes.iter().position(|k| *k == i) {
+            Some(0) => self.settings.palette.show_palette,
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// The palette with `id`, its index in [`Self::palettes`]; a palette
@@ -6226,7 +6482,9 @@ impl App {
 
     /// Blend the two selected objects: the first becomes the start with a
     /// live Blend effect, the second stays an object of its own, the
-    /// blend's end (see `blend_link`).
+    /// blend's end (see `blend_link`). Three or more objects blend one
+    /// into the next in the order they were picked, a chain of blends in
+    /// one undo step, each with the same settings (#4389).
     pub fn blend_selection(
         &mut self,
         steps: u32,
@@ -6235,37 +6493,40 @@ impl App {
         rotation: f64,
     ) {
         let shapes = self.selected_shapes();
-        if shapes.len() != 2 {
+        if shapes.len() < 2 {
             return;
         }
-        let start = &shapes[0];
-        let Some(end) = self.doc().shape_on_page(shapes[1].id) else {
-            return;
-        };
-        let mut effects = start.effects.clone();
-        effects.retain(|e| !matches!(e, Effect::Blend { .. }));
-        // The steps lie between the two objects in the stacking order.
-        let mut options = self.blend_options;
-        options.steps_below = self.stacked_below(end.id, start.id);
-        effects.push(Effect::Blend {
-            end: Box::new(crate::blend_link::end_copy(&end)),
-            steps,
-            accel_objects,
-            accel_colors,
-            rotation,
-            path: None,
-            rotate_on_path: false,
-            end_id: Some(end.id),
-            options,
-        });
-        let cmds = vec![Command::SetEffects {
-            shape: start.id,
-            effects,
-        }];
+        let mut cmds = Vec::new();
+        for pair in shapes.windows(2) {
+            let start = &pair[0];
+            let Some(end) = self.doc().shape_on_page(pair[1].id) else {
+                return;
+            };
+            let mut effects = start.effects.clone();
+            effects.retain(|e| !matches!(e, Effect::Blend { .. }));
+            // The steps lie between the two objects in the stacking order.
+            let mut options = self.blend_options;
+            options.steps_below = self.stacked_below(end.id, start.id);
+            effects.push(Effect::Blend {
+                end: Box::new(crate::blend_link::end_copy(&end)),
+                steps,
+                accel_objects,
+                accel_colors,
+                rotation,
+                path: None,
+                rotate_on_path: false,
+                end_id: Some(end.id),
+                options,
+            });
+            cmds.push(Command::SetEffects {
+                shape: start.id,
+                effects,
+            });
+        }
         if let Err(e) = self.engine.run_batch("Blend", &cmds) {
             self.status = e.to_string();
         }
-        self.selection = vec![start.id];
+        self.selection = vec![shapes[0].id];
     }
 
     /// Attach a path to the blend of the selected object (click on a curve).
@@ -6358,6 +6619,10 @@ impl App {
     /// instance of one symbol where the group stood; the group's labels
     /// stay text beside the instance (#2343). One undo step.
     pub fn symbolize_similar(&mut self) {
+        self.symbolize_similar_mode(false);
+    }
+
+    pub fn symbolize_similar_mode(&mut self, include_text: bool) {
         // The edit's temporary objects are on the page: replacing them
         // would write the replacement back as the definition on Finish.
         if self.clip_frame_edit.is_some() {
@@ -6371,9 +6636,12 @@ impl App {
             .iter()
             .find(|s| matches!(s.kind, ShapeKind::Group { .. }))
         {
-            tracedraw_core::symbols::split_group(g)
-                .map(|(gr, _)| gr.into_iter().cloned().collect())
-                .unwrap_or_default()
+            match &g.kind {
+                ShapeKind::Group { children } if include_text => children.clone(),
+                _ => tracedraw_core::symbols::split_group(g)
+                    .map(|(gr, _)| gr.into_iter().cloned().collect())
+                    .unwrap_or_default(),
+            }
         } else if let Some(index) = shapes.iter().find_map(|s| match s.kind {
             ShapeKind::SymbolInstance { index } => Some(index),
             _ => None,
@@ -6382,6 +6650,12 @@ impl App {
                 .symbols
                 .get(index)
                 .map(|sym| {
+                    if include_text {
+                        return match &sym.shape.kind {
+                            ShapeKind::Group { children } => children.clone(),
+                            _ => vec![sym.shape.clone()],
+                        };
+                    }
                     tracedraw_core::symbols::definition_objects(&sym.shape)
                         .into_iter()
                         .cloned()
@@ -6391,7 +6665,7 @@ impl App {
         } else {
             shapes
                 .iter()
-                .filter(|s| !matches!(s.kind, ShapeKind::Text { .. }))
+                .filter(|s| include_text || !matches!(s.kind, ShapeKind::Text { .. }))
                 .cloned()
                 .collect()
         };
@@ -6401,7 +6675,12 @@ impl App {
             return;
         }
         let refs: Vec<&Shape> = graphics.iter().collect();
-        let plan = match tracedraw_core::symbols::plan_graphics(self.doc(), &refs, None) {
+        let plan = if include_text {
+            tracedraw_core::symbols::plan_with_text(self.doc(), &refs)
+        } else {
+            tracedraw_core::symbols::plan_graphics(self.doc(), &refs, None)
+        };
+        let plan = match plan {
             Ok(p) => p,
             Err(e) => {
                 self.status = e;
@@ -6426,6 +6705,20 @@ impl App {
             ],
         ));
         self.selection.clear();
+    }
+
+    /// New Symbol from a menu or panel: the symbol is made, then a small
+    /// window asks for its name, the number it got chosen to type over
+    /// (#4643).
+    pub fn create_symbol_and_name(&mut self) {
+        let before = self.doc().symbols.len();
+        self.create_symbol_from_selection();
+        let symbols = &self.doc().symbols;
+        if symbols.len() > before {
+            let index = symbols.len() - 1;
+            let name = symbols[index].name.clone();
+            self.dialog = crate::ui::dialogs::Dialog::NameSymbol { index, name };
+        }
     }
 
     /// Symbols docker: rename symbol `index` (double-click its name).
@@ -7215,6 +7508,69 @@ pub fn is_merge_group(s: &Shape) -> bool {
         && s.effects
             .iter()
             .any(|e| matches!(e, Effect::OffsetPath { merge: true, .. }))
+}
+
+/// The curves of one traced bitmap (`w` x `h` pixels shown in `rect`) as
+/// shapes for the group placed over it: closed curves filled, open ones
+/// stroked `stroke_px` wide, in groups by colour when the settings ask.
+/// Trace Bitmap and the macros' `Bitmap.Trace` (#4537) both use it.
+pub(crate) fn traced_shapes(
+    settings: &crate::trace::Settings,
+    traced: Vec<crate::trace::Traced>,
+    w: u32,
+    h: u32,
+    rect: Rect,
+    stroke_px: f64,
+    new_id: &mut dyn FnMut() -> ShapeId,
+) -> Vec<Shape> {
+    let mut children = Vec::new();
+    for t in traced {
+        let sid = new_id();
+        let path = crate::trace::to_rect(&t.path, w, h, rect);
+        let path_box = tracedraw_core::geometry::Shape::bounding_box(&path);
+        let mut s = Shape::new(
+            sid,
+            ShapeKind::Path {
+                path,
+                closed: t.closed,
+            },
+        );
+        if t.closed {
+            s.fill = match t.blend {
+                Some(blend) => crate::trace::blend_fill(&blend, &path_box, w, h, rect),
+                None => Fill::Solid(t.color),
+            };
+            s.stroke = None;
+        } else {
+            s.fill = Fill::None;
+            let mm = stroke_px * rect.width() / w.max(1) as f64;
+            s.stroke = Some(tracedraw_core::Stroke::new(t.color, mm.max(0.1)));
+        }
+        children.push(s);
+    }
+    // Group by color: the curves of each colour in a group of their
+    // own, in the order the colours stack. With Merge adjacent
+    // every colour is one curve already: the box is greyed in the
+    // dialog and no groups are made.
+    if settings.group_by_color && !settings.merge_adjacent {
+        let mut by_color: Vec<(Color, Vec<Shape>)> = Vec::new();
+        for s in children.drain(..) {
+            let c = match (&s.fill, &s.stroke) {
+                (Fill::Solid(c), _) => *c,
+                (_, Some(st)) => st.color,
+                _ => Color::BLACK,
+            };
+            match by_color.iter_mut().find(|(k, _)| *k == c) {
+                Some((_, v)) => v.push(s),
+                None => by_color.push((c, vec![s])),
+            }
+        }
+        for (_, shapes) in by_color {
+            let gid = new_id();
+            children.push(Shape::new(gid, ShapeKind::Group { children: shapes }));
+        }
+    }
+    children
 }
 
 #[cfg(test)]
@@ -8929,6 +9285,49 @@ mod tests {
         assert_eq!(fitted(&app, t).path, before.path);
     }
 
+    /// A handle dragged across to mirror (Ctrl, or Ctrl+Shift about the
+    /// middle) mirrors a text fitted to a path as the Mirror buttons do:
+    /// its path mirrored, its letters still reading, in one step (#4588).
+    #[test]
+    fn mirroring_by_a_handle_drag_keeps_a_fitted_text_readable() {
+        tracedraw_text::install();
+        let setup = || {
+            let mut app = App::headless();
+            let e = app
+                .new_shape(ShapeKind::Ellipse {
+                    rect: tracedraw_core::geometry::Rect::new(40.0, 100.0, 140.0, 200.0),
+                    arc: None,
+                })
+                .expect("circle");
+            app.start_text(Point::new(60.0, 260.0), None);
+            app.text_insert("Abdullah");
+            app.finish_text();
+            let t = app.selection[0];
+            app.selection = vec![t, e];
+            app.begin_fit_text_to_path();
+            app.selection = vec![e, t];
+            (app, t)
+        };
+        for horizontal in [false, true] {
+            let (mut by_button, t) = setup();
+            by_button.mirror(horizontal);
+            let (mut by_drag, _) = setup();
+            let before = fitted(&by_drag, t);
+            let c = by_drag.selection_bounds().expect("bounds").center();
+            let (sx, sy) = if horizontal { (-1.0, 1.0) } else { (1.0, -1.0) };
+            let m = Affine::translate(c.to_vec2())
+                * Affine::scale_non_uniform(sx, sy)
+                * Affine::translate(-c.to_vec2());
+            by_drag.finish_transform(m);
+            assert_eq!(by_drag.engine.undo_label(), Some("Mirror"));
+            let after = fitted(&by_drag, t);
+            assert_eq!(after.mirrors(), before.mirrors(), "letters not flipped");
+            assert_eq!(after.path, fitted(&by_button, t).path);
+            let text = by_drag.doc().shape(t).expect("text").1.clone();
+            assert!(text.transform.determinant() > 0.0, "{:?}", text.transform);
+        }
+    }
+
     #[test]
     fn text_on_a_straight_line_stands_on_it_from_the_start() {
         tracedraw_text::install();
@@ -8992,6 +9391,30 @@ mod tests {
         let tp = fitted(&app, t);
         let start = tp.path.segments().next().expect("segment").start();
         assert!((start.y - 160.0).abs() < 0.05, "{start:?}");
+    }
+
+    #[test]
+    fn the_text_tool_shares_its_hit_until_the_pick_changes() {
+        let mut app = App::headless();
+        app.set_tool(crate::tools::Tool::Text);
+        let p = Point::new(90.0, 160.0);
+        app.pointer_page = Some(p);
+        assert!(app.text_tool_path_geometry_at(p).is_none());
+        assert!(app.text_path_hover.borrow().as_ref().is_some_and(|e| e.hit.is_none()));
+        let id = app.new_shape(ShapeKind::Ellipse {
+            rect: Rect::new(40.0, 100.0, 140.0, 160.0),
+            arc: None,
+        }).expect("ellipse");
+        assert_eq!(crate::ui::status::tool_hint(&app), tr("status_hint.text_on_path"));
+        let stored = app.text_path_hover.borrow().as_ref().and_then(|e| e.hit.clone()).expect("status hit");
+        let hit = app.text_tool_path_geometry_at(p).expect("canvas hit");
+        assert_eq!(hit.0, id);
+        assert!(std::rc::Rc::ptr_eq(&stored.1, &hit.1));
+        app.view.zoom *= 2.0;
+        let zoomed = app.text_tool_path_geometry_at(p).expect("hit after zoom");
+        assert!(!std::rc::Rc::ptr_eq(&hit.1, &zoomed.1));
+        app.run(Command::SetVisible { shapes: vec![id], visible: false });
+        assert!(app.text_tool_path_geometry_at(p).is_none());
     }
 
     #[test]
@@ -10932,6 +11355,7 @@ mod fit_page_tests {
         // every side and the drawing sits that far in; a margin that is
         // not a number counts as none.
         app.undo();
+        app.select(Vec::new());
         app.fit_page_to_drawing_with_margin(5.0);
         let size = app.page_size();
         assert!(
@@ -10944,6 +11368,7 @@ mod fit_page_tests {
             "{ba:?}"
         );
         app.undo();
+        app.select(Vec::new());
         app.fit_page_to_drawing_with_margin(f64::NAN);
         assert!((app.page_size().width - 90.0).abs() < 1e-9);
         // Nothing selected: Fit Page to Selection does nothing.
@@ -11307,3 +11732,4 @@ mod text_dialog_tests {
     }
 
 }
+

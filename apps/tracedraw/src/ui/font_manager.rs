@@ -484,6 +484,9 @@ pub struct Catalog {
     loading: Option<mpsc::Receiver<Vec<FaceRecord>>>,
     folders: HashMap<PathBuf, Vec<FaceRecord>>,
     folder_jobs: HashMap<PathBuf, mpsc::Receiver<Vec<FaceRecord>>>,
+    /// Fonts being installed into the system (#4650): the files in the
+    /// font folder, or why not.
+    os_job: Option<mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     pictures: HashMap<(String, String, u16), Option<Picture>>,
 }
 
@@ -728,6 +731,8 @@ enum Action {
     AddFolder,
     AddFont,
     Install(Vec<FaceRecord>),
+    /// Into the system's font folder, for the user or every user (#4650).
+    InstallOs(Vec<FaceRecord>, crate::font_install::Scope),
     Uninstall(Vec<FaceRecord>),
     RemoveFolder(PathBuf),
     UseInDrawing(String),
@@ -744,9 +749,11 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     if let Some(dir) = crate::files::take_picked("font-manager-folder") {
         add_font_folder(app, st, dir);
     }
+    take_os_install(app, st);
     let busy = app
         .font_catalog
-        .refresh(&app.settings.font_manager.folders.clone());
+        .refresh(&app.settings.font_manager.folders.clone())
+        || app.font_catalog.os_job.is_some();
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -954,6 +961,73 @@ fn add_font_folder(app: &mut App, st: &mut FontManagerState, dir: PathBuf) {
     app.save_settings();
 }
 
+/// The font files of `faces` to install into the system, each with the
+/// name Windows lists it under. A Type 1 font goes as the OpenType font
+/// it is turned into, which every system reads.
+fn os_items(faces: &[FaceRecord]) -> Vec<crate::font_install::Item> {
+    let mut by_path: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
+    for r in faces.iter().filter(|r| os_installable(r)) {
+        let Some(p) = &r.path else { continue };
+        let face = (r.family.clone(), r.style.clone());
+        match by_path.iter_mut().find(|(q, _)| q == p) {
+            Some((_, f)) => f.push(face),
+            None => by_path.push((p.clone(), vec![face])),
+        }
+    }
+    by_path
+        .into_iter()
+        .filter_map(|(path, faces)| {
+            let source = if tracedraw_text::type1::is_type1_file(&path) {
+                let bytes = tracedraw_text::type1::convert_file(&path)?;
+                let stem = path
+                    .file_stem()
+                    .map_or_else(|| "font".into(), |s| s.to_string_lossy().to_string());
+                let dir = std::env::temp_dir().join("tracedraw-type1");
+                std::fs::create_dir_all(&dir).ok()?;
+                let out = dir.join(format!("{stem}.otf"));
+                std::fs::write(&out, bytes).ok()?;
+                out
+            } else {
+                path
+            };
+            let name = crate::font_install::registry_name(&faces, &source);
+            Some(crate::font_install::Item { source, name })
+        })
+        .collect()
+}
+
+/// A face whose file can go into the system's font folder: a file of
+/// its own, not one of the system's fonts already.
+fn os_installable(r: &FaceRecord) -> bool {
+    r.path.is_some() && !r.system && crate::font_install::available()
+}
+
+/// Take the result of an install into the system: the fonts are loaded
+/// at once from the font folder, where every start finds them again.
+fn take_os_install(app: &mut App, st: &mut FontManagerState) {
+    let Some(rx) = &app.font_catalog.os_job else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(r) => r,
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => Err(tr("font_manager.os_install_denied")),
+    };
+    app.font_catalog.os_job = None;
+    match result {
+        Ok(paths) => {
+            let fonts = tracedraw_text::fonts();
+            fonts.install_paths(&paths);
+            st.note = Some(trf(
+                "font_manager.os_installed_n",
+                &[("n", &paths.len().to_string())],
+            ));
+            app.font_families = fonts.available_families();
+        }
+        Err(e) => st.note = Some(trf("font_manager.os_install_failed", &[("e", &e)])),
+    }
+}
+
 /// Carry out an action.
 fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
     let fonts = tracedraw_text::fonts();
@@ -1002,6 +1076,26 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             log::info!("installed for TraceDraw: {}", added.join(", "));
             app.font_families = fonts.available_families();
             app.save_settings();
+        }
+        Action::InstallOs(faces, scope) => {
+            if app.font_catalog.os_job.is_some() {
+                return;
+            }
+            let items = os_items(&faces);
+            if items.is_empty() {
+                return;
+            }
+            st.note = Some(tr("font_manager.os_installing"));
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            {
+                app.font_catalog.os_job =
+                    Some(spawn(move || crate::font_install::install(&items, scope)));
+            }
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            {
+                let _ = scope;
+                st.note = Some(tr("font_manager.os_install_unavailable"));
+            }
         }
         Action::Uninstall(faces) => {
             // All at once: one by one went over every face for each file
@@ -1168,6 +1262,21 @@ fn menu_row(
             {
                 actions.push(Action::Install(selected.to_vec()));
                 ui.close();
+            }
+            if crate::font_install::available() {
+                let can_os = selected.iter().any(os_installable);
+                for (key, scope) in [
+                    ("font_manager.install_user", crate::font_install::Scope::User),
+                    ("font_manager.install_all_users", crate::font_install::Scope::AllUsers),
+                ] {
+                    if ui
+                        .add_enabled(can_os, crate::ui::btn_icons::Ib::new(key))
+                        .clicked()
+                    {
+                        actions.push(Action::InstallOs(selected.to_vec(), scope));
+                        ui.close();
+                    }
+                }
             }
             let can_uninstall = selected.iter().any(|r| uninstallable(r, prefs));
             if ui
@@ -2375,6 +2484,27 @@ fn card(
                     && ui.ibutton("font_manager.install").clicked()
                 {
                     actions.push(Action::Install(one.clone()));
+                    ui.close();
+                }
+            },
+            "font_manager.install_user" => {
+                if os_installable(r)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.install_user")
+                    && ui.ibutton("font_manager.install_user").clicked()
+                {
+                    actions.push(Action::InstallOs(one.clone(), crate::font_install::Scope::User));
+                    ui.close();
+                }
+            },
+            "font_manager.install_all_users" => {
+                if os_installable(r)
+                    && crate::ui::context_menus::show_item(ui, "font_manager.install_all_users")
+                    && ui.ibutton("font_manager.install_all_users").clicked()
+                {
+                    actions.push(Action::InstallOs(
+                        one.clone(),
+                        crate::font_install::Scope::AllUsers,
+                    ));
                     ui.close();
                 }
             },

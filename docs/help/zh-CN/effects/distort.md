@@ -22,4 +22,4 @@
 - 拉链的 **振幅**（0 到 100 mm，起初为 2 mm）和 **频率**（每个线段的锯齿数，起初为 6），以及 **随机**（锯齿不均匀）、**平滑**（圆润的锯齿）和 **局部**（锯齿离中心越远越小）；
 - 扭曲的 **顺时针** 或 **逆时针**、整圈 **旋转** 数以及额外的 **度数**。
 
-[[menu.object > menu.object.clear_effect]] 删除变形。
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] 删除变形。

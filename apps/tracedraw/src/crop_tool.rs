@@ -429,6 +429,47 @@ impl App {
             .collect()
     }
 
+    /// A clip frame holding one picture, as a free picture of the frame's
+    /// shape (#4493): the pixels outside the frame cut away or made
+    /// see-through, in the frame's place, with its id. `None` when it is
+    /// not such a frame or the picture cannot be read.
+    pub fn free_framed_picture(s: &Shape) -> Option<Shape> {
+        let ShapeKind::ClipFrame { frame, contents } = &s.kind else {
+            return None;
+        };
+        let [pic] = contents.as_slice() else {
+            return None;
+        };
+        if !matches!(pic.kind, ShapeKind::Bitmap { .. }) {
+            return None;
+        }
+        let m = pic.transform;
+        if m.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let path = m.inverse() * (frame.transform * frame.local_path());
+        let area = path.bounding_box();
+        if !finite_rect(area) {
+            return None;
+        }
+        let mut free = pic.clone();
+        if let Some((kind, inks)) = crop_picture(pic, area) {
+            free.kind = kind;
+            free.picture_inks = inks;
+        }
+        let rectangular =
+            (path.area().abs() - area.area()).abs() <= 1e-6 * area.area().max(1e-9);
+        if !rectangular {
+            let (kind, inks) = tracedraw_io::picture_crop::mask_picture(&free, &path)?;
+            free.kind = kind;
+            free.picture_inks = inks;
+        }
+        free.id = s.id;
+        free.transform = s.transform * m;
+        free.opacity *= s.opacity;
+        Some(free)
+    }
+
     /// Bitmaps > Crop to Frame (#1913): each selected clip frame holding a
     /// picture alone loses the picture's pixels outside the frame and
     /// lets the picture go, a free picture in the frame's place (its

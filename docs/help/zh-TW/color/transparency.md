@@ -17,4 +17,4 @@
 
 要移除透明度，請按一下屬性列末端的 [[toolbar.clear_transparency]]（或將類型選為 [[transparency.none]]）。
 
-若要複製另一個物件的透明度，請使用 [[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]]。關於由物件亮度定義的透明區域，請參閱[不透明度遮罩](../objects/clip-frames.md#opacity-mask)。
+若要複製另一個物件的透明度，請使用 [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]]。關於由物件亮度定義的透明區域，請參閱[不透明度遮罩](../objects/clip-frames.md#opacity-mask)。

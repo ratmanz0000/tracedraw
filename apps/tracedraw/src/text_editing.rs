@@ -34,6 +34,11 @@ pub struct TextEdit {
     /// it, so one Undo takes the whole new text back; a text left with
     /// no characters goes with that step (#1481).
     pub created: Option<NewText>,
+    /// A font, size or style chosen on the bar with the caret alone (no
+    /// characters selected), for the characters typed next at that place
+    /// (#4822): the caret's place and the characters' style. Moving the
+    /// caret drops it.
+    pub typing: Option<(usize, TextSpan)>,
 }
 
 /// The step that created a text started here, and the step before it.
@@ -54,6 +59,7 @@ impl TextEdit {
             goal_x: None,
             step: None,
             created: None,
+            typing: None,
         }
     }
 
@@ -867,6 +873,7 @@ impl App {
     fn set_caret(&mut self, caret: usize, extend: bool) {
         let len = spans_char_count(&self.edit_spans().unwrap_or_default());
         if let Some(te) = self.text_edit.as_mut() {
+            te.typing = None;
             te.caret = caret.min(len);
             if !extend {
                 te.anchor = te.caret;
@@ -887,6 +894,18 @@ impl App {
         spans_delete(&mut spans, a, b);
         spans_insert(&mut spans, a, s);
         let mut caret = a + s.chars().count();
+        // A style chosen for the caret's place goes to what is typed there.
+        if let Some((at, style)) = te.typing.as_ref().filter(|(at, _)| *at == a && b == a) {
+            let typed: Vec<usize> = (*at..caret).collect();
+            spans = crate::text_nodes::apply_to_chars(&spans, &typed, |sp| {
+                sp.font_family = style.font_family.clone();
+                sp.size_pt = style.size_pt;
+                sp.bold = style.bold;
+                sp.italic = style.italic;
+                sp.underline = style.underline;
+                sp.strikethrough = style.strikethrough;
+            });
+        }
         let mut web_link = None;
         // Letters typed in a font with another script at the places of
         // Latin ones (older Tamil fonts) are that script's: capitals and
@@ -1596,6 +1615,51 @@ pub fn alt_code_char(code: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A font chosen on the bar with the caret alone in a text goes to
+    /// what is typed next there, not to the whole text: "S. " typed in
+    /// another font before a word (#4822). Moving the caret away drops it.
+    #[test]
+    fn a_font_chosen_at_the_caret_goes_to_what_is_typed_there() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("name", "Latha", 24.0)],
+                origin: Point::new(10.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.begin_text_edit(id);
+        app.text_set_caret_at(0, false);
+        app.apply_text_font("Arial");
+        let fonts = |app: &App| -> Vec<(String, String)> {
+            app.edit_spans()
+                .unwrap_or_default()
+                .iter()
+                .map(|s| (s.text.clone(), s.font_family.clone()))
+                .collect()
+        };
+        assert_eq!(fonts(&app), [("name".to_string(), "Latha".to_string())], "nothing typed yet");
+        assert_eq!(app.text_font, "Arial", "the bar shows the font chosen");
+        app.text_insert("S. ");
+        assert_eq!(
+            fonts(&app),
+            [
+                ("S. ".to_string(), "Arial".to_string()),
+                ("name".to_string(), "Latha".to_string())
+            ]
+        );
+        // Chosen, then the caret moved: nothing typed takes it.
+        app.text_set_caret_at(7, false);
+        app.apply_text_font("Courier New");
+        app.text_set_caret_at(3, false);
+        app.text_insert("x");
+        assert!(fonts(&app).iter().all(|(_, f)| f != "Courier New"), "{:?}", fonts(&app));
+    }
 
     /// #3271: with Show Non-Printing Characters on, the text being edited
     /// shows a mark for each space, tab, paragraph end and line break, in
@@ -2907,6 +2971,38 @@ mod tests {
         assert!(!fills.contains(&red), "{fills:?}");
     }
 
+    /// #4636: the clipboard's text read off the window's thread goes in at
+    /// the caret when it comes, and not into a text no longer edited.
+    #[test]
+    fn text_read_off_the_window_thread_goes_in_at_the_caret() {
+        let mut app = App::headless();
+        app.start_text(Point::new(0.0, 80.0), None);
+        app.text_insert("a");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        app.start_text_paste_read(move || {
+            let _ = wait.recv();
+            Some("bc".into())
+        });
+        assert!(app.clipboard_paste_busy());
+        assert!(app.poll_text_paste_read(), "still reading");
+        assert_eq!(app.edit_text(), "a");
+        go.send(()).expect("reader");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.poll_text_paste_read() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.edit_text(), "abc");
+        assert!(!app.clipboard_paste_busy());
+        // The text left before the read comes: nothing goes anywhere.
+        app.start_text_paste_read(|| Some("zz".into()));
+        app.finish_text();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.poll_text_paste_read() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(app.text_edit.is_none());
+    }
+
     /// Characters copied from one text into another keep the colour they
     /// showed, also where it was their text's own.
     #[test]
@@ -3675,6 +3771,7 @@ impl App {
             anti_alias: true,
             draft: true,
             focus: (!interim).then(|| (vec![shape], 0.0)),
+            paper: false,
         };
         let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
             return;

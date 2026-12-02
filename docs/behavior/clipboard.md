@@ -59,9 +59,11 @@ alone goes there.
      first (#1539): a registered format whose name mentions Corel, CMX
      or CDR and holds a CMX or CDR file (RIFF form `CMX1` or `CDR`, or
      the ZIP package of version X4 and later, cut to the length its
-     header gives) is opened by the `.cdr` reader, and the objects of
-     its first page are pasted, text as text with its font
-     (`clipboard::corel_tests`). Else read on Windows from the registered formats
+     header gives) is opened by the `.cdr` reader. Named layers and payloads
+     with multiple layers create new layers with their supplied names and
+     contents in one undo step. A single default layer in object-only
+     data pastes its objects into the active layer as before. Text stays
+     text (`clipboard::corel_tests`). Else read on Windows from the registered formats
      `image/svg+xml`, `Portable Document Format` (also `PDF`,
      `application/pdf`) and the enhanced metafile, and on an X11 desktop
      (also through a Wayland one's X server) from `image/svg+xml`,

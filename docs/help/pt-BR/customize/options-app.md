@@ -24,8 +24,6 @@ define como o programa funciona. Escolha uma página na lista à esquerda.
   [[options.node_tracking]] (desligado: quando ligado, a ferramenta
   [[tool.pick]] pode arrastar os nós de uma curva selecionada).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (de início) ou
-  [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (de início),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] ou

@@ -642,6 +642,7 @@ impl App {
             symbols: self.doc().symbols.clone(),
             system: Default::default(),
             guides: Vec::new(),
+            page_center: None,
         });
         self.mark_system_clipboard(None);
         true
@@ -818,9 +819,12 @@ impl App {
         self.selection
             .iter()
             .filter_map(|id| {
-                let (path, closed, transform) = self.curve_of(*id)?;
+                // A clip frame's curve is its frame, as the Shape tool
+                // shows it: Curve smoothness left it as it was (#4732).
+                let id = self.node_target(*id);
+                let (path, closed, transform) = self.curve_of(id)?;
                 Some(StartCurve {
-                    shape: *id,
+                    shape: id,
                     path,
                     closed,
                     transform,

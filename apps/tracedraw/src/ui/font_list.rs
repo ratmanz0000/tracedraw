@@ -21,6 +21,26 @@ use tracedraw_text::{FamilyInfo, FontKind};
 
 /// Width of the list.
 const POPUP_W: f32 = 380.0;
+/// The most the list may be widened or lengthened by its corner, points.
+const MAX_GROW: [f32; 2] = [900.0, 1200.0];
+
+/// How much wider and longer than at first the list was dragged (#4791).
+fn grow(app: &App) -> Vec2 {
+    let [w, h] = app.settings.font_list_grow;
+    Vec2::new(w.clamp(0.0, MAX_GROW[0]), h.clamp(0.0, MAX_GROW[1]))
+}
+
+/// The first words (at most three, and 40 characters) of the selected
+/// text, for the rows and preview of the font list (#4791).
+pub fn selected_sample(app: &App) -> Option<String> {
+    let text = app
+        .selected_shapes()
+        .iter()
+        .find_map(tracedraw_core::linked_text::text_of)?;
+    let words: Vec<&str> = text.split_whitespace().take(3).collect();
+    let sample: String = words.join(" ").chars().take(40).collect();
+    (!sample.is_empty()).then_some(sample)
+}
 /// Highest the list of families grows.
 const LIST_H: f32 = 300.0;
 /// Width of the filter's choices beside the list (#867).
@@ -400,6 +420,9 @@ struct ListState {
     /// Where the filter button and its choices were drawn last, with
     /// their labels, for tests.
     filter_hits: Vec<(String, Rect)>,
+    /// The selected text's first words, when the rows and the preview
+    /// show it in each font instead of the names (#4791).
+    sample_text: Option<String>,
     /// How tall the list beside the filter's choices was drawn last: the
     /// choices scroll within it, the popup no taller than the list
     /// (#867).
@@ -696,7 +719,8 @@ fn font_list_with(
             .settings
             .font_sample_px
             .clamp(*SAMPLE_SIZES.start(), *SAMPLE_SIZES.end());
-        let page = ((LIST_H / ((sample * 1.35 + 6.0).max(22.0) + 2.0)) as usize).max(1);
+        let page =
+            (((LIST_H + grow(app).y) / ((sample * 1.35 + 6.0).max(22.0) + 2.0)) as usize).max(1);
         let to = match (down, up, page_down, page_up, home, end) {
             (true, ..) => Some(st.highlight.map_or(0, |h| (h + 1).min(last))),
             (_, true, ..) => Some(st.highlight.map_or(0, |h| h.saturating_sub(1))),
@@ -725,18 +749,24 @@ fn font_list_with(
 
     // The list.
     let mut hovered_now: Option<(String, (bool, bool))> = None;
+    st.sample_text = if app.settings.font_list_show_text {
+        selected_sample(app)
+    } else {
+        None
+    };
+    let list_w = POPUP_W + grow(app).x;
     let shown = egui::Popup::new(popup_id, ctx.clone(), anchor, ui.layer_id())
         .open_memory(None)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(if st.filter_open {
-            POPUP_W + FILTER_W + 8.0
+            list_w + FILTER_W + 8.0
         } else {
-            POPUP_W
+            list_w
         })
         .show(|ui| {
             ui.horizontal_top(|ui| {
                 let list = ui.vertical(|ui| {
-                    ui.set_width(POPUP_W);
+                    ui.set_width(list_w);
                     list_body(
                         app,
                         ui,
@@ -962,14 +992,15 @@ fn list_body(
         };
         ui.label(egui::RichText::new(tr(why)).color(Tokens::text_dim()));
     }
+    let list_h = LIST_H + grow(app).y;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(ui.id().with("families"))
-        .max_height(LIST_H)
+        .max_height(list_h)
         .auto_shrink([false, true]);
     if st.scroll {
         if let Some(h) = st.highlight {
             let y =
-                (h as f32 * (row_h + ui.spacing().item_spacing.y) - LIST_H / 2.0 + row_h).max(0.0);
+                (h as f32 * (row_h + ui.spacing().item_spacing.y) - list_h / 2.0 + row_h).max(0.0);
             scroll = scroll.vertical_scroll_offset(y);
         }
         st.scroll = false;
@@ -1033,6 +1064,9 @@ fn list_body(
                 .color(Tokens::text_dim()),
         );
     });
+    // The selected text in each font instead of the names (#4791).
+    ui.checkbox(&mut app.settings.font_list_show_text, tr("font_list.show_text"))
+        .rich_tip(crate::ui::tips::keyed("font_list.show_text"));
 
     // The preview of the family under the pointer (else the one in use).
     let keyed = st.highlight.and_then(|h| rows.get(h)).map(|r| match r {
@@ -1050,7 +1084,9 @@ fn list_body(
         .or_else(|| st.hovered.clone())
         .or(keyed)
         .unwrap_or_else(|| (current.to_string(), (false, false)));
-    preview(app, ui, &family, style, ppp);
+    let text = st.sample_text.clone().or_else(|| selected_sample(app));
+    preview(app, ui, &family, style, ppp, text.as_deref());
+    resize_grip(app, ui);
 
     // A family to download under the pointer for a moment is fetched.
     let now = ctx.input(|i| i.time);
@@ -1543,9 +1579,13 @@ fn draw_row(
     // The name in its own font; symbol fonts, families to download and
     // names it cannot draw in the interface font.
     let own = !info.as_ref().is_some_and(|i| i.symbol);
+    let drawn = match (row, st.sample_text.as_deref()) {
+        (Row::Family(_), Some(t)) => t,
+        _ => label,
+    };
     let picture = if own {
         app.font_previews
-            .picture(&ctx, family, label, style, sample * ppp)
+            .picture(&ctx, family, drawn, style, sample * ppp)
     } else {
         None
     };
@@ -1667,9 +1707,48 @@ fn kind_icon(painter: &egui::Painter, r: Rect, info: Option<&FamilyInfo>) -> Str
     tip
 }
 
+/// The corner under the list that widens and lengthens it (#4791); the
+/// size is kept for the next time.
+fn resize_grip(app: &mut App, ui: &mut Ui) {
+    let size = Vec2::splat(14.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), size.y), Sense::hover());
+    let corner = Rect::from_min_size(rect.right_bottom() - size, size);
+    let resp = ui
+        .interact(corner, resp.id.with("grip"), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+        .rich_tip(crate::ui::tips::keyed("font_list.resize"));
+    let c = if resp.hovered() || resp.dragged() {
+        Tokens::text()
+    } else {
+        Tokens::icon()
+    };
+    let p = ui.painter();
+    for k in [4.0, 8.0, 12.0] {
+        p.line_segment(
+            [corner.right_bottom() - Vec2::new(k, 1.0), corner.right_bottom() - Vec2::new(1.0, k)],
+            egui::Stroke::new(1.0, c),
+        );
+    }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        let g = grow(app) + d;
+        app.settings.font_list_grow = [g.x.clamp(0.0, MAX_GROW[0]), g.y.clamp(0.0, MAX_GROW[1])];
+    }
+    if resp.double_clicked() {
+        app.settings.font_list_grow = [0.0, 0.0];
+    }
+}
+
 /// The preview: the sample in the family (and style) between its top,
 /// baseline and bottom lines, and its name under it.
-fn preview(app: &mut App, ui: &mut Ui, family: &str, style: (bool, bool), ppp: f32) {
+fn preview(
+    app: &mut App,
+    ui: &mut Ui,
+    family: &str,
+    style: (bool, bool),
+    ppp: f32,
+    text: Option<&str>,
+) {
     let ctx = ui.ctx().clone();
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), PREVIEW_H), Sense::hover());
@@ -1688,7 +1767,7 @@ fn preview(app: &mut App, ui: &mut Ui, family: &str, style: (bool, bool), ppp: f
     let guide = egui::Stroke::new(1.0, Color32::from_rgb(0x9C, 0xC8, 0xF0));
     match app
         .font_previews
-        .picture(&ctx, family, SAMPLE, style, SAMPLE_PX * ppp)
+        .picture(&ctx, family, text.unwrap_or(SAMPLE), style, SAMPLE_PX * ppp)
     {
         Some(p) => {
             let size = p.texture.size_vec2() / ppp;

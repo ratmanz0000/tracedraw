@@ -83,6 +83,26 @@ impl App {
         self.doc().shape_on_page(self.focus_target()?)
     }
 
+    /// The objects inside the group in focus, in page space, that a
+    /// selection box can take (#4600). `None` when no group is in focus.
+    pub fn focus_group_members_on_page(&self) -> Option<Vec<Shape>> {
+        let g = self.focus_shape_on_page()?;
+        match &g.kind {
+            ShapeKind::Group { children } => Some(
+                children
+                    .iter()
+                    .filter(|c| c.visible && !c.locked)
+                    .map(|c| {
+                        let mut c = c.clone();
+                        c.transform_by(g.transform);
+                        c
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     /// The visibility of the faded objects, 0 to 1.
     pub fn focus_visibility(&self) -> f32 {
         (self.settings.focus_visibility as f32 / 100.0).clamp(0.0, 1.0)
@@ -144,6 +164,28 @@ mod tests {
         app.select(vec![group]);
         app.exit_focus();
         assert!(app.focus.is_empty());
+    }
+
+    #[test]
+    fn a_selection_box_in_a_group_in_focus_takes_its_parts() {
+        // #4600: the box took the whole group.
+        let mut app = App::headless();
+        let a = rect_at(&mut app, 10.0);
+        let b = rect_at(&mut app, 30.0);
+        let c = rect_at(&mut app, 60.0);
+        app.select(vec![a, b, c]);
+        app.group_selection();
+        let group = app.selection[0];
+        app.bring_into_focus();
+        app.select(Vec::new());
+        let r = tracedraw_core::geometry::Rect::new(0.0, 0.0, 50.0, 50.0);
+        app.select_in_region(crate::select_region::Region::Rect(r), false, false);
+        assert_eq!(app.selection, vec![a, b]);
+        app.exit_focus();
+        app.select(Vec::new());
+        let all = tracedraw_core::geometry::Rect::new(0.0, 0.0, 200.0, 200.0);
+        app.select_in_region(crate::select_region::Region::Rect(all), false, false);
+        assert_eq!(app.selection, vec![group]);
     }
 
     #[test]

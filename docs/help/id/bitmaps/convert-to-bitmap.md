@@ -1,7 +1,7 @@
 # Mengonversi objek menjadi bitmap
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (juga
-[[menu.object > menu.object.convert_to_bitmap]]) mengubah objek yang dipilih
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) mengubah objek yang dipilih
 menjadi satu bitmap. Gunakan untuk meratakan karya yang rumit, atau untuk
 menyiapkan objek bagi efek bitmap. Ini adalah satu langkah urungkan.
 

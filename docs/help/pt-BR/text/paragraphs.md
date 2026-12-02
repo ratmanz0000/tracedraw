@@ -36,17 +36,17 @@ Para pular para a próxima coluna em um ponto, insira
 
 ## Marcadores {#bullets}
 
-[[menu.text > menu.text.bullets]] coloca um marcador antes de cada parágrafo.
+[[menu.text > menu.text.lists > menu.text.bullets]] coloca um marcador antes de cada parágrafo.
 
 1. Selecione o texto de parágrafo.
-2. Escolha [[menu.text > menu.text.bullets]].
+2. Escolha [[menu.text > menu.text.lists > menu.text.bullets]].
 3. Marque [[dialog.use_bullets]] e defina o [[dialog.bullet_symbol]] do
    marcador e o [[dialog.bullet_indent]] (5 mm de início).
 4. Clique em [[dialog.close]].
 
 ![A caixa de diálogo Marcadores](../../img/text-paragraphs-bullets.png)
 
-[[menu.text > menu.text.toggle_bullets]] (Ctrl+Shift+L) ativa ou desativa os
+[[menu.text > menu.text.lists > menu.text.toggle_bullets]] (Ctrl+Shift+L) ativa ou desativa os
 marcadores sem a caixa de diálogo: no texto de parágrafo selecionado, ou
 nos parágrafos onde está o cursor enquanto você digita. O marcador mantém
 o símbolo e o recuo definidos para ele.
@@ -54,8 +54,8 @@ o símbolo e o recuo definidos para ele.
 Na mesma caixa de diálogo, [[dialog.bullet_color]] e [[dialog.bullet_style]]
 dão ao marcador ou número cor, negrito e itálico próprios em vez dos da
 primeira letra. Para uma lista dentro de outra,
-[[menu.text > menu.text.list_level_down]] leva os parágrafos um
-nível para dentro e [[menu.text > menu.text.list_level_up]] os traz de
+[[menu.text > menu.text.lists > menu.text.list_level_down]] leva os parágrafos um
+nível para dentro e [[menu.text > menu.text.lists > menu.text.list_level_up]] os traz de
 volta (a caixa de diálogo também tem o [[dialog.bullet_level]]). Cada nível
 entra pelo [[dialog.bullet_level_indent]] e conta sozinho, recomeçando sob cada
 parágrafo acima dele. [[dialog.bullet_restart]] recomeça um número, e
@@ -80,7 +80,7 @@ encurtadas para dar espaço.
 
 ## Hifenização {#hyphenation}
 
-[[menu.text > menu.text.use_hyphenation]] deixa as palavras do texto
+[[menu.text > menu.text.hyphenation > menu.text.use_hyphenation]] deixa as palavras do texto
 selecionado quebrarem no fim das linhas (durante a digitação, os parágrafos
 no cursor; sem texto selecionado, vale para o texto novo), com pelo menos duas letras antes e três depois da quebra. Uma
 vírgula ou outra pontuação colada à palavra não impede a quebra, e palavras

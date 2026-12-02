@@ -31,6 +31,6 @@ měnit se napříč objektem jako přechod, nebo sledovat vzorek či texturu.
 Chcete-li ji odstranit, klikněte na [[toolbar.clear_transparency]] na konci panelu vlastností (nebo jako druh zvolte [[transparency.none]]).
 
 Chcete-li zkopírovat průhlednost jiného objektu, použijte
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 O průhledných oblastech určených jasem objektu viz
 [Masky neprůhlednosti](../objects/clip-frames.md#opacity-mask).

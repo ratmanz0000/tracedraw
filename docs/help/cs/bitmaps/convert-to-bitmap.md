@@ -1,7 +1,7 @@
 # Převod objektů na bitmapy
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (také
-[[menu.object > menu.object.convert_to_bitmap]]) promění vybrané objekty v
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) promění vybrané objekty v
 jednu bitmapu. Použijte jej ke zploštění složité kresby nebo k přípravě
 objektů na bitmapové efekty. Jde o jeden krok zpět.
 

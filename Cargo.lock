@@ -4482,7 +4482,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "tracedraw"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -4513,6 +4513,7 @@ dependencies = [
  "pollster 0.4.0",
  "qrcode",
  "qrcode-generator",
+ "raw-window-handle",
  "rfd",
  "roxmltree 0.21.1",
  "rqrr",
@@ -4552,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cdr"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -4569,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cdr-format"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "flate2",
  "log",
@@ -4580,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cli"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "env_logger",
  "flate2",
@@ -4597,7 +4598,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-core"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4613,13 +4614,14 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-io"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
  "cbc 0.1.2",
  "cfb",
  "encoding_rs",
+ "fax",
  "flate2",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
@@ -4647,16 +4649,18 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-render"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
+ "flate2",
  "log",
+ "png",
  "tiny-skia",
  "tracedraw-core",
 ]
 
 [[package]]
 name = "tracedraw-text"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "encoding_rs",
  "fontconfig-parser",
@@ -4673,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-thumbnailer"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "tracedraw-cdr",
  "tracedraw-core",
@@ -4685,7 +4689,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-tracecut"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "serde",
  "tracedraw-core",
@@ -4693,14 +4697,14 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-vba"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "boa_engine",
 ]
 
 [[package]]
 name = "tracedraw-vba-project"
-version = "0.53.0"
+version = "0.57.0"
 dependencies = [
  "cfb",
  "chardetng",

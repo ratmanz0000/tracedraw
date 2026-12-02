@@ -24,7 +24,12 @@ and groups as tracing programs write them, d#2949,
 `eps_import::tests::classic_ai_rgb_and_custom_colours_and_groups`:
 before, every object of such a file came in black and ungrouped). A file that is not PostScript
 (a `.prn` file in a printer's own language, for one) is refused with a
-message. The file is run by
+message. A `.eps` or `.ps` file that holds a PDF (its `%PDF-` header in
+the first kilobyte, before any `%!`) is read by the PDF import instead,
+for File > Open, File > Import and a drop alike (#4668,
+`app::tests::a_pdf_named_eps_is_read_as_pdf`), and a program that draws
+nothing the reader keeps says so on the status bar ("Import failed: no
+objects could be read from it") instead of nothing happening. The file is run by
 a PostScript interpreter (`crates/io/src/eps_import.rs`) that records
 what the program paints; no external PostScript engine is involved.
 

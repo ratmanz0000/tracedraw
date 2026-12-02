@@ -188,6 +188,7 @@ próprios atalhos; veja
 | [[menu.object.align_centers_h]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
 | [[menu.object.align_centers_v]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
 | [[menu.object.center_to_page]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
+| [[menu.object.distribute]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
 | [[menu.object.distribute_left]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
 | [[menu.object.distribute_centers_h]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
 | [[menu.object.distribute_spacing_h]] | [Alinhar e distribuir objetos](../objects/align-distribute.md) |
@@ -469,7 +470,6 @@ próprios atalhos; veja
 | [[menu.window.palette_manager]] | [Paletas de cores](../color/palettes.md) |
 | [[menu.window.palette_from_document]] | [Paletas de cores](../color/palettes.md) |
 | [[menu.window.palette_from_selection]] | [Paletas de cores](../color/palettes.md) |
-| [[menu.window.welcome_screen]] | [O espaço de trabalho](../get-started/workspace.md#arranging) |
 
 ## [[menu.help]] {#help}
 

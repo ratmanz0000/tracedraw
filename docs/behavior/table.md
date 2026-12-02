@@ -202,6 +202,70 @@ selected cell (one "Cell Text" step), and the alignment sets the cells'
 alignment. Empty cells keep no style.
 (`table_tool::tests::text_style_reaches_every_selected_cell`)
 
+## Rounded corners
+
+Options on the bar has Rounded corners (#4688): Square, The four outer
+corners, The two top corners, The two bottom corners, Every cell with
+gaps and Every cell touching, with a radius (3 mm at first, up to
+200 mm). The outer lines stop where a rounded corner starts and an arc
+of the corner's edge joins them; the radius drawn is no larger than the
+outer rows and columns, so no inner line meets the curve, and the fill
+of a corner cell rounds with it. Every cell with gaps switches on
+separated borders (1.5 mm when they were off) and gives each cell's box
+rounded corners; Every cell touching switches them off and rounds each
+cell's box where the cells meet. One "Rounded Corners" undo step.
+(`tracedraw_core::table::tests::rounded_tables_round_their_corners`)
+
+## Table styles
+
+Table > Table Styles and the Styles button on the bar give the whole
+table a ready look in one undo step: Plain grid, Dark header, Banded
+rows, Lines across, Minimal, Rounded, Rounded tiles and Totals row. A
+style sets the table's border, the cells' fills and borders, bold
+header text (white on a dark header), every other body row tinted,
+rounding and spacing; the text, the rows and columns and their sizes
+stay. The header is the first row, or the rows a merged cell of the
+first row covers.
+(`table_templates::tests::every_table_style_keeps_the_cells_and_differs`,
+`table_templates::tests::banded_and_rounded_styles`,
+`table_templates::tests::a_style_applies_in_one_undo_step`)
+
+## A table in parts
+
+A long table can be cut into parts that move on their own and joined
+again (#4691). The commands are in the Table menu and the Table submenu
+of the right-click menu; Options on the bar sets how many header rows
+each later part repeats (1 at first, 0 for none).
+
+- Split Table Here: with a cell of a row other than the first chosen
+  (and no merged cell across the line above it), the rows above stay
+  where they are and the rest becomes a table of its own 8 mm below,
+  the header rows repeated on top, and is selected. A part can be split
+  again; later parts keep their order.
+- Attach Table Parts: every part joins the first one in order, the
+  repeated header rows left out, and the other parts are deleted.
+- Continue Table on Next Pages: the table keeps its place and is cut
+  where it meets the bottom page margin (10 mm when the document has
+  none); the rest goes on at the top margin of the next page, the
+  header rows repeated, as many pages on as it takes. A part goes on
+  the next page's layer of the same name (else its top layer); new
+  pages, the size of the table's page, are added at the end. A table
+  already in parts is joined first, so after editing it the command
+  lays it out again. A table that fits is left alone with a note; a
+  rotated or skewed one is refused. No cut goes through a merged cell,
+  and a row too tall for a page still gets a page of its own.
+- The parts carry `table_part` = "table/index/header rows" in their
+  object data, so they find each other wherever they are. With a part
+  selected, a dashed line joins each part on the page to the next one;
+  a part whose next one is on another page says "Continues on page N",
+  and the next one "Continued from page N". Nothing of this prints.
+- Each command is one undo step.
+(`tracedraw_core::table::tests::a_table_splits_into_parts_and_attaches_back`,
+`tracedraw_core::table::tests::a_table_flows_into_parts_that_fit`,
+`table_parts::tests::a_table_splits_at_a_row_and_attaches_back`,
+`table_parts::tests::a_long_table_flows_onto_the_next_pages`,
+`table_parts::tests::a_table_that_fits_does_not_flow`)
+
 ## Checks
 
 - Given a 3 x 4 table, when cells are dragged from (0, 0) to (1, 2),

@@ -25,8 +25,6 @@ mengatur cara kerja program. Pilih halaman dari daftar di sebelah kiri.
   [[options.node_tracking]] (nonaktif: bila aktif, alat [[tool.pick]] dapat
   menyeret simpul kurva yang dipilih).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (bawaan) atau
-  [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (bawaan),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] atau

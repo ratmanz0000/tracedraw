@@ -398,7 +398,7 @@ pub fn open_bar_items(app: &mut App, ui: &mut Ui) {
         }
         crate::ui::menus::sep(ui);
         for i in 0..app.palettes.len() {
-            let shown = app.visible_palettes.contains(&i);
+            let shown = app.palette_on_screen(i);
             let name = app.palette_name(i);
             if item_label_keyed(ui, "palette.open_as_bar", &name, "", !shown) {
                 let id = crate::settings::palette_id(&app.palettes[i]);

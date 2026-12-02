@@ -33,6 +33,6 @@ jak gradient lub odpowiadać wzorowi albo teksturze.
 Aby ją usunąć, kliknij [[toolbar.clear_transparency]] na końcu paska właściwości (albo wybierz [[transparency.none]] jako rodzaj).
 
 Aby skopiować przezroczystość innego obiektu, użyj
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 Obszary prześwitujące określone przez jasność obiektu opisano w sekcji
 [Maski krycia](../objects/clip-frames.md#opacity-mask).

@@ -585,7 +585,10 @@ mod tests {
             .read_response(egui::Id::new(WELCOME_TAB))
             .map(|r| r.rect)
             .expect("the Welcome Screen tab");
-        assert!(window.contains_rect(r), "{r:?} back with the wheel");
+        // Back at the start no « shows, so the first tab begins at the
+        // strip's left edge (#4759).
+        let at_start = window.with_min_x(strip.left() - 0.5);
+        assert!(at_start.contains_rect(r), "{r:?} back with the wheel");
         assert!(tab(&ctx, 0).left() < window.right());
         assert!(!window.contains_rect(tab(&ctx, last)));
         // Another drawing chosen without the strip: its tab shows.

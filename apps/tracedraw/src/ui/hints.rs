@@ -1028,7 +1028,8 @@ mod tests {
     #[test]
     fn every_tool_has_a_page_title_description_and_topic() {
         crate::i18n::set_language("en");
-        for t in Tool::ALL {
+        // Uniform Transparency shows the Transparency tool's page.
+        for t in Tool::ALL.into_iter().filter(|t| *t != Tool::UniformTransparency) {
             for key in [
                 format!("hinttitle.{}", t.id()),
                 format!("tooldesc.{}", t.id()),

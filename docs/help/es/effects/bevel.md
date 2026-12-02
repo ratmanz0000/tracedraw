@@ -33,7 +33,7 @@ se ajusta en el panel [[docker.bevel]]; ábralo con
 4. Haga clic en [[docker.apply]].
 
 Para copiar un bisel de otro objeto, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] lo quita. El panel de extrusión
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] lo quita. El panel de extrusión
 también tiene un bisel para la cara frontal; vea
 [Extrusiones](extrude.md#settings).

@@ -2,7 +2,8 @@
 //! File > Import brings in, and where: as new pages after the current
 //! one, each at its own size, or on the current page, each page's
 //! objects a group. A file of one page comes in as before, without
-//! asking.
+//! asking. A `.cdr` or `.cmx` drawing of several pages is asked about
+//! the same way (#4693).
 
 use crate::app::App;
 use crate::i18n::{tr, trf};
@@ -30,6 +31,9 @@ pub struct PdfPagesState {
     pub new_pages: bool,
     /// OK was pressed with no page chosen.
     pub none_chosen: bool,
+    /// The pages of a drawing (a `.cdr` or `.cmx`), not of a PDF: the
+    /// window is called Import (#4693).
+    pub drawing: bool,
 }
 
 impl PartialEq for PdfPagesState {
@@ -40,6 +44,7 @@ impl PartialEq for PdfPagesState {
             && self.range == o.range
             && self.new_pages == o.new_pages
             && self.none_chosen == o.none_chosen
+            && self.drawing == o.drawing
     }
 }
 
@@ -111,7 +116,68 @@ impl App {
             range: page_list_text(&(0..n).collect::<Vec<_>>()),
             new_pages: true,
             none_chosen: false,
+            drawing: false,
         });
+    }
+
+    /// File > Import of a drawing (`.cdr`, `.cmx`) of several pages with
+    /// objects: which pages come in and where, asked as for a PDF (#4693:
+    /// every page's objects came in on top of each other, so only the
+    /// last page showed). Its objects get this drawing's identities and
+    /// the import's colour policy first. A drawing whose objects show
+    /// symbols comes in as before. Whether it was asked.
+    pub fn ask_drawing_pages(
+        &mut self,
+        path: &std::path::Path,
+        doc: &tracedraw_core::Document,
+    ) -> bool {
+        let with_objects = doc
+            .pages
+            .iter()
+            .filter(|p| p.layers.iter().any(|l| !l.shapes.is_empty()))
+            .count();
+        if with_objects < 2 || !doc.symbols.is_empty() {
+            return false;
+        }
+        self.add_carried_fonts(&doc.fonts);
+        let originals: Vec<Shape> = doc
+            .pages
+            .iter()
+            .flat_map(|p| &p.layers)
+            .flat_map(|l| &l.shapes)
+            .cloned()
+            .collect();
+        let mut copies = Vec::with_capacity(originals.len());
+        for s in &originals {
+            let id = self.engine.new_shape_id();
+            let mut shape = crate::app::reid_pub(s.clone(), id, &mut self.engine);
+            self.apply_import_policy(std::slice::from_mut(&mut shape), doc.cmyk_profile.as_ref());
+            copies.push(shape);
+        }
+        // Linked text frames imported together stay a chain.
+        crate::textflow::relink_copies(&originals, &mut copies);
+        let mut copies = copies.into_iter();
+        let pages = doc
+            .pages
+            .iter()
+            .map(|p| {
+                let n = p.layers.iter().map(|l| l.shapes.len()).sum();
+                tracedraw_io::pdf_import::ImportedPage {
+                    size: p.size,
+                    shapes: copies.by_ref().take(n).collect(),
+                }
+            })
+            .collect();
+        let pdf = ImportedPdf {
+            pages,
+            inks: doc.inks.clone(),
+            ..Default::default()
+        };
+        self.ask_pdf_pages(path, pdf);
+        if let crate::ui::dialogs::Dialog::PdfPages(st) = &mut self.dialog {
+            st.drawing = true;
+        }
+        true
     }
 
     /// Bring the pages `chosen` (from 0) of `pdf`, read from `path`, into
@@ -351,7 +417,12 @@ fn size_text(app: &App, size: tracedraw_core::geometry::Size) -> String {
 }
 
 pub fn dialog(app: &mut App, ctx: &Context, st: &mut PdfPagesState, close: &mut bool) {
-    window(ctx, tr("pdf_pages.title")).show(ctx, |ui| {
+    let title = if st.drawing {
+        tr("options.import_section")
+    } else {
+        tr("pdf_pages.title")
+    };
+    window(ctx, title).show(ctx, |ui| {
         ui.set_max_width(420.0);
         let name = st
             .path
@@ -420,7 +491,14 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PdfPagesState, close: &mut 
             }
             let path = st.path.clone();
             let pdf = st.pdf.clone();
-            app.import_pdf_pages(&path, &pdf, &chosen, st.new_pages);
+            if st.drawing {
+                // A drawing's pages come as drawn, never as pictures.
+                let mark = app.engine.begin_group();
+                app.import_pdf_pages_as_read(&path, &pdf, &chosen, st.new_pages);
+                app.engine.end_group(mark, "Import");
+            } else {
+                app.import_pdf_pages(&path, &pdf, &chosen, st.new_pages);
+            }
             if !st.new_pages
                 && app.import_place_waiting.is_none()
                 && app.settings.formats.import_place == crate::prefs::ImportPlace::ViewCenter
@@ -461,6 +539,14 @@ mod tests {
     /// A PDF of three pages of different sizes, each with as many
     /// rectangles as its number.
     fn three_page_pdf(dir: &std::path::Path) -> std::path::PathBuf {
+        let src = three_page_document();
+        let path = dir.join("three.pdf");
+        std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(&src)).expect("written");
+        path
+    }
+
+    /// The drawing of [`three_page_pdf`].
+    fn three_page_document() -> tracedraw_core::Document {
         let sizes = [
             Size::new(210.0, 297.0),
             Size::new(297.0, 210.0),
@@ -493,9 +579,47 @@ mod tests {
             }
         }
         src.set_ids(ids);
-        let path = dir.join("three.pdf");
-        std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(&src)).expect("written");
-        path
+        src
+    }
+
+    /// #4693: importing a `.cdr` of several pages poured every page's
+    /// objects onto the current page, the last page covering the first.
+    /// Now it asks which pages and where, as for a PDF, under the title
+    /// Import; OK on the current page brings one group a page, with
+    /// identities of this drawing. A drawing of one page is not asked
+    /// about.
+    #[test]
+    fn importing_a_drawing_of_several_pages_asks_which_and_where() {
+        let mut app = App::headless();
+        let src = three_page_document();
+        let path = std::path::Path::new("three.cdr");
+        assert!(app.ask_drawing_pages(path, &src));
+        let Dialog::PdfPages(st) = &app.dialog else {
+            panic!("asked: {:?}", app.dialog);
+        };
+        assert!(st.drawing);
+        assert_eq!(st.pdf.pages.len(), 3);
+        let counts: Vec<usize> = st.pdf.pages.iter().map(|p| p.shapes.len()).collect();
+        assert_eq!(counts, vec![1, 2, 3]);
+        assert!(near(st.pdf.pages[2].size, Size::new(100.0, 50.0)));
+        let mut st = st.clone();
+        st.new_pages = false;
+        app.dialog = Dialog::PdfPages(st);
+        let ctx = egui::Context::default();
+        let layer = app.active_layer().expect("layer");
+        let undo = undo_steps(&app);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![enter()]);
+        assert!(matches!(app.dialog, Dialog::None), "{:?}", app.dialog);
+        let shapes = &app.doc().layer(layer).expect("layer").shapes;
+        assert_eq!(shapes.len(), 3, "one group a page");
+        assert_eq!(undo_steps(&app), undo + 1, "one undo step");
+
+        let mut one = three_page_document();
+        one.pages.truncate(1);
+        app.dialog = Dialog::None;
+        assert!(!app.ask_drawing_pages(path, &one));
+        assert!(matches!(app.dialog, Dialog::None));
     }
 
     fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {

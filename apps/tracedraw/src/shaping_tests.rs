@@ -711,3 +711,142 @@ fn boundary_of_a_picture_is_an_outline() {
         assert!(near(got, area, 1.0), "{name}: area {got}");
     }
 }
+
+/// #4493: with Options' "Shaping a picture makes a new picture" on,
+/// Intersect of a picture with a triangle gives a picture of the
+/// triangle's shape (the pixels outside see-through), not a clip frame;
+/// off, as before, a clip frame holding the picture.
+#[test]
+fn intersect_with_a_picture_can_make_a_new_picture() {
+    for on in [false, true] {
+        let mut app = App::headless();
+        app.settings.shaping_frees_pictures = on;
+        let png = tiny_skia::Pixmap::new(8, 8)
+            .and_then(|mut p| {
+                p.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+                p.encode_png().ok()
+            })
+            .unwrap_or_default();
+        let pic = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                width_px: 8,
+                height_px: 8,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("picture");
+        let tri = curve(&mut app, polygon(&[(0.0, 0.0), (40.0, 0.0), (20.0, 40.0)]));
+        app.select(vec![tri, pic]);
+        app.shaping(Shaping::Intersect);
+        let made = app.selected_shapes();
+        assert_eq!(made.len(), 1, "{on}");
+        if on {
+            assert!(
+                matches!(made[0].kind, ShapeKind::Bitmap { .. }),
+                "a picture: {:?}",
+                made[0].kind
+            );
+        } else {
+            assert!(matches!(made[0].kind, ShapeKind::ClipFrame { .. }));
+        }
+    }
+}
+
+/// #4207: a star drawn with the Pen as one open line crossing itself, its
+/// areas filled with Area Fill, and everything selected with the line as
+/// the target: the weld is the whole star, one closed object, with no
+/// piece of the line left across it.
+#[test]
+fn weld_of_a_pen_star_with_its_filled_areas_is_the_whole_star() {
+    let mut app = App::headless();
+    let pts: Vec<Point> = (0..5)
+        .map(|i| {
+            let a = std::f64::consts::FRAC_PI_2 + i as f64 * 4.0 * std::f64::consts::PI / 5.0;
+            Point::new(100.0 + 40.0 * a.cos(), 100.0 + 40.0 * a.sin())
+        })
+        .collect();
+    let mut line = BezPath::new();
+    line.move_to(pts[0]);
+    for p in pts.iter().skip(1) {
+        line.line_to(*p);
+    }
+    line.line_to(pts[0]);
+    let star = app
+        .new_shape(ShapeKind::Path {
+            path: line,
+            closed: false,
+        })
+        .expect("star");
+    app.select(vec![star]);
+    let made = app.area_fill_all();
+    assert_eq!(made, 6, "five points and the middle");
+    let pieces = app.selection.clone();
+    let mut all = pieces.clone();
+    all.push(star);
+    app.select(all);
+    app.shaping(Shaping::Weld);
+    assert_eq!(app.selection.len(), 1);
+    let id = app.selection[0];
+    let s = app.doc().find_shape(id).expect("welded").clone();
+    assert!(app.doc().find_shape(star).is_none(), "the line went with the weld");
+    assert!(matches!(s.kind, ShapeKind::Path { closed: true, .. }), "{:?}", s.kind);
+    let p = s.page_path();
+    let starts = p
+        .elements()
+        .iter()
+        .filter(|e| matches!(e, kurbo::PathEl::MoveTo(_)))
+        .count();
+    assert_eq!(starts, 1, "one outline, no lines across");
+    // The star's area: the five points and the middle pentagon.
+    let whole = area_of(&p);
+    assert!(whole > 1500.0 && whole < 2000.0, "{whole}");
+}
+
+/// #4831: Create Boundary of an object with a contour and a block shadow
+/// goes round the contour's steps and the shadow too, not only round the
+/// object itself.
+#[test]
+fn boundary_goes_round_a_contour_and_a_block_shadow() {
+    use tracedraw_core::live::Effect;
+    let build = |app: &mut App| {
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        let contour = Effect::Contour {
+            steps: 1,
+            offset: 5.0,
+            outside: true,
+            to_center: false,
+            both: false,
+            fill_to: Color::WHITE,
+            outline_to: None,
+            fill_end_to: None,
+            color_blend: 0,
+            corners: None,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        };
+        let block = Effect::BlockShadow {
+            offset: tracedraw_core::geometry::Vec2::new(10.0, -10.0),
+            color: Color::BLACK,
+            gap: 0.0,
+            expand: 0.0,
+        };
+        app.run(tracedraw_core::Command::SetEffects {
+            shape: id,
+            effects: vec![contour, block],
+        });
+        vec![id]
+    };
+    let (_, made, _) = run(&build, Shaping::Boundary, &as_built).expect("a boundary");
+    let b = made[0].page_path().bounding_box();
+    // The square is 40 mm; the contour reaches 5 mm round it and the
+    // shadow 10 mm further one way: the boundary takes in both.
+    assert!(b.x0 < -4.0 && b.x1 > 49.0, "{b:?}");
+    assert!(b.y0 < -9.0 && b.y1 > 44.0, "{b:?}");
+}

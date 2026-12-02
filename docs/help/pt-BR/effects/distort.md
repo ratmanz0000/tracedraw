@@ -41,4 +41,4 @@ hora, mesmo quando ele ainda não tem distorção. O zíper desenha uma linha a
 mais que a frequência, e a amplitude, a frequência e o ângulo dele têm alças na
 página para arrastar. O redemoinho gira suavemente até as pontas da forma.
 
-[[menu.object > menu.object.clear_effect]] remove a distorção.
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] remove a distorção.

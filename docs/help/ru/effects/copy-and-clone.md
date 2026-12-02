@@ -6,7 +6,7 @@
 ## Копирование эффекта {#copy}
 
 1. Выделите объекты, которые должны получить эффект.
-2. Выберите [[menu.object > menu.object.copy_effect]] и вид эффекта:
+2. Выберите [[menu.object > menu.object.effect_group > menu.object.copy_effect]] и вид эффекта:
    [[menu.object.copy_shadow_from]], [[menu.object.copy_transparency_from]],
    [[menu.object.copy_envelope_from]], [[menu.object.copy_perspective_from]],
    [[menu.object.copy_distortion_from]], [[menu.object.copy_extrude_from]],
@@ -22,7 +22,7 @@
 
 ## Клонирование эффекта {#clone}
 
-[[menu.object > menu.object.clone_effect]] копирует тень
+[[menu.object > menu.object.effect_group > menu.object.clone_effect]] копирует тень
 ([[menu.object.clone_shadow_from]]) или прозрачность
 ([[menu.object.clone_transparency_from]]) другого объекта и продолжает
 следовать за ним: измените источник, и клоны тоже изменятся, пока вы не

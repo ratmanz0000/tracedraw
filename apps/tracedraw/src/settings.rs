@@ -323,15 +323,41 @@ pub struct Settings {
     /// skipped and listed when the macro ends) instead of stopping with an
     /// error (#4315).
     pub macros_keep_going: bool,
+    /// Last successfully applied GK-42 marker coordinates, stored as X then Y.
+    pub gk42_last_coordinates: Option<[[String; 2]; 3]>,
     /// Edit > Select Similar > Close Look: how far apart colours, outline
     /// widths and opacity may be, 0 to 100 %.
     pub similar_tolerance: u32,
     pub language: String,
+    /// The Palette Generator's gallery of saved palettes (#4564).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_palettes: Vec<crate::palette_gen::SavedPalette>,
     pub recent_files: Vec<PathBuf>,
+    /// Options > General: how many documents the recent list keeps, 1 to
+    /// `RECENT_DOCUMENTS_MAX` (#4608); the Welcome Screen shows them all,
+    /// File > Open Recent the first 10.
+    #[serde(default = "default_recent_documents")]
+    pub recent_documents: usize,
     pub workspace: String,
+    /// Window > Workspace > Simple Interface: the menus and the toolbox
+    /// leave out the specialist commands and tools (#4569, ui/simple.rs).
+    #[serde(default)]
+    pub simple_interface: bool,
+    /// Find Functions: the rows chosen last, newest first (#4574).
+    #[serde(default)]
+    pub search_recent: Vec<String>,
+    /// Find Functions: the rows starred, listed first (#4574).
+    #[serde(default)]
+    pub search_favorites: Vec<String>,
+    /// The Find Functions field at the end of the menu bar (#4574).
+    #[serde(default = "default_true")]
+    pub search_field: bool,
     pub show_welcome_on_start: bool,
     /// Help > Mark New Features, kept across starts and updates (#4325).
     pub mark_new_features: bool,
+    /// Help > Mark TraceDraw-Only Features (#4680).
+    #[serde(default)]
+    pub mark_own_features: bool,
     /// The version of the last start: the first start of a newer one
     /// opens What's New when Mark New Features is on (#4325).
     pub last_run_version: String,
@@ -352,6 +378,16 @@ pub struct Settings {
     /// Ctrl+Arrow distance (micro nudge), mm.
     #[serde(default = "default_micro_nudge")]
     pub micro_nudge_mm: f64,
+    /// How much wider and longer the font list was dragged, points (#4791).
+    pub font_list_grow: [f32; 2],
+    /// The font list shows the selected text in each font instead of the
+    /// family names (#4791).
+    pub font_list_show_text: bool,
+    /// The Objects panel lists a layer collapsed the first time it shows
+    /// it (#4640).
+    pub objects_layers_start_collapsed: bool,
+    /// Nudge distances kept in the list beside the Nudge field, mm (#4797).
+    pub nudge_presets_mm: Vec<f64>,
     pub duplicate_offset_mm: [f64; 2],
     pub default_dpi: f64,
     pub snap: SnapPrefs,
@@ -382,6 +418,9 @@ pub struct Settings {
     /// The folder exported to last: File > Export's dialog opens there
     /// (#1817).
     pub last_export_dir: Option<PathBuf>,
+    /// Quick Export destinations used on this computer, newest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quick_export_folders: Vec<PathBuf>,
     /// Folders bookmarked in the Save Drawing dialog (#1391).
     pub folder_bookmarks: Vec<PathBuf>,
     pub color: ColorPrefs,
@@ -429,10 +468,20 @@ pub struct Settings {
     /// points (#529).
     #[serde(default = "default_outline_units")]
     pub text_units: String,
+    /// Options > Text > Display > Size by capital height (#4419): the
+    /// font size is shown and typed as the height its capital letters
+    /// stand (an H) rather than the em; sizes are still kept in points.
+    #[serde(default)]
+    pub text_size_by_caps: bool,
     /// Grid, ruler and guideline settings new drawings start with
     /// (Document Setup > Save as Default).
     #[serde(default)]
     pub document_defaults: DocumentDefaults,
+    /// Object styles kept for every drawing (#4416): the Object Styles
+    /// panel adds a drawing's style here, offers these to any drawing,
+    /// and each new drawing starts with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_style_library: Vec<tracedraw_core::ObjectStyle>,
     /// Options > Text > Autocorrect.
     #[serde(default)]
     pub autocorrect: crate::autocorrect::AutocorrectPrefs,
@@ -468,6 +517,10 @@ pub struct Settings {
     /// each flyout's first tool).
     #[serde(default)]
     pub toolbox_hidden: Vec<String>,
+    /// Tools left out of their flyout with the toolbox's "+" menu (tool
+    /// ids); a flyout always keeps at least one tool.
+    #[serde(default)]
+    pub toolbox_hidden_tools: Vec<String>,
     /// The bars' menu > Customize > Default Button Size: how large the
     /// buttons of every bar are (Small at first, as in the reference
     /// program; a size already saved stays).
@@ -563,6 +616,10 @@ pub struct Settings {
     /// do not fit (#2902).
     #[serde(default)]
     pub docker_tabs_icons_only: bool,
+    /// Grid settings saved under a name in the Grid panel (#4395), for
+    /// any document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grid_presets: Vec<GridPreset>,
     /// Customization > Appearance > Theme: "light", "medium_light",
     /// "medium_dark" or "dark".
     #[serde(default)]
@@ -589,9 +646,18 @@ pub struct Settings {
     /// Options > General: undo levels.
     #[serde(default = "default_undo_levels")]
     pub undo_levels: usize,
+    /// Options > General: Undo and Redo select the objects the step
+    /// changed (#4658). On by default.
+    #[serde(default = "default_true")]
+    pub undo_selects_changed: bool,
     /// Options > Display.
     #[serde(default = "default_true")]
     pub show_tooltips: bool,
+    /// Options > Display: resting the pointer on a button with a list
+    /// (a toolbox flyout, a drop-down list, a menu button) opens it,
+    /// with no click. Off by default.
+    #[serde(default)]
+    pub hover_opens_lists: bool,
     /// The Font Manager's folders, installed files, Favorites and
     /// collections.
     #[serde(default)]
@@ -615,6 +681,14 @@ pub struct Settings {
     /// drag outline is drawn over the objects too (#3704: hide it).
     #[serde(default = "default_true")]
     pub transform_outline_over_objects: bool,
+    /// Options > Display: a selected clip frame shows the dashed outlines
+    /// of what it holds, past its edge too (#3804). Off hides them.
+    #[serde(default = "default_true")]
+    pub clip_contents_outline: bool,
+    /// Options > Display: a drag near the window's edge scrolls the view
+    /// (#2051). Off keeps the view still (#4479).
+    #[serde(default = "default_true")]
+    pub auto_pan: bool,
     /// Options > Display: Shift, Ctrl, Alt and Delete on the drawing,
     /// where there is a touch screen (#1996).
     #[serde(default = "default_true")]
@@ -629,6 +703,14 @@ pub struct Settings {
     pub selection_bar_mouse: bool,
     #[serde(default = "default_true")]
     pub preview_page_border: bool,
+    /// View > Page: the page border drawn over the drawing instead of
+    /// under it (#4527). Off at first.
+    #[serde(default)]
+    pub page_border_above: bool,
+    /// View > Page: the bleed line drawn over the drawing (#4527). Off at
+    /// first.
+    #[serde(default)]
+    pub bleed_above: bool,
     /// Options > Display > Full-screen preview: the colour round the page
     /// in the full-screen preview (F9), white at first (#3930).
     #[serde(default = "default_preview_background")]
@@ -713,6 +795,20 @@ pub struct Settings {
     /// touches (off by default; Alt does it either way round).
     #[serde(default)]
     pub marquee_touching: bool,
+    /// Options > Tools > Pick: a marquee dragged leftwards takes the
+    /// objects it touches, one dragged rightwards only those wholly
+    /// inside (#4505). Off by default; Alt turns it round.
+    #[serde(default)]
+    pub marquee_by_direction: bool,
+    /// Options > Tools > Shaping: Intersect, Trim and the others on a
+    /// picture make a new picture of the result's shape, the pixels
+    /// outside it cut away or see-through, instead of a clip frame
+    /// holding the picture (#4493). Off by default.
+    #[serde(default)]
+    pub shaping_frees_pictures: bool,
+    /// Window > Panels > Fill Gallery: the fills kept for later (#4508).
+    #[serde(default)]
+    pub fill_gallery: Vec<crate::ui::fill_gallery::GalleryFill>,
     /// Options > Tools > Pick, Ctrl and Shift keys: off (Traditional,
     /// the default) Ctrl constrains and Shift works from the centre; on
     /// (Windows standard) Shift constrains and Ctrl held when a move is
@@ -1087,6 +1183,9 @@ pub struct Settings {
     /// The looks saved in the Effects docker's Presets (#2160).
     #[serde(default)]
     pub style_presets: Vec<crate::style_presets::StylePreset>,
+    /// Reusable vector motifs and placement settings for Fit Objects to Path.
+    #[serde(default, deserialize_with = "crate::sprayer_presets::deserialize_library")]
+    pub sprayer_presets: Vec<crate::sprayer_presets::SprayerPreset>,
     /// The outlines saved in the Outline Pen dialog's Presets (#4090).
     #[serde(default)]
     pub outline_presets: Vec<crate::outline_presets::OutlinePreset>,
@@ -1097,6 +1196,15 @@ pub struct Settings {
     /// seen on the drawing instead of in Before and After panes (#2799).
     #[serde(default)]
     pub fx_settings_only: bool,
+    /// Gaussian Blur's window shows the Before and After panes like the
+    /// other effects: its Values only box unticked (#4484). Off, it opens
+    /// small with its value alone (#4091).
+    #[serde(default)]
+    pub fx_blur_previews: bool,
+    /// Image > Resample's last settings, its next opening starts from
+    /// (#4184); none: the first defaults.
+    #[serde(default)]
+    pub resample_last: Option<ResampleLast>,
     /// A bitmap effect's settings open in the Effects docker beside the
     /// drawing, the effect seen on the drawing, instead of in a dialog
     /// (#4253). Off: the dialog, as before.
@@ -1160,6 +1268,14 @@ pub struct DockerSetup {
     pub floating: Vec<FloatingSetup>,
 }
 
+/// A grid saved under a name in the Grid panel (#4395).
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GridPreset {
+    pub name: String,
+    pub grid: tracedraw_core::document::GridSettings,
+}
+
 /// A docker stacked under the front one of a column: the column ("right",
 /// "left", "inner", "left_inner"), the docker's name key and the upper
 /// docker's share of the height.
@@ -1169,6 +1285,10 @@ pub struct StackSetup {
     pub column: String,
     pub tab: String,
     pub split: f32,
+    /// The name keys of the lower group's tabs in order, `tab` among
+    /// them (#4372); empty when the lower part holds `tab` alone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group: Vec<String>,
 }
 
 /// A floating docker as it was left: its name key, the window's top left
@@ -2196,6 +2316,16 @@ pub struct ToolPrefs {
     pub polygon_points: u32,
     pub star_sharpness: f64,
     pub star_complex: bool,
+    /// The Shape Builder's Keep Originals, Use Guidelines, Use Grid, Use
+    /// Page and Remove Leftovers, as they were left (#4684).
+    pub builder_keep: bool,
+    pub builder_guides: bool,
+    pub builder_grid: bool,
+    pub builder_page: bool,
+    pub builder_leftovers: bool,
+    /// The Shape Builder's Segments only (#4746).
+    #[serde(default)]
+    pub builder_segments: bool,
     pub complex_points: u32,
     pub complex_sharpness: u32,
     pub rect_corners: tracedraw_core::Corners,
@@ -2346,6 +2476,12 @@ impl Default for ToolPrefs {
             polygon_points: 5,
             star_sharpness: 0.5,
             star_complex: false,
+            builder_keep: false,
+            builder_guides: false,
+            builder_grid: false,
+            builder_page: false,
+            builder_leftovers: false,
+            builder_segments: false,
             complex_points: 9,
             complex_sharpness: 2,
             rect_corners: tracedraw_core::Corners::tool_default(),
@@ -2628,6 +2764,14 @@ pub fn default_recent_font_count() -> usize {
     5
 }
 
+/// The documents the recent list keeps, by default (#4608).
+pub fn default_recent_documents() -> usize {
+    10
+}
+
+/// The most documents the recent list can be set to keep (#4608).
+pub const RECENT_DOCUMENTS_MAX: usize = 999;
+
 /// How the page's shadow and border look on the drawing window (#3078):
 /// only on screen, never printed or exported. A colour left unset follows
 /// the theme.
@@ -2690,12 +2834,20 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             macros_keep_going: true,
+            gk42_last_coordinates: None,
             similar_tolerance: 10,
             language: String::new(),
+            saved_palettes: Vec::new(),
             recent_files: Vec::new(),
+            recent_documents: default_recent_documents(),
             workspace: "default".into(),
+            simple_interface: false,
+            search_recent: Vec::new(),
+            search_favorites: Vec::new(),
+            search_field: true,
             show_welcome_on_start: true,
             mark_new_features: false,
+            mark_own_features: false,
             last_run_version: String::new(),
             welcome_tab_closed: false,
             crop_picture_pixels: true,
@@ -2703,6 +2855,10 @@ impl Default for Settings {
             units: "mm".into(),
             nudge_mm: 2.54,
             super_nudge_mm: default_super_nudge(),
+            nudge_presets_mm: Vec::new(),
+            objects_layers_start_collapsed: false,
+            font_list_grow: [0.0, 0.0],
+            font_list_show_text: false,
             micro_nudge_mm: default_micro_nudge(),
             // In place: the next Duplicate repeats what is done to the
             // copy (#1494).
@@ -2717,6 +2873,7 @@ impl Default for Settings {
             last_dir: None,
             pattern_folder: None,
             last_export_dir: None,
+            quick_export_folders: Vec::new(),
             folder_bookmarks: Vec::new(),
             color: ColorPrefs::default(),
             show_outline_flyout: false,
@@ -2732,20 +2889,28 @@ impl Default for Settings {
             page_sizes: Vec::new(),
             outline_units: default_outline_units(),
             text_units: default_outline_units(),
+            text_size_by_caps: false,
             document_defaults: DocumentDefaults::default(),
+            object_style_library: Vec::new(),
             startup: Startup::default(),
             undo_levels: default_undo_levels(),
+            undo_selects_changed: true,
             show_tooltips: true,
+            hover_opens_lists: false,
             font_manager: Default::default(),
             tracecut: Default::default(),
             hide_bbox_curve_tools: false,
             node_tracking: false,
             live_transform_preview: false,
             transform_outline_over_objects: true,
+            clip_contents_outline: true,
+            auto_pan: true,
             touch_keys: true,
             touch_selection_bar: true,
             selection_bar_mouse: false,
             preview_page_border: true,
+            page_border_above: false,
+            bleed_above: false,
             preview_background: default_preview_background(),
             preview_fit_page: false,
             preview_background_custom: false,
@@ -2768,6 +2933,9 @@ impl Default for Settings {
             follow_text_size: true,
             follow_high_contrast: true,
             marquee_touching: false,
+            marquee_by_direction: false,
+            shaping_frees_pictures: false,
+            fill_gallery: Vec::new(),
             pick_windows_keys: false,
             eraser_reduce_nodes: false,
             ellipse_clockwise: false,
@@ -2811,6 +2979,7 @@ impl Default for Settings {
             desktop_custom: false,
             status_info: crate::ui::status::StatusInfo::default(),
             toolbox_hidden: Vec::new(),
+            toolbox_hidden_tools: Vec::new(),
             button_size: ButtonSize::Small,
             fit_page_margin: 0.0,
             fit_page_preview: true,
@@ -2832,6 +3001,7 @@ impl Default for Settings {
             menu_opacity: default_menu_opacity(),
             colored_icons: false,
             docker_tabs_icons_only: false,
+            grid_presets: Vec::new(),
             theme: String::new(),
             bars: crate::ui::bars::BarLayout::default(),
             bar_items: Default::default(),
@@ -2900,9 +3070,12 @@ impl Default for Settings {
             path_tick_mm: default_path_tick(),
             screen_margins: crate::ui::screen_margins::ScreenMargins::default(),
             style_presets: Vec::new(),
+            sprayer_presets: Vec::new(),
             outline_presets: Vec::new(),
             fx_presets: Vec::new(),
             fx_settings_only: false,
+            fx_blur_previews: false,
+            resample_last: None,
             fx_in_panel: false,
             shaping_live: false,
             object_apps: Vec::new(),
@@ -2977,10 +3150,12 @@ impl Settings {
     /// folders and the window's size.
     pub fn reset_keeping_history(&self) -> Settings {
         Settings {
+            saved_palettes: self.saved_palettes.clone(),
             recent_files: self.recent_files.clone(),
             last_dir: self.last_dir.clone(),
             pattern_folder: self.pattern_folder.clone(),
             last_export_dir: self.last_export_dir.clone(),
+            quick_export_folders: self.quick_export_folders.clone(),
             folder_bookmarks: self.folder_bookmarks.clone(),
             window_maximized: self.window_maximized,
             window_size: self.window_size,
@@ -3007,6 +3182,8 @@ impl Settings {
     ///    (#3829).
     pub fn upgrade(mut self) -> Settings {
         self.autocorrect.upgrade();
+        self.quick_export_folders
+            .truncate(crate::quick_export::RECENT_FOLDER_LIMIT);
         if self.upgrades < 1 {
             self.treat_all_filled = true;
         }
@@ -3171,15 +3348,62 @@ impl Settings {
         }
     }
 
-    /// Move or insert `path` at the front of the recent list (max 10).
+    /// Move or insert `path` at the front of the recent list, as long as
+    /// Options > General sets (10 by default, #4608).
     pub fn touch_recent(&mut self, path: &std::path::Path) {
         // Browser uploads and downloads have no path to reopen.
         if crate::files::WEB {
             return;
         }
-        self.recent_files.retain(|p| p != path);
+        self.recent_files.retain(|p| !same_document(p, path));
         self.recent_files.insert(0, path.to_path_buf());
-        self.recent_files.truncate(10);
+        self.recent_files.truncate(self.recent_documents_kept());
+    }
+
+    /// How many documents the recent list keeps (#4608).
+    pub fn recent_documents_kept(&self) -> usize {
+        self.recent_documents.clamp(1, RECENT_DOCUMENTS_MAX)
+    }
+}
+
+/// Whether two paths name the same document: the system's file manager
+/// and the open dialog can spell one file differently (letter case, a
+/// `\\?\` prefix, `/` for `\`, `.` or `..` steps), which listed it twice
+/// in the recent documents (#4408).
+pub fn same_document(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b || path_key(a, cfg!(windows)) == path_key(b, cfg!(windows)) {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
+}
+
+/// `path` spelled one way: `\\?\` dropped, `\` as `/`, `.` and `..`
+/// steps resolved, and on Windows (`fold`) in lower case.
+fn path_key(path: &std::path::Path, fold: bool) -> String {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    });
+    let s = if fold { s.replace('\\', "/") } else { s };
+    let mut parts: Vec<&str> = Vec::new();
+    let absolute = s.starts_with('/');
+    for part in s.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let joined = format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"));
+    if fold {
+        joined.to_lowercase()
+    } else {
+        joined
     }
 }
 
@@ -3323,6 +3547,32 @@ fn default_focus_visibility() -> u8 {
 
 #[cfg(test)]
 mod tests {
+    /// The same drawing opened from the file manager and from File >
+    /// Open, spelled differently, is listed once (#4408).
+    #[test]
+    fn a_document_opened_two_ways_is_listed_once() {
+        use std::path::Path;
+        let key = |p: &str| super::path_key(Path::new(p), true);
+        assert_eq!(key(r"C:\Users\Ann\Logo.tdraw"), key(r"c:\users\ann\logo.tdraw"));
+        assert_eq!(key(r"\\?\C:\Users\Ann\Logo.tdraw"), key("C:/Users/Ann/Logo.tdraw"));
+        assert_eq!(key(r"C:\Users\Ann\.\x\..\Logo.tdraw"), key(r"C:\Users\Ann\Logo.tdraw"));
+        assert_ne!(key(r"C:\Users\Ann\Logo.tdraw"), key(r"C:\Users\Ann\Logo2.tdraw"));
+        // Elsewhere letter case tells files apart.
+        let plain = |p: &str| super::path_key(Path::new(p), false);
+        assert_ne!(plain("/home/ann/Logo.tdraw"), plain("/home/ann/logo.tdraw"));
+        assert_eq!(plain("/home/ann/./Logo.tdraw"), plain("/home/ann/Logo.tdraw"));
+        let dir = std::env::temp_dir().join(format!("td-recent-4408-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("a.tdraw");
+        let _ = std::fs::write(&file, b"x");
+        let mut s = super::Settings::default();
+        s.recent_files.clear();
+        s.touch_recent(&file);
+        s.touch_recent(&dir.join(".").join("a.tdraw"));
+        assert_eq!(s.recent_files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Stored defaults from an earlier version (RGB black text, and any
     /// other field of their time) give a CMYK drawing CMYK black text and
     /// an RGB drawing RGB black text; a colour of the user's own stays.
@@ -3826,6 +4076,21 @@ mod tests {
         s.touch_recent(std::path::Path::new("/f11.tdraw"));
         assert_eq!(s.recent_files.len(), 10);
         assert_eq!(s.recent_files[0], PathBuf::from("/f11.tdraw"));
+    }
+
+    /// Options > General sets how many documents the recent list keeps
+    /// (#4608); a settings file without it keeps 10.
+    #[test]
+    fn recent_list_keeps_as_many_as_set() {
+        let mut s = Settings::default();
+        s.recent_documents = 100;
+        for i in 0..120 {
+            s.touch_recent(std::path::Path::new(&format!("/f{i}.tdraw")));
+        }
+        assert_eq!(s.recent_files.len(), 100);
+        assert_eq!(s.recent_files[0], PathBuf::from("/f119.tdraw"));
+        let old: Settings = serde_json::from_str("{}").expect("settings");
+        assert_eq!(old.recent_documents, 10);
     }
 
     /// A settings file of an older version keeps its language, whatever
@@ -4376,4 +4641,18 @@ mod context_menu_preference_tests {
         assert!(prefs.is_default());
         assert_eq!(serde_json::to_string(&prefs).expect("preferences"), "{}");
     }
+}
+
+/// Image > Resample's settings kept for its next opening (#4184): the
+/// method and the file format by their place in their lists, the JPEG
+/// quality, the target size, whether the aspect is kept, and the paper
+/// last fitted to (mm), if any.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResampleLast {
+    pub method: u8,
+    pub format: u8,
+    pub quality: u8,
+    pub target_kb: f64,
+    pub keep_aspect: bool,
+    pub paper: Option<(f64, f64)>,
 }

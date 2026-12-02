@@ -1,7 +1,7 @@
 # Convertir objetos en mapas de bits
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (también
-[[menu.object > menu.object.convert_to_bitmap]]) convierte los objetos
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) convierte los objetos
 seleccionados en un único mapa de bits. Úselo para aplanar ilustraciones
 complejas o para preparar objetos para efectos de mapa de bits. Es un solo
 paso de deshacer.

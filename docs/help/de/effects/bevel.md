@@ -32,7 +32,7 @@ wird; öffnen Sie es mit [[menu.effects > menu.effects.bevel]].
 4. Klicken Sie auf [[docker.apply]].
 
 Um eine Abschrägung von einem anderen Objekt zu kopieren, verwenden Sie
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] entfernt sie. Das Andockfenster für
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] entfernt sie. Das Andockfenster für
 Extrusionen hat ebenfalls eine Abschrägung für die Vorderseite; siehe
 [Extrusionen](extrude.md#settings).

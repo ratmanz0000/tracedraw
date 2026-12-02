@@ -870,6 +870,12 @@ impl Engine {
         self.undo.last().map(|e| e.label)
     }
 
+    /// The label of step `id`, while it is in effect (Edit > Repeat names
+    /// what it repeats).
+    pub fn step_label(&self, id: u64) -> Option<&'static str> {
+        self.undo.iter().find(|e| e.id == id).map(|e| e.label)
+    }
+
     pub fn redo_label(&self) -> Option<&'static str> {
         self.redo
             .last()

@@ -21,6 +21,10 @@ pub struct PinsState {
     pub outlines: Vec<BezPath>,
     pub view: Rect,
     pub drag: Option<usize>,
+    /// How the parts between the pins give (#4804).
+    pub how: pins::Stiffness,
+    /// The mesh over the selection is drawn bent with it (#4804).
+    pub mesh: bool,
 }
 
 impl Default for PinsState {
@@ -31,6 +35,8 @@ impl Default for PinsState {
             outlines: Vec::new(),
             view: Rect::new(0.0, 0.0, 100.0, 100.0),
             drag: None,
+            how: pins::Stiffness::Rigid,
+            mesh: true,
         }
     }
 }
@@ -73,13 +79,20 @@ impl App {
             let mut c = s
                 .converted_to_curves(&symbols, &mut next_id)
                 .unwrap_or_else(|| s.clone());
-            if !pins::bend_shape(&mut c, Affine::IDENTITY, &st.pins, st.reach) {
+            if !pins::bend_shape_as(&mut c, Affine::IDENTITY, &st.pins, st.reach, st.how) {
                 continue;
             }
             cmds.push(Command::SetShapeKind {
                 shape: s.id,
                 kind: c.kind,
             });
+            // A bent picture lies on the page now (#4804).
+            if c.transform != s.transform && s.transform.determinant().abs() > 1e-12 {
+                cmds.push(Command::TransformShapes {
+                    shapes: vec![s.id],
+                    transform: c.transform * s.transform.inverse(),
+                });
+            }
             if c.effects != s.effects || c.parked_effects != s.parked_effects {
                 cmds.push(Command::SetEffectStack {
                     shape: s.id,
@@ -98,6 +111,28 @@ impl App {
         self.raster.borrow_mut().invalidate();
         true
     }
+}
+
+/// The cells on each side of the mesh drawn over the selection.
+const MESH_CELLS: usize = 12;
+
+/// The lines of a grid of `n` × `n` cells over `b`.
+fn mesh_lines(b: Rect, n: usize) -> Vec<BezPath> {
+    let mut out = Vec::with_capacity(2 * (n + 1));
+    for i in 0..=n {
+        let f = i as f64 / n as f64;
+        let x = b.x0 + f * b.width();
+        let y = b.y0 + f * b.height();
+        let mut v = BezPath::new();
+        v.move_to((x, b.y0));
+        v.line_to((x, b.y1));
+        out.push(v);
+        let mut h = BezPath::new();
+        h.move_to((b.x0, y));
+        h.line_to((b.x1, y));
+        out.push(h);
+    }
+    out
 }
 
 /// The preview: the outlines as they were (light) and bent (dark), the
@@ -155,10 +190,28 @@ fn preview(ui: &mut Ui, st: &mut PinsState) {
         flush(&mut pts);
     };
     let bent = !st.pins.is_empty();
+    // The mesh the pins pull: a grid over the selection, bent with it.
+    if st.mesh {
+        if let Some(b) = st
+            .outlines
+            .iter()
+            .map(tracedraw_core::geometry::Shape::bounding_box)
+            .reduce(|a, b| a.union(b))
+        {
+            for line in mesh_lines(b, MESH_CELLS) {
+                let line = if bent {
+                    pins::bend_path_as(&line, Affine::IDENTITY, &st.pins, st.reach, st.how)
+                } else {
+                    line
+                };
+                draw(&line, Color32::from_rgba_unmultiplied(0x20, 0x90, 0xD0, 0x70), 0.8);
+            }
+        }
+    }
     for o in &st.outlines {
         draw(o, Color32::from_gray(if bent { 0xC8 } else { 0x40 }), 1.0);
         if bent {
-            let b = pins::bend_path(o, Affine::IDENTITY, &st.pins, st.reach);
+            let b = pins::bend_path_as(o, Affine::IDENTITY, &st.pins, st.reach, st.how);
             draw(&b, Color32::from_rgb(0x20, 0x50, 0xA0), 1.5);
         }
     }
@@ -177,7 +230,7 @@ fn preview(ui: &mut Ui, st: &mut PinsState) {
             let at = from(pos);
             let reach = st.reach;
             st.pins.push(Pin {
-                from: pins::unbend_point(&st.pins, at, reach),
+                from: pins::unbend_point_as(&st.pins, at, reach, st.how),
                 to: at,
             });
         }
@@ -209,6 +262,23 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PinsState, close: &mut bool
                 .color(crate::theme::Tokens::text_dim()),
         );
         preview(ui, st);
+        ui.horizontal(|ui| {
+            ui.label(tr("pins.mode"));
+            crate::ui::keynav::ComboBox::from_id_salt("pins_mode")
+                .selected_text(tr(st.how.key()))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for h in pins::Stiffness::ALL {
+                        if ui.selectable_label(st.how == h, tr(h.key())).clicked() {
+                            st.how = h;
+                        }
+                    }
+                })
+                .response
+                .rich_tip(crate::ui::tips::keyed("pins.mode"));
+            ui.checkbox(&mut st.mesh, tr("pins.show_mesh"))
+                .rich_tip(crate::ui::tips::keyed("pins.show_mesh"));
+        });
         ui.horizontal(|ui| {
             ui.label(tr("pins.reach"));
             ui.add(egui::Slider::new(&mut st.reach, 1.0..=3.0).step_by(0.1))

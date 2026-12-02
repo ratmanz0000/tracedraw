@@ -70,7 +70,7 @@ barra un pulsante che avete tolto.
 [[bars.palette]] e le barre degli strumenti [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] e [[menu.window.toolbar_transform]].
 [[options.reset]] rimette a posto le barre. Sotto [[options.other]]:
-[[bars.lock]] e [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] e [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

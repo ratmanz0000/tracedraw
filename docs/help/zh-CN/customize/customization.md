@@ -35,7 +35,7 @@
 
 ![自定义选项的命令栏页面](../../img/customize-customization-command-bars.png)
 
-[[options.command_bars_hint]] [[menu.window.toolbar_menu_bar]]、[[menu.window.toolbar_standard]]、[[menu.window.toolbar_property_bar]]、[[menu.window.toolbar_toolbox]]、[[menu.window.toolbar_status_bar]]、[[bars.palette]]，以及 [[menu.window.toolbar_text]]、[[menu.window.toolbar_zoom]] 和 [[menu.window.toolbar_transform]] 工具栏。[[options.reset]] 恢复各栏。在 [[options.other]] 下：[[bars.lock]] 和 [[options.show_outline_flyout]]。
+[[options.command_bars_hint]] [[menu.window.toolbar_menu_bar]]、[[menu.window.toolbar_standard]]、[[menu.window.toolbar_property_bar]]、[[menu.window.toolbar_toolbox]]、[[menu.window.toolbar_status_bar]]、[[bars.palette]]，以及 [[menu.window.toolbar_text]]、[[menu.window.toolbar_zoom]] 和 [[menu.window.toolbar_transform]] 工具栏。[[options.reset]] 恢复各栏。在 [[options.other]] 下：[[bars.lock]]、[[bars.property_wrap]]、[[bars.property_icons]] 和 [[options.show_outline_flyout]]。
 
 [[options.toolbar_drag_hint]]
 

@@ -187,6 +187,19 @@ impl App {
     /// The pointer is over the Color Styles docker with objects selected:
     /// a move let go now makes colour styles of their colours instead of
     /// moving them (#2625).
+    /// The layer of the Objects docker row under the pointer, while
+    /// objects are dragged from the drawing (#4838).
+    pub fn objects_layer_drop_target(&self) -> Option<tracedraw_core::LayerId> {
+        if self.selection.is_empty() || !self.has_document() {
+            return None;
+        }
+        let p = self.pointer_screen?;
+        self.objects_layer_rows
+            .iter()
+            .find(|(_, r)| r.contains(p))
+            .map(|(l, _)| *l)
+    }
+
     pub fn color_styles_drop_target(&self) -> bool {
         !self.selection.is_empty()
             && self.has_document()
@@ -732,6 +745,51 @@ mod tests {
         );
         assert_eq!(app.add_color_styles(&[Color::rgb8(1, 2, 3)], false), 1);
         assert_eq!(app.doc().color_styles.last().expect("style").harmony, None);
+    }
+
+    /// #4838: objects dragged from the drawing and let go on a layer row
+    /// of the Objects docker go to that layer, where they were on the
+    /// page, in one undo step.
+    #[test]
+    fn objects_dropped_on_a_layer_row_go_to_that_layer() {
+        let (mut app, _) = app_with_picture();
+        let a = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a");
+        let from = app.active_layer().expect("layer");
+        app.run(tracedraw_core::Command::AddLayer {
+            page: app.page,
+            name: "Other".into(),
+        });
+        let to = app
+            .doc()
+            .page(app.page)
+            .unwrap()
+            .layers
+            .iter()
+            .map(|l| l.id)
+            .find(|l| *l != from)
+            .expect("another layer");
+        app.select(vec![a]);
+        let before = app.doc().find_shape(a).unwrap().transform;
+        app.objects_layer_rows = vec![(
+            to,
+            egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(200.0, 22.0)),
+        )];
+        moving(&mut app, egui::pos2(100.0, 100.0));
+        assert_eq!(app.objects_layer_drop_target(), None);
+        moving(&mut app, egui::pos2(1100.0, 110.0));
+        assert_eq!(app.objects_layer_drop_target(), Some(to));
+        app.end_drag();
+        let (layer, s) = app.doc().shape(a).expect("still there");
+        assert_eq!(layer.id, to, "on the layer it was let go on");
+        assert_eq!(s.transform, before, "where it was on the page");
+        app.undo();
+        assert_eq!(app.doc().shape(a).unwrap().0.id, from, "one undo step");
     }
 
     /// A picture let go on the Color Styles docker offers its colours as

@@ -25,8 +25,6 @@ stelt in hoe het programma werkt. Kies een pagina in de lijst links.
   [[options.node_tracking]] (uit: als dit aan staat, kan het gereedschap
   [[tool.pick]] de knooppunten van een geselecteerde curve slepen).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (in het begin) of
-  [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (in het begin),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] of

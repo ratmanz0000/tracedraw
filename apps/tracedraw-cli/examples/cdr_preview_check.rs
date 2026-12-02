@@ -90,6 +90,7 @@ fn main() {
             anti_alias: true,
             draft: false,
             focus: None,
+            paper: false,
         },
     ) else {
         std::process::exit(1);
@@ -152,6 +153,7 @@ fn visible_area(
             anti_alias: false,
             draft: true,
             focus: None,
+            paper: false,
         },
     )?;
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);

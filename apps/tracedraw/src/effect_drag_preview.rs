@@ -2,13 +2,17 @@
 //! picture is drawn again on its own thread and can take a while with a
 //! soft shadow or many contour steps: until it comes, the object is drawn
 //! alone at a low resolution over the page, with its effect as it stands,
-//! so the effect follows the pointer at once (D#4226).
+//! so the effect follows the pointer at once (D#4226). The picture is of
+//! the page as it is now in all the part the drag has passed over, on the
+//! paper's colour, so it covers the object and its effect where the
+//! page's picture still has them: a semi-transparent shadow drawn over
+//! its old self looked darker, and an old one stayed beside it (#4829).
 
 use crate::app::{App, Drag};
 use egui::{Color32, Painter, Pos2, Rect as ERect, TextureHandle};
 use tracedraw_core::document::{Document, Shape};
 use tracedraw_core::geometry::Rect;
-use tracedraw_core::{ShapeId, Size};
+use tracedraw_core::{PageId, ShapeId};
 
 /// The longest side of the low-resolution picture, in pixels.
 const PREVIEW_PX: f64 = 480.0;
@@ -19,6 +23,9 @@ pub struct EffectPreview {
     key: (u64, ShapeId, u64),
     texture: TextureHandle,
     area: Rect,
+    /// The part of the page the object and its effect covered since the
+    /// drag began, the old places included.
+    covered: Rect,
 }
 
 impl App {
@@ -45,22 +52,14 @@ pub fn drawn_area(doc: &Document, shape: &Shape) -> Rect {
     }
 }
 
-/// `shape` (on the page) drawn alone over `area` at `zoom` pixels per mm:
-/// premultiplied RGBA and its size.
-pub fn render_alone(doc: &Document, shape: &Shape, area: Rect, zoom: f64) -> Option<(Vec<u8>, u32, u32)> {
+/// Page `page` of `doc`, all its objects, drawn over `area` at `zoom`
+/// pixels per mm: premultiplied RGBA and its size (clear where nothing
+/// is drawn).
+pub fn render_area(doc: &Document, page: PageId, area: Rect, zoom: f64) -> Option<(Vec<u8>, u32, u32)> {
     let w = (area.width() * zoom).ceil().clamp(1.0, 4096.0) as u32;
     let h = (area.height() * zoom).ceil().clamp(1.0, 4096.0) as u32;
-    let size = doc.pages.first().map(|p| p.size).unwrap_or(Size::new(210.0, 297.0));
-    let mut tmp = Document::new("effect preview", size);
-    tmp.inks = doc.inks.clone();
-    tmp.fonts = doc.fonts.clone();
-    tmp.symbols = doc.symbols.clone();
-    tmp.metadata.fill_open_curves = doc.metadata.fill_open_curves;
-    let page = tmp.pages.first()?.id;
-    let layer = tmp.pages.first()?.layers.first()?.id;
-    tmp.layer_mut(layer).ok()?.shapes.push(shape.clone());
     let pm = tracedraw_render::render_page(
-        &tmp,
+        doc,
         page,
         &tracedraw_render::RenderOptions {
             width: w,
@@ -101,14 +100,18 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
     }
     let pad = longest * 0.02;
     area = area.inflate(pad, pad);
+    let mut cached = app.effect_preview.borrow_mut();
+    // Where the object was before, the page's picture may still have it.
+    if let Some(c) = cached.as_ref().filter(|c| c.key.1 == id) {
+        area = area.union(c.covered);
+    }
     let longest = area.width().max(area.height());
     let ppp = f64::from(painter.ctx().pixels_per_point());
     let screen_zoom = f64::from(app.view.zoom) * ppp;
     let zoom = screen_zoom.min(PREVIEW_PX / longest).max(1e-3);
     let key = (revision, id, zoom.to_bits());
-    let mut cached = app.effect_preview.borrow_mut();
-    if cached.as_ref().is_none_or(|c| c.key != key) {
-        let Some((rgba, w, h)) = render_alone(app.doc(), &shape, area, zoom) else {
+    if cached.as_ref().is_none_or(|c| c.key != key || c.area != area) {
+        let Some((rgba, w, h)) = render_area(app.doc(), app.page, area, zoom) else {
             return;
         };
         let image = egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
@@ -121,13 +124,18 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
                 .ctx()
                 .load_texture("effect_drag_preview", image, egui::TextureOptions::LINEAR),
         };
-        *cached = Some(EffectPreview { key, texture, area });
+        *cached = Some(EffectPreview { key, texture, area, covered: area });
     }
     let Some(c) = cached.as_ref() else {
         return;
     };
     let at = app.view.rect_to_screen(c.area);
     let full = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    // The paper under it, over what the page's picture has there.
+    let paper = c.area.intersect(app.page_rect());
+    if paper.width() > 0.0 && paper.height() > 0.0 {
+        painter.rect_filled(app.view.rect_to_screen(paper), 0.0, crate::theme::Tokens::PAGE);
+    }
     painter.image(c.texture.id(), at, full, Color32::WHITE);
 }
 
@@ -165,7 +173,7 @@ mod tests {
         let area = drawn_area(app.doc(), &shape);
         assert!(area.width() > 25.0, "the shadow widens it: {area:?}");
         let zoom = 4.0;
-        let (rgba, w, h) = render_alone(app.doc(), &shape, area, zoom).expect("a picture");
+        let (rgba, w, h) = render_area(app.doc(), app.page, area, zoom).expect("a picture");
         let painted = rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(painted > 0, "{w}x{h}");
         let dark = rgba
@@ -175,5 +183,67 @@ mod tests {
         assert!(dark > 20, "the shadow is drawn: {dark}");
         app.drag = Drag::None;
         assert_eq!(app.effect_drag_shape(), None);
+    }
+
+    /// The picture during a shadow drag is of the page as it is, every
+    /// object in the part drawn: painted on the paper over the page's
+    /// older picture, a 50% black shadow stays 50% (it read 75%, painted
+    /// over its old self) and an object under the shadow still shows
+    /// (#4829).
+    #[test]
+    fn the_drag_picture_holds_the_whole_page_with_the_shadow_painted_once() {
+        let mut app = App::headless();
+        let under = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(60.0, 0.0, 70.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a square under the shadow");
+        app.run(tracedraw_core::Command::SetFill {
+            shapes: vec![under],
+            fill: Fill::Solid(Color::rgb8(0, 0, 255)),
+        });
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 30.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a square");
+        app.run(tracedraw_core::Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::Solid(Color::rgb8(255, 0, 0)),
+        });
+        app.select(vec![id]);
+        app.tool = Tool::DropShadow;
+        let start = Point::new(20.0, 20.0);
+        app.drag = Drag::Shadow { shape: id, start };
+        app.drag_new_shadow(id, start, start + Vec2::new(15.0, -15.0), true);
+        let mut shape = app.doc().shape_on_page(id).expect("the square");
+        let mut sh = shape.shadow.expect("a shadow");
+        sh.opacity = 0.5;
+        sh.blur = 0.0;
+        sh.color = Color::rgb8(0, 0, 0);
+        shape.shadow = Some(sh);
+        app.run(tracedraw_core::Command::SetShadow { shapes: vec![id], shadow: Some(sh) });
+        let area = Rect::new(0.0, -10.0, 80.0, 40.0);
+        let zoom = 2.0;
+        let (rgba, w, _) = render_area(app.doc(), app.page, area, zoom).expect("a picture");
+        let at = |x: f64, y: f64| {
+            let px = ((x - area.x0) * zoom) as usize;
+            let py = ((area.y1 - y) * zoom) as usize;
+            let i = (py * w as usize + px) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let blue = at(65.0, 5.0);
+        assert!(blue[2] > 200 && blue[3] > 200, "the other object is in it: {blue:?}");
+        // The shadow beside the square: half black once.
+        let s = shape.shadow_box();
+        let o = sh.bounds(s);
+        let p = at(o.x1 - 2.0, o.y0 + 2.0);
+        let a = i32::from(p[3]);
+        assert!((a - 128).abs() < 20 && p[0] < 10, "50% black: {p:?}");
+        app.drag = Drag::None;
     }
 }

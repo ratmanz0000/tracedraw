@@ -68,7 +68,9 @@ a click gives the command that one, in the menus and on the toolbars;
 [[bars.palette]], and the [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] and [[menu.window.toolbar_transform]] toolbars.
 [[options.reset]] puts the bars back. Under [[options.other]]:
-[[bars.lock]] and [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] (a property bar longer than the
+window goes on to a second and a third row; off, it slides on one row)
+and [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

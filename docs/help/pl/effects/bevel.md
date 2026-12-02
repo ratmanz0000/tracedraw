@@ -32,6 +32,6 @@ dynamiczny, ustawiany w panelu [[docker.bevel]]; otwórz go poleceniem
 4. Kliknij [[docker.apply]].
 
 Aby skopiować fazowanie z innego obiektu, użyj
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] usuwa je. Panel wytłaczania ma też
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] usuwa je. Panel wytłaczania ma też
 fazowanie przedniej ściany; zobacz [Wytłaczanie](extrude.md#settings).

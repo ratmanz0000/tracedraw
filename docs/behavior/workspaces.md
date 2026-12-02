@@ -6,6 +6,59 @@ interface's look. Window > Workspace picks a built-in one (Standard, Minimal,
 Compact, Drawing, Publishing, Touch); the user's own setup can be
 kept in a file and brought back.
 
+## Standard, Minimal and Compact
+
+Standard shows every bar, the panels and the rulers. Minimal keeps the
+bars and hides the panels and the rulers, for the biggest drawing
+window. Compact keeps the panels and hides the standard toolbar and the
+rulers; the property bar, the toolbox and the status bar stay (#4572,
+`app::tests::every_workspace_looks_different`). Each can be changed
+afterwards from Window > Toolbars and Window > Panels.
+
+## Short menus
+
+The long menus keep rarely used rows one step in, so each fits the
+window; no command is removed, and shortcuts, the command search and
+custom toolbars find them as before (#4565,
+`ui::menus::tests::long_menus_group_their_rows_into_submenus`):
+
+- File > Export holds Export, Export with Options, Export Presets, Send
+  To and Export as PDF.
+- View > View Quality holds Wireframe, Normal, Smooth Edges, Pixels and
+  the switch between wireframe and smooth edges.
+- Object > Effects holds Copy Effect, Clone Effect and Clear Effect;
+  Object > Transparency the three transparency commands; Object >
+  Convert what the selection can be turned into (curves, an ellipse, a
+  bitmap, its outline as an object, guidelines); Object > Fill and
+  Outline the outline offset, the thicker and thinner steps, Edit Fill
+  and Outline Pen; Object > Overprint the three overprint switches.
+- Text > Lists holds Bullets, Add or Remove Bullets and the list
+  levels; Text > Baseline holds Straighten Text and the two baseline
+  alignments; Text > Hyphenation holds Use Hyphenation and Custom
+  Optional Hyphens.
+- Effects > Bitmap Effects holds the seventeen groups of bitmap effects;
+  the effect panels stay on the menu itself.
+
+## Simple interface
+
+Window > Workspace > Simple Interface (also on the Welcome Screen, beside
+the workspaces; off at first, kept in `settings.simple_interface`) shows
+the everyday commands and tools only (#4569). The menu bar leaves out
+the rows listed in `ui::simple::HIDDEN_MENU_ROWS`: GitHub, Print Merge
+and Preflight in File; Paste Special and Step and Repeat in Edit; the
+separations and the pixel and baseline grids in View; Symmetry, Symbol,
+Weave, the knockout groups and the live combining in Object; and other
+specialist rows in every menu (the overprint switches, pixel snapping of
+outlines and the guideline conversions of Object; the mosaic, scatter
+and frame panels of Effects). The toolbox leaves out the tools in
+`ui::simple::HIDDEN_TOOLS`, such as the smear, twirl, mesh fill and
+3-point tools; a flyout keeps its other tools. Nothing is removed:
+shortcuts, the command search, toolbars and scripts still run every
+command, and turning the switch off brings every row and tool back. It
+works with any workspace
+(`ui::simple::tests::the_simple_interface_leaves_out_rows_and_tools`,
+`ui::simple::tests::the_simple_lists_name_real_rows_and_tools`).
+
 ## Touch
 
 For touch screens: the interface (bars, buttons, panels, menus and text)

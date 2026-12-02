@@ -1,7 +1,7 @@
 # Преобразование объектов в растровые изображения
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (также
-[[menu.object > menu.object.convert_to_bitmap]]) превращает выделенные объекты
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) превращает выделенные объекты
 в одно растровое изображение. Используйте это, чтобы сделать плоским сложный
 рисунок или подготовить объекты к растровым эффектам. Это один шаг отмены.
 

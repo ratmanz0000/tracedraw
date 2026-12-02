@@ -65,7 +65,7 @@ a Lupa: tlačítko odebrané z panelu odtud přetáhněte zpět.
 [[bars.palette]] a panely nástrojů [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] a [[menu.window.toolbar_transform]].
 [[options.reset]] vrátí lišty na místo. V části [[options.other]]:
-[[bars.lock]] a [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] a [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

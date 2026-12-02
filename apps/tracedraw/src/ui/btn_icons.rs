@@ -50,6 +50,7 @@ pub enum B {
     Wand,
     Picture,
     Folder,
+    FolderOutline,
     FolderPlus,
     Chat,
     Plug,
@@ -166,7 +167,23 @@ pub fn source(key: &str) -> Option<Src> {
 
 fn exact(key: &str) -> Option<Src> {
     Some(match key {
+        "sprayer.replace" => Src::B(B::Swap),
+        "menu.tools.replace_color" => Src::B(B::Swap),
+        "menu.tools.convert_colors" => Src::B(B::Palette),
+        "sprayer.use_selected" => Src::B(B::Check),
+        "sprayer.close_library" => Src::B(B::Cross),
         "guides.lock" => Src::Pic(Pic::Lock(true)),
+        "docker.mockup_use_selected" | "docker.mockup_area_from_selection" | "docker.mockup_src_object" => {
+            Src::Glyph(Glyph::SelectAll)
+        }
+        "docker.mockup_open_picture" | "docker.mockup_src_product" => Src::B(B::Picture),
+        "docker.mockup_src_file" => Src::B(B::Folder),
+        "docker.mockup_area_add" => Src::B(B::Plus),
+        "docker.mockup_area_remove" | "docker.mockup_template_delete" => Src::B(B::Minus),
+        "docker.mockup_area_reset" => Src::B(B::Reset),
+        "docker.mockup_template_save" => Src::Action(Action::Save),
+        "docker.mockup_template_import" => Src::Action(Action::Import),
+        "docker.mockup_template_export" => Src::Action(Action::Export),
         "guides.unlock" => Src::Pic(Pic::Lock(false)),
         "pixel.cancel" => Src::B(B::Cross),
         "harmony.analogous" => Src::B(B::Harmony(1)),
@@ -175,6 +192,11 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.triadic" => Src::B(B::Harmony(4)),
         "harmony.tetradic" => Src::B(B::Harmony(5)),
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
+        "palgen.generate" => Src::B(B::Dice),
+        "path_pattern.unlink" => Src::B(B::Plug),
+        "palgen.to_document" | "palgen.as_styles" => Src::B(B::Palette),
+        "palgen.add_palette" => Src::B(B::PaletteAdd),
+        "palgen.lock" => Src::Pic(Pic::Lock(true)),
         "pixel.sel.shadows" => Src::B(B::Tone(0)),
         "pixel.sel.midtones" => Src::B(B::Tone(1)),
         "pixel.sel.highlights" => Src::B(B::Tone(2)),
@@ -190,7 +212,9 @@ fn exact(key: &str) -> Option<Src> {
         "merge.view_all" => Src::B(B::Eye),
         "preflight.show_settings" => Src::Action(Action::Options),
         "table.edit_in_spreadsheet" => Src::B(B::Data),
+        "table.templates" => Src::Glyph(Glyph::TableNew),
         "export_docker.export" => Src::Action(Action::Export),
+        "quick_export.export" => Src::Action(Action::Export),
         "dimension.options" => Src::Action(Action::Options),
         "docker.use_sampled" => Src::Tool(Tool::ColorEyedropper),
         "docker.cancel_symbol_edit" => Src::B(B::Cross),
@@ -201,8 +225,12 @@ fn exact(key: &str) -> Option<Src> {
         "benchmark.test_with_card" | "benchmark.test_without_card" => Src::B(B::Gauge),
         "shapegen.create" | "shapegen.make_pattern" => Src::Tool(Tool::ShapeGenerator),
         "shapegen.slice_apply" => Src::B(B::Split),
+        "math.mode_graph" => Src::Tool(Tool::GraphPaper),
+        "math.mode_figure" => Src::Tool(Tool::Polygon),
         "shapegen.wrap" => Src::Pic(Pic::Combine),
         "docker.apply" => Src::B(B::Check),
+        "docker.style_keep_for_all" => Src::B(B::Star),
+        "docker.style_add_all" | "docker.style_add_to_drawing" => Src::B(B::Plus),
         "hint.drop_ask_import" => Src::Action(Action::Import),
         "hint.drop_ask_open" => Src::Action(Action::Open),
         "dialog.table_shapes_file" => Src::B(B::Csv),
@@ -268,8 +296,8 @@ fn exact(key: &str) -> Option<Src> {
         "connector.rounded" => Src::Tool(Tool::RoundedConnector),
         // The fill kinds.
         "docker.fill_none" => Src::Fill(0),
-        "docker.fill_uniform" => Src::Fill(1),
-        "docker.fill_fountain" => Src::Fill(2),
+        "docker.fill_uniform" | "transparency.mode_uniform" => Src::Fill(1),
+        "docker.fill_fountain" | "transparency.mode_gradient" => Src::Fill(2),
         "docker.fill_pattern" => Src::Fill(3),
         "docker.fill_texture" => Src::Fill(4),
         "docker.fill_mesh" => Src::Fill(5),
@@ -295,7 +323,10 @@ fn exact(key: &str) -> Option<Src> {
         "knife.split" => Src::B(B::Split),
         "knife.gap" => Src::B(B::Gap),
         "toolbar.sample_screen" => Src::B(B::Screen),
-        "toolbar.select_color" | "toolbar.apply_color" => Src::Tool(Tool::ColorEyedropper),
+        "toolbar.select_color" | "toolbar.apply_color" | "context.builder_eyedropper" => {
+            Src::Tool(Tool::ColorEyedropper)
+        }
+        "context.builder_own_colors" => Src::B(B::Reset),
         "toolbar.select_attrs" | "toolbar.apply_attrs" => Src::Tool(Tool::AttributesEyedropper),
         "toolbar.attr_properties" | "docker.layer_properties" => {
             Src::Glyph(Glyph::Properties)
@@ -375,10 +406,13 @@ fn exact(key: &str) -> Option<Src> {
         "docker.iso_reset" => Src::B(B::Reset),
         "docker.font_axes_reset" => Src::Glyph(Glyph::FontManager),
         "docker.select_layer_objects" => Src::Glyph(Glyph::SelectAll),
-        "docker.delete_layer" => Src::B(B::Layer),
+        "docker.delete_layer"
+        | "docker.collapse_layers"
+        | "docker.expand_layers"
+        | "docker.layers_start_collapsed" => Src::B(B::Layer),
         "docker.layer_to_master" | "docker.master_to_page" | "docker.move_to_page" => Src::B(B::MoveTo),
         "docker.go_to_page" => Src::Glyph(Glyph::PageGoto),
-        "docker.show_on" => Src::B(B::Eye),
+        "docker.show_on" | "command_search.hide_field" => Src::B(B::Eye),
         "docker.add_field" | "merge.insert_field" | "merge.update_field"
         | "merge.configure" => Src::B(B::Field),
         "merge.add_column" => Src::B(B::ColumnAdd),
@@ -404,7 +438,12 @@ fn exact(key: &str) -> Option<Src> {
         "guides.move_to" => Src::B(B::MoveTo),
         "guides.modify" => Src::B(B::Pencil),
         "guides.duplicate" => Src::Glyph(Glyph::Duplicate),
-        "guides.clear" => Src::B(B::Clear),
+        "guides.clear" | "docker.data_clear_all" => Src::B(B::Clear),
+        "docker.data_format" => Src::B(B::Field),
+        "fill_gallery.add" => Src::B(B::Plus),
+        "qr.logo_pick" => Src::B(B::Picture),
+        "qr.logo_remove" => Src::B(B::Clear),
+        "fill_gallery.remove" => Src::B(B::Minus),
         "grid_cut.object_size" | "tracecut.tray_take_size" | "sizes.copy" => {
             Src::Pic(Pic::SizeBox)
         }
@@ -441,6 +480,8 @@ fn exact(key: &str) -> Option<Src> {
             Src::Glyph(Glyph::FontManager)
         }
         "font_manager.uninstall" => Src::B(B::Uninstall),
+        "font_manager.install_user" => Src::B(B::Install),
+        "font_manager.install_all_users" => Src::B(B::Screen),
         "font_manager.add_folder" => Src::B(B::FolderPlus),
         "font_manager.remove_folder" => Src::B(B::Folder),
         "font_manager.new_collection" | "font_manager.add_to_collection" => Src::B(B::Bookmark),
@@ -459,6 +500,13 @@ fn exact(key: &str) -> Option<Src> {
         "pixel.sel.smooth" | "dialog.smooth" => Src::B(B::Smooth),
         "pixel.sel.feather" => Src::B(B::Feather),
         "pixel.sel.border" => Src::B(B::Border),
+        "pixel.sel.expand" => Src::B(B::Grow),
+        "pixel.sel.contract" => Src::B(B::Minus),
+        "pixel.sel.stroke" => Src::Tool(Tool::OutlinePen),
+        "pixel.sel.modify" => Src::B(B::Border),
+        "pixel.text.to_pixels" => Src::Tool(Tool::Text),
+        "pixel.opt.clone_layer" => Src::B(B::Plus),
+        "pixel.opt.clone_source" => Src::Pic(Pic::MirrorH),
         "pixel.sel.fill" => Src::Tool(Tool::InteractiveFill),
         "pixel.sel.save" => Src::Action(Action::Save),
         "pixel.sel.quick_mask" => Src::B(B::Mask),
@@ -487,6 +535,7 @@ fn exact(key: &str) -> Option<Src> {
         }
         "tpl.more" => Src::Action(Action::Template),
         "welcome.remove_recent" => Src::B(B::Minus),
+        "dialog.remove_all_tabs" => Src::B(B::Clear),
         "dialog.rename_entry" => Src::B(B::Rename),
         // AI, scripts, macros.
         "ai.refresh_models" | "aiui.test" => Src::B(B::Refresh),
@@ -500,6 +549,7 @@ fn exact(key: &str) -> Option<Src> {
         "convert.check" | "qr.validate" | "flow.choose" => Src::B(B::Check),
         "convert.convert_again" => Src::B(B::Refresh),
         "macros.unload" => Src::B(B::Upload),
+        "macros.delete" => Src::Action(Action::Delete),
         // Time tracking.
         "tracker.new_task" | "tracker.tasks" => Src::B(B::List),
         "tracker.make_active" => Src::B(B::Play),
@@ -511,6 +561,8 @@ fn exact(key: &str) -> Option<Src> {
         "tracecut.laser_frame" => Src::B(B::Border),
         "tracecut.laser_test" => Src::B(B::Cells),
         "tracecut.laser_dxf" => Src::Action(Action::Export),
+        "print.up_most" => Src::B(B::Cells),
+        "border_grommet.banner" => Src::B(B::Wand),
         "menu.tools.tracecut" => Src::Glyph(Glyph::TraceCut),
         // Merge.
         "merge.place_inside" => Src::Glyph(Glyph::ClipInside),
@@ -523,6 +575,8 @@ fn exact(key: &str) -> Option<Src> {
         "options.dynamic_add_angle" => Src::B(B::Plus),
         "options.page_look_reset" => Src::B(B::Reset),
         "options.open_folder" => Src::B(B::Folder),
+        "quick_export.browse" => Src::B(B::FolderOutline),
+        "quick_export.open_folder" => Src::Action(Action::Open),
         "options.clear_folder" => Src::B(B::Clear),
         "options.choose_bitmap" => Src::B(B::Picture),
         "options.command_icon_choose" => Src::B(B::Picture),
@@ -531,6 +585,9 @@ fn exact(key: &str) -> Option<Src> {
         "options.workspace_export" => Src::Action(Action::Export),
         "options.save_as_default" => Src::Glyph(Glyph::SaveDefaults),
         "color_mgmt.load_profiles" => Src::Glyph(Glyph::ColorManagement),
+        // The red property bar grip's note (#4657).
+        "bars.property_one_row" => Src::B(B::Minus),
+        "bars.property_keep_rows" => Src::B(B::List),
         "bars.customize_options" | "writing.options" | "table.options" => {
             Src::Action(Action::Options)
         }
@@ -563,7 +620,23 @@ fn exact(key: &str) -> Option<Src> {
         "menu.object.add_common_shape" => Src::Tool(Tool::CommonShapes),
         "menu.text.straighten_text" => Src::Pic(Pic::StraightenText),
         "menu.layout.switch_orientation" => Src::Glyph(Glyph::PageOrientation),
-        "menu.layout.duplicate_page" => Src::Glyph(Glyph::PageDuplicate),
+        "menu.layout.duplicate_page" | "pages.master_duplicate" => Src::Glyph(Glyph::PageDuplicate),
+        "pages.master_new" => Src::B(B::PagePlus),
+        "menu.layout.select_pages" => Src::B(B::Target),
+        "menu.layout.select_all_pages" => Src::B(B::Page),
+        "pages.batch_clear" => Src::B(B::SelectNone),
+        "pages.batch_rotate_left" => Src::B(B::CounterClockwise),
+        "pages.batch_rotate_right" | "pages.batch_rotate" => Src::B(B::Clockwise),
+        "pages.batch_rotate_half" => Src::B(B::Refresh),
+        "pages.batch_flip_h" => Src::B(B::Swap),
+        "pages.batch_flip_v" => Src::B(B::FlipArc),
+        "pages.batch_delete" => Src::Glyph(Glyph::PageDelete),
+        "pages.batch_scale_apply" => Src::B(B::Grow),
+        "pages.batch_size_apply" => Src::Glyph(Glyph::PageSize),
+        "pages.master_delete" => Src::Glyph(Glyph::PageDelete),
+        "pages.master_edit" => Src::B(B::Pencil),
+        "pages.master_apply_current" => Src::B(B::Page),
+        "pages.master_apply" => Src::B(B::Check),
         "menu.layout.delete_page" => Src::Glyph(Glyph::PageDelete),
         "menu.file.print_preview" => Src::Glyph(Glyph::PrintPreview),
         _ => return Option::None,
@@ -769,8 +842,37 @@ impl Ib {
     }
 }
 
+thread_local! {
+    /// The property bar is being drawn with its buttons' pictures only
+    /// (#4567).
+    static ICONS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the buttons drawn now show their picture without their name.
+pub fn icons_only() -> bool {
+    ICONS_ONLY.with(|c| c.get())
+}
+
+/// Draw `add` with the buttons that have a picture showing it alone,
+/// their name in the tip, when `on` (Window > Toolbars > Property Bar
+/// Icons Only, #4567).
+pub fn with_icons_only<R>(on: bool, add: impl FnOnce() -> R) -> R {
+    let before = ICONS_ONLY.with(|c| c.replace(on));
+    let r = add();
+    ICONS_ONLY.with(|c| c.set(before));
+    r
+}
+
+/// Whether a button with `key` drops its name: in an icons-only bar, a
+/// button that has a picture to show instead.
+fn picture_alone(key: &str) -> bool {
+    icons_only() && has(key)
+}
+
 fn b_atoms(key: &str, side: f32, text: egui::WidgetText) -> egui::Atoms<'static> {
-    if has(key) {
+    if picture_alone(key) {
+        egui::Atoms::new(Atom::custom(icon_id(key), Vec2::splat(side)))
+    } else if has(key) {
         egui::Atoms::new((Atom::custom(icon_id(key), Vec2::splat(side)), text))
     } else {
         egui::Atoms::new(text)
@@ -780,6 +882,8 @@ fn b_atoms(key: &str, side: f32, text: egui::WidgetText) -> egui::Atoms<'static>
 impl Widget for Ib {
     fn ui(self, ui: &mut Ui) -> Response {
         let side = icon_side(ui) - if self.small { 2.0 } else { 0.0 };
+        let alone = picture_alone(&self.key);
+        let name = alone.then(|| self.text.text().to_string());
         let atoms = b_atoms(&self.key, side, self.text);
         let mut b = if self.selectable {
             egui::Button::selectable(self.selected, atoms)
@@ -799,7 +903,11 @@ impl Widget for Ib {
         if let Some(r) = out.rect(icon_id(&self.key)) {
             paint(ui, r, &self.key, out.response.enabled());
         }
-        out.response
+        match name {
+            // The name the button no longer shows, under the pointer.
+            Some(name) if !name.is_empty() => out.response.on_hover_text(name),
+            _ => out.response,
+        }
     }
 }
 
@@ -851,11 +959,15 @@ impl IconUi for Ui {
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
         let side = icon_side(self);
+        let alone = picture_alone(key);
         let atoms = b_atoms(key, side, tr(key).into());
         let (response, inner) = if egui::containers::menu::is_in_menu(self) {
             egui::containers::menu::SubMenuButton::new(atoms).ui(self, add)
         } else {
-            egui::containers::menu::MenuButton::new(atoms).ui(self, add)
+            let (response, inner) = egui::containers::menu::MenuButton::new(atoms).ui(self, add);
+            // Options > Display > Open lists on hover.
+            crate::ui::hover_open::button_list(&response);
+            (response, inner)
         };
         if has(key) {
             // The picture sits first, after the button's padding.
@@ -869,6 +981,11 @@ impl IconUi for Ui {
             );
             paint(self, r, key, response.enabled());
         }
+        let response = if alone {
+            response.on_hover_text(tr(key))
+        } else {
+            response
+        };
         egui::InnerResponse::new(inner.map(|i| i.inner), response)
     }
 }
@@ -1197,6 +1314,7 @@ pub fn draw_b(painter: &Painter, r: Rect, b: B, color: Color32) {
             circle(11.0, 5.5, 1.5, accent(GOLD), Stroke::NONE);
         }
         Folder => folder(accent(Color32::from_rgb(0xF2, 0xC9, 0x4C))),
+        FolderOutline => folder(Color32::TRANSPARENT),
         FolderPlus => {
             folder(accent(Color32::from_rgb(0xF2, 0xC9, 0x4C)));
             plus(11.0, 9.5, 2.5, accent(GREEN));

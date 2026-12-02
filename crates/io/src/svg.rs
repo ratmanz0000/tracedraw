@@ -2079,7 +2079,8 @@ pub(crate) mod tests {
             .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
             .filter_map(|t| t.parse::<f64>().ok())
             .collect();
-        assert!(nums.len() >= 8 && nums.len() % 2 == 0, "{d}");
+        // A plain triangle: three corners (#4175).
+        assert!(nums.len() >= 6 && nums.len() % 2 == 0, "{d}");
         let xs: Vec<f64> = nums.iter().step_by(2).copied().collect();
         let ys: Vec<f64> = nums.iter().skip(1).step_by(2).copied().collect();
         let (x0, x1) = xs

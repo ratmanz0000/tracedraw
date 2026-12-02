@@ -186,6 +186,8 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fs_op(op: &str, a: &str, b: &str, c: &str) -> Result<String, Fail> {
     use std::path::Path;
+    let (a, b) = (crate::scripting::macro_path(a), crate::scripting::macro_path(b));
+    let (a, b) = (a.as_str(), b.as_str());
     let pa = Path::new(a);
     match op {
         "cwd" => Ok(documents()),

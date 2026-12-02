@@ -518,7 +518,20 @@ pub fn options_dialog(app: &mut App, ctx: &Context, close: &mut bool) {
                 body.min + egui::vec2(14.0 + list_width + 12.0, top),
                 egui::vec2(content_width - list_width - 12.0, page_height),
             );
-            page_list(app, ui, list, set);
+            // A search over every setting of every page sits above the
+            // page list; while it holds text the list shows what it found
+            // (#4565).
+            let search = egui::Rect::from_min_size(list.min, egui::vec2(list_width, SEARCH_H));
+            let list = egui::Rect::from_min_max(
+                list.min + egui::vec2(0.0, SEARCH_H + 5.0),
+                list.max,
+            );
+            let query = search_field(ui, search);
+            if query.is_empty() {
+                page_list(app, ui, list, set);
+            } else {
+                search_results(app, ui, list, &query);
+            }
             ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
                 chrome::panel()
                     .inner_margin(egui::Margin {
@@ -695,6 +708,129 @@ pub(crate) fn tab_rect_id(set: OptionsSet) -> egui::Id {
 }
 
 /// The page list: one row per page, the current one highlighted.
+/// The height of the search field above the page list.
+const SEARCH_H: f32 = 24.0;
+
+fn search_text_id() -> egui::Id {
+    egui::Id::new("options_search_text")
+}
+
+fn search_index_id() -> egui::Id {
+    egui::Id::new("options_search_index")
+}
+
+/// The search field above the page list; returns what is typed, trimmed
+/// and in small letters.
+fn search_field(ui: &mut Ui, rect: egui::Rect) -> String {
+    let mut text: String = ui
+        .ctx()
+        .data(|d| d.get_temp(search_text_id()))
+        .unwrap_or_default();
+    let resp = ui
+        .put(
+            rect,
+            egui::TextEdit::singleline(&mut text).hint_text(tr("options.search_settings")),
+        )
+        .rich_tip(crate::ui::tips::keyed("options.search_settings"));
+    #[cfg(test)]
+    remember_dialog_control(ui, "search", &resp);
+    let _ = resp;
+    let query = text.trim().to_lowercase();
+    ui.ctx().data_mut(|d| {
+        if query.is_empty() {
+            // The index is made again the next time, in the language
+            // and with the pages of then.
+            d.remove::<std::sync::Arc<Vec<SettingEntry>>>(search_index_id());
+        }
+        d.insert_temp(search_text_id(), text);
+    });
+    query
+}
+
+/// The settings whose label has `query` in it, in the place of the page
+/// list: a click opens the setting's page with the setting framed.
+fn search_results(app: &mut App, ui: &mut Ui, rect: egui::Rect, query: &str) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, crate::theme::Tokens::field());
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, crate::theme::Tokens::border()),
+        egui::StrokeKind::Inside,
+    );
+    let cached: Option<std::sync::Arc<Vec<SettingEntry>>> =
+        ui.ctx().data(|d| d.get_temp(search_index_id()));
+    let index = match cached {
+        Some(i) => i,
+        None => {
+            let ctx = ui.ctx().clone();
+            let i = std::sync::Arc::new(settings_index(app, &ctx));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(search_index_id(), i.clone()));
+            i
+        }
+    };
+    let found: Vec<&SettingEntry> = index
+        .iter()
+        .filter(|e| tr(&e.key).to_lowercase().contains(query))
+        .collect();
+    let inner = rect.shrink(5.0);
+    let mut picked: Option<SettingEntry> = None;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        if found.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("options.search_none"))
+                    .color(Tokens::text_dim())
+                    .size(12.0),
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("options_search_results")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (i, e) in found.iter().enumerate() {
+                    let label = tr(&e.key);
+                    let label = label.trim().trim_end_matches(':').to_string();
+                    let place = setting_place(e.page);
+                    let (row, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Sense::click(),
+                    );
+                    let resp = resp.rich_tip_with(|| format!("{label}\n{place}"));
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(row, 0.0, crate::theme::Tokens::hovered_row());
+                    }
+                    let galley = ui.painter().layout_no_wrap(
+                        label.clone(),
+                        egui::FontId::proportional(13.0),
+                        Tokens::text(),
+                    );
+                    ui.painter().with_clip_rect(row).galley(
+                        egui::pos2(row.left() + 5.0, row.center().y - galley.size().y / 2.0),
+                        galley,
+                        Tokens::text(),
+                    );
+                    #[cfg(test)]
+                    if i == 0 {
+                        remember_dialog_control(ui, "search_first", &resp);
+                    }
+                    let _ = i;
+                    if resp.clicked() {
+                        picked = Some((*e).clone());
+                    }
+                }
+            });
+    });
+    if let Some(e) = picked {
+        open_at_setting(app, e.page, e.tab, &e.key);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(search_text_id(), String::new()));
+    }
+}
+
 fn page_list(app: &mut App, ui: &mut Ui, rect: egui::Rect, set: OptionsSet) {
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, crate::theme::Tokens::field());
@@ -1163,6 +1299,15 @@ fn general_page(app: &mut App, ui: &mut Ui) {
                 });
             });
         }
+        // How many documents the recent list keeps (#4608).
+        ui.horizontal(|ui| {
+            ui.label(tr("options.recent_documents"));
+            ui.add(
+                crate::ui::field::NumField::new(&mut app.settings.recent_documents)
+                    .range(1..=crate::settings::RECENT_DOCUMENTS_MAX),
+            )
+            .rich_tip_always(crate::ui::tips::keyed("options.recent_documents"));
+        });
         ui.checkbox(&mut app.settings.tracecut.show, tr("options.show_tracecut"))
             .rich_tip(crate::ui::tips::keyed("options.show_tracecut"));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1208,6 +1353,14 @@ fn general_page(app: &mut App, ui: &mut Ui) {
             ));
             ui.end_row();
         });
+        ui.checkbox(
+            &mut app.settings.undo_selects_changed,
+            tr("options.undo_selects_changed"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.undo_selects_changed",
+            "options.undo_selects_changed_tip",
+        ));
     });
 }
 
@@ -1313,6 +1466,14 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                 "options.show_tooltips_tip",
             ));
         ui.checkbox(
+            &mut app.settings.hover_opens_lists,
+            tr("options.hover_opens_lists"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.hover_opens_lists",
+            "options.hover_opens_lists_tip",
+        ));
+        ui.checkbox(
             &mut app.settings.hide_bbox_curve_tools,
             tr("options.hide_bbox_curve_tools"),
         )
@@ -1345,6 +1506,19 @@ fn display_page(app: &mut App, ui: &mut Ui) {
                 "options.transform_outline_over_objects_tip",
             ));
         });
+        ui.checkbox(
+            &mut app.settings.clip_contents_outline,
+            tr("options.clip_contents_outline"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.clip_contents_outline",
+            "options.clip_contents_outline_tip",
+        ));
+        ui.checkbox(&mut app.settings.auto_pan, tr("options.auto_pan"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.auto_pan",
+                "options.auto_pan_tip",
+            ));
         ui.checkbox(&mut app.settings.touch_keys, tr("options.touch_keys"))
             .rich_tip(crate::ui::tips::pair(
                 "options.touch_keys",
@@ -1425,30 +1599,8 @@ fn display_page(app: &mut App, ui: &mut Ui) {
     });
     ui.separator();
     grid("display_wheel").show(ui, |ui| {
-        row_label(ui, &tr("options.wheel_default_action"));
-        let mut zoom = app.settings.wheel_zooms;
-        let tip = crate::ui::tips::pair(
-            "options.wheel_default_action",
-            "options.wheel_default_action_tip",
-        );
-        crate::ui::tips::tip_over(ui, tip, |ui| {
-            combo(
-                ui,
-                "wheel",
-                &mut zoom,
-                &[true, false],
-                |v| {
-                    tr(if v {
-                        "options.wheel_zoom"
-                    } else {
-                        "options.wheel_scroll"
-                    })
-                },
-                120.0,
-            );
-        });
-        app.settings.wheel_zooms = zoom;
-        ui.end_row();
+        // The wheel's action is set once, in Tools > Zoom/Pan, with the
+        // options that depend on it.
         row_label(ui, &tr("options.open_view"));
         let mut view = app.settings.open_view;
         let tip = crate::ui::tips::pair("options.open_view", "options.open_view_tip");
@@ -1935,6 +2087,15 @@ fn clip_frame_page(app: &mut App, ui: &mut Ui) {
             "options.empty_frame_lines",
             "options.empty_frame_lines_tip",
         ));
+    // Shaping a picture makes a new picture, not a clip frame (#4493).
+    ui.checkbox(
+        &mut app.settings.shaping_frees_pictures,
+        tr("options.shaping_frees_pictures"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.shaping_frees_pictures",
+        "options.shaping_frees_pictures_tip",
+    ));
 }
 
 fn snapping_page(app: &mut App, ui: &mut Ui) {
@@ -2548,6 +2709,17 @@ fn text_display_tab(app: &mut App, ui: &mut Ui) {
                     }
                 });
         });
+        ui.end_row();
+        // Font sizes as the height of the capitals, for sign work (#4419).
+        row_label(ui, "");
+        ui.checkbox(
+            &mut app.settings.text_size_by_caps,
+            tr("options.text_size_by_caps"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.text_size_by_caps",
+            "options.text_size_by_caps_tip",
+        ));
         ui.end_row();
         row_label(ui, &tr("options.default_font"));
         crate::ui::tips::tip_over(
@@ -4621,26 +4793,44 @@ fn capture_keys(app: &mut App, ui: &mut Ui) {
         return;
     };
     let pressed = ui.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } if !crate::shortcuts::is_modifier(*key) => {
-                // Ctrl is missing from C, X and V's own key event (their
-                // copy/cut/paste translation strips it): `i.modifiers`,
-                // kept from the separate `ModifiersChanged` event their
-                // own Ctrl key-down still sends, has it.
-                let mods = if matches!(key, egui::Key::C | egui::Key::X | egui::Key::V) {
-                    i.modifiers
-                } else {
-                    *modifiers
-                };
-                Some((*key, mods))
-            }
-            _ => None,
-        })
+        i.events
+            .iter()
+            .find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !crate::shortcuts::is_modifier(*key) => {
+                    // Ctrl is missing from C, X and V's own key event (their
+                    // copy/cut/paste translation strips it): `i.modifiers`,
+                    // kept from the separate `ModifiersChanged` event their
+                    // own Ctrl key-down still sends, has it.
+                    let mods = if matches!(key, egui::Key::C | egui::Key::X | egui::Key::V) {
+                        i.modifiers
+                    } else {
+                        *modifiers
+                    };
+                    Some((*key, mods))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                // With Ctrl (and often Shift) held, Windows' copy/cut/paste
+                // translation can drop C, X and V's own press and deliver
+                // only its release (`ctrl_v_pastes_when_only_its_release_comes_through`
+                // in interaction.rs has the same shape for Paste): take
+                // that release as the capture, with the modifiers really
+                // held, not whatever is left on the release event.
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key: key @ (egui::Key::C | egui::Key::X | egui::Key::V),
+                        pressed: false,
+                        ..
+                    } => Some((*key, i.modifiers)),
+                    _ => None,
+                })
+            })
     });
     let Some((key, mods)) = pressed else {
         return;
@@ -4724,6 +4914,30 @@ fn command_bars_page(app: &mut App, ui: &mut Ui) {
             crate::ui::chrome::section(ui, &tr("options.other"));
             ui.checkbox(&mut app.settings.bars.locked, tr("bars.lock"))
                 .rich_tip(crate::ui::tips::pair("bars.lock", "bars.lock_tip"));
+            let mut wrap = !app.settings.bars.property_scroll;
+            if ui
+                .checkbox(&mut wrap, tr("bars.property_wrap"))
+                .rich_tip(crate::ui::tips::pair(
+                    "bars.property_wrap",
+                    "bars.property_wrap_tip",
+                ))
+                .changed()
+            {
+                app.settings.bars.property_scroll = !wrap;
+            }
+            ui.checkbox(&mut app.settings.bars.property_icons, tr("bars.property_icons"))
+                .rich_tip(crate::ui::tips::pair(
+                    "bars.property_icons",
+                    "bars.property_icons_tip",
+                ));
+            ui.checkbox(
+                &mut app.settings.search_field,
+                tr("command_search.show_field"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "command_search.show_field",
+                "command_search.field_tip",
+            ));
             ui.checkbox(
                 &mut app.settings.show_outline_flyout,
                 tr("options.show_outline_flyout"),
@@ -4892,6 +5106,15 @@ fn pick_page(app: &mut App, ui: &mut Ui) {
         tr("options.marquee_touching"),
     )
     .rich_tip(tr("options.marquee_touching_tip"));
+    // Leftwards takes what it touches, rightwards what is inside (#4505).
+    ui.checkbox(
+        &mut app.settings.marquee_by_direction,
+        tr("options.marquee_by_direction"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.marquee_by_direction",
+        "options.marquee_by_direction_tip",
+    ));
     ui.add_space(6.0);
     ui.label(tr("options.ctrl_shift_keys"));
     ui.indent("pick_keys", |ui| {
@@ -6584,6 +6807,17 @@ fn bleed_page(app: &mut App, ui: &mut Ui) {
             "options.show_bleed",
             "options.show_bleed_tip",
         ));
+    // Over the drawing instead of under it (#4527).
+    ui.checkbox(&mut app.settings.bleed_above, tr("menu.view.bleed_above"))
+        .rich_tip(crate::ui::tips::pair(
+            "menu.view.bleed_above",
+            "options.lines_above_tip",
+        ));
+    ui.checkbox(&mut app.settings.page_border_above, tr("menu.view.page_border_above"))
+        .rich_tip(crate::ui::tips::pair(
+            "menu.view.page_border_above",
+            "options.lines_above_tip",
+        ));
 }
 
 #[cfg(test)]
@@ -8033,6 +8267,38 @@ mod tests {
         }
     }
 
+    /// With Ctrl (and Shift) held, Windows' copy/cut/paste translation can
+    /// drop C, X and V's own press and deliver only its release: that
+    /// release still captures Ctrl+Shift+V, with the modifiers really
+    /// held, not a bare V.
+    #[test]
+    fn a_shortcut_with_c_x_or_v_is_captured_from_its_release_when_the_press_never_comes() {
+        use crate::ui::dialogs::Dialog;
+        use egui::{Event, Key, Modifiers};
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.dialog = Dialog::Options;
+        app.options_page = OptionsPage::Commands;
+        frame(&ctx, &mut app, vec![]);
+        app.shortcut_editor.capture = Some("menu.file.export".into());
+        let mods = Modifiers::COMMAND | Modifiers::SHIFT;
+        let v_up = Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: mods,
+        };
+        frame(&ctx, &mut app, vec![Event::ModifiersChanged(mods), v_up]);
+        let export_keys =
+            crate::shortcuts::keys_for(&app.settings.shortcuts, "menu.file.export", None);
+        assert!(
+            export_keys.contains(&"Ctrl+Shift+V".to_string()),
+            "{export_keys:?}"
+        );
+    }
+
     /// A tool takes a second key without losing its first; either picks
     /// it, and each is deleted on its own (#822).
     #[test]
@@ -8062,5 +8328,74 @@ mod tests {
             current_keys(&app, &rect).is_empty(),
             "the built-in stays deleted"
         );
+    }
+
+    /// The search above the page list: text in it lists the settings of
+    /// every page with that text in their name, and a click on one opens
+    /// its page with the setting framed. The mouse wheel's action is one
+    /// setting, on one page (#4565).
+    #[test]
+    fn the_search_lists_settings_of_every_page() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.options_page = OptionsPage::General;
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut close = false;
+                options_dialog(app, ui.ctx(), &mut close);
+            });
+            out.textures_delta.clear();
+        };
+        let control = |key: &str| -> Option<(egui::Rect, egui::Rect)> {
+            ctx.data(|d| d.get_temp(egui::Id::new(("options_dialog_test_control", key))))
+        };
+        frame(&mut app, vec![]);
+        assert!(control("search").is_some(), "the search field is drawn");
+        assert!(control("search_first").is_none(), "nothing found before typing");
+        let wheel = tr("options.wheel_action").to_lowercase();
+        ctx.data_mut(|d| d.insert_temp(search_text_id(), wheel.clone()));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let (row, _) = control("search_first").expect("a setting found");
+        let index = settings_index(&mut app, &ctx);
+        let found: Vec<_> = index
+            .iter()
+            .filter(|e| tr(&e.key).to_lowercase().contains(&wheel))
+            .collect();
+        assert_eq!(found.len(), 1, "one wheel action setting: {found:?}");
+        assert_eq!(found[0].page, OptionsPage::ZoomPan);
+        // A click on the row opens the setting's page and empties the field.
+        let at = row.center();
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+        );
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(app.options_page, OptionsPage::ZoomPan);
+        assert!(app.options_highlight.is_some());
+        let left: String = ctx.data(|d| d.get_temp(search_text_id())).unwrap_or_default();
+        assert!(left.is_empty(), "the field is emptied: {left:?}");
     }
 }

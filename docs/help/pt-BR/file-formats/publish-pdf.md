@@ -1,6 +1,6 @@
 # Publicar em PDF
 
-[[menu.file > menu.file.publish_to_pdf]] (também na barra de ferramentas padrão)
+[[menu.file > menu.file.export_group > menu.file.publish_to_pdf]] (também na barra de ferramentas padrão)
 grava um arquivo PDF com controle total do que vai dentro: quais páginas, qual
 padrão PDF, como as imagens são comprimidas, informações do documento,
 marcadores, marcas de impressão e proteção por senha. As guias são

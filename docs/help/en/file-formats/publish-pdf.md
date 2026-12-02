@@ -1,6 +1,6 @@
 # Publishing to PDF
 
-[[menu.file > menu.file.publish_to_pdf]] (also on the standard toolbar) writes
+[[menu.file > menu.file.export_group > menu.file.publish_to_pdf]] (also on the standard toolbar) writes
 a PDF file with full control of what goes in: which pages, which PDF standard,
 how pictures are compressed, document information, bookmarks, printers' marks
 and password protection. The tabs are [[publish.tab_general]],

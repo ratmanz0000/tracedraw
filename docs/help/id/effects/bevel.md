@@ -30,6 +30,6 @@ panel [[docker.bevel]]; buka dengan [[menu.effects > menu.effects.bevel]].
 4. Klik [[docker.apply]].
 
 Untuk menyalin bevel dari objek lain, gunakan
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] menghapusnya. Panel ekstrusi juga
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] menghapusnya. Panel ekstrusi juga
 memiliki bevel untuk sisi depan; lihat [Ekstrusi](extrude.md#settings).

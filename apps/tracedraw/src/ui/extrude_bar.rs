@@ -358,7 +358,7 @@ pub fn extrude_bar(app: &mut App, ui: &mut Ui) {
     sep(ui);
     extrude_actions(app, ui);
     sep(ui);
-    dim(ui, tr("extrude.hint"));
+    crate::ui::propbar::bar_hint(ui, tr("extrude.hint"));
 }
 
 /// Each selected extrusion's handle: a line from the object's middle to

@@ -70,7 +70,7 @@ de balk.
 [[bars.palette]], en de werkbalken [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] en [[menu.window.toolbar_transform]].
 [[options.reset]] zet de balken terug. Onder [[options.other]]:
-[[bars.lock]] en [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] en [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

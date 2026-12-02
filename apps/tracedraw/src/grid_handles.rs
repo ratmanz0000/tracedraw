@@ -30,6 +30,8 @@ pub enum GridHandle {
     GapY,
     /// How many columns and rows.
     Count,
+    /// The shift of every other row (brick layouts, #4624).
+    Shift,
 }
 
 /// The cell of a Grid kept for the drawing's revision it was found at.
@@ -68,6 +70,15 @@ pub fn handles(e: &Effect, cell: Rect, zoom: f64) -> Vec<(GridHandle, Point)> {
         GridHandle::Count,
         Point::new(cell.x1 + o.x + k, cell.y0 + o.y - k),
     ));
+    if rows > 1 {
+        // On the left edge of the second row's first cell: it moves the
+        // row sideways.
+        let o = live::grid_offset(e, cell, 0, 1);
+        out.push((
+            GridHandle::Shift,
+            Point::new(cell.x0 + o.x, cell.center().y + o.y),
+        ));
+    }
     out
 }
 
@@ -80,6 +91,8 @@ pub fn dragged(start: &Effect, cell: Rect, h: GridHandle, d: Vec2, snap: f64) ->
         rows,
         gap_x,
         gap_y,
+        shift_x,
+        more,
         ..
     } = &mut e
     else {
@@ -90,6 +103,16 @@ pub fn dragged(start: &Effect, cell: Rect, h: GridHandle, d: Vec2, snap: f64) ->
     match h {
         GridHandle::GapX => *gap_x = near_none(*gap_x + d.x).max(-cell.width() * 0.99),
         GridHandle::GapY => *gap_y = near_none(*gap_y - d.y).max(-cell.height() * 0.99),
+        GridHandle::Shift => {
+            if more.shift_relative {
+                if cell.width() > 1e-9 {
+                    let pct = *shift_x + d.x / cell.width() * 100.0;
+                    *shift_x = if (pct / 100.0 * cell.width()).abs() <= snap { 0.0 } else { pct.clamp(-100.0, 100.0) };
+                }
+            } else {
+                *shift_x = near_none(*shift_x + d.x);
+            }
+        }
         GridHandle::Count => {
             let (c0, r0) = live::grid_size(start);
             let step_x = cell.width() + *gap_x;
@@ -127,6 +150,16 @@ impl App {
         let cell = live::grid_cell(&s)?;
         *self.grid_cell.borrow_mut() = Some((rev, id, cell));
         Some((id, cell, e))
+    }
+
+    /// The cell size (mm) of the first selected object's Grid, for the
+    /// panel turning its shift from mm to percent and back (#4624).
+    pub fn grid_cell_size_hint(&self) -> (f64, f64) {
+        self.selection
+            .first()
+            .and_then(|id| self.doc().shape_on_page(*id))
+            .and_then(|s| live::grid_cell(&s))
+            .map_or((0.0, 0.0), |r| (r.width(), r.height()))
     }
 
     /// The handles of the grid being shown (page space).
@@ -228,6 +261,7 @@ mod tests {
             gap_y: gap,
             shift_x: 0.0,
             shift_y: 0.0,
+            more: Default::default(),
         }
     }
 
@@ -242,6 +276,7 @@ mod tests {
         assert_eq!(hs[0], (GridHandle::GapX, Point::new(12.0, 5.0)));
         assert_eq!(hs[1], (GridHandle::GapY, Point::new(5.0, -2.0)));
         assert_eq!(hs[2].0, GridHandle::Count);
+        assert_eq!(hs[3], (GridHandle::Shift, Point::new(0.0, -7.0)));
         let gx = |e: &Effect| match e {
             Effect::Grid { gap_x, gap_y, .. } => (*gap_x, *gap_y),
             _ => (f64::NAN, f64::NAN),

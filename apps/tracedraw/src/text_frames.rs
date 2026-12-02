@@ -95,6 +95,22 @@ pub fn shown_lines(layout: &tracedraw_text::TextLayout) -> usize {
         .count()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ShownFramesKey {
+    document: u64,
+    revision: u64,
+    fonts: u64,
+    page: tracedraw_core::PageId,
+    editing: Option<tracedraw_core::ShapeId>,
+    show_all: bool,
+}
+
+pub(crate) struct ShownFramesCache {
+    key: ShownFramesKey,
+    selection: Vec<tracedraw_core::ShapeId>,
+    frames: std::rc::Rc<[ShownFrame]>,
+}
+
 /// A paragraph text frame as shown on screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShownFrame {
@@ -219,9 +235,9 @@ fn resized_table(s: &Shape, t: Affine) -> Option<ShapeKind> {
 /// The kind of `s` (a text fitted to a path) with its letters scaled by
 /// the scale `t` instead of the text and its path (#2962): the path stays
 /// where it is, so the text stays on the curve it was fitted to, bigger or
-/// smaller, as far from it in proportion. A side handle's scale is the
-/// letters' scale; a corner's (or any scale on both axes) gives the
-/// geometric mean of the two.
+/// smaller, as far from it in proportion. A side handle stretches each
+/// letter along the line, wider or taller (#4442); a corner scales them
+/// both ways.
 fn resized_fitted_text(s: &Shape, t: Affine) -> Option<ShapeKind> {
     let (sx, sy) = axis_scale(t)?;
     let ShapeKind::Text {
@@ -235,20 +251,14 @@ fn resized_fitted_text(s: &Shape, t: Affine) -> Option<ShapeKind> {
     else {
         return None;
     };
-    let k = if (sx - 1.0).abs() < 1e-9 {
-        sy
-    } else if (sy - 1.0).abs() < 1e-9 {
-        sx
-    } else {
-        (sx * sy).sqrt()
-    };
-    if !(k.is_finite() && k > 1e-6) || (k - 1.0).abs() < 1e-9 {
+    let ok = |k: f64| k.is_finite() && k > 1e-6;
+    if !(ok(sx) && ok(sy)) || ((sx - 1.0).abs() < 1e-9 && (sy - 1.0).abs() < 1e-9) {
         return None;
     }
     let mut on_path = on_path.clone();
-    on_path.distance *= k;
+    on_path.distance *= sy;
     Some(ShapeKind::Text {
-        spans: scale_letters(spans, k, k),
+        spans: scale_letters(spans, sx, sy),
         origin: *origin,
         frame: *frame,
         align: *align,
@@ -597,6 +607,7 @@ impl App {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{:?}", s.kind).hash(&mut h);
+        tracedraw_text::fonts().generation().hash(&mut h);
         let key = h.finish();
         let mut cache = self.overflow_cache.borrow_mut();
         if let Some((k, v)) = cache.get(&s.id) {
@@ -637,32 +648,53 @@ impl App {
     /// text being edited; the selected frames being dragged take `preview`
     /// (resized for a scale, else moved, turned or slanted with the
     /// selection).
-    pub fn shown_text_frames(&self, preview: Option<Affine>) -> Vec<ShownFrame> {
-        let doc = self.doc();
-        let Ok(page) = doc.page(self.page) else {
-            return Vec::new();
+    pub fn shown_text_frames(&self, preview: Option<Affine>) -> std::rc::Rc<[ShownFrame]> {
+        // The cursor, flow tabs and canvas use the same static frames.
+        // Live resizing changes corners and overflow as the pointer moves.
+        if preview.is_some() || self.symbol_edit.is_some() {
+            return self.collect_shown_text_frames(preview).into();
+        }
+        let key = ShownFramesKey {
+            document: self.engine.instance(),
+            revision: self.engine.revision(),
+            fonts: tracedraw_text::fonts().generation(),
+            page: self.page,
+            editing: self.text_edit.as_ref().map(|te| te.shape),
+            show_all: self.settings.show_text_frames,
         };
+        let mut cache = self.shown_text_frames_cache.borrow_mut();
+        if let Some(entry) = cache.as_ref().filter(|entry| {
+            entry.key == key && entry.selection == self.selection
+        }) {
+            return entry.frames.clone();
+        }
+        let frames: std::rc::Rc<[ShownFrame]> = self.collect_shown_text_frames(None).into();
+        *cache = Some(ShownFramesCache {
+            key,
+            selection: self.selection.clone(),
+            frames: frames.clone(),
+        });
+        frames
+    }
+
+    fn collect_shown_text_frames(&self, preview: Option<Affine>) -> Vec<ShownFrame> {
         let editing = self.text_edit.as_ref().map(|te| te.shape);
+        if !self.settings.show_text_frames && editing.is_none() && self.selection.is_empty() {
+            return Vec::new();
+        }
+        let isolated = self.symbol_edit_index().is_some();
         let mut out = Vec::new();
-        for s in page
-            .layers
-            .iter()
-            .filter(|l| l.visible)
-            .flat_map(|l| &l.shapes)
-            .filter(|s| s.visible)
-        {
-            if self.symbol_edit_index().is_some() && self.outside_clip_edit(s.id) {
-                continue;
+        self.for_canvas_marker(true, |s| {
+            if isolated && self.outside_clip_edit(s.id) {
+                return;
             }
-            // Only text frames: asking every object whether it is selected
-            // cost a search of the selection each (#367).
             let Some(mut c) = s.text_frame_corners() else {
-                continue;
+                return;
             };
             let selected = self.selection.contains(&s.id);
             let chosen = selected || editing == Some(s.id);
             if !(self.settings.show_text_frames || chosen) {
-                continue;
+                return;
             }
             // A frame being resized tells whether its text fits as it
             // flows in it now.
@@ -690,7 +722,7 @@ impl App {
                 editing: editing == Some(s.id),
                 overflow: live.map_or_else(|| self.text_overflows(s), |l| l.overflow),
             });
-        }
+        });
         out
     }
 }
@@ -712,6 +744,47 @@ mod tests {
         id
     }
 
+    #[test]
+    fn canvas_marker_index_tracks_visibility_and_document_changes() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        let marked = |app: &App| {
+            let mut ids = Vec::new();
+            app.for_canvas_marker(true, |shape| ids.push(shape.id));
+            ids
+        };
+        assert_eq!(marked(&app), vec![id]);
+        assert_eq!(marked(&app), vec![id]);
+        app.run(tracedraw_core::Command::SetVisible { shapes: vec![id], visible: false });
+        assert!(marked(&app).is_empty());
+        app.engine.undo().expect("undo visibility");
+        assert_eq!(marked(&app), vec![id]);
+        let mut doc = app.doc().clone();
+        doc.page_mut(app.page).expect("page").layers[0].shapes.clear();
+        app.engine = tracedraw_core::Engine::new(doc);
+        assert!(marked(&app).is_empty());
+    }
+
+    #[test]
+    fn text_frame_queries_share_static_geometry_and_follow_selection() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        app.settings.show_text_frames = true;
+        app.select(Vec::new());
+        let before = app.shown_text_frames(None);
+        assert!(std::rc::Rc::ptr_eq(&before, &app.shown_text_frames(None)));
+        assert!(!before.iter().find(|f| f.id == id).expect("frame").chosen);
+        app.select(vec![id]);
+        let selected = app.shown_text_frames(None);
+        assert!(selected.iter().find(|f| f.id == id).expect("selected").chosen);
+        assert!(!std::rc::Rc::ptr_eq(&before, &selected));
+        let moved = app.shown_text_frames(Some(Affine::translate((10.0, 20.0))));
+        assert_ne!(moved[0].corners, selected[0].corners);
+        assert!(std::rc::Rc::ptr_eq(&selected, &app.shown_text_frames(None)));
+        app.run(tracedraw_core::Command::SetVisible { shapes: vec![id], visible: false });
+        assert!(app.shown_text_frames(None).is_empty());
+    }
+
     /// An empty paragraph text frame shows a hint on screen, until it
     /// holds text or is being edited; a frame with text shows none
     /// (#2524).
@@ -730,7 +803,7 @@ mod tests {
         let empty = app.selection[0];
         let hint = |app: &App, id: ShapeId| {
             app.shown_text_frames(None)
-                .into_iter()
+                .iter()
                 .find(|f| f.id == id)
                 .expect("frame shown")
                 .empty_hint

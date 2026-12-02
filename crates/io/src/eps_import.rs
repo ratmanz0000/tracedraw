@@ -1098,6 +1098,8 @@ impl<'a> Interp<'a> {
             "languagelevel",
             "serialnumber",
             "vmstatus",
+            "cachestatus",
+            "setcachelimit",
             "flush",
             "print",
             "=",
@@ -1513,7 +1515,11 @@ impl<'a> Interp<'a> {
         if let Some(clip) = &self.gs.clip {
             let cb = clip.bounding_box();
             let sb = shape.bounds();
-            if cb.width() <= 0.0 || cb.height() <= 0.0 || sb.intersect(cb).area() <= 0.0 {
+            // Outside the clip altogether: nothing shows. A straight
+            // horizontal or vertical line has no area, so it is tested by
+            // its extent, not by the area it shares with the clip (#4602).
+            let apart = sb.x1 < cb.x0 || sb.x0 > cb.x1 || sb.y1 < cb.y0 || sb.y0 > cb.y1;
+            if cb.width() <= 0.0 || cb.height() <= 0.0 || apart {
                 return;
             }
             let inside = cb.x0 <= sb.x0 + 1e-6
@@ -2719,6 +2725,17 @@ impl<'a> Interp<'a> {
                 self.push(Obj::Int(1 << 20));
                 self.push(Obj::Int(1 << 24));
             }
+            // The font cache: bsize bmax msize mmax csize cmax blimit,
+            // an empty cache with room to spare; old pattern procedure
+            // sets size their tiles by it (#4668).
+            "cachestatus" => {
+                for v in [0, 1 << 20, 0, 1 << 12, 0, 1 << 12, 1 << 12] {
+                    self.push(Obj::Int(v));
+                }
+            }
+            "setcachelimit" => {
+                self.pop();
+            }
             "print" | "=" | "==" => {
                 self.pop();
             }
@@ -3362,11 +3379,13 @@ impl<'a> Interp<'a> {
                 }
                 let y = need!(self.pop_num());
                 let x = need!(self.pop_num());
+                let old = self.gs.ctm;
                 self.gs.ctm *= if op == "translate" {
                     Affine::translate((x, y))
                 } else {
                     Affine::scale_non_uniform(x, y)
                 };
+                self.keep_current_point(old);
             }
             "rotate" => {
                 if let Some(Obj::Array(m, _)) = self.stack.last().cloned() {
@@ -3378,11 +3397,15 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let a = need!(self.pop_num());
+                let old = self.gs.ctm;
                 self.gs.ctm *= Affine::rotate(a.to_radians());
+                self.keep_current_point(old);
             }
             "concat" => {
                 let m = need!(self.pop_matrix());
+                let old = self.gs.ctm;
                 self.gs.ctm *= m;
+                self.keep_current_point(old);
             }
             "matrix" | "identmatrix" => {
                 if op == "identmatrix" {
@@ -3392,7 +3415,9 @@ impl<'a> Interp<'a> {
             }
             "currentmatrix" | "defaultmatrix" | "initmatrix" => {
                 if op == "initmatrix" {
+                    let old = self.gs.ctm;
                     self.gs.ctm = self.base;
+                    self.keep_current_point(old);
                     return Flow::Normal;
                 }
                 let m = need!(self.pop());
@@ -3409,7 +3434,9 @@ impl<'a> Interp<'a> {
             }
             "setmatrix" => {
                 let m = need!(self.pop_matrix());
+                let old = self.gs.ctm;
                 self.gs.ctm = m;
+                self.keep_current_point(old);
             }
             "invertmatrix" => {
                 let out = need!(self.pop());
@@ -3578,7 +3605,15 @@ impl<'a> Interp<'a> {
                 let ax = need!(self.pop_num());
                 if let Obj::Str(s) = s {
                     let text = s.borrow().clone();
-                    self.show_text(&text, Some((ax, ay, 0.0, 0.0, 0)));
+                    if ay != 0.0 {
+                        // Letters stepped up or down the page (a word set
+                        // vertically, one letter under another, #4615).
+                        let (wx, wy) = self.text_advance(&text[..1.min(text.len())]);
+                        let steps = vec![Vec2::new(wx + ax, wy + ay); text.len()];
+                        self.show_glyphs(&text, &steps);
+                    } else {
+                        self.show_text(&text, Some((ax, ay, 0.0, 0.0, 0)));
+                    }
                 }
             }
             "widthshow" => {
@@ -3612,11 +3647,45 @@ impl<'a> Interp<'a> {
                 }
             }
             "xshow" | "yshow" | "xyshow" => {
-                let _nums = self.pop();
+                let nums = need!(self.pop());
                 let s = need!(self.pop());
                 if let Obj::Str(s) = s {
                     let text = s.borrow().clone();
-                    self.show_text(&text, None);
+                    let vals: Vec<f64> = match &nums {
+                        Obj::Array(a, _) => a
+                            .borrow()
+                            .iter()
+                            .filter_map(|o| match o {
+                                Obj::Int(i) => Some(*i as f64),
+                                Obj::Real(r) => Some(*r),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let steps: Vec<Vec2> = match op {
+                        "yshow" => vals.iter().map(|&y| Vec2::new(0.0, y)).collect(),
+                        "xyshow" => vals
+                            .chunks_exact(2)
+                            .map(|p| Vec2::new(p[0], p[1]))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    // Letters placed one under another (a word set vertically,
+                    // #4615) each keep their own place; text along a line
+                    // stays one string.
+                    if steps.len() >= text.len() && steps.iter().any(|v| v.y != 0.0) {
+                        self.show_glyphs(&text, &steps);
+                    } else {
+                        self.show_text(&text, None);
+                        if op == "xshow" && vals.len() >= text.len() {
+                            if let Some(cur) = self.gs.current {
+                                let w: f64 = vals[..text.len()].iter().sum();
+                                let (ax, ay) = self.text_advance(&text);
+                                self.gs.current = Some(cur - Vec2::new(ax, ay) + Vec2::new(w, 0.0));
+                            }
+                        }
+                    }
                 }
             }
             "cshow" => {
@@ -3638,13 +3707,13 @@ impl<'a> Interp<'a> {
             }
             "stringwidth" => {
                 let s = need!(self.pop());
-                let n = match &s {
-                    Obj::Str(b) => b.borrow().len(),
-                    _ => 0,
+                let bytes = match &s {
+                    Obj::Str(b) => b.borrow().clone(),
+                    _ => Vec::new(),
                 };
-                let (w, _) = self.text_advance(n);
-                self.push(Obj::Real(w));
-                self.push(Obj::Real(0.0));
+                let (wx, wy) = self.text_advance(&bytes);
+                self.push(Obj::Real(wx));
+                self.push(Obj::Real(wy));
             }
             other => self.warn(format!("operator {other} not implemented")),
         }
@@ -4581,18 +4650,59 @@ impl<'a> Interp<'a> {
 
     // ----- text -----
 
-    /// Advance for `n` characters in user space: 0.5 em each (no metrics).
-    fn text_advance(&self, n: usize) -> (f64, f64) {
+    /// Advance of `bytes` in user space: the font's own widths when it
+    /// carries them, else an estimate by the shape of each letter (wide
+    /// capitals, narrow i and l), so text centred or right-aligned with
+    /// `stringwidth` lands where it was meant to (#4615).
+    fn text_advance(&self, bytes: &[u8]) -> (f64, f64) {
         let Some(f) = &self.gs.font else {
             return (0.0, 0.0);
         };
         let em = f.matrix.as_coeffs();
-        let w = match &f.widths {
-            Some(_) => 500.0 * n as f64,
-            None => 500.0 * n as f64,
+        let mono = {
+            let fam = f.family.to_ascii_lowercase();
+            fam.contains("courier") || fam.contains("mono")
         };
+        let w: f64 = bytes
+            .iter()
+            .map(|b| match &f.widths {
+                Some(ws) if ws.contains_key(b) => ws[b],
+                _ if mono => 600.0,
+                _ => estimated_width(*b),
+            })
+            .sum();
         let v = Vec2::new(em[0] * w, em[1] * w);
         (v.x, v.y)
+    }
+
+    /// After the CTM changes the current point stays where it is on the
+    /// page, as PostScript keeps it in device space: text shown after
+    /// `x y moveto 90 rotate` starts at that point, not at the point
+    /// rotated about the origin (#4615).
+    fn keep_current_point(&mut self, old: Affine) {
+        let new = self.gs.ctm;
+        if new.determinant().abs() < 1e-12 || !new.determinant().is_finite() {
+            return;
+        }
+        let m = new.inverse() * old;
+        self.gs.current = self.gs.current.map(|p| m * p);
+        self.gs.start = self.gs.start.map(|p| m * p);
+    }
+
+    /// Shows each letter of `bytes` at its own place: the first at the
+    /// current point, each next one moved by its step (in user space).
+    fn show_glyphs(&mut self, bytes: &[u8], steps: &[Vec2]) {
+        let Some(mut cur) = self.gs.current else {
+            return;
+        };
+        for (i, b) in bytes.iter().enumerate() {
+            self.gs.current = Some(cur);
+            if *b != b' ' {
+                self.show_text(std::slice::from_ref(b), None);
+            }
+            cur += steps.get(i).copied().unwrap_or_default();
+        }
+        self.gs.current = Some(cur);
     }
 
     fn show_text(&mut self, bytes: &[u8], spacing: Option<(f64, f64, f64, f64, i64)>) {
@@ -4635,7 +4745,7 @@ impl<'a> Interp<'a> {
         self.emit(shape);
         // Advance the current point.
         let n = bytes.len();
-        let (mut ax, mut ay) = self.text_advance(n);
+        let (mut ax, mut ay) = self.text_advance(bytes);
         if let Some((cax, cay, wx, wy, ch)) = spacing {
             ax += cax * n as f64;
             ay += cay * n as f64;
@@ -4648,6 +4758,24 @@ impl<'a> Interp<'a> {
         if self.gs.path.elements().is_empty() {
             self.gs.path.move_to(d);
         }
+    }
+}
+
+/// Width of a letter in thousandths of an em for a font that carries no
+/// widths of its own: an estimate by its shape, close to common sans-serif
+/// faces (narrow i, l and punctuation, wide capitals, m and w).
+fn estimated_width(b: u8) -> f64 {
+    match b {
+        b' ' => 278.0,
+        b'i' | b'j' | b'l' | b'\'' | b'|' | b'.' | b',' | b':' | b';' | b'!' => 250.0,
+        b'f' | b't' | b'r' | b'I' | b'(' | b')' | b'[' | b']' | b'-' | b'/' => 333.0,
+        b'm' => 833.0,
+        b'w' => 722.0,
+        b'M' | b'W' => 833.0,
+        b'0'..=b'9' => 556.0,
+        b'A'..=b'Z' => 667.0,
+        b'a'..=b'z' => 556.0,
+        _ => 556.0,
     }
 }
 
@@ -5036,6 +5164,26 @@ mod tests {
         assert_eq!(imp.shapes[1].fill_rule, FillRule::EvenOdd);
     }
 
+    /// #4602: straight horizontal and vertical lines stroked inside a
+    /// clip have no area; they were dropped as outside the clip.
+    #[test]
+    fn straight_lines_inside_a_clip_are_kept() {
+        let imp = run(
+            "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 200 200\n\
+             /clwin { initclip /y2 exch def /x2 exch def /y1 exch def /x1 exch def newpath \
+             x1 y1 moveto x2 y1 lineto x2 y2 lineto x1 y2 lineto closepath clip } bind def\n\
+             /dls { newpath moveto rlineto gsave 0 0.8 0.4 setrgbcolor stroke grestore } bind def\n\
+             10 10 190 190 clwin\n\
+             12 0 50 50 dls\n0 27 80 40 dls\n30 30 100 100 dls\n0 20 300 300 dls\nshowpage\n",
+        );
+        // The horizontal, the vertical and the slanted line; the one
+        // outside the clip is left out.
+        assert_eq!(imp.shapes.len(), 3, "{:?}", imp.warnings);
+        for s in &imp.shapes {
+            assert!(s.stroke.is_some(), "{s:?}");
+        }
+    }
+
     #[test]
     fn paths_fills_strokes_and_bounding_box() {
         let imp = run(
@@ -5106,6 +5254,63 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Words set vertically (#4615): text shown after `moveto` and a
+    /// rotation starts at the point moved to, and letters stacked one
+    /// under another by `yshow`, `xyshow` or `ashow` each keep their place.
+    #[test]
+    fn vertical_words_keep_their_place() {
+        let texts = |body: &str| -> Vec<(String, Point)> {
+            let ps = format!("%!PS\n%%BoundingBox: 0 0 100 100\n/Helvetica findfont 12 scalefont setfont\n{body}\nshowpage\n");
+            run(&ps)
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, .. } => {
+                        Some((spans[0].text.clone(), s.transform * Point::ZERO))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let near = |a: Point, x: f64, y: f64| {
+            (a.x - x * PT_MM).abs() < 1e-6 && (a.y - y * PT_MM).abs() < 1e-6
+        };
+        // The point moved to before the rotation, not that point rotated.
+        let t = texts("50 10 moveto gsave 90 rotate (Up) show grestore");
+        assert_eq!(t.len(), 1);
+        assert!(near(t[0].1, 50.0, 10.0), "{t:?}");
+        let t = texts("50 10 moveto gsave 20 0 translate 2 2 scale (Tr) show grestore");
+        assert!(near(t[0].1, 50.0, 10.0), "{t:?}");
+        // One letter under another, each at its own height.
+        let t = texts("50 90 moveto (ABC) [0 -14 0 -14 0 -14] xyshow");
+        assert_eq!(
+            t.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            ["A", "B", "C"]
+        );
+        assert!(
+            near(t[0].1, 50.0, 90.0) && near(t[1].1, 50.0, 76.0) && near(t[2].1, 50.0, 62.0),
+            "{t:?}"
+        );
+        let t = texts("50 90 moveto (AB) [-14 -14] yshow");
+        assert!(
+            near(t[0].1, 50.0, 90.0) && near(t[1].1, 50.0, 76.0),
+            "{t:?}"
+        );
+        let t = texts("50 90 moveto -8.004 -14 (AB) ashow");
+        assert_eq!(t.len(), 2);
+        assert!(near(t[1].1, 50.0, 76.0), "{t:?}");
+        // Centred with stringwidth: wide capitals measure wide, so the
+        // word starts left of where narrow letters would.
+        let t = texts("/Helvetica findfont 10 scalefont setfont 50 50 moveto (WWW) dup stringwidth pop 2 div neg 0 rmoveto show");
+        assert!(t[0].1.x < 40.0 * PT_MM, "{t:?}");
+        // Text along a line stays one string.
+        let t = texts("10 10 moveto (Line) [6 6 6 6] xshow 10 30 moveto 1 0 (Wide) ashow");
+        assert_eq!(
+            t.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            ["Line", "Wide"]
+        );
     }
 
     #[test]
@@ -5294,6 +5499,17 @@ mod tests {
         let ps = "%!PS\n%%BoundingBox: 0 0 100 100\n/helpers 5 dict dup begin def /box { 0 0 40 40 rectfill } def\nsystemdict begin /globaldict where { /globaldict get begin } if end /globaldict where { pop end } if\ncountdictstack array dictstack 0 get begin end\nbox\n";
         let imp = run(ps);
         assert_eq!(imp.shapes.len(), 1, "{:?}", imp.warnings);
+    }
+
+    /// #4668: an old pattern procedure set sizes its tiles by the font
+    /// cache (`cachestatus`, `setcachelimit`); both unknown, it went on
+    /// until the reader gave up, and the file opened empty.
+    #[test]
+    fn the_font_cache_operators_answer() {
+        let ps = "%!PS\n%%BoundingBox: 0 0 100 100\ncachestatus 7 1 roll pop pop pop pop exch pop exch 2 copy gt { exch } if pop dup setcachelimit 0 gt { 0 0 40 40 rectfill } if\n";
+        let imp = run(ps);
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.shapes.len(), 1);
     }
 
     #[test]

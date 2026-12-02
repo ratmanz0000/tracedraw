@@ -50,17 +50,17 @@ To break to the next column at a given place, insert
 
 ## Bullets {#bullets}
 
-[[menu.text > menu.text.bullets]] puts a bullet before each paragraph.
+[[menu.text > menu.text.lists > menu.text.bullets]] puts a bullet before each paragraph.
 
 1. Select the paragraph text.
-2. Choose [[menu.text > menu.text.bullets]].
+2. Choose [[menu.text > menu.text.lists > menu.text.bullets]].
 3. Tick [[dialog.use_bullets]], and set the bullet [[dialog.bullet_symbol]]
    and the [[dialog.bullet_indent]] (5 mm at first).
 4. Click [[dialog.close]].
 
 ![The Bullets dialog box](../../img/text-paragraphs-bullets.png)
 
-[[menu.text > menu.text.toggle_bullets]] (Ctrl+Shift+L) turns the bullets
+[[menu.text > menu.text.lists > menu.text.toggle_bullets]] (Ctrl+Shift+L) turns the bullets
 on or off without the dialog box: for the selected paragraph text, or
 for the paragraphs at the cursor while you type. The bullet keeps the
 symbol and indent set for it.
@@ -68,8 +68,8 @@ symbol and indent set for it.
 In the same dialog box, [[dialog.bullet_color]] and [[dialog.bullet_style]]
 give the bullet or number a colour, bold and italic of its own instead of
 the first letter's. For a list inside a list,
-[[menu.text > menu.text.list_level_down]] sets the paragraphs one
-level deeper and [[menu.text > menu.text.list_level_up]] brings them back
+[[menu.text > menu.text.lists > menu.text.list_level_down]] sets the paragraphs one
+level deeper and [[menu.text > menu.text.lists > menu.text.list_level_up]] brings them back
 (the dialog box has the [[dialog.bullet_level]] too). Each level is set in
 by the [[dialog.bullet_level_indent]] and counts on its own, starting again under
 each paragraph above it. [[dialog.bullet_restart]] starts a number again,
@@ -100,7 +100,7 @@ any other letter.
 
 ## Hyphenation {#hyphenation}
 
-[[menu.text > menu.text.use_hyphenation]] lets the selected text's words
+[[menu.text > menu.text.hyphenation > menu.text.use_hyphenation]] lets the selected text's words
 break at the end of lines (while you type in a text, the paragraphs at the
 cursor; with no text selected, it is the setting for new text), with at least two letters before and three after the break. A comma
 or other punctuation next to a word does not stop it from breaking, and

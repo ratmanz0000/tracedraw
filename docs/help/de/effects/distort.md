@@ -38,4 +38,4 @@ Die Eigenschaftsleiste zeigt und ändert die ausgewählte Verzerrung:
 - bei Verdrehen **im Uhrzeigersinn** oder **gegen den Uhrzeigersinn**, die
   Anzahl ganzer **Umdrehungen** und die zusätzlichen **Grad**.
 
-[[menu.object > menu.object.clear_effect]] entfernt die Verzerrung.
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] entfernt die Verzerrung.

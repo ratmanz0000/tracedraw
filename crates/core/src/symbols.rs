@@ -112,14 +112,20 @@ pub struct Plan {
 
 /// Whether a definition can be reused without changing its appearance.
 pub fn definition_matches(def: &Shape, key: &str) -> bool {
+    definition_matches_mode(def, key, false)
+}
+
+fn definition_matches_mode(def: &Shape, key: &str, include_text: bool) -> bool {
     let mut plain = Shape::new(def.id, def.kind.clone());
     plain.fill = Fill::None;
     plain.stroke = None;
     plain.transform = def.transform;
     plain.uid = def.uid;
+    let ShapeKind::Group { children } = &def.kind else { return false };
+    let objects = children.iter().collect::<Vec<_>>();
     def == &plain
-        && split_group(def).is_some_and(|(_, texts)| texts.is_empty())
-        && fingerprint(&definition_objects(def)).is_some_and(|(k, at)| {
+        && (include_text || objects.iter().all(|s| !is_text(s)))
+        && fingerprint(&objects).is_some_and(|(k, at)| {
             k == key && def.transform == Affine::translate((-at.x, -at.y))
         })
 }
@@ -127,6 +133,10 @@ pub fn definition_matches(def: &Shape, key: &str) -> bool {
 /// A group can be converted when its own properties and label stacking
 /// survive the replacement.
 pub fn matching_group(s: &Shape, key: &str) -> Option<Match> {
+    matching_group_mode(s, key, false)
+}
+
+fn matching_group_mode(s: &Shape, key: &str, include_text: bool) -> Option<Match> {
     let ShapeKind::Group { children } = &s.kind else { return None; };
     let (graphics, texts) = split_group(s)?;
     let mut plain = Shape::new(s.id, s.kind.clone());
@@ -136,9 +146,14 @@ pub fn matching_group(s: &Shape, key: &str) -> Option<Match> {
     if s.stroke.is_none() {
         plain.stroke = None;
     }
-    if *s != plain || !children.iter().skip_while(|c| !is_text(c)).all(is_text) {
+    if *s != plain || (!include_text && !children.iter().skip_while(|c| !is_text(c)).all(is_text)) {
         return None;
     }
+    let (graphics, texts) = if include_text {
+        (children.iter().collect(), Vec::new())
+    } else {
+        (graphics, texts)
+    };
     let (k, at) = fingerprint(&graphics)?;
     (k == key).then(|| Match {
         group: s.clone(),
@@ -167,9 +182,23 @@ pub fn plan_graphics(
     graphics: &[&Shape],
     name: Option<&str>,
 ) -> Result<Plan, String> {
+    plan_similar(doc, graphics, name, false)
+}
+
+/// Match the whole sample, including the text and its place in paint order.
+pub fn plan_with_text(doc: &Document, sample: &[&Shape]) -> Result<Plan, String> {
+    plan_similar(doc, sample, None, true)
+}
+
+fn plan_similar(
+    doc: &Document,
+    graphics: &[&Shape],
+    name: Option<&str>,
+    include_text: bool,
+) -> Result<Plan, String> {
     let (key, origin) = fingerprint(graphics).ok_or("the group has no objects to match")?;
     // An existing symbol that draws the same, else a new one appended.
-    let found = doc.symbols.iter().position(|sym| definition_matches(&sym.shape, &key));
+    let found = doc.symbols.iter().position(|sym| definition_matches_mode(&sym.shape, &key, include_text));
     let index = found.unwrap_or(doc.symbols.len());
     let name = match found {
         Some(i) => doc.symbols[i].name.clone(),
@@ -191,29 +220,29 @@ pub fn plan_graphics(
     });
     let mut matches = Vec::new();
     let mut skipped = 0usize;
-    fn walk(s: &Shape, key: &str, loose: bool, out: &mut Vec<Match>, skipped: &mut usize) {
+    fn walk(s: &Shape, key: &str, loose: bool, include_text: bool, out: &mut Vec<Match>, skipped: &mut usize) {
         match &s.kind {
             ShapeKind::Group { children } => {
-                if let Some(m) = matching_group(s, key) {
+                if let Some(m) = matching_group_mode(s, key, include_text) {
                     out.push(m);
                     // Do not match members of a matched group again.
                     return;
                 }
                 *skipped += 1;
                 for c in children {
-                    walk(c, key, loose, out, skipped);
+                    walk(c, key, loose, include_text, out, skipped);
                 }
             }
             ShapeKind::ClipFrame { frame, contents } => {
-                walk(frame, key, loose, out, skipped);
+                walk(frame, key, loose, include_text, out, skipped);
                 for c in contents {
-                    walk(c, key, loose, out, skipped);
+                    walk(c, key, loose, include_text, out, skipped);
                 }
             }
             _ => {
                 // A one-object sample also matches single congruent objects
                 // lying loose, not only groups copying it.
-                if loose && !matches!(s.kind, ShapeKind::Text { .. }) {
+                if loose && (include_text || !is_text(s)) {
                     if let Some((k, at)) = fingerprint(&[s]) {
                         if k == key {
                             out.push(Match {
@@ -230,7 +259,7 @@ pub fn plan_graphics(
     let loose = graphics.len() == 1;
     for l in doc.all_layers() {
         for s in &l.shapes {
-            walk(s, &key, loose, &mut matches, &mut skipped);
+            walk(s, &key, loose, include_text, &mut matches, &mut skipped);
         }
     }
     let with_text = matches.iter().filter(|m| !m.texts.is_empty()).count();
@@ -310,6 +339,37 @@ pub fn commands(plan: &Plan, mut mint: impl FnMut() -> ShapeId) -> Vec<Command> 
 mod tests {
     use super::*;
     use crate::Engine;
+
+    #[test]
+    fn similar_groups_include_identical_paragraphs_but_leave_different_text_alone() {
+        let (mut engine, _) = drawing();
+        let layer = engine.document().pages[0].layers[0].id;
+        let source = engine.document().find_shape(ShapeId(11)).expect("source").clone();
+        let mut sample = source.with_fresh_ids(&mut || engine.new_shape_id());
+        let ShapeKind::Group { children } = &mut sample.kind else { panic!("group"); };
+        let ShapeKind::Text { frame, .. } = &mut children[2].kind else { panic!("label"); };
+        *frame = Some(crate::geometry::Size::new(45.0, 18.0));
+        let mut same = sample.with_fresh_ids(&mut || engine.new_shape_id());
+        same.transform_by(Affine::translate((20.0, 10.0)));
+        let mut different = sample.with_fresh_ids(&mut || engine.new_shape_id());
+        let ShapeKind::Group { children } = &mut different.kind else { panic!("group"); };
+        let ShapeKind::Text { spans, .. } = &mut children[2].kind else { panic!("label"); };
+        spans[0].text = "different label".into();
+        let ids = [sample.id, same.id, different.id];
+        for shape in [sample.clone(), same, different] {
+            engine.run(&Command::AddShape { layer, shape }).expect("add");
+        }
+        let ShapeKind::Group { children } = &sample.kind else { panic!("group"); };
+        let refs = children.iter().collect::<Vec<_>>();
+        let plan = plan_with_text(engine.document(), &refs).expect("plan");
+        assert_eq!(plan.matches.iter().map(|m| m.group.id).collect::<Vec<_>>(), ids[..2]);
+        let cmds = commands(&plan, || engine.new_shape_id());
+        engine.run_batch("Symbolize Similar", &cmds).expect("replace");
+        let def = &engine.document().symbols[0].shape;
+        let ShapeKind::Group { children } = &def.kind else { panic!("definition"); };
+        assert!(matches!(children[2].kind, ShapeKind::Text { frame: Some(_), .. }));
+        assert!(engine.document().find_shape(ids[2]).is_some());
+    }
 
     fn rect(id: u64, x: f64, y: f64, color: crate::Color) -> Shape {
         let mut s = Shape::new(

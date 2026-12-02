@@ -447,6 +447,72 @@ the bar and work as there (the bar is drawn once). A bar that fits shows
 no buttons; the slide is worked out again when the window changes size
 (`ui::overflow::tests`).
 
+### Property bar icons only
+
+Window > Toolbars > Property Bar Icons Only (off at first; also in
+Options > Customization > Command Bars, under Other) makes the property
+bar's buttons that have a picture show it without their name; the name
+shows under the pointer (#4567). Buttons with no picture keep their
+name. The grey hint sentences that end some bars (the eraser, the
+eyedropper, the contour, extrude, distort and crop bars and others) go
+to the status bar, after the tool's hint, instead of taking room on the
+bar. Only the property bar changes; the other toolbars and the menus
+keep their names
+(`ui::bars::tests::icons_only_drops_the_names_and_moves_the_hint`).
+
+### Less used controls under "···"
+
+The object bar (the property bar with objects picked) ends with a "···"
+button (#4568). It holds the nudge distances (Nudge, Super nudge and
+Micro nudge, the steps of the arrow keys), which are settings rather
+than something changed while drawing, and a Show on the Bar list with a
+box for each group it can hold: the nudge distances and the shaping
+commands. With several objects picked, the seven shaping commands (Weld
+to Boundary) are one drop-down on the bar until Shaping is ticked, which
+puts them back as seven buttons. What is ticked is kept in
+`settings.bar_items["property_on_bar"]`
+(`ui::propbar::tests::less_used_controls_wait_under_more`).
+
+The Drop Shadow, Shape, Action Lines and Dimension bars end with the
+same "···" button (`ui::propbar::more_menu`, #4568). Each group not on
+the bar shows under its name in the popup, then Show on the Bar has a
+box for each group and Reset takes them all off the bar again:
+
+- Drop Shadow: the feather direction, the feather edges and the merge
+  mode (Feather and merge).
+- Shape tool (a curve picked): the bulge field and button, the
+  stretch, rotate and align node buttons (Transform nodes), and the
+  reflect and elastic buttons (Reflect and elastic).
+- Action Lines: the length, width and spacing variations and the taper
+  (Variation).
+- Dimension tools: the prefix and suffix (Prefix and suffix) and the
+  drawing scale. The Show units and Round ends boxes are in the bar's
+  Options menu with the other dimension options.
+
+(`ui::propbar::tests::every_tool_bar_with_less_used_controls_has_more`.)
+
+### The property bar wraps
+
+The property bar docked at the top or the bottom does not slide: when
+its controls are longer than the window, the groups that do not fit go
+on to a second row, and a third if needed (#4566). The band grows by
+the rows it takes and shrinks again when the window gets wider or the
+bar's controls get fewer. A row ends only between two groups (at a
+separator line, or between two items of the Text bar's "+" list), never
+in the middle of one, so a field stays beside its label and the X and Y
+boxes stay together. The rows are worked out from the groups' lengths
+in the frame before, so they never change while the pointer is over the
+bar. A bar that would need more than three rows slides on one row as
+the other bars do, and wraps again once three rows hold it.
+
+Window > Toolbars > Wrap the Property Bar (on at first; also in
+Options > Customization > Command Bars, under Other) turns this off:
+the property bar then stays on one row and slides as above. The
+floating property bar keeps one row
+(`ui::bars::tests::the_property_bar_wraps_to_more_rows_when_it_does_not_fit`,
+`ui::bars::tests::a_wrapped_property_bar_keeps_its_items_in_the_window`,
+`ui::overflow::tests::a_wrapping_bar_breaks_between_groups`).
+
 On a touch screen a finger dragged along a bar longer than its room
 slides the bar with the finger (#1997): once the finger has moved past a
 tap's distance (6 px), more along the bar than across it, the bar follows

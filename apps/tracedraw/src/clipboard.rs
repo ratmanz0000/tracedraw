@@ -31,6 +31,7 @@ pub struct PendingPaste {
 enum PreparedPaste {
     Internal,
     Vector(Vec<tracedraw_core::Shape>),
+    Layers(Box<tracedraw_core::Document>),
     Table(Vec<Vec<String>>),
     External {
         content: ClipboardContent,
@@ -63,8 +64,9 @@ fn read_windows_picture() -> Result<Option<image::RgbaImage>, String> {
         match crate::win_clipboard::read_picture_result() {
             Ok(Some(bytes)) => {
                 return crate::files::decode_picture(&bytes)
-                    .map(|image| Some(image.into_rgba8()))
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| error.to_string())
+                    .and_then(crate::files::rgba8_of)
+                    .map(Some);
             }
             Ok(None) => return Ok(None),
             Err(_) if attempt < 7 => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -151,8 +153,8 @@ fn prepare_paste_content(
     }
     if content.files.is_empty() {
         if let Some(bytes) = content.vector.take() {
-            if let Some(shapes) = parse_vector_shapes(&bytes) {
-                return Ok(PreparedPaste::Vector(shapes));
+            if let Some(vector) = prepare_vector(&bytes) {
+                return Ok(vector);
             }
         }
     }
@@ -461,8 +463,11 @@ fn read_system_image() -> Option<image::RgbaImage> {
 fn read_system_image() -> Option<image::RgbaImage> {
     let (_, uri) = split_documents(crate::android::clipboard::documents());
     let bytes = crate::android::documents::read(&uri?).ok()?;
-    match crate::files::decode_picture(&bytes) {
-        Ok(img) => Some(img.into_rgba8()),
+    match crate::files::decode_picture(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(crate::files::rgba8_of)
+    {
+        Ok(img) => Some(img),
         Err(e) => {
             log::warn!("the copied picture cannot be read: {e}");
             None
@@ -545,8 +550,19 @@ fn x11_offers_text_and_files() -> Option<(bool, bool)> {
 /// parts, which the text read stops after the first part, and then wait
 /// for the rest and answer nobody, so the picture never pasted and the
 /// window froze for the reads that waited (#1488).
+///
+/// On Linux the windowing layer reads the text only for a field that
+/// has the keyboard or an active table cell (see
+/// [`note_paste_reads_text_now`]): elsewhere the paste reads the
+/// clipboard off the window's thread, so a program that is slow to hand
+/// over its text (a chat message copied in a browser, #4636) no longer
+/// holds the window until the desktop calls it not responding.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn paste_may_read_text() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !PASTE_READS_TEXT_NOW.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     #[cfg(windows)]
     {
         #[cfg_attr(
@@ -563,6 +579,25 @@ pub fn paste_may_read_text() -> bool {
     }
     #[cfg(not(windows))]
     x11_offers_text_and_files().is_none_or(|(text, _)| text)
+}
+
+/// Whether a paste shortcut now goes to a field or a table cell, which
+/// take the text the windowing layer reads with the key; set each frame.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+static PASTE_READS_TEXT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set each frame: whether a field or an active table cell has the
+/// keyboard (see [`paste_may_read_text`], #4636).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn note_paste_reads_text_now(now: bool) {
+    PASTE_READS_TEXT_NOW.store(now, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a paste into the text being edited reads the clipboard on a
+/// thread of its own (Linux, where the windowing layer no longer reads
+/// it with the key, #4636).
+fn text_read_off_thread() -> bool {
+    cfg!(all(unix, not(target_os = "macos"), not(target_os = "android"), not(test)))
 }
 
 /// The clipboard's text and files, not its picture (decoding one costs
@@ -656,27 +691,50 @@ pub(crate) fn corel_file(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     bytes.starts_with(b"PK\x03\x04").then_some(bytes)
 }
 
-/// The objects of the CMX or CDR file CorelDRAW copied (#1539), as they
-/// lie on its first page; `None` when `bytes` is not such a file or holds
-/// no objects.
-fn corel_shapes(bytes: &[u8]) -> Option<Vec<tracedraw_core::Shape>> {
+/// Read the full clipboard drawing before deciding whether to keep its layers.
+fn cdr_clipboard_document(bytes: &[u8]) -> Option<tracedraw_core::Document> {
     let riff = matches!(bytes.get(0..4), Some(b"RIFF") | Some(b"RIFX"))
         && matches!(bytes.get(8..11), Some(b"CMX") | Some(b"CDR") | Some(b"cdr"));
     if !riff && !bytes.starts_with(b"PK\x03\x04") {
         return None;
     }
-    let (doc, _) = tracedraw_cdr::open_bytes(bytes, "clipboard").ok()?;
+    tracedraw_cdr::open_bytes(bytes, "clipboard").ok().map(|(doc, _)| doc)
+}
+
+#[cfg(test)]
+fn corel_shapes(bytes: &[u8]) -> Option<Vec<tracedraw_core::Shape>> {
+    first_page_shapes(cdr_clipboard_document(bytes)?)
+}
+
+fn first_page_shapes(doc: tracedraw_core::Document) -> Option<Vec<tracedraw_core::Shape>> {
     let page = doc.pages.into_iter().next()?;
     let shapes: Vec<_> = page.layers.into_iter().flat_map(|l| l.shapes).collect();
     (!shapes.is_empty()).then_some(shapes)
 }
 
+/// Default layer names can be synthesized for an object-only vector stream.
+fn prepare_vector(bytes: &[u8]) -> Option<PreparedPaste> {
+    if let Some(doc) = cdr_clipboard_document(bytes) {
+        let page = doc.pages.first()?;
+        let named = page.layers.iter().any(|layer| {
+            let name = layer.name.trim().to_lowercase();
+            !name.is_empty() && !["layer ", "слой "].iter().any(|prefix| {
+                name.strip_prefix(*prefix).is_some_and(|number| number.parse::<u32>().is_ok())
+            })
+        });
+        return if named || page.layers.len() > 1 {
+            Some(PreparedPaste::Layers(Box::new(doc)))
+        } else {
+            first_page_shapes(doc).map(PreparedPaste::Vector)
+        };
+    }
+    parse_vector_shapes(bytes).map(PreparedPaste::Vector)
+}
+
 /// Decode copied vector data without reading or mutating an application.
 fn parse_vector_shapes(bytes: &[u8]) -> Option<Vec<tracedraw_core::Shape>> {
     let mut ids = tracedraw_core::id::IdSource::default();
-    let shapes = if let Some(shapes) = corel_shapes(bytes) {
-        Some(shapes)
-    } else if let Some(svg) = std::str::from_utf8(bytes)
+    let shapes = if let Some(svg) = std::str::from_utf8(bytes)
         .ok()
         .map(|t| t.trim_start_matches('\u{feff}').trim_start())
         .filter(|t| t.starts_with('<') && t.contains("<svg"))
@@ -723,8 +781,9 @@ fn read_image() -> Option<image::RgbaImage> {
     #[cfg(windows)]
     if let Some(img) = crate::win_clipboard::read_picture()
         .and_then(|bytes| crate::files::decode_picture(&bytes).ok())
+        .and_then(|img| crate::files::rgba8_of(img).ok())
     {
-        return Some(img.into_rgba8());
+        return Some(img);
     }
     let from_library = with_clipboard(|cb| cb.get_image().ok())
         .flatten()
@@ -879,8 +938,11 @@ fn lone_picture(files: &[PastedFile]) -> Option<image::RgbaImage> {
     if !file.mime.starts_with("image/") {
         return None;
     }
-    match crate::files::decode_picture(&file.bytes) {
-        Ok(img) => Some(img.into_rgba8()),
+    match crate::files::decode_picture(&file.bytes)
+        .map_err(|e| e.to_string())
+        .and_then(crate::files::rgba8_of)
+    {
+        Ok(img) => Some(img),
         Err(e) => {
             log::warn!("the pasted picture cannot be read: {e}");
             None
@@ -1007,6 +1069,16 @@ impl App {
         let picture = alone.is_some();
         if let Some(alone) = alone {
             items.push(Item::Metafile(tracedraw_io::emf::page_to_emf(&alone, 0)));
+            // An old metafile of our own, fine-grained: the one Windows
+            // would make from the enhanced one is at the screen's pixels,
+            // and programs that paste it drew curves as steps (#4835).
+            if let Some(page) = alone.pages.first() {
+                items.push(Item::OldMetafile(
+                    tracedraw_io::emf::page_to_wmf(&alone, 0),
+                    page.size.width,
+                    page.size.height,
+                ));
+            }
             items.push(Item::Named(
                 "Portable Document Format",
                 tracedraw_io::pdf::document_to_pdf(&alone),
@@ -1182,10 +1254,58 @@ impl App {
     /// as objects, one undo step, selected (#2514). False when it holds nothing this reads, so the picture
     /// copied with it is pasted instead.
     pub fn paste_vector(&mut self, bytes: &[u8]) -> bool {
-        let Some(shapes) = parse_vector_shapes(bytes) else {
+        match prepare_vector(bytes) {
+            Some(PreparedPaste::Layers(doc)) => self.paste_named_layers(*doc),
+            Some(PreparedPaste::Vector(shapes)) => self.paste_vector_shapes(shapes),
+            _ => false,
+        }
+    }
+
+    fn paste_named_layers(&mut self, mut source: tracedraw_core::Document) -> bool {
+        let Some(page) = source.pages.first_mut() else { return false };
+        if page.layers.is_empty() { return false; }
+        let layers = std::mem::take(&mut page.layers);
+        let normalize = crate::app::symbol_without_uids;
+        let mut symbols: Vec<_> = self.doc().symbols.iter().cloned().map(normalize).collect();
+        let source_symbols: Vec<_> = source.symbols.into_iter().map(normalize).collect();
+        let symbol_count = symbols.len();
+
+        let mut prepared_layers = Vec::with_capacity(layers.len());
+        let mut selected_shapes = Vec::new();
+        for layer in layers {
+            let mut copies = Vec::with_capacity(layer.shapes.len());
+            for original in &layer.shapes {
+                let shape_id = self.engine.new_shape_id();
+                let mut shape = crate::app::reid_pub(original.clone(), shape_id, &mut self.engine);
+                crate::symbol_paste::bring(&mut shape, &source_symbols, &mut symbols);
+                copies.push(shape);
+                selected_shapes.push(shape_id);
+            }
+            crate::textflow::relink_copies(&layer.shapes, &mut copies);
+            prepared_layers.push((layer.name, copies));
+        }
+        // Layer and shape ids use the same counter. Mint all shape ids
+        // first, then create all layers before any other batch commands.
+        let mut layer_ids = self.engine.ids().clone();
+        let mut selected_layers = Vec::with_capacity(prepared_layers.len());
+        let mut commands = Vec::new();
+        for (name, _) in &prepared_layers {
+            selected_layers.push(layer_ids.layer());
+            commands.push(Command::AddLayer { page: self.page, name: name.clone() });
+        }
+        commands.extend(symbols.drain(symbol_count..).map(|symbol| Command::AddSymbol { symbol }));
+        for ((_, copies), layer) in prepared_layers.into_iter().zip(selected_layers.iter().copied()) {
+            commands.extend(copies.into_iter().map(|shape| Command::AddShape { layer, shape }));
+        }
+        if let Err(e) = self.engine.run_batch("Paste", &commands) {
+            self.status = e.to_string();
             return false;
-        };
-        self.paste_vector_shapes(shapes)
+        }
+        self.add_carried_fonts(&source.fonts);
+        self.select(selected_shapes);
+        self.picked_layer = selected_layers.last().copied();
+        self.selected_layers = selected_layers;
+        true
     }
 
     fn paste_vector_shapes(&mut self, shapes: Vec<tracedraw_core::Shape>) -> bool {
@@ -1402,6 +1522,10 @@ impl App {
         // While a text is being edited: into the text at the caret
         // (#1377).
         if self.editing_text() {
+            if text.as_deref().is_none_or(str::is_empty) && text_read_off_thread() {
+                self.start_text_paste_read(system_text);
+                return;
+            }
             self.text_paste(text);
             return;
         }
@@ -1489,7 +1613,56 @@ impl App {
     }
 
     pub fn clipboard_paste_busy(&self) -> bool {
-        self.clipboard_paste.is_some() || handed_awaited()
+        self.clipboard_paste.is_some() || self.text_paste_read.is_some() || handed_awaited()
+    }
+
+    /// Read the clipboard's text with `read` on a thread of its own for
+    /// the text being edited; [`App::poll_text_paste_read`] puts it in at
+    /// the caret when it comes (#4636).
+    pub(crate) fn start_text_paste_read(
+        &mut self,
+        read: impl FnOnce() -> Option<String> + Send + 'static,
+    ) {
+        if self.text_paste_read.is_some() {
+            return;
+        }
+        let Some(shape) = self.text_edit.as_ref().map(|te| te.shape) else {
+            return;
+        };
+        let (send, ready) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("clipboard-text".into())
+            .spawn(move || {
+                let _ = send.send(read());
+            }) {
+            Ok(_) => {
+                self.text_paste_read = Some((ready, shape));
+                self.status = tr("status.pasting");
+            }
+            Err(_) => self.text_paste(None),
+        }
+    }
+
+    /// The text read for the text being edited, put in at the caret if
+    /// that text is still being edited. Whether the read still runs.
+    pub fn poll_text_paste_read(&mut self) -> bool {
+        let Some((ready, shape)) = self.text_paste_read.as_ref() else {
+            return false;
+        };
+        let shape = *shape;
+        let text = match ready.try_recv() {
+            Ok(text) => text,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.text_paste_read = None;
+        if self.status == tr("status.pasting") {
+            self.status.clear();
+        }
+        if self.text_edit.as_ref().is_some_and(|te| te.shape == shape) && self.editing_text() {
+            self.text_paste_text(text.filter(|t| !t.is_empty()));
+        }
+        false
     }
 
     #[cfg(test)]
@@ -1532,6 +1705,16 @@ impl App {
         {
             return false;
         }
+        let result = match result {
+            Ok(PreparedPaste::Layers(doc)) => {
+                let before = self.selection.clone();
+                if self.paste_named_layers(*doc) {
+                    self.move_pasted_to(&before, pending.at);
+                }
+                return false;
+            }
+            result => result,
+        };
         let Some(layer) = pending.layer else {
             return false;
         };
@@ -1550,6 +1733,7 @@ impl App {
                 self.paste_rows_as_table(&rows);
                 self.move_pasted_to(&before, pending.at);
             }
+            Ok(PreparedPaste::Layers(_)) => {}
             Ok(PreparedPaste::Vector(shapes)) => {
                 if self.paste_vector_shapes(shapes) {
                     self.move_pasted_to(&before, pending.at);
@@ -1632,7 +1816,18 @@ impl App {
         // Vector data a drawing program copied with a picture of it:
         // objects, not the picture; the picture when the data cannot be
         // read (#2514).
-        if content.files.is_empty() {
+        // Cells a spreadsheet copied come with a metafile or PDF of them
+        // too: the cells make a table, not that picture of them (#4633).
+        // One column of cells has no tab: with the metafile beside it, its
+        // lines each ended make cells too, in their own characters (#4555:
+        // Cyrillic cells came in as the metafile's question marks).
+        let had_vector = content.vector.is_some();
+        let cells = content.text.as_deref().is_some_and(|t| {
+            crate::table_clipboard::looks_tabular(t)
+                || t.contains('\t')
+                || (had_vector && crate::table_clipboard::spreadsheet_cells(t))
+        });
+        if content.files.is_empty() && !cells {
             if let Some(bytes) = content.vector.take() {
                 if self.paste_vector(&bytes) {
                     return;
@@ -1706,16 +1901,21 @@ impl App {
         // Cells copied in a spreadsheet come with a picture of them too:
         // the cells make a table, which the picture had always won over
         // (#4336).
-        let cells = content
-            .text
-            .as_deref()
-            .is_some_and(crate::table_clipboard::looks_tabular);
+        // With the picture, one row or one column of cells counts too
+        // (cells, each line ended): a spreadsheet offers both, a picture
+        // copied with a caption does not end its lines so (#4422).
+        let with_picture = content.image.is_some() || content.vector.is_some();
+        let cells = content.text.as_deref().is_some_and(|t| {
+            crate::table_clipboard::looks_tabular(t)
+                || (with_picture && crate::table_clipboard::spreadsheet_cells(t))
+        });
         if content.is_svg() {
             if let Some(t) = content.text {
                 self.paste_as_svg(&t);
             }
         } else if let (true, Some(t)) = (cells, content.text.as_deref()) {
-            self.paste_as_text_or_table(t);
+            let rows = crate::table_clipboard::parse_tsv(t);
+            self.paste_rows_as_table(&rows);
         } else if let Some(img) = content.image {
             self.paste_as_bitmap(img);
         } else if let Some(t) = content.text {
@@ -2044,10 +2244,27 @@ impl App {
         let Some(s) = self.doc().find_shape(id).cloned() else {
             return false;
         };
-        let ShapeKind::Bitmap { rect, .. } = s.kind else {
+        let ShapeKind::Bitmap {
+            rect,
+            width_px: old_w,
+            height_px: old_h,
+            ..
+        } = s.kind
+        else {
             return false;
         };
         let (w, h) = picture.rgba.dimensions();
+        // A picture cropped or resized in the other program keeps the size
+        // of its pixels about the same centre, instead of being stretched
+        // over the old frame (#4552).
+        let rect = if (w, h) != (old_w, old_h) && old_w > 0 && old_h > 0 {
+            let c = rect.center();
+            let nw = rect.width() * f64::from(w) / f64::from(old_w);
+            let nh = rect.height() * f64::from(h) / f64::from(old_h);
+            tracedraw_core::geometry::Rect::new(c.x - nw / 2.0, c.y - nh / 2.0, c.x + nw / 2.0, c.y + nh / 2.0)
+        } else {
+            rect
+        };
         let Some((png, inks)) = picture.into_png() else {
             return false;
         };
@@ -2101,6 +2318,7 @@ impl App {
                     if !self.linked_mtimes.is_empty()
                         || !self.object_files.is_empty()
                         || !self.table_files.is_empty()
+                        || !self.embedded_out.is_empty()
                     {
                         ctx.request_repaint_after(gap - since);
                     }
@@ -2114,6 +2332,8 @@ impl App {
         self.watch_object_files();
         // A table's workbook saved in the spreadsheet program (#4145).
         self.watch_table_files();
+        // An embedded file saved in its program (#4491).
+        self.watch_embedded_files();
         let linked: Vec<(ShapeId, String)> = self
             .doc()
             .all_layers()
@@ -2141,7 +2361,10 @@ impl App {
             }
         }
         if let Some(ctx) = ctx {
-            if !self.linked_mtimes.is_empty() || !self.object_files.is_empty() {
+            if !self.linked_mtimes.is_empty()
+                || !self.object_files.is_empty()
+                || !self.embedded_out.is_empty()
+            {
                 ctx.request_repaint_after(gap);
             }
         }
@@ -3738,6 +3961,10 @@ mod corel_tests {
     /// A .cdr file of one red rectangle, 30 x 20 mm, as CorelDRAW's copy
     /// data would hold it.
     fn cdr_of_a_rectangle() -> Vec<u8> {
+        cdr_with_layer("Layer 1")
+    }
+
+    fn cdr_with_layer(name: &str) -> Vec<u8> {
         let mut doc =
             tracedraw_core::Document::new("copy", tracedraw_core::Size::new(100.0, 100.0));
         let layer = doc.pages[0].layers[0].id;
@@ -3751,7 +3978,9 @@ mod corel_tests {
             },
         );
         s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
-        doc.layer_mut(layer).expect("layer").shapes.push(s);
+        let layer = doc.layer_mut(layer).expect("layer");
+        layer.name = name.to_string();
+        layer.shapes.push(s);
         tracedraw_cdr::write::document_to_cdr(&doc)
     }
 
@@ -3770,6 +3999,22 @@ mod corel_tests {
         assert_eq!(corel_file(riff).map(|b| b.len()), Some(16));
         assert!(corel_file(b"%PDF-1.7".to_vec()).is_none());
         assert!(corel_file(b"PK\x03\x04rest".to_vec()).is_some());
+    }
+
+    #[test]
+    fn a_named_clipboard_layer_is_created_separately_in_one_undo_step() {
+        let bytes = cdr_with_layer("Test layer");
+        let mut app = App::headless();
+        let old = app.active_layer().expect("active layer");
+        assert!(app.paste_vector(&bytes));
+        let new = app.active_layer().expect("pasted layer");
+        assert_ne!(old, new);
+        assert!(app.doc().layer(old).expect("original layer").shapes.is_empty());
+        let layer = app.doc().layer(new).expect("pasted layer");
+        assert_eq!(layer.name, "Test layer");
+        assert_eq!(layer.shapes.len(), 1);
+        app.undo();
+        assert!(app.doc().layer(new).is_err());
     }
 
     #[test]

@@ -12,7 +12,7 @@ oder direkt auf einem Perspektivraster zeichnen.
    kippen.
 
 Um die Perspektive eines anderen Objekts zu kopieren, verwenden Sie
-[[menu.object > menu.object.copy_effect > menu.object.copy_perspective_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_perspective_from]].
 
 ## Perspektivisch zeichnen {#draw}
 

@@ -6,7 +6,7 @@ already has it.
 ## Copying an effect {#copy}
 
 1. Select the objects that should get the effect.
-2. Choose [[menu.object > menu.object.copy_effect]] and the kind of effect:
+2. Choose [[menu.object > menu.object.effect_group > menu.object.copy_effect]] and the kind of effect:
    [[menu.object.copy_shadow_from]], [[menu.object.copy_transparency_from]],
    [[menu.object.copy_envelope_from]], [[menu.object.copy_perspective_from]],
    [[menu.object.copy_distortion_from]], [[menu.object.copy_extrude_from]],
@@ -22,7 +22,7 @@ says so. The copy is one undo step.
 
 ## Cloning an effect {#clone}
 
-[[menu.object > menu.object.clone_effect]] copies the shadow
+[[menu.object > menu.object.effect_group > menu.object.clone_effect]] copies the shadow
 ([[menu.object.clone_shadow_from]]) or the transparency
 ([[menu.object.clone_transparency_from]]) of another object, and keeps
 following it: change the source and the clones change too, until you edit a

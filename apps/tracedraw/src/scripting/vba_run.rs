@@ -76,6 +76,10 @@ pub enum Request {
         file: String,
         folder: String,
     },
+    /// A copy of the drawing in a tab of its own, which becomes the
+    /// active one: the macro goes on in the copy (`Document.Duplicate`,
+    /// #4512).
+    DuplicateDocument,
 }
 
 /// A control's (or the form's) event, from the app to the macro.
@@ -285,6 +289,7 @@ fn resume_with(ctx: &mut Context, snap: Snapshot) {
         h.file = fresh.file;
         h.view = fresh.view;
         h.commands.clear();
+        h.clean_at = 0;
     }
     if let Some(st) = ctx.get_data::<RunState>() {
         st.flushed.set(0);
@@ -631,6 +636,53 @@ fn native_setting(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     Ok(JsValue::null())
 }
 
+/// `__volserial()`: the number a macro's GetVolumeInformation gives as
+/// the volume's serial number (#4512): the same on this computer from run
+/// to run, made from the computer's and the user's names, as a VBA Long.
+fn native_volume_serial(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(volume_serial()))
+}
+
+pub(crate) fn volume_serial() -> i32 {
+    let mut seed = String::new();
+    for k in ["COMPUTERNAME", "HOSTNAME", "USERNAME", "USER"] {
+        if let Ok(v) = std::env::var(k) {
+            seed.push_str(&v);
+            seed.push('|');
+        }
+    }
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        seed.push_str(h.trim());
+    }
+    // FNV-1a.
+    let mut h: u32 = 0x811c_9dc5;
+    for b in seed.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h as i32
+}
+
+/// `__dupdoc()`: the app copies the drawing into a new tab and the macro
+/// goes on there (`Document.Duplicate`, #4512). What the macro did so far
+/// goes to the original first; the copy starts with nothing to save.
+fn native_duplicate_document(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    flush(ctx);
+    let sent = ctx
+        .get_data::<RunState>()
+        .is_some_and(|st| st.requests.send(Request::DuplicateDocument).is_ok());
+    if let Some(host) = ctx.get_data::<Host>() {
+        let mut h = host.0.borrow_mut();
+        h.clean_at = h.commands.len();
+        h.file = None;
+    }
+    Ok(JsValue::from(sent))
+}
+
 /// `__open(url)`: a web or mail address the macro opens (ShellExecute,
 /// #2165); the app opens it. True when it was handed over.
 fn native_open(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -805,7 +857,8 @@ fn dir_match(path: &str) -> String {
             _ => false,
         }
     }
-    let p = std::path::Path::new(path);
+    let path = crate::scripting::macro_path(path);
+    let p = std::path::Path::new(&path);
     let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) else {
         return String::new();
     };
@@ -1066,8 +1119,10 @@ fn run_thread(
             &str,
             usize,
             boa_engine::native_function::NativeFunctionPointer,
-        ); 19] = [
+        ); 21] = [
             ("__open", 1, native_open),
+            ("__dupdoc", 0, native_duplicate_document),
+            ("__volserial", 0, native_volume_serial),
             ("__filebox", 5, native_filebox),
             ("__fs", 4, super::vba_files::native_fs),
             ("__download", 2, native_download),

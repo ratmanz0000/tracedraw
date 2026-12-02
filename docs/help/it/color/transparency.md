@@ -34,6 +34,6 @@ seguire un motivo o una texture.
 Per toglierla, fate clic su [[toolbar.clear_transparency]] alla fine della barra delle proprietà (oppure scegliete [[transparency.none]] come tipo).
 
 Per copiare la trasparenza di un altro oggetto, usa
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 Per le aree trasparenti definite dalla luminosità di un oggetto, vedi
 [Maschere di opacità](../objects/clip-frames.md#opacity-mask).

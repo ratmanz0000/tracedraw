@@ -25,8 +25,6 @@
   [[options.node_tracking]] (выключено: если включить, инструмент
   [[tool.pick]] может перетаскивать узлы выделенной кривой).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (по умолчанию) или
-  [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (по умолчанию),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] или

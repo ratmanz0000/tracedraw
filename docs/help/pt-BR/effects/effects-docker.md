@@ -110,8 +110,8 @@ uma borda mais funda e arredondada.
   **Suavizar** nos efeitos de camada no alto do painel; em qualquer objeto,
   **Deslocamento** aumenta o contorno (ou o diminui, abaixo de zero) ao vivo.
 - [[menu.effects.picker]] mostra uma lista de efeitos para aplicar à seleção.
-- [[menu.object > menu.object.clear_effect]] remove o efeito da seleção.
-- [[menu.object > menu.object.copy_effect]] copia um efeito de outro objeto, e
+- [[menu.object > menu.object.effect_group > menu.object.clear_effect]] remove o efeito da seleção.
+- [[menu.object > menu.object.effect_group > menu.object.copy_effect]] copia um efeito de outro objeto, e
   [[menu.object.clone_effect]] faz um clone que o acompanha; veja
   [Copiar e clonar efeitos](copy-and-clone.md).
 

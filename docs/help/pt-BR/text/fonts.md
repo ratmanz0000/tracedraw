@@ -166,6 +166,12 @@ Para usar o Gerenciador de fontes:
 - **Instalar** torna as fontes escolhidas disponíveis no TraceDraw, agora e a
   cada início. **Desinstalar** as remove; as fontes do próprio sistema são
   protegidas.
+- No menu **Fonte** ou no menu do botão direito,
+  [[font_manager.install_user]] copia as fontes escolhidas para a sua própria
+  pasta de fontes do sistema, e [[font_manager.install_all_users]] para a do
+  computador, para todos (o sistema pede permissão de administrador quando
+  necessário). Todos os programas podem usá-las então, e elas continuam
+  instaladas nas atualizações do TraceDraw.
 - **Acrescentar à coleção** e **Remover da coleção** organizam as fontes;
   arraste fontes até Favoritas ou uma coleção para acrescentá-las.
 - Clique duas vezes em uma fonte instalada, ou escolha **Usar no desenho**, para

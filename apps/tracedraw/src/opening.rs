@@ -1,9 +1,8 @@
-//! A large `.tdraw` or `.cdr` file read on a worker thread, with a window
-//! that shows how far it got and can cancel it. A packed drawing of
-//! hundreds of megabytes takes seconds to decompress and read, and the
-//! interface froze meanwhile (#2849). A `.cdr` of a large picture and
-//! many objects freezes the same way while it is read, so it goes to
-//! the worker too.
+//! A large `.tdraw` file read on a worker thread, with a window that
+//! shows how far it got and can cancel it. A packed drawing of hundreds
+//! of megabytes takes seconds to decompress and read, and the interface
+//! froze meanwhile (#2849). A `.cdr` or `.cmx` goes to the worker the
+//! same way.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,24 +18,27 @@ pub const WINDOW_AFTER: std::time::Duration = std::time::Duration::from_millis(5
 
 /// What a finished read gives.
 pub enum OpenedFile {
-    DamagedCdr(String),
     /// A `.tdraw` drawing and its format version.
     Tdraw(tracedraw_core::Document, u32),
     /// A `.cdr` or `.cmx` drawing and what the reader reported.
     Cdr(tracedraw_core::Document, Box<tracedraw_cdr::ParseReport>),
+    /// A `.cdr` the reader refused as damaged: the error, and why, for
+    /// the window that offers to open it anyway (#4332).
+    Damaged { message: String, why: String },
 }
 
 /// What a finished read gives.
 pub type OpenRead = Result<OpenedFile, String>;
 
 /// Whether the file is read by the `.cdr` reader (a `.cdr`, `.cmx`,
-/// `.cdt` or `.cdrt` file).
+/// `.cdt`, `.cdrt` or `.csl` file).
 fn is_cdr(path: &Path) -> bool {
     path.extension().is_some_and(|e| {
         e.eq_ignore_ascii_case("cdr")
             || e.eq_ignore_ascii_case("cmx")
             || e.eq_ignore_ascii_case("cdt")
             || e.eq_ignore_ascii_case("cdrt")
+            || e.eq_ignore_ascii_case("csl")
     })
 }
 
@@ -54,10 +56,14 @@ pub struct Opening {
     rx: mpsc::Receiver<OpenRead>,
 }
 
-/// Whether `path` is a file to read on a worker thread: a file of
-/// `from` bytes or more, on a desktop or phone (never in a browser,
-/// whose files are in memory, nor in the tests, which open files at
-/// once).
+/// Whether `path` is a file to read on a worker thread: a large one, on
+/// a desktop or phone (never in a browser, whose files are in memory,
+/// nor in the tests, which open files at once).
+pub fn wants_background(path: &Path) -> Option<u64> {
+    wants_background_from(path, BACKGROUND_FROM)
+}
+
+/// [`wants_background`] with an explicit byte threshold `from`.
 pub fn wants_background_from(path: &Path, from: u64) -> Option<u64> {
     if crate::files::WEB || cfg!(test) {
         return None;
@@ -242,14 +248,72 @@ fn read_cdr(
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
         .to_string();
-    match tracedraw_cdr::open_bytes(&bytes, &title) {
-        Ok((mut doc, report)) => {
+    tracedraw_cdr::open_bytes(&bytes, &title)
+        .map(|(mut doc, report)| {
             // Clones saved by TraceDraw follow their masters again (#2879).
             crate::object_clone::rebase_clone_links(&mut doc);
-            Ok(OpenedFile::Cdr(doc, Box::new(report)))
+            OpenedFile::Cdr(doc, Box::new(report))
+        })
+        .or_else(|e| match e {
+            tracedraw_cdr::Error::Damaged(ref why) => Ok(OpenedFile::Damaged {
+                message: e.to_string(),
+                why: why.clone(),
+            }),
+            e => Err(e.to_string()),
+        })
+}
+
+/// The machine's physical RAM in bytes; 0 when the OS will not say.
+#[cfg_attr(any(target_arch = "wasm32", target_pointer_width = "32"), allow(dead_code))]
+pub(crate) fn total_ram() -> u64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> i32;
         }
-        Err(tracedraw_cdr::Error::Damaged(why)) => Ok(OpenedFile::DamagedCdr(why)),
-        Err(error) => Err(error.to_string()),
+        #[repr(C)]
+        struct MEMORYSTATUSEX {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        s.dw_length = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 {
+            s.ull_total_phys
+        } else {
+            0
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        text.lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map_or(0, |kib| kib.saturating_mul(1024))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `sysctl -n hw.memsize`: the machine's memory in bytes.
+        std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        0
     }
 }
 
@@ -314,6 +378,7 @@ fn read_bytes(
     cancel: &Arc<AtomicBool>,
 ) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
+    let cap = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     let mut r = std::io::BufReader::with_capacity(
         1 << 20,
         Counting {
@@ -322,7 +387,7 @@ fn read_bytes(
             cancel: cancel.clone(),
         },
     );
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(cap.min(512 << 20));
     r.read_to_end(&mut out)?;
     Ok(out)
 }
@@ -348,6 +413,19 @@ fn read_text(
 
 #[cfg(test)]
 mod tests {
+    /// #4845: Undo keeps room for a third of the machine's memory, at
+    /// least 1 GB: with 1 GB only, a drawing of half a million objects
+    /// kept its newest step alone, and Undo went back once.
+    #[test]
+    fn undo_has_room_for_a_third_of_the_memory() {
+        let room = crate::app::undo_memory();
+        assert!(room >= crate::app::UNDO_MEMORY);
+        let total = super::total_ram();
+        if cfg!(target_pointer_width = "64") && total > 0 {
+            assert!(room as u64 >= total / 3, "{room} of {total}");
+        }
+    }
+
     use super::*;
 
     /// A file read on the worker thread gives the drawing and its version,

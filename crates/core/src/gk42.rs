@@ -80,8 +80,7 @@ impl GkCalibration {
     /// The transform from the markers' page positions (millimetres,
     /// y-up). With the third marker placed, `p3` is its position and the
     /// map is affine; without it, the two-marker model. `None` when the
-    /// markers coincide or sit on one line, or the implied map is
-    /// mirrored or degenerate.
+    /// markers coincide or the implied map is degenerate.
     pub fn transform_at(&self, p1: Point, p2: Point, p3: Option<Point>) -> Option<GkTransform> {
         match (self.gk3, p3) {
             (Some(g3), Some(p3)) => GkTransform::fit(&[p1, p2, p3], &[self.gk1, self.gk2, g3]),
@@ -94,13 +93,18 @@ impl GkCalibration {
 impl GkTransform {
     /// The transform through the markers: three page points with their
     /// GK-42 metres give the affine map, two give the map without a turn.
-    /// `None` when the points are degenerate or the map is mirrored.
+    /// `None` when the points are degenerate.
     pub fn fit(pages: &[Point], gk: &[GkPoint]) -> Option<GkTransform> {
         match (pages, gk) {
             ([p1, p2], [g1, g2]) => axis_fit(*p1, *p2, *g1, *g2),
             ([p1, p2, p3], [g1, g2, g3]) => affine_fit([*p1, *p2, *p3], [*g1, *g2, *g3]),
             _ => None,
         }
+    }
+
+    /// Whether the three-point fit reverses the sheet's handedness.
+    pub fn reverses_orientation(&self) -> bool {
+        self.e[0] * self.n[1] - self.e[1] * self.n[0] < 0.0
     }
 
     /// The GK-42 metres of a page point (millimetres, y-up).
@@ -176,8 +180,7 @@ fn axis_fit(p1: Point, p2: Point, g1: GkPoint, g2: GkPoint) -> Option<GkTransfor
     })
 }
 
-/// The three-marker model: the affine map through three points. A
-/// mirrored map (negative determinant) is refused.
+/// The three-marker model: a nonsingular affine map through three points.
 fn affine_fit(p: [Point; 3], g: [GkPoint; 3]) -> Option<GkTransform> {
     let a = [
         [p[0].x, p[0].y, 1.0],
@@ -187,7 +190,7 @@ fn affine_fit(p: [Point; 3], g: [GkPoint; 3]) -> Option<GkTransform> {
     let e = solve3(a, [g[0].y, g[1].y, g[2].y])?;
     let n = solve3(a, [g[0].x, g[1].x, g[2].x])?;
     let det = e[0] * n[1] - e[1] * n[0];
-    (det.is_finite() && det > 0.0).then_some(GkTransform { e, n })
+    (det.is_finite() && det != 0.0).then_some(GkTransform { e, n })
 }
 
 /// Solves `a x = b` for a 3 x 3 system by Cramer's rule; `None` when the
@@ -415,11 +418,16 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_map_is_none() {
+    fn mirrored_map_keeps_the_entered_axes() {
         let mut cal = calibration();
-        std::mem::swap(&mut cal.gk1.y, &mut cal.gk2.y);
+        for g in [&mut cal.gk1, &mut cal.gk2].into_iter().chain(cal.gk3.iter_mut()) {
+            g.y = 85_100_000.0 - g.y;
+        }
         let (p1, p2, p3) = markers();
-        assert_eq!(cal.transform_at(p1, p2, Some(p3)), None);
+        let t = cal.transform_at(p1, p2, Some(p3)).expect("nonsingular fit");
+        assert!(t.reverses_orientation());
+        assert!(near(t.to_gk(p1).x, cal.gk1.x));
+        assert!(near(t.to_gk(p1).y, cal.gk1.y));
     }
 
     #[test]

@@ -57,6 +57,27 @@ pub const SHOWN_FRAMES: u32 = 3;
 /// (#1911).
 pub const SHOWN_SECONDS: f64 = 0.1;
 
+/// The splash opens above every window (#4584): started while other
+/// windows are open, it showed for a moment and went behind them. Once it
+/// has had the focus and loses it (the user clicked another window), it
+/// becomes an ordinary window, so the window clicked comes in front.
+/// Returns the command to send this frame, if any.
+pub fn splash_level(
+    had_focus: &mut bool,
+    let_go: &mut bool,
+    focused: Option<bool>,
+) -> Option<egui::ViewportCommand> {
+    match focused {
+        Some(true) => *had_focus = true,
+        Some(false) if *had_focus && !*let_go => {
+            *let_go = true;
+            return Some(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        }
+        _ => {}
+    }
+    None
+}
+
 /// What the shell does after a splash frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -95,6 +116,11 @@ pub struct Splash {
     /// F8 was held while the splash showed: the editor asks whether to
     /// reset every preference.
     pub reset_requested: bool,
+    /// The splash window had the keyboard focus (#4584): it stays above
+    /// other windows until the user clicks one of them.
+    had_focus: bool,
+    /// The splash dropped to an ordinary window (#4584).
+    let_go: bool,
 }
 
 impl Splash {
@@ -126,6 +152,8 @@ impl Splash {
             icon: brand::icon(ctx),
             least_seconds: 0.0,
             reset_requested: false,
+            had_focus: false,
+            let_go: false,
         }
     }
 
@@ -144,6 +172,13 @@ impl Splash {
             self.reset_requested = true;
         }
         self.frames = self.frames.saturating_add(1);
+        if self.frames == 1 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        let focused = ctx.input(|i| i.viewport().focused);
+        if let Some(cmd) = splash_level(&mut self.had_focus, &mut self.let_go, focused) {
+            ctx.send_viewport_cmd(cmd);
+        }
         let now = ctx.input(|i| i.time);
         let shown_for = now - *self.first_time.get_or_insert(now);
         if self.frames_with_fonts.is_none() && self.fonts.is_finished() {
@@ -501,6 +536,8 @@ pub fn open_main_window(ctx: &egui::Context, settings: &Settings) -> WindowGrow 
     if let Some(p) = centred_position(size, screen) {
         ctx.send_viewport_cmd(V::OuterPosition((p.to_vec2() / zoom).to_pos2()));
     }
+    // The splash was above every window (#4584); the editor is not.
+    ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::Normal));
     ctx.send_viewport_cmd(V::Focus);
     let maximize = start_maximized(settings.window_size, settings.window_maximized, monitor);
     WindowGrow::new(size, maximize)
@@ -816,6 +853,30 @@ mod tests {
         assert_eq!(APP_ID, "tracedraw", "the file is tracedraw.desktop");
         let main = main_window_builder(&Settings::default(), false);
         assert_eq!(main.app_id.as_deref(), Some(APP_ID));
+    }
+
+    /// #4584: the splash stays above other windows until the user clicks
+    /// one of them, and the main window is an ordinary window.
+    #[test]
+    fn the_splash_stays_in_front_until_another_window_is_clicked() {
+        use egui::{ViewportCommand as V, WindowLevel as L};
+        let (mut had, mut gone) = (false, false);
+        assert_eq!(splash_level(&mut had, &mut gone, None), None);
+        assert_eq!(splash_level(&mut had, &mut gone, Some(false)), None, "never had focus");
+        assert_eq!(splash_level(&mut had, &mut gone, Some(true)), None);
+        assert_eq!(
+            splash_level(&mut had, &mut gone, Some(false)),
+            Some(V::WindowLevel(L::Normal)),
+            "another window clicked"
+        );
+        assert_eq!(splash_level(&mut had, &mut gone, Some(false)), None, "once");
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            open_main_window(ui.ctx(), &Settings::default());
+        });
+        out.textures_delta.clear();
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds.contains(&V::WindowLevel(L::Normal)), "{cmds:?}");
     }
 
     #[test]

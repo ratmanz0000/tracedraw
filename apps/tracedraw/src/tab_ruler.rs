@@ -514,12 +514,16 @@ impl App {
             let Some(hit) = r.hit(press.unwrap_or(screen)) else {
                 return false;
             };
-            let mut stops = r.stops.clone();
-            let index = match hit.stop {
-                Some(i) => i,
+            // A stop of the default grid dragged makes the grid the
+            // paragraph's own (#1852); a new stop on the grid is the only
+            // one, the removed stops stay removed (#4550).
+            let (stops, index) = match hit.stop {
+                Some(i) => (r.stops.clone(), i),
                 None => {
+                    let mut stops = if r.defaults { Vec::new() } else { r.stops.clone() };
                     stops.push(TabStop::left(hit.pos));
-                    stops.len() - 1
+                    let n = stops.len() - 1;
+                    (stops, n)
                 }
             };
             self.tab_drag = Some(TabDrag {
@@ -538,7 +542,7 @@ impl App {
             };
             // A click on an indent marker adds no stop.
             if hit.stop.is_none() && r.indent_at(screen).is_none() {
-                let mut stops = r.stops.clone();
+                let mut stops = if r.defaults { Vec::new() } else { r.stops.clone() };
                 stops.push(TabStop::left((hit.pos * 10.0).round() / 10.0));
                 self.set_tab_stops(r.shape, stops);
             }
@@ -556,6 +560,14 @@ impl App {
             return;
         };
         let mut stops = r.stops.clone();
+        // The default grid is no stops of the paragraph's own (#4550).
+        if r.defaults && hit.stop.is_none() {
+            if let Some(k) = kind {
+                let stops = vec![TabStop::new((hit.pos * 10.0).round() / 10.0, k)];
+                self.set_tab_stops(hit.shape, stops);
+            }
+            return;
+        }
         match (hit.stop, kind) {
             (Some(i), Some(k)) => {
                 if let Some(s) = stops.get_mut(i) {

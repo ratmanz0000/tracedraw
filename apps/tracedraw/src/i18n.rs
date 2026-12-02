@@ -311,6 +311,12 @@ pub fn tr(key: &str) -> String {
     key.rsplit('.').next().unwrap_or(key).to_string()
 }
 
+/// The English text of `key`, whatever the interface language (Find
+/// Functions finds a command by its English name too, #4574).
+pub fn english(key: &str) -> Option<String> {
+    state().read().ok().and_then(|st| st.english.get(key).cloned())
+}
+
 /// Whether the English table has `key` (generated keys, optional texts).
 pub fn has_english(key: &str) -> bool {
     state()

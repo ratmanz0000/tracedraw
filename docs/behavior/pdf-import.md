@@ -173,6 +173,13 @@ the dialog keeps what was read until OK or Cancel.
   text's, clipping as for text. The curve fills by the nonzero rule, as
   the font does, so letters that touch or overlap, and a letter whose own
   contours cross, stay filled there instead of showing a hole (#3525).
+  Text whose file does not say which characters its glyphs are is drawn
+  this way even when text is kept: a two-byte font with an identity
+  encoding and no (or an empty) ToUnicode map, and a symbolic simple
+  TrueType font embedded with neither a map nor an `/Encoding`. As text
+  the first came in empty and the second as the wrong letters; Hebrew
+  text of such a file was missing (#4645,
+  `pdf_import::tests::glyphs_without_characters_come_in_as_curves`).
   Text whose font is not embedded (or a
   Type 3 font) stays text, and the app turns it into curves with the
   installed font that stands in (`remaining_text_to_curves`).

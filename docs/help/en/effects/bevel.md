@@ -36,6 +36,6 @@ When you select an object that already has a bevel, the panel shows that
 bevel, and changing a setting edits it right away.
 
 To copy a bevel from another object, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] removes it. The extrusion panel
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] removes it. The extrusion panel
 also has a bevel for the front face; see [Extrusions](extrude.md#settings).

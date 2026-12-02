@@ -5,7 +5,7 @@
 Retângulos e elipses continuam sendo retângulos e elipses depois de
 desenhados: você pode mudar os cantos, transformar uma elipse em fatia ou arco
 e ainda redimensioná-los livremente. Para editá-los nó por nó, converta-os em
-curvas com [[menu.object > menu.object.convert_to_curves]].
+curvas com [[menu.object > menu.object.convert > menu.object.convert_to_curves]].
 
 ## Desenhar com uma caixa {#drawing}
 

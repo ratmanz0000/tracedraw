@@ -1,6 +1,6 @@
 # Bitmap colour modes
 
-Image > Mode converts the selected bitmaps; every selected bitmap
+Image > Color Mode converts the selected bitmaps; every selected bitmap
 changes in one undo step. The dialogs are windows the user sizes that
 show the first selected bitmap before and after in the shared preview
 (`before-after-preview.md`: the Preview list, zoom and pan, the copy as
@@ -87,7 +87,7 @@ conversion presets.
 
 ## Convert to Bitmap
 
-Image > Convert to Bitmap (also Object > Convert to Bitmap) turns the
+Image > Convert to Bitmap (also Object > Convert > Convert to Bitmap) turns the
 selection into one bitmap in one undo step:
 
 - Resolution: a list (72, 96, 150, 200, 300, 400, 600 dpi) and a value

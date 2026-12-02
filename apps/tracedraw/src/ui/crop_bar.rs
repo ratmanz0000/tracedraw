@@ -53,7 +53,7 @@ pub fn crop_bar(app: &mut App, ui: &mut Ui) {
     .rich_tip(tr("crop.picture_pixels_tip"));
     sep(ui);
     let Some(r) = app.crop_area else {
-        dim(ui, tr("crop.draw_hint"));
+        crate::ui::propbar::bar_hint(ui, tr("crop.draw_hint"));
         return;
     };
     let o = app.ruler_origin();
@@ -100,7 +100,7 @@ pub fn crop_bar(app: &mut App, ui: &mut Ui) {
         app.crop_area = None;
     }
     sep(ui);
-    dim(ui, tr("crop.apply_hint"));
+    crate::ui::propbar::bar_hint(ui, tr("crop.apply_hint"));
 }
 
 /// Where the Crop and Clear buttons sit on the canvas: just below the

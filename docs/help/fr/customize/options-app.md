@@ -27,8 +27,6 @@ page dans la liste de gauche.
   [[options.node_tracking]] (inactif : actif, il permet à l'outil
   [[tool.pick]] de faire glisser les nœuds d'une courbe sélectionnée).
 - [[options.full_screen_preview]] : [[options.show_page_border]].
-- [[options.wheel_default_action]] : [[options.wheel_zoom]] (au départ) ou
-  [[options.wheel_scroll]].
 - [[options.open_view]] : [[options.open_view_page]] (au départ),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] ou

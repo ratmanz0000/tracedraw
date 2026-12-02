@@ -185,7 +185,7 @@ pub fn distort_bar(app: &mut App, ui: &mut Ui) {
         app.add_distortion();
     }
     sep(ui);
-    dim(ui, tr("distort.hint"));
+    crate::ui::propbar::bar_hint(ui, tr("distort.hint"));
 }
 
 /// Where and how large the Distort handles are drawn, screen points

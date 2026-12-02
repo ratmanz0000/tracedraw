@@ -1,6 +1,6 @@
 # 将对象转换为位图
 
-[[menu.bitmaps > menu.bitmaps.convert_to_bitmap]]（也可用 [[menu.object > menu.object.convert_to_bitmap]]）将所选对象变为一个位图。可以用它拼合复杂的作品，或为位图效果准备对象。这是一个撤消步骤。
+[[menu.bitmaps > menu.bitmaps.convert_to_bitmap]]（也可用 [[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]）将所选对象变为一个位图。可以用它拼合复杂的作品，或为位图效果准备对象。这是一个撤消步骤。
 
 ![转换为位图对话框](../../img/bitmaps-convert-to-bitmap.png)
 

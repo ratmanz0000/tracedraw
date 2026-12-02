@@ -261,6 +261,35 @@ impl App {
             .collect()
     }
 
+    /// Edit > Select All > Text and a double click on the Text tool
+    /// (#4575): every text object Select All would reach here, each one
+    /// on its own and nothing else. On the page that is every loose text
+    /// (artistic, paragraph, on a path); with a group in focus, the texts
+    /// among its members and nothing outside it; while a clip frame's
+    /// contents are edited, the texts among them. A group or clip frame
+    /// holding text is never taken in place of its texts: they are reached
+    /// by entering it. `add` (Shift held) keeps what is selected and adds
+    /// the texts to it.
+    pub fn select_all_text(&mut self, add: bool) {
+        let is_text = |s: &Shape| s.visible && matches!(s.kind, ShapeKind::Text { .. });
+        let texts: Vec<ShapeId> = match self.focus_group_members_on_page() {
+            Some(members) => members.iter().filter(|s| is_text(s)).map(|s| s.id).collect(),
+            None => self
+                .selectable_shapes()
+                .into_iter()
+                .filter(|s| is_text(s))
+                .map(|s| s.id)
+                .collect(),
+        };
+        let mut ids = if add { self.selection.clone() } else { Vec::new() };
+        for id in texts {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        self.select(ids);
+    }
+
     /// The top-level objects of the page Select All takes, as shapes.
     fn selectable_shapes(&self) -> Vec<&Shape> {
         self.page_layers()
@@ -1106,5 +1135,47 @@ mod tests {
             sorted(app.selection.clone()),
             sorted(vec![free, locked, group, clip])
         );
+    }
+
+    /// A double click on the Text tool (Edit > Select All > Text) takes
+    /// every text object on its own, not the other objects nor a group
+    /// holding text; with a group in focus, the texts among its members;
+    /// while a clip frame's contents are edited, the texts among them;
+    /// with Shift it adds to the selection (#4575).
+    #[test]
+    fn select_all_text_takes_the_texts_of_the_place_being_edited() {
+        let mut app = App::headless();
+        let loose = text(&mut app, 0.0, "Arial", 12.0);
+        let other = text(&mut app, 20.0, "Arial", 30.0);
+        let r = rect(&mut app, 0.0, red(), None);
+        let a = text(&mut app, 40.0, "Arial", 12.0);
+        let b = rect(&mut app, 40.0, blue(), None);
+        app.select(vec![a, b]);
+        app.group_selection();
+        let group = app.selection[0];
+        app.select(Vec::new());
+        app.select_all_text(false);
+        assert_eq!(sorted(app.selection.clone()), sorted(vec![loose, other]));
+        // Shift keeps what was selected.
+        app.select(vec![r]);
+        app.select_all_text(true);
+        assert_eq!(sorted(app.selection.clone()), sorted(vec![r, loose, other]));
+        // A hidden or locked text is left alone.
+        app.select(vec![other]);
+        app.set_locked(true);
+        app.select_all_text(false);
+        assert_eq!(app.selection, vec![loose]);
+        // Inside the group: its own text only.
+        app.focus_on(group);
+        app.select_all_text(false);
+        assert_eq!(app.selection, vec![a]);
+        // While a clip frame's contents are edited: the texts among them
+        // (what is outside is out of reach).
+        app.exit_focus();
+        let frame = rect(&mut app, 80.0, blue(), None);
+        app.clip_frame_edit = Some((frame, [loose, group, r].into_iter().collect()));
+        let inside = text(&mut app, 60.0, "Arial", 12.0);
+        app.select_all_text(false);
+        assert_eq!(app.selection, vec![inside]);
     }
 }

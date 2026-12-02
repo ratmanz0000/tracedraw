@@ -31,6 +31,6 @@
 Чтобы убрать её, нажмите [[toolbar.clear_transparency]] в конце панели свойств (или выберите вид [[transparency.none]]).
 
 Чтобы скопировать прозрачность другого объекта, используйте
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 О прозрачных областях, заданных яркостью объекта, см.
 [Маски непрозрачности](../objects/clip-frames.md#opacity-mask).

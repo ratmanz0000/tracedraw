@@ -41,6 +41,9 @@ struct HostInner {
     layer: Option<LayerId>,
     selection: Vec<ShapeId>,
     commands: Vec<Command>,
+    /// The commands before this one are not changes of the drawing the
+    /// macro works on (`Document.Dirty` after `Duplicate`, #4512).
+    clean_at: usize,
     output: Vec<String>,
     next_id: u64,
     trust: Trust,
@@ -507,6 +510,7 @@ fn host_for(app: &App, trust: Trust) -> HostInner {
         layer: app.active_layer(),
         selection: app.selection.clone(),
         commands: Vec::new(),
+        clean_at: 0,
         output: Vec::new(),
         next_id: app.engine.ids().peek_next(),
         trust,
@@ -857,6 +861,7 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         layer,
         selection: Vec::new(),
         commands: Vec::new(),
+        clean_at: 0,
         output: Vec::new(),
         next_id,
         trust,
@@ -1218,6 +1223,16 @@ fn dispatch(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
     Ok(JsValue::from(js_string!(out.to_string())))
 }
 
+/// A path a macro gives, as this system writes it: macros written for
+/// Windows join folders with `\`, which elsewhere becomes `/` when the
+/// path does not exist as given (#4512).
+pub(crate) fn macro_path(p: &str) -> String {
+    if cfg!(windows) || !p.contains('\\') || std::path::Path::new(p).exists() {
+        return p.to_string();
+    }
+    p.replace('\\', "/")
+}
+
 pub(super) fn id_arg(a: &Value, key: &str) -> Result<u64, String> {
     a.get(key)
         .and_then(|v| v.as_u64())
@@ -1449,7 +1464,15 @@ impl HostInner {
             "set_page_size" => {
                 let page = PageId(id_arg(a, "page")?);
                 let size = tracedraw_core::Size::new(num(a, "w", 210.0), num(a, "h", 297.0));
-                self.run(Command::ResizePage { page, size })?;
+                // The master page (id 0) sizes every page (#4512).
+                let pages: Vec<PageId> = if page.raw() == 0 {
+                    self.doc.pages.iter().map(|p| p.id).collect()
+                } else {
+                    vec![page]
+                };
+                for page in pages {
+                    self.run(Command::ResizePage { page, size })?;
+                }
                 json!({})
             }
             "activate_page" => {
@@ -1563,6 +1586,11 @@ impl HostInner {
                 self.layer = Some(LayerId(id_arg(a, "layer")?));
                 json!({})
             }
+            "active_layer" if id_arg(a, "page")? == 0 => {
+                // The master page's layer: the top one (#4512).
+                let id = self.doc.master.last().map(|l| l.id).ok_or("no layer")?;
+                json!({"id": id.raw()})
+            }
             "active_layer" => {
                 let p = self
                     .doc
@@ -1573,6 +1601,20 @@ impl HostInner {
                     .filter(|l| p.layers.iter().any(|x| x.id == *l))
                     .or_else(|| p.layers.last().map(|l| l.id))
                     .ok_or("no layer")?;
+                json!({"id": id.raw()})
+            }
+            "create_layer" if id_arg(a, "page")? == 0 => {
+                // A layer on the master page: on every page (#4512).
+                let name = a
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("Layer")
+                    .to_string();
+                self.run(Command::AddMasterLayer {
+                    name,
+                    scope: tracedraw_core::document::MasterScope::All,
+                })?;
+                let id = self.doc.master.last().map(|l| l.id).ok_or("no layer")?;
                 json!({"id": id.raw()})
             }
             "create_layer" => {
@@ -1605,6 +1647,10 @@ impl HostInner {
                     .layer(LayerId(id_arg(a, "layer")?))
                     .map_err(|e| e.to_string())?;
                 json!({"ids": l.shapes.iter().map(|s| s.id.raw()).collect::<Vec<_>>()})
+            }
+            "page_shapes" if id_arg(a, "page")? == 0 => {
+                // The master page's objects (#4512).
+                json!({"ids": self.doc.master.iter().flat_map(|l| l.shapes.iter().map(|s| s.id.raw())).collect::<Vec<_>>()})
             }
             "page_shapes" => {
                 let p = self
@@ -2689,13 +2735,18 @@ impl HostInner {
                 let s = Shape::new(ShapeId(0), ShapeKind::Path { path, closed });
                 self.add(layer, s)?
             }
+            "vg_file_exists" => {
+                let path = macro_path(a.get("path").and_then(|p| p.as_str()).unwrap_or(""));
+                json!({"yes": !path.is_empty() && std::path::Path::new(&path).is_file()})
+            }
             "import_bitmap" => {
                 let layer = self.layer_for(a)?;
-                let path = a
-                    .get("path")
-                    .and_then(|p| p.as_str())
-                    .ok_or("missing path")?;
-                let img = crate::files::open_image(path)
+                let path = macro_path(
+                    a.get("path")
+                        .and_then(|p| p.as_str())
+                        .ok_or("missing path")?,
+                );
+                let img = crate::files::open_image(&path)
                     .map_err(|e| e.to_string())?
                     .to_rgba8();
                 let (w, h) = img.dimensions();
@@ -3078,6 +3129,7 @@ mod tests {
                 offset: kurbo::Vec2::new(1.0, -1.0),
                 color: Color::BLACK,
                 gap: 0.0,
+                expand: 0.0,
             };
             2
         ];

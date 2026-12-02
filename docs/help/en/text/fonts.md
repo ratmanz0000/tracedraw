@@ -169,6 +169,12 @@ To use the Font Manager:
   stays the one used.
 - **Install** makes the picked fonts available in TraceDraw, now and at every
   start. **Uninstall** removes them; the system's own fonts are protected.
+- In the **Font** menu or the right-click menu,
+  [[font_manager.install_user]] copies the picked fonts into your own font
+  folder of the system, and [[font_manager.install_all_users]] into the
+  computer's, for everyone (the system asks for an administrator's permission
+  when needed). Every program can use them then, and they stay installed
+  through updates of TraceDraw.
 - **Add to collection** and **Remove from collection** organize fonts; drag
   fonts onto Favorites or a collection to add them.
 - Double-click an installed font, or choose **Use in drawing**, to give it to

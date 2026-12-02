@@ -279,8 +279,8 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
         SetTimer, TranslateMessage, IDC_APPSTARTING, MSG, SM_CXSCREEN, SM_CYSCREEN, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_POPUP,
-        WS_VISIBLE,
+        WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOPMOST,
+        WS_POPUP, WS_VISIBLE,
     };
 
     /// The splash window, 0 when none is up.
@@ -392,8 +392,9 @@ mod imp {
             return;
         }
         let title = wide("TraceDraw");
+        // In front of the windows already open (#4584).
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW | WS_EX_TOPMOST,
             class.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_VISIBLE,

@@ -260,19 +260,47 @@ impl App {
     /// connector of the same kind, outline and anchors from that object to
     /// the copy. Their ids come from the engine; add them with the copies.
     pub fn connector_copies(&mut self, originals: &[ShapeId], copies: &[Shape]) -> Vec<Shape> {
-        let copy_of = |id: ShapeId| {
-            originals
-                .iter()
-                .position(|o| *o == id)
-                .and_then(|i| copies.get(i))
-        };
-        let connectors: Vec<(Shape, Connection)> = self
-            .page_layers()
-            .iter()
-            .flat_map(|l| &l.shapes)
-            .filter(|s| !originals.contains(&s.id))
-            .filter_map(|s| Connection::of(s).map(|c| (s.clone(), c)))
+        self.connector_copies_matching(originals.iter().copied(), copies, |_, _| true)
+    }
+
+    pub fn pasted_connector_copies(&mut self, originals: &[Shape], copies: &[Shape]) -> Vec<Shape> {
+        self.connector_copies_matching(originals.iter().take(copies.len()).map(|s| s.id), copies, |doc, i| {
+            originals.get(i).is_some_and(|original| {
+                doc.find_shape(original.id).is_some_and(|s| s.uid == original.uid)
+            })
+        })
+    }
+
+    fn connector_copies_matching(
+        &mut self,
+        originals: impl Iterator<Item = ShapeId>,
+        copies: &[Shape],
+        belongs_here: impl Fn(&tracedraw_core::Document, usize) -> bool,
+    ) -> Vec<Shape> {
+        let layers = self.page_layers();
+        let connectors: Vec<_> = layers.iter().flat_map(|l| &l.shapes)
+            .filter_map(|s| Connection::of(s).map(|c| (s, c)))
             .collect();
+        if connectors.is_empty() {
+            return Vec::new();
+        }
+        // Check provenance only for ids which can affect connector copying.
+        let relevant: std::collections::HashSet<_> = connectors.iter()
+            .flat_map(|(shape, c)| [shape.id, c.from, c.to]).collect();
+        let doc = self.doc();
+        let mut positions = std::collections::HashMap::new();
+        for (i, id) in originals.enumerate() {
+            if relevant.contains(&id) && belongs_here(doc, i) {
+                positions.entry(id).or_insert(i);
+            }
+        }
+        if positions.is_empty() {
+            return Vec::new();
+        }
+        let copy_of = |id| positions.get(&id).and_then(|&i| copies.get(i));
+        let connectors = connectors.into_iter()
+            .filter(|(s, c)| !positions.contains_key(&s.id) && (copy_of(c.from).is_some() != copy_of(c.to).is_some()))
+            .map(|(s, c)| (s.clone(), c)).collect::<Vec<_>>();
         let mut out = Vec::new();
         for (s, c) in connectors {
             // Exactly one end copied: the other end stays where it is.
@@ -295,13 +323,14 @@ impl App {
                 ..c.clone()
             };
             let id = self.engine.new_shape_id();
-            let mut copy = crate::app::reid_pub(s.clone(), id, &mut self.engine);
+            let data = with_connection(s.data.clone(), Some(&joined));
+            let mut copy = crate::app::reid_pub(s, id, &mut self.engine);
             copy.transform = tracedraw_core::geometry::Affine::IDENTITY;
             copy.kind = ShapeKind::Path {
                 path: joined.path(pa, pb),
                 closed: false,
             };
-            copy.data = with_connection(s.data.clone(), Some(&joined));
+            copy.data = data;
             out.push(copy);
         }
         out
@@ -439,16 +468,39 @@ impl App {
         let moved = if keep_from { ends.1 } else { ends.0 };
         let other = if keep_from { c.from } else { c.to };
         let tol = self.anchor_tolerance().max(0.5);
-        let target = self.doc().all_layers().flat_map(|l| l.shapes.iter()).find_map(|s| {
-            if s.id == id || s.id == other || Connection::of(s).is_some() {
-                return None;
-            }
-            let p = self
-                .anchors_of(s.id)
-                .into_iter()
-                .find(|p| (*p - moved).hypot() <= tol)?;
-            Some((s.id, p))
-        })?;
+        let target = self
+            .doc()
+            .all_layers()
+            .flat_map(|l| l.shapes.iter())
+            .find_map(|s| {
+                if s.id == id || s.id == other || Connection::of(s).is_some() {
+                    return None;
+                }
+                let p = self
+                    .anchors_of(s.id)
+                    .into_iter()
+                    .find(|p| (*p - moved).hypot() <= tol)?;
+                Some((s.id, p))
+            })
+            .or_else(|| {
+                // Dropped on an object away from its anchors: joined right
+                // where it was put, as a custom anchor (#3860: an end moved
+                // with the Shape tool to another place on an object let the
+                // connector go). The topmost object there wins.
+                let layers: Vec<_> = self.doc().all_layers().collect();
+                layers
+                    .iter()
+                    .rev()
+                    .flat_map(|l| l.shapes.iter().rev())
+                    .find(|s| {
+                        s.id != id
+                            && s.id != other
+                            && Connection::of(s).is_none()
+                            && s.visible
+                            && s.bounds().inflate(tol, tol).contains(moved)
+                    })
+                    .map(|s| (s.id, moved))
+            })?;
         let (obj, p) = target;
         let b = self.anchor_box(obj)?;
         let mut c2 = c.clone();
@@ -472,9 +524,9 @@ impl App {
         if revision == self.connectors_checked {
             return;
         }
-        fn walk(s: &Shape, out: &mut Vec<ShapeId>) {
-            if Connection::of(s).is_some() {
-                out.push(s.id);
+        fn walk(s: &Shape, out: &mut Vec<(ShapeId, Connection)>) {
+            if let Some(connection) = Connection::of(s) {
+                out.push((s.id, connection));
             }
             if let ShapeKind::Group { children } = &s.kind {
                 children.iter().for_each(|c| walk(c, out));
@@ -486,11 +538,11 @@ impl App {
                 walk(s, &mut ids);
             }
         }
-        for id in ids {
+        for (id, c) in ids {
             let Some(s) = self.doc().shape_on_page(id) else {
                 continue;
             };
-            let (Some(c), ShapeKind::Path { path, .. }) = (Connection::of(&s), &s.kind) else {
+            let ShapeKind::Path { path, .. } = &s.kind else {
                 continue;
             };
             let Some((qa, qb)) = ends_of(&(s.transform * path.clone())) else {
@@ -538,28 +590,33 @@ impl App {
                 // One end dragged (with the Shape tool) onto an anchor of
                 // an object: joined there instead, the other end kept
                 // (#3860: changing an anchor let the connector go).
-                Some((pa, pb))
-                    if (near(qa, pa) || near(qb, pb))
-                        && self.reanchor(id, &c, (qa, qb), near(qa, pa)).is_some() =>
-                {
-                    let (c2, path) = self.reanchor(id, &c, (qa, qb), near(qa, pa)).expect("checked");
-                    cmds.push(Command::SetShapeKind {
-                        shape: id,
-                        kind: ShapeKind::Path {
-                            path: s.transform.inverse() * path,
-                            closed: false,
-                        },
-                    });
-                    cmds.push(Command::SetObjectData {
-                        shape: id,
-                        data: with_connection(s.data.clone(), Some(&c2)),
-                    });
+                Some((pa, pb)) => {
+                    let keeps_start = near(qa, pa);
+                    let change = if keeps_start || near(qb, pb) {
+                        self.reanchor(id, &c, (qa, qb), keeps_start)
+                    } else {
+                        None
+                    };
+                    if let Some((c2, path)) = change {
+                        cmds.push(Command::SetShapeKind {
+                            shape: id,
+                            kind: ShapeKind::Path {
+                                path: s.transform.inverse() * path,
+                                closed: false,
+                            },
+                        });
+                        cmds.push(Command::SetObjectData {
+                            shape: id,
+                            data: with_connection(s.data.clone(), Some(&c2)),
+                        });
+                    } else {
+                        // Moved on its own or missed an anchor: let go.
+                        cmds.push(Command::SetObjectData {
+                            shape: id,
+                            data: with_connection(s.data.clone(), None),
+                        });
+                    }
                 }
-                // Moved on its own, or an object is gone: let go.
-                Some(_) => cmds.push(Command::SetObjectData {
-                    shape: id,
-                    data: with_connection(s.data.clone(), None),
-                }),
                 None => {}
             }
             for cmd in cmds {
@@ -585,6 +642,54 @@ mod tests {
             corners: None,
         })
         .expect("shape")
+    }
+
+    #[test]
+    #[ignore = "performance measurement"]
+    fn connector_and_canvas_marker_search_80k() {
+        use std::{hint::black_box, time::Instant};
+        let mut app = App::headless();
+        let mut doc = app.doc().clone();
+        let page = doc.page_mut(app.page).expect("page");
+        page.layers[0].shapes = (0..80_000).map(|i| Shape::new(ShapeId(i + 100), ShapeKind::Rect {
+            rect: Rect::new(0.0, 0.0, 1.0, 1.0), radius: 0.0, corners: None,
+        })).collect();
+        app.engine = tracedraw_core::Engine::new(doc);
+        let originals = (0..40_000).map(|i| ShapeId(i + 100)).collect::<Vec<_>>();
+        let mut lookup = Vec::new();
+        let mut markers = Vec::new();
+        for _ in 0..7 {
+            let start = Instant::now();
+            let found = app.page_layers().into_iter().flat_map(|l| &l.shapes)
+                .filter(|s| !black_box(&originals).contains(&s.id))
+                .filter_map(|s| Connection::of(s).map(|c| (s.clone(), c)))
+                .collect::<Vec<_>>();
+            let old = start.elapsed();
+            assert!(black_box(found).is_empty());
+            let start = Instant::now();
+            assert!(black_box(app.connector_copies(&originals, &[])).is_empty());
+            lookup.push((old, start.elapsed()));
+
+            app.for_canvas_marker(true, |_| {});
+            let start = Instant::now();
+            let page = app.doc().page(app.page).expect("page");
+            let text = page.layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes)
+                .filter(|s| s.visible).filter_map(|s| s.text_frame_corners()).count();
+            let clips = page.layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes)
+                .filter(|s| s.visible && matches!(&s.kind, ShapeKind::ClipFrame { contents, .. } if contents.is_empty())).count();
+            let old = start.elapsed();
+            assert_eq!(black_box((text, clips)), (0, 0));
+            let start = Instant::now();
+            app.for_canvas_marker(true, |_| panic!("unexpected text frame"));
+            app.for_canvas_marker(false, |_| panic!("unexpected clip frame"));
+            markers.push((old, start.elapsed()));
+        }
+        for (label, pairs) in [("connector search", lookup), ("marker enumeration", markers)] {
+            let (mut old, mut new): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            old.sort_unstable();
+            new.sort_unstable();
+            eprintln!("80k {label} median: {:?} -> {:?}", old[3], new[3]);
+        }
     }
 
     fn ends(app: &App, id: ShapeId) -> (Point, Point) {
@@ -646,11 +751,25 @@ mod tests {
         app.select(vec![b, c]);
         app.duplicate();
         assert_eq!(connectors(&app).len(), 3);
+
+        // A copied object from another drawing can collide on its numeric
+        // id but must not attach to this drawing's connectors.
+        let source = app.doc().find_shape(b).expect("source").clone();
+        assert!(source.uid.is_some());
+        let mut pasted = source.clone();
+        pasted.id = app.engine.new_shape_id();
+        assert!(!app.pasted_connector_copies(
+            std::slice::from_ref(&source), std::slice::from_ref(&pasted),
+        ).is_empty());
+        let mut foreign = source;
+        foreign.uid = None;
+        assert!(app.pasted_connector_copies(&[foreign], &[pasted]).is_empty());
     }
 
     /// #3860: an end of a connector dragged onto another anchor (of the
-    /// same object or another one) joins it there and stays attached;
-    /// dropped away from any anchor it is let go, as before.
+    /// same object or another one) joins it there and stays attached, and
+    /// so does one dropped elsewhere on an object; dropped away from every
+    /// object it is let go, as before.
     #[test]
     fn a_connector_end_dragged_onto_an_anchor_joins_it_there() {
         let mut app = App::headless();
@@ -695,7 +814,12 @@ mod tests {
         drag_end(&mut app, left);
         let k = Connection::of(&app.doc().shape_on_page(c).expect("c")).expect("joined to d");
         assert_eq!((k.from, k.to), (a, d));
-        // Away from every anchor: let go.
+        // On d away from its anchors: joined right there.
+        drag_end(&mut app, Point::new(66.0, 73.0));
+        let k = Connection::of(&app.doc().shape_on_page(c).expect("c")).expect("joined inside d");
+        assert_eq!((k.from, k.to), (a, d));
+        assert!((ends(&app, c).1 - Point::new(66.0, 73.0)).hypot() < 1e-6);
+        // Away from every object: let go.
         drag_end(&mut app, Point::new(200.0, 200.0));
         assert!(Connection::of(&app.doc().shape_on_page(c).expect("c")).is_none());
     }

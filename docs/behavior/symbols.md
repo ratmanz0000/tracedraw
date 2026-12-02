@@ -52,6 +52,12 @@ before removing the source definition.
 
 ## By similarity (#2343)
 
+The Symbols panel enables **Include text** by default. It matches the
+complete group, including text, formatting, placement and paint order,
+and puts identical text blocks inside the symbol. Groups with different
+text are left alone. Turn the option off to match only graphics and keep
+each text label beside its instance, as described below.
+
 By similarity turns every group that copies the selection into an
 instance of one symbol, where each group stands. The sample is the
 selected group, or, when the selection is a symbol instance, that

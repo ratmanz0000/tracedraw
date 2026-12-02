@@ -50,6 +50,6 @@ transparency in the picker of its type, for any drawing; a right click on a
 saved one removes it.
 
 To copy the transparency of another object, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 For see-through areas defined by an object's brightness, see
 [Opacity masks](../objects/clip-frames.md#opacity-mask).

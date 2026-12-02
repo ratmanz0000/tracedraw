@@ -17,6 +17,14 @@ made in the program and pasted again.
   (pictures, SVG, PDF and the other formats Paste takes).
 - Paste Special...: the Paste Special dialog, to pick the format.
 - From File...: File > Import, for a program that saves files.
+- Embed File... (#4491): picks any file (a spreadsheet, a text, a
+  document of another program) and keeps it inside the drawing. A box
+  with the file's name shows it, selected at the middle of the view.
+  Double-clicking the box (or Open Embedded File) writes the file to a
+  working folder and opens it with the system's program for its kind;
+  saving it there puts the new file back into the drawing, one undo
+  step. Save Embedded File As... writes it where the user picks. The box
+  is what prints and exports; the file's content is not drawn.
 - Add Program...: picks a program (an executable; on macOS an
   application bundle, started with `open -a`). It is named after its
   file without the extension and kept in the settings for every
@@ -49,3 +57,7 @@ submenu holds Paste Object, Paste Special and From File.
   file changes, then it comes in once, selected and linked to the file
   (`insert_object::tests::what_the_program_saves_comes_into_the_drawing`,
   `insert_object::tests::the_blank_picture_is_handed_to_the_program`).
+- Given a file embedded with Embed File, when its box is opened and the
+  file is saved back, then the drawing keeps the new bytes, and undo
+  brings back the old ones and then removes the box and the file
+  (`embed_file::tests::an_embedded_file_is_kept_opened_and_saved_back`).

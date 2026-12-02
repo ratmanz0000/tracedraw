@@ -1591,6 +1591,13 @@ impl<'a> Gen<'a> {
                 let b = self.expr(cx, base)?;
                 Ok(format!("__v.setIdx({b},[{}],{value});", js_string(name)))
             }
+            // `List() = Split(...)`: the whole array of a variable (#4512).
+            Expr::Call(callee, args)
+                if args.is_empty()
+                    && matches!(callee.as_ref(), Expr::Ident(n) if matches!(self.resolve(cx, n), Res::Var { .. })) =>
+            {
+                self.assign(cx, callee, value, set)
+            }
             Expr::Call(callee, args) => {
                 let a = self.plain_args(cx, args)?;
                 match callee.as_ref() {
@@ -2315,15 +2322,18 @@ fn check_jumps(
     Ok(())
 }
 
-/// Whether declared function `api` writes into a string argument.
+/// Whether declared function `api` writes into an argument (a string
+/// buffer, or a number passed by reference).
 fn writes_back(api: &str) -> bool {
-    api.starts_with("urldownloadtocachefile")
+    api.starts_with("urldownloadtocachefile") || api.starts_with("getvolumeinformation")
 }
 
 /// A call of a declared Windows API procedure (`api` the library's name
 /// for it, lowercase) with the arguments `args`: ShellExecute opens a web
 /// address with the system (`__v.shellexecute`, #2165), as macros do to
-/// show their makers' pages; the others are not supported here.
+/// show their makers' pages; GetVolumeInformation gives the volume's
+/// serial number (`__v.volumeinfo`, #4512), which licensed macros show
+/// and check; the others are not supported here.
 fn declared_call(name: &str, api: &str, args: &str) -> String {
     match api {
         "shellexecute" | "shellexecutea" | "shellexecutew" => {
@@ -2334,6 +2344,9 @@ fn declared_call(name: &str, api: &str, args: &str) -> String {
         }
         "urldownloadtocachefile" | "urldownloadtocachefilea" | "urldownloadtocachefilew" => {
             format!("__v.urldownload([{args}],true)")
+        }
+        "getvolumeinformation" | "getvolumeinformationa" | "getvolumeinformationw" => {
+            format!("__v.volumeinfo([{args}])")
         }
         _ => format!(
             "__v.unsupported({})",

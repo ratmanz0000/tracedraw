@@ -32,7 +32,7 @@ live-effect, ingesteld in het paneel [[docker.bevel]]; open het met
 4. Klik op [[docker.apply]].
 
 Om een schuine rand van een ander object te kopiëren, gebruikt u
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] verwijdert haar. Het paneel voor
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] verwijdert haar. Het paneel voor
 extrusies heeft ook een schuine rand voor het voorvlak; zie
 [Extrusies](extrude.md#settings).

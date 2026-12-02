@@ -55,8 +55,8 @@ gewöhnliche Kurven.
   Bedienfeld ein.
 - [[menu.effects.picker]] zeigt eine Liste von Effekten, die auf die Auswahl
   angewendet werden können.
-- [[menu.object > menu.object.clear_effect]] entfernt den Effekt der Auswahl.
-- [[menu.object > menu.object.copy_effect]] kopiert einen Effekt von einem
+- [[menu.object > menu.object.effect_group > menu.object.clear_effect]] entfernt den Effekt der Auswahl.
+- [[menu.object > menu.object.effect_group > menu.object.copy_effect]] kopiert einen Effekt von einem
   anderen Objekt, und [[menu.object.clone_effect]] erstellt einen Klon, der
   ihm folgt; siehe [Effekte kopieren und klonen](copy-and-clone.md).
 

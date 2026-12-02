@@ -28,6 +28,42 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
+        version: "0.57.0",
+        date: "2026-12-02",
+        title: "welcome.news.v0_57_0_title",
+        body: "welcome.news.v0_57_0_body",
+    },
+    Release {
+        version: "0.56.0",
+        date: "2026-12-01",
+        title: "welcome.news.v0_56_0_title",
+        body: "welcome.news.v0_56_0_body",
+    },
+    Release {
+        version: "0.55.1",
+        date: "2026-12-01",
+        title: "welcome.news.v0_55_1_title",
+        body: "welcome.news.v0_55_1_body",
+    },
+    Release {
+        version: "0.55.0",
+        date: "2026-12-01",
+        title: "welcome.news.v0_55_0_title",
+        body: "welcome.news.v0_55_0_body",
+    },
+    Release {
+        version: "0.54.1",
+        date: "2026-11-30",
+        title: "welcome.news.v0_54_1_title",
+        body: "welcome.news.v0_54_1_body",
+    },
+    Release {
+        version: "0.54.0",
+        date: "2026-11-30",
+        title: "welcome.news.v0_54_0_title",
+        body: "welcome.news.v0_54_0_body",
+    },
+    Release {
         version: "0.53.0",
         date: "2026-11-26",
         title: "welcome.news.v0_53_0_title",
@@ -50,42 +86,6 @@ pub(crate) const RELEASES: &[Release] = &[
         date: "2026-11-23",
         title: "welcome.news.v0_51_0_title",
         body: "welcome.news.v0_51_0_body",
-    },
-    Release {
-        version: "0.50.3",
-        date: "2026-11-22",
-        title: "welcome.news.v0_50_3_title",
-        body: "welcome.news.v0_50_3_body",
-    },
-    Release {
-        version: "0.50.2",
-        date: "2026-11-21",
-        title: "welcome.news.v0_50_2_title",
-        body: "welcome.news.v0_50_2_body",
-    },
-    Release {
-        version: "0.50.1",
-        date: "2026-11-21",
-        title: "welcome.news.v0_50_1_title",
-        body: "welcome.news.v0_50_1_body",
-    },
-    Release {
-        version: "0.50.0",
-        date: "2026-11-21",
-        title: "welcome.news.v0_50_0_title",
-        body: "welcome.news.v0_50_0_body",
-    },
-    Release {
-        version: "0.49.0",
-        date: "2026-11-19",
-        title: "welcome.news.v0_49_0_title",
-        body: "welcome.news.v0_49_0_body",
-    },
-    Release {
-        version: "0.48.0",
-        date: "2026-11-16",
-        title: "welcome.news.v0_48_0_title",
-        body: "welcome.news.v0_48_0_body",
     },
 ];
 
@@ -299,7 +299,10 @@ fn start_buttons(app: &mut App, ui: &mut Ui) {
 /// on its own except on a `phone`, whose whole page scrolls.
 fn recent_documents(app: &mut App, ui: &mut Ui, phone: bool) {
     ui.strong(tr("welcome.recent_documents"));
-    let recent = app.settings.recent_files.clone();
+    // As many as Options > General keeps (#4608); a lower number set
+    // there leaves out the oldest until the list is next written.
+    let kept = app.settings.recent_documents_kept();
+    let recent: Vec<_> = app.settings.recent_files.iter().take(kept).cloned().collect();
     if recent.is_empty() {
         ui.label(egui::RichText::new(tr("welcome.no_recent")).color(Tokens::text_dim()));
     }
@@ -686,6 +689,26 @@ fn workspace(app: &mut App, ui: &mut Ui) {
                     );
                 });
             }
+            // The everyday commands and tools only, or all of them (#4569).
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let mut simple = app.settings.simple_interface;
+                if ui
+                    .checkbox(
+                        &mut simple,
+                        egui::RichText::new(tr("menu.window.simple_interface")).size(13.0),
+                    )
+                    .changed()
+                {
+                    app.settings.simple_interface = simple;
+                    app.save_settings();
+                }
+                ui.label(
+                    egui::RichText::new(tr("welcome.simple_interface_desc"))
+                        .color(Tokens::text_dim())
+                        .size(11.0),
+                );
+            });
             ui.add_space(12.0);
             ui.strong(tr("options.language"));
             let current = crate::i18n::language();
@@ -932,6 +955,7 @@ mod tests {
             .map(|i| std::path::PathBuf::from(format!("/no/such/folder/drawing-{i}.tdraw")))
             .collect();
         app.settings.recent_files = paths.clone();
+        app.settings.recent_documents = paths.len();
         let ctx = crate::theme::ui_context();
         run(&ctx, &mut app, Vec::new());
         run(&ctx, &mut app, Vec::new());
@@ -983,6 +1007,7 @@ mod tests {
             .map(|i| std::path::PathBuf::from(format!("/no/such/folder/drawing-{i}.tdraw")))
             .collect();
         app.settings.recent_files = paths.clone();
+        app.settings.recent_documents = paths.len();
         let ctx = crate::theme::ui_context();
         run(&ctx, &mut app, Vec::new());
         let new_at = run(&ctx, &mut app, Vec::new()).expect("the New Document button");

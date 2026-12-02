@@ -68,7 +68,7 @@ içerir: çubuktan kaldırdığınız bir düğmeyi oradan geri sürükleyin.
 [[bars.palette]] ve [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] ve [[menu.window.toolbar_transform]] araç
 çubukları. [[options.reset]] çubukları yerine geri koyar.
-[[options.other]] altında: [[bars.lock]] ve
+[[options.other]] altında: [[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] ve
 [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]

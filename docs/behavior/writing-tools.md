@@ -1,7 +1,7 @@
 # Proofing
 
 Text > Proofing: Spell Check, Grammar, Thesaurus and Autocorrect,
-plus Text > Custom Optional Hyphens, Text > Text Encoding and Text > Use
+plus Text > Hyphenation > Custom Optional Hyphens, Text > Text Encoding and Text > Use
 Web-safe Text.
 
 ## Proofing dialog
@@ -121,7 +121,7 @@ edited.
 
 ## Custom Optional Hyphens
 
-Text > Custom Optional Hyphens, and the gear of the Text docker's
+Text > Hyphenation > Custom Optional Hyphens, and the gear of the Text docker's
 Paragraph section. Words the user hyphenates by hand ("Trace-Draw"),
 kept in the preferences with their language, break only there when
 their text is hyphenated (they win over the patterns, capitals or not).

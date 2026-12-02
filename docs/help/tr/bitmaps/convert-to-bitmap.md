@@ -1,7 +1,7 @@
 # Nesneleri bitmaplere dönüştürme
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (ayrıca
-[[menu.object > menu.object.convert_to_bitmap]]) seçili nesneleri tek bir
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) seçili nesneleri tek bir
 bitmape dönüştürür. Karmaşık çizimleri düzleştirmek veya nesneleri bitmap
 efektlerine hazırlamak için kullanın. Tek bir geri alma adımıdır.
 

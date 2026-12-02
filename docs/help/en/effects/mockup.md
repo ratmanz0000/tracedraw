@@ -10,32 +10,51 @@ frame keeps the print on the shirt.
 
 ## The quick way: the Mockup panel {#panel}
 
-[[menu.effects > menu.effects.mockup]] does all of this in one click, on
-sixteen ready product photos (T-shirts, mugs, a bottle, a tote bag, a
-cushion, a poster, a shop sign, a van, business cards, a flyer, a flag, a
-phone case and a box) or on a photo of your own.
+[[menu.effects > menu.effects.mockup]] does all of this in one click. The
+background can be one of sixteen ready product photos (T-shirts, mugs, a
+bottle, a tote bag, a cushion, a poster, a shop sign, a van, business
+cards, a flyer, a flag, a phone case and a box), any object of your
+drawing (a photo you placed, a product you drew, a group), a picture file,
+or a template you saved.
 
-1. Select the design.
-2. In the [[docker.mockup]] panel, click a product. The larger picture
-   shows where the design will land.
-3. Set **[[docker.mockup_size]]**, **[[docker.mockup_across]]** and
-   **[[docker.mockup_down]]** if needed, and press **[[docker.apply]]**.
+1. Under **[[docker.mockup_background]]**, choose
+   **[[docker.mockup_src_product]]** and click a product, or
+   **[[docker.mockup_src_object]]** (select the object and press
+   **[[docker.mockup_use_selected]]**), or **[[docker.mockup_src_file]]**
+   (**[[docker.mockup_open_picture]]**).
+2. In the picture of the panel, drag the print area's four corners onto
+   the product: the design follows the perspective. **[[docker.mockup_wrap]]**
+   wraps it round a mug or a bottle, **[[docker.mockup_arc]]** bends it like
+   the rim of a cylinder seen from above and **[[docker.mockup_bulge]]**
+   puffs it like a cushion. You can also draw a four-node outline over the
+   product and press **[[docker.mockup_area_from_selection]]**.
+3. Select the design. With **[[docker.mockup_live]]** on, the picture shows
+   the mockup as it will be. Press **[[docker.apply]]**.
 
-The design bends onto the product (a mesh envelope that follows the
-perspective, the round of a mug or the waves of a flag), takes the photo's
-folds, shadows and highlights (Displace) and, on light products, the
-Multiply merge mode. Everything stays editable. With the mockup selected,
-click another product and press **[[docker.apply]]** again to try it there.
+The design bends onto the surface (a mesh envelope), takes the background's
+folds, shadows and highlights (Displace) and its merge mode. Everything
+stays editable, and selecting the mockup brings its settings back into the
+panel: change them and press **[[docker.apply]]** again.
 
-- **[[docker.mockup_shading]]** and **[[docker.mockup_texture]]** make the
-  photo's light and folds stronger or weaker on the print.
-- **[[docker.mockup_blend]]**: Multiply for light products, Normal to keep
-  the ink's colours on dark ones.
-- **[[mockup.own_photo]]**: select your photo together with the design.
-  The design goes in the middle of the photo; fit it with the
-  [[tool.envelope]] tool.
-- **[[docker.mockup_export]]** saves the mockup as a JPG to send to the
-  client, with an optional **[[docker.mockup_caption]]** under it.
+- **[[docker.mockup_areas]]**: **[[docker.mockup_area_add]]** puts the design
+  in more places (the back, a sleeve, the other side of a mug). With
+  **[[docker.mockup_one_per_area]]**, each area takes one of the selected
+  objects in turn.
+- **[[docker.mockup_placement]]**: **[[docker.mockup_fit]]** (inside, fill or
+  stretch), **[[docker.mockup_size]]**, **[[docker.mockup_across]]**,
+  **[[docker.mockup_down]]** and **[[docker.mockup_angle]]**.
+- **[[docker.mockup_look]]**: **[[docker.mockup_blend]]** (any merge mode;
+  As the product multiplies on light ones), **[[docker.mockup_opacity]]**,
+  **[[docker.mockup_light]]**, **[[docker.mockup_shading]]**,
+  **[[docker.mockup_texture]]**, **[[docker.mockup_grain]]** and
+  **[[docker.mockup_clip]]** (the print area, or the product's outline on a
+  photo with a see-through background).
+- **[[docker.mockup_templates]]**: **[[docker.mockup_template_save]]** keeps
+  the background and its print areas to pick again like a ready product;
+  **[[docker.mockup_template_export]]** and
+  **[[docker.mockup_template_import]]** share them as a file.
+- **[[docker.mockup_export]]** saves the mockup as a JPG or a PNG to send to
+  the client, with an optional **[[docker.mockup_caption]]** under it.
 
 The steps below do the same by hand, on a photo of your own.
 

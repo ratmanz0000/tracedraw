@@ -151,7 +151,7 @@ pixels more when that is larger, #2731):
   is offered for a selected group too; it was not, so a group seemed
   unable to take a contour from the bar (d#3667). Copy Contour From...
   waits for a click on another object and gives the selected objects
-  its contour, as Object > Copy Effect > Contour From does; a right
+  its contour, as Object > Effects > Copy Effect > Contour From does; a right
   click cancels (d#3667,
   `contour_bar::tests::a_group_is_offered_apply_and_a_contour_can_be_copied`).
 - Object > Break Contour Group Apart (Ctrl+K, and the right-click

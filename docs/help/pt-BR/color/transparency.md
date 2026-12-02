@@ -52,6 +52,6 @@ com o tamanho e **Regenerar**. O botão **+** ao lado de **Editar transparência
 para qualquer desenho; um clique com o botão direito numa salva a remove.
 
 Para copiar a transparência de outro objeto, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 Para áreas transparentes definidas pelo brilho de um objeto, veja
 [Máscaras de opacidade](../objects/clip-frames.md#opacity-mask).

@@ -301,6 +301,7 @@ impl Kind {
                 gap_y: 2.0,
                 shift_x: 0.0,
                 shift_y: 0.0,
+                more: Default::default(),
             },
             // What lies beneath hides the object where it is dark, fading
             // in to a quarter of the way up: a light text laid on a photo
@@ -1670,9 +1671,15 @@ fn transform_settings(app: &App, ui: &mut Ui, e: &mut Effect) -> bool {
     changed
 }
 
-/// The Grid entry: columns and rows, the gaps between cells and the
-/// shift of every other row and column.
+/// The Grid entry (the live mosaic, #4624): columns and rows, the gaps
+/// between cells (with a random share), the shift of every other row and
+/// column (mm or percent), and under More options the mirrored copies,
+/// scale and turn changing across the grid, packed gaps and one fill
+/// over the whole mosaic.
 fn grid_settings(app: &App, ui: &mut Ui, e: &mut Effect) -> bool {
+    use tracedraw_core::live::{
+        GridRamp, GRID_MIRROR_COLS_X, GRID_MIRROR_COLS_Y, GRID_MIRROR_ROWS_X, GRID_MIRROR_ROWS_Y,
+    };
     let Effect::Grid {
         columns,
         rows,
@@ -1680,6 +1687,7 @@ fn grid_settings(app: &App, ui: &mut Ui, e: &mut Effect) -> bool {
         gap_y,
         shift_x,
         shift_y,
+        more,
     } = e
     else {
         return false;
@@ -1709,21 +1717,149 @@ fn grid_settings(app: &App, ui: &mut Ui, e: &mut Effect) -> bool {
         changed |= signed_length(app, ui, "layer_fx.gap_v", "layer_fx.gap_desc", gap_y);
     });
     ui.horizontal(|ui| {
-        changed |= signed_length(
-            app,
-            ui,
-            "layer_fx.shift_rows",
-            "layer_fx.shift_rows_desc",
-            shift_x,
-        );
-        changed |= signed_length(
-            app,
-            ui,
-            "layer_fx.shift_cols",
-            "layer_fx.shift_cols_desc",
-            shift_y,
-        );
+        let mut r = more.gap_random;
+        if signed_length(app, ui, "layer_fx.gap_random", "layer_fx.gap_random_desc", &mut r) {
+            more.gap_random = r.max(0.0);
+            changed = true;
+        }
     });
+    ui.horizontal(|ui| {
+        if more.shift_relative {
+            let pct = |ui: &mut Ui, label: &str, desc: &str, v: &mut f64| {
+                ui.label(tr(label));
+                ui.add(NumField::new(v).range(-100.0..=100.0).suffix(" %").width(62.0))
+                    .rich_tip(crate::ui::tips::pair(label, desc))
+                    .changed()
+            };
+            changed |= pct(ui, "layer_fx.shift_rows", "layer_fx.shift_rows_desc", shift_x);
+            changed |= pct(ui, "layer_fx.shift_cols", "layer_fx.shift_cols_desc", shift_y);
+        } else {
+            changed |= signed_length(
+                app,
+                ui,
+                "layer_fx.shift_rows",
+                "layer_fx.shift_rows_desc",
+                shift_x,
+            );
+            changed |= signed_length(
+                app,
+                ui,
+                "layer_fx.shift_cols",
+                "layer_fx.shift_cols_desc",
+                shift_y,
+            );
+        }
+    });
+    if ui
+        .checkbox(&mut more.shift_relative, tr("layer_fx.shift_percent"))
+        .rich_tip(crate::ui::tips::keyed("layer_fx.shift_percent"))
+        .changed()
+    {
+        // The shift stays where it is on the page when its unit changes.
+        let (w, h) = (app.grid_cell_size_hint().0, app.grid_cell_size_hint().1);
+        if more.shift_relative {
+            if w > 1e-9 {
+                *shift_x = (*shift_x / w * 100.0).clamp(-100.0, 100.0);
+            }
+            if h > 1e-9 {
+                *shift_y = (*shift_y / h * 100.0).clamp(-100.0, 100.0);
+            }
+        } else {
+            *shift_x = *shift_x / 100.0 * w;
+            *shift_y = *shift_y / 100.0 * h;
+        }
+        changed = true;
+    }
+    egui::CollapsingHeader::new(tr("layer_fx.mosaic_more"))
+        .id_salt("layer_fx_mosaic_more")
+        .default_open(false)
+        .show(ui, |ui| {
+            // Mirrors: four switches, sixteen ways.
+            ui.label(tr("layer_fx.mosaic_mirror"));
+            let bit = |ui: &mut Ui, m: &mut u8, b: u8, key: &str| {
+                let mut on = *m & b != 0;
+                let r = ui
+                    .checkbox(&mut on, tr(key))
+                    .rich_tip(crate::ui::tips::pair(key, "layer_fx.mosaic_mirror_desc"));
+                if r.changed() {
+                    if on {
+                        *m |= b;
+                    } else {
+                        *m &= !b;
+                    }
+                }
+                r.changed()
+            };
+            ui.horizontal_wrapped(|ui| {
+                changed |= bit(ui, &mut more.mirror, GRID_MIRROR_COLS_X, "layer_fx.mirror_cols_x");
+                changed |= bit(ui, &mut more.mirror, GRID_MIRROR_COLS_Y, "layer_fx.mirror_cols_y");
+            });
+            ui.horizontal_wrapped(|ui| {
+                changed |= bit(ui, &mut more.mirror, GRID_MIRROR_ROWS_X, "layer_fx.mirror_rows_x");
+                changed |= bit(ui, &mut more.mirror, GRID_MIRROR_ROWS_Y, "layer_fx.mirror_rows_y");
+            });
+            let ramp = |ui: &mut Ui, salt: &str, label: &str, m: &mut GridRamp| {
+                ui.label(tr(label));
+                let mut c = false;
+                crate::ui::keynav::ComboBox::from_id_salt(("layer_fx_ramp", salt))
+                    .selected_text(tr(m.key()))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for r in GridRamp::ALL {
+                            if ui.selectable_label(*m == r, tr(r.key())).clicked() {
+                                *m = r;
+                                c = true;
+                            }
+                        }
+                    })
+                    .response
+                    .rich_tip(crate::ui::tips::keyed(label));
+                c
+            };
+            ui.horizontal(|ui| {
+                changed |= ramp(ui, "scale", "layer_fx.mosaic_scale", &mut more.scale_mode);
+                changed |= ui
+                    .add(NumField::new(&mut more.scale_to).range(1.0..=1000.0).suffix(" %").width(62.0))
+                    .rich_tip(crate::ui::tips::keyed("layer_fx.mosaic_scale"))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                changed |= ramp(ui, "turn", "layer_fx.mosaic_turn", &mut more.rotate_mode);
+                changed |= ui
+                    .add(
+                        NumField::new(&mut more.rotate_to)
+                            .range(-3600.0..=3600.0)
+                            .suffix("\u{00B0}")
+                            .width(62.0),
+                    )
+                    .rich_tip(crate::ui::tips::keyed("layer_fx.mosaic_turn"))
+                    .changed();
+            });
+            let random = more.gap_random > 0.0
+                || more.scale_mode == GridRamp::Random
+                || more.rotate_mode == GridRamp::Random;
+            if ui
+                .add_enabled(random, crate::ui::btn_icons::Ib::new("layer_fx.reseed"))
+                .rich_tip(crate::ui::tips::keyed("layer_fx.reseed"))
+                .clicked()
+            {
+                more.seed = more.seed.wrapping_add(1);
+                changed = true;
+            }
+            // Packing works on rows or columns of one size, unturned.
+            let can_pack = more.rotate_to == 0.0
+                && matches!(more.scale_mode, GridRamp::TopToBottom | GridRamp::LeftToRight);
+            changed |= ui
+                .add_enabled(can_pack, egui::Checkbox::new(&mut more.minimize_gaps, tr("layer_fx.minimize_gaps")))
+                .rich_tip(crate::ui::tips::keyed("layer_fx.minimize_gaps"))
+                .rich_disabled_tip(tr("layer_fx.minimize_gaps_off"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut more.link_styles, tr("layer_fx.link_styles"))
+                .rich_tip(crate::ui::tips::keyed("layer_fx.link_styles"))
+                .changed();
+            ui.label(tr("layer_fx.mosaic_split_hint"));
+        });
     ui.label(tr("layer_fx.grid_hint"));
     changed
 }

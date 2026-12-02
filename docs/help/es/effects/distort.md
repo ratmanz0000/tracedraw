@@ -37,4 +37,4 @@ La barra de propiedades muestra y cambia la distorsión seleccionada:
 - para torbellino, **horario** o **antihorario**, el número de **rotaciones**
   completas y los **grados** adicionales.
 
-[[menu.object > menu.object.clear_effect]] quita la distorsión.
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] quita la distorsión.

@@ -20,6 +20,60 @@ to it. Its buttons [[menu.layout.insert_page]], [[menu.layout.delete_page]] and
 
 ![The Pages panel](../../img/pages-layout-pages-pages-docker.png)
 
+## Changing several pages at once {#batch-pages}
+
+Choose pages first, in any of these ways:
+
+- Tick the box beside each page in the [[docker.pages]] panel;
+  <kbd>Shift</kbd>+click a box to tick every page from the last one ticked.
+- [[menu.layout > menu.layout.select_all_pages]] chooses every page.
+- [[menu.layout > menu.layout.select_pages]] turns on the Multipage View, where
+  a click chooses a page (<kbd>Shift</kbd> for a range, <kbd>Ctrl</kbd> for one
+  more or less) and a drag chooses every page it touches. Choose the command
+  again to go back to choosing objects.
+
+The chosen pages are outlined, and the [[docker.pages]] panel shows what you
+can do with them all in one undo step:
+
+- [[pages.batch_rotate_left]] and [[pages.batch_rotate_right]] turn each page a
+  quarter turn, with what is on it; [[pages.batch_rotate_half]] turns the
+  contents upside down. Type an [[pages.batch_angle]] and click
+  [[pages.batch_rotate]] for any other angle.
+- [[pages.batch_flip_h]] and [[pages.batch_flip_v]] mirror what is on each page.
+- Type a [[pages.batch_scale]] and click [[pages.batch_scale_apply]] to make the
+  contents larger or smaller, or type a [[pages.batch_size]] and click
+  [[pages.batch_size_apply]] to give every chosen page that size.
+- [[pages.batch_delete]] removes them; one page always stays.
+- [[pages.batch_clear]] chooses no page.
+
+## Master pages {#master-pages}
+
+A master page holds what several pages share: a header and footer, page
+numbers, a frame. Each master page has a letter (A, B, C...) and shows only on
+the pages it is applied to, so a book can have one master page for chapter
+openings and another for the body. Whatever you draw on a master page shows at
+once on all its pages.
+
+The top of the [[docker.pages]] panel ([[menu.layout > menu.layout.master_pages]])
+lists the master pages, each with a picture of it; with facing pages it shows
+the left and the right page side by side.
+
+- [[pages.master_new]] makes the next letter. The first master page goes on
+  every page; with facing pages it has a layer for the left pages and one for
+  the right pages. [[pages.master_duplicate]] starts from a copy of the chosen
+  one, and [[pages.master_delete]] removes it.
+- Click a master page to choose it: change its [[pages.master_prefix]] and
+  [[pages.master_name]], [[pages.master_apply_current]], or type pages such as
+  1-4, 7 in [[pages.master_apply_pages]] and click [[pages.master_apply]].
+- [[pages.master_edit]], or a double-click on its picture, goes to a page of it
+  and makes its layer active, so what you draw goes onto the master page.
+- Right-click the page and choose [[pages.master_menu]] to give that page
+  another master page, [[pages.master_none]], or a new one.
+
+The pages list shows each page's master page letter, and a page added after
+another takes its master page. Master layers that belong to no master page
+still show on every page, as before.
+
 ## Inserting pages {#insert-page}
 
 1. Choose [[menu.layout > menu.layout.insert_page]], or click one of the insert

@@ -37,7 +37,7 @@ const TraceDrawFilter = {
   (Options > Global > File Formats). When `Import` throws, nothing is
   added and the status line shows the error. What the script prints goes
   to the Scripts panel's output.
-- File > Export: the filters that export are listed after the built-in
+- File > Export > Export: the filters that export are listed after the built-in
   formats. The filter sees the page, every page (All pages) or the
   selection (Selected only) as the active document, its first page
   active; `Export()` must return a string, which is written as the file.

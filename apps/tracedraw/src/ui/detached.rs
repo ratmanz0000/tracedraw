@@ -262,6 +262,10 @@ fn window(app: &mut App, ui: &mut Ui, key: (u64, u32)) {
         Some(Ask::Activate) => app.switch_document(i),
         None => {}
     }
+    // The tool's pointer goes to this window's own output: left to the
+    // main window's end of frame, a drawing tool's pointer was handed to
+    // the main window and this one kept a hidden pointer (#4713).
+    crate::ui::cursors::finish_frame(&ctx);
 }
 
 /// The window's strip: the drawing's tab, which dragged onto the main
@@ -426,6 +430,35 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(app.detached.len(), 2);
         assert!(app.detached.iter().all(|d| d.size.x >= MIN_SIZE.x));
+    }
+
+    /// A drawing tool's pointer shows in the drawing's own window: the
+    /// window hands it to the system at the end of its own frame, not
+    /// the main window's (#4713).
+    #[test]
+    fn a_drawing_window_shows_the_tools_pointer() {
+        let ctx = crate::theme::ui_context();
+        let mut app = three();
+        detach(&mut app, 1, None, Vec2::new(700.0, 500.0));
+        app.set_tool(crate::tools::Tool::Rectangle);
+        crate::ui::cursors::set_test_bitmap_pointers(true);
+        let mut image = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                events: vec![egui::Event::PointerMoved(Pos2::new(350.0, 300.0))],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+            image = out.platform_output.cursor_image.clone();
+        }
+        crate::ui::cursors::set_test_bitmap_pointers(false);
+        let image = image.expect("the window's pointer");
+        assert!(
+            image.rgba.iter().skip(3).step_by(4).any(|a| *a > 0),
+            "a drawn pointer, not the blank one"
+        );
     }
 
     /// Drawn with the main window (embedded here, as a test's egui does):

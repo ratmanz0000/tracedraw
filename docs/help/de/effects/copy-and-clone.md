@@ -6,7 +6,7 @@ kopieren, das ihn bereits hat.
 ## Einen Effekt kopieren {#copy}
 
 1. Wählen Sie die Objekte aus, die den Effekt erhalten sollen.
-2. Wählen Sie [[menu.object > menu.object.copy_effect]] und die Art des
+2. Wählen Sie [[menu.object > menu.object.effect_group > menu.object.copy_effect]] und die Art des
    Effekts: [[menu.object.copy_shadow_from]],
    [[menu.object.copy_transparency_from]], [[menu.object.copy_envelope_from]],
    [[menu.object.copy_perspective_from]], [[menu.object.copy_distortion_from]],
@@ -25,7 +25,7 @@ einziger Rückgängig-Schritt.
 
 ## Einen Effekt klonen {#clone}
 
-[[menu.object > menu.object.clone_effect]] kopiert den Schatten
+[[menu.object > menu.object.effect_group > menu.object.clone_effect]] kopiert den Schatten
 ([[menu.object.clone_shadow_from]]) oder die Transparenz
 ([[menu.object.clone_transparency_from]]) eines anderen Objekts und folgt ihm
 weiterhin: Ändern Sie die Quelle, ändern sich auch die Klone, bis Sie den

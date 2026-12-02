@@ -1,8 +1,13 @@
 //! Tools > Border and Grommet: finishing for large-format prints. Takes
-//! the page (or the selection's box), grows it by a border on every side
-//! (mirrored or stretched edges, or a solid colour), keeps the design
-//! inside, and places grommet marks (hairline circles) along the chosen
-//! edges on a new layer. See docs/behavior/border-and-grommet.md.
+//! the page (or the selection's box, or a finished size typed in), grows
+//! it by a border (the hem) on every side (mirrored or stretched edges,
+//! or a solid colour), keeps the design inside, and places grommet marks
+//! along the chosen edges on a new layer. A banner's whole set-up can
+//! come in one go (#4811): named finishing guides (the hem's outer edge,
+//! the finished edge and the safe area) and grommets drawn as rings
+//! round a printed centre dot, the rings and guides on a layer of their
+//! own that does not print, so the printed file keeps only the dots.
+//! See docs/behavior/border-and-grommet.md.
 
 use crate::app::App;
 use tracedraw_core::{
@@ -38,6 +43,31 @@ impl BorderKind {
     }
 }
 
+/// How a grommet is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrommetLook {
+    /// A hairline circle of the grommet's size, printed.
+    #[default]
+    Outline,
+    /// The grommet's ring and its hole on the guides layer (not printed)
+    /// round a centre dot that prints, black or white, to punch on.
+    Ring,
+}
+
+impl GrommetLook {
+    pub const ALL: [GrommetLook; 2] = [GrommetLook::Outline, GrommetLook::Ring];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            GrommetLook::Outline => "border_grommet.look_outline",
+            GrommetLook::Ring => "border_grommet.look_ring",
+        }
+    }
+}
+
+/// The colour of the grommet's ring on screen (a brass yellow).
+pub const RING_COLOR: (u8, u8, u8) = (204, 190, 92);
+
 /// Grommet layout, all lengths in millimetres.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrommetParams {
@@ -58,6 +88,18 @@ pub struct GrommetParams {
     /// Centre them in the border (when there is one) instead of at the
     /// margin from the outer edge.
     pub use_border: bool,
+    /// Spacing mode: the spacing is the most room between two grommets
+    /// (as many as that needs), not the least (#4811).
+    pub at_most: bool,
+    /// The margin runs from the finished edge (the border's inner edge)
+    /// to the grommet's centre, as a banner is measured (#4811).
+    pub from_finished: bool,
+    pub look: GrommetLook,
+    /// The hole in the ring, and the printed centre dot, mm.
+    pub hole_mm: f64,
+    pub dot_mm: f64,
+    /// The centre dot prints white (on a dark design) instead of black.
+    pub dot_white: bool,
 }
 
 impl Default for GrommetParams {
@@ -74,6 +116,12 @@ impl Default for GrommetParams {
             left: true,
             right: true,
             use_border: false,
+            at_most: false,
+            from_finished: false,
+            look: GrommetLook::Outline,
+            hole_mm: 9.77,
+            dot_mm: 1.5875,
+            dot_white: false,
         }
     }
 }
@@ -87,6 +135,17 @@ pub struct BorderGrommetState {
     pub color: Color,
     pub grommets: bool,
     pub grommet: GrommetParams,
+    /// The finished size typed in (#4811): the page becomes this size,
+    /// the design kept centred, before the hem goes round it.
+    pub set_size: bool,
+    pub size: Size,
+    /// Named finishing guides (#4811): the hem's outer edge (no fill and
+    /// no outline, on the printed layer), the finished edge and the safe
+    /// area `safe_mm` inside it (on the guides layer).
+    pub guides: bool,
+    pub safe_mm: f64,
+    /// Dimensions of the finished size on the guides layer.
+    pub dimensions: bool,
 }
 
 impl Default for BorderGrommetState {
@@ -99,6 +158,64 @@ impl Default for BorderGrommetState {
             color: Color::WHITE,
             grommets: false,
             grommet: GrommetParams::default(),
+            set_size: false,
+            size: Size::new(1828.8, 609.6),
+            guides: false,
+            safe_mm: 25.4,
+            dimensions: false,
+        }
+    }
+}
+
+impl BorderGrommetState {
+    /// The banner set-up in one go (#4811): a 1 in hem of stretched
+    /// edges, 3/4 in grommets drawn as rings round a printed 1/16 in dot,
+    /// their centres 1/2 in in from the finished edge, in every corner
+    /// and at most 24 in apart along every edge, the finishing guides
+    /// with a 1 in safe area, the source and the finished size kept.
+    pub fn banner(&self) -> BorderGrommetState {
+        BorderGrommetState {
+            source: self.source,
+            add_border: true,
+            border: BorderKind::Stretch,
+            width_mm: 25.4,
+            color: self.color,
+            grommets: true,
+            grommet: GrommetParams {
+                diameter_mm: 19.05,
+                margin_mm: 12.7,
+                by_count: false,
+                spacing_mm: 609.6,
+                count_per_edge: 4,
+                corners: true,
+                top: true,
+                bottom: true,
+                left: true,
+                right: true,
+                use_border: false,
+                at_most: true,
+                from_finished: true,
+                look: GrommetLook::Ring,
+                hole_mm: 9.77,
+                dot_mm: 1.5875,
+                dot_white: self.grommet.dot_white,
+            },
+            set_size: self.set_size,
+            size: self.size,
+            guides: true,
+            safe_mm: 25.4,
+            dimensions: self.dimensions,
+        }
+    }
+
+    /// What the border goes round: `area`, or a finished size typed in,
+    /// centred on it.
+    pub fn design_area(&self, area: Rect) -> Rect {
+        let ok = |v: f64| v.is_finite() && v >= 1.0;
+        if self.set_size && ok(self.size.width) && ok(self.size.height) {
+            Rect::from_center_size(area.center(), self.size)
+        } else {
+            area
         }
     }
 }
@@ -115,7 +232,27 @@ impl BorderGrommetState {
 
     /// Something to add: a border or grommets.
     pub fn does_something(&self) -> bool {
-        self.border_mm() > 0.0 || self.grommets
+        self.border_mm() > 0.0 || self.grommets || self.guides || self.dimensions || self.set_size
+    }
+
+    /// The finished edge and the safe area on the final page of `size`
+    /// (the border's inner edge, and that less the safe margin; `None`
+    /// when the margin leaves nothing).
+    pub fn finished_rects(&self, size: Size) -> (Rect, Option<Rect>) {
+        let b = self.border_mm();
+        let finished = Rect::new(b, b, size.width - b, size.height - b);
+        let m = if self.safe_mm.is_finite() {
+            self.safe_mm.max(0.0)
+        } else {
+            0.0
+        };
+        let safe = Rect::new(
+            finished.x0 + m,
+            finished.y0 + m,
+            finished.x1 - m,
+            finished.y1 - m,
+        );
+        (finished, (safe.width() > 1e-6 && safe.height() > 1e-6).then_some(safe))
     }
 
     /// The grommet centres on the final page of `size`.
@@ -145,6 +282,8 @@ impl BorderGrommetState {
 fn grommet_inset(g: &GrommetParams, border_mm: f64) -> f64 {
     if g.use_border && border_mm > 0.0 {
         border_mm / 2.0
+    } else if g.from_finished {
+        border_mm.max(0.0) + g.margin_mm.max(0.0)
     } else {
         g.margin_mm.max(0.0) + g.diameter_mm.max(0.0) / 2.0
     }
@@ -237,6 +376,8 @@ pub fn grommet_centers(size: Size, g: &GrommetParams, border_mm: f64) -> Vec<Poi
     let count_along = |len: f64| -> usize {
         if g.by_count {
             (g.count_per_edge as usize).max(2)
+        } else if g.spacing_mm > 1e-6 && g.at_most {
+            ((len / g.spacing_mm - 1e-9).ceil().max(0.0) as usize + 1).max(2)
         } else if g.spacing_mm > 1e-6 {
             ((len / g.spacing_mm).floor() as usize + 1).max(2)
         } else {
@@ -425,13 +566,40 @@ fn bitmap_shape(app: &mut App, rect: Rect, img: &image::RgbaImage, name: &str) -
     Some(s)
 }
 
+/// A shape named `name` with no outline and `fill`.
+fn named(app: &mut App, kind: ShapeKind, fill: Fill, stroke: Option<Stroke>, name: &str) -> Shape {
+    let id = app.engine.new_shape_id();
+    let mut s = Shape::new(id, kind);
+    s.fill = fill;
+    s.stroke = stroke;
+    s.name = Some(name.into());
+    s
+}
+
+fn rect_kind(r: Rect) -> ShapeKind {
+    ShapeKind::Rect {
+        rect: r,
+        radius: 0.0,
+        corners: None,
+    }
+}
+
+fn circle_kind(c: Point, d: f64) -> ShapeKind {
+    ShapeKind::Ellipse {
+        rect: Rect::from_center_size(c, Size::new(d, d)),
+        arc: None,
+    }
+}
+
 /// Apply the dialog: resize the page, recentre the design and add the
-/// border and grommets on a new layer. Returns the number of grommets.
+/// border and grommets on a new layer, the rings and finishing guides on
+/// a layer under it that does not print. Returns the number of grommets.
 pub fn apply(app: &mut App, st: &BorderGrommetState) -> usize {
     let page = app.page;
     let Some(area) = source_area(app, st.source) else {
         return 0;
     };
+    let area = st.design_area(area);
     let old = area.size();
     let b = st.border_mm();
     let new_size = st.final_size(old);
@@ -452,6 +620,8 @@ pub fn apply(app: &mut App, st: &BorderGrommetState) -> usize {
         _ => None,
     };
 
+    let rings = st.grommets && st.grommet.look == GrommetLook::Ring;
+    let guides_layer = rings || st.guides || st.dimensions;
     let mut cmds = Vec::new();
     if reshaped {
         cmds.push(Command::ResizePage {
@@ -476,6 +646,13 @@ pub fn apply(app: &mut App, st: &BorderGrommetState) -> usize {
             });
         }
     }
+    // The guides' layer first, so the printed dots lie over the rings.
+    if guides_layer {
+        cmds.push(Command::AddLayer {
+            page,
+            name: crate::i18n::tr("border_grommet.guides_layer"),
+        });
+    }
     cmds.push(Command::AddLayer {
         page,
         name: crate::i18n::tr("border_grommet.layer_name"),
@@ -484,34 +661,36 @@ pub fn apply(app: &mut App, st: &BorderGrommetState) -> usize {
         app.status = format!("Border and Grommet: {e}");
         return 0;
     }
-    let Some(layer) = app
+    let layers: Vec<tracedraw_core::LayerId> = app
         .doc()
         .page(page)
-        .ok()
-        .and_then(|p| p.layers.last())
-        .map(|l| l.id)
-    else {
+        .map(|p| p.layers.iter().map(|l| l.id).collect())
+        .unwrap_or_default();
+    let Some(&layer) = layers.last() else {
         return 0;
     };
+    let guides = guides_layer
+        .then(|| layers.len().checked_sub(2).and_then(|i| layers.get(i)).copied())
+        .flatten();
 
     let mut shapes: Vec<Shape> = Vec::new();
+    let mut guide_shapes: Vec<Shape> = Vec::new();
     let border_name = crate::i18n::tr("border_grommet.object_border");
     match st.border {
         _ if b <= 0.0 => {}
         BorderKind::Solid => {
             let outer = Rect::new(0.0, 0.0, new_size.width, new_size.height);
             let inner = Rect::new(b, b, old.width + b, old.height + b);
-            let id = app.engine.new_shape_id();
-            let mut s = Shape::new(
-                id,
+            let s = named(
+                app,
                 ShapeKind::Path {
                     path: frame_path(outer, inner),
                     closed: true,
                 },
+                Fill::Solid(st.color),
+                None,
+                &border_name,
             );
-            s.fill = Fill::Solid(st.color);
-            s.stroke = None;
-            s.name = Some(border_name.clone());
             shapes.push(s);
         }
         _ => {
@@ -524,32 +703,108 @@ pub fn apply(app: &mut App, st: &BorderGrommetState) -> usize {
             }
         }
     }
+    if st.guides {
+        // The hem's outer edge, named so it can be found when the print
+        // is set up; it neither fills nor outlines.
+        let whole = Rect::new(0.0, 0.0, new_size.width, new_size.height);
+        let hem = crate::i18n::tr("border_grommet.object_hem");
+        let s = named(app, rect_kind(whole), Fill::None, None, &hem);
+        shapes.insert(0, s);
+        let (finished, safe) = st.finished_rects(new_size);
+        let name = crate::i18n::tr("border_grommet.object_finished");
+        let s = named(
+            app,
+            rect_kind(finished),
+            Fill::None,
+            Some(Stroke::hairline(Color::rgb8(0xE0, 0, 0x80))),
+            &name,
+        );
+        guide_shapes.push(s);
+        if let Some(safe) = safe {
+            let mut dashed = Stroke::hairline(Color::rgb8(0, 0x80, 0xE0));
+            dashed.dash = vec![4.0, 3.0];
+            let name = crate::i18n::tr("border_grommet.object_safe");
+            let s = named(app, rect_kind(safe), Fill::None, Some(dashed), &name);
+            guide_shapes.push(s);
+        }
+    }
 
     let mut count = 0;
     if st.grommets {
-        let d = st.grommet.diameter_mm.max(0.1);
+        let g = &st.grommet;
+        let d = g.diameter_mm.max(0.1);
         let name = crate::i18n::tr("border_grommet.object_grommet");
         for c in st.grommets_on(new_size) {
-            let id = app.engine.new_shape_id();
-            let mut s = Shape::new(
-                id,
-                ShapeKind::Ellipse {
-                    rect: Rect::from_center_size(c, Size::new(d, d)),
-                    arc: None,
-                },
-            );
-            s.fill = Fill::None;
-            s.stroke = Some(Stroke::hairline(Color::BLACK));
-            s.name = Some(name.clone());
-            shapes.push(s);
             count += 1;
+            if g.look == GrommetLook::Outline || guides.is_none() {
+                let s = named(
+                    app,
+                    circle_kind(c, d),
+                    Fill::None,
+                    Some(Stroke::hairline(Color::BLACK)),
+                    &name,
+                );
+                shapes.push(s);
+                continue;
+            }
+            // The ring with its hole, shown on the guides layer.
+            let (r, gr, bl) = RING_COLOR;
+            let ring = named(
+                app,
+                circle_kind(c, d),
+                Fill::Solid(Color::rgb8(r, gr, bl)),
+                Some(Stroke::hairline(Color::BLACK)),
+                &name,
+            );
+            guide_shapes.push(ring);
+            let hole_d = g.hole_mm.clamp(0.0, d);
+            if hole_d > 0.0 {
+                let hole_name = crate::i18n::tr("border_grommet.object_hole");
+                let hole = named(
+                    app,
+                    circle_kind(c, hole_d),
+                    Fill::Solid(Color::WHITE),
+                    Some(Stroke::hairline(Color::BLACK)),
+                    &hole_name,
+                );
+                guide_shapes.push(hole);
+            }
+            // The dot that prints, to punch the hole on.
+            let dot_d = g.dot_mm.clamp(0.1, d);
+            let dot_name = crate::i18n::tr("border_grommet.object_dot");
+            let color = if g.dot_white {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+            let dot = named(app, circle_kind(c, dot_d), Fill::Solid(color), None, &dot_name);
+            shapes.push(dot);
         }
     }
-    if !shapes.is_empty() {
-        let cmds: Vec<Command> = shapes
-            .into_iter()
-            .map(|shape| Command::AddShape { layer, shape })
-            .collect();
+    let mut cmds: Vec<Command> = shapes
+        .into_iter()
+        .map(|shape| Command::AddShape { layer, shape })
+        .collect();
+    if let Some(gl) = guides {
+        cmds.extend(
+            guide_shapes
+                .into_iter()
+                .map(|shape| Command::AddShape { layer: gl, shape }),
+        );
+        if st.dimensions {
+            let (finished, _) = st.finished_rects(new_size);
+            let gap = app.add_dimensions_gap().max(b + 10.0);
+            for m in crate::dimensions::box_measures(finished, gap) {
+                let shape = app.dimension_group(m);
+                cmds.push(Command::AddShape { layer: gl, shape });
+            }
+        }
+        cmds.push(Command::SetLayerPrintable {
+            layer: gl,
+            printable: false,
+        });
+    }
+    if !cmds.is_empty() {
         if let Err(e) = app.engine.run_batch("Border and Grommet", &cmds) {
             app.status = format!("Border and Grommet: {e}");
         }
@@ -873,5 +1128,121 @@ mod tests {
             let p = strip.get_pixel(strip.width() / 2, strip.height() / 2);
             assert!(p[1] > 150 && p[0] < 60, "green edge, got {p:?}");
         }
+    }
+    /// #4811: the banner set-up in one go. A 72 x 24 in banner typed in
+    /// gets a 1 in hem (the page 74 x 26 in), grommet centres 1/2 in in
+    /// from the finished edge in every corner and at most 24 in apart,
+    /// drawn as brass rings round a printed dot; the rings, the finished
+    /// edge, the safe area and the dimensions sit on a layer that does not
+    /// print, the dots and the named hem edge on the printed one.
+    #[test]
+    fn a_banner_is_set_up_in_one_go() {
+        let inch = 25.4;
+        let mut app = App::headless();
+        let design = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 50.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a rectangle");
+        let st = BorderGrommetState {
+            set_size: true,
+            size: Size::new(72.0 * inch, 24.0 * inch),
+            dimensions: true,
+            ..Default::default()
+        }
+        .banner();
+        assert!(st.add_border && st.grommets && st.guides && st.set_size);
+        let final_size = Size::new(74.0 * inch, 26.0 * inch);
+        let first_page = app.page_size();
+        // 1/2 in in from the finished edge: 1.5 in from the page's.
+        let centres = st.grommets_on(final_size);
+        let m = 1.5 * inch;
+        assert!(centres.contains(&Point::new(m, m)));
+        assert!(centres.contains(&Point::new(final_size.width - m, final_size.height - m)));
+        // Along the top: 71 in between the corners, at most 24 apart: 3
+        // gaps of 23.67 in, 4 grommets.
+        let top = centres
+            .iter()
+            .filter(|c| (c.y - (final_size.height - m)).abs() < 1e-6)
+            .count();
+        assert_eq!(top, 4);
+        let n = apply(&mut app, &st);
+        assert_eq!(n, centres.len());
+        let size = app.page_size();
+        assert!((size.width - final_size.width).abs() < 1e-6, "{size:?}");
+        assert!((size.height - final_size.height).abs() < 1e-6, "{size:?}");
+        // The page's art keeps its place round the middle of the banner.
+        let b = app.visual_bounds(app.doc().find_shape(design).expect("kept"));
+        let off = 30.0 - first_page.width / 2.0;
+        assert!((b.center().x - (final_size.width / 2.0 + off)).abs() < 1e-6, "{b:?}");
+        let page = app.doc().page(app.page).expect("page").clone();
+        let n_layers = page.layers.len();
+        let printed = &page.layers[n_layers - 1];
+        let guides = &page.layers[n_layers - 2];
+        assert!(printed.printable && !guides.printable);
+        let named = |l: &tracedraw_core::Layer, key: &str| {
+            let name = crate::i18n::tr(key);
+            l.shapes
+                .iter()
+                .filter(|s| s.name.as_deref() == Some(name.as_str()))
+                .count()
+        };
+        assert_eq!(named(printed, "border_grommet.object_dot"), n);
+        assert_eq!(named(printed, "border_grommet.object_hem"), 1);
+        assert_eq!(named(printed, "border_grommet.object_grommet"), 0);
+        assert_eq!(named(guides, "border_grommet.object_grommet"), n);
+        assert_eq!(named(guides, "border_grommet.object_hole"), n);
+        assert_eq!(named(guides, "border_grommet.object_finished"), 1);
+        assert_eq!(named(guides, "border_grommet.object_safe"), 1);
+        assert_eq!(
+            guides
+                .shapes
+                .iter()
+                .filter(|s| crate::dimensions::is_dimension(s))
+                .count(),
+            2
+        );
+        // The hem's edge is the whole page with no fill and no outline;
+        // the dots are black, 1/16 in.
+        let hem_name = crate::i18n::tr("border_grommet.object_hem");
+        let hem = printed
+            .shapes
+            .iter()
+            .find(|s| s.name.as_deref() == Some(hem_name.as_str()))
+            .expect("hem");
+        assert!(matches!(hem.fill, Fill::None) && hem.stroke.is_none());
+        let dot_name = crate::i18n::tr("border_grommet.object_dot");
+        let dot = printed
+            .shapes
+            .iter()
+            .find(|s| s.name.as_deref() == Some(dot_name.as_str()))
+            .expect("dot");
+        assert_eq!(dot.fill, Fill::Solid(Color::BLACK));
+        assert!((dot.bounds().width() - inch / 16.0).abs() < 1e-6);
+        // The finished edge and the safe area.
+        let (finished, safe) = st.finished_rects(final_size);
+        let near = |a: Rect, b: Rect| {
+            [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1]
+                .iter()
+                .all(|d| d.abs() < 1e-6)
+        };
+        assert!(near(finished, Rect::new(inch, inch, 73.0 * inch, 25.0 * inch)), "{finished:?}");
+        let safe = safe.expect("a safe area");
+        assert!(near(safe, Rect::new(2.0 * inch, 2.0 * inch, 72.0 * inch, 24.0 * inch)), "{safe:?}");
+        // The rings only shown: the plain look still prints its circles.
+        let plain = BorderGrommetState {
+            grommets: true,
+            ..Default::default()
+        };
+        let mut app = App::headless();
+        let before = app.doc().page(app.page).expect("page").layers.len();
+        apply(&mut app, &plain);
+        assert_eq!(
+            app.doc().page(app.page).expect("page").layers.len(),
+            before + 1,
+            "no guides layer without rings or guides"
+        );
     }
 }

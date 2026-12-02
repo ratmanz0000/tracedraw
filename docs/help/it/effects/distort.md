@@ -36,4 +36,4 @@ La barra delle proprietà mostra e modifica la distorsione selezionata:
 - per il vortice, **in senso orario** o **in senso antiorario**, il numero di
   **rotazioni** complete e i **gradi** aggiuntivi.
 
-[[menu.object > menu.object.clear_effect]] rimuove la distorsione.
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] rimuove la distorsione.

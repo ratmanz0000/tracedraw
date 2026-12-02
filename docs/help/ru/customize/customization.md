@@ -69,7 +69,7 @@
 [[bars.palette]], а также панели инструментов [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] и [[menu.window.toolbar_transform]].
 [[options.reset]] возвращает панели на место. В разделе [[options.other]]:
-[[bars.lock]] и [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] и [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

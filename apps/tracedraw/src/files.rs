@@ -406,6 +406,24 @@ pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// The first `n` bytes of a file (fewer when it is shorter; empty when
+/// it cannot be read), to tell what it holds without reading it all.
+pub fn head(path: impl AsRef<Path>, n: usize) -> Vec<u8> {
+    let path = path.as_ref();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if !WEB {
+        use std::io::Read;
+        let mut out = Vec::new();
+        if let Ok(f) = std::fs::File::open(path) {
+            let _ = f.take(n as u64).read_to_end(&mut out);
+        }
+        return out;
+    }
+    let mut out = read(path).unwrap_or_default();
+    out.truncate(n);
+    out
+}
+
 /// Read a whole file as UTF-8 text.
 pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
     let bytes = read(path)?;
@@ -433,6 +451,51 @@ pub fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result
         return crate::android::documents::write(&uri, bytes.as_ref());
     }
     replace_with(path, |w| std::io::Write::write_all(w, bytes.as_ref()))
+}
+
+/// Create a new file, appending ` (2)`, ` (3)` and so on to the stem when
+/// its name is already taken. Return the path that was written.
+pub(crate) fn write_unique(path: &Path, bytes: Vec<u8>) -> std::io::Result<PathBuf> {
+    use std::io::{ErrorKind, Write as _};
+
+    let memory = in_memory(path);
+    if (WEB && !memory) || is_document_path(path) {
+        return write(path, bytes).map(|()| path.to_path_buf());
+    }
+    let stem = path.file_stem().unwrap_or_default();
+    let extension = path.extension();
+    let mut target = path.to_path_buf();
+    let mut number = 2;
+    loop {
+        if memory {
+            // The browser's store is local to this thread.
+            if !STORE.with(|s| s.borrow().contains_key(&target)) {
+                store(&target, bytes);
+                return Ok(target);
+            }
+        } else {
+            match std::fs::File::create_new(&target) {
+                Ok(mut file) => {
+                    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+                    drop(file);
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    return result.map(|()| target);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut name = stem.to_os_string();
+        name.push(format!(" ({number})"));
+        if let Some(extension) = extension {
+            name.push(".");
+            name.push(extension);
+        }
+        target.set_file_name(name);
+        number += 1;
+    }
 }
 
 /// Write a file as `fill` makes it, without holding the whole file in
@@ -819,6 +882,50 @@ pub fn pick_folder_into(token: FolderToken, start: Option<&Path>, key: &str) {
     let _ = (token, start, key);
 }
 
+/// Show an existing output folder in the desktop file manager.
+pub(crate) fn open_folder(_token: FolderToken, path: &Path) -> Result<(), String> {
+    if !is_dir(path) {
+        return Err(crate::i18n::tr("dialog.no_such_folder"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+        let folder: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: The verb and folder are null-terminated, and the folder
+        // stays alive for the call. A successful COM init is balanced here.
+        let result = unsafe {
+            let initialized = CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            );
+            let result = ShellExecuteW(
+                0,
+                windows_sys::w!("open"),
+                folder.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+            if initialized >= 0 {
+                CoUninitialize();
+            }
+            result
+        };
+        if result <= 32 {
+            return Err(crate::i18n::tr("status.could_not_open_viewer"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    crate::export::open_with_system(path)
+}
+
 /// Choose a folder and resume an action on the UI thread after a selection.
 pub fn pick_folder_with(
     token: FolderToken,
@@ -1160,11 +1267,11 @@ pub fn places() -> Vec<(Place, PathBuf)> {
         }
     }
     if cfg!(windows) {
-        for letter in b'C'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            if root.is_dir() {
-                out.push((Place::Root, root));
-            }
+        // The drive letters Windows has, without touching the drives: a
+        // mapped network drive that is offline or a card reader with no
+        // card can keep the dialog from opening for minutes (#4706).
+        for root in windows_drive_roots() {
+            out.push((Place::Root, root));
         }
     } else {
         out.push((Place::Root, PathBuf::from("/")));
@@ -1175,6 +1282,28 @@ pub fn places() -> Vec<(Place, PathBuf)> {
         }
     }
     out
+}
+
+/// The drive roots (`C:\\` to `Z:\\`) Windows lists as present, read from
+/// its drive table rather than from the drives themselves (#4706).
+#[cfg(windows)]
+fn windows_drive_roots() -> Vec<PathBuf> {
+    // SAFETY: GetLogicalDrives takes no arguments and only reads a mask.
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    drive_roots_in(mask)
+}
+
+#[cfg(not(windows))]
+fn windows_drive_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The roots of the drives `mask` has (bit 0 for `A:`), from `C:` on.
+pub(crate) fn drive_roots_in(mask: u32) -> Vec<PathBuf> {
+    (b'C'..=b'Z')
+        .filter(|l| mask & (1 << (l - b'A')) != 0)
+        .map(|l| PathBuf::from(format!("{}:\\", l as char)))
+        .collect()
 }
 
 /// The cloud storage folders the desktop programs of OneDrive, Dropbox,
@@ -1512,6 +1641,60 @@ pub fn picture_decode_limit() -> u64 {
     } else {
         tracedraw_io::pdf_import::FULL_PICTURE_PIXELS.saturating_mul(8)
     }
+}
+
+/// The pixels of a decoded picture as 8-bit RGBA, or why there is not
+/// memory for them. The image library's own conversion takes the room
+/// for the new pixels with a check that stops the program when it is
+/// refused: a 32-bit copy reading a 4961 x 7016 pixel photo asked for
+/// 139 MB more beside the decoded one and closed (#4524). Here the room
+/// is asked for first and a refusal is an answer, so the picture is not
+/// read and the program goes on. RGBA pictures are taken as they are,
+/// RGB and grey ones are widened here; the others go to the library
+/// once their room is known to be there.
+pub fn rgba8_of(img: image::DynamicImage) -> Result<image::RgbaImage, String> {
+    use image::DynamicImage as D;
+    let (w, h) = (img.width(), img.height());
+    if let D::ImageRgba8(rgba) = img {
+        return Ok(rgba);
+    }
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| no_memory_for(w, h))?;
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| no_memory_for(w, h))?;
+    match &img {
+        D::ImageRgb8(rgb) => {
+            for p in rgb.as_raw().chunks_exact(3) {
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        }
+        D::ImageLuma8(grey) => {
+            for &g in grey.as_raw() {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        D::ImageLumaA8(grey) => {
+            for p in grey.as_raw().chunks_exact(2) {
+                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+        }
+        _ => {
+            // The room is there; give it back to the library's own copy.
+            drop(out);
+            return Ok(img.into_rgba8());
+        }
+    }
+    image::RgbaImage::from_raw(w, h, out).ok_or_else(|| no_memory_for(w, h))
+}
+
+/// The answer of [`rgba8_of`] when the memory is refused.
+fn no_memory_for(w: u32, h: u32) -> String {
+    crate::i18n::trf(
+        "status.picture_no_memory",
+        &[("w", &w.to_string()), ("h", &h.to_string())],
+    )
 }
 
 /// Decode a picture file (any format the image crate was built with)
@@ -2805,6 +2988,31 @@ mod tests {
         assert!(decode_picture(&png[..png.len() / 2]).is_err());
     }
 
+    /// #4524: pictures are widened to RGBA without the image library's
+    /// conversion, which stopped the program when memory was refused;
+    /// the pixels come out as the library makes them.
+    #[test]
+    fn pictures_widen_to_rgba_as_the_library_does() {
+        let rgb = image::RgbImage::from_fn(5, 3, |x, y| image::Rgb([x as u8 * 40, y as u8 * 70, 9]));
+        let grey = image::GrayImage::from_fn(4, 2, |x, y| image::Luma([(x * 50 + y) as u8]));
+        let grey_alpha =
+            image::GrayAlphaImage::from_fn(3, 3, |x, y| image::LumaA([x as u8 * 80, y as u8 * 100]));
+        let rgba = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([1, 2, x as u8, y as u8]));
+        let wide = image::DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(2, 2, |x, _| {
+            image::Rgb([x as u16 * 30000, 65535, 0])
+        }));
+        for img in [
+            image::DynamicImage::ImageRgb8(rgb),
+            image::DynamicImage::ImageLuma8(grey),
+            image::DynamicImage::ImageLumaA8(grey_alpha),
+            image::DynamicImage::ImageRgba8(rgba),
+            wide,
+        ] {
+            let want = img.to_rgba8();
+            assert_eq!(rgba8_of(img).expect("room"), want);
+        }
+    }
+
     /// iPhones and iPads (also iPadOS, which calls itself a Mac with a
     /// touch screen) and Android browsers get a picker without extension
     /// filters; Macs, Windows and Linux keep them (#1311).
@@ -3225,6 +3433,18 @@ mod tests {
         assert_eq!(read(&p).unwrap(), vec![1, 2, 3]);
         assert!(read(dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save As lists the drive letters from the drive table (#4706).
+    #[test]
+    fn drive_letters_come_from_the_drive_table_without_reading_the_drives() {
+        // A, B, C, E and Z present: the floppy letters stay out.
+        let mask = 0b11 | (1 << 2) | (1 << 4) | (1 << 25);
+        let roots: Vec<String> = drive_roots_in(mask)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(roots, ["C:\\", "E:\\", "Z:\\"]);
     }
 
     /// The Save Drawing dialog lists the mounted drives (#1391): those

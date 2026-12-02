@@ -61,7 +61,7 @@ cor, a largura, o estilo, os cantos, as pontas e as setas na seção
   redimensiona o objeto.
 
 Para transformar um contorno em um objeto que pode ser preenchido, escolha
-[[menu.object > menu.object.convert_outline_to_object]] (<kbd>Ctrl+Shift+Q</kbd>).
+[[menu.object > menu.object.convert > menu.object.convert_outline_to_object]] (<kbd>Ctrl+Shift+Q</kbd>).
 As configurações dos novos objetos são explicadas em
 [Estilos de objeto e padrões](../templates-styles/object-styles.md#document-defaults).
 

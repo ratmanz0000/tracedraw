@@ -30,6 +30,10 @@ struct PreviewKey {
     document: (u64, u64),
     page: tracedraw_core::PageId,
     font_generation: u64,
+    /// The part of the page shown (its edges' bits): zooming keeps the
+    /// picture's pixel size, so without it the old picture stayed while
+    /// the page sheet under it grew or shrank (#4707).
+    area: [u64; 4],
 }
 
 pub fn begin(app: &mut App, ctx: &egui::Context, selected_only: bool) {
@@ -343,6 +347,7 @@ pub fn fullscreen(app: &mut App, ui: &mut Ui) {
                 document: (app.engine.instance(), app.engine.revision()),
                 page: app.page,
                 font_generation: app.font_generation,
+                area: [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(f64::to_bits),
             };
             let view = tracedraw_render::ViewTransform {
                 zoom: pixel_zoom,
@@ -787,5 +792,54 @@ mod tests {
         run(&mut app, 10.0, (1200.0, 800.0), true, Vec::new());
         let again = key(&app).expect("drawn again");
         assert_ne!(again, made, "drawn again at the new size");
+    }
+
+    /// #4707: zooming the preview with the wheel draws the drawing again at
+    /// the new zoom, so it stays on the page instead of keeping the old
+    /// picture over a page sheet that grows or shrinks.
+    #[test]
+    fn zooming_the_preview_draws_the_drawing_again() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let run = |app: &mut App, t: f64, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            input.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    focused: Some(true),
+                    fullscreen: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+        };
+        let key = |app: &App| {
+            app.preview_session
+                .as_ref()
+                .and_then(|s| s.texture.as_ref().map(|(k, _)| k.clone()))
+        };
+        run(&mut app, 0.0, Vec::new());
+        run(&mut app, 0.1, vec![f9()]);
+        run(&mut app, 1.0, Vec::new());
+        let first = key(&app).expect("the preview picture");
+        apply_preview_keys(
+            &mut app,
+            &[PreviewInput::Zoom(1.5)],
+            egui::vec2(1400.0, 900.0),
+        );
+        run(&mut app, 2.0, Vec::new());
+        let zoomed = key(&app).expect("the zoomed picture");
+        assert_eq!((zoomed.width, zoomed.height), (first.width, first.height));
+        assert_ne!(zoomed, first, "drawn again at the new zoom");
     }
 }

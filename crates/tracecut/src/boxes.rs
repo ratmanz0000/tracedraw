@@ -22,7 +22,27 @@
 //!
 //! The panels are laid out from a corner with a gap between them: the
 //! front, the back, the left and the right side in a row, the bottom and
-//! the top in a row above.
+//! the top in a row above, the dividers in a row above those.
+//!
+//! Fitting (#4758): Play makes every finger narrower by `play` (half on
+//! each side), so each slot is that much wider than the finger it takes;
+//! Burn grows every outline outward by `burn` (half the beam's or the
+//! bit's kerf), so the parts come out at their size after the cut.
+//! Inside corners can be relieved for a round router bit (#4757): a
+//! dog-bone is a half circle of the bit's radius `r` centred `r` from
+//! the corner along its bisector, out into the opening, so the circle
+//! passes through the corner and meets both edges `r * sqrt(2)` from it;
+//! a T-bone is a half circle centred `r` from the corner along the
+//! joint's side wall, cutting `2 r` along that wall into the finger's
+//! side, hidden in the mating panel's thickness.
+//!
+//! Dividers (#4758) stand inside the box on its bottom, as tall as the
+//! inside: dividers across the width run front to back (the inside
+//! depth less the play), dividers across the depth run side to side, at
+//! equal spaces. Where they cross they are halved into each other: the
+//! ones across the width slotted from the top, the others from the
+//! bottom, half the height each, the slots a thickness plus the play
+//! wide.
 
 use crate::cut::{fin, polygon_path};
 use tracedraw_core::geometry::{BezPath, Point};
@@ -33,6 +53,18 @@ pub enum Sizes {
     #[default]
     Outside,
     Inside,
+}
+
+/// How the inside corners of the joints are relieved for a round bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Relief {
+    /// Square inside corners (a laser, or a bit small enough).
+    #[default]
+    None,
+    /// A half circle out along the corner's bisector.
+    DogBone,
+    /// A half circle along the joint's side wall.
+    TBone,
 }
 
 /// Settings of [`panels`], lengths in millimetres.
@@ -49,6 +81,17 @@ pub struct BoxSpec {
     pub open_top: bool,
     /// Between the panels laid out.
     pub gap: f64,
+    /// Every outline grown outward by this much (half the kerf).
+    pub burn: f64,
+    /// Every finger this much narrower than its slot.
+    pub play: f64,
+    /// How the inside corners are relieved, and the bit's diameter.
+    pub relief: Relief,
+    pub tool: f64,
+    /// Dividers across the width (running front to back) and across the
+    /// depth (running side to side).
+    pub dividers_x: u32,
+    pub dividers_y: u32,
 }
 
 impl Default for BoxSpec {
@@ -62,6 +105,12 @@ impl Default for BoxSpec {
             sizes: Sizes::Outside,
             open_top: false,
             gap: 5.0,
+            burn: 0.0,
+            play: 0.0,
+            relief: Relief::None,
+            tool: 3.175,
+            dividers_x: 0,
+            dividers_y: 0,
         }
     }
 }
@@ -70,6 +119,11 @@ pub const SIZE_RANGE: (f64, f64) = (1.0, 10_000.0);
 pub const THICKNESS_RANGE: (f64, f64) = (0.1, 100.0);
 pub const FINGER_RANGE: (f64, f64) = (0.5, 1000.0);
 pub const GAP_RANGE: (f64, f64) = (0.0, 1000.0);
+pub const BURN_RANGE: (f64, f64) = (0.0, 5.0);
+pub const PLAY_RANGE: (f64, f64) = (0.0, 5.0);
+pub const TOOL_RANGE: (f64, f64) = (0.1, 50.0);
+/// The most dividers each way.
+pub const MAX_DIVIDERS: u32 = 20;
 
 /// The most stretches one joint is split into.
 pub const MAX_FINGERS: usize = 999;
@@ -90,6 +144,10 @@ pub enum PanelKind {
     Right,
     Bottom,
     Top,
+    /// A divider across the width, running front to back.
+    DividerX,
+    /// A divider across the depth, running side to side.
+    DividerY,
 }
 
 /// What one side of a panel is.
@@ -157,7 +215,12 @@ pub struct Panel {
     pub height: f64,
     /// The bottom, right, top and left sides.
     pub edges: [Edge; 4],
+    /// The outline as designed: the fingers at their size, square inside
+    /// corners.
     pub outline: Vec<Point>,
+    /// What is cut: the outline with the play, the burn and the corner
+    /// relief, in the panel's own space.
+    pub path: BezPath,
 }
 
 impl BoxSpec {
@@ -172,6 +235,11 @@ impl BoxSpec {
             thickness: c(self.thickness, d.thickness, THICKNESS_RANGE),
             finger: c(self.finger, d.finger, FINGER_RANGE),
             gap: c(self.gap, d.gap, GAP_RANGE),
+            burn: c(self.burn, d.burn, BURN_RANGE),
+            play: c(self.play, d.play, PLAY_RANGE),
+            tool: c(self.tool, d.tool, TOOL_RANGE),
+            dividers_x: self.dividers_x.min(MAX_DIVIDERS),
+            dividers_y: self.dividers_y.min(MAX_DIVIDERS),
             ..*self
         }
     }
@@ -215,11 +283,42 @@ pub fn side_point(w: f64, h: f64, side: usize, along: f64, depth: f64) -> Point 
     }
 }
 
+/// The stretches of a side with every finger `play` narrower: each
+/// step between a finger (cut back 0) and a slot moves `play / 2` into
+/// the finger, never past the stretches' ends.
+fn with_play(steps: Vec<(f64, f64, f64)>, play: f64) -> Vec<(f64, f64, f64)> {
+    if play <= 0.0 || steps.len() < 2 {
+        return steps;
+    }
+    let mut out = steps.clone();
+    for k in 0..steps.len() - 1 {
+        let (a, b) = (steps[k], steps[k + 1]);
+        if (a.2 - b.2).abs() < 1e-12 {
+            continue;
+        }
+        let shift = if a.2 < b.2 { -play / 2.0 } else { play / 2.0 };
+        let lo = a.0 + (a.1 - a.0) * 0.1;
+        let hi = b.1 - (b.1 - b.0) * 0.1;
+        let x = (a.1 + shift).clamp(lo.min(hi), hi.max(lo));
+        out[k].1 = x;
+        out[k + 1].0 = x;
+    }
+    out
+}
+
 /// The outline of a `w` x `h` panel with these sides.
 fn outline(w: f64, h: f64, t: f64, edges: &[Edge; 4]) -> Vec<Point> {
+    outline_with(w, h, t, edges, 0.0)
+}
+
+/// [`outline`] with every finger `play` narrower.
+fn outline_with(w: f64, h: f64, t: f64, edges: &[Edge; 4], play: f64) -> Vec<Point> {
     let lens = [w, h, w, h];
-    let steps: Vec<Vec<(f64, f64, f64)>> =
-        edges.iter().zip(lens).map(|(e, l)| e.steps(l, t)).collect();
+    let steps: Vec<Vec<(f64, f64, f64)>> = edges
+        .iter()
+        .zip(lens)
+        .map(|(e, l)| with_play(e.steps(l, t), play))
+        .collect();
     let first = |k: usize| steps[k].first().map_or(0.0, |s| s.2);
     let last = |k: usize| steps[k].last().map_or(0.0, |s| s.2);
     let mut pts: Vec<Point> = Vec::new();
@@ -322,16 +421,193 @@ pub fn panels(spec: &BoxSpec) -> Result<Vec<Panel>, BoxError> {
     if !s.open_top {
         kinds.push((PanelKind::Top, w, d, base));
     }
-    Ok(kinds
+    let mut out: Vec<Panel> = kinds
         .into_iter()
-        .map(|(kind, pw, ph, edges)| Panel {
-            kind,
-            width: pw,
-            height: ph,
-            outline: outline(pw, ph, t, &edges),
-            edges,
+        .map(|(kind, pw, ph, edges)| {
+            let designed = outline(pw, ph, t, &edges);
+            let cut = outline_with(pw, ph, t, &edges, s.play);
+            Panel {
+                kind,
+                width: pw,
+                height: ph,
+                path: cut_path(&cut, pw, ph, &s),
+                outline: designed,
+                edges,
+            }
         })
-        .collect())
+        .collect();
+    out.extend(dividers(&s, w, d, h, top_c));
+    Ok(out)
+}
+
+/// The dividers of the box, halved into each other where they cross.
+fn dividers(s: &BoxSpec, w: f64, d: f64, h: f64, top_c: f64) -> Vec<Panel> {
+    let t = s.thickness;
+    let (nx, ny) = (s.dividers_x as usize, s.dividers_y as usize);
+    if nx == 0 && ny == 0 {
+        return Vec::new();
+    }
+    // The inside, the play kept free at each end.
+    let (iw, id) = (w - 2.0 * t, d - 2.0 * t);
+    let ih = h - t - top_c;
+    let slot = t + s.play;
+    // Where the dividers of the other kind cross, along a divider `len`
+    // long whose ends sit `inset` in from the walls.
+    let crossings = |n: usize, span: f64| -> Vec<f64> {
+        (1..=n).map(|k| span * k as f64 / (n + 1) as f64).collect()
+    };
+    let make = |kind: PanelKind, len: f64, cuts: &[f64], from_top: bool| {
+        let len = (len - s.play).max(t);
+        let inset = s.play / 2.0;
+        let half = ih / 2.0;
+        let mut pts = vec![Point::new(0.0, 0.0)];
+        // The bottom edge, left to right, with the slots cut up into it.
+        if !from_top {
+            for &c in cuts {
+                let (a, b) = (c - inset - slot / 2.0, c - inset + slot / 2.0);
+                pts.push(Point::new(a, 0.0));
+                pts.push(Point::new(a, half));
+                pts.push(Point::new(b, half));
+                pts.push(Point::new(b, 0.0));
+            }
+        }
+        pts.push(Point::new(len, 0.0));
+        pts.push(Point::new(len, ih));
+        // The top edge, right to left, with the slots cut down into it.
+        if from_top {
+            for &c in cuts.iter().rev() {
+                let (a, b) = (c - inset - slot / 2.0, c - inset + slot / 2.0);
+                pts.push(Point::new(b, ih));
+                pts.push(Point::new(b, ih - half));
+                pts.push(Point::new(a, ih - half));
+                pts.push(Point::new(a, ih));
+            }
+        }
+        pts.push(Point::new(0.0, ih));
+        Panel {
+            kind,
+            width: len,
+            height: ih,
+            edges: [Edge::Flat; 4],
+            path: cut_path(&pts, len, ih, s),
+            outline: pts,
+        }
+    };
+    let mut out = Vec::new();
+    // Across the width: front to back, crossed by the ones across the
+    // depth at their places along the depth.
+    let along_d = crossings(ny, id);
+    for _ in 0..nx {
+        out.push(make(PanelKind::DividerX, id, &along_d, true));
+    }
+    let along_w = crossings(nx, iw);
+    for _ in 0..ny {
+        out.push(make(PanelKind::DividerY, iw, &along_w, false));
+    }
+    out
+}
+
+/// The unit direction from `a` to `b` (zero when they meet).
+fn dir(a: Point, b: Point) -> tracedraw_core::geometry::Vec2 {
+    let v = b - a;
+    let l = v.hypot();
+    if l > 1e-12 {
+        v / l
+    } else {
+        tracedraw_core::geometry::Vec2::ZERO
+    }
+}
+
+/// What is cut for the outline `pts` (counter-clockwise) of a `w` x `h`
+/// panel: grown outward by the burn, its inside corners relieved.
+fn cut_path(pts: &[Point], w: f64, h: f64, s: &BoxSpec) -> BezPath {
+    use tracedraw_core::geometry::{Arc, Vec2};
+    let n = pts.len();
+    if n < 3 {
+        return polygon_path(pts);
+    }
+    let normal = |v: Vec2| Vec2::new(v.y, -v.x);
+    // The burn: each corner moved out along both its edges' normals
+    // (the edges meet square, so this is the mitre).
+    let grown: Vec<Point> = (0..n)
+        .map(|i| {
+            let (prev, p, next) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+            let (a, b) = (dir(prev, p), dir(p, next));
+            p + (normal(a) + normal(b)) * s.burn
+        })
+        .collect();
+    if s.relief == Relief::None {
+        return polygon_path(&grown);
+    }
+    let r = s.tool / 2.0;
+    let concave = |i: usize| {
+        let (prev, p, next) = (grown[(i + n - 1) % n], grown[i], grown[(i + 1) % n]);
+        dir(prev, p).cross(dir(p, next)) < -1e-9
+    };
+    let mut path = BezPath::new();
+    let mut started = false;
+    let mut to = |path: &mut BezPath, q: Point| {
+        if started {
+            path.line_to(q);
+        } else {
+            path.move_to(q);
+            started = true;
+        }
+    };
+    for i in 0..n {
+        let (prev, p, next) = (grown[(i + n - 1) % n], grown[i], grown[(i + 1) % n]);
+        if !concave(i) {
+            to(&mut path, p);
+            continue;
+        }
+        let (a, b) = (dir(prev, p), dir(p, next));
+        // Room on each edge: half of it when its other end is relieved
+        // too.
+        let room = |len: f64, shared: bool| if shared { len / 2.0 } else { len };
+        let len_in = room((p - prev).hypot(), concave((i + n - 1) % n));
+        let len_out = room((next - p).hypot(), concave((i + 1) % n));
+        match s.relief {
+            Relief::DogBone => {
+                let r = r.min(len_in / 2f64.sqrt()).min(len_out / 2f64.sqrt());
+                let u = dir(Point::ZERO, (a - b).to_point());
+                let c = p - u * r;
+                let start = p - a * (2f64.sqrt() * r);
+                to(&mut path, start);
+                let v = start - c;
+                let arc = Arc::new(c, (r, r), v.y.atan2(v.x), -std::f64::consts::PI, 0.0);
+                arc.to_cubic_beziers(0.01, |p1, p2, p3| path.curve_to(p1, p2, p3));
+            }
+            _ => {
+                // The wall: the edge across the panel's nearest side.
+                let side_horizontal = {
+                    let d = [p.y, w - p.x, h - p.y, p.x];
+                    let k = (0..4)
+                        .min_by(|&x, &y| d[x].abs().total_cmp(&d[y].abs()))
+                        .unwrap_or(0);
+                    k % 2 == 0
+                };
+                let wall_in = (a.x.abs() < 0.5) == side_horizontal;
+                if wall_in {
+                    let r = r.min(len_in / 2.0);
+                    let c = p - a * r;
+                    let start = p - a * (2.0 * r);
+                    to(&mut path, start);
+                    let v = start - c;
+                    let arc = Arc::new(c, (r, r), v.y.atan2(v.x), -std::f64::consts::PI, 0.0);
+                    arc.to_cubic_beziers(0.01, |p1, p2, p3| path.curve_to(p1, p2, p3));
+                } else {
+                    let r = r.min(len_out / 2.0);
+                    let c = p + b * r;
+                    to(&mut path, p);
+                    let v = p - c;
+                    let arc = Arc::new(c, (r, r), v.y.atan2(v.x), -std::f64::consts::PI, 0.0);
+                    arc.to_cubic_beziers(0.01, |p1, p2, p3| path.curve_to(p1, p2, p3));
+                }
+            }
+        }
+    }
+    path.close_path();
+    path
 }
 
 /// The panels laid out from `corner` (their bottom-left), `gap` apart:
@@ -343,23 +619,40 @@ pub fn layout(panels: &[Panel], corner: Point, gap: f64) -> Vec<BezPath> {
     } else {
         Point::ZERO
     };
-    let walls = |k: &PanelKind| !matches!(k, PanelKind::Bottom | PanelKind::Top);
-    let row_h = panels
-        .iter()
-        .filter(|p| walls(&p.kind))
-        .map(|p| p.height)
-        .fold(0.0, f64::max);
+    // The rows: the walls, the bottom and top, the dividers.
+    let row_of = |k: &PanelKind| match k {
+        PanelKind::Bottom | PanelKind::Top => 1,
+        PanelKind::DividerX | PanelKind::DividerY => 2,
+        _ => 0,
+    };
+    use tracedraw_core::geometry::Shape as _;
+    // What is cut, burn and relief included, sets the room each panel
+    // takes.
+    let bounds = |p: &Panel| p.path.bounding_box();
+    let height_of = |row: usize| {
+        panels
+            .iter()
+            .filter(|p| row_of(&p.kind) == row)
+            .map(|p| bounds(p).height())
+            .fold(0.0, f64::max)
+    };
     let mut out = Vec::new();
-    for (row, y) in [(true, corner.y), (false, corner.y + row_h + gap)] {
+    let mut y = corner.y;
+    for row in 0..3 {
         let mut x = corner.x;
-        for p in panels.iter().filter(|p| walls(&p.kind) == row) {
-            let moved: Vec<Point> = p
-                .outline
-                .iter()
-                .map(|q| Point::new(q.x + x, q.y + y))
-                .collect();
-            out.push(polygon_path(&moved));
-            x += p.width + gap;
+        for p in panels.iter().filter(|p| row_of(&p.kind) == row) {
+            let b = bounds(p);
+            let mut moved = p.path.clone();
+            moved.apply_affine(tracedraw_core::geometry::Affine::translate((
+                x - b.x0,
+                y - b.y0,
+            )));
+            out.push(moved);
+            x += b.width() + gap;
+        }
+        let h = height_of(row);
+        if h > 0.0 {
+            y += h + gap;
         }
     }
     out
@@ -369,6 +662,7 @@ pub fn layout(panels: &[Panel], corner: Point, gap: f64) -> Vec<BezPath> {
 mod tests {
     use super::*;
     use crate::cut::{inside, poly_bounds};
+    use tracedraw_core::geometry::Shape as _;
 
     fn find(ps: &[Panel], k: PanelKind) -> &Panel {
         ps.iter().find(|p| p.kind == k).expect("panel")
@@ -561,7 +855,6 @@ mod tests {
 
     #[test]
     fn the_layout_puts_the_panels_side_by_side() {
-        use tracedraw_core::geometry::Shape as _;
         let ps = panels(&BoxSpec::default()).expect("box");
         let laid = layout(&ps, Point::new(10.0, 20.0), 5.0);
         assert_eq!(laid.len(), 6);
@@ -579,5 +872,200 @@ mod tests {
                 assert!(a.intersect(*b).area() <= 0.0, "{a:?} {b:?}");
             }
         }
+    }
+    /// The corners of `pts` (counter-clockwise) that turn right.
+    fn inside_corners(pts: &[Point]) -> usize {
+        let n = pts.len();
+        (0..n)
+            .filter(|&i| {
+                let (a, p, b) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+                (p - a).cross(b - p) < -1e-9
+            })
+            .count()
+    }
+
+    fn area(p: &BezPath) -> f64 {
+        p.area().abs()
+    }
+
+    /// #4758: Play makes every finger narrower by the play, half on each
+    /// side, so each slot is that much wider than its finger; the corners
+    /// stay. Burn grows every outline outward by the burn.
+    #[test]
+    fn play_loosens_the_joints_and_burn_grows_the_outlines() {
+        let steps = vec![(0.0, 26.0, 0.0), (26.0, 46.0, 6.0), (46.0, 66.0, 0.0), (66.0, 92.0, 6.0)];
+        let loose = with_play(steps.clone(), 0.4);
+        assert_eq!(
+            loose,
+            vec![(0.0, 25.8, 0.0), (25.8, 46.2, 6.0), (46.2, 65.8, 0.0), (65.8, 92.0, 6.0)]
+        );
+        assert_eq!(with_play(steps.clone(), 0.0), steps);
+        // A finger never goes below a tenth of its width.
+        let tight = with_play(vec![(0.0, 2.0, 0.0), (2.0, 4.0, 6.0)], 100.0);
+        assert!(tight[0].1 > 0.0 && tight[0].1 < 2.0, "{tight:?}");
+        // On a real box: the front's fingers are narrower, its size the
+        // same.
+        let t = 6.0;
+        let spec = BoxSpec {
+            play: 0.4,
+            ..Default::default()
+        };
+        let ps = panels(&spec).expect("box");
+        let front = find(&ps, PanelKind::Front);
+        let j = joint(front, 0);
+        let first_step = j.profile()[0].1;
+        let has = |x: f64| front.path.winding(Point::new(x, t / 2.0)) != 0;
+        assert!(has(first_step - 0.3) && !has(first_step - 0.1));
+        assert!(inside(Point::new(first_step - 0.1, t / 2.0), &front.outline));
+        // Burn: every panel's cut outline is 2 x burn larger each way.
+        let burnt = panels(&BoxSpec {
+            burn: 0.1,
+            ..Default::default()
+        })
+        .expect("box");
+        for p in &burnt {
+            let b = p.path.bounding_box();
+            assert!((b.width() - p.width - 0.2).abs() < 1e-9, "{:?} {b:?}", p.kind);
+            assert!((b.height() - p.height - 0.2).abs() < 1e-9, "{:?} {b:?}", p.kind);
+        }
+        let plain = panels(&BoxSpec::default()).expect("box");
+        assert!(area(&burnt[0].path) > area(&plain[0].path));
+    }
+
+    /// #4757: inside corners relieved for a round bit: a T-bone cuts a
+    /// half circle of the bit's radius into each inside corner's side
+    /// wall, a dog-bone a half circle along the corner's bisector less
+    /// the triangle already open, (pi / 2 - 1) r^2 a corner.
+    #[test]
+    fn inside_corners_get_dog_bones_or_t_bones() {
+        let r: f64 = 1.0;
+        for kind in [PanelKind::Front, PanelKind::Left, PanelKind::Bottom] {
+            let plain = panels(&BoxSpec::default()).expect("box");
+            let p0 = find(&plain, kind);
+            let k = inside_corners(&p0.outline) as f64;
+            assert!(k > 4.0, "{kind:?}");
+            assert!((area(&p0.path) - poly_area(&p0.outline)).abs() < 1e-6);
+            for (relief, each) in [
+                (Relief::TBone, std::f64::consts::FRAC_PI_2 * r * r),
+                (Relief::DogBone, (std::f64::consts::FRAC_PI_2 - 1.0) * r * r),
+            ] {
+                let spec = BoxSpec {
+                    relief,
+                    tool: 2.0 * r,
+                    ..Default::default()
+                };
+                let ps = panels(&spec).expect("box");
+                let p = find(&ps, kind);
+                let removed = area(&p0.path) - area(&p.path);
+                assert!(
+                    (removed - k * each).abs() < 0.01 * k,
+                    "{kind:?} {relief:?}: {removed} vs {}",
+                    k * each
+                );
+                // The outline as designed stays square.
+                assert_eq!(p.outline, p0.outline);
+            }
+        }
+        // A dog-bone opens the corner for a square finger: the material
+        // along the edge just before an inside corner is cut away.
+        let spec = BoxSpec {
+            relief: Relief::DogBone,
+            tool: 2.0,
+            ..Default::default()
+        };
+        let ps = panels(&spec).expect("box");
+        let front = find(&ps, PanelKind::Front);
+        let n = front.outline.len();
+        let i = (0..n)
+            .find(|&i| {
+                let o = &front.outline;
+                let (a, p, b) = (o[(i + n - 1) % n], o[i], o[(i + 1) % n]);
+                (p - a).cross(b - p) < -1e-9
+            })
+            .expect("an inside corner");
+        let o = &front.outline;
+        let (a, p) = (o[(i + n - 1) % n], o[i]);
+        let d = (p - a).normalize();
+        let beside = p - d * 0.7 + tracedraw_core::geometry::Vec2::new(-d.y, d.x) * 0.1;
+        assert!(inside(beside, o), "material there as designed");
+        assert_eq!(front.path.winding(beside), 0, "cut away by the dog-bone");
+        // A bit too large for the joint is held to the room there is.
+        let huge = panels(&BoxSpec {
+            relief: Relief::TBone,
+            tool: 50.0,
+            ..Default::default()
+        })
+        .expect("box");
+        for p in &huge {
+            assert!(area(&p.path) > 0.5 * poly_area(&p.outline), "{:?}", p.kind);
+        }
+    }
+
+    fn poly_area(pts: &[Point]) -> f64 {
+        let n = pts.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                a.x * b.y - b.x * a.y
+            })
+            .sum::<f64>()
+            .abs()
+            / 2.0
+    }
+
+    /// #4758: dividers stand on the bottom as tall as the inside, the ones
+    /// across the width front to back, the others side to side, halved
+    /// into each other where they cross; laid out in a row of their own.
+    #[test]
+    fn dividers_are_halved_into_each_other() {
+        let t = 6.0;
+        let spec = BoxSpec {
+            dividers_x: 2,
+            dividers_y: 1,
+            play: 0.2,
+            ..Default::default()
+        };
+        let ps = panels(&spec).expect("box");
+        assert_eq!(ps.len(), 9);
+        let xs: Vec<&Panel> = ps.iter().filter(|p| p.kind == PanelKind::DividerX).collect();
+        let ys: Vec<&Panel> = ps.iter().filter(|p| p.kind == PanelKind::DividerY).collect();
+        assert_eq!((xs.len(), ys.len()), (2, 1));
+        // Inside: 188 x 138 x 88; the play kept free at the ends.
+        let ih = 100.0 - 2.0 * t;
+        assert!((xs[0].height - ih).abs() < 1e-9);
+        assert!((xs[0].width - (150.0 - 2.0 * t - 0.2)).abs() < 1e-9);
+        assert!((ys[0].width - (200.0 - 2.0 * t - 0.2)).abs() < 1e-9);
+        // The ones across the width are slotted from the top at the
+        // middle of the depth, the slot a thickness and the play wide.
+        let x = xs[0];
+        let mid = (150.0 - 2.0 * t) / 2.0 - 0.1;
+        assert!(!inside(Point::new(mid, ih - 1.0), &x.outline));
+        assert!(!inside(Point::new(mid + 3.0, ih - 1.0), &x.outline));
+        assert!(inside(Point::new(mid + 3.2, ih - 1.0), &x.outline));
+        assert!(inside(Point::new(mid, ih / 2.0 - 1.0), &x.outline));
+        assert!(inside(Point::new(mid, 1.0), &x.outline));
+        // The other one from the bottom at a third and two thirds of the
+        // width.
+        let y = ys[0];
+        for c in [188.0 / 3.0 - 0.1, 2.0 * 188.0 / 3.0 - 0.1] {
+            assert!(!inside(Point::new(c, 1.0), &y.outline));
+            assert!(inside(Point::new(c, ih - 1.0), &y.outline));
+        }
+        // A row above the bottom and the top.
+        let laid = layout(&ps, Point::new(0.0, 0.0), 5.0);
+        let b: Vec<_> = laid.iter().map(|p| p.bounding_box()).collect();
+        assert!((b[6].y0 - (100.0 + 5.0 + 150.0 + 5.0)).abs() < 1e-9, "{:?}", b[6]);
+        for (i, a) in b.iter().enumerate() {
+            for c in b.iter().skip(i + 1) {
+                assert!(a.intersect(*c).area() <= 0.0, "{a:?} {c:?}");
+            }
+        }
+        // None by default, and at most twenty each way.
+        assert_eq!(panels(&BoxSpec::default()).expect("box").len(), 6);
+        let many = BoxSpec {
+            dividers_x: 500,
+            ..Default::default()
+        };
+        assert_eq!(many.clamped().dividers_x, MAX_DIVIDERS);
     }
 }

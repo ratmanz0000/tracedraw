@@ -6,7 +6,9 @@
 use super::paint::{blur_field, chans, gray, px, relief};
 use super::util::*;
 use super::*;
-use image::{Rgba, RgbaImage};
+#[cfg(test)]
+use image::Rgba;
+use image::RgbaImage;
 
 /// Embossed Paper, listed in Texture.
 pub const EMBOSSED_PAPER: EffectSpec = EffectSpec {

@@ -34,6 +34,6 @@ un patrón o una textura.
 Para quitarla, haga clic en [[toolbar.clear_transparency]] al final de la barra de propiedades (o elija [[transparency.none]] como tipo).
 
 Para copiar la transparencia de otro objeto, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 Para zonas transparentes definidas por el brillo de un objeto, vea
 [Máscaras de opacidad](../objects/clip-frames.md#opacity-mask).

@@ -1155,7 +1155,7 @@ impl App {
 
         let final_move = response.drag_stopped_by(PointerButton::Primary)
             && matches!(self.drag, Drag::NodeMove { .. } | Drag::Handle { .. } | Drag::SegmentBend { .. })
-            && response.ctx.input(|i| i.pointer.delta().length_sq() > 0.0);
+            && self.pointer_moved_this_frame(response);
         if response.dragged_by(PointerButton::Primary) || final_move {
             self.shape_drag_to(p, mods);
         }
@@ -1247,7 +1247,15 @@ impl App {
             if self.near_selected_nodes(p) || self.spline_polygon_at(p).is_some() {
                 return;
             }
-            match self.hit_test(p) {
+            // Ctrl+click reaches into a group, one level further in at
+            // each click, as with the Pick tool, so a curve of a group
+            // can have its nodes edited (#4417).
+            let hit = if mods.command || mods.ctrl {
+                self.hit_test_step(p)
+            } else {
+                self.hit_test(p)
+            };
+            match hit {
                 Some(id) => {
                     if mods.shift {
                         if !self.selection.contains(&id) {

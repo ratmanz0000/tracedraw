@@ -143,12 +143,36 @@ fn system_budget() -> Option<(usize, usize, usize)> {
     if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
         return None;
     }
-    let bytes = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-    Some((
-        bytes(st.avail_phys),
-        bytes(st.avail_page),
-        bytes(st.total_phys),
+    Some(windows_amounts(
+        st.avail_phys,
+        st.avail_page,
+        st.total_phys,
+        st.avail_virt,
+        st.total_virt,
     ))
+}
+
+/// The three amounts of [`system_budget`] from Windows's memory status,
+/// each capped by the address space of this process: a 32-bit program
+/// has at most 4 GB of it however much memory the machine has, and a
+/// cache sized by the machine's memory (up to 1 GB of pictures there)
+/// left too little room for the drawing, so a large one with big
+/// pictures closed the program (#4524). For a 64-bit program the
+/// address space is far larger than any memory and changes nothing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_amounts(
+    avail_phys: u64,
+    avail_page: u64,
+    total_phys: u64,
+    avail_virt: u64,
+    total_virt: u64,
+) -> (usize, usize, usize) {
+    let bytes = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    (
+        bytes(avail_phys.min(avail_virt)),
+        bytes(avail_page.min(avail_virt)),
+        bytes(total_phys.min(total_virt)),
+    )
 }
 
 /// The free memory of Linux from `/proc/meminfo`: `MemAvailable` (what
@@ -183,7 +207,35 @@ fn system_budget() -> Option<(usize, usize, usize)> {
 }
 
 /// A picture, or why there is none, once decoded.
-type Slot = Arc<OnceLock<Option<Arc<Pixmap>>>>;
+type Cancel<'a> = Option<&'a std::sync::atomic::AtomicBool>;
+type Slot = Arc<DecodeSlot>;
+
+#[derive(Default)]
+struct DecodeSlot {
+    ready: OnceLock<Option<Arc<Pixmap>>>,
+    build: Mutex<()>,
+}
+
+impl DecodeSlot {
+    fn get(&self) -> Option<&Option<Arc<Pixmap>>> {
+        self.ready.get()
+    }
+
+    fn load(&self, cancel: Cancel<'_>, make: impl FnOnce() -> Option<Arc<Pixmap>>) -> Option<Arc<Pixmap>> {
+        if crate::is_cancelled(cancel) { return None; }
+        if let Some(done) = self.get() { return done.clone(); }
+        let _build = self.build.lock().ok()?;
+        if crate::is_cancelled(cancel) { return None; }
+        if let Some(done) = self.get() { return done.clone(); }
+        let decoded = make();
+        // A superseded view is not a failed image. The next live job
+        // may decode the same source using the same slot.
+        if !crate::is_cancelled(cancel) {
+            let _ = self.ready.set(decoded.clone());
+        }
+        decoded
+    }
+}
 
 struct Entry {
     slot: Slot,
@@ -197,11 +249,33 @@ struct Cache {
     map: HashMap<u64, Entry>,
     bytes: usize,
     tick: u64,
+    /// One picture larger than the whole budget, kept a moment after its
+    /// last use while the machine has the memory for it (#4447): the
+    /// bands of a render, and the next render a pan or zoom makes soon
+    /// after, take it instead of decoding all of it again, which on a
+    /// picture of 20,000 pixels square took seconds each time.
+    #[cfg(not(target_arch = "wasm32"))]
+    oversized: Option<(u64, Slot, std::time::Instant)>,
 }
+
+/// How long the picture larger than the budget is kept after its last
+/// use ([`Cache::oversized`]).
+#[cfg(not(target_arch = "wasm32"))]
+const OVERSIZED_KEPT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl Cache {
     /// The slot of `key`, a new empty one when it has none.
     fn slot(&mut self, key: u64) -> Slot {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((k, slot, at)) = &mut self.oversized {
+            let now = std::time::Instant::now();
+            if now.duration_since(*at) >= OVERSIZED_KEPT {
+                self.oversized = None;
+            } else if *k == key {
+                *at = now;
+                return slot.clone();
+            }
+        }
         self.tick += 1;
         let tick = self.tick;
         let e = self.map.entry(key).or_insert_with(|| Entry {
@@ -216,20 +290,43 @@ impl Cache {
     /// Count the decoded picture of `slot` under `key`, dropping the least
     /// recently used pictures until the cache fits `budget`; a picture
     /// larger than the whole budget is not kept.
+    #[cfg(test)]
     fn decoded(&mut self, key: u64, slot: &Slot, budget: usize) {
+        self.decoded_with(key, slot, budget, None);
+    }
+
+    /// [`Self::decoded`]; a picture larger than the budget is kept a
+    /// moment as [`Cache::oversized`] when `headroom` (the free physical
+    /// and commit memory, read before the lock) has twice its size.
+    fn decoded_with(
+        &mut self,
+        key: u64,
+        slot: &Slot,
+        budget: usize,
+        headroom: Option<(usize, usize)>,
+    ) -> bool {
         let Some(e) = self.map.get_mut(&key) else {
-            return;
+            return false;
         };
         if !Arc::ptr_eq(&e.slot, slot) || e.size != 0 {
-            return;
+            return false;
         }
         let size = match slot.get() {
             Some(Some(img)) => img.data().len(),
-            _ => return,
+            _ => return false,
         };
         if size > budget {
             self.map.remove(&key);
-            return;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((phys, commit)) = headroom {
+                if size <= phys / 2 && size <= commit / 2 {
+                    self.oversized = Some((key, slot.clone(), std::time::Instant::now()));
+                    return true;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = headroom;
+            return false;
         }
         e.size = size;
         self.bytes += size;
@@ -245,7 +342,29 @@ impl Cache {
             };
             self.bytes -= gone.size;
         }
+        false
     }
+}
+
+/// Lets go of [`Cache::oversized`] once it has gone unused for
+/// [`OVERSIZED_KEPT`], also when nothing asks the cache for a picture
+/// meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_oversized_later() {
+    let _ = std::thread::Builder::new()
+        .name("picture-keep".into())
+        .spawn(|| loop {
+            std::thread::sleep(OVERSIZED_KEPT);
+            let mut c = cache();
+            match &c.oversized {
+                Some((_, _, at)) if at.elapsed() < OVERSIZED_KEPT => continue,
+                Some(_) => {
+                    c.oversized = None;
+                    return;
+                }
+                None => return,
+            }
+        });
 }
 
 fn cache() -> std::sync::MutexGuard<'static, Cache> {
@@ -276,16 +395,92 @@ pub(crate) fn fingerprint(png: &[u8]) -> u64 {
 
 /// The picture of `png`, decoded once and then kept.
 pub(crate) fn decode(png: &[u8]) -> Option<Arc<Pixmap>> {
-    decode_in(png, budget())
+    decode_in(png, budget(), None)
 }
 
-fn decode_in(png: &[u8], budget: usize) -> Option<Arc<Pixmap>> {
+fn decode_in(png: &[u8], budget: usize, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
+    decode_in_with_handoff(png, budget, cancel, true)
+}
+
+fn decode_in_with_handoff(
+    png: &[u8], budget: usize, cancel: Cancel<'_>, retain_oversized: bool,
+) -> Option<Arc<Pixmap>> {
     let key = fingerprint(png);
-    made_once(key, budget, || {
+    made_once(key, budget, cancel, retain_oversized, || {
         #[cfg(test)]
         count_decode(key);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(flag) = cancel {
+            return decode_png_until(png, flag).map(Arc::new);
+        }
         Pixmap::decode_png(png).ok().map(Arc::new)
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_png_until(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Option<Pixmap> {
+    use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+    struct Input<'a>(Cursor<&'a [u8]>, &'a std::sync::atomic::AtomicBool);
+    impl Read for Input<'_> {
+        fn read(&mut self, target: &mut [u8]) -> std::io::Result<usize> {
+            if crate::is_cancelled(Some(self.1)) {
+                // Interrupted would be retried by read_exact.
+                return Err(std::io::Error::other("render cancelled"));
+            }
+            self.0.read(target)
+        }
+    }
+    impl Seek for Input<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    let mut decoder = png::Decoder::new(BufReader::new(Input(Cursor::new(bytes), cancel)));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut decoded = Vec::new();
+    let len = reader.output_buffer_size()?;
+    decoded.try_reserve_exact(len).ok()?;
+    decoded.resize(len, 0);
+    let frame = reader.next_frame(&mut decoded).ok()?;
+    if frame.bit_depth != png::BitDepth::Eight || frame.color_type == png::ColorType::Indexed {
+        return None;
+    }
+    let size = tiny_skia::IntSize::from_wh(frame.width, frame.height)?;
+    let row = frame.line_size;
+    if row == 0 { return None; }
+    let w = size.width() as usize;
+    let components = frame.color_type.samples();
+    if components == 4 {
+        let n = frame.buffer_size();
+        decoded.truncate(n);
+        for row in decoded.chunks_exact_mut(row) {
+            if crate::is_cancelled(Some(cancel)) { return None; }
+            for p in row.chunks_exact_mut(4) {
+                let c = tiny_skia::ColorU8::from_rgba(p[0], p[1], p[2], p[3]).premultiply();
+                p.copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+            }
+        }
+        return Pixmap::from_vec(decoded, size);
+    }
+    let mut image = Pixmap::new(frame.width, frame.height)?;
+    for (src, dst) in decoded.get(..frame.buffer_size())?.chunks_exact(row)
+        .zip(image.data_mut().chunks_exact_mut(w * 4))
+    {
+        if crate::is_cancelled(Some(cancel)) { return None; }
+        for (src, dst) in src.chunks_exact(components).zip(dst.chunks_exact_mut(4)) {
+            let (r, g, b, a) = match *src {
+                [r, g, b, a] => (r, g, b, a),
+                [r, g, b] => (r, g, b, 255),
+                [g, a] => (g, g, g, a),
+                [g] => (g, g, g, 255),
+                _ => return None,
+            };
+            let p = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+            dst.copy_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+        }
+    }
+    Some(image)
 }
 
 /// The picture under `key`, made by `make` once and then kept (other
@@ -293,6 +488,8 @@ fn decode_in(png: &[u8], budget: usize) -> Option<Arc<Pixmap>> {
 fn made_once(
     key: u64,
     budget: usize,
+    cancel: Cancel<'_>,
+    retain_oversized: bool,
     make: impl FnOnce() -> Option<Arc<Pixmap>>,
 ) -> Option<Arc<Pixmap>> {
     let slot = cache().slot(key);
@@ -300,8 +497,16 @@ fn made_once(
         return done.clone();
     }
     // Made outside the lock; a thread that asks meanwhile waits here.
-    let img = slot.get_or_init(make).clone();
-    cache().decoded(key, &slot, budget);
+    let img = slot.load(cancel, make);
+    // The machine's free memory, read before the lock (it can block).
+    let headroom = match &img {
+        Some(i) if retain_oversized && i.data().len() > budget => system_budget_recent().map(|(p, c, _)| (p, c)),
+        _ => None,
+    };
+    if cache().decoded_with(key, &slot, budget, headroom) {
+        #[cfg(not(target_arch = "wasm32"))]
+        forget_oversized_later();
+    }
     img
 }
 
@@ -400,7 +605,7 @@ pub(crate) struct FrameImageLease {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FrameImageLease {
-    fn decode(&self, png: &[u8], budget: usize, oversized: bool) -> Option<Arc<Pixmap>> {
+    fn decode(&self, png: &[u8], budget: usize, oversized: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
         let key = fingerprint(png);
         let slot = {
             let mut entry = self.entry.lock().unwrap_or_else(|e| e.into_inner());
@@ -416,18 +621,17 @@ impl FrameImageLease {
         };
         match slot {
             Some(slot) => slot
-                .get_or_init(|| {
+                .load(cancel, || {
                     if let Some(retained) = take_recent_image(key, system_budget_recent()) {
                         return Some(retained);
                     }
-                    let img = decode_in(png, budget)?;
+                    let img = decode_in_with_handoff(png, budget, cancel, false)?;
                     if img.data().len() > budget && img.data().len() > MIN_BUDGET {
                         offer_recent_image(key, &img);
                     }
                     Some(img)
-                })
-                .clone(),
-            None => decode_in(png, budget),
+                }),
+            None => decode_in_with_handoff(png, budget, cancel, false),
         }
     }
 }
@@ -457,6 +661,7 @@ pub(crate) fn decode_page_bitmap(
     level: u32,
     width: u32,
     height: u32,
+    cancel: Cancel<'_>,
 ) -> Option<Arc<Pixmap>> {
     #[cfg(not(target_arch = "wasm32"))]
     if level == 0 && u64::from(width) * u64::from(height) > MIN_BUDGET as u64 / 4 {
@@ -465,13 +670,13 @@ pub(crate) fn decode_page_bitmap(
         return FRAME_IMAGE.with(|slot| {
             let lease = slot.borrow().clone();
             match lease {
-                Some(lease) => lease.decode(png, budget, oversized),
-                None => decode_in(png, budget),
+                Some(lease) => lease.decode(png, budget, oversized, cancel),
+                None => decode_in(png, budget, cancel),
             }
         });
     }
     let _ = (width, height);
-    decode_level(png, level)
+    decode_level_in(png, level, budget(), cancel)
 }
 
 /// Deepest reduced level kept: 1/4096 of the picture's sides.
@@ -487,38 +692,44 @@ pub(crate) const MAX_LEVEL: u32 = 12;
 /// view no longer uses go first when memory runs short, the full
 /// picture too.
 pub(crate) fn decode_level(png: &[u8], level: u32) -> Option<Arc<Pixmap>> {
-    decode_level_in(png, level, budget())
+    decode_level_in(png, level, budget(), None)
 }
 
 /// `decode_level` with the budget read once for the whole chain of
 /// levels, so one picture reads the machine one time, not one time
 /// per level.
-fn decode_level_in(png: &[u8], level: u32, budget: usize) -> Option<Arc<Pixmap>> {
+fn decode_level_in(png: &[u8], level: u32, budget: usize, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
     let level = level.min(MAX_LEVEL);
     if level == 0 {
-        return decode_in(png, budget);
+        return decode_in(png, budget, cancel);
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (fingerprint(png), level).hash(&mut h);
-    made_once(h.finish(), budget, || {
-        let above = decode_level_in(png, level - 1, budget)?;
+    made_once(h.finish(), budget, cancel, true, || {
+        let above = decode_level_in(png, level - 1, budget, cancel)?;
         if above.width() <= 1 && above.height() <= 1 {
             return Some(above);
         }
-        halve(&above).map(Arc::new)
+        halve_until(&above, cancel).map(Arc::new)
     })
 }
 
 /// `src` at half its width and height (rounded up), each pixel the
 /// average of the (up to) four beneath it. Premultiplied colours average
 /// to premultiplied colours.
+#[cfg(test)]
 pub(crate) fn halve(src: &Pixmap) -> Option<Pixmap> {
+    halve_until(src, None)
+}
+
+fn halve_until(src: &Pixmap, cancel: Cancel<'_>) -> Option<Pixmap> {
     let (sw, sh) = (src.width() as usize, src.height() as usize);
     let (w, h) = (sw.div_ceil(2).max(1), sh.div_ceil(2).max(1));
     let mut out = Pixmap::new(w as u32, h as u32)?;
     let from = src.data();
     let to = out.data_mut();
     for y in 0..h {
+        if crate::is_cancelled(cancel) { return None; }
         let ys = [2 * y, (2 * y + 1).min(sh - 1)];
         for x in 0..w {
             let xs = [2 * x, (2 * x + 1).min(sw - 1)];
@@ -542,6 +753,34 @@ pub(crate) fn halve(src: &Pixmap) -> Option<Pixmap> {
         }
     }
     Some(out)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cancellable_png_matches_normal_rgba_and_can_stop() {
+    let mut source = Pixmap::new(3, 2).unwrap();
+    for (i, p) in source.pixels_mut().iter_mut().enumerate() {
+        *p = tiny_skia::ColorU8::from_rgba(240, 120, 13, 40 * i as u8).premultiply();
+    }
+    let png = source.encode_png().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    assert_eq!(decode_png_until(&png, &cancel).unwrap().data(), Pixmap::decode_png(&png).unwrap().data());
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(decode_png_until(&png, &cancel).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_decode_does_not_poison_shared_slot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = AtomicBool::new(false);
+    let slot = DecodeSlot::default();
+    assert!(slot.load(Some(&cancel), || {
+        cancel.store(true, Ordering::Relaxed);
+        None
+    }).is_none());
+    assert!(slot.get().is_none());
+    assert!(slot.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
 }
 
 #[cfg(test)]
@@ -574,6 +813,34 @@ mod tests {
         p.encode_png().expect("png")
     }
 
+    /// #4524: a 32-bit program on a machine with plenty of memory
+    /// sized its picture cache by the machine, not by its 4 GB of
+    /// address space, and ran out of room; the address space caps every
+    /// amount, and a 64-bit one changes nothing.
+    #[test]
+    fn the_budget_fits_the_address_space_of_the_program() {
+        const GB: u64 = 1 << 30;
+        // 32-bit on 32 GB of memory: 1.5 GB of address space left of 4.
+        let (phys, commit, total) =
+            windows_amounts(20 * GB, 40 * GB, 32 * GB, 3 * GB / 2, 4 * GB - 1);
+        assert_eq!(phys as u64, 3 * GB / 2);
+        assert_eq!(commit as u64, 3 * GB / 2);
+        assert_eq!(total as u64, (4 * GB - 1).min(usize::MAX as u64));
+        let cap = max_budget(total);
+        assert!(budget_from(phys, commit, 0, cap) as u64 <= GB);
+        // 64-bit: the machine's own amounts.
+        let big = 128 << 40;
+        let (phys, commit, total) = windows_amounts(20 * GB, 40 * GB, 32 * GB, big, big);
+        assert_eq!(
+            (phys as u64, commit as u64, total as u64),
+            (
+                (20 * GB).min(usize::MAX as u64),
+                (40 * GB).min(usize::MAX as u64),
+                (32 * GB).min(usize::MAX as u64)
+            )
+        );
+    }
+
     #[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64"))]
     #[test]
     fn frame_handoff_requires_safe_memory_headroom() {
@@ -595,11 +862,11 @@ mod tests {
         let source = png(17, 19, 77);
         let before = decodes_of(&source);
         let lease = FrameImageLease::default();
-        let first = lease.decode(&source, 64, true).expect("first band");
+        let first = lease.decode(&source, 64, true, None).expect("first band");
         let pixels = first.data().to_vec();
         let retained = Arc::downgrade(&first);
         drop(first);
-        let second = lease.decode(&source, 64, true).expect("later band");
+        let second = lease.decode(&source, 64, true, None).expect("later band");
         assert!(Arc::ptr_eq(
             &second,
             &retained.upgrade().expect("kept by frame")
@@ -607,7 +874,7 @@ mod tests {
         assert_eq!(second.data(), pixels);
         assert_eq!(decodes_of(&source), before + 1);
         let other = png(13, 11, 93);
-        let decoded = lease.decode(&other, 64, true).expect("second picture");
+        let decoded = lease.decode(&other, 64, true, None).expect("second picture");
         let not_retained = Arc::downgrade(&decoded);
         drop(decoded);
         assert!(not_retained.upgrade().is_none());
@@ -615,7 +882,7 @@ mod tests {
         drop(lease);
         assert!(retained.upgrade().is_none());
         let next_frame = FrameImageLease::default();
-        assert!(next_frame.decode(&source, 64, true).is_some());
+        assert!(next_frame.decode(&source, 64, true, None).is_some());
         assert_eq!(decodes_of(&source), before + 2);
     }
 
@@ -681,7 +948,7 @@ mod tests {
         let put = |c: &mut Cache, key, shade| {
             let slot = c.slot(key);
             let img = Pixmap::decode_png(&png(8, 8, shade)).expect("png");
-            let _ = slot.set(Some(Arc::new(img)));
+            let _ = slot.ready.set(Some(Arc::new(img)));
             c.decoded(key, &slot, 600);
         };
         let has = |c: &mut Cache, key| c.map.get(&key).is_some_and(|e| e.size > 0);
@@ -699,7 +966,7 @@ mod tests {
         assert_eq!(c.bytes, 512);
         // Too large for the budget: not kept.
         let slot = c.slot(4);
-        let _ = slot.set(Some(Arc::new(
+        let _ = slot.ready.set(Some(Arc::new(
             Pixmap::decode_png(&png(16, 16, 4)).expect("png"),
         )));
         c.decoded(4, &slot, 600);
@@ -761,7 +1028,7 @@ mod tests {
         let put = |c: &mut Cache, key, size: (u32, u32), shade| {
             let slot = c.slot(key);
             let img = Pixmap::decode_png(&png(size.0, size.1, shade)).expect("png");
-            let _ = slot.set(Some(Arc::new(img)));
+            let _ = slot.ready.set(Some(Arc::new(img)));
             c.decoded(key, &slot, 600);
         };
         let has = |c: &mut Cache, key| c.map.get(&key).is_some_and(|e| e.size > 0);
@@ -775,5 +1042,25 @@ mod tests {
         assert!(has(&mut c, 3));
         assert!(!has(&mut c, 1) && !has(&mut c, 2));
         assert_eq!(c.bytes, 512);
+    }
+
+    /// #4447: a picture larger than the whole budget is kept a moment
+    /// after its use, so the next band or render takes it without
+    /// decoding it again; unused for longer, it is let go.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_past_the_budget_is_kept_a_moment() {
+        if system_budget_recent().is_none() {
+            return; // the free memory cannot be read here
+        }
+        let a = png(48, 40, 123);
+        let first = decode_in(&a, 16, None).expect("decoded");
+        let again = decode_in(&a, 16, None).expect("decoded");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(decodes_of(&a), 1);
+        std::thread::sleep(OVERSIZED_KEPT + std::time::Duration::from_millis(300));
+        let later = decode_in(&a, 16, None).expect("decoded");
+        assert_eq!(decodes_of(&a), 2, "let go after a moment unused");
+        drop(later);
     }
 }

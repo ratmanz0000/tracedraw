@@ -5,13 +5,13 @@
 Uma gráfica apara, registra e confere as folhas impressas com marcas
 desenhadas fora da página: linhas que mostram onde cortar, alvos que alinham
 as chapas, amostras de tinta e uma linha com o nome do arquivo. A guia
-Pré-impressão de [[menu.file > menu.file.publish_to_pdf]] acrescenta essas
+Pré-impressão de [[menu.file > menu.file.export_group > menu.file.publish_to_pdf]] acrescenta essas
 marcas em volta de cada página do PDF, para o arquivo ir à impressão como
 está.
 
 ## Acrescentar as marcas {#add}
 
-1. Escolha [[menu.file > menu.file.publish_to_pdf]].
+1. Escolha [[menu.file > menu.file.export_group > menu.file.publish_to_pdf]].
 2. Na guia [[publish.tab_prepress]], defina a [[dialog.bleed]]: quanto o
    desenho passa da borda da página (a sangria do desenho de início, de 0 a
    50 mm). Objetos que passam da página são impressos até essa linha, para não

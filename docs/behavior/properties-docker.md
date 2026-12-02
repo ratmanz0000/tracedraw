@@ -2,8 +2,9 @@
 
 The Properties docker shows the selected objects' settings in sections,
 each with a header bar that opens and closes it: Outline, Fill,
-Transparency, the kind's own section (Rectangle corners, QR code,
-Character and Paragraph for text, Frame for framed text), FX and Summary. Closed sections are remembered.
+Transparency, the object's own sections, FX and Summary. A text's Character,
+Paragraph and, for framed text, Frame controls come first, so the font
+and size are visible without scrolling (#4658). Closed sections are remembered.
 `mixed-selection.md` says how values that differ between the selected
 objects are shown; `outline-pen.md`, `gradient-fill.md`,
 `vector-pattern-fill.md` and `transparency.md` have the sections'

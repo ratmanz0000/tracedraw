@@ -99,7 +99,7 @@ scale is the whole drawing's (#3450,
 - Lines across the page like a ruled notebook: the first one "start from
   top" below the page top (12.7 mm), then every 14 pt down to the page
   bottom, in the line colour (light blue by default).
-- View > Snap To > Baseline Grid snaps to them; Text > Align to Baseline
+- View > Snap To > Baseline Grid snaps to them; Text > Baseline > Align to Baseline
   Grid uses the spacing, and the baselines of paragraph text then sit on
   these very lines (measured from the page top and the start offset;
   see `text-wrap.md`).
@@ -256,7 +256,7 @@ scale is the whole drawing's (#3450,
 
 ### Convert to Guidelines
 
-Object > Convert to Guidelines, also in the objects' right-click menu
+Object > Convert > Convert to Guidelines, also in the objects' right-click menu
 under Convert Outline to Object (#3954): each selected unlocked object
 becomes guidelines and is removed, one undo step ("Convert to
 Guidelines"). Each straight side gives one guideline through it

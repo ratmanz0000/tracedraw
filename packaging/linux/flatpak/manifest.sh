@@ -28,7 +28,12 @@ finish-args:
   - --share=ipc
   - --share=network
   - --socket=wayland
-  - --socket=fallback-x11
+  # The X server the desktop runs for X11 programs too, not only when
+  # there is no Wayland (#4730): the clipboard goes through the
+  # compositor's data control protocol, which KDE's does not offer, and
+  # then through that X server, whose clipboard the desktop shares. With
+  # the X11 socket only as a fallback, copy and paste did nothing on KDE.
+  - --socket=x11
   - --device=dri
   # Drawings are opened and saved anywhere in the home folder, and on
   # mounted drives, as with the other packages.

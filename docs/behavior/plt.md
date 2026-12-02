@@ -1,6 +1,6 @@
 # HPGL plotter files (PLT)
 
-Import (File > Open, File > Import) and export (File > Export) of
+Import (File > Open, File > Import) and export (File > Export > Export) of
 `.plt`, `.hpgl` and `.hgl` files.
 
 ## Units and orientation

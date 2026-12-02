@@ -223,6 +223,12 @@ fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
     // Over an object: the move arrows only where a press would move what
     // is selected already (the object or one of its parts); over another
     // object the plain arrow, as a press there picks it first (#885).
+    // With nothing selected the arrows never show over an object, so the
+    // page is searched for one only where a guideline's arrows could
+    // show instead (#4520).
+    if app.selection.is_empty() && app.guide_at(p).is_none() {
+        return None;
+    }
     if let Some(selected) = app.over_selection(p) {
         return selected.then_some(moving);
     }

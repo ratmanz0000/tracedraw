@@ -271,6 +271,9 @@ pub(crate) struct RunStyle {
     /// version 16, the `tabs` member of a style string's paragraph from
     /// 16), mm from the frame's left edge.
     pub tabs: Option<Vec<tracedraw_core::TabStop>>,
+    /// Version 16+ style strings: automatic hyphenation of the
+    /// paragraph (`autoHyphenate`, "1" on, "0" off; #4685).
+    pub hyphenate: Option<bool>,
     /// Version 16+ style strings: the space before and after a paragraph
     /// as factors of the character height (`beforeParaSpacing` 1.0 is no
     /// extra space, `afterParaSpacing` 0.0 none), and the unit they and
@@ -346,6 +349,13 @@ impl ScriptFont {
             || (self.bold.is_some() && self.bold != s.bold)
             || (self.italic.is_some() && self.italic != s.italic)
     }
+}
+
+/// Whether a version 16+ run language (`CHS`, `CHT`, `CHC`, `JPN`,
+/// `KOR`...) is an East Asian one.
+fn is_east_asian_locale(locale: &str) -> bool {
+    let l = locale.trim_end_matches('\0').to_ascii_uppercase();
+    l.starts_with("CH") || l == "JPN" || l == "KOR" || l == "ZHH" || l == "ZHM" || l == "ZHI"
 }
 
 /// Whether a character is set in the East Asian font of a style: the
@@ -482,6 +492,7 @@ impl RunStyle {
             word_spacing: self.word_spacing.or(base.word_spacing),
             indent_pt: self.indent_pt.or(base.indent_pt),
             tabs: self.tabs.clone().or_else(|| base.tabs.clone()),
+            hyphenate: self.hyphenate.or(base.hyphenate),
             para_before: self.para_before.or(base.para_before),
             para_after: self.para_after.or(base.para_after),
             spacing_method: self.spacing_method.or(base.spacing_method),
@@ -1579,6 +1590,16 @@ fn char_shift(angle: Option<i32>, dx: Option<i32>, dy: Option<i32>) -> Option<Ch
     (shift != CharShift::default()).then_some(shift)
 }
 
+/// `deg` half a turn on, the short way (-180 to 180).
+fn half_turned(deg: f64) -> f64 {
+    let a = (deg + 180.0).rem_euclid(360.0);
+    if a > 180.0 {
+        a - 360.0
+    } else {
+        a
+    }
+}
+
 /// Runs of consecutive characters sharing a style index, each with the
 /// style it names.
 fn runs_by_index(style_of: &[usize], styles: &[(usize, RunStyle)]) -> Vec<(usize, RunStyle)> {
@@ -1769,7 +1790,21 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         let style_id = r.u32()?;
         r.skip(1);
         let flag = if frame { r.u8()? } else { 0 };
+        // Flag 1: 64 bytes follow, two u32 (4 and 0 seen), a matrix of
+        // six f64 placing the line, then two u32 that read as the
+        // horizontal and vertical mirror flags of text fitted to a path.
+        // Both set turn every letter half a turn more than its own angle
+        // says: the captions of a version 20 file (#4379), detached from
+        // the bottom of their circles, hold letter angles of 139 to 220
+        // degrees and the file's preview shows them upright, curving
+        // under the circle (assumed from that one file).
+        let mut turned = false;
         if flag == 1 {
+            let word = |k: usize| {
+                d.get(r.pos + k..r.pos + k + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            };
+            turned = word(56).is_some_and(|w| w == 1) && word(60).is_some_and(|w| w == 1);
             r.skip(64);
         }
         // Paragraph text of a layout before 1700 may hold the paragraph's
@@ -1792,6 +1827,7 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
             return finish(out, warn, "style record count");
         }
         let mut records: Vec<RunStyle> = Vec::with_capacity(nr);
+        let mut east_asian: Vec<bool> = Vec::with_capacity(nr);
         for _ in 0..nr {
             let _st1 = r.u16()?;
             let st2 = r.u16()?;
@@ -1814,8 +1850,14 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
                 let len = r.u32()? as usize;
                 r.skip(if v >= 17 { len } else { len.saturating_mul(2) });
             }
+            // Bit 2: the run's language (UTF-16 letters such as `ENU` or
+            // `CHC`).
+            let mut locale = String::new();
             if st3 & 0x04 != 0 {
                 let len = r.u32()? as usize;
+                if let Some(b) = d.get(r.pos..r.pos.saturating_add(len.saturating_mul(2))) {
+                    locale = decode_utf16le(b);
+                }
                 r.skip(len.saturating_mul(2));
             }
             // Bit 3: the run is a print merge field. A word (0 in the
@@ -1841,6 +1883,7 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
                 out.inert_styles += 1;
             }
             records.push(style);
+            east_asian.push(is_east_asian_locale(&locale));
         }
         let nc = r.u32()? as usize;
         if nc > MAX_CHARS || nc > r.remaining() / 8 {
@@ -1901,10 +1944,27 @@ fn read_txsm_16(d: &[u8], v: u16, charset: u8, warn: &mut dyn FnMut(String)) -> 
         for ch in text.chars() {
             let idx = overrides.get(i).copied().unwrap_or(usize::MAX);
             i += ch.len_utf16();
-            let style = match records.get(idx) {
+            let mut style = match records.get(idx) {
                 Some(s) => s.over(&default),
                 None => default.clone(),
             };
+            // Letters of a run in an East Asian language take the size
+            // of the style's East Asian font, also the Latin letters and
+            // digits among them: a version 22 file's Chinese captions hold
+            // 148.8 pt in the Latin font and 37.1 pt in the East Asian
+            // one, and the file's preview shows "3MM" and "UV" at 37.1 pt
+            // beside the Chinese letters, while its all-English caption
+            // takes its Latin size (#4740).
+            if east_asian.get(idx).copied().unwrap_or(false) {
+                if let Some(pt) = style.asian.as_ref().and_then(|a| a.size_pt) {
+                    style.size_pt = Some(pt);
+                }
+            }
+            if turned {
+                if let Some(c) = style.char_shift.as_mut() {
+                    c.angle_deg = half_turned(c.angle_deg);
+                }
+            }
             match runs.last_mut() {
                 Some(last) if last.style == style => last.text.push(ch),
                 _ => runs.push(TextRun {
@@ -2374,6 +2434,33 @@ fn apply_style_object(s: &mut RunStyle, obj: &Json, depth: usize) {
                     }
                 }
                 ("paragraph", Json::Obj(p)) => apply_paragraph_object(s, p),
+                ("character", Json::Obj(c)) => {
+                    apply_style_object(s, v, depth + 1);
+                    // A letter's own angle (millionths of a degree) and
+                    // shifts (hundredths of the font size), as version 7
+                    // to 15 records keep them: a version 20 file's
+                    // captions, every letter turned and moved onto an
+                    // arc under its icon (#4379). Read straight before.
+                    let member = |name: &str| {
+                        c.iter().find(|(k, _)| k == name).and_then(|(_, v)| match v {
+                            Json::Str(t) => t.trim().parse::<f64>().ok(),
+                            Json::Num(n) => Some(*n),
+                            _ => None,
+                        })
+                    };
+                    let whole = |x: Option<f64>| {
+                        x.filter(|n| n.is_finite() && n.abs() < 2.0e9)
+                            .map(|n| n.round() as i32)
+                    };
+                    let (angle, dx, dy) = (
+                        whole(member("angle")),
+                        whole(member("h_shift")),
+                        whole(member("v_shift")),
+                    );
+                    if angle.is_some() || dx.is_some() || dy.is_some() {
+                        s.char_shift = char_shift(angle, dx, dy);
+                    }
+                }
                 (_, Json::Obj(_)) => apply_style_object(s, v, depth + 1),
                 _ => apply_style_key(s, k, v),
             }
@@ -2403,6 +2490,12 @@ fn apply_paragraph_object(s: &mut RunStyle, items: &[(String, Json)]) {
             continue;
         }
         if lk.starts_with("tableader") {
+            continue;
+        }
+        if lk == "autohyphenate" {
+            if let Some(n) = v.num() {
+                s.hyphenate = Some(n != 0.0);
+            }
             continue;
         }
         if lk == "beforeparaspacing" || lk == "afterparaspacing" {
@@ -2497,6 +2590,53 @@ pub(crate) fn object_fill_winding(style: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// The transparency of each colour of a version 16+ fountain fill, from
+/// the object's style string (#3866): `fill.primaryAlpha` for the first
+/// colour, `fill.secondaryAlpha` for the last (0 clear, 255 opaque; 255
+/// when missing), and the third field of each `intermediateColors` entry
+/// (`position:colour:alpha:...`, position in percent). As (position 0 to
+/// 1 from the first colour, opacity) pairs in order of position; `None`
+/// when the fill is not a fountain or every colour is opaque.
+pub(crate) fn object_fill_stop_opacity(style: &str) -> Option<Vec<(f64, f32)>> {
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
+        return None;
+    };
+    let Json::Obj(fill) = &items.iter().find(|(k, _)| k == "fill")?.1 else {
+        return None;
+    };
+    let get = |key: &str| fill.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    if get("type").and_then(Json::num) != Some(2.0) {
+        return None;
+    }
+    let alpha = |key: &str| get(key).and_then(Json::num).unwrap_or(255.0);
+    let mut stops = vec![(0.0, alpha("primaryAlpha")), (1.0, alpha("secondaryAlpha"))];
+    if let Some(Json::Arr(list)) = get("intermediateColors") {
+        for entry in list {
+            let Json::Str(s) = entry else { continue };
+            let parts: Vec<&str> = s.split(':').collect();
+            let (Some(pos), Some(a)) = (
+                parts.first().and_then(|p| p.trim().parse::<f64>().ok()),
+                parts.get(2).and_then(|p| p.trim().parse::<f64>().ok()),
+            ) else {
+                continue;
+            };
+            stops.push(((pos / 100.0).clamp(0.0, 1.0), a));
+        }
+    }
+    if stops.iter().all(|(_, a)| *a >= 255.0) {
+        return None;
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(
+        stops
+            .into_iter()
+            .map(|(p, a)| (p, (a / 255.0).clamp(0.0, 1.0) as f32))
+            .collect(),
+    )
 }
 
 /// The opacity an object's version 16+ style string gives it: its
@@ -3007,6 +3147,43 @@ mod tests {
         assert!(object_transparency_is_empty(st));
         assert!(parse_json("{not json").is_none());
         assert!(parse_json("{not json").is_none());
+    }
+
+    /// #3866: a version 23 rectangle whose fountain runs from yellow, 0 %
+    /// transparent, through orange at 61 % with 61 % transparency, to
+    /// red, wholly transparent (the reporter's own description of the
+    /// file); the circle under it shows through in the file's preview.
+    #[test]
+    fn fountain_colours_take_their_transparency_from_the_style_string() {
+        let st = r#"{"fill":{"secondaryAlpha":"0","type":"2","primaryAlpha":"255","intermediateColors":["61:CMYK100,USER,0,156,255,0,100,00000000-0000-0000-0000-000000000000:99:0:50"],"secondaryColor":"CMYK255,USER,0,255,255,0,100,u","primaryColor":"CMYK255,USER,0,0,255,0,100,u"},"transparency":{}}"#;
+        let a = object_fill_stop_opacity(st).expect("graded");
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0], (0.0, 1.0));
+        assert!((a[1].0 - 0.61).abs() < 1e-9 && (a[1].1 - 99.0 / 255.0).abs() < 1e-6);
+        assert_eq!(a[2], (1.0, 0.0));
+        // Only the last alpha given: the first colour stays opaque.
+        let two = r#"{"fill":{"type":"2","secondaryAlpha":"0","intermediateColors":[]}}"#;
+        assert_eq!(object_fill_stop_opacity(two), Some(vec![(0.0, 1.0), (1.0, 0.0)]));
+        // Every colour opaque, or a plain fill: nothing to do.
+        let opaque = r#"{"fill":{"type":"2","primaryAlpha":"255","secondaryAlpha":"255"}}"#;
+        assert_eq!(object_fill_stop_opacity(opaque), None);
+        assert_eq!(object_fill_stop_opacity(r#"{"fill":{"type":"1","secondaryAlpha":"0"}}"#), None);
+    }
+
+    /// #4379: a version 16+ letter keeps its own angle and shifts in the
+    /// character section of its style string; a paragraph whose mirror
+    /// flags are both set turns its letters half a turn more.
+    #[test]
+    fn letters_keep_their_angle_and_shifts_from_the_style_string() {
+        let st = r#"{"character":{"angle":"138933112","outline":{"angle":"0"},"latin":{"font":"Arial","size":"49389"},"h_shift":"236","v_shift":"192"}}"#;
+        let c = parse_style_string(st).char_shift.expect("a shift");
+        assert!((c.angle_deg - 138.933112).abs() < 1e-9, "{c:?}");
+        assert_eq!((c.x_pct, c.y_pct), (236.0, 192.0));
+        assert!((half_turned(c.angle_deg) + 41.066888).abs() < 1e-9);
+        assert!((half_turned(-170.0) - 10.0).abs() < 1e-9);
+        // An upright letter with no shift keeps none.
+        let plain = r#"{"character":{"angle":"0","h_shift":"0","v_shift":"0"}}"#;
+        assert_eq!(parse_style_string(plain).char_shift, None);
     }
 
     /// Style strings of version 17 on are UTF-8: a font named in Chinese
@@ -3941,6 +4118,75 @@ mod tests {
         for cut in 0..d.len() {
             let _ = read_txsm(&d[..cut], 24, 0, &mut |_| {});
         }
+    }
+
+    /// #4740: a version 22 caption whose own look is in Chinese (its plain
+    /// record's language `CHC`) sets its Latin letters at the East Asian
+    /// font's size, as the file's preview shows them; a run in English
+    /// keeps the Latin size, and so does a whole text in English.
+    #[test]
+    fn letters_of_an_east_asian_language_run_take_the_east_asian_size() {
+        fn style(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        fn txsm(own: &str, text: &[u8], marks: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&u32::MAX.to_le_bytes()); // frame layout
+            b.extend_from_slice(&[0; 32]);
+            b.extend_from_slice(&1800u16.to_le_bytes());
+            b.extend_from_slice(&[0; 3]);
+            b.extend_from_slice(&1u32.to_le_bytes()); // one frame
+            b.extend_from_slice(&32u32.to_le_bytes());
+            b.extend_from_slice(&[0; 48]);
+            b.extend_from_slice(&0u32.to_le_bytes()); // not on a path
+            b.extend_from_slice(&[0; 8]);
+            b.extend_from_slice(&1u32.to_le_bytes()); // one paragraph
+            b.extend_from_slice(&13u32.to_le_bytes());
+            b.extend_from_slice(&[0, 0]);
+            style(
+                &mut b,
+                r#"{"character":{"farEast":{"font":"Hei","size":"131025"},"latin":{"font":"Hei","size":"525004"}}}"#,
+            );
+            b.extend_from_slice(&2u32.to_le_bytes()); // two records
+            for (st, locale, s) in [
+                ([7u16, 0, 0x04], own, r#"{"character":{}}"#),
+                ([2, 0x3fff, 0x14], "ENU", r#"{"character":{"latin":{"size":"131025"}}}"#),
+            ] {
+                for w in st {
+                    b.extend_from_slice(&w.to_le_bytes());
+                }
+                b.extend_from_slice(&3u32.to_le_bytes());
+                for u in locale.encode_utf16() {
+                    b.extend_from_slice(&u.to_le_bytes());
+                }
+                style(&mut b, s);
+            }
+            b.extend_from_slice(&(marks.len() as u32).to_le_bytes());
+            for m in marks {
+                b.extend_from_slice(&[0, 0, m << 1, 0, 0, 0, 0, 0]);
+            }
+            b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            b.extend_from_slice(text);
+            b.push(0); // no letter positions
+            b
+        }
+        let sizes = |own: &str| -> Vec<(String, f64)> {
+            let d = txsm(own, b"3MMx25", &[0, 0, 0, 0, 1, 1]);
+            let t = read_txsm(&d, 22, 0, &mut |w| panic!("{w}")).expect("txsm");
+            t.paragraphs[0]
+                .runs
+                .iter()
+                .map(|r| (r.text.clone(), (r.style.size_pt.unwrap_or(0.0) * 10.0).round() / 10.0))
+                .collect()
+        };
+        assert_eq!(sizes("CHC"), [("3MMx25".to_string(), 37.1)]);
+        assert_eq!(
+            sizes("ENU"),
+            [("3MMx".to_string(), 148.8), ("25".to_string(), 37.1)]
+        );
+        assert!(is_east_asian_locale("CHS") && is_east_asian_locale("JPN"));
+        assert!(!is_east_asian_locale("ENU") && !is_east_asian_locale(""));
     }
 
     /// A version 18 artistic text whose second style record is a graphic

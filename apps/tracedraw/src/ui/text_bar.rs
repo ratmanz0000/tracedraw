@@ -221,6 +221,9 @@ pub fn optional_part(app: &mut App, ui: &mut Ui) {
         if pending_sep {
             crate::ui::propbar::sep(ui);
             pending_sep = false;
+        } else if any {
+            // A wrapping bar may start a row before any item (#4566).
+            crate::ui::overflow::bar_break(ui);
         }
         any = true;
         let tip = name(id);

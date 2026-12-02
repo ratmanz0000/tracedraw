@@ -277,7 +277,7 @@ fn pages_degenerate(pages: &[Point]) -> bool {
 
 /// The applied calibration with the markers' current page positions
 /// and the transform it implies: `None` when there is none, a marker
-/// is gone, or the geometry is degenerate (mirrored, on one line).
+/// is gone, or the geometry is degenerate.
 pub fn transform_of(doc: &Document) -> Option<(GkTransform, GkCalibration)> {
     let cal = doc.gk42.as_ref()?;
     let p1 = marker_position(doc, cal.marker1)?;
@@ -367,6 +367,10 @@ pub fn apply(app: &mut App) -> bool {
     }
     app.map_gk42.error = None;
     app.map_gk42.note = None;
+    let pair = |g: GkPoint| [g.x.to_string(), g.y.to_string()];
+    if let Some(g3) = cal.gk3 {
+        app.settings.gk42_last_coordinates = Some([pair(cal.gk1), pair(cal.gk2), pair(g3)]);
+    }
     true
 }
 
@@ -455,7 +459,9 @@ pub fn reset(app: &mut App) {
     st.mm2 = (String::new(), String::new());
     st.mm3 = (String::new(), String::new());
     st.step = 0;
-    st.seeded = false;
+    // Keep the reset fields blank in this tab. The last successful values
+    // remain available as defaults when another drawing opens.
+    st.seeded = true;
     st.error = None;
     st.note = None;
 }
@@ -719,6 +725,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     });
     if let Some((t, _)) = &preview {
+        if t.reverses_orientation() {
+            ui.label(rt(tr("gk42.mirrored_hint")).color(Color32::from_rgb(226, 172, 83)));
+        }
         ui.label(dim(&trf(
             "gk42.scale_line",
             &[("sx", &fmt_1n(t.scale_x())), ("sy", &fmt_1n(t.scale_y()))],
@@ -904,11 +913,15 @@ fn seed(app: &mut App, saved: &Option<GkCalibration>) {
     let st = &mut app.map_gk42;
     st.seeded = true;
     if let Some(c) = saved {
-        st.gk1 = (fmt_gk_plain(c.gk1.x), fmt_gk_plain(c.gk1.y));
-        st.gk2 = (fmt_gk_plain(c.gk2.x), fmt_gk_plain(c.gk2.y));
+        st.gk1 = (c.gk1.x.to_string(), c.gk1.y.to_string());
+        st.gk2 = (c.gk2.x.to_string(), c.gk2.y.to_string());
         if let Some(g3) = c.gk3 {
-            st.gk3 = (fmt_gk_plain(g3.x), fmt_gk_plain(g3.y));
+            st.gk3 = (g3.x.to_string(), g3.y.to_string());
         }
+    } else if let Some([[x1, y1], [x2, y2], [x3, y3]]) = app.settings.gk42_last_coordinates.clone() {
+        st.gk1 = (x1, y1);
+        st.gk2 = (x2, y2);
+        st.gk3 = (x3, y3);
     }
 }
 
@@ -1618,15 +1631,15 @@ mod tests {
     }
 
     #[test]
-    fn labelled_axes_reject_swapped_seven_digit_coordinates() {
+    fn labelled_axes_keep_seven_digit_coordinates_even_on_a_reflected_sheet() {
         let mut app = App::headless();
         set_mode(&mut app, true);
         click(&mut app, Point::new(50.0, 50.0));
         click(&mut app, Point::new(150.0, 150.0));
         click(&mut app, Point::new(50.0, 150.0));
-        app.map_gk42.gk1 = ("5998000".into(), "4312000".into());
-        app.map_gk42.gk2 = ("6002000".into(), "4316000".into());
-        app.map_gk42.gk3 = ("6002000".into(), "4312000".into());
+        app.map_gk42.gk1 = ("6018000".into(), "4312000".into());
+        app.map_gk42.gk2 = ("6022000".into(), "4316000".into());
+        app.map_gk42.gk3 = ("6022000".into(), "4312000".into());
         assert!(apply(&mut app));
         let (t, cal) = transform_of(app.doc()).expect("valid calibration");
         assert_eq!(cal.zone(), Some(4));
@@ -1639,8 +1652,15 @@ mod tests {
         ] {
             std::mem::swap(&mut pair.0, &mut pair.1);
         }
-        assert!(!apply(&mut app));
-        assert_eq!(app.doc().gk42.as_ref(), Some(&cal));
-        assert!(preview_transform(&app).expect("saved fallback").1);
+        assert!(apply(&mut app));
+        let (reflected, swapped) = transform_of(app.doc()).expect("reflected calibration");
+        assert!(reflected.reverses_orientation());
+        assert_eq!(swapped.gk1.x, cal.gk1.y);
+        assert_eq!(swapped.gk1.y, cal.gk1.x);
+        let mut reopened = App::headless();
+        reopened.settings.gk42_last_coordinates = app.settings.gk42_last_coordinates.clone();
+        seed(&mut reopened, &None);
+        assert_eq!(reopened.map_gk42.gk1, app.map_gk42.gk1);
+        assert_eq!(reopened.map_gk42.gk3, app.map_gk42.gk3);
     }
 }

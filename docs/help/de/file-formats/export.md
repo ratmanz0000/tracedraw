@@ -2,7 +2,7 @@
 
 > *Maschinelle Übersetzung: Diese Seite kann hinter der englischen Fassung zurückliegen.*
 
-[[menu.file > menu.file.export]] (<kbd>Ctrl+E</kbd>) schreibt die Zeichnung,
+[[menu.file > menu.file.export_group > menu.file.export]] (<kbd>Ctrl+E</kbd>) schreibt die Zeichnung,
 eine Seite oder die Auswahl in einem anderen Format. Das Dialogfeld Exportieren
 zeigt links eine Vorschau und rechts die Einstellungen.
 
@@ -10,7 +10,7 @@ zeigt links eine Vorschau und rechts die Einstellungen.
 
 ## Exportieren {#export}
 
-1. Wählen Sie [[menu.file > menu.file.export]] (<kbd>Ctrl+E</kbd> oder die
+1. Wählen Sie [[menu.file > menu.file.export_group > menu.file.export]] (<kbd>Ctrl+E</kbd> oder die
    Schaltfläche der Symbolleiste).
 2. Wählen Sie im Dialogfeld **Speichern** den Ordner, geben Sie den Namen ein
    und wählen Sie das Format unter **Dateityp**. Jedes Format wird angeboten,
@@ -44,9 +44,9 @@ die Statusleiste meldet „Mit den letzten Optionen exportiert“. So sehen Sie 
 Optionen wieder:
 
 - Halten Sie <kbd>Shift</kbd> gedrückt, während Sie
-  [[menu.file > menu.file.export]] wählen oder auf die Schaltfläche der
+  [[menu.file > menu.file.export_group > menu.file.export]] wählen oder auf die Schaltfläche der
   Symbolleiste klicken, oder wählen Sie
-  [[menu.file > menu.file.export_with_options]] (<kbd>Ctrl+Shift+E</kbd>),
+  [[menu.file > menu.file.export_group > menu.file.export_with_options]] (<kbd>Ctrl+Shift+E</kbd>),
   und deaktivieren Sie das Kästchen; oder
 - deaktivieren Sie [[options.skip_export_dialog]] auf der Seite
   [[options.file_formats]] der globalen Optionen (ein Klick auf die Meldung

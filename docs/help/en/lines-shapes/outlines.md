@@ -57,7 +57,7 @@ section of the [[docker.properties]] panel.
   the object.
 
 To turn an outline into an object you can fill, choose
-[[menu.object > menu.object.convert_outline_to_object]] (<kbd>Ctrl+Shift+Q</kbd>).
+[[menu.object > menu.object.convert > menu.object.convert_outline_to_object]] (<kbd>Ctrl+Shift+Q</kbd>).
 Curves stay curves: the new object has about as many nodes as the path the
 outline was drawn along, and round ends and corners become arcs.
 The settings of new objects are explained in

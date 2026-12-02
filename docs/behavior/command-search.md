@@ -1,6 +1,7 @@
-# Search Commands
+# Find Functions
 
-Help > Search Commands (Ctrl+Shift+P) opens a small box at the top of
+Help > Find Functions (Ctrl+Shift+P, called Search Commands before
+0.54.0) opens a small box at the top of
 the window, over the rest of it, to find a menu command by typing part
 of its name and run it, without looking through the menus.
 
@@ -45,5 +46,33 @@ of its name and run it, without looking through the menus.
   `no_default_shortcut_is_a_macos_system_key`,
   `ui::menus::tests::browser_alternatives_are_free`); it can be changed
   in Options > Customization > Commands like any other.
+
+- Tools and panels are found too (#4574). After the settings come
+  every panel (Window > Panels), placed as "Window > Panels", and every
+  tool of the toolbox with its key, placed as "Toolbox". Choosing a
+  panel opens it, or brings it to the front; choosing a tool picks it.
+- The list is grouped by kind under small titles: Commands, Tools,
+  Panels, Settings (`ui::command_search::rows`). Typed, the kind with
+  the best match comes first and each kind lists its rows best first;
+  among equals the commands come before the tools, the panels and the
+  settings.
+- A typing slip is forgiven: a word of four letters or more may be one
+  edit (a letter added, left out, changed, or two swapped) away from a
+  word of the name or its start, two from seven letters ("exprot" finds
+  Export, "elipse" the Ellipse tool). A slip of the whole name ranks
+  after the names that hold what was typed and before the looser
+  matches. Shorter words must be typed right.
+- In every interface language the English names are found too: typed
+  in English, "transparency" finds the Transparency rows of a Portuguese
+  interface (`Found::with_english`, `i18n::english`).
+- With nothing typed, the list starts with the rows starred (the star
+  at a row's right end, kept in `settings.search_favorites`), then the
+  last eight rows chosen (`settings.search_recent`, newest first), then
+  every row by kind.
+- The field: a rounded "Find functions..." box with a magnifier and the
+  key sits at the right end of the menu bar when the menu titles leave
+  room for it; a click opens the box. Its right-click menu hides it, as
+  do Window > Toolbars > Find Functions Field and Options >
+  Customization > Command Bars (`settings.search_field`, on at first).
 
 Tests: `ui::command_search::tests`.

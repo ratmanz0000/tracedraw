@@ -65,6 +65,17 @@ pub fn user_dir() -> Option<std::path::PathBuf> {
     crate::settings::config_dir().map(|d| d.join("templates"))
 }
 
+/// [`user_dir`], made when it is not there yet, for a file dialog to
+/// start in; `None` on the web or when it cannot be made.
+pub fn templates_folder() -> Option<std::path::PathBuf> {
+    if crate::files::WEB {
+        return None;
+    }
+    let dir = user_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 /// The thumbnail of template `t`, drawn once per session.
 fn thumbnail(ctx: &Context, t: &Template) -> Option<egui::TextureHandle> {
     let key = egui::Id::new(("template_thumb", format!("{:?}", t.source)));
@@ -206,9 +217,12 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TemplateState, close: &mut 
                 })
                 .clicked()
             {
-                crate::files::Dialog::new()
-                    .add_filter(tr("file.template"), &["tdt", "tdraw"])
-                    .pick_file(app, |app, p| app.open_as_template(p));
+                let mut dialog =
+                    crate::files::Dialog::new().add_filter(tr("file.template"), &["tdt", "tdraw"]);
+                if let Some(dir) = templates_folder() {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.pick_file(app, |app, p| app.open_as_template(p));
                 *close = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

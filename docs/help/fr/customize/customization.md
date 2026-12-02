@@ -71,7 +71,7 @@ Standard et Zoom : faites glisser de là, vers sa barre, un bouton retiré.
 [[bars.palette]], ainsi que les barres d'outils
 [[menu.window.toolbar_text]], [[menu.window.toolbar_zoom]] et
 [[menu.window.toolbar_transform]]. [[options.reset]] remet les barres en
-place. Sous [[options.other]] : [[bars.lock]] et
+place. Sous [[options.other]] : [[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] et
 [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]

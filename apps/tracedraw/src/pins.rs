@@ -20,6 +20,97 @@ pub struct Pin {
     pub to: Point,
 }
 
+/// How the parts between the pins give (#4804): Rigid keeps every part's
+/// shape and only turns it (the moving least squares of rigid moves),
+/// Flexible lets parts grow and shrink as the pins spread (similarity),
+/// Distort lets them shear and stretch too (affine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Stiffness {
+    #[default]
+    Rigid,
+    Flexible,
+    Distort,
+}
+
+impl Stiffness {
+    pub const ALL: [Stiffness; 3] = [Stiffness::Rigid, Stiffness::Flexible, Stiffness::Distort];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Stiffness::Rigid => "pins.rigid",
+            Stiffness::Flexible => "pins.flexible",
+            Stiffness::Distort => "pins.distort",
+        }
+    }
+}
+
+/// Where `v` goes under `pins` given way as `how` says (see
+/// [`Stiffness`]).
+pub fn bend_point_as(pins: &[Pin], v: Point, reach: f64, how: Stiffness) -> Point {
+    if how == Stiffness::Rigid || pins.len() < 2 {
+        return bend_point(pins, v, reach);
+    }
+    let alpha = reach.clamp(0.5, 4.0);
+    let mut ws = Vec::with_capacity(pins.len());
+    for p in pins {
+        let d2 = (p.from - v).hypot2();
+        if d2 < 1e-18 {
+            return p.to;
+        }
+        ws.push(1.0 / d2.powf(alpha));
+    }
+    let sw: f64 = ws.iter().sum();
+    let pc = pins.iter().zip(&ws).fold(Vec2::ZERO, |a, (p, w)| a + p.from.to_vec2() * *w) / sw;
+    let qc = pins.iter().zip(&ws).fold(Vec2::ZERO, |a, (p, w)| a + p.to.to_vec2() * *w) / sw;
+    let d = v.to_vec2() - pc;
+    match how {
+        Stiffness::Flexible => {
+            // The best turn and scale: sum w · conj(p̂) · q̂ over sum w |p̂|².
+            let (mut re, mut im, mut mu) = (0.0, 0.0, 0.0);
+            for (p, w) in pins.iter().zip(&ws) {
+                let a = p.from.to_vec2() - pc;
+                let b = p.to.to_vec2() - qc;
+                re += w * (a.x * b.x + a.y * b.y);
+                im += w * (a.x * b.y - a.y * b.x);
+                mu += w * a.hypot2();
+            }
+            if mu < 1e-18 {
+                return (d + qc).to_point();
+            }
+            let (c, s) = (re / mu, im / mu);
+            (Vec2::new(c * d.x - s * d.y, s * d.x + c * d.y) + qc).to_point()
+        }
+        _ => {
+            // The best linear map: (sum w p̂ᵀp̂)⁻¹ · sum w p̂ᵀq̂.
+            let (mut a11, mut a12, mut a22) = (0.0, 0.0, 0.0);
+            let (mut b11, mut b12, mut b21, mut b22) = (0.0, 0.0, 0.0, 0.0);
+            for (p, w) in pins.iter().zip(&ws) {
+                let a = p.from.to_vec2() - pc;
+                let b = p.to.to_vec2() - qc;
+                a11 += w * a.x * a.x;
+                a12 += w * a.x * a.y;
+                a22 += w * a.y * a.y;
+                b11 += w * a.x * b.x;
+                b12 += w * a.x * b.y;
+                b21 += w * a.y * b.x;
+                b22 += w * a.y * b.y;
+            }
+            let det = a11 * a22 - a12 * a12;
+            if det.abs() < 1e-18 {
+                // Pins in a line: no shear to find; give as Flexible.
+                return bend_point_as(pins, v, reach, Stiffness::Flexible);
+            }
+            let (i11, i12, i22) = (a22 / det, -a12 / det, a11 / det);
+            // M = A⁻¹ B, row vector d times M.
+            let m11 = i11 * b11 + i12 * b21;
+            let m12 = i11 * b12 + i12 * b22;
+            let m21 = i12 * b11 + i22 * b21;
+            let m22 = i12 * b12 + i22 * b22;
+            (Vec2::new(d.x * m11 + d.y * m21, d.x * m12 + d.y * m22) + qc).to_point()
+        }
+    }
+}
+
 /// The pieces each segment is cut into before it bends.
 const PIECES: usize = 8;
 
@@ -74,7 +165,14 @@ pub fn bend_point(pins: &[Pin], v: Point, reach: f64) -> Point {
 /// bent picture was on the objects as they are. Found by Newton steps
 /// with the bend's slopes measured close by, for a bend that does not
 /// fold.
+#[cfg(test)]
 pub fn unbend_point(pins: &[Pin], at: Point, reach: f64) -> Point {
+    unbend_point_as(pins, at, reach, Stiffness::Rigid)
+}
+
+/// `unbend_point` for pins giving way as `how` says.
+pub fn unbend_point_as(pins: &[Pin], at: Point, reach: f64, how: Stiffness) -> Point {
+    let bend_point = |pins: &[Pin], v: Point, reach: f64| bend_point_as(pins, v, reach, how);
     let mut u = at;
     for _ in 0..40 {
         let f = bend_point(pins, u, reach);
@@ -100,9 +198,15 @@ pub fn unbend_point(pins: &[Pin], at: Point, reach: f64) -> Point {
 
 /// `path`, drawn with `to_page`, bent by `pins`; the result is in the
 /// path's own space again. Every segment becomes [`PIECES`] curves.
+#[cfg(test)]
 pub fn bend_path(path: &BezPath, to_page: Affine, pins: &[Pin], reach: f64) -> BezPath {
+    bend_path_as(path, to_page, pins, reach, Stiffness::Rigid)
+}
+
+/// `bend_path` for pins giving way as `how` says.
+pub fn bend_path_as(path: &BezPath, to_page: Affine, pins: &[Pin], reach: f64, how: Stiffness) -> BezPath {
     let back = to_page.inverse();
-    let map = |p: Point| back * bend_point(pins, to_page * p, reach);
+    let map = |p: Point| back * bend_point_as(pins, to_page * p, reach, how);
     let mut out = BezPath::new();
     let mut start = Point::ZERO;
     let mut last = Point::ZERO;
@@ -148,28 +252,77 @@ pub fn bend_path(path: &BezPath, to_page: Affine, pins: &[Pin], reach: f64) -> B
 }
 
 /// `shape` (already curves) bent by `pins`, its members too; `outer` is
-/// what places it on the page (the groups it is in). Bitmaps and other
-/// objects that are not curves stay as they are. Whether anything bent.
+/// what places it on the page (the groups it is in). Pictures bend too,
+/// their pixels resampled (#4804); objects that are not curves stay as
+/// they are. Whether anything bent.
+#[cfg(test)]
 pub fn bend_shape(shape: &mut Shape, outer: Affine, pins: &[Pin], reach: f64) -> bool {
+    bend_shape_as(shape, outer, pins, reach, Stiffness::Rigid)
+}
+
+/// A number naming a bend, so a picture bent the same way again is kept.
+fn bend_key(pins: &[Pin], reach: f64, how: Stiffness) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in pins {
+        [p.from.x, p.from.y, p.to.x, p.to.y].map(f64::to_bits).hash(&mut h);
+    }
+    reach.to_bits().hash(&mut h);
+    (how as u8).hash(&mut h);
+    h.finish()
+}
+
+/// `bend_shape` for pins giving way as `how` says.
+pub fn bend_shape_as(shape: &mut Shape, outer: Affine, pins: &[Pin], reach: f64, how: Stiffness) -> bool {
     let t = outer * shape.transform;
     match &mut shape.kind {
         ShapeKind::Path { path, .. } => {
-            *path = bend_path(path, t, pins, reach);
+            *path = bend_path_as(path, t, pins, reach, how);
             true
         }
         ShapeKind::Group { children } => {
             let mut any = false;
             for c in children {
-                any |= bend_shape(c, t, pins, reach);
+                any |= bend_shape_as(c, t, pins, reach, how);
             }
             any
         }
         ShapeKind::ClipFrame { frame, contents } => {
-            let mut any = bend_shape(frame, t, pins, reach);
+            let mut any = bend_shape_as(frame, t, pins, reach, how);
             for c in contents {
-                any |= bend_shape(c, t, pins, reach);
+                any |= bend_shape_as(c, t, pins, reach, how);
             }
             any
+        }
+        ShapeKind::Bitmap {
+            rect,
+            width_px,
+            height_px,
+            png,
+            ..
+        } => {
+            if outer.determinant().abs() < 1e-12 {
+                return false;
+            }
+            let pic = tracedraw_core::bitmap_warp::Picture {
+                rect: *rect,
+                width_px: *width_px,
+                height_px: *height_px,
+                png: png.clone(),
+            };
+            let key = bend_key(pins, reach, how);
+            let map = |p: Point| bend_point_as(pins, p, reach, how);
+            let Some(out) = tracedraw_core::bitmap_warp::bend(&pic, t, key, &map) else {
+                return false;
+            };
+            *rect = out.rect;
+            *width_px = out.width_px;
+            *height_px = out.height_px;
+            *png = out.png;
+            // The bent picture lies on the page: its own transform takes
+            // the groups' back.
+            shape.transform = outer.inverse();
+            true
         }
         _ => false,
     }
@@ -191,7 +344,8 @@ pub fn page_outlines(shape: &Shape, outer: Affine, out: &mut Vec<BezPath>) {
                 page_outlines(c, t, out);
             }
         }
-        ShapeKind::Bitmap { .. } => {}
+        // A picture shows as its frame (#4804).
+        ShapeKind::Bitmap { rect, .. } => out.push(t * kurbo::Shape::to_path(rect, 0.1)),
         _ => out.push(t * shape.local_path()),
     }
 }
@@ -242,6 +396,55 @@ mod tests {
         // And back.
         let u = unbend_point(&two, Point::new(-2.0, 0.0), 2.0);
         assert!(near(u, Point::new(0.0, 2.0)), "{u:?}");
+    }
+
+    /// The three ways the parts give (#4804): two pins pulled apart to
+    /// twice their distance. Rigid keeps a point beside them at its own
+    /// distance (parts only turn and move), Flexible takes it twice as far
+    /// (parts grow with the pins), and Distort with three pins follows a
+    /// stretch along one axis only, which neither of the others can.
+    #[test]
+    fn rigid_flexible_and_distort_give_differently() {
+        let pins = [
+            Pin {
+                from: Point::new(-1.0, 0.0),
+                to: Point::new(-2.0, 0.0),
+            },
+            Pin {
+                from: Point::new(1.0, 0.0),
+                to: Point::new(2.0, 0.0),
+            },
+        ];
+        let v = Point::new(0.0, 1.0);
+        let rigid = bend_point_as(&pins, v, 2.0, Stiffness::Rigid);
+        let flexible = bend_point_as(&pins, v, 2.0, Stiffness::Flexible);
+        assert!(near(rigid, Point::new(0.0, 1.0)), "{rigid:?}");
+        assert!(near(flexible, Point::new(0.0, 2.0)), "{flexible:?}");
+        // A stretch to twice the width, the height kept.
+        let three = [
+            Pin {
+                from: Point::new(0.0, 0.0),
+                to: Point::new(0.0, 0.0),
+            },
+            Pin {
+                from: Point::new(10.0, 0.0),
+                to: Point::new(20.0, 0.0),
+            },
+            Pin {
+                from: Point::new(0.0, 10.0),
+                to: Point::new(0.0, 10.0),
+            },
+        ];
+        let got = bend_point_as(&three, Point::new(5.0, 5.0), 2.0, Stiffness::Distort);
+        assert!(near(got, Point::new(10.0, 5.0)), "{got:?}");
+        // A pin's own point goes where the pin goes in every mode, and
+        // unbending takes it back.
+        for how in Stiffness::ALL {
+            assert!(near(bend_point_as(&pins, Point::new(1.0, 0.0), 2.0, how), Point::new(2.0, 0.0)));
+            let back = unbend_point_as(&pins, flexible, 2.0, how);
+            let there = bend_point_as(&pins, back, 2.0, how);
+            assert!((there - flexible).hypot() < 1e-3, "{how:?}");
+        }
     }
 
     #[test]

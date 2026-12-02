@@ -37,4 +37,4 @@
 - для скручивания **по часовой стрелке** или **против часовой стрелки**,
   число целых **оборотов** и дополнительные **градусы**.
 
-[[menu.object > menu.object.clear_effect]] удаляет искажение.
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] удаляет искажение.

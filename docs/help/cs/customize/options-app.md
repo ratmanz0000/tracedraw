@@ -24,8 +24,6 @@ nastavuje, jak program pracuje. Stránku zvolte ze seznamu vlevo.
   [[options.node_tracking]] (vypnuto: po zapnutí může nástroj [[tool.pick]]
   táhnout uzly vybrané křivky).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (výchozí) nebo
-  [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (výchozí),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] nebo

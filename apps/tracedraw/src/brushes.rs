@@ -28,7 +28,7 @@ use egui::{Modifiers, PointerButton, Response};
 use tracedraw_core::{
     effects,
     geometry::{BezPath, Point},
-    Command, ShapeId, ShapeKind,
+    Command, Shape, ShapeId, ShapeKind,
 };
 
 /// How far Twirl and Attract and Repel go per second while the button is
@@ -199,8 +199,10 @@ impl App {
             self.drag = Drag::None;
             return;
         }
-        // Brushes work on curves. A group or clip frame is never brushed,
-        // so it keeps its envelope and objects as they are.
+        // Brushes work on curves. A group is never brushed, so it keeps
+        // its envelope and objects as they are; a clip frame is brushed on
+        // its frame, the objects inside staying as they are (#4801).
+        self.clip_frames_to_curves();
         let shapes = self
             .selected_shapes()
             .into_iter()
@@ -296,7 +298,7 @@ impl App {
         let dose = self.brush_stroke.dose;
         let mut cmds = Vec::new();
         for s in self.selected_shapes() {
-            let ShapeKind::Path { path, closed } = &s.kind else {
+            let Some((page_path, closed, to_page)) = brush_curve(&s) else {
                 continue;
             };
             // The nib, its reach and the settings' millimetres are page
@@ -305,7 +307,6 @@ impl App {
             // space; a scaled object (text converted to curves, a resized
             // drawing) is reshaped within the nib as drawn, not within a
             // nib scaled with it.
-            let page_path = s.transform * path;
             let base = self
                 .brush_stroke
                 .base
@@ -351,14 +352,21 @@ impl App {
             if new_page == page_path {
                 continue;
             }
-            let new_path = s.transform.inverse() * new_page;
-            cmds.push(Command::SetShapeKind {
-                shape: s.id,
-                kind: ShapeKind::Path {
-                    path: new_path,
-                    closed: *closed,
+            let path = ShapeKind::Path {
+                path: to_page.inverse() * new_page,
+                closed,
+            };
+            let kind = match &s.kind {
+                ShapeKind::ClipFrame { frame, contents } => ShapeKind::ClipFrame {
+                    frame: Box::new(Shape {
+                        kind: path,
+                        ..(**frame).clone()
+                    }),
+                    contents: contents.clone(),
                 },
-            });
+                _ => path,
+            };
+            cmds.push(Command::SetShapeKind { shape: s.id, kind });
         }
         self.drag = Drag::Node { last: p };
         if cmds.is_empty() {
@@ -381,15 +389,49 @@ impl App {
         }
     }
 
-    /// The selected curves as they lie on the page.
+    /// The selected curves as they lie on the page (a clip frame's frame
+    /// under the clip frame's id).
     fn brush_page_paths(&self) -> Vec<(ShapeId, BezPath)> {
         self.selected_shapes()
             .into_iter()
-            .filter_map(|s| match &s.kind {
-                ShapeKind::Path { path, .. } => Some((s.id, s.transform * path)),
-                _ => None,
-            })
+            .filter_map(|s| brush_curve(&s).map(|(path, _, _)| (s.id, path)))
             .collect()
+    }
+
+    /// The frames of the selected clip frames become curves, so a brush
+    /// can reshape them (#4801).
+    fn clip_frames_to_curves(&mut self) {
+        let symbols = self.doc().symbols.clone();
+        let mut cmds = Vec::new();
+        for s in self.selected_shapes() {
+            let ShapeKind::ClipFrame { frame, contents } = &s.kind else {
+                continue;
+            };
+            if matches!(frame.kind, ShapeKind::Path { .. } | ShapeKind::Group { .. }) {
+                continue;
+            }
+            let engine = &mut self.engine;
+            let mut next_id = || engine.new_shape_id();
+            let Some(kind) = frame.curves_kind(&symbols, &mut next_id) else {
+                continue;
+            };
+            if !matches!(kind, ShapeKind::Path { .. }) {
+                continue;
+            }
+            cmds.push(Command::SetShapeKind {
+                shape: s.id,
+                kind: ShapeKind::ClipFrame {
+                    frame: Box::new(Shape {
+                        kind,
+                        ..(**frame).clone()
+                    }),
+                    contents: contents.clone(),
+                },
+            });
+        }
+        if !cmds.is_empty() {
+            let _ = self.engine.run_batch("Convert to Curves", &cmds);
+        }
     }
 
     /// The brushes' pointer input. A drag that starts with Shift held
@@ -492,6 +534,25 @@ impl App {
     }
 }
 
+/// A shape's curve as the brushes reshape it: the curve as it lies on the
+/// page, whether it is closed, and the transform from its own space to
+/// the page. A clip frame gives its frame's curve (#4801).
+fn brush_curve(
+    s: &Shape,
+) -> Option<(BezPath, bool, tracedraw_core::geometry::Affine)> {
+    match &s.kind {
+        ShapeKind::Path { path, closed } => Some((s.transform * path, *closed, s.transform)),
+        ShapeKind::ClipFrame { frame, .. } => match &frame.kind {
+            ShapeKind::Path { path, closed } => {
+                let t = s.transform * frame.transform;
+                Some((t * path, *closed, t))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +599,40 @@ mod tests {
         }
         let half = bounds(&app, id).x1;
         assert!(half > 40.5 && half < full - 0.5, "{half} vs {full}");
+    }
+
+    /// #4801: Smear reshapes a clip frame's frame (a rectangle, made a
+    /// curve) and leaves the clip frame and what is inside it whole.
+    #[test]
+    fn smear_reshapes_a_clip_frames_frame() {
+        let mut app = App::headless();
+        let frame = square(&mut app);
+        let inside = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(10.0, 10.0, 30.0, 30.0),
+                arc: None,
+            })
+            .expect("shape");
+        app.place_inside(vec![inside], frame);
+        let clip = app.selection[0];
+        let is_clip = matches!(
+            app.doc().shape_on_page(clip).expect("clip").kind,
+            ShapeKind::ClipFrame { .. }
+        );
+        assert!(is_clip);
+        app.tool = Tool::Smear;
+        app.brush_radius = 10.0;
+        app.brush_begin(Point::new(40.0, 20.0));
+        for x in [42.0, 44.0, 46.0] {
+            app.brush_step(Point::new(x, 20.0), false, 0.0);
+        }
+        let s = app.doc().shape_on_page(clip).expect("clip");
+        let ShapeKind::ClipFrame { frame, contents } = &s.kind else {
+            panic!("not a clip frame any more");
+        };
+        assert!(matches!(frame.kind, ShapeKind::Path { .. }));
+        assert_eq!(contents.len(), 1);
+        assert!(s.bounds().x1 > 42.5, "{}", s.bounds().x1);
     }
 
     /// #2710: a Smudge stroke from inside the square out past its top

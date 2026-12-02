@@ -48,6 +48,10 @@ pub struct PixelTextures {
     pub overlay: Option<egui::TextureHandle>,
     /// The effect preview was shown last frame.
     pub showed_preview: bool,
+    /// How long the last whole picture took to put together and send to
+    /// the screen (seconds): a drag on a big picture waits for it too
+    /// before it asks for another (#4631).
+    pub upload_cost: f64,
     /// The Layers panel's miniatures.
     pub thumbs: crate::ui::pixel_layers::LayerThumbs,
 }
@@ -96,6 +100,25 @@ pub struct PixelEdit {
     pub move_drag: Option<MoveDrag>,
     /// The placement the Move tool's preview shows, when it shows one.
     pub placed_for: Option<crate::pixel_ops::Placement>,
+    /// When the Move tool's preview was last made and how long that took
+    /// (seconds): on a big picture a drag makes it again only as often as
+    /// that allows, so the window keeps up with the pointer (#4427).
+    pub placed_at: Option<web_time::Instant>,
+    pub place_cost: f64,
+    /// When the effect preview was last made and how long that took: a
+    /// slider dragged on a big picture asks for it only as often as that
+    /// allows, the last setting once the drag stops (#4631).
+    pub fx_at: Option<web_time::Instant>,
+    pub fx_cost: f64,
+    pub fx_due: bool,
+    /// The Tone Curve's histogram of what is seen, for the change and the
+    /// selection it was counted for (it was counted again every frame).
+    pub hist_cache: std::cell::RefCell<Option<(u64, Option<Dirty>, [u32; 256])>>,
+    /// The whole layer's pixels before the Move tool's first placement on
+    /// it, the placements put in since, the layer and the change after
+    /// the last: a later move works from these, so what a move took past
+    /// the picture's edge comes back (#4374). Any other change ends it.
+    pub move_memory: Option<MoveMemory>,
     /// Counts the changes seen on the screen, for what is kept from them
     /// (the Move tool's box, the effect preview).
     pub rev: std::cell::Cell<u64>,
@@ -118,6 +141,10 @@ pub struct PixelEdit {
     pub warp: Option<crate::pixel_warp::Warp>,
     pub warp_box: Dirty,
     pub warp_grid: usize,
+    /// Warp with pins (Puppet Warp, #4804) instead of the grid, and how
+    /// the pixels between the pins give.
+    pub warp_puppet: bool,
+    pub warp_how: crate::pins::Stiffness,
     /// The picture as it was when the editing began (Restore paints it
     /// back).
     pub original: std::rc::Rc<image::RgbaImage>,
@@ -147,6 +174,10 @@ pub struct PixelEdit {
     /// result shows before Apply.
     pub effect: Option<BitmapEffect>,
     pub preview_on: bool,
+    /// The effect's settings were applied and not changed since: Apply
+    /// waits for a change, so a second click does not apply the effect
+    /// again on its own result (#4376).
+    pub effect_applied: bool,
     pub preview: Option<image::RgbaImage>,
     pub feather_px: u32,
     pub grow_px: i32,
@@ -171,6 +202,48 @@ pub struct PixelEdit {
     /// panels key their remembered sizes by it, so an entry never starts
     /// from the sizes the last one was left at (#3852).
     pub session: u64,
+    /// The text layer being typed into with the Text tool (#4370).
+    pub text_edit: Option<TextEditing>,
+    /// The Text tool dragging a text layer: where the press was and
+    /// where the text stood then.
+    pub text_drag: Option<((f32, f32), (f32, f32))>,
+    /// The settings a new text layer starts with (the property bar's).
+    pub text_opts: crate::pixel_text::PixelText,
+    /// A change of a text layer's settings is under way, its undo step
+    /// already remembered.
+    pub text_undo_open: bool,
+    /// A command waiting for its pixels (and colour) in a small box
+    /// (#4393).
+    pub px_ask: Option<PxAsk>,
+    /// The pixels each such command was last given, and where the last
+    /// stroke of the selection lay.
+    pub ask_px: std::collections::HashMap<crate::ui::pixel_cmds::PixelCmd, f32>,
+    pub stroke_at: crate::pixel_style::StrokeAt,
+    /// A layer style setting is being dragged (its undo step is already
+    /// remembered).
+    pub style_drag: bool,
+}
+
+/// The text layer the Text tool types into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextEditing {
+    pub layer: usize,
+    /// The typing box takes the keyboard on its next frame.
+    pub focus: bool,
+}
+
+/// A selection command asking for its number of pixels first (Feather,
+/// Smooth, Border, Expand, Contract, Stroke, Fill), with what it was
+/// last given (#4393).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PxAsk {
+    pub cmd: crate::ui::pixel_cmds::PixelCmd,
+    pub px: f32,
+    pub color: [u8; 4],
+    pub opacity: f32,
+    pub at: crate::pixel_style::StrokeAt,
+    /// Where the box opens on the screen.
+    pub pos: Option<egui::Pos2>,
 }
 
 impl PixelEdit {
@@ -246,10 +319,15 @@ impl PixelEdit {
         self.placed_for = want;
         match want {
             Some(p) => {
+                let started = web_time::Instant::now();
                 let b = self.move_drag.map(|d| d.b).unwrap_or_else(|| self.move_box());
-                self.preview = crate::pixel_ops::place_image(&self.pi.img, self.pi.sel.as_ref(), b, &p)
-                    .map(|(img, _)| img);
+                self.preview = self.placed_layer(b, &p).or_else(|| {
+                    crate::pixel_ops::place_image(&self.pi.img, self.pi.sel.as_ref(), b, &p)
+                        .map(|(img, _)| img)
+                });
                 self.view.borrow_mut().full = true;
+                self.place_cost = started.elapsed().as_secs_f64();
+                self.placed_at = Some(web_time::Instant::now());
             }
             None if had => {
                 self.preview = None;
@@ -257,6 +335,23 @@ impl PixelEdit {
             }
             None => {}
         }
+    }
+
+    /// The Move tool's memory of the layer in use, while nothing else
+    /// changed it since the last placement and nothing is selected.
+    fn live_move_memory(&self) -> Option<&MoveMemory> {
+        self.move_memory.as_ref().filter(|m| {
+            m.layer == self.pi.active && m.rev == self.rev.get() && self.pi.sel.is_none()
+        })
+    }
+
+    /// The layer in use with placement `p` about box `b` put in, from the
+    /// pixels the Move tool remembers when it can (#4374).
+    fn placed_layer(&self, b: Dirty, p: &crate::pixel_ops::Placement) -> Option<image::RgbaImage> {
+        let m = self.live_move_memory()?;
+        let mut steps = m.steps.clone();
+        steps.push((b, *p));
+        crate::pixel_ops::place_chain(&m.source, &steps)
     }
 
     /// The Move tool's placement put in the layer in use, one undo step.
@@ -268,10 +363,46 @@ impl PixelEdit {
             self.sync_place_preview();
             return;
         }
+        // A text layer moved as a whole stays text: its place changes
+        // (scaled, turned or mirrored it becomes pixels) (#4370).
+        let shift_only = p.sx == 1.0 && p.sy == 1.0 && p.angle == 0.0 && !p.flip_h && !p.flip_v;
+        if shift_only && self.pi.sel.is_none() && self.active_text().is_some() {
+            self.text_undo_open = false;
+            self.change_text(|t| {
+                t.at.0 += p.dx;
+                t.at.1 += p.dy;
+            });
+            self.text_undo_open = false;
+            self.preview = None;
+            self.placed_for = None;
+            self.view.borrow_mut().full = true;
+            return;
+        }
         let b = b.unwrap_or_else(|| self.move_box());
         self.preview = None;
         self.placed_for = None;
-        self.apply(true, |pi| crate::pixel_ops::place_in(pi, b, &p));
+        let whole_layer = self.pi.sel.is_none();
+        let (source, mut steps) = match self.live_move_memory() {
+            Some(m) => (m.source.clone(), m.steps.clone()),
+            None => (self.pi.img.clone(), Vec::new()),
+        };
+        let from_memory = self.placed_layer(b, &p);
+        let done = match from_memory {
+            Some(img) => self.apply(true, move |pi| {
+                pi.img = img;
+                Some([0, 0, pi.img.width(), pi.img.height()])
+            }),
+            None => self.apply(true, |pi| crate::pixel_ops::place_in(pi, b, &p)),
+        };
+        self.move_memory = (whole_layer && done).then(|| {
+            steps.push((b, p));
+            MoveMemory {
+                layer: self.pi.active,
+                source,
+                steps,
+                rev: self.rev.get(),
+            }
+        });
         self.view.borrow_mut().full = true;
     }
 
@@ -349,7 +480,150 @@ impl PixelEdit {
         if self.pi.active_locked() {
             return false;
         }
-        self.apply_all(full, f)
+        // A text layer whose pixels are changed becomes plain pixels.
+        let i = self.pi.active;
+        self.apply_all(full, |pi| {
+            let b = f(pi)?;
+            if let Some(l) = pi.layers.get_mut(i) {
+                l.text = None;
+            }
+            Some(b)
+        })
+    }
+
+    /// The text layer in use, when it is one.
+    pub fn active_text(&self) -> Option<&crate::pixel_text::PixelText> {
+        self.pi.layers.get(self.pi.active)?.text.as_ref()
+    }
+
+    /// Layer `i`'s pixels drawn again from its text.
+    pub fn render_text_layer(&mut self, i: usize) {
+        let (w, h) = self.pi.img.dimensions();
+        let origin = self.pi.origin;
+        let Some(t) = self.pi.layers.get(i).and_then(|l| l.text.clone()) else {
+            return;
+        };
+        let img = t.render(w, h, origin);
+        if i == self.pi.active {
+            self.pi.img = img;
+        } else if let Some(l) = self.pi.layers.get_mut(i) {
+            l.img = img;
+        }
+        self.changed = true;
+        self.mark_all();
+    }
+
+    /// Change the text layer in use with `f` and draw it again; the first
+    /// change of a run is one undo step (#4370).
+    pub fn change_text(&mut self, f: impl FnOnce(&mut crate::pixel_text::PixelText)) {
+        if self.active_text().is_none() {
+            return;
+        }
+        if !self.text_undo_open {
+            self.remember();
+            self.text_undo_open = true;
+        }
+        let i = self.pi.active;
+        if let Some(t) = self.pi.layers.get_mut(i).and_then(|l| l.text.as_mut()) {
+            f(t);
+        }
+        self.render_text_layer(i);
+    }
+
+    /// A new text layer with the property bar's settings, its first
+    /// baseline starting at (x, y), typed into at once.
+    pub fn start_text(&mut self, x: f32, y: f32) {
+        self.end_text();
+        self.remember();
+        self.text_undo_open = true;
+        let mut t = self.text_opts.clone();
+        t.text.clear();
+        t.at = (x + self.pi.origin.0 as f32, y + self.pi.origin.1 as f32);
+        self.pi.add_layer(tr("pixel.text.layer"));
+        let i = self.pi.active;
+        if let Some(l) = self.pi.layers.get_mut(i) {
+            l.text = Some(t);
+        }
+        self.text_edit = Some(TextEditing { layer: i, focus: true });
+        self.mark_all();
+    }
+
+    /// Typing into the text layer `i` (it is used).
+    pub fn edit_text(&mut self, i: usize) {
+        if self.pi.layers.get(i).is_none_or(|l| l.text.is_none()) {
+            return;
+        }
+        if self.text_edit.is_some_and(|e| e.layer == i) {
+            return;
+        }
+        self.end_text();
+        self.pi.set_active(i);
+        self.text_edit = Some(TextEditing { layer: i, focus: true });
+        self.mark_all();
+    }
+
+    /// The typing ends: a text layer left empty goes; one still named as
+    /// new takes its first words as its name.
+    pub fn end_text(&mut self) {
+        let Some(e) = self.text_edit.take() else {
+            return;
+        };
+        self.text_undo_open = false;
+        let Some(l) = self.pi.layers.get(e.layer) else {
+            return;
+        };
+        let Some(t) = l.text.as_ref() else {
+            return;
+        };
+        if t.text.trim().is_empty() {
+            if self.pi.layers.len() > 1 {
+                self.pi.set_active(e.layer);
+                self.pi.delete_layer();
+            } else if let Some(l) = self.pi.layers.get_mut(e.layer) {
+                l.text = None;
+            }
+            self.mark_all();
+            return;
+        }
+        if l.name == tr("pixel.text.layer") {
+            let first: String = t.text.lines().next().unwrap_or("").trim().chars().take(24).collect();
+            if !first.is_empty() {
+                if let Some(l) = self.pi.layers.get_mut(e.layer) {
+                    l.name = first;
+                }
+            }
+        }
+    }
+
+    /// The topmost shown text layer whose letters are under (x, y), or
+    /// whose box is, a few pixels round.
+    pub fn text_layer_at(&self, x: f32, y: f32, slack: f32) -> Option<usize> {
+        (0..self.pi.layers.len()).rev().find(|&i| {
+            let Some(l) = self.pi.layers.get(i) else {
+                return false;
+            };
+            if l.text.is_none() || !l.visible {
+                return false;
+            }
+            let Some(px) = self.pi.layer_pixels(i) else {
+                return false;
+            };
+            crate::pixel_text::shown_box(px).is_some_and(|b| {
+                x >= b[0] as f32 - slack
+                    && y >= b[1] as f32 - slack
+                    && x <= b[2] as f32 + slack
+                    && y <= b[3] as f32 + slack
+            })
+        })
+    }
+
+    /// New selections from the selection tools: feathered by the tool's
+    /// feather (#4393), joined to the one there is.
+    pub fn select_new(&mut self, m: image::GrayImage, mode: SelectMode) {
+        let f = self.opts.sel_feather.round() as u32;
+        let m = if f > 0 { pixel_edit::feather(&m, f) } else { m };
+        let sel = pixel_edit::combine(self.pi.sel.as_ref(), m, mode);
+        self.set_selection(sel);
     }
 
     /// Run an operation on the whole picture (every layer: crop, flip,
@@ -483,12 +757,11 @@ impl PixelEdit {
         }
         .unwrap_or([0, 0, w, h]);
         self.warp_box = b;
-        self.warp = Some(crate::pixel_warp::Warp::new(
-            self.pi.img.clone(),
-            b,
-            self.warp_grid,
-            self.warp_grid,
-        ));
+        self.warp = Some(if self.warp_puppet {
+            crate::pixel_warp::Warp::new_puppet(self.pi.img.clone(), b, self.warp_how)
+        } else {
+            crate::pixel_warp::Warp::new(self.pi.img.clone(), b, self.warp_grid, self.warp_grid)
+        });
         self.effect = None;
         self.preview = None;
     }
@@ -575,9 +848,65 @@ impl PixelEdit {
     /// The effect being set up, run on the picture inside the selection,
     /// for the preview.
     pub fn refresh_preview(&mut self) {
+        let started = web_time::Instant::now();
+        self.fx_due = false;
+        self.make_preview();
+        self.fx_cost = started.elapsed().as_secs_f64();
+        self.fx_at = Some(web_time::Instant::now());
+    }
+
+    /// The effect preview made again for a setting just changed, now when
+    /// it is quick, else once the time the last one took (with sending it
+    /// to the screen) has passed twice over: the slider follows the
+    /// pointer meanwhile and the last setting is shown when the drag
+    /// stops (#4631: a tablet stuttered on every step of a slider).
+    pub fn refresh_preview_soon(&mut self, ctx: &egui::Context) {
+        let since = self.fx_at.map(|t| t.elapsed().as_secs_f64());
+        let cost = self.fx_cost + self.view.borrow().upload_cost;
+        match place_wait(cost, since) {
+            Some(wait) => {
+                self.fx_due = true;
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
+            None => self.refresh_preview(),
+        }
+    }
+
+    /// A preview held back by [`Self::refresh_preview_soon`], made once
+    /// it is due.
+    pub fn flush_preview(&mut self, ctx: &egui::Context) {
+        if self.fx_due {
+            self.refresh_preview_soon(ctx);
+        }
+    }
+
+    /// The Tone Curve's histogram of the lightness seen inside the
+    /// selection, counted again only after a change.
+    pub fn seen_luma_histogram(&self) -> [u32; 256] {
+        let key = (self.rev.get(), self.pi.sel_bounds());
+        if let Some((rev, sel, h)) = *self.hist_cache.borrow() {
+            if (rev, sel) == key {
+                return h;
+            }
+        }
+        let seen = if self.pi.is_layered() {
+            self.pi.composite()
+        } else {
+            self.pi.img.clone()
+        };
+        let luma = crate::pixel_adjust::histogram(&seen, self.pi.sel.as_ref()).luma;
+        let h: [u32; 256] = std::array::from_fn(|i| luma.get(i).copied().unwrap_or(0));
+        *self.hist_cache.borrow_mut() = Some((key.0, key.1, h));
+        h
+    }
+
+    fn make_preview(&mut self) {
         self.preview = None;
         self.preview_rev = self.rev.get();
-        if !self.preview_on {
+        // Just applied: the picture shows its result, not the effect run
+        // on it once more (#4376).
+        if !self.preview_on || self.effect_applied {
+            self.view.borrow_mut().full = true;
             return;
         }
         if let Some(e) = &self.effect {
@@ -588,6 +917,16 @@ impl PixelEdit {
         }
         self.view.borrow_mut().full = true;
     }
+}
+
+/// What the Move tool keeps of a layer it moved (see
+/// [`PixelEdit::move_memory`]).
+#[derive(Clone)]
+pub struct MoveMemory {
+    pub layer: usize,
+    pub source: image::RgbaImage,
+    pub steps: Vec<(Dirty, crate::pixel_ops::Placement)>,
+    pub rev: u64,
 }
 
 impl App {
@@ -706,6 +1045,13 @@ impl App {
             pen_drag: false,
             move_drag: None,
             placed_for: None,
+            placed_at: None,
+            place_cost: 0.0,
+            fx_at: None,
+            fx_cost: 0.0,
+            fx_due: false,
+            hist_cache: Default::default(),
+            move_memory: None,
             rev: Default::default(),
             pick_cache: Default::default(),
             preview_rev: 0,
@@ -717,11 +1063,14 @@ impl App {
             warp: None,
             warp_box: [0, 0, 0, 0],
             warp_grid: 4,
+            warp_puppet: false,
+            warp_how: crate::pins::Stiffness::Rigid,
             clone_src: None,
             clone_offset: None,
             changed: false,
             effect: None,
             preview_on: true,
+            effect_applied: false,
             preview: None,
             feather_px: 4,
             grow_px: 2,
@@ -737,6 +1086,17 @@ impl App {
             }),
             hidden: RefCell::new(None),
             lights: Default::default(),
+            text_edit: None,
+            text_drag: None,
+            text_opts: crate::pixel_text::PixelText {
+                color: self.pixel_opts.color,
+                ..Default::default()
+            },
+            text_undo_open: false,
+            px_ask: None,
+            ask_px: Default::default(),
+            stroke_at: Default::default(),
+            style_drag: false,
         }));
         // No selection handles over the pixels being edited.
         self.selection.clear();
@@ -750,6 +1110,10 @@ impl App {
     /// would be put together for good (kept neither in memory nor in the
     /// file), ask first (#4112).
     pub fn finish_pixel_edit(&mut self) {
+        // A text layer being typed into is done (an empty one goes).
+        if let Some(pe) = self.pixel_edit.as_mut() {
+            pe.end_text();
+        }
         let Some(pe) = self.pixel_edit.as_ref() else {
             return;
         };
@@ -767,9 +1131,16 @@ impl App {
 
     /// [`Self::finish_pixel_edit`] without asking.
     pub fn finish_pixel_edit_now(&mut self) {
-        let Some(pe) = self.pixel_edit.take() else {
+        let Some(mut pe) = self.pixel_edit.take() else {
             return;
         };
+        // The undo steps, the Move tool's memory and the preview go before
+        // the layers are put together and written: with them all still
+        // held a tablet ran out of memory at Finish and the program was
+        // closed (#4427).
+        pe.history = Default::default();
+        pe.move_memory = None;
+        pe.preview = None;
         crate::ui::pixel_mode::leave(self, &pe);
         self.pixel_opts = pe.opts;
         if self.doc().find_shape(pe.shape).is_some() {
@@ -917,6 +1288,15 @@ impl App {
         }
         let busy = response.is_pointer_button_down_on();
         pe.keep_preview_current(busy);
+        // A run of changes to a text layer's settings ends once nothing
+        // is held and nothing is typed into it.
+        if pe.text_edit.is_none() && !response.ctx.input(|i| i.pointer.any_down()) {
+            pe.text_undo_open = false;
+        }
+        // The typing ends when another tool is taken.
+        if pe.tool != PixelTool::Text && pe.text_edit.is_some() {
+            pe.end_text();
+        }
         let Some((x, y)) = px else {
             if response.drag_stopped() {
                 pe.lights.end_stroke();
@@ -935,6 +1315,47 @@ impl App {
         let inside = x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32;
         let mode = select_mode(pe.opts.sel_mode, mods);
         let tool = pe.tool;
+        // The Text tool: a click on a text layer types into it, a drag
+        // of one moves it, a click elsewhere starts a new one (#4370).
+        if tool == PixelTool::Text {
+            let slack = 4.0 / screen_per_px.max(1e-6);
+            let pressed = response.contains_pointer()
+                && response.ctx.input(|i| i.pointer.primary_pressed());
+            if pressed {
+                pe.text_drag = None;
+                if let Some(i) = pe.text_layer_at(x, y, slack) {
+                    let at = pe.pi.layers.get(i).and_then(|l| l.text.as_ref()).map(|t| t.at);
+                    if let Some(at) = at {
+                        pe.edit_text(i);
+                        pe.text_drag = Some(((x, y), at));
+                    }
+                }
+            }
+            if dragged {
+                if let Some(((px0, py0), at)) = pe.text_drag {
+                    let (dx, dy) = (x - px0, y - py0);
+                    if dx.abs() + dy.abs() > 0.5 {
+                        pe.change_text(|t| t.at = (at.0 + dx, at.1 + dy));
+                    }
+                }
+                response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if pe.text_layer_at(x, y, slack).is_some() {
+                response.ctx.set_cursor_icon(egui::CursorIcon::Move);
+            } else {
+                response.ctx.set_cursor_icon(egui::CursorIcon::Text);
+            }
+            if clicked && pe.text_drag.is_none() && inside {
+                pe.start_text(x, y);
+            } else if clicked {
+                if let Some(e) = pe.text_edit.as_mut() {
+                    e.focus = true;
+                }
+            }
+            if stopped || clicked {
+                pe.text_drag = None;
+            }
+            return;
+        }
         // Alt+click sets the source of the clone and heal brushes.
         if matches!(tool, PixelTool::Clone | PixelTool::Heal) && mods.alt {
             if clicked || started {
@@ -1014,6 +1435,16 @@ impl App {
                     | PixelTool::ColorToClear
             )
             || tool.is_liquify();
+        // Painting on a text layer makes it plain pixels first (one
+        // undo step back brings the text again).
+        if paints && tool != PixelTool::Move && (started || clicked) && pe.active_text().is_some() && !pe.pi.active_locked() {
+            pe.remember();
+            let i = pe.pi.active;
+            if let Some(l) = pe.pi.layers.get_mut(i) {
+                l.text = None;
+            }
+            self.status = tr("pixel.status.text_to_pixels");
+        }
         if paints && pe.pi.active_locked() {
             if started || clicked {
                 // An adjustment layer has no pixels to paint: say so,
@@ -1037,8 +1468,20 @@ impl App {
             // was first noticed, so a quick drag still takes it (#4116).
             let grab = crate::pixel_warp::GRAB_RADIUS / screen_per_px.max(1e-6);
             if let Some(w) = pe.warp.as_mut() {
+                // Puppet: a press away from every pin sticks a new one;
+                // Alt or a right click takes a pin out (#4804).
+                let remove = w.puppet
+                    && (response.secondary_clicked() || (pressed && mods.alt));
+                if remove {
+                    if w.remove_pin(x, y, grab) {
+                        pe.refresh_warp();
+                    }
+                    return;
+                }
                 if pressed {
-                    w.take(x, y, grab);
+                    if !w.take(x, y, grab) && w.puppet {
+                        w.add_pin(x, y);
+                    }
                 } else if dragged {
                     w.drag_to(x, y);
                 }
@@ -1195,6 +1638,31 @@ impl App {
                 };
                 pe.step();
                 let mut s = Stroke::new(tool, pe.opts, &pe.pi, offset);
+                if matches!(tool, PixelTool::Clone | PixelTool::Heal) {
+                    // The source turned, scaled and mirrored, from the
+                    // layer or what is seen (#4394).
+                    let o = pe.opts;
+                    let src = pe.clone_src.unwrap_or((x + offset.0, y + offset.1));
+                    let anchor = if o.clone_aligned {
+                        (src.0 - offset.0, src.1 - offset.1)
+                    } else {
+                        (x, y)
+                    };
+                    let xform = pixel_edit::CloneXform {
+                        anchor,
+                        src,
+                        angle: o.clone_angle,
+                        scale: o.clone_scale,
+                        flip_h: o.clone_flip_h,
+                        flip_v: o.clone_flip_v,
+                    };
+                    let sample = match o.clone_sample {
+                        pixel_edit::CloneSample::Layer => None,
+                        pixel_edit::CloneSample::Below => Some(std::rc::Rc::new(pe.pi.composite_below())),
+                        pixel_edit::CloneSample::All => Some(std::rc::Rc::new(pe.pi.composite())),
+                    };
+                    s = s.with_clone(xform, sample);
+                }
                 if tool == PixelTool::Restore {
                     s = s.with_original(pe.original.clone());
                 }
@@ -1355,8 +1823,7 @@ impl App {
                     pe.opts.tolerance,
                     pe.opts.contiguous,
                 ) {
-                    let sel = pixel_edit::combine(pe.pi.sel.as_ref(), m, mode);
-                    pe.set_selection(sel);
+                    pe.select_new(m, mode);
                 }
             }
             PixelTool::Fill if clicked && inside => {
@@ -1617,7 +2084,33 @@ fn move_input(
             }
         }
     }
+    // While the box is dragged on a big picture, the preview is made
+    // again only once the time it took has passed twice over; the box
+    // follows the pointer meanwhile (#4427: a tablet froze on every move).
+    if pe.move_drag.is_some() {
+        let since = pe.placed_at.map(|t| t.elapsed().as_secs_f64());
+        let cost = pe.place_cost + pe.view.borrow().upload_cost;
+        if let Some(wait) = place_wait(cost, since) {
+            response
+                .ctx
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+    }
     pe.sync_place_preview();
+}
+
+/// How long a drag of the Move tool's box waits before its preview is
+/// made again, given what the last one cost and the time since it was
+/// made (seconds); `None` when it is due. A quick one is always due.
+pub(crate) fn place_wait(cost: f64, since: Option<f64>) -> Option<f64> {
+    const QUICK: f64 = 0.012;
+    let since = since?;
+    if cost < QUICK || !cost.is_finite() {
+        return None;
+    }
+    let wait = (cost * 2.0).min(1.0) - since;
+    (wait > 0.0).then_some(wait)
 }
 
 /// How a new selection joins the one there is: Shift adds, Ctrl takes
@@ -1638,8 +2131,7 @@ pub fn close_freehand(pe: &mut PixelEdit, mode: SelectMode) {
     let pts = std::mem::take(&mut pe.lasso);
     let (w, h) = pe.pi.img.dimensions();
     if let Some(m) = pixel_edit::lasso_mask(w, h, &pts) {
-        let sel = pixel_edit::combine(pe.pi.sel.as_ref(), m, mode);
-        pe.set_selection(sel);
+        pe.select_new(m, mode);
     }
 }
 
@@ -1649,8 +2141,7 @@ pub fn close_pen(pe: &mut PixelEdit, mode: SelectMode) {
     pe.pen_drag = false;
     let (w, h) = pe.pi.img.dimensions();
     if let Some(m) = pixel_edit::lasso_mask(w, h, &pixel_edit::pen_polygon(&nodes, true)) {
-        let sel = pixel_edit::combine(pe.pi.sel.as_ref(), m, mode);
-        pe.set_selection(sel);
+        pe.select_new(m, mode);
     }
 }
 
@@ -1674,14 +2165,12 @@ fn pixel_release(pe: &mut PixelEdit, mods: Modifiers) {
                 pixel_edit::ellipse_mask(w, h, a, b)
             };
             if let Some(m) = m {
-                let sel = pixel_edit::combine(pe.pi.sel.as_ref(), m, mode);
-                pe.set_selection(sel);
+                pe.select_new(m, mode);
             }
         }
         PixelTool::Lasso => {
             if let Some(m) = pixel_edit::lasso_mask(w, h, &lasso) {
-                let sel = pixel_edit::combine(pe.pi.sel.as_ref(), m, mode);
-                pe.set_selection(sel);
+                pe.select_new(m, mode);
             }
         }
         PixelTool::Gradient => {
@@ -1706,8 +2195,7 @@ fn pixel_release(pe: &mut PixelEdit, mods: Modifiers) {
                 return;
             };
             if let Some(m) = crate::pixel_ops::band_mask(w, h, a, b, pe.opts.band_soft) {
-                let sel = pixel_edit::combine(pe.pi.sel.as_ref(), m, mode);
-                pe.set_selection(sel);
+                pe.select_new(m, mode);
             }
         }
         PixelTool::Shape => {
@@ -1761,7 +2249,12 @@ pub fn draw_mapped(
     let layered = pe.pi.is_layered();
     // For the mask view, before the picture's upload takes them.
     let (dirty_now, full_now, sel_now) = (v.dirty, v.full, v.sel_changed);
-    if v.tex.is_none() || v.full || size_changed || preview || v.showed_preview {
+    // A preview is sent once when it is made (they all ask for `full`)
+    // and once when it goes, not again every frame it shows: on a big
+    // picture that froze a tablet while a layer was moved (#4427).
+    let preview_changed = preview != v.showed_preview || (preview && v.dirty.is_some());
+    if v.tex.is_none() || v.full || size_changed || preview_changed {
+        let started = web_time::Instant::now();
         let composed = layered
             .then(|| pe.pi.composite_region([0, 0, w, h], pe.preview.as_ref()))
             .flatten();
@@ -1774,6 +2267,7 @@ pub fn draw_mapped(
         v.full = false;
         v.dirty = None;
         v.thumbs.stale = true;
+        v.upload_cost = started.elapsed().as_secs_f64();
     } else if let Some(b) = v.dirty.take() {
         v.thumbs.stale = true;
         let (x0, y0) = (b[0].min(w), b[1].min(h));
@@ -1978,15 +2472,24 @@ pub fn draw_mapped(
         // The point the pointer would take shows larger and filled.
         let hot = wp.drag.or_else(|| {
             let ptr = to_screen(pointer?);
-            wp.pts
-                .iter()
+            let pins: Vec<(f32, f32)> = if wp.puppet {
+                wp.pins.iter().map(|p| (p.to.x as f32, p.to.y as f32)).collect()
+            } else {
+                wp.pts.clone()
+            };
+            pins.into_iter()
                 .enumerate()
-                .map(|(k, p)| (k, to_screen(*p).distance(ptr)))
+                .map(|(k, p)| (k, to_screen(p).distance(ptr)))
                 .filter(|(_, d)| *d <= crate::pixel_warp::GRAB_RADIUS)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(k, _)| k)
         });
-        for (k, p) in wp.pts.iter().enumerate() {
+        let handles: Vec<(f32, f32)> = if wp.puppet {
+            wp.pins.iter().map(|p| (p.to.x as f32, p.to.y as f32)).collect()
+        } else {
+            wp.pts.clone()
+        };
+        for (k, p) in handles.iter().enumerate() {
             let c = to_screen(*p);
             if hot == Some(k) {
                 painter.circle(c, 6.0, line.color, egui::Stroke::new(1.5, egui::Color32::WHITE));
@@ -2171,6 +2674,7 @@ pub(crate) fn ant_dashes(
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+    use crate::ui::pixel_cmds::PixelCmd;
 
     #[test]
     fn the_pen_closes_its_outline_into_a_selection_and_curves_through_handles() {
@@ -2194,6 +2698,50 @@ mod tests {
         let sel = pe.pi.sel.clone().unwrap();
         assert!(sel.get_pixel(11, 3)[0] >= 128, "the curve bulges past the corners");
         assert_eq!(sel.get_pixel(15, 3)[0], 0);
+    }
+
+    /// #4427: a quick Move preview is made every frame; a slow one (a big
+    /// picture on a tablet) waits twice what it took, a second at most.
+    #[test]
+    fn a_slow_move_preview_is_made_less_often() {
+        assert_eq!(place_wait(0.005, Some(0.0)), None);
+        assert_eq!(place_wait(0.2, None), None);
+        let w = place_wait(0.2, Some(0.1)).expect("waits");
+        assert!((w - 0.3).abs() < 1e-9, "{w}");
+        assert_eq!(place_wait(0.2, Some(0.5)), None);
+        assert!(place_wait(3.0, Some(0.0)).is_some_and(|w| w <= 1.0));
+    }
+
+    /// #4631: a slider dragged on a picture whose preview is slow holds
+    /// the new setting back and shows it once the wait is over; a quick
+    /// preview follows at once.
+    #[test]
+    fn a_slow_effect_preview_waits_and_shows_the_last_setting() {
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        let ctx = egui::Context::default();
+        let pe = app.pixel_edit.as_mut().unwrap();
+        pe.effect = Some(crate::fx::new_effect("gamma"));
+        pe.refresh_preview();
+        assert!(pe.preview.is_some() && !pe.fx_due);
+        pe.fx_cost = 0.4;
+        pe.fx_at = Some(web_time::Instant::now());
+        pe.preview = None;
+        pe.refresh_preview_soon(&ctx);
+        assert!(pe.fx_due && pe.preview.is_none(), "held back");
+        pe.flush_preview(&ctx);
+        assert!(pe.fx_due, "not due yet");
+        pe.fx_at = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(2));
+        pe.flush_preview(&ctx);
+        assert!(!pe.fx_due && pe.preview.is_some(), "made once due");
+        pe.fx_cost = 0.001;
+        pe.preview = None;
+        pe.refresh_preview_soon(&ctx);
+        assert!(pe.preview.is_some(), "a quick one at once");
+        // The Tone Curve's histogram is counted once per change.
+        let h = pe.seen_luma_histogram();
+        assert_eq!(h[255], 200);
+        assert!(pe.hist_cache.borrow().is_some());
     }
 
     #[test]
@@ -2237,6 +2785,67 @@ mod tests {
             ShapeKind::Bitmap { png, .. } => crate::bitmap_fx::decode(png).unwrap(),
             _ => panic!("not a picture"),
         }
+    }
+
+    /// #4376: Apply in the Effects panel runs the effect once; a second
+    /// click does nothing until a setting changes or another effect is
+    /// picked, and the preview stops showing the effect run once more.
+    #[test]
+    fn apply_in_the_effects_panel_runs_the_effect_once() {
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        let before = pe.pi.img.clone();
+        pe.effect = Some(crate::fx::new_effect("invert_colors"));
+        pe.refresh_preview();
+        assert!(pe.preview.is_some());
+        crate::ui::pixel_bar::apply_panel_effect(pe);
+        let once = pe.pi.img.clone();
+        assert_ne!(once, before, "applied");
+        assert!(pe.effect_applied && pe.preview.is_none());
+        crate::ui::pixel_bar::apply_panel_effect(pe);
+        assert_eq!(pe.pi.img, once, "a second Apply does nothing");
+        // A change of a setting lets Apply work again.
+        pe.effect_applied = false;
+        crate::ui::pixel_bar::apply_panel_effect(pe);
+        assert_eq!(pe.pi.img, before, "inverted back");
+    }
+
+    /// #4374: a layer moved partly past the picture's edge and moved back
+    /// comes back whole; a move of its own pixels in between does not
+    /// lose what went past the edge.
+    #[test]
+    fn a_layer_moved_past_the_edge_and_back_comes_back_whole() {
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        pe.tool = PixelTool::Move;
+        let (w, h) = pe.pi.img.dimensions();
+        // Paint a mark in the top left corner.
+        for y in 0..3 {
+            for x in 0..3 {
+                pe.pi.img.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        pe.bump();
+        let before = pe.pi.img.clone();
+        let full = [0, 0, w, h];
+        let mv = |dx: f32, dy: f32| crate::pixel_ops::Placement {
+            dx,
+            dy,
+            ..Default::default()
+        };
+        pe.placement = mv(-5.0, -5.0);
+        pe.apply_placement(Some(full));
+        assert_eq!(pe.pi.img.get_pixel(0, 0)[3], before.get_pixel(5, 5)[3]);
+        pe.placement = mv(2.0, 0.0);
+        pe.apply_placement(Some(full));
+        pe.placement = mv(3.0, 5.0);
+        pe.apply_placement(Some(full));
+        assert_eq!(pe.pi.img, before, "the mark came back from past the edge");
+        // Undo goes back one move at a time.
+        pe.undo();
+        assert_eq!(*pe.pi.img.get_pixel(0, 0), *before.get_pixel(5, 5));
     }
 
     #[test]
@@ -2747,5 +3356,165 @@ mod tests {
         assert_eq!(PixelTool::Attract.liquify_mode(chosen, false), Some(M::Pinch));
         assert_eq!(PixelTool::Repel.liquify_mode(chosen, false), Some(M::Bloat));
         assert_eq!(PixelTool::Brush.liquify_mode(chosen, false), None);
+    }
+
+    /// #4369: a layer's style shows when the layers are put together,
+    /// stays changeable (off again leaves the pixels as they were), is
+    /// copied with the layer and becomes pixels on Merge Down.
+    #[test]
+    fn layer_styles_show_live_and_merge_down_keeps_them() {
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        pe.pi.add_layer("top");
+        let (w, h) = pe.pi.img.dimensions();
+        pe.pi.img = RgbaImage::new(w, h);
+        for y in 3..7 {
+            for x in 6..12 {
+                pe.pi.img.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+        }
+        let plain = pe.pi.composite();
+        let mut st = crate::pixel_style::LayerStyle::default();
+        st.stroke.on = true;
+        st.stroke.size = 2.0;
+        st.stroke.color = [0, 0, 255];
+        let i = pe.pi.active;
+        pe.pi.layers[i].style = Some(st);
+        assert!(pe.pi.is_layered());
+        let styled = pe.pi.composite();
+        assert_eq!(styled.get_pixel(5, 4), &Rgba([0, 0, 255, 255]), "outline left of the red");
+        assert_eq!(styled.get_pixel(8, 4), &Rgba([255, 0, 0, 255]));
+        // A part of the picture is styled as the whole is.
+        let part = pe.pi.composite_region([4, 2, 8, 6], None).unwrap();
+        assert_eq!(part.get_pixel(1, 2), styled.get_pixel(5, 4));
+        pe.pi.layers[i].style.as_mut().unwrap().on = false;
+        assert_eq!(pe.pi.composite(), plain);
+        pe.pi.layers[i].style.as_mut().unwrap().on = true;
+        pe.pi.duplicate_layer("copy");
+        assert!(pe.pi.layers[pe.pi.active].style.is_some());
+        pe.pi.delete_layer();
+        assert!(pe.pi.merge_down());
+        assert_eq!(pe.pi.img.get_pixel(5, 4), &Rgba([0, 0, 255, 255]));
+    }
+
+    /// #4370: the Text tool's layer keeps its text: changing it draws it
+    /// again, painting on it makes it pixels, an empty one goes when the
+    /// typing ends, and it is saved with the layers.
+    #[test]
+    fn text_layers_stay_text_until_painted_and_empty_ones_go() {
+        tracedraw_text::install();
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        let n = pe.pi.layers.len();
+        pe.tool = PixelTool::Text;
+        pe.start_text(2.0, 8.0);
+        assert_eq!(pe.pi.layers.len(), n + 1);
+        assert!(pe.text_edit.is_some() && pe.active_text().is_some());
+        // Nothing typed: the layer goes when the typing ends.
+        pe.end_text();
+        assert_eq!(pe.pi.layers.len(), n);
+        pe.start_text(2.0, 8.0);
+        pe.change_text(|t| {
+            t.text = "Hi".into();
+            t.size = 8.0;
+        });
+        pe.end_text();
+        assert_eq!(pe.pi.layers.len(), n + 1);
+        let i = pe.pi.active;
+        assert_eq!(pe.pi.layers[i].name, "Hi");
+        let text = pe.active_text().cloned().unwrap();
+        let png = crate::bitmap_fx::encode(&pe.pi.composite()).unwrap();
+        let saved = crate::pixel_keep::save(&pe.pi, &png).unwrap();
+        let (layers, _) = crate::pixel_keep::load(&saved, &png).unwrap();
+        assert_eq!(layers[i].text.as_ref(), Some(&text));
+        // Moved as a whole by the Move tool: still text, further right.
+        pe.placement.dx = 3.0;
+        pe.apply_placement(None);
+        assert_eq!(pe.active_text().unwrap().at.0, text.at.0 + 3.0);
+        // An effect on its pixels makes it plain pixels.
+        pe.apply(false, |pi| pixel_edit::fill_selection(pi, [0, 0, 0, 255], 1.0));
+        assert!(pe.active_text().is_none());
+        pe.undo();
+        assert!(pe.active_text().is_some(), "undo brings the text back");
+    }
+
+    /// #4394: the clone brush copies its source mirrored when asked, and
+    /// from every layer onto a clear one.
+    #[test]
+    fn the_clone_brush_mirrors_and_copies_from_all_layers() {
+        let mut pi = PixelImage::new(RgbaImage::from_fn(40, 10, |x, _| {
+            if x < 20 {
+                Rgba([x as u8 * 10, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 0, 255])
+            }
+        }));
+        let mut opts = BrushOpts { size: 9.0, hardness: 1.0, flow: 1.0, ..Default::default() };
+        opts.clone_flip_h = true;
+        let xform = pixel_edit::CloneXform {
+            anchor: (30.5, 5.5),
+            src: (10.5, 5.5),
+            angle: 0.0,
+            scale: 1.0,
+            flip_h: true,
+            flip_v: false,
+        };
+        let mut s = Stroke::new(PixelTool::Clone, opts, &pi, (-20.0, 0.0)).with_clone(xform, None);
+        s.to(&mut pi, 30.5, 5.5);
+        // Right of the anchor comes from left of the source: mirrored.
+        assert_eq!(pi.img.get_pixel(32, 5)[0], 80);
+        assert_eq!(pi.img.get_pixel(28, 5)[0], 120);
+        // From all layers onto a clear layer.
+        pi.add_layer("clone");
+        let all = std::rc::Rc::new(pi.composite());
+        let plain = pixel_edit::CloneXform { flip_h: false, ..xform };
+        let mut s = Stroke::new(PixelTool::Clone, opts, &pi, (-20.0, 0.0)).with_clone(plain, Some(all));
+        s.to(&mut pi, 30.5, 5.5);
+        assert_eq!(pi.img.get_pixel(30, 5), &Rgba([100, 0, 0, 255]));
+        assert_eq!(pi.img.get_pixel(5, 5)[3], 0, "the rest stays clear");
+        assert_eq!(pi.layers[0].img.get_pixel(5, 5), &Rgba([50, 0, 0, 255]), "beneath unchanged");
+    }
+
+    /// #4391 #4393: the selection's commands from the right-click menu:
+    /// a stroke along its edge, expand and contract by the pixels asked,
+    /// and the tool's feather on new selections.
+    #[test]
+    fn selection_stroke_expand_contract_and_feather() {
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        let (w, h) = pe.pi.img.dimensions();
+        let m = pixel_edit::rect_mask(w, h, (6.0, 3.0), (14.0, 7.0)).unwrap();
+        pe.set_selection(Some(m.clone()));
+        let ask = PxAsk {
+            cmd: PixelCmd::StrokeSelection,
+            px: 1.0,
+            color: [0, 0, 0, 255],
+            opacity: 1.0,
+            at: crate::pixel_style::StrokeAt::Outside,
+            pos: None,
+        };
+        crate::ui::pixel_canvas::run_asked(&mut app, ask);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        assert_eq!(pe.pi.img.get_pixel(5, 4), &Rgba([0, 0, 0, 255]));
+        assert_eq!(pe.pi.img.get_pixel(8, 4), &Rgba([255, 255, 255, 255]));
+        let ask = PxAsk { cmd: PixelCmd::Expand, px: 2.0, ..ask };
+        crate::ui::pixel_canvas::run_asked(&mut app, ask);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        assert_eq!(pe.pi.sel.as_ref().unwrap().get_pixel(4, 4)[0], 255);
+        let ask = PxAsk { cmd: PixelCmd::Contract, px: 3.0, ..ask };
+        crate::ui::pixel_canvas::run_asked(&mut app, ask);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        let sel = pe.pi.sel.clone().unwrap();
+        assert_eq!(sel.get_pixel(6, 4)[0], 0);
+        assert_eq!(sel.get_pixel(10, 5)[0], 255);
+        // The tool's feather softens a new selection's edge.
+        pe.set_selection(None);
+        pe.opts.sel_feather = 2.0;
+        pe.select_new(m, SelectMode::Replace);
+        let v = pe.pi.sel.as_ref().unwrap().get_pixel(6, 5)[0];
+        assert!(v > 0 && v < 255, "{v}");
     }
 }

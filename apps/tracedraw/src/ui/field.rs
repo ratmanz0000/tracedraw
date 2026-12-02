@@ -349,8 +349,21 @@ impl<N: Numeric> NumField<'_, N> {
             }
             label_resp = Some(label);
         }
-        // The spin arrows take their width at the right of the box.
-        let width = (slot.unwrap_or(self.width) - SPIN_W).max(16.0);
+        // The spin arrows take their width at the right of the box. A box
+        // of its own width grows to show its whole text: a value with its
+        // unit (272.0 degrees on the ellipse's bar) lost its first digit,
+        // most of all with larger interface fonts (#4526).
+        let mut width = (slot.unwrap_or(self.width) - SPIN_W).max(16.0);
+        if slot.is_none() {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let text = ui
+                .painter()
+                .layout_no_wrap(buf.clone(), font, egui::Color32::WHITE)
+                .size()
+                .x;
+            // The margins (4 a side) and room for the cursor.
+            width = width.max((text + 10.0).ceil());
+        }
         let spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut resp = ui.add(
@@ -474,6 +487,36 @@ impl<N: Numeric> NumField<'_, N> {
         } else {
             ui.data_mut(|d| d.remove::<f32>(id.with("wheel")));
         }
+        // Up and Down in the box step the value as the arrows do, the
+        // box keeping the keys and the new value selected (#4407).
+        let mut by_key = false;
+        if stepped.is_none() && resp.has_focus() {
+            let key = ui.input_mut(|i| {
+                // The modifiers the key came with.
+                let (key, m) = i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key: k @ (egui::Key::ArrowUp | egui::Key::ArrowDown),
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*k, *modifiers)),
+                    _ => None,
+                })?;
+                i.consume_key(m, key)
+                    .then_some((if key == egui::Key::ArrowUp { 1.0 } else { -1.0 }, m))
+            });
+            if let Some(k) = key {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                // A value typed and not applied yet is where the step starts.
+                if buf != shown {
+                    if let Some(v) = parse(&buf, self.unit_mm) {
+                        *self.value = N::from_f64(v);
+                    }
+                }
+                stepped = Some(k);
+                by_key = true;
+            }
+        }
         if let Some((dir, mods)) = stepped {
             // A whole-number field steps at least one: a step below one
             // rounded back to the value held, so the arrows of Cut into
@@ -505,7 +548,8 @@ impl<N: Numeric> NumField<'_, N> {
             // A value typed and not applied yet goes; the step counts
             // from the value held.
             ui.data_mut(|d| d.remove::<String>(id));
-            if resp.has_focus() {
+            ui.data_mut(|d| d.remove::<String>(shown_id));
+            if resp.has_focus() && !by_key {
                 resp.surrender_focus();
             }
             if v != self.value.to_f64() {
@@ -1458,6 +1502,54 @@ mod tests {
         assert_eq!(v, 2.0);
     }
 
+    /// #4526: a field of its own width grows to show its whole text (the
+    /// ellipse's angles, 272.0 degrees), and keeps its width when it fits.
+    #[test]
+    fn a_field_grows_to_show_its_whole_text() {
+        let ctx = crate::theme::ui_context();
+        let mut long = 272.0f64;
+        let mut short = 2.0f64;
+        let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let mut text = 0.0f32;
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("fit_fields"))
+                        .fixed_pos(egui::pos2(10.0, 10.0))
+                        .show(ui.ctx(), |ui| {
+                            ui.horizontal(|ui| {
+                                let a = ui.add(
+                                    NumField::new(&mut long)
+                                        .fixed_decimals(1)
+                                        .suffix(" \u{00B0}")
+                                        .width(30.0),
+                                );
+                                let b = ui.add(NumField::new(&mut short).width(30.0));
+                                rects = (a.rect, b.rect);
+                                let font = egui::TextStyle::Body.resolve(ui.style());
+                                text = ui
+                                    .painter()
+                                    .layout_no_wrap("272.0 \u{00B0}".into(), font, egui::Color32::WHITE)
+                                    .size()
+                                    .x;
+                            });
+                        });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        // The box (the arrows beside it aside) holds the text and margins.
+        assert!(rects.0.width() >= text + 8.0, "{:?} for {text}", rects.0);
+        assert!((rects.1.width() - (30.0 - SPIN_W)).abs() < 1.0, "{:?}", rects.1);
+    }
+
     /// The spin arrows at the right of a field and the mouse wheel over
     /// it step the value: a unit (or the field's step), ten with Shift,
     /// a tenth with Ctrl, within the range; a whole-number field stays
@@ -2011,6 +2103,50 @@ mod tests {
             (false, true),
             "one Tab moves to the next box"
         );
+    }
+
+    /// Up and Down in a focused box step its value by its step and keep
+    /// the box focused, Shift by ten steps (#4407).
+    #[test]
+    fn arrow_keys_step_a_focused_box() {
+        let ctx = egui::Context::default();
+        let mut v = 5.0f64;
+        let key = |k: egui::Key, shift: bool| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        };
+        let frame = |events: Vec<egui::Event>, focus: bool, v: &mut f64| -> bool {
+            let mut focused = false;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = ui.add(NumField::new(v).step(1.0));
+                if focus {
+                    r.request_focus();
+                }
+                focused = r.has_focus();
+            });
+            out.textures_delta.clear();
+            focused
+        };
+        frame(Vec::new(), true, &mut v);
+        frame(Vec::new(), false, &mut v);
+        assert!(frame(vec![key(egui::Key::ArrowUp, false)], false, &mut v));
+        assert_eq!(v, 6.0);
+        assert!(frame(vec![key(egui::Key::ArrowDown, false)], false, &mut v));
+        frame(vec![key(egui::Key::ArrowDown, false)], false, &mut v);
+        assert_eq!(v, 4.0);
+        frame(vec![key(egui::Key::ArrowUp, true)], false, &mut v);
+        assert_eq!(v, 14.0);
+        assert!(frame(Vec::new(), false, &mut v), "the box keeps the keys");
     }
 
     #[test]

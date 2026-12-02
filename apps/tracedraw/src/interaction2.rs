@@ -57,7 +57,8 @@ impl App {
         }
         if self.pending_rotate_lines.is_some() {
             // Rotate by Two Lines: each click snaps as a drawing click.
-            let q = self.snap_point(p);
+            let constrain = response.ctx.input(|i| self.constrain_held(&i.modifiers));
+            let q = self.rotate_lines_point(self.snap_point(p), constrain);
             self.rotate_lines_click(q);
             return true;
         }
@@ -404,8 +405,10 @@ impl App {
 
     /// Segment Delete: remove the segment of a curve under the click.
     /// Shape Recognition: recognise the sketched stroke as a basic shape.
-    /// Sketch: smooth the stroke and merge it with a selected curve
-    /// whose end is near the stroke's start.
+    /// Sketch: smooth the stroke and merge it with the curve this tool
+    /// drew last, while it is selected and its end is near the stroke's
+    /// start; a curve whose end comes back near its start is closed
+    /// (#4679).
     pub fn finish_sketch(&mut self, points: Vec<Point>) {
         let sketch = self.sketch;
         let pts = tracedraw_core::geometry::simplify(&points, sketch.tolerance());
@@ -413,10 +416,12 @@ impl App {
             return;
         }
         let path = tracedraw_core::geometry::smooth_path(&pts, false);
+        let last = self.sketch_last;
         if let Some(sel) = self
             .selected_shapes()
             .into_iter()
             .filter(|_| sketch.join)
+            .filter(|s| Some(s.id) == last)
             .find(|s| matches!(s.kind, ShapeKind::Path { closed: false, .. }))
         {
             let existing = sel.page_path();
@@ -431,31 +436,34 @@ impl App {
                     for el in path.elements().iter().skip(1) {
                         joined.push(*el);
                     }
+                    let closed = closes(&joined, sketch.join_distance);
+                    let joined = if closed { closed_path(&joined) } else { joined };
                     let local = sel.transform.inverse() * joined;
                     self.run(Command::SetShapeKind {
                         shape: sel.id,
                         kind: ShapeKind::Path {
                             path: local,
-                            closed: false,
+                            closed,
                         },
                     });
                     return;
                 }
             }
         }
+        let closed = closes(&path, sketch.join_distance);
+        let path = if closed { closed_path(&path) } else { path };
         // Drawn with a pen: the outline follows its pressure (#883).
-        let widths = self.pen_widths(&points);
-        if let Some(id) = self.new_shape_styled(
-            ShapeKind::Path {
-                path,
-                closed: false,
-            },
-            |shape| {
-                if let Some(st) = shape.stroke.as_mut().filter(|_| !widths.is_empty()) {
-                    st.widths = widths;
-                }
-            },
-        ) {
+        let widths = if closed {
+            Vec::new()
+        } else {
+            self.pen_widths(&points)
+        };
+        if let Some(id) = self.new_shape_styled(ShapeKind::Path { path, closed }, |shape| {
+            if let Some(st) = shape.stroke.as_mut().filter(|_| !widths.is_empty()) {
+                st.widths = widths;
+            }
+        }) {
+            self.sketch_last = Some(id);
             self.select(vec![id]);
         }
     }
@@ -506,14 +514,20 @@ impl App {
                 other => other,
             },
         };
-        s.stroke = match self.area_outline_mode {
+        s.stroke = self.area_fill_outline();
+    }
+
+    /// The Area Fill bar's outline for a new area: the default outline,
+    /// its own, or none.
+    fn area_fill_outline(&self) -> Option<Stroke> {
+        match self.area_outline_mode {
             1 => Some(Stroke::new(
                 self.area_outline_color,
                 self.area_outline_width.max(0.0),
             )),
             2 => None,
             _ => self.default_stroke(),
-        };
+        }
     }
 
     /// Area Fill > Fill All Areas (#4200): every area the outlines of the
@@ -730,31 +744,40 @@ impl App {
         let mut fills = effects
             .iter()
             .find_map(|e| match e {
-                Effect::LivePaint { fills } => Some(fills.clone()),
+                Effect::LivePaint { fills, .. } => Some(fills.clone()),
                 _ => None,
             })
             .unwrap_or_default();
+        // The bar's outline and "Up to outline edges", as for an area
+        // made without Live (#4298).
+        let outline = self.area_fill_outline();
+        let edges = self.area_fill_outline_edges;
         let parent = self
             .doc()
             .parent_transform(group.id)
             .unwrap_or(Affine::IDENTITY);
         let local = (parent * group.transform).inverse() * p;
-        if !tracedraw_core::live_paint::paint_at(&group, &mut fills, local, color) {
+        if !tracedraw_core::live_paint::paint_at_with(&group, &mut fills, local, color, edges) {
             if let Some(mark) = grouped {
                 // Nothing painted: the objects are not left grouped.
                 self.engine.end_group(mark, "Area Fill");
                 self.undo();
             }
-            return tracedraw_core::live_paint::region_at(&group, local).is_some();
+            return tracedraw_core::live_paint::region_at_with(&group, local, edges).is_some();
         }
+        let live = Effect::LivePaint {
+            fills,
+            outline,
+            edges,
+        };
         match effects
             .iter_mut()
             .find(|e| matches!(e, Effect::LivePaint { .. }))
         {
-            Some(e) => *e = Effect::LivePaint { fills },
-            None => effects.insert(0, Effect::LivePaint { fills }),
+            Some(e) => *e = live,
+            None => effects.insert(0, live),
         }
-        effects.retain(|e| !matches!(e, Effect::LivePaint { fills } if fills.is_empty()));
+        effects.retain(|e| !matches!(e, Effect::LivePaint { fills, .. } if fills.is_empty()));
         self.run(Command::SetEffects {
             shape: group.id,
             effects,
@@ -1541,5 +1564,91 @@ mod free_transform_tests {
         // distance to scale from, so nothing happens (#1342).
         let t = free_transform_step(M::Scale, c, c, Point::new(6.0, 5.0), true);
         assert_eq!(t, tracedraw_core::Affine::IDENTITY);
+    }
+}
+
+/// Whether a sketched curve ends back near where it starts: within
+/// `reach` (mm), and long enough (three times as long) that a short
+/// stroke is not taken for a loop (#4679).
+fn closes(path: &tracedraw_core::geometry::BezPath, reach: f64) -> bool {
+    use tracedraw_core::geometry::{ParamCurveArclen as _, PathEl};
+    let els = path.elements();
+    let Some(PathEl::MoveTo(start)) = els.first() else {
+        return false;
+    };
+    let end = els.iter().rev().find_map(|el| match el {
+        PathEl::LineTo(q) | PathEl::QuadTo(_, q) | PathEl::CurveTo(_, _, q) => Some(*q),
+        _ => None,
+    });
+    let Some(end) = end else {
+        return false;
+    };
+    let len: f64 = path.segments().map(|s| s.arclen(1e-3)).sum();
+    reach > 0.0 && (end - *start).hypot() < reach && len > 3.0 * reach
+}
+
+/// `path` closed: its last node moved onto its first, then closed.
+fn closed_path(path: &tracedraw_core::geometry::BezPath) -> tracedraw_core::geometry::BezPath {
+    use tracedraw_core::geometry::PathEl;
+    let mut els: Vec<PathEl> = path.elements().to_vec();
+    let start = match els.first() {
+        Some(PathEl::MoveTo(p)) => *p,
+        _ => return path.clone(),
+    };
+    if let Some(last) = els.last_mut() {
+        match last {
+            PathEl::LineTo(q) | PathEl::QuadTo(_, q) | PathEl::CurveTo(_, _, q) => *q = start,
+            _ => {}
+        }
+    }
+    els.push(PathEl::ClosePath);
+    tracedraw_core::geometry::BezPath::from_vec(els)
+}
+
+#[cfg(test)]
+mod sketch_tests {
+    use super::*;
+
+    fn circle_points(cx: f64, r: f64, turn: f64) -> Vec<Point> {
+        (0..=60)
+            .map(|i| {
+                let a = turn * std::f64::consts::TAU * i as f64 / 60.0;
+                Point::new(cx + r * a.cos(), 50.0 + r * a.sin())
+            })
+            .collect()
+    }
+
+    /// #4679: a sketched stroke that comes back to its start makes a
+    /// closed curve; one that does not stays open; and after another
+    /// tool, a stroke from the old curve's end starts a new curve.
+    #[test]
+    fn sketch_closes_loops_and_starts_fresh_after_another_tool() {
+        let mut app = App::headless();
+        app.set_tool(Tool::Sketch);
+        app.finish_sketch(circle_points(50.0, 20.0, 0.98));
+        let id = app.selection[0];
+        let closed = |app: &App, id| {
+            matches!(
+                app.doc().find_shape(id).map(|s| &s.kind),
+                Some(ShapeKind::Path { closed: true, .. })
+            )
+        };
+        assert!(closed(&app, id), "a loop closes");
+
+        app.finish_sketch(circle_points(150.0, 20.0, 0.5));
+        let open = app.selection[0];
+        assert_ne!(open, id);
+        assert!(!closed(&app, open), "a half circle stays open");
+        let end = app.doc().find_shape(open).unwrap().page_path().elements().last().copied();
+        let (Some(tracedraw_core::geometry::PathEl::CurveTo(_, _, e))
+        | Some(tracedraw_core::geometry::PathEl::LineTo(e))) = end
+        else {
+            panic!("an end");
+        };
+        app.set_tool(Tool::Pick);
+        app.set_tool(Tool::Sketch);
+        app.select(vec![open]);
+        app.finish_sketch(vec![e, Point::new(e.x - 10.0, e.y + 5.0), Point::new(e.x - 20.0, e.y)]);
+        assert_ne!(app.selection[0], open, "a new curve after another tool");
     }
 }

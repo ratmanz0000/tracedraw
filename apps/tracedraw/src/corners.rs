@@ -7,7 +7,7 @@ use crate::tools::Tool;
 use tracedraw_core::{
     corner_cut::{cut_corners, CornerCut},
     document::ShapeKind,
-    geometry::BezPath,
+    geometry::{Affine, BezPath},
     Command, Shape, ShapeId,
 };
 
@@ -92,6 +92,9 @@ pub struct CutResult {
     pub path: BezPath,
     pub closed: bool,
     pub corners: usize,
+    /// The cut is of a clip frame's outline (`path` in the frame
+    /// object's own space); its contents stay as they are (#4711).
+    pub frame: bool,
 }
 
 /// The outline of `s` as a curve, if it has one to cut.
@@ -112,7 +115,16 @@ impl App {
     pub fn corner_results(&self, cut: CornerCut) -> Vec<CutResult> {
         let mut out = Vec::new();
         for s in self.selected_shapes() {
-            let Some((path, closed)) = outline(&s) else {
+            // A frame with contents: the cut is of the frame's outline.
+            let (inner, frame) = match &s.kind {
+                ShapeKind::ClipFrame { frame, .. } => (Some(frame.transform), true),
+                _ => (None, false),
+            };
+            let found = match &s.kind {
+                ShapeKind::ClipFrame { frame, .. } => outline(frame),
+                _ => outline(&s),
+            };
+            let Some((path, closed)) = found else {
                 continue;
             };
             // With the Shape tool, a curve's chosen nodes only.
@@ -132,7 +144,8 @@ impl App {
             let t = self
                 .doc()
                 .parent_transform(s.id)
-                .map_or(s.transform, |pt| pt * s.transform);
+                .map_or(s.transform, |pt| pt * s.transform)
+                * inner.unwrap_or(Affine::IDENTITY);
             if t.determinant().abs() < 1e-12 {
                 continue;
             }
@@ -144,6 +157,7 @@ impl App {
                     path,
                     closed,
                     corners,
+                    frame,
                 });
             }
         }
@@ -158,7 +172,11 @@ impl App {
             .filter_map(|r| {
                 let s = self.doc().find_shape(r.shape)?;
                 let pt = self.doc().parent_transform(r.shape)?;
-                Some(pt * s.transform * r.path)
+                let inner = match &s.kind {
+                    ShapeKind::ClipFrame { frame, .. } if r.frame => frame.transform,
+                    _ => Affine::IDENTITY,
+                };
+                Some(pt * s.transform * inner * r.path)
             })
             .collect()
     }
@@ -170,12 +188,30 @@ impl App {
         let total = results.iter().map(|r| r.corners).sum();
         let cmds: Vec<Command> = results
             .into_iter()
-            .map(|r| Command::SetShapeKind {
-                shape: r.shape,
-                kind: ShapeKind::Path {
+            .filter_map(|r| {
+                let path = ShapeKind::Path {
                     path: r.path,
                     closed: r.closed,
-                },
+                };
+                let kind = if r.frame {
+                    // The frame's outline cut, the contents kept.
+                    let s = self.doc().find_shape(r.shape)?;
+                    let ShapeKind::ClipFrame { frame, contents } = &s.kind else {
+                        return None;
+                    };
+                    let mut frame = frame.clone();
+                    frame.kind = path;
+                    ShapeKind::ClipFrame {
+                        frame,
+                        contents: contents.clone(),
+                    }
+                } else {
+                    path
+                };
+                Some(Command::SetShapeKind {
+                    shape: r.shape,
+                    kind,
+                })
             })
             .collect();
         if cmds.is_empty() {
@@ -232,6 +268,51 @@ mod tests {
         app.corners.a = 50.0;
         assert_eq!(app.apply_corners(), 0);
         assert_eq!(app.engine.history_labels().0.len(), depth + 1);
+    }
+
+    /// A frame with contents: the frame's outline is cut and the contents
+    /// stay inside it (#4711).
+    #[test]
+    fn the_docker_cuts_the_outline_of_a_frame_with_contents() {
+        let mut app = App::headless();
+        let frame = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a frame");
+        let inside = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(2.0, 2.0, 8.0, 8.0),
+                arc: None,
+            })
+            .expect("contents");
+        app.place_inside(vec![inside], frame);
+        app.select(vec![frame]);
+        assert!(matches!(
+            app.selected_shapes()[0].kind,
+            ShapeKind::ClipFrame { .. }
+        ));
+        app.corners = CornersSettings {
+            op: CornerOp::Chamfer,
+            a: 2.0,
+            b: 9.0,
+            lock: true,
+            ..Default::default()
+        };
+        assert_eq!(app.corner_preview().len(), 1);
+        assert_eq!(app.apply_corners(), 4);
+        let s = app.selected_shapes()[0].clone();
+        let ShapeKind::ClipFrame { frame, contents } = &s.kind else {
+            panic!("{:?}", s.kind);
+        };
+        assert_eq!(contents.len(), 1, "the contents stay");
+        let ShapeKind::Path { path, closed } = &frame.kind else {
+            panic!("{:?}", frame.kind);
+        };
+        assert!(*closed);
+        assert!((path.area().abs() - 92.0).abs() < 1e-6, "{}", path.area());
     }
 
     #[test]

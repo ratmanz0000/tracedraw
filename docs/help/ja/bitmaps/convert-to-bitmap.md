@@ -1,6 +1,6 @@
 # オブジェクトをビットマップに変換する
 
-[[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] ([[menu.object > menu.object.convert_to_bitmap]] からも可能) は、選択したオブジェクトを一つのビットマップにします。複雑な作品を平坦化したり、オブジェクトにビットマップ効果をかける準備をしたりするのに使います。元に戻す操作 1 回分です。
+[[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] ([[menu.object > menu.object.convert > menu.object.convert_to_bitmap]] からも可能) は、選択したオブジェクトを一つのビットマップにします。複雑な作品を平坦化したり、オブジェクトにビットマップ効果をかける準備をしたりするのに使います。元に戻す操作 1 回分です。
 
 ![ビットマップに変換ダイアログボックス](../../img/bitmaps-convert-to-bitmap.png)
 

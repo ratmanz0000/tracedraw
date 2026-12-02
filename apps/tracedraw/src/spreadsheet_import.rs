@@ -196,6 +196,19 @@ pub fn document_from(
 }
 
 impl App {
+    /// The object data sheet's Print (#4634): the sheet as a table in a
+    /// new drawing of A4 pages (its headings at the top of each), and the
+    /// Print dialog for it.
+    pub fn print_data_sheet(&mut self, rows: &[Vec<String>]) {
+        if rows.is_empty() {
+            return;
+        }
+        let title = crate::i18n::tr("docker.data_sheet");
+        let doc = document_from(&title, rows, None);
+        self.open_document(doc, None);
+        self.print();
+    }
+
     /// File > Import of a spreadsheet: the sheet as one table at the
     /// page's top left margin, selected, in one undo step.
     pub fn import_spreadsheet(&mut self, path: &std::path::Path) {

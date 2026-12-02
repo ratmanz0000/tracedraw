@@ -1,6 +1,6 @@
 # Convert Outline to Object
 
-Object > Convert Outline to Object (Ctrl+Shift+Q) replaces the outline
+Object > Convert > Convert Outline to Object (Ctrl+Shift+Q) replaces the outline
 of each selected object by a new closed object filled with the outline's
 colour, the shape the outline draws, placed right above its object in
 that object's layer. An object whose fill draws something keeps its fill

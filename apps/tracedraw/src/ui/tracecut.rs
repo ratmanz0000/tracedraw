@@ -68,7 +68,15 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut 
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(LIST_W);
-                        tool_list(app, ui, st);
+                        // The list scrolls when the window is shorter than
+                        // its tools (#4609).
+                        let out = egui::ScrollArea::vertical()
+                            .id_salt("tracecut_tool_list")
+                            .max_height(body.y)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| tool_list(app, ui, st));
+                        let seen = (out.content_size.y, out.inner_rect.height());
+                        ui.ctx().data_mut(|d| d.insert_temp(tool_list_id(), seen));
                     },
                 );
                 ui.separator();
@@ -106,6 +114,12 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut 
         Some(Button::Cancel) => *close = true,
         None => {}
     }
+}
+
+/// Where the tool list keeps its height and the room it was shown in,
+/// for the tests (#4609).
+fn tool_list_id() -> egui::Id {
+    egui::Id::new("tracecut_tool_list_seen")
 }
 
 /// The groups and their tools.
@@ -1124,6 +1138,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #4609: in a window shorter than the tool list, the list scrolls,
+    /// so the tools at its end can be reached.
+    #[test]
+    fn the_tool_list_scrolls_in_a_short_window() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.dialog = Dialog::TraceCut(Box::new(TraceCutState::new(ToolId::PlotterOutput)));
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1000.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let mut out =
+                ctx.run_ui(input, |ui| crate::ui::dialogs::show(&mut app, &ui.ctx().clone()));
+            out.textures_delta.clear();
+        }
+        let (content, shown) = ctx
+            .data(|d| d.get_temp::<(f32, f32)>(tool_list_id()))
+            .expect("the tool list was drawn");
+        assert!(shown < 480.0, "{shown}");
+        assert!(content > shown, "the list fits: {content} {shown}");
     }
 
     #[test]

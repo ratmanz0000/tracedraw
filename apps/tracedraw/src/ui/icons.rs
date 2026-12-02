@@ -651,6 +651,16 @@ pub fn draw_on(painter: &Painter, r: Rect, tool: Tool, color: Color32, bg: Color
             pen.rect(4.0, 4.0, 16.0, 16.0, 1.0, Color32::TRANSPARENT, LINE, ink);
             pen.node(20.0, 20.0, true);
         }
+        Tool::UniformTransparency => {
+            // The same checkerboard with every dark cell equally faint:
+            // the whole object evenly see-through, no node to drag.
+            for (row, col) in transparency_cells() {
+                let x = 4.0 + 4.0 * col as f32;
+                let y = 4.0 + 4.0 * row as f32;
+                pen.rect(x, y, 4.0, 4.0, 0.0, a(0.5), 0.0, ink);
+            }
+            pen.rect(4.0, 4.0, 16.0, 16.0, 1.0, Color32::TRANSPARENT, LINE, ink);
+        }
 
         // Eyedropper group: the diagonal pipette with the drop drawn
         // into its tip.

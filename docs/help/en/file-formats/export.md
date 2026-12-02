@@ -1,6 +1,6 @@
 # Exporting
 
-[[menu.file > menu.file.export]] (<kbd>Ctrl+E</kbd>) writes the drawing, a
+[[menu.file > menu.file.export_group > menu.file.export]] (<kbd>Ctrl+E</kbd>) writes the drawing, a
 page or the selection in another format. The Export dialog box shows a
 preview on the left and the settings on the right.
 
@@ -8,7 +8,7 @@ preview on the left and the settings on the right.
 
 ## To export {#export}
 
-1. Choose [[menu.file > menu.file.export]] (<kbd>Ctrl+E</kbd>, or the toolbar
+1. Choose [[menu.file > menu.file.export_group > menu.file.export]] (<kbd>Ctrl+E</kbd>, or the toolbar
    button).
 2. In the **Save** dialog box, choose the folder, type the name and choose
    the format under **Save as type**. Every format is offered, the one you
@@ -39,9 +39,9 @@ and click [[dialog.ok]]: the next exports write the file right after the
 Save dialog box, with the options of the last export, and the status bar
 says "Exported with the last options". To see the options again:
 
-- hold <kbd>Shift</kbd> while choosing [[menu.file > menu.file.export]] or
+- hold <kbd>Shift</kbd> while choosing [[menu.file > menu.file.export_group > menu.file.export]] or
   clicking the toolbar button, or choose
-  [[menu.file > menu.file.export_with_options]] (<kbd>Ctrl+Shift+E</kbd>),
+  [[menu.file > menu.file.export_group > menu.file.export_with_options]] (<kbd>Ctrl+Shift+E</kbd>),
   and untick the box; or
 - untick [[options.skip_export_dialog]] on the [[options.file_formats]] page
   of the global options (clicking the status bar's note opens it).

@@ -580,7 +580,7 @@ fn palette_row(app: &mut App, ui: &mut Ui, i: usize) {
             Stroke::new(2.0, Tokens::ACCENT),
         );
     }
-    let shown = app.visible_palettes.contains(&i);
+    let shown = app.palette_on_screen(i);
     // The eye.
     let eye = Rect::from_min_size(rect.min + vec2(2.0, 4.0), vec2(22.0, 20.0));
     let eye_resp = ui
@@ -807,7 +807,7 @@ fn row_menu(app: &mut App, ui: &mut Ui, i: usize) {
     };
     let id = crate::settings::palette_id(p);
     let builtin = p.builtin;
-    let shown = app.visible_palettes.contains(&i);
+    let shown = app.palette_on_screen(i);
     let renamed = app.settings.palette_names.contains_key(&id);
     let locked = app.palette_locked(i);
     let lock_key = if locked {
@@ -1365,6 +1365,35 @@ mod tests {
         );
         click(&ctx, &mut app, main_button, &clock);
         assert_eq!(app.visible_palettes, vec![0]);
+    }
+
+    /// #4827: with the default palette's bar closed, its palette is not
+    /// on screen: it is not ticked, a tick shows its bar again (it gave
+    /// the bar to the palette of the next bar, which then showed twice
+    /// over), and Open as Palette Bar opens it.
+    #[test]
+    fn the_default_palette_with_its_bar_closed_shows_again() {
+        let mut app = App::headless();
+        let cmyk = app.visible_palettes[0];
+        assert_eq!(app.palettes[cmyk].key, "palette.default_cmyk");
+        let rgb = app
+            .palettes
+            .iter()
+            .position(|p| p.key == "palette.default_rgb")
+            .expect("rgb");
+        app.toggle_palette(rgb);
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb]);
+        app.settings.palette.show_palette = false;
+        assert!(!app.palette_on_screen(cmyk));
+        assert!(app.palette_on_screen(rgb));
+        app.toggle_palette(cmyk);
+        assert!(app.settings.palette.show_palette, "its bar opens again");
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb], "RGB keeps its own bar");
+        app.settings.palette.show_palette = false;
+        let id = crate::settings::palette_id(&app.palettes[cmyk]);
+        app.open_palette_bar(&id);
+        assert!(app.settings.palette.show_palette);
+        assert_eq!(app.visible_palettes, vec![cmyk, rgb]);
     }
 
     #[test]

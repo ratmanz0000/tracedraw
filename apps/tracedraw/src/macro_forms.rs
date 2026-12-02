@@ -209,6 +209,9 @@ pub struct LiveForm {
     pub enabled: bool,
     pub visible: bool,
     pub modal: bool,
+    /// The designer's ShowModal: what `Show` without an argument does
+    /// (#4610).
+    pub show_modal: bool,
     pub controls: Vec<LiveControl>,
     /// The control with the keyboard focus (UI side).
     pub focus: Option<String>,
@@ -242,6 +245,7 @@ impl LiveForm {
             enabled: model.is_none_or(|f| f.enabled),
             visible: false,
             modal: true,
+            show_modal: model.is_none_or(|f| !f.modeless),
             controls: Vec::new(),
             focus: None,
             tag: String::new(),
@@ -487,6 +491,7 @@ impl Forms {
                 "visible" => json!(form.visible),
                 "enabled" => json!(form.enabled),
                 "tag" => json!(form.tag),
+                "showmodal" => json!(form.show_modal),
                 "name" => json!(form.module),
                 "backcolor" => ole(form.back, (240, 240, 240)),
                 "forecolor" => ole(form.fore, (0, 0, 0)),
@@ -584,6 +589,7 @@ impl Forms {
                 "insideheight" => form.height = v.as_f64().unwrap_or(0.0) as f32,
                 "enabled" => form.enabled = truth(v),
                 "tag" => form.tag = text_of(v),
+                "showmodal" => form.show_modal = truth(v),
                 "backcolor" => form.back = rgb_of(v),
                 "forecolor" => form.fore = rgb_of(v),
                 "font.name" => form.font.name = text_of(v),

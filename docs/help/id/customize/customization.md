@@ -67,7 +67,7 @@ dari sana kembali ke bilah tombol yang telah Anda hapus.
 [[bars.palette]], serta bilah alat [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]], dan [[menu.window.toolbar_transform]].
 [[options.reset]] mengembalikan bilah-bilah. Di bawah [[options.other]]:
-[[bars.lock]] dan [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] dan [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

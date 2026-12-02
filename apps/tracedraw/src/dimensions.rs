@@ -622,6 +622,34 @@ pub fn is_dimension(shape: &Shape) -> bool {
     matches!(shape.kind, ShapeKind::Group { .. }) && shape.data.iter().any(|(k, _)| k == DATA_KEY)
 }
 
+/// The IDs of dimension groups and their generated children. Imported files
+/// can preserve dimension metadata while changing shape IDs; old anchors can
+/// then resolve to dimension artwork by coincidence.
+fn dimension_artwork_ids(doc: &tracedraw_core::Document) -> std::collections::HashSet<ShapeId> {
+    fn collect(s: &Shape, in_dimension: bool, ids: &mut std::collections::HashSet<ShapeId>) {
+        let in_dimension = in_dimension || is_dimension(s);
+        if in_dimension {
+            ids.insert(s.id);
+        }
+        match &s.kind {
+            ShapeKind::Group { children } => {
+                children.iter().for_each(|c| collect(c, in_dimension, ids));
+            }
+            ShapeKind::ClipFrame { frame, contents } => {
+                collect(frame, in_dimension, ids);
+                contents.iter().for_each(|c| collect(c, in_dimension, ids));
+            }
+            _ => {}
+        }
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    for shape in doc.all_layers().flat_map(|layer| &layer.shapes) {
+        collect(shape, false, &mut ids);
+    }
+    ids
+}
+
 fn finite(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
@@ -1417,7 +1445,7 @@ impl App {
 
     /// A dimension group for `measure` in the bar's style, its points held
     /// to the objects they sit on.
-    fn dimension_group(&mut self, measure: Measure) -> Shape {
+    pub(crate) fn dimension_group(&mut self, measure: Measure) -> Shape {
         let mut d = Dimension::new(measure, self.style_for(&measure));
         d.anchors = self.anchors_for(&d);
         let ids = [
@@ -1447,7 +1475,12 @@ impl App {
     /// its anchored points go back on the object and only the rest (the
     /// dimension line or arc, and a point held to nothing) keeps the
     /// group's transform. Only Break Apart frees it.
-    fn follow_anchors(&self, g: &Shape, d: &Dimension) -> Option<Dimension> {
+    fn follow_anchors(
+        &self,
+        g: &Shape,
+        d: &Dimension,
+        dimension_artwork: &std::collections::HashSet<ShapeId>,
+    ) -> Option<Dimension> {
         if d.anchors.is_empty() {
             return None;
         }
@@ -1463,6 +1496,11 @@ impl App {
         next.anchors.clear();
         let mut moved: Vec<Vec2> = Vec::new();
         for a in &d.anchors {
+            // Dimension metadata can outlive its ShapeIds in interchange
+            // files. Do not follow an ID that now names dimension artwork.
+            if dimension_artwork.contains(&a.shape) {
+                continue;
+            }
             let target = doc
                 .find_shape(a.shape)
                 .and_then(|s| a.place_on(s))
@@ -1497,6 +1535,35 @@ impl App {
             let shift = moved.iter().fold(Vec2::ZERO, |s, v| s + *v) / moved.len() as f64;
             match &mut next.measure {
                 Measure::Linear { at, .. } | Measure::Angular { at, .. } => *at += shift,
+            }
+        } else if !moved.is_empty() && !by_itself {
+            // Resized under it: a linear dimension's line keeps its
+            // distance from the measured points, following them across
+            // the line by as much as they moved on average, so one along
+            // an edge stays outside it when the object grows in
+            // proportion (#4431); along the line it stays (#4224).
+            if let Measure::Linear { a, b, .. } = d.measure {
+                let len = (b - a).hypot();
+                let across: Vec<f64> = if len > 1e-9 {
+                    let dir = (b - a) / len;
+                    let n = Vec2::new(-dir.y, dir.x);
+                    d.anchors
+                        .iter()
+                        .filter_map(|an| {
+                            let was = d.point(an.point)?;
+                            let now = next.point(an.point)?;
+                            Some((now - was).dot(n))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // Only when both ends are held: one end alone moving
+                // across turns the line, which stays where it was.
+                if let (true, Measure::Linear { at, .. }) = (across.len() == 2, &mut next.measure) {
+                    let dir = (b - a) / len;
+                    *at += Vec2::new(-dir.y, dir.x) * ((across[0] + across[1]) / 2.0);
+                }
             }
         }
         Some(next)
@@ -1756,6 +1823,47 @@ impl App {
         (b.is_finite() && b.inflate(tol, tol).contains(p)).then_some((g.id, label.id))
     }
 
+    /// A copy of the label of the dimension `group` as plain text (not a
+    /// dimension: it keeps its font, size, colour and background), moved
+    /// by `t` from where the label is, selected (#4405). False when
+    /// `group` is not a dimension with a label.
+    pub fn copy_dimension_label(&mut self, group: ShapeId, t: Affine) -> bool {
+        let Some(layer) = self.active_layer() else {
+            return false;
+        };
+        let doc = self.doc();
+        let Some(g) = doc.find_shape(group).filter(|g| Dimension::of(g).is_some()) else {
+            return false;
+        };
+        let ShapeKind::Group { children } = &g.kind else {
+            return false;
+        };
+        let Some(label) = children
+            .iter()
+            .find(|c| matches!(c.kind, ShapeKind::Text { .. }))
+            .cloned()
+        else {
+            return false;
+        };
+        let to_page = doc.parent_transform(label.id).unwrap_or(Affine::IDENTITY);
+        let id = self.engine.new_shape_id();
+        let mut text = crate::app::reid_pub(label, id, &mut self.engine);
+        text.transform = t * to_page * text.transform;
+        text.data.retain(|(k, _)| k != DATA_KEY);
+        text.name = None;
+        self.run(Command::AddShape { layer, shape: text });
+        self.select(vec![id]);
+        true
+    }
+
+    /// The selected dimension whose label is under `p` (page space): a
+    /// move that began there and is let go as a copy copies only the
+    /// label (#4405).
+    pub fn selected_dimension_label_at(&self, p: Point) -> Option<ShapeId> {
+        let (g, _) = self.dimension_and_label_at(p)?;
+        (self.selection == [g]).then_some(g)
+    }
+
     /// Edit the label of the dimension at `p` in place with the Text tool,
     /// the caret where the pointer is. False when no label is there.
     pub fn edit_dimension_label_at(&mut self, p: Point) -> bool {
@@ -1956,9 +2064,10 @@ impl App {
         // One amend for all of them: a keystroke in a label costs one copy
         // of the drawing.
         let mut cmds = Vec::new();
+        let dimension_artwork = dimension_artwork_ids(self.doc());
         for (g, d, redraw) in changed {
             // Points held to an object follow it (#838).
-            let followed = self.follow_anchors(&g, &d);
+            let followed = self.follow_anchors(&g, &d, &dimension_artwork);
             if followed.is_none() && !redraw {
                 continue;
             }
@@ -2317,6 +2426,42 @@ mod tests {
         assert_eq!(app.add_dimensions_gap(), 0.0);
     }
 
+    /// A stale imported anchor must not follow the generated paths inside a
+    /// dimension group as if they were ordinary drawing objects.
+    #[test]
+    fn dimension_releases_anchors_into_dimension_artwork() {
+        let mut app = App::headless();
+        let rect = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![rect]);
+        app.add_dimensions(false);
+        let id = app.selection[0];
+        let group = app.doc().find_shape(id).expect("dimension");
+        let ShapeKind::Group { children } = &group.kind else {
+            panic!("dimension group");
+        };
+        let generated_child = children[0].id;
+        let artwork = dimension_artwork_ids(app.doc());
+        assert!(artwork.contains(&id));
+        assert!(artwork.contains(&generated_child));
+        assert!(!artwork.contains(&rect));
+
+        let mut stale = Dimension::of(group).expect("dimension data");
+        stale.anchors = vec![Anchor {
+            point: 0,
+            shape: generated_child,
+            node: 0,
+            segment: None,
+        }];
+        let followed = app.follow_anchors(group, &stale, &artwork).expect("released");
+        assert!(followed.anchors.is_empty());
+    }
+
     /// Add Dimensions: the width along the bottom and the height along
     /// the right of the selection's box, 5 mm away, in the Dimension
     /// tool's style and units, as one undo step; with each object, a
@@ -2470,6 +2615,38 @@ mod tests {
         app.settings.treat_all_filled = false;
         assert_eq!(app.hit_test(p), Some(circle));
         assert_eq!(app.hit_test(Point::new(40.0, 40.0)), Some(dim));
+    }
+
+    /// #4405: a move begun on a dimension's label, let go as a copy,
+    /// copies only the label, as plain text where it was let go; the
+    /// dimension stays as it was.
+    #[test]
+    fn a_label_dragged_as_a_copy_becomes_plain_text() {
+        let mut app = App::headless();
+        app.view.zoom = 1.0;
+        app.create_dimension(
+            Point::new(10.0, 50.0),
+            Point::new(70.0, 50.0),
+            Point::new(40.0, 40.0),
+        );
+        let dim = app.selection[0];
+        let label = app.doc().find_shape(label_id(&app, dim)).cloned().expect("label");
+        let at = app.visual_bounds(&label).center();
+        assert_eq!(app.selected_dimension_label_at(at), Some(dim));
+        assert_eq!(app.selected_dimension_label_at(Point::new(10.0, 45.0)), None);
+        let before = app.doc().find_shape(dim).cloned();
+        assert!(app.copy_dimension_label(dim, Affine::translate((0.0, -30.0))));
+        let copy = app.doc().find_shape(app.selection[0]).cloned().expect("copy");
+        assert!(matches!(copy.kind, ShapeKind::Text { .. }));
+        assert!(!is_dimension(&copy) && Dimension::of(&copy).is_none());
+        let moved = app.visual_bounds(&copy).center();
+        assert!((moved.y - (at.y - 30.0)).abs() < 1e-6 && (moved.x - at.x).abs() < 1e-6);
+        assert_eq!(app.doc().find_shape(dim).cloned(), before, "the dimension stays");
+        let words = |s: &Shape| match &s.kind {
+            ShapeKind::Text { spans, .. } => spans.iter().map(|t| t.text.clone()).collect::<String>(),
+            _ => String::new(),
+        };
+        assert_eq!(words(&copy), words(&label));
     }
 
     /// An object and its dimension duplicated (Ctrl+D) or copied and
@@ -2666,6 +2843,46 @@ mod tests {
         app.select(vec![dim]);
         app.break_apart();
         assert!(app.doc().find_shape(dim).and_then(Dimension::of).is_none());
+    }
+
+    /// A vertical dimension beside a rectangle's right edge stays outside
+    /// it when the rectangle grows in proportion (#4431: the line stayed
+    /// where it was, inside the bigger rectangle).
+    #[test]
+    fn a_dimension_beside_an_edge_stays_outside_after_a_proportional_resize() {
+        let mut app = App::headless();
+        app.view.zoom = 1.0;
+        let rect = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(10.0, 10.0, 40.0, 27.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.create_dimension(
+            Point::new(40.0, 10.0),
+            Point::new(40.0, 27.0),
+            Point::new(50.0, 18.0),
+        );
+        let dim = app.selection[0];
+        let d0 = Dimension::of(app.doc().find_shape(dim).expect("dim")).expect("data");
+        assert_eq!(d0.anchors.len(), 2, "{:?}", d0.anchors);
+        // Bigger in proportion about the top left corner.
+        let k = 50.0 / 30.0;
+        app.run(Command::TransformShapes {
+            shapes: vec![rect],
+            transform: Affine::translate((10.0, 10.0))
+                * Affine::scale(k)
+                * Affine::translate((-10.0, -10.0)),
+        });
+        app.bake_dimensions();
+        let d1 = Dimension::of(app.doc().find_shape(dim).expect("dim")).expect("data");
+        assert!((d1.value() - 17.0 * k).abs() < 1e-6, "{}", d1.value());
+        let Measure::Linear { a, at, .. } = d1.measure else {
+            panic!("linear");
+        };
+        assert!((a.x - 60.0).abs() < 1e-6, "{a:?}");
+        assert!((at.x - 70.0).abs() < 1e-6, "still 10 mm right of the edge: {at:?}");
     }
 
     /// A diameter dimension on a circle, its points on the circle's

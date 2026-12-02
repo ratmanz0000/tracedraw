@@ -421,6 +421,7 @@ pub fn save_palette(p: &Palette, path: &std::path::Path) -> Result<(), String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let data = match ext.as_str() {
+        "ase" => write_ase(&p.colors),
         "gpl" => {
             let mut s = format!("GIMP Palette\nName: {}\nColumns: 8\n#\n", p.name);
             for (n, c) in &p.colors {
@@ -671,6 +672,35 @@ pub fn spot_color(name: &str, c: Color) -> Color {
         y,
         k,
     }
+}
+
+/// A swatch exchange file of `colors` (#4564): every colour an RGB
+/// entry of the normal colour type, named as given (the layout
+/// `parse_ase` reads).
+pub fn write_ase(colors: &[(String, Color)]) -> Vec<u8> {
+    let mut d = Vec::new();
+    d.extend_from_slice(b"ASEF");
+    d.extend_from_slice(&1u16.to_be_bytes());
+    d.extend_from_slice(&0u16.to_be_bytes());
+    d.extend_from_slice(&(colors.len() as u32).to_be_bytes());
+    for (name, c) in colors {
+        let units: Vec<u16> = name.chars().take(200).collect::<String>().encode_utf16().collect();
+        let mut body = Vec::new();
+        body.extend_from_slice(&((units.len() + 1) as u16).to_be_bytes());
+        for u in units {
+            body.extend_from_slice(&u.to_be_bytes());
+        }
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(b"RGB ");
+        for v in c.to_rgb_f32() {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        body.extend_from_slice(&2u16.to_be_bytes());
+        d.extend_from_slice(&1u16.to_be_bytes());
+        d.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        d.extend_from_slice(&body);
+    }
+    d
 }
 
 pub fn parse_ase(d: &[u8]) -> Vec<(String, Color)> {
@@ -1077,6 +1107,21 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].0, "A");
         assert_eq!(v[0].1.to_rgb8(), [255, 128, 0]);
+    }
+
+    /// Palettes written as swatch exchange files read back the same
+    /// (#4564).
+    #[test]
+    fn written_ase_reads_back() {
+        let colors = vec![
+            ("Sea".to_string(), Color::rgb8(42, 157, 143)),
+            ("Sünny".to_string(), Color::rgb8(233, 196, 106)),
+        ];
+        let back = parse_ase(&write_ase(&colors));
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].0, "Sea");
+        assert_eq!(back[1].0, "Sünny");
+        assert_eq!(back[1].1.to_rgb8(), [233, 196, 106]);
     }
 
     /// A spot entry (colour type 1) of a colour book.

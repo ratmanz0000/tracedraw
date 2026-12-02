@@ -327,9 +327,19 @@ pub fn form_from_block(name: &str, b: &Block) -> Form {
         fore_color: color(p.get("forecolor")),
         font: b.font.clone(),
         enabled: true,
+        modeless: is_false(p.get("showmodal")),
         controls: b.children.iter().map(control).collect(),
         ..Default::default()
     }
+}
+
+/// Whether a header value is False (`0` or `False`, any case), as
+/// `ShowModal = 0 'False` is written (#4610).
+pub fn is_false(v: Option<&String>) -> bool {
+    v.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("false")
+    })
 }
 
 #[cfg(test)]
@@ -344,6 +354,7 @@ Begin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} frmGrid \r\n\
    ClientTop       =   390\r\n\
    ClientWidth     =   4560\r\n\
    OleObjectBlob   =   \"frmGrid.frx\":0000\r\n\
+   ShowModal       =   0   'False\r\n\
    StartUpPosition =   1  'CenterOwner\r\n\
 End\r\n\
 Attribute VB_Name = \"frmGrid\"\r\n\
@@ -406,6 +417,8 @@ Sub X()\r\nEnd Sub\r\n";
         let f = form_from_block("frmGrid", &b);
         assert_eq!(f.width, 228.0);
         assert_eq!(f.height, 150.75);
+        // ShowModal = 0 'False: Show opens it modeless (#4610).
+        assert!(f.modeless);
     }
 
     #[test]

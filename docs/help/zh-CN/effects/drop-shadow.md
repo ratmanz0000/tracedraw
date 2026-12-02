@@ -22,7 +22,7 @@
 - 其 **羽化**，即边缘的柔和程度（起初为 15%）；
 - 其 **颜色**（起初为黑色）。
 
-[[menu.object > menu.object.clear_effect]] 删除阴影。要复制另一个对象的阴影，请使用 [[menu.object > menu.object.copy_effect > menu.object.copy_shadow_from]]。
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] 删除阴影。要复制另一个对象的阴影，请使用 [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_shadow_from]]。
 
 ## 拆分阴影
 

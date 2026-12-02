@@ -106,7 +106,7 @@ pub fn is_lab(s: &Shape) -> bool {
 
 /// The picture's resolution in dots per inch, from its pixel width and
 /// its width on the page.
-fn dpi(s: &Shape) -> f64 {
+pub(crate) fn dpi(s: &Shape) -> f64 {
     let ShapeKind::Bitmap { rect, width_px, .. } = &s.kind else {
         return 0.0;
     };
@@ -248,6 +248,8 @@ impl ReadPicture {
 /// through the colour management, as a CMYK colour of the drawing
 /// shows (#2163); every other file is read as pixels.
 pub fn read(bytes: &[u8]) -> Result<ReadPicture, String> {
+    let msb_first = lsb_first_tiff(bytes);
+    let bytes = msb_first.as_deref().unwrap_or(bytes);
     match read_cmyk_tiff(bytes) {
         Ok(Some(p)) => return Ok(p),
         Ok(None) => {}
@@ -275,7 +277,7 @@ pub fn read(bytes: &[u8]) -> Result<ReadPicture, String> {
 fn read_within(bytes: &[u8], limit: u64) -> Result<ReadPicture, String> {
     match crate::files::decode_picture_within(bytes, limit) {
         Ok(img) => Ok(ReadPicture {
-            rgba: img.into_rgba8(),
+            rgba: crate::files::rgba8_of(img)?,
             planes: None,
             mode: file_mode(bytes),
             from_jpeg: false,
@@ -816,6 +818,38 @@ impl<'a> TiffTags<'a> {
         })
     }
 
+    /// The values of tag `tag`, SHORT or LONG, one or many (stored in
+    /// the entry when they fit in its four bytes, else where it points).
+    fn values(&self, tag: u16) -> Option<Vec<u32>> {
+        (0..self.n).find_map(|i| {
+            let e = self.ifd + 2 + i * 12;
+            if self.u16(e)? != tag {
+                return None;
+            }
+            let kind = self.u16(e + 2)?;
+            let n = self.u32(e + 4)? as usize;
+            let size = match kind {
+                3 => 2,
+                4 => 4,
+                _ => return None,
+            };
+            if n == 0 || n > self.b.len() / size {
+                return None;
+            }
+            let at = if n * size <= 4 {
+                e + 8
+            } else {
+                self.u32(e + 8)? as usize
+            };
+            (0..n)
+                .map(|k| match kind {
+                    3 => self.u16(at + k * 2).map(u32::from),
+                    _ => self.u32(at + k * 4),
+                })
+                .collect()
+        })
+    }
+
     /// The value of tag `tag` when it is one SHORT (or LONG below 65536),
     /// and where the value is stored.
     fn short(&self, tag: u16) -> Option<(u16, usize)> {
@@ -831,6 +865,35 @@ impl<'a> TiffTags<'a> {
             }
         })
     }
+}
+
+/// A black and white TIFF whose bytes hold their pixels from the lowest
+/// bit (FillOrder 2, as fax software and some scanners write them), as
+/// the same file with the usual order: each byte of its strips or tiles
+/// turned round and the tag set to 1. The TIFF reader does not read such
+/// a file right, and a scanned page came in as a black box (#4644).
+/// `None` for any other file.
+fn lsb_first_tiff(bytes: &[u8]) -> Option<Vec<u8>> {
+    let tags = TiffTags::new(bytes)?;
+    let (order, at) = tags.short(266)?;
+    if order != 2 || tags.short(258).is_some_and(|(b, _)| b != 1) {
+        return None;
+    }
+    let (offsets, counts) = match (tags.values(273), tags.values(279)) {
+        (Some(o), Some(c)) => (o, c),
+        _ => (tags.values(324)?, tags.values(325)?),
+    };
+    let mut out = bytes.to_vec();
+    for (&o, &n) in offsets.iter().zip(&counts) {
+        let (o, n) = (o as usize, n as usize);
+        let piece = out.get_mut(o..o.checked_add(n)?)?;
+        for b in piece {
+            *b = b.reverse_bits();
+        }
+    }
+    let one = if tags.le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
+    out.get_mut(at..at + 2)?.copy_from_slice(&one);
+    Some(out)
 }
 
 /// A palette TIFF (photometric interpretation 3, 1 to 8 bits per pixel):
@@ -1544,6 +1607,43 @@ mod tests {
         let _ = std::fs::remove_file(&link);
     }
 
+    #[test]
+    fn a_picture_cropped_in_the_other_program_keeps_its_pixel_size() {
+        // #4552: the cropped picture was stretched over the old frame.
+        let mut app = App::headless();
+        let d = dir("crop-4552");
+        let wide = d.join("wide.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 0, 0, 255]))
+            .save(&wide)
+            .expect("png");
+        let png = std::fs::read(&wide).expect("read");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 80.0, 40.0),
+                width_px: 40,
+                height_px: 20,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("bitmap");
+        app.run(Command::SetObjectData {
+            shape: id,
+            data: vec![("bitmap.link".into(), wide.display().to_string())],
+        });
+        // Cropped to a square of 20 x 20 pixels and saved.
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([200, 0, 0, 255]))
+            .save(&wide)
+            .expect("png");
+        assert!(app.reload_linked_bitmap(id));
+        let ShapeKind::Bitmap { rect, width_px, .. } = app.doc().find_shape(id).expect("pic").kind.clone() else {
+            panic!("bitmap");
+        };
+        assert_eq!(width_px, 20);
+        assert!((rect.width() - 40.0).abs() < 1e-6 && (rect.height() - 40.0).abs() < 1e-6, "{rect:?}");
+        assert!((rect.center().x - 40.0).abs() < 1e-6, "same centre: {rect:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("tracedraw-1834-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -2237,6 +2337,26 @@ mod tests {
         assert!(at(0, 4, 2) > 200 && at(3, 4, 2) < 50, "cyan on top");
         assert!(at(3, 4, 13) > 200 && at(0, 4, 13) < 50, "black below");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A fax-compressed (Group 4) black and white TIFF whose bytes hold
+    /// their pixels from the lowest bit (FillOrder 2), as a scanned page
+    /// the reporter sent: it was not read right and came in as a black
+    /// box (#4644). 8 x 2: the first row black then white, the second
+    /// white.
+    #[test]
+    fn a_tiff_filled_from_the_lowest_bit_is_read() {
+        let g4_lsb_first = [0x6c, 0x93, 0x15, 0x05, 0x40, 0x00, 0x04];
+        let tags = [(258, 1), (259, 4), (262, 1), (266, 2), (277, 1)];
+        let p = read(&tiff(8, 2, &tags, None, &g4_lsb_first)).expect("read");
+        let reds: Vec<u8> = p.rgba.pixels().map(|px| px[0]).collect();
+        assert_eq!(reds, [0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(p.mode, FileMode::BlackWhite);
+        // The usual order is left as it is.
+        let msb: Vec<u8> = g4_lsb_first.iter().map(|b| b.reverse_bits()).collect();
+        let tags = [(258, 1), (259, 4), (262, 1), (277, 1)];
+        let p = read(&tiff(8, 2, &tags, None, &msb)).expect("read");
+        assert_eq!(p.rgba.pixels().map(|px| px[0]).collect::<Vec<_>>(), reds);
     }
 
     /// A minimal uncompressed little-endian TIFF of `w` by `h` pixels

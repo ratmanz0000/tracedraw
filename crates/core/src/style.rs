@@ -1034,6 +1034,24 @@ pub fn sample_stop(stops: &[Stop], t: f64) -> Stop {
 }
 
 pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let f = |x: f32, y: f32| x + (y - x) * t;
+    // Two CMYK (or two grey) ends keep their model, so the steps of a
+    // blend between them stay CMYK (#4576).
+    match (a, b) {
+        (
+            Color::Cmyk { c: c1, m: m1, y: y1, k: k1 },
+            Color::Cmyk { c: c2, m: m2, y: y2, k: k2 },
+        ) => {
+            return Color::Cmyk {
+                c: f(c1, c2),
+                m: f(m1, m2),
+                y: f(y1, y2),
+                k: f(k1, k2),
+            }
+        }
+        (Color::Gray { v: v1 }, Color::Gray { v: v2 }) => return Color::Gray { v: f(v1, v2) },
+        _ => {}
+    }
     let [r1, g1, b1] = a.to_rgb8();
     let [r2, g2, b2] = b.to_rgb8();
     let l = |x: u8, y: u8| {
@@ -1042,6 +1060,24 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
             .clamp(0.0, 255.0) as u8
     };
     Color::rgb8(l(r1, r2), l(g1, g2), l(b1, b2))
+}
+
+#[cfg(test)]
+mod lerp_color_model_tests {
+    use super::*;
+
+    #[test]
+    fn a_blend_between_two_cmyk_colours_stays_cmyk() {
+        let a = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 };
+        let b = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 1.0 };
+        match lerp_color(a, b, 0.3) {
+            Color::Cmyk { c, m, y, k } => {
+                assert_eq!((c, m, y), (0.0, 0.0, 1.0));
+                assert!((k - 0.3).abs() < 1e-6);
+            }
+            other => panic!("expected CMYK, got {other:?}"),
+        }
+    }
 }
 
 /// Built-in two-colour pattern tiles (the two-colour pattern fill).
@@ -4462,20 +4498,28 @@ fn head_outline(kind: &Arrowhead, size: f64, w: f64) -> Option<crate::geometry::
             p = Affine::scale(size) * outline.clone();
         }
         Arrowhead::Arrow => {
+            // A plain solid triangle with a flat back, like its picture in
+            // the list: three nodes, no notch, so the line under it never
+            // shows a gap where it meets the back (#4175).
             p.move_to((0.0, 0.0));
             p.line_to((-size, size * 0.4));
-            p.line_to((-size * 0.7, 0.0));
             p.line_to((-size, -size * 0.4));
             p.close_path();
         }
         Arrowhead::OpenArrow => {
+            // Two strokes at 45 degrees, each as wide as the line, joined
+            // in a sharp point at the tip (#4176: the wings were blunt and
+            // wide, their width taken straight down instead of across).
             let t = w.max(0.2);
+            let r = std::f64::consts::FRAC_1_SQRT_2;
+            let arm = size * 0.6;
+            let (ax, ay) = (-arm * r, arm * r);
             p.move_to((0.0, 0.0));
-            p.line_to((-size, size * 0.45));
-            p.line_to((-size - t, size * 0.45 - t));
-            p.line_to((-t * 1.4, 0.0));
-            p.line_to((-size - t, -size * 0.45 + t));
-            p.line_to((-size, -size * 0.45));
+            p.line_to((ax, ay));
+            p.line_to((ax - t * r, ay - t * r));
+            p.line_to((-t * std::f64::consts::SQRT_2, 0.0));
+            p.line_to((ax - t * r, -ay + t * r));
+            p.line_to((ax, -ay));
             p.close_path();
         }
         Arrowhead::Circle => {
@@ -4511,6 +4555,35 @@ fn head_outline(kind: &Arrowhead, size: f64, w: f64) -> Option<crate::geometry::
     Some(p)
 }
 
+#[cfg(test)]
+mod open_arrow_tests {
+    use super::*;
+
+    /// #4176: the open arrow is two strokes at 45 degrees as wide as the
+    /// line, with a sharp point at the tip.
+    #[test]
+    fn the_open_arrow_has_45_degree_strokes_of_the_line_width() {
+        let p = head_outline(&Arrowhead::OpenArrow, 10.0, 1.0).expect("a head");
+        let pts: Vec<crate::geometry::Point> = p
+            .elements()
+            .iter()
+            .filter_map(|e| match e {
+                crate::geometry::PathEl::MoveTo(q) | crate::geometry::PathEl::LineTo(q) => Some(*q),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pts.len(), 6);
+        // The outer edge of each wing runs at 45 degrees from the tip.
+        let a = pts[1];
+        assert!((a.x + a.y).abs() < 1e-9 && a.x < 0.0, "{a:?}");
+        // The wing is one line width across.
+        let d = (pts[2] - pts[1]).hypot();
+        assert!((d - 1.0).abs() < 1e-9, "{d}");
+        // The inner corner lies on the line, one width across from the edges.
+        assert!(pts[3].y.abs() < 1e-9 && (pts[3].x + std::f64::consts::SQRT_2).abs() < 1e-9);
+    }
+}
+
 /// The preset head size in millimetres for an outline `width`:
 /// [`HEAD_SIZE_PER_WIDTH`] widths, hairlines counting as 0.25 mm, at least
 /// 1 mm. The second value is the width the thin parts of a head are
@@ -4528,7 +4601,7 @@ pub fn head_size_for_width(width: f64) -> (f64, f64) {
 /// enough to hide the line's end, in the head's own frame (`size` the
 /// preset head size, `w` the width of its thin parts): the line is cut
 /// there so neither its end nor its cap shows past or beside the head
-/// (#2981). An arrow hides it up to its notch, round, square and diamond
+/// (#2981). An arrow hides it well inside its triangle, round, square and diamond
 /// heads up to their middle, a bar up to its middle, an open arrow up to
 /// the inside of its point. Custom heads keep the whole line.
 fn head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
@@ -4536,7 +4609,7 @@ fn head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
     match kind {
         Arrowhead::None | Arrowhead::Custom { .. } => 0.0,
         Arrowhead::Arrow => size * 0.7,
-        Arrowhead::OpenArrow => t * 1.4,
+        Arrowhead::OpenArrow => t * std::f64::consts::SQRT_2,
         Arrowhead::Circle | Arrowhead::Square => size * 0.35,
         Arrowhead::Bar => t * 0.5,
         Arrowhead::Diamond => size * 0.5,
@@ -4782,9 +4855,34 @@ mod arrowhead_tests {
 
     /// #2981: the line is cut back under each head as far as the head
     /// hides it, so neither its end nor its cap shows at the tip: an
-    /// arrow up to its notch, a circle up to its middle. Custom heads,
+    /// arrow well inside its triangle, a circle up to its middle. Custom heads,
     /// heads turned back along the line, closed paths and lines no longer
     /// than their heads keep the whole line.
+    /// #4175: the filled arrow is a plain triangle with a flat back
+    /// (three nodes, no notch), and the line it sits on ends inside it.
+    #[test]
+    fn the_filled_arrow_is_a_plain_triangle() {
+        use crate::geometry::PathEl;
+        let (size, w) = head_size_for_width(1.0);
+        let head = head_outline(&Arrowhead::Arrow, size, w).expect("a head");
+        let pts: Vec<_> = head
+            .elements()
+            .iter()
+            .filter_map(|e| match e {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pts.len(), 3, "{pts:?}");
+        let back: Vec<_> = pts.iter().filter(|p| (p.x + size).abs() < 1e-9).collect();
+        assert_eq!(back.len(), 2, "flat back: {pts:?}");
+        // The line is cut where the triangle is wider than the line and
+        // its round cap, and short of the back.
+        let cover = head_cover(&Arrowhead::Arrow, size, w);
+        assert!(cover < size);
+        assert!(0.4 * (cover - w * 0.5) >= w * 0.5);
+    }
+
     #[test]
     fn the_line_ends_under_its_arrowheads() {
         use crate::geometry::ParamCurveArclen as _;
@@ -4898,7 +4996,7 @@ mod arrowhead_tests {
                 _ => None,
             })
             .collect();
-        let back = pts[1].midpoint(pts[3]);
+        let back = pts[1].midpoint(pts[2]);
         let r = back.to_vec2().hypot();
         // (A chord as long as the head, not its arc: a hundredth of a
         // millimetre out; along the tangent it was most of a millimetre.)

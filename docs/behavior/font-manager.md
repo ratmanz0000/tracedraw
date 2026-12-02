@@ -84,6 +84,29 @@ dialogs it keeps the rest of the application waiting until it closes.
 - Uninstall takes out files installed for TraceDraw; the system's own
   fonts (in the operating system's font folders) are protected and are
   never uninstalled.
+- Install for Me (All Programs) and Install for All Users (Font menu
+  and the right-click menu, on the desktop builds only; greyed out for
+  the system's own fonts) put the picked font files into the operating
+  system's font folder, so every program has them and updates of
+  TraceDraw never touch them (#4650). For the user: the user's font
+  folder (Windows `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, listed in the
+  user's font registry key by full path; macOS `~/Library/Fonts`; Linux
+  `$XDG_DATA_HOME/fonts` or `~/.local/share/fonts`, then `fc-cache`),
+  with no permission asked. For all users: the computer's font folder
+  (Windows `Fonts` under the system folder, listed in the machine's font
+  registry key by file name; macOS `/Library/Fonts`; Linux
+  `/usr/local/share/fonts`). It is copied directly when TraceDraw may
+  write there, else with an administrator's permission: an elevated
+  PowerShell script on Windows, the administrator password sheet on
+  macOS, `pkexec` on Linux. Refusing leaves nothing installed and says
+  so in the status line.
+- Each file goes in under its own name; a file already there with the
+  same bytes is not copied again, and a different font of the same name
+  gets "name (2).ttf". A Type 1 font goes in as the OpenType font it is
+  turned into. A collection's registry name joins its faces' names with
+  " & " ("Family Style (TrueType)" or "(OpenType)"). The install runs off
+  the interface's thread; the fonts are usable in TraceDraw as soon as
+  it ends and are found again at every start like any installed font.
 - Folders, installed files, Favorites, collections, the sample text and
   size and Show Details are kept in the settings.
 - In the browser and the Android app, where no folder can be read, Add
@@ -91,6 +114,13 @@ dialogs it keeps the rest of the application waiting until it closes.
   as Add Font does; its tip says so (#1399).
 
 ## Checks
+
+- Installing into the system: each system's font folders, the registry
+  names, the copies under free names and the quoted elevated commands
+  (`font_install::tests::the_font_folders_are_the_system_s_own`,
+  `font_install::tests::registry_names_follow_the_faces`,
+  `font_install::tests::the_plan_copies_each_font_under_a_free_name`,
+  `font_install::tests::the_elevated_commands_quote_the_paths`).
 
 - Add Font keeps the font for the next start: a picked Android document
   is copied and installed from the copy, a browser upload is stored

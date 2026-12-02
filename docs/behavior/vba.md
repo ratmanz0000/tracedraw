@@ -267,7 +267,7 @@ Creatable with `New`.
   its `StaticID`, so a macro tells it from the rings.
 - **`Outline.ConvertToObject`:** a filled curve of the outline's shape
   and colour right above the object, which loses its outline (the same
-  geometry as Object > Convert Outline to Object).
+  geometry as Object > Convert > Convert Outline to Object).
 - **`CopyToLayer(Layer)`** on a shape, range or selection: copies on that
   layer, in the same place on the page.
 
@@ -354,6 +354,7 @@ other libraries):
 | Text, Story, Words, Range, Size, Bold, Italic, Font, LineSpacing, Overflow, IsArtisticText | 100, 12, 3, 5, 9, 9, 9, 3, 8, 4, 3 | W (`LanguageID`: E) |
 | Bitmap, ResolutionX, ResolutionY, Mode, ConvertTo, Resample, ExternallyLinked, Resolution | 51, 12, 12, 7, 14, 5, 3, 4 | W |
 | ConvertToBitmapEx, ConvertToCurves | 6, 4 | W |
+| Bitmap.Trace, TraceSettings (Smoothing, CornerSmoothness, DetailLevelPercent, ColorMode, ColorCount, RemoveBackground, MergeAdjacentObjects, RemoveOverlap, GroupObjectsByColor, DeleteOriginalObject), Finish | issue #4537 | W: Finish traces the bitmap with the preset `cdrTrace*` names and the values set, as Image > Trace places it |
 | ClipFrame, ClipFrameParent | 44, 8 | W |
 | EnterEditMode, LeaveEditMode | 3, 3 | N |
 | Effects, DropShadow, Separate, Clear | 14, 6, 7, 14 | W (a separated shadow loses its blur) |
@@ -425,6 +426,43 @@ running them. What they call now works too:
   and gives the path, "" for Cancel; `ScriptTools.GetFolder(Folder,
   Title)` picks a folder. The suite's other name for `ScriptTools` is an
   alias (below).
+
+From the booklet imposition and badge macros of #4512:
+
+- `GlobalUserData(Name, Index)` reads and sets values a macro keeps
+  between runs (kept with the app's other macro settings), with
+  `Exists`, `Delete` and `Set`.
+- `GetVolumeInformation` (declared from kernel32) writes a stable serial
+  number, made from the computer's and user's names, into its fourth
+  argument, so licence checks that show or compare it go on.
+- `List() = Split(...)` sets the whole array.
+- `Document.MasterPage`: `SetSize` resizes every page, `ActiveLayer`,
+  `CreateLayer` (a master layer, on every page), `Shapes` and
+  `Layers("name")`; `Layers.Item` also finds master layers and retries
+  without case.
+- `Page.Next`, `Page.Previous` (Nothing at the ends) and `Page.Autofit`
+  (the page takes the size of its drawing, which moves to the corner).
+- Drawing, importing or pasting on another page's layer makes that page
+  the active page, as `ActivePage` and `ActiveSelectionRange` then show.
+- `ShapeRange.Group` of one object gives a group of one;
+  `ShapeRange.All`; `Layer.FindShape` and `Layer.FindShapes`.
+- `ObjectData("Name")` is the object's name.
+- Queries take `@com.Layer.Name`, `@com.Layer.Master`,
+  `@com.Layer.IsSpecialLayer`, the clip frame's `IsNull` (by its own
+  name or the suite's alias; the `com.` prefix is optional) and a bare `!@prop`; a recursive find does not
+  look inside a clip frame's own frame.
+- `Document.Duplicate` opens a copy in a new tab and goes on there;
+  `Document.Name = "..."` sets the tab's title (neither marks the drawing
+  changed).
+- `StructSaveAsOptions` and `StructImportOptions` with their
+  `CreateStruct...` functions; `ImportEx` raises "File not found" at once
+  when the file is missing.
+- `WshShell.SpecialFolders()` with no argument gives the (empty)
+  collection.
+- File paths written with backslashes work on Linux and macOS when no
+  file of that exact name exists.
+- `Unload` asks the form's `UserForm_QueryClose` first (CloseMode 1),
+  and a handler that sets Cancel keeps the form loaded.
 
 Left to keeping going: `FitToFrame`, `ConvertToParagraph`,
 `ConvertToArtistic`, `PrintSettings`, `PrintOut`, the export filter's
@@ -1057,6 +1095,14 @@ JavaScript tabs, Compatibility and Fix.
 
 ### Checks (tests in `macros.rs` and `ui/macros_ui.rs`)
 
+- Given a macro that keeps a count in `GlobalUserData`, reads the volume
+  serial, splits into `parts()`, resizes the master page, walks pages,
+  draws on page 2, names through ObjectData, groups one object, queries,
+  fits the page, imports a missing file, then duplicates and renames the
+  document, then each step prints what VBA would and a second tab named
+  "Badges" opens (#4512).
+- `Unload` of a loaded form fires QueryClose with CloseMode 1; Cancel
+  keeps it, the next Unload goes through (#4512).
 - Given a macro that asks with MsgBox (vbYesNo + vbQuestion, title
   "Ask") and InputBox, when the test answers Yes and "Frame", then the
   box shows style 36 and the default text, the rectangle it draws is

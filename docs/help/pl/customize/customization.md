@@ -65,7 +65,7 @@ Powiększenie: przeciągnij stamtąd z powrotem na pasek usunięty przycisk.
 [[bars.palette]] oraz paski narzędzi [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] i [[menu.window.toolbar_transform]].
 [[options.reset]] przywraca paski. W sekcji [[options.other]]:
-[[bars.lock]] i [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] i [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

@@ -87,6 +87,8 @@ pub struct BitmapPrefs {
     pub target_size: bool,
     /// The largest file wanted, in megabytes.
     pub target_mb: f64,
+    /// The target size is shown and typed in kilobytes (#4452).
+    pub target_kb: bool,
 }
 
 impl Default for BitmapPrefs {
@@ -103,6 +105,7 @@ impl Default for BitmapPrefs {
             compress_content: true,
             target_size: false,
             target_mb: 5.0,
+            target_kb: false,
         }
     }
 }
@@ -531,17 +534,52 @@ impl std::fmt::Debug for PublishState {
     }
 }
 
+/// The Save dialog for a PDF at `file`: its folder and name offered.
+pub fn pdf_save_dialog(file: &Path) -> crate::files::Dialog {
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Graphic1.pdf".into());
+    let mut d = crate::files::Dialog::new()
+        .add_filter("PDF (*.pdf)", &["pdf"])
+        .set_file_name(name);
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        d = d.set_directory(dir);
+    }
+    d
+}
+
+/// `path` ending in ".pdf", which it gets when typed without it.
+pub fn with_pdf_extension(path: PathBuf) -> PathBuf {
+    let is_pdf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if is_pdf {
+        path
+    } else {
+        let mut s = path.into_os_string();
+        s.push(".pdf");
+        PathBuf::from(s)
+    }
+}
+
 impl PublishState {
     /// The dialog for the active drawing: its name, its properties and
     /// bleed, and the choices used last time.
     pub fn new(app: &App) -> PublishState {
         let m = &app.doc().metadata;
         let stem = app.document_name();
+        // The folder exported to last, as File > Export opens in, so
+        // several parts of a drawing go one after another to the same
+        // place (#4237); else the drawing's own folder, else the last one
+        // used.
         let dir = app
-            .file
-            .as_ref()
-            .and_then(|f| f.parent())
-            .map(Path::to_path_buf)
+            .settings
+            .last_export_dir
+            .clone()
+            .filter(|d| d.is_dir())
+            .or_else(|| app.file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf))
             .or_else(|| app.settings.last_dir.clone())
             .unwrap_or_default();
         let file = if crate::files::WEB {
@@ -709,6 +747,7 @@ impl PublishState {
     pub fn options(&self, output_profile: Option<Vec<u8>>) -> PdfOptions {
         PdfOptions {
             standard: self.prefs.standard(),
+            cmyk: false,
             output_profile,
             output_condition: self.prefs.output_condition.clone(),
             bleed_mm: self.bleed_mm.max(0.0),
@@ -1166,6 +1205,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PublishState, close: &mut b
         if !crate::files::WEB {
             if let Some(dir) = st.file.parent() {
                 app.settings.last_dir = Some(dir.to_path_buf());
+                app.settings.last_export_dir = Some(dir.to_path_buf());
             }
         }
         app.status = match publish(app, st, &st.file) {
@@ -1470,18 +1510,42 @@ fn bitmaps(ui: &mut Ui, b: &mut BitmapPrefs) {
             ui.checkbox(&mut b.target_size, tr("publish.target_size"))
                 .rich_tip(crate::ui::tips::keyed("publish.target_size"));
             ui.add_enabled_ui(b.target_size, |ui| {
-                ui.add(
-                    crate::ui::field::NumField::new(&mut b.target_mb)
-                        .range(0.01..=10_000.0)
-                        .speed(0.1)
-                        .max_decimals(2)
-                        .suffix(" MB"),
-                )
-                .rich_tip(crate::ui::tips::keyed("publish.target_size"));
+                target_size_field(ui, "publish_target_unit", &mut b.target_mb, &mut b.target_kb);
             });
         });
         note(ui, "publish.bitmaps_note");
     });
+}
+
+/// A target file size field (#4265) in megabytes or kilobytes, with
+/// the unit chosen beside it (#4452); the size is kept in megabytes.
+pub(crate) fn target_size_field(ui: &mut Ui, salt: &str, mb: &mut f64, kb: &mut bool) {
+    let (mut shown, range, speed) = if *kb {
+        (*mb * 1024.0, 10.0..=10_240_000.0, 10.0)
+    } else {
+        (*mb, 0.01..=10_000.0, 0.1)
+    };
+    if ui
+        .add(
+            crate::ui::field::NumField::new(&mut shown)
+                .range(range)
+                .speed(speed)
+                .max_decimals(if *kb { 0 } else { 2 }),
+        )
+        .rich_tip(crate::ui::tips::keyed("publish.target_size"))
+        .changed()
+    {
+        *mb = if *kb { shown / 1024.0 } else { shown };
+    }
+    crate::ui::keynav::ComboBox::from_id_salt(salt)
+        .selected_text(if *kb { "KB" } else { "MB" })
+        .width(48.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(kb, true, "KB");
+            ui.selectable_value(kb, false, "MB");
+        })
+        .response
+        .rich_tip(crate::ui::tips::keyed("publish.target_unit"));
 }
 
 /// Objects: how text and fonts go into the file.
@@ -1760,6 +1824,78 @@ mod tests {
         assert_eq!(b.target_bytes(), Some(2 * 1024 * 1024));
         b.target_mb = f64::NAN;
         assert_eq!(b.target_bytes(), None);
+    }
+
+    /// #4452: the Export dialog's size estimate of a PDF follows Compress
+    /// pictures and the target size, and the target can be kept in KB.
+    #[test]
+    fn the_pdf_estimate_follows_the_compression() {
+        let mut app = App::headless();
+        app.open_document(picture_doc(), None);
+        let mut st = crate::ui::dialogs::ExportState {
+            format: crate::ui::dialogs::EXPORT_FORMATS
+                .iter()
+                .position(|(_, e)| *e == "pdf")
+                .expect("pdf"),
+            ..Default::default()
+        };
+        let plain = crate::export::estimated_pdf_size(&app, &st).expect("a size");
+        st.pdf_compress = true;
+        st.pdf_quality = 20;
+        let jpeg = crate::export::estimated_pdf_size(&app, &st).expect("a size");
+        assert!(jpeg < plain, "{jpeg} < {plain}");
+        st.pdf_compress = false;
+        st.pdf_target = true;
+        st.pdf_target_kb = true;
+        st.pdf_target_mb = (plain / 8) as f64 / (1024.0 * 1024.0);
+        let fit = crate::export::estimated_pdf_size(&app, &st).expect("a size");
+        assert!(fit <= plain / 8 + 1, "{fit} <= {}", plain / 8);
+    }
+
+    /// #4748: the Export dialog's PDF size is written on a worker thread,
+    /// from a copy of the drawing taken on the interface's: the drawing
+    /// changed after the copy does not change the size made.
+    #[test]
+    fn the_pdf_estimate_is_made_on_a_worker_thread() {
+        let mut app = App::headless();
+        app.open_document(picture_doc(), None);
+        let st = crate::ui::dialogs::ExportState {
+            format: crate::ui::dialogs::EXPORT_FORMATS
+                .iter()
+                .position(|(_, e)| *e == "pdf")
+                .expect("pdf"),
+            pdf_compress: true,
+            pdf_quality: 30,
+            ..Default::default()
+        };
+        let here = crate::export::estimated_pdf_size(&app, &st).expect("a size");
+        let job = crate::export::pdf_size_job(&app, &st);
+        app.open_document(Document::new("Empty", Size::new(10.0, 10.0)), None);
+        let there = std::thread::spawn(job).join().expect("joined");
+        assert_eq!(there, Some(here));
+    }
+
+    /// #4237: Publish to PDF asks for the file first, in the folder
+    /// exported to last; a name typed without ".pdf" gets it.
+    #[test]
+    fn publish_to_pdf_offers_the_folder_exported_to_last() {
+        let dir = std::env::temp_dir();
+        let mut app = App::headless();
+        app.settings.last_export_dir = Some(dir.clone());
+        let st = PublishState::new(&app);
+        assert_eq!(st.file.parent(), Some(dir.as_path()));
+        assert_eq!(
+            with_pdf_extension(PathBuf::from("/a/part 2")),
+            PathBuf::from("/a/part 2.pdf")
+        );
+        assert_eq!(
+            with_pdf_extension(PathBuf::from("/a/b.PDF")),
+            PathBuf::from("/a/b.PDF")
+        );
+        // A folder that is gone is not offered.
+        app.settings.last_export_dir = Some(dir.join("no-such-folder-4237"));
+        let st = PublishState::new(&app);
+        assert_ne!(st.file.parent(), Some(dir.join("no-such-folder-4237").as_path()));
     }
 
     fn app_with_two_pages() -> App {

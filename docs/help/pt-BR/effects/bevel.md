@@ -31,7 +31,7 @@ painel [[docker.bevel]]; abra-o com [[menu.effects > menu.effects.bevel]].
 4. Clique em [[docker.apply]].
 
 Para copiar o chanfro de outro objeto, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] o remove. O painel de extrusão
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] o remove. O painel de extrusão
 também tem um chanfro para a face da frente; veja
 [Extrusões](extrude.md#settings).

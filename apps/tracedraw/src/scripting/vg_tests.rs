@@ -495,6 +495,44 @@ fn bitmaps_report_resolution_and_mode_and_resample() {
 }
 
 #[test]
+fn bitmaps_trace_with_the_settings_a_macro_sets() {
+    // The macro of #4537: Bitmap.Trace(cdrTraceLogo), its values set,
+    // then Finish, the original deleted.
+    let mut app = App::headless();
+    let mut img = image::RgbaImage::from_pixel(40, 40, image::Rgba([255, 255, 255, 255]));
+    for y in 10..30 {
+        for x in 10..30 {
+            img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    let id = app
+        .new_shape(ShapeKind::Bitmap {
+            rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+            width_px: 40,
+            height_px: 40,
+            png: crate::bitmap_fx::encode(&img).expect("png").into(),
+            fx: None,
+        })
+        .expect("bitmap");
+    let out = run(
+        &mut app,
+        &format!(
+            "const sr = ActivePage.FindShapes(undefined, cdrBitmapShape);
+             print(sr.Count, sr.Item(1).StaticID === {id});
+             const tr = sr.Item(1).Bitmap.Trace(cdrTraceLogo);
+             tr.Smoothing = 40; tr.CornerSmoothness = 40; tr.DetailLevelPercent = 75;
+             tr.RemoveBackground = true; tr.DeleteOriginalObject = true;
+             const made = tr.Finish();
+             print(made.Count, made.Item(1).Type === cdrGroupShape,
+                   ActivePage.FindShapes(undefined, cdrBitmapShape).Count);",
+            id = id.raw()
+        ),
+    );
+    assert_eq!(out[0], "1 true");
+    assert_eq!(out[1], "1 true 0");
+}
+
+#[test]
 fn objects_convert_to_bitmaps() {
     let mut app = App::headless();
     let out = run(

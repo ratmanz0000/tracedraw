@@ -46,6 +46,33 @@ if (typeof G.GMSManager === "undefined") {
   };
 }
 
+// The volume serial number GetVolumeInformation gives (#4512).
+G.__host_volume_serial = function () { return __volserial(); };
+
+// The per-user data store of the suites macros are written for
+// (GlobalUserData): values a macro keeps between runs, such as how many
+// times it was used, kept by the app with GetSetting's (#4512).
+if (typeof G.GlobalUserData === "undefined") {
+  const key = (name, index) =>
+    String(name) + "#" + (index === undefined || index === __v.Missing ? 1 : __v.clng(index));
+  const read = (name, index) => {
+    const r = __setting("get", "GlobalUserData", "Data", key(name, index), "");
+    if (r === null || r === undefined) return null;
+    try { return JSON.parse(r); } catch (e) { return String(r); }
+  };
+  const write = (name, index, v) => {
+    const plainValue = v === undefined || v === null || v === __v.Missing ? "" : (typeof v === "object" ? __v.cstr(v) : v);
+    __setting("set", "GlobalUserData", "Data", key(name, index), JSON.stringify(plainValue));
+  };
+  G.GlobalUserData = {
+    Item(Name, Index) { const v = read(Name, Index); return v === null ? undefined : v; },
+    __setItem(args, v) { write(args[0], args[1], v); },
+    Exists(Name, Index) { return read(Name, Index) !== null; },
+    Delete(Name, Index) { __setting("delete", "GlobalUserData", "Data", key(Name, Index), ""); },
+    Set(Name, Index, Value) { write(Name, Index, Value); },
+  };
+}
+
 function parse(s) {
   return s === undefined || s === null ? undefined : JSON.parse(s);
 }
@@ -236,6 +263,19 @@ G.__host_form_show = function (form, modal) {
   if (modal) pump(form.__id, false);
 };
 G.__host_form_hide = function (form) { __fhide(form.__id); };
+// The Unload statement: QueryClose with vbFormCode (1) for a form on
+// screen or loaded; true when its handler cancels (#4512).
+G.__host_form_queryclose = function (form) {
+  if (forms[form.__id] !== form || form.__asking) return false;
+  let cancel = 0;
+  form.__asking = true;
+  try {
+    fire(form, "UserForm", "QueryClose", [__v.ref(() => cancel, (v) => { cancel = v; }), 1]);
+  } finally {
+    form.__asking = false;
+  }
+  return __v.bool(cancel);
+};
 G.__host_form_unload = function (form) {
   __funload(form.__id);
   delete forms[form.__id];
@@ -249,7 +289,7 @@ function dispatch(form, e) {
       // The close box: the handler may cancel; else the form unloads.
       let cancel = 0;
       fire(form, "UserForm", "QueryClose", [__v.ref(() => cancel, (v) => { cancel = v; }), args[0] || 0]);
-      if (!__v.bool(cancel) && forms[form.__id] === form) __v.unload(form);
+      if (!__v.bool(cancel) && forms[form.__id] === form) __v.unload(form, true);
       return;
     }
     fire(form, "UserForm", e.event, args);

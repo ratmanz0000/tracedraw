@@ -888,6 +888,7 @@ fn replacement(
     area: Rect,
     dirs: &[std::path::PathBuf],
     fill: bool,
+    qr_version: u8,
 ) -> Option<(ShapeKind, Fill)> {
     if value.trim().is_empty() {
         return None;
@@ -913,7 +914,7 @@ fn replacement(
         }
         FieldKind::Qr => {
             let side = area.width().min(area.height());
-            let path = crate::ui::dialogs::qr_path(value, side).ok()?;
+            let path = crate::ui::dialogs::qr_path_at(value, side, qr_version).ok()?;
             let r = fit(area, 1.0, 1.0);
             let path = tracedraw_core::geometry::Affine::translate((r.x0, r.y0)) * path;
             Some((
@@ -928,6 +929,25 @@ fn replacement(
         }
         _ => None,
     }
+}
+
+/// The longest value of field `i` over the records.
+fn longest_value(st: &PrintMergeState, i: usize) -> &str {
+    st.rows
+        .iter()
+        .filter_map(|r| r.get(i))
+        .map(|v| v.trim())
+        .max_by_key(|v| v.len())
+        .unwrap_or("")
+}
+
+/// The QR code version every record's code of field `i` takes: the one
+/// its longest value needs, so all the codes of a merge share one size
+/// and one pattern (#4585). 0 when no value makes a code.
+fn qr_floor(st: &PrintMergeState, i: usize) -> u8 {
+    crate::qr::modules(longest_value(st, i), tracedraw_core::QrSymbol::Qr)
+        .map(|g| crate::qr::qr_version(&g))
+        .unwrap_or(0)
 }
 
 /// The fill a QR code made from the placeholder `s` takes: the
@@ -1011,7 +1031,9 @@ fn fill_shape(
     // An object named `<Field>` of a picture or QR field: a placeholder
     // the Print Merge docker made, or a shape of the user's made the
     // field's frame (#378, #437), on the page or inside a group (#460).
-    if text_of(s).is_none() && (top || !matches!(s.kind, ShapeKind::Group { .. })) {
+    if text_of(s).is_none()
+        && (top || s.qr.is_some() || !matches!(s.kind, ShapeKind::Group { .. }))
+    {
         if let Some(i) = s.name.as_deref().and_then(|n| whole_field(st, n)) {
             if top {
                 named_placeholder(st, layer, s, i, value_of(i), keep, new_id, cmds);
@@ -1053,7 +1075,12 @@ fn fill_shape(
             ),
             _ => (local_box(s), false),
         };
-        match replacement(&kind_of(st, i), value_of(i), area, &picture_dirs(st), fill) {
+        let version = if kind_of(st, i) == FieldKind::Qr {
+            qr_floor(st, i)
+        } else {
+            0
+        };
+        match replacement(&kind_of(st, i), value_of(i), area, &picture_dirs(st), fill, version) {
             Some((kind, fill)) => {
                 cmds.push(Command::SetShapeKind { shape: s.id, kind });
                 cmds.push(Command::SetFill {
@@ -1288,7 +1315,25 @@ fn named_placeholder(
                 frame: s.id,
             });
         }
-        FieldKind::Qr => match replacement(&FieldKind::Qr, value, local_box(s), &[], false) {
+        // A QR code object (Object > Insert > QR Code) named `<Field>`:
+        // each record's code is made the same way, with the object's
+        // background, quiet zone, colours and outline, at the same size,
+        // not as a plain black path (#4396).
+        FieldKind::Qr if s.qr.is_some() && !value.trim().is_empty() => {
+            // Every record's code at the same version, the one the
+            // longest record (or the object as drawn) needs (#4585).
+            if let Some(kind) = merged_qr_object(s, value, longest_value(st, i), new_id) {
+                cmds.extend(kind);
+            }
+        }
+        FieldKind::Qr => match replacement(
+            &FieldKind::Qr,
+            value,
+            local_box(s),
+            &[],
+            false,
+            qr_floor(st, i),
+        ) {
             Some((kind, fill)) => {
                 cmds.push(Command::SetShapeKind { shape: s.id, kind });
                 cmds.push(Command::SetFill {
@@ -1304,6 +1349,71 @@ fn named_placeholder(
         },
         _ => {}
     }
+}
+
+/// The commands that make the QR code object `s` encode `value`: new
+/// children at the same top-left corner, the pixel size changed so the
+/// code keeps its width, and the object's settings. `None` when the value
+/// does not fit in a code.
+fn merged_qr_object(
+    s: &Shape,
+    value: &str,
+    longest: &str,
+    new_id: &mut dyn FnMut() -> tracedraw_core::ShapeId,
+) -> Option<Vec<Command>> {
+    let old = s.qr.as_deref()?;
+    let mut qr = old.clone();
+    if !matches!(qr.kind, tracedraw_core::QrKind::Url | tracedraw_core::QrKind::Text) {
+        qr.kind = tracedraw_core::QrKind::Text;
+    }
+    // A QR code's version grows with its text, and each version has its
+    // own pattern: the codes of a merge take the version of the object as
+    // drawn or of the longest record, whichever is larger, so every page
+    // shows the same code layout (#4585).
+    if qr.symbol == tracedraw_core::QrSymbol::Qr {
+        let version_of = |text: &str| {
+            let mut q = qr.clone();
+            q.fields = vec![text.to_string()];
+            q.min_version = 0;
+            crate::qr::code_modules(&q).ok().map(|g| crate::qr::qr_version(&g))
+        };
+        let drawn = crate::qr::code_modules(old)
+            .ok()
+            .map(|g| crate::qr::qr_version(&g))
+            .unwrap_or(0);
+        let floor = version_of(longest).unwrap_or(0).max(drawn).max(old.min_version);
+        qr.min_version = floor;
+    }
+    qr.fields = vec![value.trim().to_string()];
+    // Painted with a colour (the palette on the object), its pixels take
+    // it (#2796, a merge field's code, #4628).
+    if !matches!(s.fill, Fill::None) {
+        qr.dark = s.fill.clone();
+    }
+    let width = |q: &tracedraw_core::QrCode| {
+        crate::qr::code_modules(q)
+            .ok()
+            .map(|g| crate::qr::size_mm(&g, q).0)
+    };
+    let (was, now) = (width(old), width(&qr)?);
+    if let Some(was) = was.filter(|w| *w > 0.0) {
+        qr.pixel_mm *= was / now;
+    }
+    let anchor = crate::qr::top_left(s).unwrap_or_else(|| {
+        let b = local_box(s);
+        tracedraw_core::geometry::Point::new(b.x0, b.y1)
+    });
+    let kids = crate::qr::code_children(&qr, anchor, new_id).ok()?;
+    Some(vec![
+        Command::SetShapeKind {
+            shape: s.id,
+            kind: ShapeKind::Group { children: kids },
+        },
+        Command::SetQrCode {
+            shape: s.id,
+            qr: Some(Box::new(qr)),
+        },
+    ])
 }
 
 /// [`named_placeholder`] for a picture field's frame inside a group, where
@@ -1835,6 +1945,103 @@ mod tests {
         assert_eq!(n, 1);
     }
 
+    /// #4396: a QR code object named `<Link>` keeps its look on every
+    /// record: a QR code object with its background and colours, as wide
+    /// as before, encoding the record's value.
+    #[test]
+    fn a_qr_code_object_field_keeps_its_look() {
+        let mut app = App::headless();
+        let id = app.insert_qr_code().expect("qr object");
+        let red = Fill::Solid(Color::Rgb {
+            r: 0.8,
+            g: 0.1,
+            b: 0.1,
+        });
+        let mut look = app.doc().find_shape(id).and_then(|s| s.qr.as_deref().cloned()).unwrap();
+        look.dark = red.clone();
+        app.set_qr_code(id, look).expect("recoloured");
+        app.run(Command::SetShapeName {
+            shape: id,
+            name: Some("<Link>".into()),
+        });
+        let before = app.doc().find_shape(id).cloned().unwrap();
+        let pages_before = app.doc().pages.len();
+        perform(&mut app, &state());
+        let doc = app.doc();
+        assert_eq!(doc.pages.len(), pages_before + 2);
+        let code = doc.pages[1]
+            .layers
+            .iter()
+            .flat_map(|l| &l.shapes)
+            .find(|s| s.qr.is_some())
+            .expect("still a QR code object");
+        let qr = code.qr.as_deref().unwrap();
+        assert_eq!(qr.payload(), "https://a.example");
+        assert_eq!(qr.dark, red);
+        let w = |s: &Shape| s.bounds().width();
+        assert!((w(code) - w(&before)).abs() < 1e-6, "{} vs {}", w(code), w(&before));
+        assert!(matches!(&code.kind, ShapeKind::Group { children } if children.len() == 2));
+    }
+
+    /// #4585: every record's QR code takes the same version, the one the
+    /// longest record needs, so the first page's code has the same pattern
+    /// (and the same nodes) as all the others, for a QR code object and
+    /// for the sample code Insert Field makes.
+    #[test]
+    fn every_record_gets_a_qr_code_of_the_same_version() {
+        let mut st = state();
+        st.rows = vec![
+            vec!["Ana".into(), String::new(), "https://example.com/a-long-record-0001".into()],
+            vec!["Bob".into(), String::new(), "B2".into()],
+            vec!["Cy".into(), String::new(), "C3".into()],
+        ];
+        // A QR code object named after the field.
+        let mut app = App::headless();
+        let id = app.insert_qr_code().expect("qr object");
+        let mut short = app.doc().find_shape(id).and_then(|s| s.qr.as_deref().cloned()).unwrap();
+        short.fields = vec!["x".into()];
+        app.set_qr_code(id, short).expect("short sample");
+        app.run(Command::SetShapeName {
+            shape: id,
+            name: Some("<Link>".into()),
+        });
+        perform(&mut app, &st);
+        let sizes: Vec<usize> = app.doc().pages[1..]
+            .iter()
+            .flat_map(|p| p.layers.iter().flat_map(|l| &l.shapes))
+            .filter_map(|s| s.qr.as_deref())
+            .map(|q| crate::qr::code_modules(q).expect("a code").cols)
+            .collect();
+        assert_eq!(sizes.len(), 3, "{sizes:?}");
+        assert!(sizes.iter().all(|c| *c == sizes[0]) && sizes[0] > 21, "{sizes:?}");
+        // The sample code Insert Field makes: a QR code object (#4628),
+        // every record's at the same version.
+        let mut app = App::headless();
+        app.merge_state = Some(st.clone());
+        app.merge_docker.kind = 2;
+        app.merge_docker.column = 2;
+        app.insert_merge_field();
+        perform(&mut app, &st);
+        let sizes: Vec<usize> = app.doc().pages[1..]
+            .iter()
+            .flat_map(|p| p.layers.iter().flat_map(|l| &l.shapes))
+            .filter(|s| s.name.as_deref() == Some("<Link>"))
+            .filter_map(|s| s.qr.as_deref())
+            .map(|q| crate::qr::code_modules(q).expect("a code").cols)
+            .collect();
+        assert_eq!(sizes.len(), 3, "{sizes:?}");
+        assert!(sizes.iter().all(|c| *c == sizes[0]), "{sizes:?}");
+        let grids: Vec<usize> = ["B2", "C3", "https://example.com/a-long-record-0001"]
+            .iter()
+            .map(|v| crate::qr::modules(v, tracedraw_core::QrSymbol::Qr).unwrap().cols)
+            .collect();
+        assert!(grids[0] < grids[2], "the records alone would differ: {grids:?}");
+        let floor = qr_floor(&st, 2);
+        let path = |v: &str| crate::ui::dialogs::qr_path_at(v, 20.0, floor).unwrap();
+        let (a, b) = (path("B2"), path("https://example.com/a-long-record-0001"));
+        assert!((a.bounding_box().width() - b.bounding_box().width()).abs() < 2.0);
+    }
+
     /// #2796: Insert Field shows a sample QR code to paint and to Place
     /// Inside a frame; each record's code takes the sample's colour, in
     /// the frame too, and a barcode's recoloured bars keep their colour.
@@ -1864,8 +2071,9 @@ mod tests {
         let qr = app.selection[0];
         let s = app.doc().find_shape(qr).cloned().expect("sample");
         assert_eq!(s.name.as_deref(), Some("<Link>"));
-        assert!(matches!(s.kind, ShapeKind::Path { .. }), "{:?}", s.kind);
-        assert_eq!(s.fill, Fill::Solid(Color::BLACK));
+        // A QR code object whose settings Properties shows (#4628).
+        assert!(s.qr.is_some(), "{:?}", s.kind);
+        assert_eq!(s.qr.as_deref().map(|q| q.dark.clone()), Some(Fill::Solid(Color::BLACK)));
         app.run(Command::SetFill {
             shapes: vec![qr],
             fill: red.clone(),
@@ -1913,8 +2121,8 @@ mod tests {
             .iter()
             .find(|s| s.name.as_deref() == Some("<Link>"))
             .expect("the code");
-        assert!(matches!(code.kind, ShapeKind::Path { .. }));
-        assert_eq!(code.fill, red, "the sample's colour");
+        let dark = |s: &Shape| s.qr.as_deref().map(|q| q.dark.clone());
+        assert_eq!(dark(code), Some(red), "the sample's colour");
         let inside = first
             .iter()
             .find_map(|s| match &s.kind {
@@ -1923,8 +2131,7 @@ mod tests {
             })
             .expect("the frame keeps the code");
         assert_eq!(inside.name.as_deref(), Some("<Link>"));
-        assert!(matches!(inside.kind, ShapeKind::Path { .. }));
-        assert_eq!(inside.fill, blue);
+        assert_eq!(dark(inside), Some(blue));
         let (bar_shape, bar_spec) = barcodes(&doc.pages[0]).into_iter().next().expect("barcode");
         assert_eq!(bar_spec.data, "Ana");
         let ShapeKind::Group { children } = &bar_shape.kind else {

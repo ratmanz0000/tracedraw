@@ -41,9 +41,9 @@ objeto que ainda não tem sombra: escolha Plana, ou uma borda, para dar a ele
 esse tipo de sombra diretamente. As alças da sombra podem ser pegas um pouco
 fora dos quadrados.
 
-[[menu.object > menu.object.clear_effect]] remove a sombra. Para copiar a sombra
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] remove a sombra. Para copiar a sombra
 de outro objeto, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_shadow_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_shadow_from]].
 
 Selecione uma sombra separada. Arraste com [[tool.interactive_fill]] para
 aplicar um gradiente de cor ou com [[tool.transparency]] para variar a

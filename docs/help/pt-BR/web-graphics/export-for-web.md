@@ -1,6 +1,6 @@
 # Exportar para a web
 
-[[menu.file > menu.file.export_for > menu.file.export_for_web]] abre a caixa de
+[[menu.file > menu.file.export_group > menu.file.export_for > menu.file.export_for_web]] abre a caixa de
 diálogo Exportar preparada para telas: PNG a 96 dpi. Ela guarda as próprias
 configurações, separadas de [[menu.file.export]].
 [[menu.file.export_for_office]] faz o mesmo para documentos de escritório (PNG

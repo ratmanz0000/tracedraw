@@ -1,6 +1,6 @@
 # Exporting for the web
 
-[[menu.file > menu.file.export_for > menu.file.export_for_web]] opens the
+[[menu.file > menu.file.export_group > menu.file.export_for > menu.file.export_for_web]] opens the
 Export dialog box set up for screens: PNG at 96 dpi. It keeps its own
 settings, apart from [[menu.file.export]].
 [[menu.file.export_for_office]] does the same for office documents (PNG at

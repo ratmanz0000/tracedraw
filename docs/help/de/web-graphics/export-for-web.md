@@ -1,6 +1,6 @@
 # Für das Web exportieren
 
-[[menu.file > menu.file.export_for > menu.file.export_for_web]] öffnet das
+[[menu.file > menu.file.export_group > menu.file.export_for > menu.file.export_for_web]] öffnet das
 Dialogfeld Exportieren, eingerichtet für Bildschirme: PNG mit 96 dpi. Es behält
 eigene Einstellungen, getrennt von [[menu.file.export]].
 [[menu.file.export_for_office]] tut dasselbe für Office-Dokumente (PNG mit

@@ -737,19 +737,26 @@ impl App {
             if !breakable_effect_shadow(&s) {
                 continue;
             }
-            // Block shadows: the curves they draw behind the object.
+            // Block shadows: the curves they draw behind the object, cast
+            // by all it draws, a contour's steps too: the other effects stay
+            // in while they are worked out, and only the shadow's curves
+            // (first beneath it) come out (#4828).
             let mut blocks = s.clone();
             blocks.shadow = None;
             blocks
                 .effects
-                .retain(|e| matches!(e, Effect::BlockShadow { .. }));
-            if !blocks.effects.is_empty() {
-                for part in
-                    tracedraw_core::live::break_apart(&blocks, || self.engine.new_shape_id())
+                .retain(|e| !matches!(e, Effect::InnerShadow { .. }));
+            if blocks.effects.iter().any(|e| matches!(e, Effect::BlockShadow { .. })) {
+                let mut rest = blocks.clone();
+                rest.effects
+                    .retain(|e| !matches!(e, Effect::BlockShadow { .. }));
+                let beneath = |sh: &Shape| tracedraw_core::live::evaluate(sh).below.len();
+                let shadows = beneath(&blocks).saturating_sub(beneath(&rest));
+                for part in tracedraw_core::live::break_apart(&blocks, || self.engine.new_shape_id())
+                    .into_iter()
+                    .take(shadows)
                 {
-                    if part.id != id {
-                        place(part, false, &mut cmds);
-                    }
+                    place(part, false, &mut cmds);
                 }
             }
             // The inner shadow, over the object.
@@ -888,6 +895,58 @@ mod tests {
         app.apply_fill(Fill::Solid(Color::rgb8(0, 0, 255)));
         app.tool = crate::tools::Tool::DropShadow;
         (app, id)
+    }
+
+    /// Break Shadow Apart on an object with an outside contour and a
+    /// block shadow: the shadow's curves are those it draws, cast by the
+    /// contour too, not a shadow of the bare object; the contour stays a
+    /// live effect of the object (#4828).
+    #[test]
+    fn a_block_shadow_broken_apart_keeps_the_contours_shape() {
+        use tracedraw_core::geometry::Shape as _;
+        let (mut app, id) = app_with_rect();
+        let contour = Effect::Contour {
+            steps: 1,
+            offset: 5.0,
+            outside: true,
+            to_center: false,
+            both: false,
+            fill_to: Color::WHITE,
+            outline_to: None,
+            fill_end_to: None,
+            color_blend: 0,
+            corners: None,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        };
+        let block = Effect::BlockShadow {
+            offset: tracedraw_core::geometry::Vec2::new(4.0, -4.0),
+            color: Color::BLACK,
+            gap: 0.0,
+            expand: 0.0,
+        };
+        app.run(Command::SetEffects {
+            shape: id,
+            effects: vec![contour, block],
+        });
+        let drawn = app.doc().find_shape(id).expect("rect").clone();
+        let shown = tracedraw_core::live::evaluate(&drawn);
+        let shadow_box = shown.below[0].page_path().bounding_box();
+        app.select(vec![id]);
+        app.break_shadow_apart();
+        let made = app.selection.clone();
+        assert!(!made.is_empty(), "the shadow's curves come out");
+        let parts: Vec<_> = made
+            .iter()
+            .map(|m| app.doc().find_shape(*m).expect("part").page_path().bounding_box())
+            .collect();
+        let all = parts.iter().skip(1).fold(parts[0], |a, b| a.union(*b));
+        // As drawn before: around the contour (5 mm out), not the 40 x 60 box.
+        assert!((all.x0 - shadow_box.x0).abs() < 0.5 && (all.y0 - shadow_box.y0).abs() < 0.5, "{all:?} {shadow_box:?}");
+        assert!(all.width() > 49.0, "{all:?}");
+        let left = app.doc().find_shape(id).expect("rect");
+        assert!(left.effects.iter().any(|e| matches!(e, Effect::Contour { .. })));
+        assert!(!left.effects.iter().any(|e| matches!(e, Effect::BlockShadow { .. })));
     }
 
     fn shadow(app: &App, id: ShapeId) -> Option<Shadow> {

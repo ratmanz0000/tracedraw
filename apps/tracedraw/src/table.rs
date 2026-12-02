@@ -692,6 +692,14 @@ impl App {
                             self.cell_apply_style(move |s| s.underline = on.into());
                         }
                         Key::Escape => self.table_edit = None,
+                        // Convert to Curves works on the table as on any
+                        // other object, also while a cell is active
+                        // (#4689).
+                        Key::Q if ctrl && !shift => {
+                            self.table_edit = None;
+                            self.convert_to_curves();
+                            return true;
+                        }
                         _ => {}
                     }
                 }

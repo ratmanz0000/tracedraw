@@ -80,8 +80,10 @@ pub enum Tool {
     Envelope,
     Extrude,
     BlockShadow,
-    // Transparency
+    // Transparency: the gradient drag, and a click making the whole
+    // object evenly transparent (the same tool in its Uniform way).
     Transparency,
+    UniformTransparency,
     // Eyedropper group
     ColorEyedropper,
     AttributesEyedropper,
@@ -219,7 +221,7 @@ pub const GROUPS: &[ToolGroup] = &[
         hidden: false,
     },
     ToolGroup {
-        tools: &[Tool::Transparency],
+        tools: &[Tool::UniformTransparency, Tool::Transparency],
         hidden: false,
     },
     ToolGroup {
@@ -237,7 +239,7 @@ pub const GROUPS: &[ToolGroup] = &[
 ];
 
 impl Tool {
-    pub const ALL: [Tool; 70] = [
+    pub const ALL: [Tool; 71] = [
         Tool::Pick,
         Tool::FreeformPick,
         Tool::FreeTransform,
@@ -301,6 +303,7 @@ impl Tool {
         Tool::Extrude,
         Tool::BlockShadow,
         Tool::Transparency,
+        Tool::UniformTransparency,
         Tool::ColorEyedropper,
         Tool::AttributesEyedropper,
         Tool::InteractiveFill,
@@ -376,6 +379,7 @@ impl Tool {
             Tool::Extrude => "extrude",
             Tool::BlockShadow => "block_shadow",
             Tool::Transparency => "transparency",
+            Tool::UniformTransparency => "uniform_transparency",
             Tool::ColorEyedropper => "color_eyedropper",
             Tool::AttributesEyedropper => "attributes_eyedropper",
             Tool::InteractiveFill => "interactive_fill",

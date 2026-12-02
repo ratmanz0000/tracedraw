@@ -1,6 +1,6 @@
 # Convert to Curves
 
-Object > Convert to Curves (Ctrl+Q), the property bar's button and the
+Object > Convert > Convert to Curves (Ctrl+Q), the property bar's button and the
 context menu turn the selected objects into curve objects, keeping
 their fill, outline, transparency and effects. An envelope, perspective
 or distortion becomes part of the curves: the object is a curve drawn

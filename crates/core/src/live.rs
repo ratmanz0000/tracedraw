@@ -173,6 +173,11 @@ pub enum Effect {
         color: Color,
         /// Keep a gap between the object and the shadow (overprint trick).
         gap: f64,
+        /// The shadow grown this far, millimetres, all round: it shows
+        /// round the object as well as behind it (#4378); not in older
+        /// files.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        expand: f64,
     },
     /// Inner shadow: a soft shadow cast inside the object, as if the
     /// object were a hole in the page lit from the other side of
@@ -274,6 +279,25 @@ pub enum Effect {
         shift_x: f64,
         #[serde(default, skip_serializing_if = "is_zero")]
         shift_y: f64,
+        /// The mosaic's further options (#4624): random gaps, a shift in
+        /// percent, mirrored copies, scale and turn changing across the
+        /// grid, packed gaps and one fill over all the cells. Older files
+        /// have none.
+        #[serde(default, skip_serializing_if = "GridMore::is_default")]
+        more: GridMore,
+    },
+    /// Pattern Along Path, live (#4586): `pattern` (a copy of the pattern
+    /// object in the space this object lives in) laid along this
+    /// object's outline and bent with it, in place of the outline (see
+    /// [`crate::path_pattern`]). `pattern_id` names the pattern object
+    /// while the copy follows it; None, the copy is the effect's own.
+    #[serde(rename = "pathpattern")]
+    PathPattern {
+        pattern: Box<Shape>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern_id: Option<crate::ShapeId>,
+        #[serde(default)]
+        options: crate::path_pattern::PathPatternOptions,
     },
     /// Combine, live, on a group: its objects drawn as one curve, welded,
     /// cut, intersected or excluded as `mode` says, in the paint of the
@@ -407,8 +431,18 @@ pub enum Effect {
     /// each fill a point in the group's own space with its colour; the
     /// area the group's lines close around each point is drawn filled
     /// under its objects, following the lines as they change (see
-    /// [`crate::live_paint`]).
-    LivePaint { fills: Vec<(f64, f64, Color)> },
+    /// [`crate::live_paint`]). `outline`: the outline each filled area
+    /// is drawn with (the Area Fill bar's outline when the fill was
+    /// made, #4298). `edges`: each line counts as wide as it is drawn,
+    /// the areas stopping at its inner edge, so a thicker line makes
+    /// them smaller (the bar's "Up to outline edges", #4298).
+    LivePaint {
+        fills: Vec<(f64, f64, Color)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<crate::style::Stroke>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        edges: bool,
+    },
     /// Halftone: the object as drawn with its other effects (shadows,
     /// glows, overlays) turned into a screen of dots, live. Drawn by the
     /// renderer.
@@ -1942,7 +1976,16 @@ static EVALUATED: std::sync::LazyLock<std::sync::Mutex<Evaluations>> =
 /// it to draw, to measure and to pick: the evaluations of the latest
 /// shapes are kept, so the same shape is worked out once (#897).
 pub fn evaluate(shape: &Shape) -> Evaluated {
-    if !shape.effects.iter().any(|e| e.draws_from_outline() || e.costly_warp()) {
+    // A warp of a group or clip frame bends every object inside it, each
+    // path of each nested level: an envelope on a clip frame holding
+    // layers of groups was worked out again for every band of every frame
+    // (#4799). Kept too.
+    let container = matches!(shape.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. });
+    if !shape
+        .effects
+        .iter()
+        .any(|e| e.draws_from_outline() || e.costly_warp() || (container && e.warps_outline()))
+    {
         return evaluate_now(shape);
     }
     if let Some(ev) = EVALUATED.lock().ok().and_then(|mut k| k.get(shape)) {
@@ -2190,7 +2233,16 @@ fn warp_pictures(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // How many evaluations this thread worked out (not taken from those
+    // kept).
+    static WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn evaluate_now(shape: &Shape) -> Evaluated {
+    #[cfg(test)]
+    WORKED_OUT.with(|n| n.set(n.get() + 1));
     let mut main = shape.clone();
     let mut below: Vec<Shape> = Vec::new();
     let mut above: Vec<Shape> = Vec::new();
@@ -2388,11 +2440,16 @@ fn evaluate_now(shape: &Shape) -> Evaluated {
             e @ Effect::Bevel { .. } => {
                 above.extend(bevel(&main, e));
             }
-            Effect::BlockShadow { offset, color, gap } => {
+            Effect::BlockShadow {
+                offset,
+                color,
+                gap,
+                expand,
+            } => {
                 // Cast by all the object draws, and beneath all of it
                 // (#2218).
                 let cast = cast_area(&main, area_rule(shape), below.iter().chain(&above));
-                let shadow = block_shadow(&main, cast, *offset, *color, *gap);
+                let shadow = block_shadow(&main, cast, *offset, *color, *gap, *expand);
                 below.splice(0..0, shadow);
             }
             // Mirrored last, whatever its place in the list: the copies
@@ -2401,6 +2458,16 @@ fn evaluate_now(shape: &Shape) -> Evaluated {
             // Copied after the others too, so each copy carries them.
             Effect::Transform { .. } => {}
             Effect::Grid { .. } => {}
+            Effect::PathPattern {
+                pattern, options, ..
+            } => {
+                if let Some(laid) = crate::path_pattern::apply(&main, pattern, options) {
+                    if options.show_path {
+                        below.push(main.clone());
+                    }
+                    main = laid;
+                }
+            }
             Effect::ColorOverlay { color, opacity } => {
                 above.extend(overlay(&main, Fill::Solid(*color), *color, *opacity));
             }
@@ -2433,8 +2500,17 @@ fn evaluate_now(shape: &Shape) -> Evaluated {
             } => {
                 above.extend(crate::tiles::tiles_group(&main, *preset, *width, *color));
             }
-            Effect::LivePaint { fills } => {
-                below.extend(crate::live_paint::paint_shapes(&main, fills));
+            Effect::LivePaint {
+                fills,
+                outline,
+                edges,
+            } => {
+                below.extend(crate::live_paint::paint_shapes_with(
+                    &main,
+                    fills,
+                    outline.as_ref(),
+                    *edges,
+                ));
             }
             Effect::Scribble {
                 angle,
@@ -2517,7 +2593,18 @@ fn evaluate_now(shape: &Shape) -> Evaluated {
                 .chain(&above)
                 .fold(main.bounds(), |r, s| r.union(s.bounds()));
             let maps = grid_maps(effect, cell);
+            let before = below.len();
+            let original = main.clone();
             copy_under(&maps, false, &mut below, &main, &mut above);
+            if let Effect::Grid { more, .. } = effect {
+                if more.link_styles && !maps.is_empty() {
+                    let whole = below.iter().fold(main.bounds(), |r, s| r.union(s.bounds()));
+                    let own = original.bounds();
+                    let added = below.len() - before;
+                    link_grid_fills(&original, own, whole, &mut below[..added]);
+                    link_grid_fills(&original, own, whole, std::slice::from_mut(&mut main));
+                }
+            }
         }
     }
     for effect in &shape.effects {
@@ -3149,6 +3236,161 @@ fn place_copy(s: &Shape, m: Affine, scale_strokes: bool) -> Shape {
     s
 }
 
+/// How a Grid's scale or turn changes across its cells (#4624): every
+/// copy the same (`Uniform`), growing from the first row to the last,
+/// from the first column to the last, along the diagonal from the top
+/// left cell, or at random. The object's own cell never changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridRamp {
+    #[default]
+    Uniform,
+    TopToBottom,
+    LeftToRight,
+    Diagonal,
+    Random,
+}
+
+impl GridRamp {
+    pub const ALL: [GridRamp; 5] = [
+        GridRamp::Uniform,
+        GridRamp::TopToBottom,
+        GridRamp::LeftToRight,
+        GridRamp::Diagonal,
+        GridRamp::Random,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            GridRamp::Uniform => "layer_fx.ramp_uniform",
+            GridRamp::TopToBottom => "layer_fx.ramp_top_bottom",
+            GridRamp::LeftToRight => "layer_fx.ramp_left_right",
+            GridRamp::Diagonal => "layer_fx.ramp_diagonal",
+            GridRamp::Random => "layer_fx.ramp_random",
+        }
+    }
+}
+
+/// Mirror bits of [`GridMore::mirror`]: every other column turned over
+/// left to right, every other row top to bottom, every other column top
+/// to bottom, every other row left to right. The four make sixteen ways.
+pub const GRID_MIRROR_COLS_X: u8 = 1;
+pub const GRID_MIRROR_ROWS_Y: u8 = 2;
+pub const GRID_MIRROR_COLS_Y: u8 = 4;
+pub const GRID_MIRROR_ROWS_X: u8 = 8;
+
+/// A Grid effect's further options (#4624).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridMore {
+    /// Each gap between two columns, and between two rows, grows by a
+    /// random share of this many mm (the same for one `seed`).
+    pub gap_random: f64,
+    /// The shifts of every other row and column are percent of the
+    /// cell's width and height instead of mm.
+    pub shift_relative: bool,
+    /// Which copies are mirrored (the `GRID_MIRROR_*` bits).
+    pub mirror: u8,
+    /// How the copies' scale changes across the grid, up to `scale_to`
+    /// percent.
+    pub scale_mode: GridRamp,
+    pub scale_to: f64,
+    /// How the copies turn across the grid, up to `rotate_to` degrees.
+    pub rotate_mode: GridRamp,
+    pub rotate_to: f64,
+    /// The seed of the random gaps, scales and turns.
+    pub seed: u32,
+    /// Smaller copies close up to their neighbours: the columns (scale
+    /// left to right) or rows (top to bottom) take the copies' scaled
+    /// size. Not with a turn, nor with the other scale ways.
+    pub minimize_gaps: bool,
+    /// A fountain fill runs once over the whole mosaic instead of again
+    /// in every cell.
+    pub link_styles: bool,
+}
+
+impl Default for GridMore {
+    fn default() -> Self {
+        GridMore {
+            gap_random: 0.0,
+            shift_relative: false,
+            mirror: 0,
+            scale_mode: GridRamp::Uniform,
+            scale_to: 100.0,
+            rotate_mode: GridRamp::Uniform,
+            rotate_to: 0.0,
+            seed: 0,
+            minimize_gaps: false,
+            link_styles: false,
+        }
+    }
+}
+
+impl GridMore {
+    pub fn is_default(&self) -> bool {
+        *self == GridMore::default()
+    }
+}
+
+/// A number from 0 to 1 for cell (`a`, `b`), the same for one seed and
+/// salt.
+fn grid_random(seed: u32, a: u32, b: u32, salt: u32) -> f64 {
+    let mut z = (u64::from(seed) << 32 | u64::from(a) << 16 | u64::from(b))
+        ^ (u64::from(salt).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// How far along `mode` cell (`col`, `row`) of a `cols` × `rows` grid
+/// is: 0 at the start, 1 at the end.
+fn ramp_share(mode: GridRamp, col: u32, row: u32, cols: u32, rows: u32, rnd: f64) -> f64 {
+    let part = |i: u32, n: u32| if n > 1 { f64::from(i) / f64::from(n - 1) } else { 0.0 };
+    match mode {
+        GridRamp::Uniform => 1.0,
+        GridRamp::TopToBottom => part(row, rows),
+        GridRamp::LeftToRight => part(col, cols),
+        GridRamp::Diagonal => part(col + row, cols + rows - 1),
+        GridRamp::Random => rnd,
+    }
+}
+
+/// The scale (a factor) and turn (degrees) of cell (`col`, `row`) of a
+/// Grid effect; the object's own cell keeps 1 and 0.
+pub fn grid_cell_scale_turn(e: &Effect, col: u32, row: u32) -> (f64, f64) {
+    let Effect::Grid { more, .. } = e else {
+        return (1.0, 0.0);
+    };
+    if col == 0 && row == 0 {
+        return (1.0, 0.0);
+    }
+    let (cols, rows) = grid_size(e);
+    let fin = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let to = fin(more.scale_to, 100.0).clamp(1.0, 1000.0) / 100.0;
+    let rs = grid_random(more.seed, col, row, 1);
+    let scale = 1.0 + (to - 1.0) * ramp_share(more.scale_mode, col, row, cols, rows, rs);
+    let rr = grid_random(more.seed, col, row, 2);
+    let turn = fin(more.rotate_to, 0.0).clamp(-3600.0, 3600.0)
+        * ramp_share(more.rotate_mode, col, row, cols, rows, rr);
+    (scale, turn)
+}
+
+/// Whether cell (`col`, `row`) is turned over left to right and top to
+/// bottom.
+pub fn grid_cell_mirror(e: &Effect, col: u32, row: u32) -> (bool, bool) {
+    let Effect::Grid { more, .. } = e else {
+        return (false, false);
+    };
+    let m = more.mirror;
+    let odd_c = col % 2 == 1;
+    let odd_r = row % 2 == 1;
+    let fx = (m & GRID_MIRROR_COLS_X != 0 && odd_c) ^ (m & GRID_MIRROR_ROWS_X != 0 && odd_r);
+    let fy = (m & GRID_MIRROR_ROWS_Y != 0 && odd_r) ^ (m & GRID_MIRROR_COLS_Y != 0 && odd_c);
+    (fx, fy)
+}
+
 /// The most cells a Grid effect has on a side.
 pub const MAX_GRID_SIDE: u32 = 100;
 /// The most cells a Grid effect has in all.
@@ -3168,23 +3410,65 @@ pub fn grid_size(e: &Effect) -> (u32, u32) {
 
 /// Where cell (`col`, `row`) of a Grid effect is moved from the object's
 /// own place, for an object whose box is `cell` (page space, y up: rows
-/// go down).
+/// go down): the move of the cell's centre.
 pub fn grid_offset(e: &Effect, cell: Rect, col: u32, row: u32) -> Vec2 {
     let Effect::Grid {
         gap_x,
         gap_y,
         shift_x,
         shift_y,
+        more,
         ..
-    } = *e
+    } = e
     else {
         return Vec2::ZERO;
     };
     let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
-    let step_x = cell.width() + fin(gap_x);
-    let step_y = cell.height() + fin(gap_y);
-    let dx = f64::from(col) * step_x + if row % 2 == 1 { fin(shift_x) } else { 0.0 };
-    let dy = f64::from(row) * step_y + if col % 2 == 1 { fin(shift_y) } else { 0.0 };
+    let (w, h) = (cell.width(), cell.height());
+    let rnd = fin(more.gap_random).max(0.0);
+    // Smaller copies close up: a column (or row) takes the scaled size.
+    let packed = more.minimize_gaps && fin(more.rotate_to) == 0.0;
+    let col_size = |c: u32| {
+        if packed && more.scale_mode == GridRamp::LeftToRight {
+            grid_cell_scale_turn(e, c, 0).0
+        } else {
+            1.0
+        }
+    };
+    let row_size = |r: u32| {
+        if packed && more.scale_mode == GridRamp::TopToBottom {
+            grid_cell_scale_turn(e, 0, r).0
+        } else {
+            1.0
+        }
+    };
+    let col_scale = |c: u32| if c == 0 { 1.0 } else { col_size(c) };
+    let row_scale = |r: u32| if r == 0 { 1.0 } else { row_size(r) };
+    let mut dx = 0.0;
+    for k in 0..col {
+        dx += w * (col_scale(k) + col_scale(k + 1)) / 2.0 + fin(*gap_x);
+        if rnd > 0.0 {
+            dx += rnd * grid_random(more.seed, k + 1, 0, 3);
+        }
+    }
+    let mut dy = 0.0;
+    for k in 0..row {
+        dy += h * (row_scale(k) + row_scale(k + 1)) / 2.0 + fin(*gap_y);
+        if rnd > 0.0 {
+            dy += rnd * grid_random(more.seed, 0, k + 1, 4);
+        }
+    }
+    let (sx, sy) = if more.shift_relative {
+        (fin(*shift_x) / 100.0 * w, fin(*shift_y) / 100.0 * h)
+    } else {
+        (fin(*shift_x), fin(*shift_y))
+    };
+    if row % 2 == 1 {
+        dx += sx;
+    }
+    if col % 2 == 1 {
+        dy += sy;
+    }
     Vec2::new(dx, -dy)
 }
 
@@ -3206,8 +3490,9 @@ pub fn grid_cell(shape: &Shape) -> Option<Rect> {
         .then_some(r)
 }
 
-/// The page moves of a Grid effect's copies (every cell but the object's
-/// own), row by row, for an object whose box is `cell`.
+/// The page maps of a Grid effect's copies (every cell but the object's
+/// own), row by row, for an object whose box is `cell`: each cell moved,
+/// and turned, scaled and mirrored about its centre (#4624).
 pub fn grid_maps(e: &Effect, cell: Rect) -> Vec<Affine> {
     let ok = [cell.x0, cell.y0, cell.x1, cell.y1]
         .iter()
@@ -3216,16 +3501,45 @@ pub fn grid_maps(e: &Effect, cell: Rect) -> Vec<Affine> {
         return Vec::new();
     }
     let (cols, rows) = grid_size(e);
+    let c0 = cell.center().to_vec2();
     let mut out = Vec::with_capacity((cols * rows) as usize);
     for r in 0..rows {
         for c in 0..cols {
             if r == 0 && c == 0 {
                 continue;
             }
-            out.push(Affine::translate(grid_offset(e, cell, c, r)));
+            let (scale, turn) = grid_cell_scale_turn(e, c, r);
+            let (fx, fy) = grid_cell_mirror(e, c, r);
+            let mirror = Affine::scale_non_uniform(
+                if fx { -1.0 } else { 1.0 },
+                if fy { -1.0 } else { 1.0 },
+            );
+            let local = Affine::rotate(turn.to_radians()) * Affine::scale(scale) * mirror;
+            let m = Affine::translate(c0 + grid_offset(e, cell, c, r))
+                * local
+                * Affine::translate(-c0);
+            out.push(m);
         }
     }
     out
+}
+
+/// Linked styles (#4624): the fountain fill of `original` (whose page
+/// box is `own`) laid once over `whole`, the mosaic's box, and each
+/// shape of `copies` given the part of it under it.
+fn link_grid_fills(original: &Shape, own: Rect, whole: Rect, copies: &mut [Shape]) {
+    if !matches!(original.fill, Fill::Fountain(_)) || own == whole {
+        return;
+    }
+    for s in copies.iter_mut() {
+        if !matches!(s.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. })
+            && matches!(s.fill, Fill::Fountain(_))
+        {
+            let mut f = original.fill.clone();
+            f.keep_in_place(whole, s.bounds());
+            s.fill = f;
+        }
+    }
 }
 
 fn is_false(v: &bool) -> bool {
@@ -4527,10 +4841,23 @@ fn block_shadow(
     offset: Vec2,
     color: Color,
     gap: f64,
+    expand: f64,
 ) -> Vec<Shape> {
     let mut solid = crate::shaping::sweep(&front, offset, rule);
     if solid.elements().is_empty() {
         return Vec::new();
+    }
+    // Expanded: the whole block grown round, rounded at its corners.
+    if expand.is_finite() && expand > 1e-6 {
+        let grown = crate::shaping::offset_filled(
+            &solid,
+            expand.min(500.0),
+            crate::shaping::Join::Round,
+            crate::shaping::FillRule::NonZero,
+        );
+        if !grown.elements().is_empty() {
+            solid = grown;
+        }
     }
     if gap > 0.0 {
         let grown = crate::shaping::offset_filled(&front, gap, crate::shaping::Join::Round, rule);
@@ -5109,6 +5436,7 @@ mod tests {
             gap_y: -1.0,
             shift_x: 4.0,
             shift_y: 0.0,
+            more: GridMore::default(),
         }];
         let ev = evaluate(&s);
         assert_eq!(ev.below.len(), 5);
@@ -5141,9 +5469,132 @@ mod tests {
             gap_y: 0.0,
             shift_x: 0.0,
             shift_y: 0.0,
+            more: GridMore::default(),
         };
         let (c, r) = grid_size(&big);
         assert!(c * r <= MAX_GRID_CELLS && c == MAX_GRID_SIDE);
+    }
+
+    /// The mosaic's options (#4624): mirrored copies, scale and turn
+    /// changing across the grid, packed gaps, random gaps from a seed, a
+    /// shift in percent and one fountain fill over the whole mosaic.
+    #[test]
+    fn grid_mosaic_options_mirror_scale_turn_and_link() {
+        let base = |more: GridMore| {
+            let mut s = Shape::new(
+                crate::ShapeId(1),
+                ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            s.effects = vec![Effect::Grid {
+                columns: 3,
+                rows: 2,
+                gap_x: 0.0,
+                gap_y: 0.0,
+                shift_x: 0.0,
+                shift_y: 0.0,
+                more,
+            }];
+            s
+        };
+        let e = |s: &Shape| s.effects[0].clone();
+        // Every other column turned over left to right.
+        let s = base(GridMore {
+            mirror: GRID_MIRROR_COLS_X,
+            ..Default::default()
+        });
+        assert_eq!(grid_cell_mirror(&e(&s), 1, 0), (true, false));
+        assert_eq!(grid_cell_mirror(&e(&s), 2, 0), (false, false));
+        let maps = grid_maps(&e(&s), Rect::new(0.0, 0.0, 10.0, 10.0));
+        assert!(maps[0].determinant() < 0.0, "mirrored");
+        // Scale left to right up to 50 %: the last column half size, the
+        // first unchanged; packed gaps close up to the smaller copies.
+        let more = GridMore {
+            scale_mode: GridRamp::LeftToRight,
+            scale_to: 50.0,
+            ..Default::default()
+        };
+        let s = base(more);
+        assert!((grid_cell_scale_turn(&e(&s), 2, 0).0 - 0.5).abs() < 1e-9);
+        assert!((grid_cell_scale_turn(&e(&s), 1, 0).0 - 0.75).abs() < 1e-9);
+        let ev = evaluate(&s);
+        assert_eq!(ev.below.len(), 5);
+        let narrowest = ev.below.iter().map(|c| c.bounds().width()).fold(f64::MAX, f64::min);
+        assert!((narrowest - 5.0).abs() < 1e-9, "{narrowest}");
+        let loose = grid_offset(&e(&s), Rect::new(0.0, 0.0, 10.0, 10.0), 2, 0).x;
+        let packed = base(GridMore {
+            minimize_gaps: true,
+            ..more
+        });
+        let tight = grid_offset(&e(&packed), Rect::new(0.0, 0.0, 10.0, 10.0), 2, 0).x;
+        assert!((loose - 20.0).abs() < 1e-9);
+        // 5 + 7.5 + 7.5/2 + 5/2 ... centre to centre: (10+7.5)/2 + (7.5+5)/2.
+        assert!((tight - 15.0).abs() < 1e-9, "{tight}");
+        // A turn growing along the diagonal: the far corner turned fully.
+        let s = base(GridMore {
+            rotate_mode: GridRamp::Diagonal,
+            rotate_to: 90.0,
+            ..Default::default()
+        });
+        assert!((grid_cell_scale_turn(&e(&s), 2, 1).1 - 90.0).abs() < 1e-9);
+        assert_eq!(grid_cell_scale_turn(&e(&s), 0, 0), (1.0, 0.0));
+        // Random gaps: the same for one seed, another for the next.
+        let r = |seed| {
+            let s = base(GridMore {
+                gap_random: 5.0,
+                seed,
+                ..Default::default()
+            });
+            grid_offset(&e(&s), Rect::new(0.0, 0.0, 10.0, 10.0), 2, 1)
+        };
+        assert_eq!(r(3), r(3));
+        assert_ne!(r(3), r(4));
+        assert!(r(3).x >= 20.0 && r(3).x <= 30.0);
+        // A shift of 50 % moves the second row half a cell.
+        let mut s = base(GridMore {
+            shift_relative: true,
+            ..Default::default()
+        });
+        if let Effect::Grid { shift_x, .. } = &mut s.effects[0] {
+            *shift_x = 50.0;
+        }
+        assert!((grid_offset(&e(&s), Rect::new(0.0, 0.0, 10.0, 10.0), 0, 1).x - 5.0).abs() < 1e-9);
+        // Linked styles: the fill differs from cell to cell (one fill
+        // over the whole), unlinked every cell has the same.
+        let fills = |link: bool| {
+            let mut s = base(GridMore {
+                link_styles: link,
+                ..Default::default()
+            });
+            s.fill = Fill::Fountain(crate::style::Fountain::two(
+                crate::style::FountainKind::Linear,
+                Color::BLACK,
+                Color::WHITE,
+                0.0,
+            ));
+            let ev = evaluate(&s);
+            let mut f: Vec<Fill> = ev.below.iter().map(|c| c.fill.clone()).collect();
+            f.push(ev.main.fill.clone());
+            f
+        };
+        let same = fills(false);
+        assert!(same.windows(2).all(|w| w[0] == w[1]));
+        let linked = fills(true);
+        assert!(linked.windows(2).any(|w| w[0] != w[1]));
+        // Read back from JSON; the old form (no options) still reads.
+        let s = base(GridMore {
+            mirror: 5,
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&s.effects).expect("json");
+        let back: Vec<Effect> = serde_json::from_str(&json).expect("read");
+        assert_eq!(back, s.effects);
+        let old = r#"[{"effect":"grid","columns":2,"rows":2}]"#;
+        let back: Vec<Effect> = serde_json::from_str(old).expect("old");
+        assert!(matches!(&back[0], Effect::Grid { more, .. } if more.is_default()));
     }
 
     /// Transform: copies under the object, each the one before it scaled
@@ -6018,6 +6469,7 @@ mod tests {
             offset: Vec2::new(4.0, -4.0),
             color: Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         };
         let square = |id: u64, x: f64| {
             let mut s = Shape::new(
@@ -6084,6 +6536,41 @@ mod tests {
         assert!((cast.area().abs() - 1040.0).abs() < 1e-3, "{}", cast.area());
     }
 
+    /// #4378: Expand grows the block shadow all round, so it shows round
+    /// the object too; old files without it read as 0.
+    #[test]
+    fn block_shadow_expands_all_round() {
+        let mut s = rect_shape();
+        s.effects.push(Effect::BlockShadow {
+            offset: Vec2::new(5.0, -5.0),
+            color: Color::BLACK,
+            gap: 0.0,
+            expand: 2.0,
+        });
+        let ev = evaluate(&s);
+        assert_eq!(ev.below.len(), 1);
+        let b = ev.below[0].bounds();
+        assert!(
+            (b.x0 + 2.0).abs() < 0.05 && (b.x1 - 27.0).abs() < 0.05,
+            "{b:?}"
+        );
+        assert!(
+            (b.y0 + 7.0).abs() < 0.05 && (b.y1 - 22.0).abs() < 0.05,
+            "{b:?}"
+        );
+        // Written without it when 0, and read back as 0 when missing.
+        let plain = Effect::BlockShadow {
+            offset: Vec2::new(1.0, 1.0),
+            color: Color::BLACK,
+            gap: 0.0,
+            expand: 0.0,
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("expand"), "{json}");
+        let old: Effect = serde_json::from_str(&json).unwrap();
+        assert!(matches!(old, Effect::BlockShadow { expand, .. } if expand == 0.0));
+    }
+
     #[test]
     fn block_shadow_keeps_corners_sharp() {
         let mut s = rect_shape();
@@ -6091,6 +6578,7 @@ mod tests {
             offset: Vec2::new(5.0, -5.0),
             color: Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         });
         let ev = evaluate(&s);
         assert_eq!(ev.below.len(), 1);
@@ -6136,6 +6624,7 @@ mod tests {
             offset,
             color: Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         });
         let ev = evaluate(&s);
         assert_eq!(ev.below.len(), 1);
@@ -6263,6 +6752,7 @@ mod tests {
             offset: Vec2::new(1.0, 0.0),
             color: Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         }];
         let shadow = evaluate(&s).below[0].page_path();
         assert_eq!(parts(&shadow), 1);
@@ -6427,6 +6917,48 @@ mod tests {
             evaluate(&s);
         }
         assert_eq!(evaluate(&first).below[0].bounds(), made.below[0].bounds());
+    }
+
+    /// #4799: an envelope on a clip frame holding nested groups is worked
+    /// out once and then taken from those kept, as the bands and frames
+    /// of a render ask for it again; a changed clip frame is worked out
+    /// anew.
+    #[test]
+    fn an_envelope_on_a_clip_frame_is_worked_out_once() {
+        let nested = |id: u64| {
+            let mut inner = rect_shape();
+            inner.id = crate::ShapeId(id);
+            let mut g = Shape::new(
+                crate::ShapeId(id + 1),
+                ShapeKind::Group {
+                    children: vec![inner],
+                },
+            );
+            g = Shape::new(crate::ShapeId(id + 2), ShapeKind::Group { children: vec![g] });
+            g
+        };
+        let mut frame = rect_shape();
+        frame.id = crate::ShapeId(48_000);
+        let mut clip = Shape::new(
+            crate::ShapeId(48_010),
+            ShapeKind::ClipFrame {
+                frame: Box::new(frame),
+                contents: vec![nested(48_020), nested(48_030)],
+            },
+        );
+        let mut env = crate::envelope::Frame::around(Rect::new(0.0, 0.0, 20.0, 20.0));
+        env.move_node(1, Vec2::new(0.0, 6.0), crate::envelope::Mode::default());
+        clip.effects
+            .push(Effect::from_envelope(&env, false, crate::envelope::Mapping::default()));
+        WORKED_OUT.with(|n| n.set(0));
+        let first = evaluate(&clip);
+        let again = evaluate(&clip);
+        assert_eq!(WORKED_OUT.with(|n| n.get()), 1, "taken from those kept");
+        assert_eq!(first.main.bounds(), again.main.bounds());
+        let mut moved = clip.clone();
+        moved.transform = Affine::translate((5.0, 0.0));
+        evaluate(&moved);
+        assert_eq!(WORKED_OUT.with(|n| n.get()), 2, "a changed one anew");
     }
 
     /// #4193: hundreds of objects keep their evaluations; past the limit
@@ -7232,6 +7764,7 @@ mod tests {
             offset: Vec2::new(2.0, -2.0),
             color: Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         }
     }
 

@@ -22,10 +22,9 @@ doctest = false
 winresource = "0.1"
 
 [features]
-default = []
+default = ["gpu"]
 # The window on wgpu (Direct3D 12, Vulkan, Metal) and GPU shadow blur.
-# Desktop default is OpenGL (glow): the page is CPU tiny-skia, the past
-# frame is a GPU quad. Android always draws with wgpu (the activity).
+# Desktop includes both OpenGL and wgpu. Android always draws with wgpu.
 gpu = ["eframe/wgpu"]
 
 [dependencies]
@@ -95,9 +94,7 @@ rfd.workspace = true
 libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# The window drawn with OpenGL (glow). wgpu is the optional `gpu`
-# feature: the graphics card chosen in Options, or its software adapter
-# (#445, #439), and GPU shadow blur.
+# The window can use OpenGL or the wgpu adapter chosen in Options (#445, #439).
 pollster = "0.4"
 # AI Drawing: HTTPS requests to the AI service the user sets up.
 ureq = { version = "3", features = ["platform-verifier"] }
@@ -131,7 +128,6 @@ wl-clipboard-rs = "0.9"
 # the one winit was built with, and jni the one android-activity uses.
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { workspace = true, features = ["wgpu", "android-native-activity"] }
-pollster = "0.4"
 android-activity = { version = "=0.6.1", features = ["native-activity"] }
 android_logger = "=0.15.1"
 jni = "=0.22.4"
@@ -143,10 +139,13 @@ winit = { version = "0.30", default-features = false }
 # system drag sends no pointer moves (#1142).
 [target.'cfg(windows)'.dependencies]
 # The spell checker of Windows (COM, #1405).
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_UI_Shell", "Win32_System_SystemInformation"] }
 # The window's message hook: characters input methods send that the
 # windowing layer drops (#1151). The same winit eframe uses.
 winit = { version = "0.30", default-features = false }
+# TraceDraw's window as the parent of a docked external panel
+# (external_panel.rs). The same raw-window-handle eframe uses.
+raw-window-handle = "0.6"
 
 # `--x11`: the window opened through X11 on a Wayland desktop (#850). The
 # same winit eframe uses.

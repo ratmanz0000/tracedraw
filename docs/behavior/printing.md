@@ -162,7 +162,7 @@ has one.
 - Color: Composite, with Grayscale under it, or Separations (one grey
   page per ink and sheet: C, M, Y, K, then the spot inks; black = full
   ink). Grayscale (#1657) prints every colour of the sheets as its grey,
-  its luminance `0.299 R + 0.587 G + 0.114 B` as Bitmaps > Mode >
+  its luminance `0.299 R + 0.587 G + 0.114 B` as Bitmaps > Color Mode >
   Grayscale gives it: fills, outlines, text, gradients, meshes, patterns,
   live effects, shadows, lens colours and the marks (registration colour
   stays), and every picture as its grey pixels (a CMYK picture's own
@@ -219,7 +219,7 @@ has one.
   its ink channels (a CMYK image of a `.cdr` file) prints each ink as it
   holds it, so cyan ink alone prints on the cyan plate alone and black
   ink alone on the black plate; any other picture (RGB, greyscale, or
-  made CMYK by Convert Colors or Image > Mode, whose pixels changed) has
+  made CMYK by Convert Colors or Image > Color Mode, whose pixels changed) has
   its pixels converted to CMYK with the drawing's colour management, the
   conversion vector colours take: RGB red prints magenta and yellow, a
   grey picture black ink alone (while neutral greys go to black). A spot
@@ -507,6 +507,26 @@ same function (`export::print_sheets`).
     51 and 76 on the first sheet, 25, 50, 75 and 100 on the last; 10
     pages 4 up: 1 4 7 10, 2 5 8 and 3 6 9 over three sheets, the last
     cell of the last two empty.
+- Repeat the pages to fill the sheet (several pages per sheet, #4806,
+  `imposition::Options::repeat_sequence`,
+  `imposition::tests::a_page_sequence_repeats_until_the_sheet_is_full`):
+  the places run on past the last page and take the pages again from the
+  first, in the chosen page order, until every place of every sheet is
+  taken (three labels 2 x 3: 1 2 3 1 2 3). The sheets stay as many as
+  the pages need (ceil(T / N)); each copy is a page of its own with its
+  own crop marks and gaps.
+- Pages per sheet (#4735, `imposition::grid_for_count`,
+  `imposition::most_that_fit`,
+  `imposition::tests::up_to_108_pages_go_on_a_sheet_in_the_grid_that_fits_best`):
+  the menu beside the grid offers 2, 4, 8, 16, 32, 64 and 108 up. Each
+  sets the columns and rows whose product is that count and that print
+  the pages largest on the chosen sheet, min(sheet width / grid width,
+  sheet height / grid height), the gap counted (108 A7 pages on A0:
+  12 x 9); on a sheet fitted to the pages, the squarest grid. Most that
+  fit sets the most pages that fit at their own size: floor((room +
+  gap) / (page + 2 bleed + gap)) each way, the room being the sheet less
+  its margins and the marks' margin, and turns on Keep page size (A8 on
+  A0: 16 x 16). The grid goes up to 32 x 32.
 - Layout presets (#1796): the Preset row at the top of the layout fields
   (Print dialog's Layout tab and Print Preview) lists the layouts saved
   under a name; choosing one sets the imposition, columns and rows, page

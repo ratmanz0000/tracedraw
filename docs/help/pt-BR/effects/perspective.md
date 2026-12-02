@@ -12,7 +12,7 @@ em uma grade de perspectiva.
    incliná-lo.
 
 Para copiar a perspectiva de outro objeto, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_perspective_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_perspective_from]].
 
 ## Desenhar em perspectiva {#draw}
 

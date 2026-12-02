@@ -2,9 +2,9 @@
 //! (an equation editor, a chart maker, any program that copies or saves
 //! pictures), each opened from the menu with one click. What the program
 //! makes comes in through the clipboard (Paste Object, Paste Special) or
-//! a saved file (From File), as any picture or drawing does. Embedding a
-//! live object of another program is not offered: the drawing keeps what
-//! was pasted. With Insert What It Saves on (#3391, off by default) the
+//! a saved file (From File), as any picture or drawing does. A live
+//! object of another program is not drawn: the drawing keeps what was
+//! pasted, or keeps the file itself with Embed File (`embed_file`). With Insert What It Saves on (#3391, off by default) the
 //! program gets a blank picture to work on, and what it saves there comes
 //! in by itself. See docs/behavior/insert-object.md.
 

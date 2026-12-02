@@ -94,7 +94,7 @@ band's height:
 
 ## Baseline grid
 
-- Text > Align to Baseline Grid sets the selected frames' grid pitch to
+- Text > Baseline > Align to Baseline Grid sets the selected frames' grid pitch to
   the document's baseline grid spacing (and off again).
 - A frame that is not turned or slanted puts its baselines on the page's
   baseline grid: the lines `page height - start from top - k * pitch`

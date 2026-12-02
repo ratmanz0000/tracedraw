@@ -8,6 +8,7 @@
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::ui::dialogs::window;
+use crate::ui::tips::RichTip;
 use egui::{Color32, Context, RichText, Sense, Stroke, Vec2};
 use tracedraw_core::{Color, Command};
 
@@ -18,6 +19,9 @@ pub struct ReplaceColorState {
     pub find: Option<Color>,
     /// The colour put in its place.
     pub with: Color,
+    /// Only in the selected objects (inside their groups too), not in the
+    /// whole drawing (#4704).
+    pub selection_only: bool,
 }
 
 impl ReplaceColorState {
@@ -39,6 +43,7 @@ impl ReplaceColorState {
                 y: 0.0,
                 k: 1.0,
             }),
+            selection_only: false,
         }
     }
 }
@@ -55,23 +60,30 @@ impl App {
     /// Every use of `find` in the drawing changed to `with`, one undo
     /// step; the status line says how many changed. False when none did.
     pub fn replace_color(&mut self, find: Color, with: Color) -> bool {
+        self.replace_color_in(find, with, Vec::new())
+    }
+
+    /// [`App::replace_color`] in `shapes` only (any depth inside them);
+    /// empty: the whole drawing.
+    pub fn replace_color_in(&mut self, find: Color, with: Color, shapes: Vec<tracedraw_core::ShapeId>) -> bool {
         if find == with || !self.has_document() {
             return false;
         }
         let pairs = vec![(find, with)];
         // How many uses change, on a copy (the drawing's data is shared).
         let mut copy = self.doc().clone();
-        let n = tracedraw_core::color_convert::replace_colors(&mut copy, &pairs);
+        let n = if shapes.is_empty() {
+            tracedraw_core::color_convert::replace_colors(&mut copy, &pairs)
+        } else {
+            tracedraw_core::color_convert::replace_colors_in(&mut copy, &shapes, &pairs)
+        };
         if n == 0 {
             self.status = tr("replace_color.none");
             return false;
         }
         if let Err(e) = self
             .engine
-            .run_batch("Replace Color", &[Command::ReplaceColors {
-                pairs,
-                shapes: Vec::new(),
-            }])
+            .run_batch("Replace Color", &[Command::ReplaceColors { pairs, shapes }])
         {
             self.status = e.to_string();
             return false;
@@ -132,6 +144,12 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut ReplaceColorState, close: &
         });
         ui.label(RichText::new(crate::ui::palette::swatch_tip("", st.with)).weak());
         ui.add_space(4.0);
+        let any = !app.selection.is_empty();
+        if !any {
+            st.selection_only = false;
+        }
+        ui.add_enabled(any, egui::Checkbox::new(&mut st.selection_only, tr("replace_color.selection_only")))
+            .rich_tip(crate::ui::tips::keyed("replace_color.selection_only"));
         ui.label(RichText::new(tr("replace_color.note")).weak());
         let (o, h) = crate::ui::dialogs::help_ok_cancel(ui, close);
         ok = o;
@@ -139,7 +157,8 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut ReplaceColorState, close: &
     });
     if ok {
         if let Some(find) = st.find {
-            app.replace_color(find, st.with);
+            let shapes = if st.selection_only { app.selection.clone() } else { Vec::new() };
+            app.replace_color_in(find, st.with, shapes);
         }
     }
     if help {

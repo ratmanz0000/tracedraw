@@ -25,8 +25,6 @@ sinistra.
   [[options.node_tracking]] (disattivato: se attivo, lo strumento
   [[tool.pick]] può trascinare i nodi di una curva selezionata).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (in partenza) o
-  [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (in partenza),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] o

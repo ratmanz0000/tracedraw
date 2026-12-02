@@ -3416,6 +3416,11 @@ pub fn nonzero_as_even_odd(path: &BezPath) -> BezPath {
     }
     let boxes: Vec<kurbo::Rect> = subs.iter().map(|s| s.bounding_box()).collect();
     let turns: Vec<bool> = subs.iter().map(|s| s.area() > 0.0).collect();
+    // A contour that crosses itself (the bold or slanted instances of a
+    // variable font, whose glyphs are drawn with overlapping parts) covers
+    // its overlap twice: kept as it is, the even-odd rule would leave a
+    // hole there (#4543).
+    let crossing: Vec<bool> = subs.iter().map(crosses_itself).collect();
     // Union-find over contours whose boxes overlap.
     let mut parent: Vec<usize> = (0..subs.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -3458,7 +3463,7 @@ pub fn nonzero_as_even_odd(path: &BezPath) -> BezPath {
                 piece.push(*el);
             }
         }
-        let piece = if same_turn[r] {
+        let piece = if same_turn[r] || members.iter().any(|&i| crossing[i]) {
             simplify(&piece)
         } else {
             piece
@@ -3468,6 +3473,57 @@ pub fn nonzero_as_even_odd(path: &BezPath) -> BezPath {
         }
     }
     out
+}
+
+/// Whether a contour crosses itself: two of its segments (as straight
+/// pieces) cross, not only touch. A long contour is not checked piece by
+/// piece; it counts as crossing, so it is cleaned up anyway.
+fn crosses_itself(contour: &BezPath) -> bool {
+    use kurbo::Shape as _;
+    let bounds = contour.bounding_box();
+    let scale = bounds.width().max(bounds.height());
+    if !(scale.is_finite() && scale > 0.0) {
+        return false;
+    }
+    let mut pts: Vec<Point> = Vec::new();
+    crate::geometry::flatten(contour, scale * 1e-3, &mut |e| match e {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => pts.push(p),
+        _ => {}
+    });
+    if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+        if (first - last).hypot() > 1e-12 {
+            pts.push(first);
+        }
+    }
+    pts.dedup_by(|a, b| (*a - *b).hypot() < 1e-12);
+    let n = pts.len().saturating_sub(1);
+    if n > 3000 {
+        return true;
+    }
+    let cross = |o: Point, a: Point, b: Point| (a - o).cross(b - o);
+    let boxes: Vec<kurbo::Rect> = (0..n)
+        .map(|i| kurbo::Rect::from_points(pts[i], pts[i + 1]))
+        .collect();
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[i + 1]);
+        for j in i + 2..n {
+            // The last segment meets the first at the start.
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (bi, bj) = (boxes[i], boxes[j]);
+            if bi.x1 < bj.x0 || bj.x1 < bi.x0 || bi.y1 < bj.y0 || bj.y1 < bi.y0 {
+                continue;
+            }
+            let (c, d) = (pts[j], pts[j + 1]);
+            let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+            let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+            if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The subpaths of a curve put together as islands: each closed part
@@ -3959,6 +4015,40 @@ mod tests {
         assert!(even_odd_inside(&q, 2.0, 2.0));
         assert!(even_odd_inside(&q, 13.0, 13.0));
         assert!(!even_odd_inside(&q, 13.0, 2.0));
+    }
+
+    #[test]
+    /// A glyph drawn as one contour that runs over itself (a bold instance
+    /// of a variable font), with a counter inside, stays filled where it
+    /// runs over itself once the text is curves; the counter stays a hole
+    /// (#4543).
+    fn a_contour_over_itself_stays_filled_as_curves() {
+        use super::nonzero_as_even_odd;
+        let mut p = crate::geometry::BezPath::new();
+        // A bar, then a hook that comes back across it, turning the same way.
+        p.move_to((0.0, 0.0));
+        p.line_to((10.0, 0.0));
+        p.line_to((10.0, 6.0));
+        p.line_to((3.0, 6.0));
+        p.line_to((3.0, 3.0));
+        p.line_to((7.0, 3.0));
+        p.line_to((7.0, 10.0));
+        p.line_to((0.0, 10.0));
+        p.close_path();
+        // A counter apart from the overlap.
+        p.move_to((1.0, 7.0));
+        p.line_to((1.0, 9.0));
+        p.line_to((2.0, 9.0));
+        p.line_to((2.0, 7.0));
+        p.close_path();
+        use kurbo::Shape as _;
+        assert_eq!(p.winding(crate::geometry::Point::new(5.0, 4.5)).abs(), 2);
+        assert!(!even_odd_inside(&p, 5.0, 4.5), "the hole the report shows");
+        let q = nonzero_as_even_odd(&p);
+        assert!(even_odd_inside(&q, 5.0, 4.5));
+        assert!(even_odd_inside(&q, 8.0, 2.0));
+        assert!(even_odd_inside(&q, 5.0, 8.0));
+        assert!(!even_odd_inside(&q, 1.5, 8.0), "the counter");
     }
 
     #[test]

@@ -1,5 +1,14 @@
 # Options dialogs
 
+A search field sits above the page list. Text typed in it replaces the
+list with every setting, of every tab and page, whose name has that text
+(the same list the command search uses, `settings_index`); a click on one
+opens its page with the setting framed for a moment and empties the
+field. With nothing found the list says so. The mouse wheel's action
+(Zoom or Scroll) is set in one place, Tools > Zoom/Pan, with the options
+that depend on it; it used to be on the Display page as well (#4565,
+`ui::options::tests::the_search_lists_settings_of_every_page`).
+
 Tools > Options is a submenu: TraceDraw
 (Ctrl+J), Customization, Tools, Global, Workspaces and AI each open the
 Options window on their pages, and Document Setup (greyed with no
@@ -51,7 +60,7 @@ was changed on every tab (#633).
 | Page | Settings (defaults) |
 |---|---|
 | General | On start-up: Welcome Screen, Start a new document, Open last edited document; Show New Document dialog box (on); Show the splash screen at start-up (on); Use hardware acceleration and the graphics card (from the next start); Undo levels, Regular (150). The splash, hardware acceleration and Global > General's AI agents section are shown on the desktop only: on Android and in the browser they do nothing and are hidden (`ui::options::DesktopOnly`, #1415) |
-| Display | Proof colors; Show tooltips (on); Hide bounding box for curve tools (off); Enable node tracking (off, see `pick-tool.md`); Show objects while transforming (off, see `pick-tool.md`, #3569); Full-screen preview: Show page border (on); Default action for mouse wheel: Zoom or Scroll; View when a drawing opens (below); Ruler calibration (below); Screen margins (Android only, see `android.md`, #1917) |
+| Display | Proof colors; Show tooltips (on); Hide bounding box for curve tools (off); Enable node tracking (off, see `pick-tool.md`); Show objects while transforming (off, see `pick-tool.md`, #3569); Full-screen preview: Show page border (on); View when a drawing opens (below); Ruler calibration (below); Screen margins (Android only, see `android.md`, #1917) |
 | Edit | Constrain angle (15 degrees: Ctrl while rotating); Drawing precision (3 decimal places: at most that many in the property bars' length fields, at least one, trailing zeros dropped; that many in the status bar) |
 | Nodes and Handles | Node size Small, Medium, Large (7, 9, 11 px); Handle size Small, Medium, Large (6, 8, 10 px, Large by default; the Pick tool's selection handles, #1285, see `pick-tool.md`, and the Shape tool's control handle heads: Small 60 %, Medium 80 %, Large their full length, #3003); node shape per type (cusp square, smooth circle, symmetrical diamond); Show curve direction (the first node of each part and the last of an open part are triangles turned along the curve, #3038); main colour (selected nodes and handles, blue) and secondary colour (red); Show unselected nodes with fill (on, Ctrl+Shift+G); Pick distance (6 px, nodes and handles) and, on the same row, Object click distance (3 px by default, 0 to 20): how far from an object's outline a click still picks it with the Pick tool and the other tools that pick objects by a click (`App::object_pick_tol`, `pick_drag_tests::the_object_click_distance_is_a_setting`, #1679); control handle arrow heads are as long as the node size (#1643) |
 | clip frame | Auto-center new content: when it lies completely outside the frame (default), always, never; Show lines in empty clip frame frames (on, on screen) |
@@ -174,7 +183,7 @@ rest starts as always: one copy, all pages, 100 %, as in the document.
 
 ### File Formats
 
-What File > Export (Ctrl+E) starts with (`formats`): the format (SVG),
+What File > Export > Export (Ctrl+E) starts with (`formats`): the format (SVG),
 the resolution of bitmap formats (300 dpi, 1 to 2400), the JPEG and
 WebP quality (90, 1 to 100), Transparent background (on), the PDF
 standard (PDF 1.4), the PDF/X output condition (empty: the
@@ -196,7 +205,7 @@ their own presets and never change these
 Export without showing the options (use the last ones)
 (`skip_export_dialog`, off): the Export dialog's "Do not show this
 dialog again", kept here so it can be found and turned off once the
-dialog no longer shows; on, File > Export writes the file right after
+dialog no longer shows; on, File > Export > Export writes the file right after
 the Save dialog with the last options (see `export.md`, "Skipping the
 options"). Until 0.42.1 the dialog's check box was this setting itself,
 so a tick that was then cancelled stayed, and this page did not show it:
@@ -230,7 +239,7 @@ once the last is in, everything the files brought is selected together
 Link imported pictures to their files (`import_link_pictures`, on): a
 picture File > Import brings in remembers its file, so Image > Update
 from Link reads it again and a change to the file is read again by
-itself. Off, the picture is embedded only, as after Image > Break Link,
+itself. Off, the picture is embedded only, as after Image > Embed Linked Image,
 and those two items stay pale for it. The drawing keeps the whole
 picture either way, so it shows and prints at its full resolution with
 no low resolution preview. The choice sits here because the Import

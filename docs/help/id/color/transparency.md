@@ -34,6 +34,6 @@ gradien, atau mengikuti pola atau tekstur.
 Untuk menghapusnya, klik [[toolbar.clear_transparency]] di ujung bilah properti (atau pilih [[transparency.none]] sebagai jenisnya).
 
 Untuk menyalin transparansi objek lain, gunakan
-[[menu.object > menu.object.copy_effect > menu.object.copy_transparency_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_transparency_from]].
 Untuk area tembus pandang yang ditentukan oleh kecerahan objek, lihat
 [Masker opasitas](../objects/clip-frames.md#opacity-mask).

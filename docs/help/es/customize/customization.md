@@ -71,7 +71,7 @@ desde ahí de vuelta a la barra un botón que haya quitado.
 [[bars.palette]], y las barras de herramientas [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] y [[menu.window.toolbar_transform]].
 [[options.reset]] vuelve a colocar las barras. En [[options.other]]:
-[[bars.lock]] y [[options.show_outline_flyout]].
+[[bars.lock]], [[bars.property_wrap]], [[bars.property_icons]] y [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

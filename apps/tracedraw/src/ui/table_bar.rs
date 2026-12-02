@@ -22,7 +22,7 @@ fn dim(ui: &mut Ui, key: &str) {
 
 fn vsep(ui: &mut Ui) {
     ui.add_space(4.0);
-    ui.separator();
+    crate::ui::overflow::bar_separator(ui, 6.0);
     ui.add_space(4.0);
 }
 
@@ -60,6 +60,17 @@ pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
         ui.imenu_button("table.options", |ui| table_options(app, ui))
             .response
             .rich_tip(crate::ui::tips::keyed("table.options"));
+        // Ready styles for the whole table (#4691).
+        ui.imenu_button("table.templates", |ui| {
+            for tpl in crate::table_templates::TEMPLATES {
+                if ui.button(tr(tpl.key)).clicked() {
+                    app.table_apply_template(tpl);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .rich_tip(tr("table.templates_tip"));
         // The cells in the spreadsheet program (#4145).
         if !crate::files::WEB
             && ui
@@ -330,6 +341,130 @@ fn table_options(app: &mut App, ui: &mut Ui) {
         if changed {
             app.table_set_spacing(Some(sp));
         }
+    }
+    // Rounded corners (#4688): the outer corners, the top two or the
+    // bottom two, or every cell, apart or touching.
+    ui.separator();
+    ui.label(egui::RichText::new(tr("table.rounded")).strong());
+    let current = RoundChoice::of(&t);
+    let mut radius = t.rounding.map(|r| r.radius).unwrap_or(3.0);
+    egui::Grid::new("table_rounding")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label(tr("table.round_which"));
+            crate::ui::keynav::ComboBox::from_id_salt("table_round_which")
+                .width(170.0)
+                .selected_text(tr(current.key()))
+                .show_ui(ui, |ui| {
+                    for c in RoundChoice::ALL {
+                        if ui.selectable_label(c == current, tr(c.key())).clicked() {
+                            app.table_set_rounding(c, radius);
+                        }
+                    }
+                });
+            ui.end_row();
+            if current != RoundChoice::None {
+                ui.label(tr("table.round_radius"));
+                if let Some(x) = length(ui, app, radius, 0.0) {
+                    radius = x.min(tracedraw_core::table::MAX_TABLE_RADIUS);
+                    app.table_set_rounding(current, radius);
+                }
+                ui.end_row();
+            }
+        });
+    // A table in parts (#4691): how many header rows each later part
+    // repeats on top when the table is split or flowed onto pages.
+    ui.separator();
+    ui.label(egui::RichText::new(tr("table.parts")).strong());
+    ui.horizontal(|ui| {
+        ui.label(tr("table.repeat_header"));
+        let mut n = app.table_ui.repeat_header;
+        if ui
+            .add(egui::DragValue::new(&mut n).range(0..=20))
+            .rich_tip(tr("table.repeat_header_tip"))
+            .changed()
+        {
+            app.table_ui.repeat_header = n;
+        }
+    });
+}
+
+/// The rounding choices of the table options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundChoice {
+    None,
+    Outer,
+    Top,
+    Bottom,
+    CellsApart,
+    CellsTogether,
+}
+
+impl RoundChoice {
+    pub const ALL: [RoundChoice; 6] = [
+        RoundChoice::None,
+        RoundChoice::Outer,
+        RoundChoice::Top,
+        RoundChoice::Bottom,
+        RoundChoice::CellsApart,
+        RoundChoice::CellsTogether,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RoundChoice::None => "table.round_none",
+            RoundChoice::Outer => "table.round_outer",
+            RoundChoice::Top => "table.round_top",
+            RoundChoice::Bottom => "table.round_bottom",
+            RoundChoice::CellsApart => "table.round_cells_apart",
+            RoundChoice::CellsTogether => "table.round_cells_together",
+        }
+    }
+
+    /// The choice a table shows.
+    pub fn of(t: &tracedraw_core::Table) -> RoundChoice {
+        use tracedraw_core::RoundCorners as R;
+        match t.rounding {
+            None => RoundChoice::None,
+            Some(r) => match r.corners {
+                R::Outer => RoundChoice::Outer,
+                R::Top => RoundChoice::Top,
+                R::Bottom => RoundChoice::Bottom,
+                R::Cells if t.spacing.is_some() => RoundChoice::CellsApart,
+                R::Cells => RoundChoice::CellsTogether,
+            },
+        }
+    }
+}
+
+impl App {
+    /// Round the edited or selected table's corners (#4688), one undo
+    /// step: rounded cells apart get separated borders, rounded cells
+    /// that touch get shared ones.
+    pub fn table_set_rounding(&mut self, choice: RoundChoice, radius: f64) {
+        use tracedraw_core::{RoundCorners as R, TableRounding};
+        let Some((id, _, mut t)) = self.table_target() else {
+            return;
+        };
+        let radius = if radius.is_finite() {
+            radius.clamp(0.0, tracedraw_core::table::MAX_TABLE_RADIUS)
+        } else {
+            3.0
+        };
+        let corners = match choice {
+            RoundChoice::None => None,
+            RoundChoice::Outer => Some(R::Outer),
+            RoundChoice::Top => Some(R::Top),
+            RoundChoice::Bottom => Some(R::Bottom),
+            RoundChoice::CellsApart | RoundChoice::CellsTogether => Some(R::Cells),
+        };
+        t.rounding = corners.map(|corners| TableRounding { radius, corners });
+        match choice {
+            RoundChoice::CellsApart if t.spacing.is_none() => t.spacing = Some([1.5, 1.5]),
+            RoundChoice::CellsTogether => t.spacing = None,
+            _ => {}
+        }
+        self.set_table_as(id, t, "Rounded Corners");
     }
 }
 

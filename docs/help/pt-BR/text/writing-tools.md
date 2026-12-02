@@ -105,7 +105,7 @@ colado ou importado nunca é alterado.
 
 ## Hífens personalizados {#custom-hyphens}
 
-[[menu.text > menu.text.custom_hyphens]] (também a engrenagem da seção
+[[menu.text > menu.text.hyphenation > menu.text.custom_hyphens]] (também a engrenagem da seção
 Parágrafo do painel [[docker.text]]) define onde suas próprias palavras podem
 quebrar, como nomes de produtos. Essas palavras quebram só ali quando a
 hifenização está ativada.

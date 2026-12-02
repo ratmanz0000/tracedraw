@@ -4063,6 +4063,15 @@ impl FontSystem {
         {
             return whole;
         }
+        // Every letter the face lacks looked for in the other fonts at
+        // once (#4636).
+        let mut lacking: Vec<char> = text
+            .chars()
+            .filter(|&c| !inherits_face(c) && face_glyph(&face, c).is_none())
+            .collect();
+        lacking.sort_unstable();
+        lacking.dedup();
+        self.prefetch_fallbacks(&lacking, bold, italic);
         // One face for each syllable: the span's when it has all of its
         // letters, else the face that has the first one it lacks (#599).
         let mut runs: Vec<(Range<usize>, fontdb::ID)> = Vec::new();
@@ -4121,6 +4130,18 @@ impl FontSystem {
     }
 
     fn find_fallback(&self, c: char, bold: bool, italic: bool) -> Option<fontdb::ID> {
+        if let Some(id) = self.script_fallback(c, bold, italic) {
+            return Some(id);
+        }
+        if !searched_in_every_face(c) {
+            return None;
+        }
+        self.scan_faces(&[c], bold)[0]
+    }
+
+    /// The face of the fonts made for `c`'s script (see [`script_fonts`])
+    /// that has it, asking for offered families that are not installed.
+    fn script_fallback(&self, c: char, bold: bool, italic: bool) -> Option<fontdb::ID> {
         let weight = if bold {
             fontdb::Weight::BOLD
         } else {
@@ -4130,16 +4151,6 @@ impl FontSystem {
             fontdb::Style::Italic
         } else {
             fontdb::Style::Normal
-        };
-        let covers = |db: &fontdb::Database, id: fontdb::ID| {
-            db.with_face_data(id, |d, i| {
-                ttf_parser::Face::parse(d, i)
-                    .ok()
-                    .filter(has_outlines)
-                    .and_then(|f| f.glyph_index(c).filter(|g| !picture_only(&f, *g)))
-                    .is_some()
-            })
-            .unwrap_or(false)
         };
         for name in script_fonts(c) {
             if !self.has_family(name) {
@@ -4154,26 +4165,95 @@ impl FontSystem {
                 style,
             };
             if let Some(id) = db.query(&q) {
-                if covers(&db, id) {
+                let covers = db
+                    .with_face_data(id, |d, i| {
+                        ttf_parser::Face::parse(d, i)
+                            .ok()
+                            .filter(has_outlines)
+                            .and_then(|f| f.glyph_index(c).filter(|g| !picture_only(&f, *g)))
+                            .is_some()
+                    })
+                    .unwrap_or(false);
+                if covers {
                     return Some(id);
                 }
             }
         }
-        if !searched_in_every_face(c) {
-            return None;
-        }
+        None
+    }
+
+    /// For each of `chars`, a face of any font that has it: upright
+    /// faces of the weight asked for first. All of them in one pass over
+    /// the installed faces, each face read once: a pass for each letter
+    /// read every font on the computer again for each emoji or letter of
+    /// another script no font had, so pasting a chat message with a few
+    /// of them held the window for many seconds on a computer with many
+    /// fonts (#4636).
+    fn scan_faces(&self, chars: &[char], bold: bool) -> Vec<Option<fontdb::ID>> {
+        let mut best: Vec<Option<fontdb::ID>> = vec![None; chars.len()];
+        let mut any: Vec<Option<fontdb::ID>> = vec![None; chars.len()];
         let db = self.db();
-        let mut any = None;
         for f in db.faces() {
-            if !covers(&db, f.id) {
+            if best.iter().all(Option::is_some) {
+                break;
+            }
+            let preferred = f.style == fontdb::Style::Normal && (f.weight.0 >= 600) == bold;
+            db.with_face_data(f.id, |d, i| {
+                let Some(face) = ttf_parser::Face::parse(d, i).ok().filter(has_outlines) else {
+                    return;
+                };
+                for (k, &c) in chars.iter().enumerate() {
+                    if best[k].is_some() || (!preferred && any[k].is_some()) {
+                        continue;
+                    }
+                    if face.glyph_index(c).is_some_and(|g| !picture_only(&face, g)) {
+                        if preferred {
+                            best[k] = Some(f.id);
+                        }
+                        any[k].get_or_insert(f.id);
+                    }
+                }
+            });
+        }
+        best.into_iter().zip(any).map(|(b, a)| b.or(a)).collect()
+    }
+
+    /// The fallback faces of all of `chars` worked out at once and
+    /// remembered (see [`FontSystem::scan_faces`]), before the letters of
+    /// a text are looked up one by one (#4636).
+    fn prefetch_fallbacks(&self, chars: &[char], bold: bool, italic: bool) {
+        let mut need: Vec<char> = Vec::new();
+        for &c in chars {
+            let key = (c, bold, italic);
+            let known = self
+                .fallbacks
+                .lock()
+                .ok()
+                .is_some_and(|m| m.contains_key(&key));
+            if known || need.contains(&c) {
                 continue;
             }
-            if f.style == fontdb::Style::Normal && (f.weight.0 >= 600) == bold {
-                return Some(f.id);
+            let found = self.script_fallback(c, bold, italic);
+            if found.is_some() || !searched_in_every_face(c) {
+                if let Ok(mut m) = self.fallbacks.lock() {
+                    m.insert(key, found);
+                }
+                continue;
             }
-            any.get_or_insert(f.id);
+            need.push(c);
         }
-        any
+        if need.len() < 2 {
+            return;
+        }
+        let found = self.scan_faces(&need, bold);
+        if let Ok(mut m) = self.fallbacks.lock() {
+            if m.len() + need.len() > 20000 {
+                m.clear();
+            }
+            for (c, id) in need.into_iter().zip(found) {
+                m.insert((c, bold, italic), id);
+            }
+        }
     }
 
     /// Shape `text` with the face `id` (see [`FontSystem::shape_run`]).
@@ -5211,6 +5291,11 @@ impl FontSystem {
             metrics,
         } = &*shaped;
         let total_chars = *total_chars;
+        // Each paragraph's bullet number (#1443).
+        let bullet_nums = tracedraw_core::bullet_numbers((0..paragraphs.len()).map(|pi| {
+            let (_, ps) = style_of(pi);
+            (ps.bullets, &ps.bullet)
+        }));
 
         // 2. Flow the paragraphs into lines: break them to the room each
         // line has (the column, less indents, drop caps and the objects the
@@ -5306,8 +5391,27 @@ impl FontSystem {
             // The text starts past the bullet's distance from the frame
             // and its indent; the lines after the first hang there too,
             // or go back under the bullet (#1443).
+            // A bullet wider than its indent (a large one, or a number
+            // of several digits) pushes the text on past it with a gap of
+            // a quarter of its size; the indent alone let them overlap
+            // (#4182).
             let bullet = if ps.bullets {
-                ps.bullet.lead() + ps.bullet_indent
+                let fit = glyphs
+                    .first()
+                    .and_then(|g| spans.get(g.span))
+                    .map_or(0.0, |span| {
+                        let bspan = bullet_span(span, ps);
+                        let label = ps
+                            .bullet
+                            .label(&ps.bullet_char, bullet_nums.get(pi).copied().unwrap_or(1));
+                        let w: f64 = self
+                            .shape_run(&bspan, 0, &label, size_scale, 0, ps, &[])
+                            .iter()
+                            .map(|g| g.advance)
+                            .sum();
+                        w + 0.25 * bspan.size_pt * PT_MM * size_scale
+                    });
+                ps.bullet.lead() + ps.bullet_indent.max(fit)
             } else {
                 0.0
             };
@@ -5613,11 +5717,6 @@ impl FontSystem {
         // room but are not drawn (a text drawn in parts, one per character
         // colour).
         let span_drawn = |span: usize| spans.get(span).is_none_or(|s| !s.layout_only);
-        // Each paragraph's bullet number (#1443).
-        let bullet_nums = tracedraw_core::bullet_numbers((0..paragraphs.len()).map(|pi| {
-            let (_, ps) = style_of(pi);
-            (ps.bullets, &ps.bullet)
-        }));
         let mut path = BezPath::new();
         let mut glyphs_out = GlyphLayout::default();
         let mut glyph_count = 0usize;
@@ -5771,23 +5870,7 @@ impl FontSystem {
                         &ps.bullet_char,
                         bullet_nums.get(line.para).copied().unwrap_or(1),
                     );
-                    let mut bspan = span.clone();
-                    if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
-                        bspan.font_family = f.clone();
-                    }
-                    if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
-                        bspan.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
-                    }
-                    if ps.bullet.baseline_shift.is_finite() {
-                        bspan.baseline_shift_pt += ps.bullet.baseline_shift / PT_MM;
-                    }
-                    // Its own bold and italic (#3682).
-                    if let Some(b) = ps.bullet.bold {
-                        bspan.bold = b;
-                    }
-                    if let Some(i) = ps.bullet.italic {
-                        bspan.italic = i;
-                    }
+                    let bspan = bullet_span(span, ps);
                     let b = self.shape_run(&bspan, 0, &label, size_scale, 0, ps, &[]);
                     let mut bpen = bx;
                     for g in &b {
@@ -6771,6 +6854,28 @@ fn split_markers(piece: &str) -> Vec<(char, &str)> {
     }
     out.push((marker, &piece[from..]));
     out
+}
+
+/// The span a paragraph's bullet is drawn with: the first character's,
+/// in the bullet's own font, size, shift, bold and italic (#1443, #3682).
+fn bullet_span(span: &TextSpan, ps: &ParagraphStyle) -> TextSpan {
+    let mut bspan = span.clone();
+    if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
+        bspan.font_family = f.clone();
+    }
+    if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
+        bspan.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
+    }
+    if ps.bullet.baseline_shift.is_finite() {
+        bspan.baseline_shift_pt += ps.bullet.baseline_shift / PT_MM;
+    }
+    if let Some(b) = ps.bullet.bold {
+        bspan.bold = b;
+    }
+    if let Some(i) = ps.bullet.italic {
+        bspan.italic = i;
+    }
+    bspan
 }
 
 /// A paragraph's glyphs cut into lines after each line break (the break
@@ -8263,6 +8368,36 @@ mod tests {
         assert!((back.lines[1].edges[0] - 10.0).abs() < 1e-6);
     }
 
+    /// #4182: a bullet wider than its indent pushes the text past it, so
+    /// the two never overlap whatever the font and size.
+    #[test]
+    fn a_bullet_wider_than_its_indent_pushes_the_text_on() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let mut big = ParagraphStyle {
+            bullets: true,
+            bullet_indent: 1.0,
+            ..Default::default()
+        };
+        big.bullet.numbering = tracedraw_core::Numbering::Arabic;
+        big.bullet.start = 1000;
+        big.bullet.size_pct = 300.0;
+        let layout = f.glyph_layout(&TextRequest {
+            spans: &[span("a")],
+            frame: Some(Size::new(200.0, 200.0)),
+            align: TextAlign::Left,
+            para: &big,
+            on_path: None,
+        });
+        // "1000." then "a": the letter starts past the bullet's last glyph.
+        let n = layout.glyphs.len();
+        let x = |i: usize| layout.glyphs[i].transform.as_coeffs()[4];
+        assert!(n >= 2);
+        assert!(x(n - 1) > x(n - 2) + 1.0, "{} vs {}", x(n - 1), x(n - 2));
+    }
+
     #[test]
     fn numbered_bullet_glyphs_advance_without_overlapping() {
         if !has_fonts() {
@@ -9663,6 +9798,29 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// #4366: a tab ending a line still draws its leader up to the stop,
+    /// as when text follows it.
+    #[test]
+    fn a_tab_at_the_end_of_a_line_draws_its_leader() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let plain = ParagraphStyle {
+            tabs: vec![TabStop::new(80.0, TabKind::Left)],
+            ..ParagraphStyle::default()
+        };
+        let mut dotted = plain.clone();
+        dotted.tabs[0].leader = Some('.');
+        for text in ["Mango\t", "Mango\t\nKiwi\t"] {
+            let count = |p: &ParagraphStyle| {
+                let l = frame_layout(f, &[span(text)], p, 100.0);
+                l.path.elements().len()
+            };
+            assert!(count(&dotted) > count(&plain) + 20, "{text:?}");
+        }
     }
 
     /// Paragraph text with a right and a decimal stop: the prices end at

@@ -111,3 +111,26 @@ side is a part, and a click or a drag makes it a new closed curve with
 the default fill and outline of a new curve. A room open on a side has
 no part; there a click selects as usual
 (`shape_builder::guide_room`, `guidelines_alone_make_parts`).
+
+## Segments only (#4746)
+
+With **Segments only** ticked on the property bar (off at first, kept
+with the tool's settings), the tool works on the outline segments
+between crossings and never on areas: no part is hatched, and the
+segment under the pointer (within 5 screen pixels of an outline of the
+selection, ended at the nearest crossings with the other selected
+outlines, as Segment Delete finds them) is marked in the selection
+colour, or in red with Alt or in Delete mode.
+
+- A click on a segment, or a drag across several, makes each a new open
+  line ("Shape Builder Segment", one undo step): no fill, the outline of
+  the object it is a stretch of (its width as shown on the page), its
+  opacity. Segments that meet end to end become one line; a segment
+  crossed twice is made once. The objects themselves are not changed.
+- With Alt or Delete, the segments are removed from their objects
+  instead, as Segment Delete does.
+- A click away from every outline selects as the Pick tool does.
+
+The new lines count as steps the tool made, so Cancel undoes them and
+Remove leftovers keeps them
+(`shape_builder::tests::segments_only_makes_lines_and_never_areas`).

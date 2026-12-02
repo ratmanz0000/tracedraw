@@ -59,6 +59,40 @@ O menu [[menu.text > menu.table]] age sobre a célula ativa e as células seleci
 Os mesmos comandos estão no menu do botão direito de uma tabela
 selecionada, inclusive de uma planilha importada, em Tabela.
 
+## Cantos arredondados e estilos {#rounded-styles}
+
+Em [[table.options]] na barra de propriedades, [[table.rounded]] arredonda
+[[table.round_outer]], [[table.round_top]], [[table.round_bottom]],
+[[table.round_cells_apart]] ou [[table.round_cells_together]], com o
+[[table.round_radius]] que você digitar. As linhas externas param onde a curva
+começa, e o preenchimento das células do canto acompanha a curva.
+
+[[menu.text > menu.table > menu.table.templates]], ou [[table.templates]] na
+barra de propriedades, dá à tabela inteira uma aparência pronta num só passo:
+bordas, cabeçalho escuro ou cinza com texto em negrito, linhas coloridas e
+arredondamento. O texto e o tamanho das linhas e colunas ficam, então dá para
+experimentar outro estilo ou desfazer.
+
+## Tabela em partes {#parts}
+
+- [[menu.text > menu.table > menu.table.split_table]]: clique numa célula da
+  linha com que a segunda parte deve começar e escolha o comando. As linhas de
+  cima ficam; o resto vira uma tabela própria logo abaixo, que pode ser movida
+  para qualquer lugar, com as linhas de cabeçalho repetidas no topo.
+- [[menu.text > menu.table > menu.table.attach_parts]] junta todas as partes de
+  novo numa tabela, onde está a primeira parte, sem as linhas de cabeçalho
+  repetidas.
+- [[menu.text > menu.table > menu.table.flow_pages]] corta uma tabela longa na
+  margem inferior da página e continua o resto na margem superior das páginas
+  seguintes, acrescentando páginas quando preciso. Depois de editar a tabela,
+  escolha o comando de novo para distribuir as partes outra vez.
+
+Quantas linhas de cabeçalho cada parte seguinte repete é definido em
+[[table.options]] ([[table.repeat_header]], 1 no início). Com uma parte
+selecionada, uma linha tracejada liga as partes da página, e uma nota diz em
+que página a tabela continua. Os mesmos comandos estão no menu do botão
+direito de uma tabela.
+
 ## Converter texto e tabelas {#convert}
 
 - [[menu.table.convert_text_to_table]]: cada parágrafo do texto selecionado

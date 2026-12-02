@@ -30,6 +30,6 @@
 4. Нажмите [[docker.apply]].
 
 Чтобы скопировать скос с другого объекта, используйте
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] удаляет его. У панели выдавливания
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] удаляет его. У панели выдавливания
 тоже есть скос для лицевой грани; см. [Выдавливание](extrude.md#settings).

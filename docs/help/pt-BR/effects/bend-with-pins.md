@@ -10,12 +10,13 @@ letras dobram com naturalidade.
 
 ## Dobrar objetos {#bend}
 
-1. Selecione os objetos (curvas, formas, texto ou grupos; não bitmaps).
+1. Selecione os objetos (curvas, formas, texto, grupos ou bitmaps).
 2. Escolha [[menu.effects > menu.effects.bend_pins]] para abrir [[pins.title]].
 3. Clique nos objetos na pré-visualização para espetar alfinetes: um onde uma
    parte deve ficar, um em cada parte a mover.
 4. Arraste um alfinete para o novo lugar. A pré-visualização mostra os
-   objetos como eram a cinzento e dobrados a azul. Clique com o botão direito
+   objetos como eram a cinzento e dobrados a azul, com uma malha que se
+   dobra com eles (desmarque **Mostrar malha** para escondê-la). Clique com o botão direito
    num alfinete para o tirar; [[pins.clear]] tira todos.
 5. Clique em OK.
 
@@ -29,3 +30,11 @@ curvas curtas antes, por isso um lado longo e reto dobra suavemente.
 distância. Valores baixos espalham a dobra pelo objeto todo; valores altos
 mantêm cada parte perto do alfinete mais próximo, com a dobra entre os
 alfinetes.
+
+**Modo** define como as partes entre os alfinetes cedem: **Rígido** mantém a
+forma de cada parte e só a dobra, **Flexível** deixa as partes crescerem e
+encolherem por igual quando os alfinetes se afastam ou se aproximam, e
+**Distorcer** também as deixa esticar e inclinar. Um bitmap dobra-se como
+imagem, os pixels acompanhando os alfinetes. Os alfinetes também dobram uma
+imagem no editor de imagens: marque **Alfinetes** no painel Distorcer e use
+a ferramenta de deformação.

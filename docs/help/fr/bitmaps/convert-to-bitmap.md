@@ -1,7 +1,7 @@
 # Convertir des objets en images bitmap
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (aussi
-[[menu.object > menu.object.convert_to_bitmap]]) transforme les objets
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) transforme les objets
 sélectionnés en une seule image bitmap. Utilisez-le pour aplatir une
 illustration complexe ou pour préparer des objets aux effets bitmap. C'est
 une seule étape d'annulation.

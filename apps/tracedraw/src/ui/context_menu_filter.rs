@@ -79,6 +79,27 @@ impl Scope {
     }
 }
 
+impl Scope {
+    /// A scope for `menu` that leaves out the rows `hidden` (the Simple
+    /// interface's menu bar, #4569), with no order of its own.
+    pub(crate) fn hiding(menu: &str, hidden: BTreeSet<String>) -> Self {
+        let content = POPUP_CONTENT.with(|content| content.borrow().last().cloned());
+        SCOPES.with(|scopes| {
+            scopes.borrow_mut().push(State {
+                scene: menu.to_owned(),
+                hidden,
+                orders: BTreeMap::new(),
+                path: String::new(),
+                bodies: HashMap::new(),
+                content,
+            });
+        });
+        Self {
+            _thread: PhantomData,
+        }
+    }
+}
+
 impl Drop for Scope {
     fn drop(&mut self) {
         SCOPES.with(|scopes| {

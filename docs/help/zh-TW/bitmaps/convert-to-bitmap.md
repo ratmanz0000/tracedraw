@@ -1,6 +1,6 @@
 # 將物件轉換為點陣圖
 
-[[menu.bitmaps > menu.bitmaps.convert_to_bitmap]]（也可使用 [[menu.object > menu.object.convert_to_bitmap]]）會將選取的物件轉換為一個點陣圖。可用來將複雜的圖稿平面化，或為物件套用點陣圖效果做準備。這是一個復原步驟。
+[[menu.bitmaps > menu.bitmaps.convert_to_bitmap]]（也可使用 [[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]）會將選取的物件轉換為一個點陣圖。可用來將複雜的圖稿平面化，或為物件套用點陣圖效果做準備。這是一個復原步驟。
 
 ![轉換為點陣圖對話方塊](../../img/bitmaps-convert-to-bitmap.png)
 

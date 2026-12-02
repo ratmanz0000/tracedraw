@@ -294,6 +294,9 @@ pub struct Form {
     pub font: Option<Font>,
     pub picture: Option<Vec<u8>>,
     pub enabled: bool,
+    /// `ShowModal = False` in the designer: `Show` without an argument
+    /// leaves the rest of the program usable (#4610).
+    pub modeless: bool,
     pub controls: Vec<Control>,
     /// The designer storage's streams as stored (paths relative to it,
     /// "/" between parts), so the form can be written back unchanged.
@@ -1316,6 +1319,7 @@ pub fn read_form(name: &str, streams: Streams) -> Form {
             if let Some(c) = h.props.get("caption") {
                 form.caption = c.clone();
             }
+            form.modeless = crate::frm::is_false(h.props.get("showmodal"));
             let twips = |k: &str| h.props.get(k).and_then(|v| v.parse::<f32>().ok());
             if let (Some(w), Some(hh)) = (twips("clientwidth"), twips("clientheight")) {
                 form.width = w / 20.0;

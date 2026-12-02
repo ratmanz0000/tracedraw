@@ -100,7 +100,7 @@ you paste or import is never changed.
 
 ## Custom hyphens {#custom-hyphens}
 
-[[menu.text > menu.text.custom_hyphens]] (also the gear of the Paragraph
+[[menu.text > menu.text.hyphenation > menu.text.custom_hyphens]] (also the gear of the Paragraph
 section of the [[docker.text]] panel) defines where your own words may break,
 such as product names. Those words break only there when hyphenation is on.
 

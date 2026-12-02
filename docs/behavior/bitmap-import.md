@@ -42,7 +42,7 @@ cyan square as red, white as dark grey) (#3025,
 `bitmap_file::tests::cmyk_jpegs_of_other_programs_keep_their_inks`,
 squares written by libjpeg through ImageMagick and Pillow).
 
-A picture keeps the colour mode its file stores (Image > Mode and the
+A picture keeps the colour mode its file stores (Image > Color Mode and the
 status bar show it): a 1-bit file (PNG, BMP, TIFF) comes in Black and
 White (1-bit), a grey one (PNG, TIFF, a one-component JPEG) Grayscale,
 one with a palette (PNG, BMP of 4 or 8 bits, GIF, TIFF) Indexed (8-bit);

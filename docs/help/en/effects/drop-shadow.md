@@ -40,9 +40,9 @@ squares, in every kind of shadow; where they lie close together, a press takes
 the nearest one. Drag the white start handle to an edge of the object to stand
 the shadow on that edge, or into the middle for a flat shadow.
 
-[[menu.object > menu.object.clear_effect]] removes the shadow. To copy the
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] removes the shadow. To copy the
 shadow of another object, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_shadow_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_shadow_from]].
 
 **Break Drop Shadow Apart** in the **Object** menu (<kbd>Ctrl+K</kbd>) makes the
 shadow a bitmap of its own, just behind the object. When the object also has a

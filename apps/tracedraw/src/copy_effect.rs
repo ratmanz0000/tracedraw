@@ -393,6 +393,43 @@ mod tests {
         assert_eq!(app.engine.history_labels().0.len(), n);
     }
 
+    /// #4492: Paste Style From with Effects ticked gives the targets the
+    /// source's effects, carried to their box, along with the fill.
+    #[test]
+    fn paste_style_copies_the_effects_when_ticked() {
+        let mut app = App::headless();
+        let src = rect(&mut app, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let dst = rect(&mut app, Rect::new(100.0, 0.0, 140.0, 20.0));
+        app.run(Command::SetEffects {
+            shape: src,
+            effects: vec![Effect::Distort(Distort::Twister {
+                angle_deg: 90.0,
+                center: Some(Point::new(10.0, 10.0)),
+            })],
+        });
+        app.select(vec![dst]);
+        // Off at first: the effects stay where they are.
+        assert!(!app.copy_properties_choice.effects);
+        app.copy_properties_from(src);
+        assert!(effects(&app, dst).is_empty());
+        app.copy_properties_choice.effects = true;
+        app.copy_properties_from(src);
+        assert_eq!(
+            effects(&app, dst),
+            vec![Effect::Distort(Distort::Twister {
+                angle_deg: 90.0,
+                center: Some(Point::new(140.0, 20.0)),
+            })]
+        );
+        // A source with none takes the target's away.
+        app.run(Command::SetEffects {
+            shape: src,
+            effects: Vec::new(),
+        });
+        app.copy_properties_from(src);
+        assert!(effects(&app, dst).is_empty());
+    }
+
     #[test]
     fn every_kind_has_a_menu_entry() {
         for k in CopyKind::LIVE {

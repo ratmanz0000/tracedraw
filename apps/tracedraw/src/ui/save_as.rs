@@ -25,6 +25,8 @@ const ERROR: egui::Color32 = egui::Color32::from_rgb(0xC4, 0x2B, 0x1C);
 const WIDTH: f32 = 760.0;
 const LIST_H: f32 = 250.0;
 const PLACES_W: f32 = 150.0;
+/// What the list's date, type and size columns take beside the names.
+const NAME_REST_W: f32 = 330.0;
 /// The folders used lately shown down the left (#1391).
 const RECENT_DIRS: usize = 6;
 /// Letters typed in the list this many seconds apart start a new search.
@@ -166,7 +168,15 @@ impl SaveAsState {
         let cdr = file.is_some_and(|f| crate::app::is_cdr_path(f))
             || app.cdr_version.is_some()
             || (file.is_none() && app.settings.formats.save_new_as_cdr);
-        let cdr_faces = crate::app::cdr_font_faces(doc);
+        // The font sizes need the system fonts: while they are still
+        // being read (minutes on some machines), the dialog opens at once
+        // without them rather than waiting (#4706).
+        let fonts_ready = tracedraw_text::fonts_loaded();
+        let cdr_faces = if fonts_ready {
+            crate::app::cdr_font_faces(doc)
+        } else {
+            Vec::new()
+        };
         let mut st = SaveAsState {
             dir_text: dir.display().to_string(),
             dir: dir.clone(),
@@ -194,11 +204,15 @@ impl SaveAsState {
             fonts_size: tracedraw_cdr::write::embedded_size(&cdr_faces),
             embed_fonts: app.cdr_embed_fonts,
             fonts_left_out: tracedraw_cdr::write::left_out(&cdr_faces),
-            tdraw_fonts_size: tracedraw_text::fonts()
-                .fonts_to_embed(doc)
-                .iter()
-                .map(|f| f.data.len() as u64)
-                .sum(),
+            tdraw_fonts_size: if fonts_ready {
+                tracedraw_text::fonts()
+                    .fonts_to_embed(doc)
+                    .iter()
+                    .map(|f| f.data.len() as u64)
+                    .sum()
+            } else {
+                0
+            },
             tdraw_embed_fonts: app.tdraw_embed_fonts,
             package: false,
             package_pdf: false,
@@ -619,6 +633,19 @@ impl App {
         });
     }
 
+    /// The type (and `.cdr` version) a drawing was saved as is where Save
+    /// As starts the next time for a drawing without a file (#4195: a
+    /// `.cdr` version chosen went back to the default each time).
+    fn remember_save_type(&mut self, st: &SaveAsState) {
+        if st.selected_only && st.has_selection {
+            return;
+        }
+        self.settings.formats.save_new_as_cdr = st.cdr;
+        if st.cdr {
+            self.settings.formats.cdr_version = st.version;
+        }
+    }
+
     /// The dialog's Save: check the name and the folder, ask before
     /// replacing a file, keep the properties, then write. True when the
     /// dialog is done.
@@ -654,6 +681,7 @@ impl App {
         // a later frame, with the name and type chosen here.
         if files::ANDROID {
             self.apply_save_as_properties(st);
+            self.remember_save_type(st);
             let cdr = st.cdr;
             let version = st.version;
             let (embed_profile, embed_fonts) = (st.embed_profile, st.embed_fonts);
@@ -694,6 +722,7 @@ impl App {
             return false;
         }
         self.apply_save_as_properties(st);
+        self.remember_save_type(st);
         if !files::WEB {
             self.settings.last_dir = Some(st.dir.clone());
         }
@@ -904,6 +933,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut SaveAsState, close: &mut bo
     }
     window(ctx, tr("dialog.save_drawing")).show(ctx, |ui| {
         ui.set_width(WIDTH);
+        ui.set_max_width(WIDTH);
         // No folders in a browser (a download) or on Android (the
         // system's picker chooses the place when Save is pressed).
         if !files::WEB && !files::ANDROID {
@@ -1177,6 +1207,9 @@ fn listing(
     let mut rename_done: Option<bool> = None;
     let mut bookmark: Option<PathBuf> = None;
     list_keys(ui, st, &mut open, &mut rename);
+    // The name column's share of the list: the rest is the date, type
+    // and size columns (#4404).
+    let name_w = (ui.available_width() - NAME_REST_W).max(140.0);
     ui.vertical(|ui| {
         egui::ScrollArea::vertical()
             .id_salt("save_as_list")
@@ -1250,11 +1283,20 @@ fn listing(
                             } else {
                                 let r = ui
                                     .horizontal(|ui| {
+                                        // A long name is cut with an ellipsis
+                                        // and shown whole in its tip: it
+                                        // widened the dialog past the screen,
+                                        // Save out of reach (#4404).
+                                        ui.set_max_width(name_w);
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         entry_icon(ui, e.is_dir);
                                         let shown = tracedraw_text::seen_order(&e.name)
                                             .unwrap_or_else(|| e.name.clone());
-                                        ui.selectable_label(selected, shown)
+                                        ui.add(
+                                            egui::Button::selectable(selected, shown.clone())
+                                                .truncate(),
+                                        )
+                                        .rich_tip(shown)
                                     })
                                     .inner;
                                 if selected && st.scroll_to {
@@ -1860,6 +1902,38 @@ mod tests {
         }
     }
 
+    /// #4404: a folder with a very long name in the list does not widen
+    /// the dialog past the screen: the name is cut and Save stays in view.
+    #[test]
+    fn a_long_folder_name_keeps_the_dialog_on_screen() {
+        let dir = temp_dir("save-as-long-name");
+        let long = "a very long folder name that goes on ".repeat(6);
+        let _ = std::fs::create_dir_all(dir.join(long.trim()));
+        let mut app = drawing();
+        app.save_as_dialog();
+        state(&mut app).open_dir(dir.clone());
+        let ctx = crate::theme::ui_context();
+        let mut right = 0.0f32;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1366.0, 740.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::dialogs::show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+            right = out
+                .shapes
+                .iter()
+                .map(|c| c.shape.visual_bounding_rect())
+                .filter(|r| r.is_finite())
+                .map(|r| r.right())
+                .fold(0.0, f32::max);
+        }
+        assert!(right <= 1366.0, "the dialog reaches x = {right}");
+        assert!(right < WIDTH + 400.0, "the dialog reaches x = {right}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// d#2122: a Hebrew file name shows its words from right to left, in
     /// the name field and in the folder's list; the name saved is the one
     /// typed, in its own order.
@@ -2002,6 +2076,10 @@ mod tests {
         );
         assert_eq!(app.file.as_deref(), Some(path.as_path()));
         assert_eq!(app.settings.last_dir.as_deref(), Some(dir.as_path()));
+        // A new drawing's Save As starts at that type and version too
+        // (#4195).
+        assert!(app.settings.formats.save_new_as_cdr);
+        assert_eq!(app.settings.formats.cdr_version, 15);
         // The next Save As starts there, as .cdr, at the version the
         // drawing now has, as Save keeps it (#613).
         app.save_as_dialog();
@@ -2791,7 +2869,7 @@ mod tests {
         ])
         .expect("a note");
         assert!(
-            note.contains("Raj 50 (its licence forbids embedding)"),
+            note.contains("Raj 50 (its license forbids embedding)"),
             "{note}"
         );
         assert!(

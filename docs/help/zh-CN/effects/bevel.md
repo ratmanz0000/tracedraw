@@ -21,4 +21,4 @@
    - [[docker.emboss_color]]：斜角着色所依据的颜色。勾选复选框并选择自己的颜色；关闭时使用对象自身的填充。
 4. 单击 [[docker.apply]]。
 
-要从另一个对象复制斜角，请使用 [[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]]。[[menu.object > menu.object.clear_effect]] 删除斜角。立体化面板也为正面提供斜角；请参阅 [立体化](extrude.md#settings)。
+要从另一个对象复制斜角，请使用 [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]]。[[menu.object > menu.object.effect_group > menu.object.clear_effect]] 删除斜角。立体化面板也为正面提供斜角；请参阅 [立体化](extrude.md#settings)。

@@ -1,6 +1,6 @@
 # Copy Effect and Clone Effect
 
-Object > Copy Effect and Object > Clone Effect give the selected objects
+Object > Effects > Copy Effect and Object > Effects > Clone Effect give the selected objects
 an effect of another object: choose the entry, then click the object to
 copy from (a right-click cancels).
 

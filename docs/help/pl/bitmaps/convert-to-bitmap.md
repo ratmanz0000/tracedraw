@@ -1,7 +1,7 @@
 # Konwertowanie obiektów na bitmapy
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (również
-[[menu.object > menu.object.convert_to_bitmap]]) zamienia zaznaczone obiekty
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) zamienia zaznaczone obiekty
 w jedną bitmapę. Używaj tego polecenia, aby spłaszczyć złożoną grafikę lub
 przygotować obiekty do efektów bitmapowych. Jest to jeden krok cofania.
 

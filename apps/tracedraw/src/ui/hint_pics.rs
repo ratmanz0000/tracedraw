@@ -115,7 +115,9 @@ pub fn steps(tool: Tool) -> &'static [Option<Pic>] {
         Tool::Extrude => &[p!(extrude_drag), p!(extrude_vp), None],
         Tool::BlockShadow => &[p!(block_shadow_drag), None],
         Tool::InnerShadow => &[p!(inner_shadow_drag), None],
-        Tool::Transparency => &[p!(transp_uniform), p!(transp_gradient), p!(transp_slider)],
+        Tool::Transparency | Tool::UniformTransparency => {
+            &[p!(transp_uniform), p!(transp_gradient), p!(transp_slider)]
+        }
         Tool::ColorEyedropper => &[p!(eyedrop_sample), p!(eyedrop_apply), None],
         Tool::AttributesEyedropper => &[p!(attrs_sample), p!(attrs_apply), None],
         Tool::InteractiveFill => &[
@@ -3167,7 +3169,8 @@ mod tests {
     #[test]
     fn every_tool_has_steps_with_text_and_pictures() {
         crate::i18n::set_language("en");
-        for t in Tool::ALL {
+        // Uniform Transparency shows the Transparency tool's page.
+        for t in Tool::ALL.into_iter().filter(|t| *t != Tool::UniformTransparency) {
             let steps = steps(t);
             assert!(steps.len() >= 2, "{t:?} has fewer than two steps");
             assert!(steps.iter().any(Option::is_some), "{t:?} has no picture");

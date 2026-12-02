@@ -265,6 +265,18 @@ impl App {
         }
     }
 
+    /// The Transparency tool in its Uniform way: the selection becomes
+    /// evenly transparent by the amount on the bar, whatever transparency
+    /// it had (a gradient, pattern or texture mask is replaced); merge
+    /// mode and target come from the bar for an object that had none.
+    pub fn tool_uniform_transparency(&mut self) {
+        use crate::mixed::TransparencyField as F;
+        let mut set = self.transparency_default.clone();
+        set.set_kind(0);
+        self.transparency_default = set.clone();
+        self.patch_transparency(&set, &[F::Kind, F::Amount]);
+    }
+
     /// A drag with the Transparency tool across `ids` (the selection, or
     /// the object the drag picked, #1661): a linear mask from opaque where
     /// the drag began to clear where it ended (a gradient mask there
@@ -720,10 +732,17 @@ impl App {
                 skew: rel(skew),
             },
         );
+        // The end node is chosen, so a palette colour clicked next
+        // colours that end and the gradient stays (#4465: it became a
+        // flat fill).
+        let last = f.stops.len().saturating_sub(1);
         self.run(Command::SetFill {
             shapes: vec![id],
             fill: Fill::Fountain(f),
         });
+        if self.selection.contains(&id) {
+            self.fill_node = Some(last);
+        }
     }
 
     /// With the Transparency tool: gradient node `i` of the selected
@@ -971,6 +990,23 @@ mod tests {
         (a - b).hypot() < 1e-6
     }
 
+    /// #4465: after a gradient is dragged out its end node is chosen, so a
+    /// palette click colours that end and the gradient stays.
+    #[test]
+    fn a_palette_click_after_a_gradient_drag_colours_its_end() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        app.apply_fill(Fill::Solid(Color::BLACK));
+        app.set_tool(crate::tools::Tool::InteractiveFill);
+        app.fill_from_drag(id, Point::new(0.0, 10.0), Point::new(40.0, 10.0));
+        app.palette_fill(Color::rgb8(255, 0, 0));
+        let Fill::Fountain(f) = &app.doc().find_shape(id).expect("shape").fill else {
+            panic!("still a fountain");
+        };
+        assert_eq!(f.stops.last().unwrap().color.to_rgb8(), [255, 0, 0]);
+        assert_eq!(f.stops[0].color.to_rgb8(), [0, 0, 0]);
+    }
+
     /// #3747: Ctrl+click on a palette colour with a fountain node picked
     /// mixes a tenth of the colour into that node; it did nothing.
     #[test]
@@ -1150,6 +1186,57 @@ mod tests {
         assert!(app.add_fountain_stop(0.7).is_some());
         assert_eq!(app.selected_fountain().expect("mask").1.stops.len(), 3);
         assert_eq!(app.doc().find_shape(id).expect("square").fill, fill);
+    }
+
+    /// The Transparency tool's Uniform way: the selected object becomes
+    /// evenly transparent by the bar's amount, a gradient mask it had is
+    /// replaced, and its fill is left alone.
+    #[test]
+    fn the_uniform_way_makes_the_whole_object_evenly_transparent() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        let fill = app.doc().find_shape(id).expect("square").fill.clone();
+        app.tool = crate::tools::Tool::Transparency;
+        app.transparency_from_drag_on(&[id], Point::new(10.0, 20.0), Point::new(30.0, 20.0));
+        assert!(app.selected_fountain().is_some());
+        app.transparency_uniform_mode = true;
+        app.transparency_default.amount = 30.0;
+        app.select(vec![id]);
+        app.tool_uniform_transparency();
+        let t = app.selection_transparency();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].kind, 1, "uniform");
+        assert!(t[0].mask.is_none());
+        assert!((t[0].amount - 30.0).abs() < 1e-9, "{}", t[0].amount);
+        assert!(app.selected_fountain().is_none());
+        assert_eq!(app.doc().find_shape(id).expect("square").fill, fill);
+        // A new amount on the bar and another click: the new amount.
+        app.transparency_default.amount = 70.0;
+        app.tool_uniform_transparency();
+        assert!((app.selection_transparency()[0].amount - 70.0).abs() < 1e-9);
+    }
+
+    /// The toolbox's Transparency flyout: Uniform Transparency is the
+    /// Transparency tool in its Uniform way, and the button shows the way
+    /// chosen, from the flyout or the bar.
+    #[test]
+    fn the_transparency_flyout_picks_the_tools_way() {
+        use crate::tools::Tool;
+        let mut app = App::headless();
+        app.choose_tool(Tool::UniformTransparency);
+        assert_eq!(app.tool, Tool::Transparency);
+        assert!(app.transparency_uniform_mode);
+        assert_eq!(app.toolbox_tool(), Tool::UniformTransparency);
+        app.choose_tool(Tool::Transparency);
+        assert!(!app.transparency_uniform_mode);
+        assert_eq!(app.toolbox_tool(), Tool::Transparency);
+        app.set_transparency_way(true);
+        app.choose_tool(Tool::Pick);
+        let gi = crate::tools::GROUPS
+            .iter()
+            .position(|g| g.tools.contains(&Tool::Transparency))
+            .expect("group");
+        assert_eq!(app.toolbox_last[gi], Tool::UniformTransparency);
     }
 
     /// A transparency made radial on the bar is clear at its centre and

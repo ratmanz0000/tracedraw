@@ -155,8 +155,18 @@ impl App {
             .filter(|p| p.x.is_finite() && p.y.is_finite())
             .unwrap_or_else(|| self.page_rect().center());
         if self.merge_docker.kind == 0 {
-            if self.text_edit.is_some() {
+            if let Some(id) = self.text_edit.as_ref().map(|te| te.shape) {
                 self.insert_text(&field);
+                // On every page, a text that holds the field alone (one
+                // just started with the Text tool, say) goes on the
+                // other pages too (#4354).
+                let alone = self.doc().find_shape(id).and_then(field_of) == Some(name.clone());
+                if self.merge_docker.all_pages && alone {
+                    self.finish_text();
+                    if self.doc().top_level_of(id) == Some(id) {
+                        self.copy_to_other_pages(id);
+                    }
+                }
             } else {
                 self.start_text(at, None);
                 self.text_insert(&field);
@@ -196,20 +206,28 @@ impl App {
             at.y + h / 2.0,
         );
         let id = self.engine.new_shape_id();
-        // A QR code: a sample code (of the first record's value, else of
-        // the field's name) to paint, outline and Place Inside a frame;
-        // every record's code comes out in its colour, where it is
+        // A QR code: a QR code object (of the first record's value, else
+        // of the field's name) whose settings Properties shows, as for
+        // Object > Insert > QR Code (#4628); painted, outlined or placed
+        // inside a frame, every record's code comes out so, where it is
         // (#2796).
         let sample = (d.kind == 2)
             .then(|| self.merge_state.as_ref().map(|st| qr_sample(st, d.column)))
             .flatten()
-            .and_then(|t| crate::ui::dialogs::qr_path(&t, w.min(h)).ok());
+            .and_then(|t| crate::qr::field_code(&t, w.min(h), 0));
         let mut frame = match sample {
-            Some(path) => {
-                let path = tracedraw_core::geometry::Affine::translate((rect.x0, rect.y0)) * path;
-                let mut code = Shape::new(id, ShapeKind::Path { path, closed: true });
-                code.fill = Fill::Solid(tracedraw_core::Color::BLACK);
+            Some(qr) => {
+                let mut next = || self.engine.new_shape_id();
+                let kids = crate::qr::code_children(
+                    &qr,
+                    tracedraw_core::geometry::Point::new(rect.x0, rect.y1),
+                    &mut next,
+                )
+                .unwrap_or_default();
+                let mut code = Shape::new(id, ShapeKind::Group { children: kids });
+                code.fill = Fill::None;
                 code.stroke = None;
+                code.qr = Some(Box::new(qr));
                 code
             }
             None => {
@@ -679,7 +697,30 @@ impl App {
             return;
         };
         // With On every page the records go onto the drawing's own pages,
-        // one per page, rather than into a new drawing (#618).
+        // one per page, rather than into a new drawing (#618). To print,
+        // they go onto a copy of the drawing that closes again with the
+        // printing, so that the drawing keeps its fields (#4354).
+        if self.merge_docker.all_pages && print {
+            let source = (self.engine.instance(), self.engine.revision(), self.page);
+            let page = self.page;
+            let mut copy = tracedraw_core::Engine::new(self.doc().clone());
+            match crate::print_merge::merge_onto_pages(&mut copy, &st) {
+                Ok(_) => {
+                    self.open_document(copy.document().clone(), None);
+                    if self.doc().pages.iter().any(|p| p.id == page) {
+                        self.page = page;
+                    }
+                    self.merge_docker.made = Some(MergedDrawing {
+                        drawing: (self.engine.instance(), self.engine.revision()),
+                        source,
+                        data: MergedDrawing::data_of(&st),
+                    });
+                    self.print();
+                }
+                Err(e) => self.status = e,
+            }
+            return;
+        }
         if self.merge_docker.all_pages {
             match crate::print_merge::merge_onto_pages(&mut self.engine, &st) {
                 Ok(m) => {
@@ -695,9 +736,6 @@ impl App {
                     } else {
                         crate::i18n::trf("status.merge_filled", &[("n", &m.filled.to_string())])
                     };
-                    if print {
-                        self.print();
-                    }
                 }
                 Err(e) => self.status = e,
             }
@@ -1392,6 +1430,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4354: with On every page, a field typed into a text just started
+    /// with the Text tool goes on the other pages too, and printing the
+    /// merge fills a copy of the drawing that closes with the printing:
+    /// the drawing keeps its fields rather than the values printed.
+    #[test]
+    fn on_every_page_printing_keeps_the_fields_of_the_drawing() {
+        let dir = std::env::temp_dir().join(format!("td_merge_print_all_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::headless();
+        app.add_page();
+        app.goto_page(0);
+        app.merge_state = Some(data(&dir));
+        app.merge_docker.kind = 0;
+        app.merge_docker.column = 0;
+        app.merge_docker.all_pages = true;
+        let text_on = |app: &App, k: usize| -> Vec<String> {
+            all_of(&app.doc().pages[k])
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, .. } => {
+                        Some(spans.iter().map(|sp| sp.text.as_str()).collect())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let at = app.page_rect().center();
+        app.start_text(at, None);
+        app.insert_merge_field();
+        assert!(app.text_edit.is_none(), "the text is finished");
+        assert_eq!(text_on(&app, 0), vec!["<Name>".to_string()]);
+        assert_eq!(text_on(&app, 1), vec!["<Name>".to_string()], "copied to page 2");
+        let source = app.engine.instance();
+        let docs = app.docs.len();
+        app.create_merged_document(true);
+        assert_eq!(app.docs.len(), docs + 1, "a copy to print from");
+        assert_eq!(text_on(&app, 0), vec!["Ana".to_string()]);
+        assert_eq!(text_on(&app, 1), vec!["Bob".to_string()]);
+        app.dialog = crate::ui::dialogs::Dialog::None;
+        app.print_preview = None;
+        app.close_printed_merge();
+        assert_eq!(app.docs.len(), docs);
+        assert_eq!(app.engine.instance(), source);
+        assert_eq!(text_on(&app, 0), vec!["<Name>".to_string()], "still a field");
+        assert_eq!(text_on(&app, 1), vec!["<Name>".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The flow of the report's video (#618): a merged drawing whose
     /// photo frames came from the pictures folder; the folder is cleared,
     /// a stand-in goes into a second frame with Place Inside Frame on
@@ -1654,10 +1740,10 @@ mod tests {
             (b.x0 - area.x0).abs() < 1e-6 && (b.y1 - area.y1).abs() < 1e-6,
             "{b:?} {area:?}"
         );
-        // The QR square became the code.
-        assert!(first.iter().any(
-            |s| s.name.as_deref() == Some("<Code>") && matches!(s.kind, ShapeKind::Path { .. })
-        ));
+        // The QR sample became the record's code, a QR code object.
+        assert!(first
+            .iter()
+            .any(|s| s.name.as_deref() == Some("<Code>") && s.qr.is_some()));
         // The drawing it came from keeps its placeholders.
         app.switch_document(0);
         assert_eq!(app.doc(), &before);

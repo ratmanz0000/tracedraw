@@ -57,6 +57,10 @@ pub struct ColorDockerState {
     /// Fill and outline locked together: Fill and Outline each give the
     /// selection the new colour as both, in one step.
     pub lock: bool,
+    /// Apply while choosing: a colour picked in the viewer, the sliders,
+    /// the code or the palette goes to the selection's fill at once (one
+    /// undo step for a drag), with no need to press Fill (#4107).
+    pub live: bool,
     /// HEX chosen in the Model list: the colour is kept in RGB and shown
     /// by its hexadecimal code, without sliders (#2606).
     pub hex: bool,
@@ -73,6 +77,7 @@ impl Default for ColorDockerState {
             new_ink: String::new(),
             ink_rename: None,
             lock: false,
+            live: false,
             hex: false,
         }
     }
@@ -869,6 +874,7 @@ pub(crate) fn reset(app: &mut App) {
     app.color_docker.shown = d.shown;
     app.color_docker.tint = d.tint;
     app.color_docker.lock = d.lock;
+    app.color_docker.live = d.live;
     app.color_docker.hue = d.hue;
     app.color_docker.hex = d.hex;
     let model = MODELS.iter().position(|m| *m == "CMYK").unwrap_or(1);
@@ -894,6 +900,14 @@ fn options_menu(app: &mut App, ui: &mut Ui) {
     let mut lock = app.color_docker.lock;
     if ui.checkbox(&mut lock, tr("docker.lock_colors")).changed() {
         app.color_docker.lock = lock;
+    }
+    let mut live = app.color_docker.live;
+    if ui
+        .checkbox(&mut live, tr("docker.apply_while_choosing"))
+        .rich_tip(tr("docker.apply_while_choosing_desc"))
+        .changed()
+    {
+        app.color_docker.live = live;
     }
     ui.separator();
     if ui.ibutton("docker.reset_panel").clicked() {
@@ -1018,22 +1032,45 @@ pub fn color(app: &mut App, ui: &mut Ui) {
     }
     changed |= hex_row(ui, &mut c);
     ui.add_space(4.0);
+    let mut swatch = None;
     if app.color_docker.shown[2] {
-        if let Some(pc) = palette_view(app, ui) {
+        if let Some((pc, outline)) = palette_view(app, ui) {
             c = pc;
             changed = true;
+            swatch = Some(outline);
         }
         ui.add_space(6.0);
     }
     if changed {
-        set_color(app, c);
-        c = app.mixer_color;
+        c = take_pick(app, c, swatch);
+    }
+    if app.live_fill.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        app.end_live_fill();
     }
     actions(app, ui, c);
     ui.add_space(6.0);
     // One Tint control: under the palette's swatches when they show.
     let tint_shown = app.color_docker.shown[2] && !app.palettes.is_empty();
     spot_inks(app, ui, c, !tint_shown);
+}
+
+/// `c` picked in the panel becomes the new colour, and the colour of the
+/// selection when it should (#4107): a swatch of the palette view
+/// (`swatch`: whether it was a right click) colours it at once, as the
+/// palette bar does, left the fill (both while the lock is on), right
+/// the outline; with Apply while choosing on, any other pick goes to its
+/// fill, a drag making one undo step. Returns the new colour.
+fn take_pick(app: &mut App, c: Color, swatch: Option<bool>) -> Color {
+    set_color(app, c);
+    let has = !app.selection.is_empty();
+    match swatch {
+        Some(_) if has && app.color_docker.lock => app.apply_fill_and_outline(c),
+        Some(true) if has => app.apply_outline_color(Some(c)),
+        Some(false) if has => app.apply_fill(Fill::Solid(c)),
+        None if has && app.color_docker.live => app.apply_fill_live(Fill::Solid(app.mixer_color)),
+        _ => {}
+    }
+    app.mixer_color
 }
 
 /// The text of the button that drops the other actions.
@@ -1434,7 +1471,9 @@ pub(crate) fn at_tint(c: Color, t: f32) -> Color {
 /// The palette view: the palette chosen in the list, as swatches, and
 /// the tint under them; a click takes the swatch's color (a spot colour
 /// at the tint).
-fn palette_view(app: &mut App, ui: &mut Ui) -> Option<Color> {
+/// The palette view; the swatch clicked, at the tint, and whether it was
+/// a right click (the outline).
+fn palette_view(app: &mut App, ui: &mut Ui) -> Option<(Color, bool)> {
     if app.palettes.is_empty() {
         return None;
     }
@@ -1468,13 +1507,16 @@ fn palette_view(app: &mut App, ui: &mut Ui) -> Option<Color> {
                 Stroke::new(if resp.hovered() { 1.5 } else { 0.5 }, Tokens::icon()),
                 egui::StrokeKind::Inside,
             );
-            if resp.rich_tip(name).clicked() {
-                out = Some(*c);
+            let resp = resp.rich_tip(name);
+            if resp.clicked() {
+                out = Some((*c, false));
+            } else if resp.secondary_clicked() {
+                out = Some((*c, true));
             }
         }
     });
     tint_row(app, ui);
-    out.map(|c| at_tint(c, app.color_docker.tint / 100.0))
+    out.map(|(c, o)| (at_tint(c, app.color_docker.tint / 100.0), o))
 }
 
 /// The tint: a box and a slider, 0 to 100 %.
@@ -2086,6 +2128,45 @@ pub(crate) mod tests {
         assert!(
             matches!(at_tint(spot, 0.3), Color::Spot { ink: 7, tint, .. } if (tint - 0.3).abs() < 1e-6)
         );
+    }
+
+    /// #4107: a palette swatch clicked in the panel colours the selection
+    /// at once (left the fill, right the outline); a colour picked in the
+    /// viewer does too with Apply while choosing on, and only then.
+    #[test]
+    fn colours_picked_in_the_panel_reach_the_selection() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.select(vec![id]);
+        let fill_of = |app: &App| app.doc().find_shape(id).map(|s| s.fill.clone());
+        let red = Color::rgb8(255, 0, 0);
+        take_pick(&mut app, red, Some(false));
+        assert_eq!(fill_of(&app), Some(Fill::Solid(red)));
+        let blue = Color::rgb8(0, 0, 255);
+        take_pick(&mut app, blue, Some(true));
+        assert_eq!(
+            app.doc().find_shape(id).and_then(|s| s.stroke.as_ref().map(|k| k.color)),
+            Some(blue)
+        );
+        // The viewer: nothing until Apply while choosing is on.
+        let green = Color::rgb8(0, 255, 0);
+        take_pick(&mut app, green, None);
+        assert_eq!(fill_of(&app), Some(Fill::Solid(red)));
+        app.color_docker.live = true;
+        let undo_len = |app: &App| app.engine.history_labels().0.len();
+        let undo_before = undo_len(&app);
+        let got = take_pick(&mut app, green, None);
+        let more = take_pick(&mut app, Color::rgb8(0, 200, 0), None);
+        assert_ne!(got, more);
+        assert_eq!(fill_of(&app), Some(Fill::Solid(more)));
+        // A drag is one step.
+        assert_eq!(undo_len(&app), undo_before + 1);
     }
 
     /// The gear's Reset panel: views, model, tint, lock and hue back to

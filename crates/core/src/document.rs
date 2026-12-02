@@ -2889,6 +2889,10 @@ pub struct Table {
     /// with the drawing so the sheet can be opened again as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_xlsx: Option<crate::SharedBytes>,
+    /// Rounded corners: the table's outer corners, its top two or bottom
+    /// two, or every cell's box (#4688); `None` = square corners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounding: Option<crate::table::TableRounding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2939,6 +2943,7 @@ impl Table {
             margins: None,
             spacing: None,
             source_xlsx: None,
+            rounding: None,
         }
     }
 
@@ -3707,6 +3712,85 @@ impl QrSymbol {
     pub const ALL: [QrSymbol; 3] = [QrSymbol::Qr, QrSymbol::DataMatrix, QrSymbol::Rmqr];
 }
 
+/// How a code's pixels are drawn (#4511).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrModuleStyle {
+    #[default]
+    Square,
+    Rounded,
+    Dots,
+    Diamond,
+}
+
+impl QrModuleStyle {
+    pub const ALL: [QrModuleStyle; 4] = [
+        QrModuleStyle::Square,
+        QrModuleStyle::Rounded,
+        QrModuleStyle::Dots,
+        QrModuleStyle::Diamond,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrModuleStyle::Square => "qr.style_square",
+            QrModuleStyle::Rounded => "qr.style_rounded",
+            QrModuleStyle::Dots => "qr.style_dots",
+            QrModuleStyle::Diamond => "qr.style_diamond",
+        }
+    }
+}
+
+/// How the three corner squares of a QR code (its finder patterns) are
+/// drawn (#4511).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrEyeStyle {
+    #[default]
+    Square,
+    Rounded,
+    Circle,
+}
+
+impl QrEyeStyle {
+    pub const ALL: [QrEyeStyle; 3] = [QrEyeStyle::Square, QrEyeStyle::Rounded, QrEyeStyle::Circle];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrEyeStyle::Square => "qr.style_square",
+            QrEyeStyle::Rounded => "qr.style_rounded",
+            QrEyeStyle::Circle => "qr.style_circle",
+        }
+    }
+}
+
+/// A frame round a code (#4511).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QrFrame {
+    #[default]
+    None,
+    /// A border round the code and its quiet zone.
+    Border,
+    /// A border with a band under the code holding a line of text, such
+    /// as "SCAN ME".
+    Label,
+}
+
+impl QrFrame {
+    pub const ALL: [QrFrame; 3] = [QrFrame::None, QrFrame::Border, QrFrame::Label];
+    pub fn key(self) -> &'static str {
+        match self {
+            QrFrame::None => "qr.frame_none",
+            QrFrame::Border => "qr.frame_border",
+            QrFrame::Label => "qr.frame_label",
+        }
+    }
+}
+
+/// A picture in the middle of a code, such as a logo (#4511).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QrLogo {
+    pub png: crate::SharedBytes,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
 /// A QR code object's settings (see [`Shape::qr`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -3725,6 +3809,39 @@ pub struct QrCode {
     pub light: Fill,
     /// The outline of the dark pixels.
     pub outline: Option<Stroke>,
+    /// How the pixels are drawn (#4511).
+    #[serde(skip_serializing_if = "is_default")]
+    pub module_style: QrModuleStyle,
+    /// How the corner squares of a QR code are drawn (#4511).
+    #[serde(skip_serializing_if = "is_default")]
+    pub eye_style: QrEyeStyle,
+    /// The share of the code's width kept clear in its middle for a logo,
+    /// 0 to 0.3; with room kept the code takes the highest error
+    /// correction so it still reads (#4511).
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub logo_space: f64,
+    /// The picture shown in that room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<QrLogo>,
+    /// A frame round the code (#4511).
+    #[serde(skip_serializing_if = "is_default")]
+    pub frame: QrFrame,
+    /// The text in the band of a [`QrFrame::Label`] frame.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub frame_text: String,
+    /// The smallest QR code version (1 to 40) drawn, 0 for the smallest
+    /// that holds the text: a merge gives every record's code the same
+    /// size and pattern (#4585).
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    pub min_version: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 impl Default for QrCode {
@@ -3737,6 +3854,13 @@ impl Default for QrCode {
             dark: Fill::Solid(crate::Color::BLACK),
             light: Fill::Solid(crate::Color::WHITE),
             outline: None,
+            module_style: QrModuleStyle::Square,
+            eye_style: QrEyeStyle::Square,
+            logo_space: 0.0,
+            logo: None,
+            frame: QrFrame::None,
+            frame_text: String::new(),
+            min_version: 0,
         }
     }
 }
@@ -4920,70 +5044,7 @@ impl Shape {
     /// local space; apply this shape's transform.
     pub fn expand(&self, symbols: &[Symbol]) -> Vec<Shape> {
         match &self.kind {
-            ShapeKind::Table(t) => {
-                let mut out = Vec::new();
-                let placeholder = ShapeId(0);
-                for cell in &t.cells {
-                    if t.covered(cell.row, cell.col) {
-                        continue;
-                    }
-                    let r = t.cell_box(cell);
-                    let fill = cell.fill.clone().unwrap_or_else(|| t.cell_fill.clone());
-                    if !matches!(fill, Fill::None) {
-                        let mut bg = Shape::new(
-                            placeholder,
-                            ShapeKind::Rect {
-                                rect: r,
-                                radius: 0.0,
-                                corners: None,
-                            },
-                        );
-                        bg.fill = fill;
-                        bg.stroke = None;
-                        out.push(bg);
-                    }
-                    if !cell.text.is_empty() {
-                        let inner = t.cell_inner(cell);
-                        let mut tx = Shape::new(
-                            placeholder,
-                            ShapeKind::Text {
-                                spans: cell.text.clone(),
-                                origin: crate::geometry::Point::new(inner.x0, inner.y0),
-                                frame: Some(crate::geometry::Size::new(
-                                    inner.width().max(0.1),
-                                    inner.height().max(0.1),
-                                )),
-                                align: cell.align,
-                                para: ParagraphStyle {
-                                    vertical_align: cell.valign,
-                                    ..ParagraphStyle::default()
-                                },
-                                on_path: None,
-                            },
-                        );
-                        tx.fill = cell
-                            .text
-                            .first()
-                            .and_then(|s| s.fill.clone())
-                            .unwrap_or(Fill::Solid(crate::Color::BLACK));
-                        tx.stroke = None;
-                        out.push(tx);
-                    }
-                }
-                for (border, path) in t.border_paths() {
-                    let mut b = Shape::new(
-                        placeholder,
-                        ShapeKind::Path {
-                            path,
-                            closed: false,
-                        },
-                    );
-                    b.fill = Fill::None;
-                    b.stroke = Some(border);
-                    out.push(b);
-                }
-                out
-            }
+            ShapeKind::Table(_) => self.expand_table_cancellable(|| false).unwrap_or_default(),
             ShapeKind::SymbolInstance { index } => symbols
                 .get(*index)
                 .map(|s| {
@@ -4996,6 +5057,106 @@ impl Shape {
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    /// Expand a table for painting, stopping between cells and border segments.
+    pub fn expand_table_cancellable(&self, cancelled: impl Fn() -> bool) -> Option<Vec<Shape>> {
+        let ShapeKind::Table(t) = &self.kind else { return None; };
+        let grid = crate::table::TablePaintGrid::new(t, &cancelled);
+        let mut out = Vec::new();
+        let placeholder = ShapeId(0);
+        for cell in &t.cells {
+            if cancelled() { return None; }
+            if grid.is_none() && t.covered(cell.row, cell.col) {
+                continue;
+            }
+            let r = grid.as_ref().map_or_else(|| t.cell_box(cell), |g| g.cell_box(t, cell));
+            let fill = cell.fill.clone().unwrap_or_else(|| t.cell_fill.clone());
+            if !matches!(fill, Fill::None) {
+                let radii = t.cell_corner_radii(cell);
+                let corners = radii.iter().any(|v| *v > 0.0).then(|| Corners {
+                    radii, ..Corners::default()
+                });
+                let mut bg = Shape::new(
+                    placeholder,
+                    ShapeKind::Rect {
+                        rect: r,
+                        radius: 0.0,
+                        corners,
+                    },
+                );
+                bg.fill = fill;
+                bg.stroke = None;
+                out.push(bg);
+            }
+            if !cell.text.is_empty() {
+                let inner = t.inner_box(r);
+                let mut tx = Shape::new(
+                    placeholder,
+                    ShapeKind::Text {
+                        spans: cell.text.clone(),
+                        origin: crate::geometry::Point::new(inner.x0, inner.y0),
+                        frame: Some(crate::geometry::Size::new(
+                            inner.width().max(0.1),
+                            inner.height().max(0.1),
+                        )),
+                        align: cell.align,
+                        para: ParagraphStyle {
+                            vertical_align: cell.valign,
+                            ..ParagraphStyle::default()
+                        },
+                        on_path: None,
+                    },
+                );
+                tx.fill = cell
+                    .text
+                    .first()
+                    .and_then(|s| s.fill.clone())
+                    .unwrap_or(Fill::Solid(crate::Color::BLACK));
+                tx.stroke = None;
+                out.push(tx);
+            }
+        }
+        for (border, path) in t.paint_border_paths(grid.as_ref(), &cancelled)? {
+            // The closed boxes of separated borders become closed
+            // curves of their own, one a cell; the lines stay
+            // together as one open curve (#4687).
+            let mut lines = BezPath::new();
+            let mut boxes: Vec<BezPath> = Vec::new();
+            let mut sub = BezPath::new();
+            let flush = |sub: &mut BezPath, lines: &mut BezPath| {
+                for el in sub.elements() {
+                    lines.push(*el);
+                }
+                *sub = BezPath::new();
+            };
+            for el in path.elements() {
+                if cancelled() { return None; }
+                match el {
+                    crate::geometry::PathEl::MoveTo(_) => {
+                        flush(&mut sub, &mut lines);
+                        sub.push(*el);
+                    }
+                    crate::geometry::PathEl::ClosePath => {
+                        sub.push(*el);
+                        boxes.push(std::mem::take(&mut sub));
+                    }
+                    _ => sub.push(*el),
+                }
+            }
+            flush(&mut sub, &mut lines);
+            let parts = boxes
+                .into_iter()
+                .map(|p| (p, true))
+                .chain((!lines.elements().is_empty()).then_some((lines, false)));
+            for (path, closed) in parts {
+                let mut b = Shape::new(placeholder, ShapeKind::Path { path, closed });
+                b.fill = Fill::None;
+                b.stroke = Some(border.clone());
+                out.push(b);
+            }
+        }
+        (!cancelled()).then_some(out)
     }
 
     /// Whether Convert to Curves changes this object: curves already are
@@ -5730,6 +5891,37 @@ impl MasterScope {
     }
 }
 
+/// A master page (#4733): a named set of master layers ("A-Master",
+/// "B-Master", ...) that shows only on the pages it is applied to. The
+/// master layers of no master page show on every page, as they always
+/// did. A master page with facing pages has a layer for the left pages
+/// and one for the right pages (their [`MasterScope`]), drawn together
+/// as a spread in the Master Pages panel. Pages keep their master page
+/// when they are moved; a page added after one takes its master page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MasterPage {
+    /// The short letter or word that names it on the pages ("A").
+    pub prefix: String,
+    /// Its name after the prefix ("Master").
+    pub name: String,
+    /// Its master layers, bottom to top as in the master layers.
+    pub layers: Vec<LayerId>,
+    /// The pages it is applied to.
+    pub pages: Vec<PageId>,
+}
+
+impl MasterPage {
+    /// "A-Master".
+    pub fn title(&self) -> String {
+        if self.name.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}-{}", self.prefix, self.name)
+        }
+    }
+}
+
 /// A named set of object properties (Object Styles panel). Objects it is
 /// applied to keep a link to it ([`Shape::style`]), so changing the style
 /// changes them; the parts it leaves out stay as each object has them.
@@ -6288,6 +6480,10 @@ pub struct Metadata {
     /// The drawing's language (a language tag such as "en-US"; empty: not
     /// set).
     pub language: String,
+    /// The master pages and the pages each is applied to (#4733). Left
+    /// out of the file while there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub master_pages: Vec<MasterPage>,
     pub author: String,
     pub subject: String,
     pub keywords: String,
@@ -6341,6 +6537,24 @@ pub struct Metadata {
     /// of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margins: Option<PageMargins>,
+    /// How Object Data shows the values of its fields, by field name
+    /// (#4506). Left out of the file while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub data_formats: Vec<crate::data_format::DataFieldFormat>,
+    /// Files kept inside the drawing (Insert Object > Embed File, #4491),
+    /// each shown by an object of its own and opened with the system's
+    /// program for its kind. Left out of the file while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub embedded_files: Vec<EmbeddedFile>,
+}
+
+/// A file kept inside the drawing (#4491): its name, its bytes and the
+/// object that shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddedFile {
+    pub shape: ShapeId,
+    pub name: String,
+    pub data: crate::SharedBytes,
 }
 
 /// Page margins, mm (#1660). With facing pages the inside margin lies at
@@ -6452,6 +6666,19 @@ pub const DEFAULT_PAGE_SPACING: f64 = 30.0;
 pub const MAX_PAGE_SPACING: f64 = 1000.0;
 
 impl Metadata {
+    /// The file kept inside the drawing that object `shape` shows (#4491).
+    pub fn embedded_file(&self, shape: ShapeId) -> Option<&EmbeddedFile> {
+        self.embedded_files.iter().find(|f| f.shape == shape)
+    }
+
+    /// The format Object Data shows field `field` with, when it has one
+    /// other than as typed (#4506).
+    pub fn data_format(&self, field: &str) -> Option<&crate::data_format::DataFieldFormat> {
+        self.data_formats
+            .iter()
+            .find(|f| f.field == field && f.kind != crate::data_format::DataKind::Text)
+    }
+
     /// The space between the pages of the Multipage View, mm: the
     /// drawing's own, kept between 0 and [`MAX_PAGE_SPACING`], else the
     /// default (also for a value that is not a number).
@@ -6998,6 +7225,164 @@ pub struct GridSettings {
     pub pixel_color: crate::Color,
     /// Opacity of the pixel grid, 0 to 1.
     pub pixel_opacity: f64,
+    /// How the document grid finds its spacing (#4395): fixed (Basic, as
+    /// before), from the zoom (Automatic) or per axis (Advanced).
+    #[serde(skip_serializing_if = "GridMode::is_basic")]
+    pub mode: GridMode,
+    /// Subdivisions of each cell along the first and second axis (1:
+    /// none). Basic mode uses `divisions_x` for both.
+    #[serde(skip_serializing_if = "is_one")]
+    pub divisions_x: u32,
+    #[serde(skip_serializing_if = "is_one")]
+    pub divisions_y: u32,
+    /// The grid's geometry in Advanced mode (#4395).
+    #[serde(skip_serializing_if = "GridKind::is_standard")]
+    pub kind: GridKind,
+    /// The two axes' angles in degrees from the horizontal, counter
+    /// clockwise, for the angled kinds (#4395).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub angle_x: f64,
+    #[serde(skip_serializing_if = "is_ninety")]
+    pub angle_y: f64,
+    /// Empty room between two cells along each axis, in mm (#4395).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gutter_x: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gutter_y: f64,
+    /// Both axes take the first axis's spacing, divisions and gutter.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uniform: bool,
+    /// Changing one axis's spacing scales the other in proportion.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_ratio: bool,
+    /// Angled grids: lines along the third direction (the two axes
+    /// added), for the top, front and side faces (#4395).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub third_axis: bool,
+    /// Where the grid starts, in mm from the ruler origin (#4395).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset_x: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset_y: f64,
+    /// The colour of the grid lines (dots); none: the usual grey.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_color: Option<crate::Color>,
+    /// Opacity of the grid lines, 0 to 1.
+    #[serde(skip_serializing_if = "is_one_f")]
+    pub line_opacity: f64,
+    /// The colour of the subdivision lines when not linked to the grid
+    /// lines' colour; none: the grid lines' colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_color: Option<crate::Color>,
+    /// Opacity of the subdivision lines, 0 to 1.
+    #[serde(skip_serializing_if = "is_half")]
+    pub sub_opacity: f64,
+    /// Subdivision lines take the grid lines' colour (their own opacity).
+    #[serde(skip_serializing_if = "is_true")]
+    pub link_colors: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_one(v: &u32) -> bool {
+    *v == 1
+}
+
+fn is_one_f(v: &f64) -> bool {
+    *v == 1.0
+}
+
+fn is_half(v: &f64) -> bool {
+    *v == 0.5
+}
+
+fn is_ninety(v: &f64) -> bool {
+    *v == 90.0
+}
+
+/// How the document grid finds its spacing (#4395).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridMode {
+    /// Fixed spacing per axis, as typed (the grid as it was).
+    #[default]
+    Basic,
+    /// Spacing that follows the zoom: large cells zoomed out, finer ones
+    /// zoomed in, in round document units.
+    Automatic,
+    /// Each axis its own spacing, divisions, gutter and angle.
+    Advanced,
+}
+
+impl GridMode {
+    pub const ALL: [GridMode; 3] = [GridMode::Automatic, GridMode::Basic, GridMode::Advanced];
+
+    pub fn is_basic(&self) -> bool {
+        *self == GridMode::Basic
+    }
+}
+
+/// The geometry of a grid in Advanced mode (#4395).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridKind {
+    /// Horizontal and vertical lines; rectangular cells.
+    #[default]
+    Standard,
+    /// Axes at 30 and 150 degrees.
+    Isometric,
+    /// Axes at about 26.57 degrees each side (2:1, as pixel art draws).
+    Dimetric,
+    /// Axes at 15 and 135 degrees.
+    Trimetric,
+    /// A horizontal axis and one at 45 degrees.
+    Oblique,
+    /// Two axes at angles of one's own.
+    Custom,
+}
+
+impl GridKind {
+    pub const ALL: [GridKind; 6] = [
+        GridKind::Standard,
+        GridKind::Isometric,
+        GridKind::Dimetric,
+        GridKind::Trimetric,
+        GridKind::Oblique,
+        GridKind::Custom,
+    ];
+
+    pub fn is_standard(&self) -> bool {
+        *self == GridKind::Standard
+    }
+
+    /// The two axes' angles (degrees) of the kind; none for Custom, whose
+    /// angles are the grid's own.
+    pub fn angles(&self) -> Option<(f64, f64)> {
+        match self {
+            GridKind::Standard => Some((0.0, 90.0)),
+            GridKind::Isometric => Some((30.0, 150.0)),
+            GridKind::Dimetric => {
+                let a = 0.5f64.atan().to_degrees();
+                Some((a, 180.0 - a))
+            }
+            GridKind::Trimetric => Some((15.0, 135.0)),
+            GridKind::Oblique => Some((0.0, 45.0)),
+            GridKind::Custom => None,
+        }
+    }
+}
+
+impl GridSettings {
+    /// The first and second axis's angles (degrees) the grid draws with:
+    /// horizontal and vertical outside Advanced mode.
+    pub fn axis_angles(&self) -> (f64, f64) {
+        if self.mode != GridMode::Advanced {
+            return (0.0, 90.0);
+        }
+        self.kind.angles().unwrap_or((self.angle_x, self.angle_y))
+    }
 }
 
 impl Default for GridSettings {
@@ -7011,6 +7396,24 @@ impl Default for GridSettings {
             baseline_color: crate::Color::rgb8(0x8F, 0xC7, 0xF0),
             pixel_color: crate::Color::rgb8(0xD9, 0xD9, 0xD9),
             pixel_opacity: 1.0,
+            mode: GridMode::Basic,
+            divisions_x: 1,
+            divisions_y: 1,
+            kind: GridKind::Standard,
+            angle_x: 0.0,
+            angle_y: 90.0,
+            gutter_x: 0.0,
+            gutter_y: 0.0,
+            uniform: false,
+            fixed_ratio: false,
+            third_axis: false,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            line_color: None,
+            line_opacity: 1.0,
+            sub_color: None,
+            sub_opacity: 0.5,
+            link_colors: true,
         }
     }
 }
@@ -7817,12 +8220,53 @@ impl Document {
         }
     }
 
+    /// The master page master layer `layer` belongs to, if any (#4733).
+    pub fn master_page_of(&self, layer: LayerId) -> Option<&MasterPage> {
+        self.metadata
+            .master_pages
+            .iter()
+            .find(|m| m.layers.contains(&layer))
+    }
+
+    /// The master page applied to `page`, if any (#4733).
+    pub fn master_page_on(&self, page: PageId) -> Option<&MasterPage> {
+        self.metadata
+            .master_pages
+            .iter()
+            .find(|m| m.pages.contains(&page))
+    }
+
+    /// Whether master layer `layer` shows on the page at 0-based position
+    /// `index`: its scope and page range allow it, and a layer of a master
+    /// page shows only on the pages that master page is applied to
+    /// (#4733).
+    pub fn layer_shows_on(&self, layer: &Layer, index: usize) -> bool {
+        if !layer.applies_to(index) {
+            return false;
+        }
+        if self.metadata.master_pages.is_empty() {
+            return true;
+        }
+        match self.master_page_of(layer.id) {
+            None => true,
+            Some(m) => self.pages.get(index).is_some_and(|p| m.pages.contains(&p.id)),
+        }
+    }
+
+    /// Whether master layer `layer` is one that pages can lack (a page
+    /// range or a master page) and the page at `index` lacks it: its
+    /// objects are not picked or listed there.
+    pub fn layer_hidden_on(&self, layer: &Layer, index: usize) -> bool {
+        (layer.page_range.is_some() || self.master_page_of(layer.id).is_some())
+            && !self.layer_shows_on(layer, index)
+    }
+
     pub fn layers_for_page(&self, page: PageId) -> Result<Vec<&Layer>> {
         let idx = self.page_index(page)?;
         let masters = |front: bool| {
             self.master
                 .iter()
-                .filter(move |l| l.applies_to(idx) && l.in_front == front)
+                .filter(move |l| self.layer_shows_on(l, idx) && l.in_front == front)
         };
         let mut out: Vec<&Layer> = masters(false).collect();
         out.extend(self.pages[idx].layers.iter());
@@ -9530,6 +9974,7 @@ mod tests {
                     margins: None,
                     spacing: None,
                     source_xlsx: None,
+                    rounding: None,
                 }),
             ),
         ];
@@ -10416,6 +10861,7 @@ mod tests {
             offset: crate::geometry::Vec2::new(2.0, -2.0),
             color: crate::Color::BLACK,
             gap: 0.0,
+            expand: 0.0,
         }];
         let clip = Shape::new(
             ShapeId(5),

@@ -89,6 +89,14 @@ configurações, e **Aplicar** as guarda para a próxima vez.
   empilhadas cada monte é uma sequência e os montes se empilham em ordem.
   100 registros, 4 por folha, saem em 25 folhas, a primeira com 1, 26, 51 e
   76, a segunda com 2, 27, 52 e 77.
+- [[print.up_menu]], ao lado da grade: escolha de 2 a 108 páginas por folha
+  e as colunas e linhas são ajustadas para imprimi-las o maior possível;
+  [[print.up_most]] enche a folha com quantas páginas couberem sem
+  reduzi-las, para imprimir cartões ou etiquetas pequenas (A6, A7, A8) numa
+  folha grande.
+- [[print.repeat_sequence]], com várias páginas por folha: três modelos de
+  etiqueta em três páginas enchem a folha toda como 1 2 3 1 2 3 ..., cada um
+  com as suas marcas de corte, sem copiar as páginas no desenho.
 
 ## Livretos {#booklet}
 
@@ -166,14 +174,14 @@ tinta no submenu e continue editando; o desenho em si não muda.
 
 Algumas impressoras e formatos de arquivo antigos não sabem misturar objetos
 transparentes com o que está embaixo deles.
-[[menu.object > menu.object.flatten_transparency]] transforma os objetos
+[[menu.object > menu.object.transparency_group > menu.object.flatten_transparency]] transforma os objetos
 selecionados em um único bitmap opaco de como eles aparecem sobre o que está
 embaixo, a 300 dpi e com o formato deles, no mesmo lugar da pilha. Os objetos
 de baixo continuam como estão. Um único Desfazer volta tudo.
 
 ## Outras formas de imprimir {#other}
 
-- [[menu.file > menu.file.send_to]] salva um PDF na sua área de trabalho ou
+- [[menu.file > menu.file.export_group > menu.file.send_to]] salva um PDF na sua área de trabalho ou
   pasta de documentos, ou o anexa a um e-mail.
 - [[menu.file.publish_to_pdf]] grava um PDF com controle total das
   configurações; veja [Publicar em PDF](../file-formats/publish-pdf.md).

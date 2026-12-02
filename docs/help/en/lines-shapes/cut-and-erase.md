@@ -122,6 +122,13 @@ Tick **Use guidelines** on the property bar to let the guidelines shown
 on the page cut the objects into parts too, as if each were a line drawn
 across them. The guidelines stay where they are. It is off by default.
 
+Tick **Segments only** on the property bar to work on outlines instead of
+areas: the stretch of outline between two crossings under the pointer
+lights up, and a click on it, or a drag across several, makes each a new
+open line with the outline of the object it came from. The objects stay as
+they are. With <kbd>Alt</kbd> (or in Delete mode) the segments are deleted
+from their objects instead.
+
 ![The part under the Shape Builder pointer is hatched](../../img/lines-shapes-cut-and-erase-shape-builder-1.png)
 
 ![A drag across three parts lights each one up](../../img/lines-shapes-cut-and-erase-shape-builder-2.png)

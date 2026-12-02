@@ -3,7 +3,7 @@
 Rectangles and ellipses stay rectangles and ellipses after you draw them: you
 can change their corners, turn an ellipse into a pie or an arc, and still
 resize them freely. To edit them node by node, convert them to curves with
-[[menu.object > menu.object.convert_to_curves]].
+[[menu.object > menu.object.convert > menu.object.convert_to_curves]].
 
 ## Drawing with a box {#drawing}
 

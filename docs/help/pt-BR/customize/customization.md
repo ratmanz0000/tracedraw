@@ -71,8 +71,10 @@ ferramentas, e um clique dá aquela ao comando, nos menus e nas barras;
 [[menu.window.toolbar_toolbox]], [[menu.window.toolbar_status_bar]],
 [[bars.palette]] e as barras [[menu.window.toolbar_text]],
 [[menu.window.toolbar_zoom]] e [[menu.window.toolbar_transform]].
-[[options.reset]] devolve as barras. Em [[options.other]]: [[bars.lock]] e
-[[options.show_outline_flyout]].
+[[options.reset]] devolve as barras. Em [[options.other]]: [[bars.lock]],
+[[bars.property_wrap]], [[bars.property_icons]] (uma barra de propriedades mais longa que a janela
+passa para uma segunda e uma terceira linha; desligado, ela desliza numa
+linha só) e [[options.show_outline_flyout]].
 
 [[options.toolbar_drag_hint]]
 

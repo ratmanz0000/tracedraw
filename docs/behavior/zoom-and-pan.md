@@ -193,9 +193,40 @@
 ## Continuously panning past the sharp margin
 
 Small pans reuse the extra pixels around the sharp canvas texture.
+At the same zoom, the cached picture lands on whole device pixels
+and keeps one texel per device pixel during the pan.
 When a pan exposes more than a thin edge of the smaller whole-page
 preview, the main canvas requests a new texture while the drag is
 still in progress. Only one main render is in flight at a time.
+
+With exact pan patches enabled, visible missing pixels are submitted
+before the reserve, even after a jump with no overlap. Long visible
+edges send a smaller patch first. Reversing direction drops a pending
+reserve that no longer covers the viewport. The current snapshot keeps
+one spatial index in paint order. Shapes whose effect bounds cannot be
+proved remain candidates for every patch.
+
+A simple bottom bitmap and solid translucent filters immediately above it
+can share a 32 MiB composited underlay cache. Aligned power-of-two bitmap
+sampling shares fixed screen-pixel tiles across patches. Other scales only
+share an identical raster rectangle to keep bilinear rounding unchanged.
+Changing the drawing snapshot drops the cache. The cache does not change
+the bitmap filter or substitute a low-resolution whole-page preview.
+
+## Automatic stroke preview on heavy pages
+
+The desktop editor may show one temporary tile on a newly exposed edge
+while panning a page with at least 100 eligible open strokes, 1,000,000
+nodes in those strokes, and at least one visible bitmap of 64 million
+pixels or more. Only supported solid polylines use simplified geometry.
+The tolerance is at most 0.25 device pixels for the line geometry at
+the prepared zoom. Exact cached tiles win, and the exact pass replaces
+the temporary pixels without putting them in the exact tile cache.
+
+The preview is only available in Pick, Pan and Zoom, not while editing
+nodes or in the Pixels, focus, or wireframe view. The document geometry,
+output and saved files are unchanged. Set TRACEDRAW_STROKE_PREVIEW=0
+before starting TraceDraw to turn off this automatic preview.
 
 ## Progressive preview memory
 

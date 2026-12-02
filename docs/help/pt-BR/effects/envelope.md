@@ -55,10 +55,10 @@ do mesmo jeito.
   ele está agora, por cima do envelope que já tem.
 - **Copiar propriedades do envelope**: clique em outro objeto para copiar o
   envelope dele (como
-  [[menu.object > menu.object.copy_effect > menu.object.copy_envelope_from]]).
+  [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_envelope_from]]).
   Clique em um objeto sem envelope, como um círculo, uma estrela ou uma curva
   desenhada, para encaixar o texto ou os objetos selecionados na forma dele.
-- [[menu.object > menu.object.copy_effect > menu.object.envelope_from_top]]:
+- [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.envelope_from_top]]:
   selecione os objetos e, por cima deles, a forma onde encaixá-los; os outros
   preenchem essa forma onde ela está, e a forma some.
 - **Limpar envelope** remove o último envelope (moldura ou malha).

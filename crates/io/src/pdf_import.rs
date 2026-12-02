@@ -211,8 +211,46 @@ pub fn parse_with_options(
     out.warnings.dedup();
     if options.text_as_paragraphs && !options.text_as_curves {
         crate::pdf_paragraphs::make_paragraphs(&mut out.pages, &line_widths, &char_xs);
+    } else if !options.text_as_curves {
+        for page in &mut out.pages {
+            narrow_wide_lines(&mut page.shapes, &line_widths);
+        }
     }
     Ok(out)
+}
+
+/// Each line of text that comes out wider than the file draws it (its
+/// font missing, or some of its letters, as the Hindi of a page mostly in
+/// English, drawn by another font) narrowed to the file's width with its
+/// character width (#4741): it ran on over the words after it on the
+/// line. A line as wide as the file's, or narrower, stays as it is.
+fn narrow_wide_lines(shapes: &mut [Shape], widths: &HashMap<ShapeId, f64>) {
+    for s in shapes {
+        match &mut s.kind {
+            ShapeKind::Group { children } => narrow_wide_lines(children, widths),
+            ShapeKind::ClipFrame { contents, .. } => narrow_wide_lines(contents, widths),
+            ShapeKind::Text { spans, frame: None, on_path: None, .. } if spans.len() == 1 => {
+                let Some(&want) = widths.get(&s.id) else {
+                    continue;
+                };
+                let span = &mut spans[0];
+                let text = span.text.trim_end().to_string();
+                let drawn = tracedraw_text::fonts().measure(span, &text);
+                if let Some(pct) = narrowed_width_pct(drawn, want) {
+                    span.width_pct = pct;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The character width that fits a line `drawn` mm wide into the `want`
+/// mm the file gives it: only when it is more than 4% too wide, and never
+/// below 40%.
+fn narrowed_width_pct(drawn: f64, want: f64) -> Option<f64> {
+    (drawn.is_finite() && want.is_finite() && want > 0.0 && drawn > want * 1.04)
+        .then(|| (want / drawn * 100.0).clamp(40.0, 100.0))
 }
 
 // ----- Protected files ---------------------------------------------------
@@ -499,6 +537,10 @@ fn pdf_string(b: &[u8]) -> String {
 #[derive(Clone)]
 struct GState {
     ctm: Affine,
+    /// The CTM the content stream started with (the page's, or a form's
+    /// at its `Do` with its own matrix): pattern space is placed from
+    /// it, not from the CTM at the time the pattern is chosen (8.7.2).
+    pattern_ctm: Affine,
     fill: Option<Color>,
     stroke: Option<Color>,
     fill_pattern: Option<Fill>,
@@ -528,6 +570,7 @@ impl Default for GState {
     fn default() -> Self {
         GState {
             ctm: Affine::IDENTITY,
+            pattern_ctm: Affine::IDENTITY,
             fill: Some(Color::BLACK),
             stroke: Some(Color::BLACK),
             fill_pattern: None,
@@ -842,8 +885,14 @@ struct FontInfo {
     default_width: f64,
     type3_matrix: Option<Affine>,
     /// The embedded font program's outlines, read when text is imported
-    /// as curves.
+    /// as curves or when the file does not say what its glyphs stand for.
     glyphs: Option<crate::pdf_glyphs::GlyphSource>,
+    /// The file does not say which characters the glyphs are: a two-byte
+    /// font with no ToUnicode map, or a symbolic TrueType font with
+    /// neither a map nor an encoding. Its text is drawn as curves from
+    /// the embedded program; as text it came in empty or as wrong
+    /// letters, and Hebrew text of such a file was missing (#4645).
+    unmapped: bool,
 }
 
 impl FontInfo {
@@ -1745,6 +1794,7 @@ impl<'a> Importer<'a> {
         let content = self.doc.get_page_content(page_id);
         let mut gs = GState {
             ctm: base,
+            pattern_ctm: base,
             ..GState::default()
         };
         self.shapes.clear();
@@ -2826,6 +2876,7 @@ impl<'a> Importer<'a> {
         {
             gs.ctm *= m;
         }
+        gs.pattern_ctm = gs.ctm;
         if let Some(b) = self
             .get(&stream.dict, b"BBox")
             .and_then(|o| self.rect_of(o))
@@ -2886,6 +2937,75 @@ impl<'a> Importer<'a> {
     fn decode_image(&mut self, stream: &Stream) -> Option<(Vec<u8>, u32, u32)> {
         let (rgba, w, h) = self.decode_pixels(stream)?;
         Some((tracedraw_render_png(w, h, &rgba), w, h))
+    }
+
+    /// The samples of a fax-compressed (CCITTFaxDecode) picture, one bit
+    /// a pixel, rows padded to whole bytes, as the filter gives them: 0
+    /// black and 1 white unless `BlackIs1` says otherwise. Group 4 (`K`
+    /// below 0) and one-dimensional Group 3 (`K` 0) are read. Before, the
+    /// filter was not read at all and such a picture (a scanned black and
+    /// white page) was missing (#4644). Filters before it are undone first.
+    fn ccitt_samples(&self, stream: &Stream, filters: &[Vec<u8>], w: u32, h: u32) -> Option<Vec<u8>> {
+        let d = &stream.dict;
+        let data = if filters.len() > 1 {
+            let mut tmp = stream.clone();
+            tmp.dict.set(
+                "Filter",
+                Object::Array(
+                    filters[..filters.len() - 1]
+                        .iter()
+                        .map(|f| Object::Name(f.clone()))
+                        .collect(),
+                ),
+            );
+            tmp.dict.remove(b"DecodeParms");
+            tmp.decompressed_content().ok()?
+        } else {
+            stream.content.clone()
+        };
+        // The parameters of the last filter.
+        let parms = match self.get(d, b"DecodeParms") {
+            Some(Object::Dictionary(p)) => Some(p),
+            Some(Object::Array(a)) => a.last().and_then(|o| self.deref(o).as_dict().ok()),
+            _ => None,
+        };
+        let param = |key: &[u8]| parms.and_then(|p| self.get(p, key));
+        let k = param(b"K").and_then(Self::num).unwrap_or(0.0);
+        let black_is_1 = matches!(param(b"BlackIs1"), Some(Object::Boolean(true)));
+        let width = u16::try_from(w).ok()?;
+        let height = u16::try_from(h).ok()?;
+        let row = (w as usize).div_ceil(8);
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(row.checked_mul(h as usize)?).ok()?;
+        let mut lines = 0usize;
+        let mut put = |line: &[u16]| {
+            if lines >= h as usize {
+                return;
+            }
+            lines += 1;
+            let start = out.len();
+            out.resize(start + row, 0);
+            for (x, c) in fax::decoder::pels(line, width).enumerate() {
+                let white = c == fax::Color::White;
+                if white != black_is_1 {
+                    out[start + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        };
+        let read = if k < 0.0 {
+            fax::decoder::decode_g4(data.iter().copied(), width, Some(height), &mut put)
+        } else if k == 0.0 {
+            fax::decoder::decode_g3(data.iter().copied(), &mut put)
+        } else {
+            None
+        };
+        // A picture cut short keeps the lines read, the rest white.
+        if read.is_none() && lines == 0 {
+            return None;
+        }
+        let white = if black_is_1 { 0 } else { 0xff };
+        out.resize(row * h as usize, white);
+        Some(out)
     }
 
     /// An image XObject's RGBA pixels and size, as [`Self::decode_image`]
@@ -3072,11 +3192,21 @@ impl<'a> Importer<'a> {
                             self.warn(format!("image of {w} x {h} pixels too large; skipped"));
                             return None;
                         }
-                        match stream.decompressed_content() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                self.warn(format!("image data not decoded: {e}"));
-                                return None;
+                        if matches!(last, b"CCITTFaxDecode" | b"CCF") {
+                            match self.ccitt_samples(stream, &filters, w, h) {
+                                Some(d) => d,
+                                None => {
+                                    self.warn("fax-compressed (CCITT) image not decoded; skipped");
+                                    return None;
+                                }
+                            }
+                        } else {
+                            match stream.decompressed_content() {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    self.warn(format!("image data not decoded: {e}"));
+                                    return None;
+                                }
                             }
                         }
                     };
@@ -3282,7 +3412,9 @@ impl<'a> Importer<'a> {
                 .get(&pd, b"Shading")
                 .and_then(|o| self.dict_of(o))
                 .cloned()?;
-            return self.shading_fill(&sh, gs.ctm * matrix).map(Fill::Fountain);
+            return self
+                .shading_fill(&sh, gs.pattern_ctm * matrix)
+                .map(Fill::Fountain);
         }
         // Tiling pattern: the tile content is rendered into a vector
         // pattern fill when it is small enough, else its average colour.
@@ -3306,12 +3438,37 @@ impl<'a> Importer<'a> {
             // the page's open clip frame set aside and taken up again after.
             let saved_open = self.open.take();
             let saved = std::mem::take(&mut self.shapes);
-            let m = gs.ctm * matrix;
-            let scale = Self::scale_of(m);
+            // Pattern space to the page: the pattern's matrix from the
+            // CTM its content stream started with, not the CTM of the
+            // moment (a fill chosen after a `cm` that scales the text
+            // would otherwise blow the tiles up by that scale).
+            let m = gs.pattern_ctm * matrix;
+            let [a, b, c, d, _, _] = m.as_coeffs();
+            // Tiles that stay upright (flipped or not) are drawn in their
+            // own mm with Y up, from the corner of the box nearest the
+            // origin, and placed where that corner falls on the page;
+            // turned ones keep the scale only.
+            let upright = b.abs() < 1e-9 && c.abs() < 1e-9;
+            let (sx, sy) = if upright {
+                (a, d)
+            } else {
+                let s = Self::scale_of(m);
+                (s, s)
+            };
+            let corner = Point::new(
+                if sx < 0.0 { bbox.x1 } else { bbox.x0 },
+                if sy < 0.0 { bbox.y1 } else { bbox.y0 },
+            );
             let mut inner = GState {
-                ctm: Affine::scale(scale) * Affine::translate((-bbox.x0, -bbox.y0)),
+                ctm: Affine::scale_non_uniform(sx, sy) * Affine::translate((-corner.x, -corner.y)),
                 ..GState::default()
             };
+            // The tile stream's `Matrix` is the pattern's, taken in `m`
+            // above: drawing the tile as a form must not apply it again,
+            // or a pattern placed away from the origin draws its content
+            // outside its own tile and fills with nothing (#4632).
+            let mut tile = tile.clone();
+            tile.dict.remove(b"Matrix");
             let before = self.ops;
             self.draw_form(&tile, &mut inner, depth + 1);
             self.ops = before + 1;
@@ -3322,13 +3479,19 @@ impl<'a> Importer<'a> {
                 return None;
             }
             let tile_size = Size::new(
-                (xstep.abs() * scale).max(tracedraw_core::Pattern::MIN_TILE_MM),
-                (ystep.abs() * scale).max(tracedraw_core::Pattern::MIN_TILE_MM),
+                (xstep * sx).abs().max(tracedraw_core::Pattern::MIN_TILE_MM),
+                (ystep * sy).abs().max(tracedraw_core::Pattern::MIN_TILE_MM),
             );
+            let at = m * corner;
+            let placement = tracedraw_core::style::PatternPlacement {
+                offset_x: if upright { at.x } else { 0.0 },
+                offset_y: if upright { at.y } else { 0.0 },
+                ..Default::default()
+            };
             return Some(Fill::Pattern(tracedraw_core::Pattern::Vector {
                 shapes,
                 tile: tile_size,
-                placement: Default::default(),
+                placement,
             }));
         }
         None
@@ -3862,7 +4025,19 @@ impl<'a> Importer<'a> {
                 default_width *= s;
             }
         }
-        let glyphs = if self.curves && type3_matrix.is_none() {
+        let symbolic = descriptor.as_ref().is_some_and(|d| {
+            let flags = self.get(d, b"Flags").and_then(Self::num).unwrap_or(0.0) as i64;
+            flags & (1 << 2) != 0 && self.get(d, b"FontFile2").is_some()
+        });
+        // Only the identity encodings give the glyph of a code directly.
+        let identity = matches!(
+            self.get(fd, b"Encoding").and_then(|o| o.as_name().ok()),
+            Some(b"Identity-H" | b"Identity-V")
+        );
+        let unmapped = to_unicode.as_ref().is_none_or(|m| m.is_empty())
+            && ((two_byte && identity)
+                || (subtype == b"TrueType" && symbolic && self.get(fd, b"Encoding").is_none()));
+        let glyphs = if (self.curves || unmapped) && type3_matrix.is_none() {
             self.glyph_source(fd, &desc_font, descriptor.as_ref(), two_byte, one_byte)
         } else {
             None
@@ -3879,6 +4054,7 @@ impl<'a> Importer<'a> {
             default_width,
             type3_matrix,
             glyphs,
+            unmapped,
         }
     }
 
@@ -4377,7 +4553,7 @@ impl<'a> Importer<'a> {
         let invisible = gs.render_mode == 3 || gs.render_mode == 7;
         // Text as curves: each glyph's outline from the embedded font, in
         // place, as one filled object per string.
-        if let Some(glyphs) = font.glyphs.as_ref().filter(|_| self.curves) {
+        if let Some(glyphs) = font.glyphs.as_ref().filter(|_| self.curves || font.unmapped) {
             if let Some(r) = run.take() {
                 self.flush_run(r);
             }
@@ -6417,6 +6593,50 @@ mod tests {
         assert_eq!(texts, vec!["\u{5E9}\u{5DC}\u{5D5}\u{5DD}".to_string()]);
     }
 
+    /// #4741: a line whose font is missing comes in no wider than the
+    /// file draws it, its character width narrowed, so it does not run
+    /// over the words after it; a line that fits stays at 100%.
+    #[test]
+    fn a_line_in_a_missing_font_keeps_the_file_s_width() {
+        assert_eq!(narrowed_width_pct(10.3, 10.0), None);
+        assert_eq!(narrowed_width_pct(9.0, 10.0), None);
+        assert_eq!(narrowed_width_pct(20.0, 10.0), Some(50.0));
+        assert_eq!(narrowed_width_pct(100.0, 10.0), Some(40.0));
+        assert_eq!(narrowed_width_pct(f64::NAN, 10.0), None);
+        assert_eq!(narrowed_width_pct(12.0, 0.0), None);
+        // A font no system has, its letters half an em wide: "WWWW" in
+        // any stand-in is wider.
+        let font = "<< /Type /Font /Subtype /TrueType /BaseFont /NoSuchFontAnywhere /FirstChar 87 /LastChar 87 /Widths [500] >>".to_string();
+        let bytes = one_page(
+            "BT /F1 12 Tf 20 50 Td (WWWWWWWW) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let span = imp.pages[0]
+            .shapes
+            .iter()
+            .find_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some(spans[0].clone()),
+                _ => None,
+            })
+            .expect("a text");
+        let plain = TextSpan {
+            width_pct: 100.0,
+            ..span.clone()
+        };
+        let wide = tracedraw_text::fonts().measure(&plain, &plain.text);
+        if wide <= 0.0 {
+            return; // no font to draw it with here
+        }
+        // 8 letters of half an em at 12 pt, in mm.
+        let file = 8.0 * 0.5 * 12.0 * 25.4 / 72.0;
+        assert!(span.width_pct < 100.0, "{}", span.width_pct);
+        let now = tracedraw_text::fonts().measure(&span, &span.text);
+        assert!(now <= file * 1.05, "{now} <= {file}");
+    }
+
     /// A simple font whose codes A to O stand for Devanagari glyphs the
     /// way real Hindi PDFs map them: some to a letter with its virama, one
     /// to a whole conjunct.
@@ -7110,6 +7330,47 @@ mod tests {
         assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     }
 
+    /// A tiling pattern placed away from the origin by its matrix, and
+    /// chosen after a `cm` that scales the text, keeps its tiles at the
+    /// size and place its matrix gives from the page: the tile's content
+    /// was moved by the pattern's matrix a second time, out of its own
+    /// tile, and the tiles were scaled by the `cm`, so text filled with
+    /// a gradient picture came out with no gradient (#4632).
+    #[test]
+    fn a_tiling_pattern_keeps_its_place_and_size() {
+        let tile = stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 10] \
+             /XStep 20 /YStep 10 /Matrix [1 0 0 1 40 30]",
+            "0 0 1 rg 0 0 20 10 re f",
+        );
+        let bytes = one_page(
+            "q 3 0 0 3 0 0 cm /Pattern cs /P scn 10 5 10 5 re f Q",
+            "<< /Pattern << /P 5 0 R >> >>",
+            &[tile],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let p = &imp.pages[0];
+        assert_eq!(p.shapes.len(), 1, "{:?}", imp.warnings);
+        let Fill::Pattern(tracedraw_core::Pattern::Vector {
+            shapes,
+            tile,
+            placement,
+        }) = &p.shapes[0].fill
+        else {
+            panic!("{:?}", p.shapes[0].fill);
+        };
+        assert!((tile.width - 20.0 * PT_MM).abs() < 1e-6, "{tile:?}");
+        assert!((tile.height - 10.0 * PT_MM).abs() < 1e-6, "{tile:?}");
+        assert!((placement.offset_x - 40.0 * PT_MM).abs() < 1e-6);
+        assert!((placement.offset_y - 30.0 * PT_MM).abs() < 1e-6);
+        // The tile's square fills its own tile, not a place 40 pt away.
+        let b = shapes[0].bounds();
+        assert!(b.x0.abs() < 1e-6 && b.y0.abs() < 1e-6, "{b:?}");
+        assert!((b.x1 - 20.0 * PT_MM).abs() < 1e-6, "{b:?}");
+        assert!((b.y1 - 10.0 * PT_MM).abs() < 1e-6, "{b:?}");
+    }
+
     /// A PDF in RGB colours, clipped ones too, opens as an RGB document,
     /// and one in CMYK colours as a CMYK one, so a .cdr saved from it
     /// keeps its colour model (#3917).
@@ -7382,6 +7643,45 @@ mod tests {
         }
         .to_rgb8();
         assert_eq!([px[1].red(), px[1].green(), px[1].blue()], gold);
+    }
+
+    /// A fax-compressed (CCITT Group 4) black and white picture, as a
+    /// scanned page is stored, was not read and went missing (#4644). The
+    /// picture: 8 x 2, the first row white then black, the second black.
+    #[test]
+    fn fax_compressed_pictures_are_read() {
+        let g4: &[u8] = &[0x36, 0xc9, 0xa8, 0xa0, 0x02, 0x00, 0x20];
+        let read = |parms: &str| {
+            let mut image = format!(
+                "<< /Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 8 /Rows 2 {parms} >> /Length {} >>\nstream\n",
+                g4.len()
+            )
+            .into_bytes();
+            image.extend_from_slice(g4);
+            image.extend_from_slice(b"\nendstream");
+            let bytes = pdf_bin(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+                stream("", "q 80 0 0 20 10 10 cm /Im1 Do Q").into_bytes(),
+                image,
+            ]);
+            let mut ids = IdSource::default();
+            let imp = parse(&bytes, &mut ids).expect("parse");
+            let ShapeKind::Bitmap { png, .. } = &imp.pages[0].shapes[0].kind else {
+                panic!("{:?} {:?}", imp.pages[0].shapes.first().map(|s| &s.kind), imp.warnings);
+            };
+            let pm = tiny_skia::Pixmap::decode_png(png).expect("png");
+            pm.pixels().iter().map(|p| p.red()).collect::<Vec<_>>()
+        };
+        let px = read("");
+        assert_eq!(px.len(), 16);
+        assert_eq!(&px[..8], &[255, 255, 255, 255, 0, 0, 0, 0]);
+        assert!(px[8..].iter().all(|v| *v == 0), "{px:?}");
+        // BlackIs1 turns the samples over.
+        let px = read("/BlackIs1 true");
+        assert_eq!(&px[..8], &[0, 0, 0, 0, 255, 255, 255, 255]);
+        assert!(px[8..].iter().all(|v| *v == 255), "{px:?}");
     }
 
     /// A one-page PDF drawing the CMYK JPEG `jpeg` (8 x 8 pixels) with
@@ -8615,6 +8915,28 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["युक्ति", "मुश्किल", "स्कूल", "विश्वास", "उपयुक्त"]);
+    }
+
+    /// A two-byte font whose file says nothing of what its glyphs stand
+    /// for (no ToUnicode map, an identity encoding) came in as empty text,
+    /// and Hebrew text of such a PDF was missing (#4645): its glyphs are
+    /// drawn as curves from the embedded font, in place.
+    #[test]
+    fn glyphs_without_characters_come_in_as_curves() {
+        let bytes = glyph_pdf(&[&[1, 13, 14]], &[]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 1, "{shapes:?}");
+        let ShapeKind::Path { path, .. } = &shapes[0].kind else {
+            panic!("{:?}", shapes[0].kind);
+        };
+        assert!(path.elements().len() > 3);
+        assert_eq!(shapes[0].fill, Fill::Solid(Color::BLACK));
+        // With a map the glyphs stay text.
+        let bytes = glyph_pdf(&[&[1, 13, 14]], &[(1, "\u{0915}"), (13, "\u{0932}"), (14, "\u{092E}")]);
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        assert!(matches!(imp.pages[0].shapes[0].kind, ShapeKind::Text { .. }));
     }
 
     /// A PDF whose text is in an embedded Type 1 font (`FontFile`) with

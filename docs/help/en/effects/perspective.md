@@ -15,7 +15,7 @@ the four corners, as if printed on the tilted plane. A group holding
 pictures gets them in perspective with the rest of its objects.
 
 To copy the perspective of another object, use
-[[menu.object > menu.object.copy_effect > menu.object.copy_perspective_from]].
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_perspective_from]].
 
 ## Drawing in perspective {#draw}
 

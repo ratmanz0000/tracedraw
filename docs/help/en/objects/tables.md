@@ -57,6 +57,37 @@ The [[menu.text > menu.table]] submenu acts on the active cell and the selected 
 The same commands are in the right-click menu of a selected table, an
 imported spreadsheet too, under Table.
 
+## Rounded corners and styles {#rounded-styles}
+
+In [[table.options]] on the property bar, [[table.rounded]] rounds
+[[table.round_outer]], [[table.round_top]], [[table.round_bottom]],
+[[table.round_cells_apart]] or [[table.round_cells_together]], with the
+[[table.round_radius]] you type. The outer lines stop where the curve starts,
+and the corner cells' fills round with it.
+
+[[menu.text > menu.table > menu.table.templates]], or [[table.templates]] on the
+property bar, gives the whole table a ready look in one step: borders, a dark
+or grey header with bold text, tinted rows and rounding. The text and the
+sizes of the rows and columns stay, so you can try another style or undo.
+
+## A table in parts {#parts}
+
+- [[menu.text > menu.table > menu.table.split_table]]: click a cell of the row
+  the second part should start with, then choose the command. The rows above
+  stay; the rest becomes a table of its own just below, which you can move
+  anywhere, the header rows repeated on top.
+- [[menu.text > menu.table > menu.table.attach_parts]] joins every part back
+  into one table where the first part is, without the repeated header rows.
+- [[menu.text > menu.table > menu.table.flow_pages]] cuts a long table at the
+  bottom page margin and carries the rest on at the top margin of the next
+  pages, adding pages when needed. After editing the table, choose it again to
+  lay the parts out anew.
+
+How many header rows each later part repeats is set in [[table.options]]
+([[table.repeat_header]], 1 at first). With a part selected, a dashed line
+links the parts on the page, and a note says on which page the table goes on.
+The same commands are in the right-click menu of a table.
+
 ## Converting text and tables {#convert}
 
 - [[menu.table.convert_text_to_table]]: each paragraph of the selected

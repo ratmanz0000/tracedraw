@@ -84,6 +84,28 @@ off too and is lit while it is on (#1019).
 - Checks: `ui::dialogs::tests::the_multipage_pages_dialog_keeps_the_range_and_shows_the_view`,
   `pick_drag_tests::the_page_bar_chooses_the_multipage_view_s_pages`.
 
+## Choosing pages together
+
+- Pages are chosen by the checkbox on each row of the Pages panel
+  (Shift: the range from the last one ticked), by Layout > Select All
+  Pages, or by Layout > Select Pages, which turns the Multipage View on
+  and makes a click choose a page (Shift: range from the anchor, Ctrl:
+  toggle) and a drag choose every page its rectangle touches, edges
+  included, instead of picking objects. Choosing Select Pages again
+  goes back to objects. The choice is outlined on the pages and is not
+  saved with the drawing.
+- The Pages panel's Selected pages section acts on every chosen page in
+  one undo step: quarter turns left and right (the page's width and
+  height swap and its contents turn about the page's middle), turn
+  upside down, any angle (counterclockwise about the middle; 90 and 270
+  also turn the page), flip left to right and top to bottom, scale the
+  contents by a percentage (pages keep their size), give the pages one
+  size (contents kept in the middle, at least 1 mm) and delete them.
+  Deleting never removes every page, and text flowing across the
+  deleted pages is reflowed.
+- Checks: `page_batch::tests::quarter_turns_swap_the_page_sides`,
+  `page_batch::tests::chosen_pages_change_together`.
+
 ## Working
 
 - The current page is edited as in the normal view: rulers, guides,

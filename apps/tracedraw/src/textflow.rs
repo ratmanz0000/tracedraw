@@ -433,38 +433,6 @@ impl App {
         true
     }
 
-    /// The frame whose flow tab is under the screen point `at` (Pick
-    /// tool): a frame shown with a tab that flows into no other frame.
-    pub fn flow_tab_at(&self, at: egui::Pos2) -> Option<ShapeId> {
-        self.shown_text_frames(None)
-            .into_iter()
-            .filter(|f| (f.overflow || f.chosen) && !f.linked)
-            .find(|f| {
-                let a = self.view.to_screen(f.corners[0]);
-                let b = self.view.to_screen(f.corners[1]);
-                crate::canvas::flow_tab_rect(a, b, self.handle_size())
-                    .expand(2.0)
-                    .contains(at)
-            })
-            .map(|f| f.id)
-    }
-
-    /// The frame whose top tab is under the screen point `at` (Pick
-    /// tool): a picked frame that no other frame flows into yet.
-    pub fn flow_in_tab_at(&self, at: egui::Pos2) -> Option<ShapeId> {
-        self.shown_text_frames(None)
-            .into_iter()
-            .filter(|f| f.chosen && !f.receives)
-            .find(|f| {
-                let a = self.view.to_screen(f.corners[3]);
-                let b = self.view.to_screen(f.corners[2]);
-                crate::canvas::flow_in_tab_rect(a, b, self.handle_size())
-                    .expand(2.0)
-                    .contains(at)
-            })
-            .map(|f| f.id)
-    }
-
     /// The flow tab under the screen point `at` whatever the tool, with
     /// whether it is a frame's top tab (`true`: text flows into it) or
     /// its bottom one. Nothing is looked up while no frame can show (no
@@ -973,11 +941,155 @@ pub fn link_and_flow_marked_frames(doc: &mut tracedraw_core::Document) {
     }
 }
 
+/// A word-processor text laid out page by page (#4780): one paragraph
+/// frame at `place` for each page the text fills, the text that does not
+/// fit a frame going on in the next. The file's page breaks start a new
+/// frame; the frames between two breaks are linked, so editing flows the
+/// text over them as in any linked chain. `id` gives each frame its
+/// identity. In page order, at least one.
+pub fn paginate_text(
+    imported: tracedraw_io::text_import::ImportedText,
+    place: tracedraw_io::text_import::Placement,
+    mut id: impl FnMut() -> ShapeId,
+) -> Vec<Shape> {
+    use tracedraw_core::document::ParagraphStyle;
+    let align = imported.align;
+    let size = place.size;
+    let origin = Point::new(
+        place.origin_top_left.x,
+        place.origin_top_left.y - place.size.height,
+    );
+    let frame_of = |spans: Vec<TextSpan>| ShapeKind::Text {
+        spans,
+        origin,
+        frame: Some(size),
+        align,
+        para: ParagraphStyle::default(),
+        on_path: None,
+    };
+    // The sections between page breaks, each without the newline that
+    // ended its last paragraph.
+    let mut sections: Vec<Vec<TextSpan>> = Vec::new();
+    let mut rest = tracedraw_core::merge_equal_spans(imported.spans);
+    let mut taken = 0usize;
+    for b in imported.page_breaks {
+        let Some(at) = b.checked_sub(taken).filter(|at| *at > 0) else {
+            continue;
+        };
+        let (mut head, tail) = tracedraw_core::split_spans_at(&rest, at);
+        if let Some(last) = head.last_mut() {
+            if last.text.ends_with('\n') {
+                last.text.pop();
+            }
+        }
+        sections.push(head);
+        rest = tail;
+        taken = b;
+    }
+    sections.push(rest);
+    let fonts = tracedraw_text::fonts();
+    let mut out: Vec<Shape> = Vec::new();
+    for section in sections {
+        let mut chain: Vec<Shape> = Vec::new();
+        let mut rest = section;
+        loop {
+            let total = tracedraw_core::spans_char_count(&rest);
+            let fitted = fonts
+                .layout(&TextRequest {
+                    spans: &rest,
+                    frame: Some(size),
+                    align,
+                    para: &ParagraphStyle::default(),
+                    on_path: None,
+                })
+                .fitted_chars;
+            // Everything fits, or nothing does (a letter larger than the
+            // frame): the frame takes the rest. At most 2000 pages.
+            if fitted == 0 || fitted >= total || out.len() + chain.len() >= 2000 {
+                chain.push(Shape::new(id(), frame_of(std::mem::take(&mut rest))));
+                break;
+            }
+            let (head, tail) = tracedraw_core::split_spans_at(&rest, fitted);
+            chain.push(Shape::new(id(), frame_of(head)));
+            rest = tail;
+        }
+        let ids: Vec<ShapeId> = chain.iter().map(|s| s.id).collect();
+        for (i, s) in chain.iter_mut().enumerate() {
+            let prev = i.checked_sub(1).map(|j| ids[j]);
+            let next = ids.get(i + 1).copied();
+            let data = with_key(std::mem::take(&mut s.data), PREV, prev);
+            s.data = with_key(data, NEXT, next);
+        }
+        out.extend(chain);
+    }
+    for s in &mut out {
+        s.fill = tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK);
+        s.stroke = None;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tracedraw_core::geometry::{Affine, Point, Size};
     use tracedraw_core::TextAlign;
+
+    /// #4780: a text longer than one page is laid over as many frames as
+    /// it fills, linked one to the next, all of it kept; a page break of
+    /// the file starts a frame of its own, not linked to the one before.
+    #[test]
+    fn a_long_text_is_laid_over_linked_frames_page_by_page() {
+        use tracedraw_io::text_import::{ImportedText, Placement};
+        let para = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(6);
+        let text = vec![para.as_str(); 40].join("\n");
+        let total = text.chars().count();
+        let imported = ImportedText {
+            spans: vec![TextSpan::new(text.clone(), "DejaVu Sans", 12.0)],
+            ..Default::default()
+        };
+        let place = Placement {
+            origin_top_left: Point::new(10.0, 140.0),
+            size: Size::new(100.0, 130.0),
+        };
+        let mut n = 0u64;
+        let frames = paginate_text(imported, place, || {
+            n += 1;
+            ShapeId(1000 + n)
+        });
+        assert!(frames.len() >= 3, "{} frames", frames.len());
+        let kept: usize = frames
+            .iter()
+            .map(|f| match &f.kind {
+                ShapeKind::Text { spans, .. } => tracedraw_core::spans_char_count(spans),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(kept, total, "no letter lost");
+        assert_eq!(data_id(&frames[0].data, NEXT), Some(frames[1].id));
+        assert_eq!(data_id(&frames[1].data, PREV), Some(frames[0].id));
+        assert_eq!(data_id(&frames.last().unwrap().data, NEXT), None);
+
+        // A break after the first paragraph: that paragraph alone, then
+        // the rest in a chain of its own.
+        let imported = ImportedText {
+            spans: vec![TextSpan::new("One\nTwo", "DejaVu Sans", 12.0)],
+            page_breaks: vec![4],
+            ..Default::default()
+        };
+        let frames = paginate_text(imported, place, || {
+            n += 1;
+            ShapeId(1000 + n)
+        });
+        assert_eq!(frames.len(), 2);
+        let text_of = |s: &Shape| match &s.kind {
+            ShapeKind::Text { spans, .. } => tracedraw_core::spans_text(spans),
+            _ => String::new(),
+        };
+        assert_eq!(text_of(&frames[0]), "One");
+        assert_eq!(text_of(&frames[1]), "Two");
+        assert_eq!(data_id(&frames[0].data, NEXT), None);
+    }
 
     fn frame(app: &mut App, text: &str, w: f64, h: f64) -> ShapeId {
         let kind = ShapeKind::Text {
@@ -1083,7 +1195,7 @@ mod tests {
             app.handle_size(),
         );
         assert!(tab.top() > edge.y);
-        assert_eq!(app.flow_tab_at(tab.center()), Some(a));
+        assert_eq!(app.any_flow_tab_at(tab.center()).filter(|(_, incoming)| !incoming).map(|(id, _)| id), Some(a));
         app.start_text_link(a);
         assert_eq!(app.pending_text_link, Some(a));
         // On to page 2, a click on its empty space.
@@ -1108,7 +1220,7 @@ mod tests {
         // A frame that flows on has no tab to click.
         app.page = first_page;
         app.select(vec![a]);
-        assert_eq!(app.flow_tab_at(tab.center()), None);
+        assert_eq!(app.any_flow_tab_at(tab.center()).filter(|(_, incoming)| !incoming).map(|(id, _)| id), None);
     }
 
     fn text_of(app: &App, id: ShapeId) -> String {
@@ -1338,8 +1450,9 @@ mod tests {
         app.select(vec![b]);
         let shown = app
             .shown_text_frames(None)
-            .into_iter()
+            .iter()
             .find(|f| f.id == b)
+            .copied()
             .expect("the frame is shown");
         assert!(shown.overflow && !shown.linked && shown.receives);
         app.undo();

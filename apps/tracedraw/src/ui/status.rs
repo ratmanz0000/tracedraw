@@ -146,6 +146,12 @@ pub fn object_info(app: &App) -> String {
                 ),
                 k => kind_name(k),
             };
+            // A bitmap says its resolution on the page too: the pixel
+            // size alone does not tell whether it prints sharp (#4639).
+            let dpi = crate::bitmap_file::dpi(s);
+            if dpi > 0.0 {
+                kind = format!("{kind}, {} dpi", dpi.round());
+            }
             if app.is_effect_clone(s.id) {
                 kind = format!("{kind} ({})", tr("status.effect_clone"));
             }
@@ -551,7 +557,14 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
         (left, tr("status.object_information"))
     } else {
         let configured = match app.settings.status_info {
-            StatusInfo::ToolHints => tool_hint(app),
+            StatusInfo::ToolHints => {
+                let hint = tool_hint(app);
+                match crate::ui::propbar::status_bar_hint() {
+                    Some(bar) if hint.is_empty() => bar,
+                    Some(bar) => format!("{hint}    {bar}"),
+                    None => hint,
+                }
+            }
             StatusInfo::ObjectDetails => object_details(app),
             StatusInfo::CursorCoordinates => cursor_coordinates(app),
             StatusInfo::DocumentColor => document_color(app),
@@ -630,10 +643,16 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
             .galley(Pos2::new(x, cy - g.size().y / 2.0), g, Tokens::text());
     }
 
-    let fill_part = Rect::from_min_max(
+    let mut fill_part = Rect::from_min_max(
         Pos2::new(fill_x, row.min.y),
         Pos2::new(outline_x - 8.0, row.max.y),
     );
+    // An eyedropper at the end of the fill and of the outline part
+    // (#4671): a colour picked goes to the fill, or the outline, of the
+    // objects clicked next.
+    if doc && status_dropper(ui, &painter, &mut fill_part, "status_fill_dropper", "status.fill_eyedropper") {
+        app.status_eyedropper(false);
+    }
     let (fill_hit, fill_resp) = Indicator {
         id: "status_fill",
         icon: Tool::InteractiveFill,
@@ -653,10 +672,15 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     if doc {
         drag_fill(app, ui, &fill_resp, &fill, fill_swatch);
     }
-    let outline_part = Rect::from_min_max(
+    let mut outline_part = Rect::from_min_max(
         Pos2::new(outline_x, row.min.y),
         Pos2::new(theme_btn.min.x - 8.0, row.max.y),
     );
+    if doc
+        && status_dropper(ui, &painter, &mut outline_part, "status_outline_dropper", "status.outline_eyedropper")
+    {
+        app.status_eyedropper(true);
+    }
     let (outline_hit, _) = Indicator {
         id: "status_outline",
         icon: Tool::OutlinePen,
@@ -811,8 +835,9 @@ impl Indicator<'_> {
         (resp.double_clicked(), resp)
     }
 
-    /// The width of the part without its text: icon, swatch and gaps.
-    const MIN_W: f32 = 22.0 + 3.0 + 26.0 + 5.0;
+    /// The width of the part without its text: icon, swatch, gaps and
+    /// the eyedropper at its end (#4671).
+    const MIN_W: f32 = 22.0 + 3.0 + 26.0 + 5.0 + DROPPER_W;
 
     /// The width a part needs to show `text` whole.
     fn width_for(painter: &egui::Painter, text: &str) -> f32 {
@@ -826,6 +851,27 @@ impl Indicator<'_> {
             .x;
         Self::MIN_W + w.ceil() + 2.0
     }
+}
+
+/// Room for the eyedropper at the end of the fill and outline parts.
+const DROPPER_W: f32 = 22.0;
+
+/// The eyedropper at the right end of `part`, which loses its room; true
+/// when clicked (#4671).
+fn status_dropper(ui: &mut Ui, painter: &egui::Painter, part: &mut Rect, id: &str, tip: &str) -> bool {
+    if part.width() < Indicator::MIN_W {
+        return false;
+    }
+    let r = Rect::from_center_size(Pos2::new(part.max.x - DROPPER_W / 2.0, part.center().y), Vec2::splat(20.0));
+    part.max.x -= DROPPER_W;
+    let resp = ui
+        .interact(r, egui::Id::new(id), Sense::click())
+        .rich_tip(crate::ui::tips::keyed(tip));
+    if resp.hovered() {
+        painter.rect_filled(r, 2.0, Tokens::tool_hover());
+    }
+    crate::ui::icons::draw(painter, r.shrink(2.0), Tool::ColorEyedropper, Tokens::icon());
+    resp.clicked()
 }
 
 /// How long a status message stays before the tool hint has the field
@@ -1265,13 +1311,17 @@ mod tests {
             })
             .expect("bitmap");
         app.select(vec![c]);
-        assert_eq!(object_info(&app), "Bitmap 1 x 1 px (RGB) on Layer 1");
+        // And its resolution: 1 pixel over 10 mm (#4639).
+        assert_eq!(object_info(&app), "Bitmap 1 x 1 px (RGB), 3 dpi on Layer 1");
         app.run(tracedraw_core::Command::ConvertColors {
             shapes: vec![c],
             to: tracedraw_core::color_convert::ColorTarget::Cmyk,
             spots: false,
         });
-        assert_eq!(object_info(&app), "Bitmap 1 x 1 px (CMYK) on Layer 1");
+        assert_eq!(
+            object_info(&app),
+            "Bitmap 1 x 1 px (CMYK), 3 dpi on Layer 1"
+        );
         app.select(vec![a, b]);
         assert!(tool_hint(&app).contains("again"));
     }

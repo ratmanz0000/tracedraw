@@ -1219,6 +1219,8 @@ struct Writer<'a> {
     unit: f64,
     /// How outlines' curves are written (#4012).
     curves: DxfCurves,
+    /// Text written as its letters' curves (#4807).
+    text_as_curves: bool,
 }
 
 impl Writer<'_> {
@@ -1523,12 +1525,13 @@ impl Writer<'_> {
                 }
                 return;
             }
+            // As curves: the letters' outlines, as any other shape (#4807).
             ShapeKind::Text {
                 spans,
                 origin,
                 align,
                 ..
-            } => {
+            } if !self.text_as_curves => {
                 let text: String = spans.iter().map(|s| s.text.as_str()).collect();
                 let size_pt = spans.first().map(|s| s.size_pt).unwrap_or(12.0);
                 let color = match &shape.fill {
@@ -2118,6 +2121,9 @@ pub struct DxfOptions {
     pub units: DxfUnits,
     /// How curves are written (#4012).
     pub curves: DxfCurves,
+    /// Text as the curves of its letters, for cutters and machines that
+    /// read no TEXT entities (#4807); otherwise TEXT entities.
+    pub text_as_curves: bool,
 }
 
 /// Write one page as an ASCII DXF of the AutoCAD 2000 dialect (AC1015),
@@ -2150,6 +2156,7 @@ pub fn page_to_dxf_with(doc: &Document, page_index: usize, opts: &DxfOptions) ->
         layer: "0".into(),
         unit,
         curves: opts.curves,
+        text_as_curves: opts.text_as_curves,
     };
     // The page in drawing units.
     let size = tracedraw_core::geometry::Size::new(page.size.width / unit, page.size.height / unit);
@@ -2664,6 +2671,50 @@ mod tests {
             ShapeKind::Text { spans, .. } => assert_eq!(spans[0].text, "Hi there"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #4807: with Text as curves the letters go out as filled curves, no
+    /// TEXT entity, for machines that read none.
+    #[test]
+    fn text_as_curves_writes_the_letters_outlines() {
+        let mut doc = Document::new("t", Size::new(100.0, 50.0));
+        let mut ids = doc.ids().clone();
+        let mut t = Shape::new(
+            ids.shape(),
+            ShapeKind::Text {
+                spans: vec![TextSpan::new("Hi", "Liberation Sans", 24.0)],
+                origin: Point::new(20.0, 30.0),
+                frame: None,
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            },
+        );
+        t.fill = Fill::Solid(Color::BLACK);
+        doc.pages[0].layers[0].shapes = vec![t];
+        doc.set_ids(ids);
+        let entities = |out: &str, kind: &str| {
+            out.lines()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .filter(|w| w[0].trim() == "0" && w[1].trim() == kind)
+                .count()
+        };
+        let plain = page_to_dxf(&doc, 0);
+        assert_eq!(entities(&plain, "TEXT"), 1);
+        let curves = page_to_dxf_with(
+            &doc,
+            0,
+            &DxfOptions {
+                text_as_curves: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(entities(&curves, "TEXT"), 0);
+        assert!(entities(&curves, "HATCH") >= 1, "letters filled");
+        // The letters' outlines (as the font gives them) bound the hatch.
+        let vertices = |out: &str| out.lines().filter(|l| l.trim() == "10").count();
+        assert!(vertices(&curves) > vertices(&plain));
     }
 
     /// #4012: a curved outline goes out as arcs that follow it within a

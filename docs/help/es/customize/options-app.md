@@ -26,8 +26,6 @@ izquierda.
   [[options.node_tracking]] (desactivado: si se activa, la herramienta
   [[tool.pick]] puede arrastrar los nodos de una curva seleccionada).
 - [[options.full_screen_preview]]: [[options.show_page_border]].
-- [[options.wheel_default_action]]: [[options.wheel_zoom]] (opción
-  predeterminada) o [[options.wheel_scroll]].
 - [[options.open_view]]: [[options.open_view_page]] (opción predeterminada),
   [[options.open_view_objects]], [[options.open_view_width]],
   [[options.open_view_height]], [[options.open_view_actual]], [[options.open_view_percent]] o

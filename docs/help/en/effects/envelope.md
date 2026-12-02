@@ -49,11 +49,11 @@ it. In the unconstrained mode the property bar also has **Add node** and
 - **Add new envelope** puts a fresh frame around the object as it now looks,
   over the envelope it has.
 - **Copy envelope properties**: click another object to copy its envelope (as
-  [[menu.object > menu.object.copy_effect > menu.object.copy_envelope_from]]).
+  [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_envelope_from]]).
   Click an object without an envelope, such as a circle, a star or a curve
   you drew, to fit the selected text or objects into its shape: they move
   into that shape and fill it.
-- [[menu.object > menu.object.copy_effect > menu.object.envelope_from_top]]:
+- [[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.envelope_from_top]]:
   select the objects and, on top of them, the shape to fit them into; the
   others fill that shape where it lies, and the shape itself goes.
 - **Clear envelope** removes the last envelope (a frame or a mesh).

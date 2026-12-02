@@ -32,7 +32,7 @@ impostato nel pannello [[docker.bevel]]; aprilo con
 4. Fai clic su [[docker.apply]].
 
 Per copiare uno smusso da un altro oggetto, usa
-[[menu.object > menu.object.copy_effect > menu.object.copy_bevel_from]].
-[[menu.object > menu.object.clear_effect]] lo rimuove. Anche il pannello
+[[menu.object > menu.object.effect_group > menu.object.copy_effect > menu.object.copy_bevel_from]].
+[[menu.object > menu.object.effect_group > menu.object.clear_effect]] lo rimuove. Anche il pannello
 dell'estrusione ha uno smusso per la faccia anteriore; vedi
 [Estrusioni](extrude.md#settings).

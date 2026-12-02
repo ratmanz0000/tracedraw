@@ -96,6 +96,53 @@ fn box_settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) {
     row(ui, &tr("tracecut.box_gap"), |ui| {
         length(ui, units, &mut s.gap, boxes::GAP_RANGE, "tracecut.box_gap")
     });
+    // Fitting the joints to the material and the cut (#4758).
+    len_row(
+        ui,
+        units,
+        "tracecut.box_play",
+        &mut s.play,
+        boxes::PLAY_RANGE,
+    );
+    len_row(
+        ui,
+        units,
+        "tracecut.box_burn",
+        &mut s.burn,
+        boxes::BURN_RANGE,
+    );
+    // Inside corners a round bit can cut (#4757).
+    row(ui, &tr("tracecut.box_relief"), |ui| {
+        choice(
+            ui,
+            "box_relief",
+            &mut s.relief,
+            &[
+                (boxes::Relief::None, "tracecut.box_relief_none"),
+                (boxes::Relief::DogBone, "tracecut.box_relief_dogbone"),
+                (boxes::Relief::TBone, "tracecut.box_relief_tbone"),
+            ],
+            "tracecut.box_relief",
+        )
+    });
+    if s.relief != boxes::Relief::None {
+        len_row(
+            ui,
+            units,
+            "tracecut.box_tool",
+            &mut s.tool,
+            boxes::TOOL_RANGE,
+        );
+    }
+    // Dividers inside the box (#4758).
+    for (key, v) in [
+        ("tracecut.box_dividers_x", &mut s.dividers_x),
+        ("tracecut.box_dividers_y", &mut s.dividers_y),
+    ] {
+        row(ui, &tr(key), |ui| {
+            whole(ui, v, (0, boxes::MAX_DIVIDERS), key)
+        });
+    }
 }
 
 /// Cutting Grid: the size (or the selection's), the columns and rows

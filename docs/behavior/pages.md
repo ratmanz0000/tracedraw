@@ -218,3 +218,40 @@ are cached and drawn again once the drawing changes, one page a frame,
 the others keeping their old picture meanwhile, so a drawing of many
 pages does not lag; View > Page Sorter still shows every page large
 (`ui::preview::tests::page_thumbs_are_drawn_one_a_frame_and_follow_changes`).
+
+## Master pages
+
+Master pages (#4733) are kept in the document's properties
+(`metadata.master_pages`): each has a prefix ("A"), a name ("Master"),
+its master layers and the pages it is applied to, by page id, so pages
+keep their master page when they are moved. A master layer of a master
+page shows on a page only when that page has the master page (and its
+own scope allows it); master layers of no master page show on every page
+as before. Drawing, printing, exporting, the Objects panel, picking and
+page numbers all use `Document::layer_shows_on`.
+
+- New Master Page (the Pages panel): the next free prefix (A to Z, then
+  AA...). With facing pages it gets "X-Master (left)" and "X-Master
+  (right)" layers (the right one on the pages on the right side for the
+  document's first page side), else one "X-Master" layer. The first
+  master page of a drawing is applied to every page in the same undo
+  step. Duplicate copies the chosen one's layers and objects.
+- Delete removes the master page and its layers; its pages have no
+  master page. Renaming changes the prefix and name, and layer names that
+  start with the old title follow. An empty or taken prefix is refused.
+- Apply to This Page, Apply to pages typed as a page range ("1-4, 7"; an
+  invalid range says so), and the page's right-click Master Page submenu
+  (None, every master page with the page's own ticked, New Master Page
+  for This Page). Applying takes the pages from any other master page.
+- A page inserted after a page, added at the end, or duplicated takes
+  that page's master page.
+- Edit (or a double-click on the picture) goes to the current page if it
+  has the master page, else to its first page, and makes the master
+  page's layer for that page's side the active layer; a master page on no
+  page says so.
+- The Pages panel draws each master page from its layers alone, two
+  pages side by side when it has left and right layers, and shows each
+  page's prefix after its name.
+(`tracedraw_core::command::tests::master_pages_show_only_on_their_pages`,
+`master_pages::tests::master_pages_are_made_applied_and_edited`,
+`master_pages::tests::prefixes_run_from_a_to_z_then_aa`)

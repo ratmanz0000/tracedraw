@@ -2806,6 +2806,7 @@ pub fn page_to_emf(doc: &tracedraw_core::Document, page_index: usize) -> Vec<u8>
         max_handle: 1,
         page_h: h,
         symbols: &doc.symbols,
+        clip: None,
     };
     // Header, patched at the end.
     wr.out.resize(108, 0);
@@ -2857,6 +2858,34 @@ pub fn page_to_emf(doc: &tracedraw_core::Document, page_index: usize) -> Vec<u8>
     wr.out
 }
 
+/// The path's points are numbers within reach of the shape operations.
+fn measurable(path: &BezPath) -> bool {
+    let b = path.bounding_box();
+    [b.x0, b.y0, b.x1, b.y1]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() < 1e7)
+}
+
+/// The area `a` and `b` share, both read with `rule`; `None` when either
+/// holds points out of reach.
+fn intersect_shapes(
+    a: &BezPath,
+    b: &BezPath,
+    rule: tracedraw_core::shaping::FillRule,
+) -> Option<BezPath> {
+    if !measurable(a) || !measurable(b) {
+        return None;
+    }
+    // `b` is a shape operation's result (or a frame's outline), its holes
+    // turning the other way, so either rule reads it alike.
+    Some(tracedraw_core::shaping::overlay_with(
+        a,
+        b,
+        tracedraw_core::shaping::Op::Intersect,
+        rule,
+    ))
+}
+
 fn push_i32(v: &mut Vec<u8>, x: i32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
@@ -2868,6 +2897,11 @@ struct EmfWriter<'a> {
     max_handle: u32,
     page_h: f64,
     symbols: &'a [tracedraw_core::document::Symbol],
+    /// The area clip frames leave visible (page space), cut out of each
+    /// path as its shape rather than set as a clip path: a program that
+    /// reads a clip path as a region of device pixels drew every clipped
+    /// curve as steps (#4309).
+    clip: Option<BezPath>,
 }
 
 impl EmfWriter<'_> {
@@ -3040,6 +3074,31 @@ impl EmfWriter<'_> {
         if path.elements().is_empty() {
             return;
         }
+        // Inside a clip frame: the part of the path inside it, its
+        // outline cut where it leaves it (#4309).
+        if let Some(clip) = self.clip.clone() {
+            let rule = if even_odd {
+                tracedraw_core::shaping::FillRule::EvenOdd
+            } else {
+                tracedraw_core::shaping::FillRule::NonZero
+            };
+            let saved = self.clip.take();
+            if !matches!(fill, Fill::None) {
+                if let Some(inside) = intersect_shapes(path, &clip, rule) {
+                    self.fill_and_stroke(&inside, fill, None, scale, true);
+                }
+            }
+            if stroke.is_some() && measurable(path) && measurable(&clip) {
+                let cut = tracedraw_core::shaping::cut_open(
+                    path,
+                    std::slice::from_ref(&clip),
+                    tracedraw_core::shaping::Keep::Inside,
+                );
+                self.fill_and_stroke(&cut, &Fill::None, stroke, scale, even_odd);
+            }
+            self.clip = saved;
+            return;
+        }
         self.record(19, &[if even_odd { 1 } else { 2 }]);
         let pen = self.pen(stroke, scale);
         match fill {
@@ -3082,9 +3141,27 @@ impl EmfWriter<'_> {
         if b.width() <= 0.0 || b.height() <= 0.0 {
             return;
         }
-        self.record(33, &[]); // SAVEDC
-        self.path(path);
-        self.record(67, &[5]); // SELECTCLIPPATH RGN_COPY
+        // Each band is cut to the path as its shape, not drawn through a
+        // clip path, which some programs read as device pixels and draw
+        // as steps (#4309).
+        let area = path.clone();
+        let band_fill = |wr: &mut Self, band: &BezPath, color: Color| {
+            let Some(piece) =
+                intersect_shapes(band, &area, tracedraw_core::shaping::FillRule::EvenOdd)
+            else {
+                return;
+            };
+            if piece.elements().is_empty() {
+                return;
+            }
+            wr.record(19, &[1]);
+            let br = wr.brush(color);
+            wr.select(br);
+            wr.path(&piece);
+            let r = wr.bounds(&piece);
+            wr.record(62, &r);
+            wr.delete(br);
+        };
         let n = 64;
         match f.kind {
             tracedraw_core::style::FountainKind::Linear => {
@@ -3115,17 +3192,13 @@ impl EmfWriter<'_> {
                         c + along * s0 + across * diag,
                     ]
                     .to_vec();
-                    let br = self.brush(color);
-                    self.select(br);
-                    let mut body = vec![0, 0, -1, -1, 4];
-                    for p in &quad {
-                        let (x, y) = self.lg(*p);
-                        body.push(x);
-                        body.push(y);
+                    let mut band = BezPath::new();
+                    band.move_to(quad[0]);
+                    for p in &quad[1..] {
+                        band.line_to(*p);
                     }
-                    self.select(0x8000_0008u32);
-                    self.record(3, &body);
-                    self.delete(br);
+                    band.close_path();
+                    band_fill(self, &band, color);
                 }
             }
             _ => {
@@ -3135,21 +3208,15 @@ impl EmfWriter<'_> {
                     b.center().y + f.offset.y * b.height() / 2.0,
                 );
                 let r = (b.width().max(b.height()) / 2.0) * std::f64::consts::SQRT_2;
-                self.select(0x8000_0008u32);
                 for i in (0..n).rev() {
                     let t = (i as f64 + 0.5) / n as f64;
                     let rr = r * (i + 1) as f64 / n as f64;
                     let color = f.color_at(t);
-                    let br = self.brush(color);
-                    self.select(br);
-                    let (x0, y0) = self.lg(Point::new(c.x - rr, c.y + rr));
-                    let (x1, y1) = self.lg(Point::new(c.x + rr, c.y - rr));
-                    self.record(42, &[x0, y0, x1, y1]);
-                    self.delete(br);
+                    let disc = kurbo::Shape::to_path(&kurbo::Circle::new(c, rr), 1e-3);
+                    band_fill(self, &disc, color);
                 }
             }
         }
-        self.record(34, &[-1]); // RESTOREDC
     }
 
     fn text(
@@ -3359,14 +3426,20 @@ impl EmfWriter<'_> {
                     fill_only.stroke = None;
                     self.shape(&fill_only, transform);
                 }
-                let clip = transform * frame.local_path();
-                self.record(33, &[]);
-                self.path(&clip);
-                self.record(67, &[5]);
+                // The contents cut to the frame as shapes (#4309), inside
+                // any frame around it too.
+                let frame_path = transform * frame.local_path();
+                let even_odd = tracedraw_core::shaping::FillRule::EvenOdd;
+                let clip = match &self.clip {
+                    Some(outer) => intersect_shapes(&frame_path, outer, even_odd),
+                    None => intersect_shapes(&frame_path, &frame_path, even_odd),
+                }
+                .unwrap_or_default();
+                let outer = self.clip.replace(clip);
                 for ch in contents {
                     self.shape(ch, transform);
                 }
-                self.record(34, &[-1]);
+                self.clip = outer;
                 // The frame's own outline, over the contents.
                 let mut f = (**frame).clone();
                 f.fill = Fill::None;
@@ -3377,11 +3450,21 @@ impl EmfWriter<'_> {
                 origin,
                 align,
                 ..
-            } if text_as_records(shape, transform) => {
+            } if self.clip.is_none() && text_as_records(shape, transform) => {
                 self.text(shape, transform, spans, *origin, *align)
             }
             ShapeKind::Bitmap { rect, png, .. } => {
+                // A picture can only be clipped by a clip path.
+                let clip = self.clip.clone();
+                if let Some(c) = &clip {
+                    self.record(33, &[]);
+                    self.path(c);
+                    self.record(67, &[5]);
+                }
                 self.bitmap(transform, *rect, png);
+                if clip.is_some() {
+                    self.record(34, &[-1]);
+                }
                 if let Some(st) = &shape.stroke {
                     let path = transform * shape.local_path();
                     self.fill_and_stroke(&path, &Fill::None, Some(st), scale, true);
@@ -3432,6 +3515,88 @@ impl EmfWriter<'_> {
 mod export_tests {
     use super::*;
     use tracedraw_core::{geometry::Rect, Document};
+
+    /// #4309: the contents of a clip frame and the bands of a fountain
+    /// fill are cut to their area as shapes, with no clip path, which a
+    /// program read as device pixels and drew as steps; a circle in a
+    /// square frame comes back inside the frame, still curved.
+    #[test]
+    fn clip_frames_and_fountains_cut_their_shapes_without_clip_paths() {
+        use tracedraw_core::style::{Fountain, FountainKind, Stop};
+        let mut doc = Document::new("t", Size::new(100.0, 100.0));
+        let mut ids = doc.ids().clone();
+        let mut circle = Shape::new(
+            ids.shape(),
+            ShapeKind::Ellipse {
+                rect: Rect::new(10.0, 10.0, 60.0, 60.0),
+                arc: None,
+            },
+        );
+        circle.fill = Fill::Solid(Color::rgb8(0, 150, 60));
+        let mut frame = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(30.0, 30.0, 90.0, 90.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        frame.fill = Fill::None;
+        frame.stroke = None;
+        let clipped = Shape::new(
+            ids.shape(),
+            ShapeKind::ClipFrame {
+                frame: Box::new(frame),
+                contents: vec![circle],
+            },
+        );
+        let mut graded = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        graded.fill = Fill::Fountain(Fountain {
+            kind: FountainKind::Linear,
+            stops: vec![
+                Stop::new(0.0, Color::BLACK),
+                Stop::new(1.0, Color::WHITE),
+            ],
+            ..Default::default()
+        });
+        doc.pages[0].layers[0].shapes = vec![clipped, graded];
+        doc.set_ids(ids);
+        let bytes = page_to_emf(&doc, 0);
+        let u32_at =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let mut o = 0;
+        let mut curves = 0;
+        while o + 8 <= bytes.len() {
+            let (ty, size) = (u32_at(o), u32_at(o + 4) as usize);
+            assert_ne!(ty, 67, "SELECTCLIPPATH at {o}");
+            if ty == 5 {
+                curves += 1;
+            }
+            o += size;
+        }
+        assert!(curves >= 1, "the circle's part keeps its curves");
+        // Read back: the green part lies inside the frame.
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("reads back");
+        let green: Vec<_> = imp
+            .shapes
+            .iter()
+            .filter(|s| s.fill == Fill::Solid(Color::rgb8(0, 150, 60)))
+            .collect();
+        assert!(!green.is_empty());
+        for g in green {
+            let b = g.bounds();
+            assert!(b.x0 >= 30.0 - 0.05 && b.y0 >= 30.0 - 0.05, "{b:?}");
+            assert!(b.x1 <= 60.0 + 0.05 && b.y1 <= 60.0 + 0.05, "{b:?}");
+        }
+    }
 
     /// #3743: EMR_FILLPATH and EMR_STROKEPATH carry the path's bounds.
     /// They were written 8 bytes long, without the bounds, and a word
@@ -3786,6 +3951,7 @@ pub fn page_to_wmf_with(
     };
     let (w, h) = (page.size.width.max(0.01), page.size.height.max(0.01));
     let mut wr = WmfWriter {
+        upi: wmf_units_per_inch(w, h),
         recs: Vec::new(),
         slots: Vec::new(),
         objects: 0,
@@ -3818,7 +3984,7 @@ pub fn page_to_wmf_with(
     for v in [0, 0, wr.tw(w), wr.tw(h)] {
         out.extend_from_slice(&v.to_le_bytes());
     }
-    out.extend_from_slice(&1440u16.to_le_bytes());
+    out.extend_from_slice(&wr.upi.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     let mut checksum: u16 = 0;
     for i in (0..20).step_by(2) {
@@ -3875,7 +4041,19 @@ fn wmf_dashes(path: &BezPath, s: &Stroke, scale: f64) -> Option<BezPath> {
     Some(kurbo::dash(path.iter(), 0.0, &dashes).collect())
 }
 
+/// The units a WMF of a `w` by `h` mm page counts per inch: twips (1440)
+/// while the page fits in the format's 16-bit numbers, fewer for a larger
+/// page, whose right or top part was cut at 32767 twips (577 mm, #4410).
+/// Room is left for objects reaching a little past the page.
+fn wmf_units_per_inch(w: f64, h: f64) -> u16 {
+    const ROOM: f64 = 26000.0;
+    let long = w.max(h).max(0.01) / 25.4;
+    (ROOM / long).floor().clamp(1.0, 1440.0) as u16
+}
+
 struct WmfWriter<'a> {
+    /// The units per inch of the file (see [`wmf_units_per_inch`]).
+    upi: u16,
     recs: Vec<Vec<u8>>,
     /// Object slots in use; GDI gives a new object the lowest free slot.
     slots: Vec<bool>,
@@ -3897,7 +4075,9 @@ pub struct WmfOptions {
 impl WmfWriter<'_> {
     /// Millimetres to twips, clamped to the 16-bit range.
     fn tw(&self, mm: f64) -> i16 {
-        (mm / 25.4 * 1440.0).round().clamp(-32768.0, 32767.0) as i16
+        (mm / 25.4 * f64::from(self.upi))
+            .round()
+            .clamp(-32768.0, 32767.0) as i16
     }
 
     fn pt(&self, p: Point) -> (i16, i16) {
@@ -4684,6 +4864,41 @@ mod wmf_export_tests {
             }
             k => panic!("{k:?}"),
         }
+    }
+
+    #[test]
+    fn a_wide_page_keeps_its_right_side_in_wmf() {
+        // A 610 mm banner used to be cut at 32767 twips (578 mm).
+        let mut doc = Document::new("t", Size::new(610.0, 142.0));
+        let mut ids = doc.ids().clone();
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(580.0, 100.0, 600.0, 130.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = Fill::Solid(Color::rgb8(0, 0, 255));
+        r.stroke = None;
+        doc.pages[0].layers[0].shapes.push(r);
+        doc.set_ids(ids);
+        let bytes = page_to_wmf(&doc, 0);
+        let mut ids2 = IdSource::default();
+        let imp = parse(&bytes, &mut ids2).expect("re-read");
+        assert!(
+            (imp.size.width - 610.0).abs() < 0.5 && (imp.size.height - 142.0).abs() < 0.5,
+            "{:?}",
+            imp.size
+        );
+        assert_eq!(imp.shapes.len(), 1);
+        let b = imp.shapes[0].bounds();
+        assert!(
+            (b.x0 - 580.0).abs() < 0.5 && (b.x1 - 600.0).abs() < 0.5 && (b.y1 - 130.0).abs() < 0.5,
+            "{b:?}"
+        );
+        // A small page keeps the usual 1440 units per inch.
+        assert_eq!(wmf_units_per_inch(100.0, 50.0), 1440);
     }
 
     #[test]

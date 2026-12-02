@@ -1,7 +1,7 @@
 # Objecten naar bitmaps omzetten
 
 [[menu.bitmaps > menu.bitmaps.convert_to_bitmap]] (ook
-[[menu.object > menu.object.convert_to_bitmap]]) maakt van de geselecteerde
+[[menu.object > menu.object.convert > menu.object.convert_to_bitmap]]) maakt van de geselecteerde
 objecten één bitmap. Gebruik het om complex tekenwerk plat te maken of om
 objecten voor te bereiden op bitmapeffecten. Het is één ongedaan-makenstap.
 

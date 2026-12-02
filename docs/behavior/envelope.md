@@ -175,7 +175,7 @@ nothing selected, how to start.
   `ui::envelope_ui::tests::the_mapping_list_says_what_the_mapping_in_use_does`).
   The mode buttons' tips say what each mode does to the sides of a moved
   node.
-- Copy Envelope Properties (also Object > Copy Effect > Envelope From):
+- Copy Envelope Properties (also Object > Effects > Copy Effect > Envelope From):
   the next click picks the object to copy from; the selected objects take
   its last envelope, stretched from its box to theirs, with its mapping
   and Keep Lines. A right click cancels. An object with no envelope gives

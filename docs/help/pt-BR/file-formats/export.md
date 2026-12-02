@@ -2,7 +2,7 @@
 
 > *Tradução automática: esta página pode estar atrasada em relação à versão em inglês.*
 
-[[menu.file > menu.file.export]] (<kbd>Ctrl+E</kbd>) grava o desenho, uma página
+[[menu.file > menu.file.export_group > menu.file.export]] (<kbd>Ctrl+E</kbd>) grava o desenho, uma página
 ou a seleção em outro formato. A caixa de diálogo Exportar mostra uma prévia à
 esquerda e as configurações à direita.
 
@@ -10,7 +10,7 @@ esquerda e as configurações à direita.
 
 ## Para exportar {#export}
 
-1. Escolha [[menu.file > menu.file.export]] (<kbd>Ctrl+E</kbd>, ou o botão da
+1. Escolha [[menu.file > menu.file.export_group > menu.file.export]] (<kbd>Ctrl+E</kbd>, ou o botão da
    barra de ferramentas).
 2. Na caixa de diálogo **Salvar**, escolha a pasta, digite o nome e escolha o
    formato em **Tipo**. Todos os formatos são oferecidos, o usado por último
@@ -43,9 +43,9 @@ logo após a caixa de diálogo Salvar, com as opções da última exportação, 
 barra de status diz "Exportado com as últimas opções". Para ver as opções de
 novo:
 
-- segure <kbd>Shift</kbd> ao escolher [[menu.file > menu.file.export]] ou ao
+- segure <kbd>Shift</kbd> ao escolher [[menu.file > menu.file.export_group > menu.file.export]] ou ao
   clicar no botão da barra de ferramentas, ou escolha
-  [[menu.file > menu.file.export_with_options]] (<kbd>Ctrl+Shift+E</kbd>), e
+  [[menu.file > menu.file.export_group > menu.file.export_with_options]] (<kbd>Ctrl+Shift+E</kbd>), e
   desmarque a caixa; ou
 - desmarque [[options.skip_export_dialog]] na página [[options.file_formats]]
   das opções globais (clicar no aviso da barra de status a abre).

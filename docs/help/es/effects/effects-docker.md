@@ -54,8 +54,8 @@ curvas normales.
   Ajuste **Suavizar** en los efectos de capa arriba del panel.
 - [[menu.effects.picker]] muestra una lista de efectos que aplicar a la
   selección.
-- [[menu.object > menu.object.clear_effect]] quita el efecto de la selección.
-- [[menu.object > menu.object.copy_effect]] copia un efecto de otro objeto, y
+- [[menu.object > menu.object.effect_group > menu.object.clear_effect]] quita el efecto de la selección.
+- [[menu.object > menu.object.effect_group > menu.object.copy_effect]] copia un efecto de otro objeto, y
   [[menu.object.clone_effect]] crea un clon que lo sigue; vea
   [Copiar y clonar efectos](copy-and-clone.md).
 

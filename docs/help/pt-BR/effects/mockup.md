@@ -10,31 +10,50 @@ estampa, e uma moldura de recorte mantém a estampa na camiseta.
 
 ## O jeito rápido: o painel Mockup {#panel}
 
-[[menu.effects > menu.effects.mockup]] faz tudo isso num clique, sobre
-dezesseis fotos de produto prontas (camisetas, canecas, garrafa, ecobag,
-almofada, quadro, fachada com letreiro, van, cartões de visita, panfleto,
-bandeira, capinha de celular e caixa) ou sobre uma foto sua.
+[[menu.effects > menu.effects.mockup]] faz tudo isso num clique. O fundo
+pode ser uma das dezesseis fotos de produto prontas (camisetas, canecas,
+garrafa, ecobag, almofada, quadro, fachada com letreiro, van, cartões de
+visita, panfleto, bandeira, capinha de celular e caixa), qualquer objeto do
+seu desenho (uma foto que você pôs, um produto que desenhou, um grupo), um
+arquivo de imagem ou um modelo que você salvou.
 
-1. Selecione o desenho.
-2. No painel [[docker.mockup]], clique num produto. A imagem maior mostra
-   onde o desenho vai ficar.
-3. Ajuste **[[docker.mockup_size]]**, **[[docker.mockup_across]]** e
-   **[[docker.mockup_down]]** se precisar e clique em **[[docker.apply]]**.
+1. Em **[[docker.mockup_background]]**, escolha
+   **[[docker.mockup_src_product]]** e clique num produto, ou
+   **[[docker.mockup_src_object]]** (selecione o objeto e clique em
+   **[[docker.mockup_use_selected]]**), ou **[[docker.mockup_src_file]]**
+   (**[[docker.mockup_open_picture]]**).
+2. Na imagem do painel, arraste os quatro cantos da área de impressão sobre
+   o produto: o desenho segue a perspectiva. **[[docker.mockup_wrap]]**
+   envolve uma caneca ou garrafa, **[[docker.mockup_arc]]** curva como a
+   borda de um cilindro visto de cima e **[[docker.mockup_bulge]]** estufa
+   como uma almofada. Também dá para desenhar um contorno de quatro nós
+   sobre o produto e clicar em **[[docker.mockup_area_from_selection]]**.
+3. Selecione o desenho. Com **[[docker.mockup_live]]** ligada, a imagem
+   mostra o mockup como vai ficar. Clique em **[[docker.apply]]**.
 
-O desenho se curva sobre o produto (um envelope de malha que segue a
-perspectiva, a volta da caneca ou as ondas da bandeira), pega as dobras, as
-sombras e os brilhos da foto (Deslocar) e, nos produtos claros, o modo de
-mesclagem Multiplicar. Tudo continua editável. Com o mockup selecionado,
-clique noutro produto e em **[[docker.apply]]** de novo para ver nele.
+O desenho se curva sobre a superfície (um envelope de malha), pega as
+dobras, as sombras e os brilhos do fundo (Deslocar) e o modo de mesclagem.
+Tudo continua editável, e selecionar o mockup traz os ajustes dele de volta
+ao painel: mude e clique em **[[docker.apply]]** de novo.
 
-- **[[docker.mockup_shading]]** e **[[docker.mockup_texture]]** deixam a
-  luz e as dobras da foto mais fortes ou mais fracas na estampa.
-- **[[docker.mockup_blend]]**: Multiplicar para produtos claros, Normal para
-  manter as cores da tinta nos escuros.
-- **[[mockup.own_photo]]**: selecione a sua foto junto com o desenho. O
-  desenho vai para o meio da foto; ajuste-o com a ferramenta
-  [[tool.envelope]].
-- **[[docker.mockup_export]]** salva o mockup como JPG para mandar ao
+- **[[docker.mockup_areas]]**: **[[docker.mockup_area_add]]** põe o desenho em
+  mais lugares (as costas, uma manga, o outro lado da caneca). Com
+  **[[docker.mockup_one_per_area]]**, cada área recebe um dos objetos
+  selecionados, em ordem.
+- **[[docker.mockup_placement]]**: **[[docker.mockup_fit]]** (caber, preencher
+  ou esticar), **[[docker.mockup_size]]**, **[[docker.mockup_across]]**,
+  **[[docker.mockup_down]]** e **[[docker.mockup_angle]]**.
+- **[[docker.mockup_look]]**: **[[docker.mockup_blend]]** (qualquer modo;
+  Como o produto multiplica nos claros), **[[docker.mockup_opacity]]**,
+  **[[docker.mockup_light]]**, **[[docker.mockup_shading]]**,
+  **[[docker.mockup_texture]]**, **[[docker.mockup_grain]]** e
+  **[[docker.mockup_clip]]** (a área de impressão, ou o contorno do produto
+  numa foto de fundo transparente).
+- **[[docker.mockup_templates]]**: **[[docker.mockup_template_save]]** guarda
+  o fundo e as áreas para escolher de novo como um produto pronto;
+  **[[docker.mockup_template_export]]** e
+  **[[docker.mockup_template_import]]** compartilham como arquivo.
+- **[[docker.mockup_export]]** salva o mockup como JPG ou PNG para mandar ao
   cliente, com uma **[[docker.mockup_caption]]** opcional embaixo.
 
 Os passos abaixo fazem o mesmo à mão, sobre uma foto sua.

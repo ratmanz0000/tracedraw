@@ -3,12 +3,12 @@
 A print shop trims, registers and checks printed sheets with marks drawn
 outside the page: lines that show where to cut, targets that line up the
 plates, patches of ink and a line naming the file. The Prepress tab of
-[[menu.file > menu.file.publish_to_pdf]] adds these marks around every page
+[[menu.file > menu.file.export_group > menu.file.publish_to_pdf]] adds these marks around every page
 of the PDF, so the file can go to the press as it is.
 
 ## Adding the marks {#add}
 
-1. Choose [[menu.file > menu.file.publish_to_pdf]].
+1. Choose [[menu.file > menu.file.export_group > menu.file.publish_to_pdf]].
 2. On the [[publish.tab_prepress]] tab, set the [[dialog.bleed]]: how far the
    drawing runs past the edge of the page (the drawing's bleed at first,
    0 to 50 mm). Objects that reach past the page print up to this line, so

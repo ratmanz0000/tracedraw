@@ -21,6 +21,9 @@ impl Default for View {
     }
 }
 
+/// The edge, in points, a tight fit leaves round what it shows.
+pub const TIGHT_FIT_MARGIN: f32 = 6.0;
+
 impl View {
     pub fn to_screen(&self, p: Point) -> Pos2 {
         Pos2::new(
@@ -65,7 +68,17 @@ impl View {
     /// a zoom box anywhere on the page) into the screen rect with a margin,
     /// centred.
     pub fn fit(&mut self, r: Rect, screen: ERect) {
-        let margin = 40.0;
+        self.fit_with_margin(r, screen, 40.0);
+    }
+
+    /// Fit `r` into `screen` leaving `margin` points round it: Zoom to
+    /// Selection, Zoom to Fit and the Zoom tool's box fill the window
+    /// with only a thin edge (#4093: they left a wide margin).
+    pub fn fit_tight(&mut self, r: Rect, screen: ERect) {
+        self.fit_with_margin(r, screen, TIGHT_FIT_MARGIN);
+    }
+
+    fn fit_with_margin(&mut self, r: Rect, screen: ERect, margin: f32) {
         let w = (r.width() as f32).max(1e-3);
         let h = (r.height() as f32).max(1e-3);
         let zx = (screen.width() - 2.0 * margin).max(1.0) / w;
@@ -100,6 +113,19 @@ mod tests {
         v.fit(Rect::new(0.0, 0.0, 210.0, 297.0), screen);
         let pc = v.to_screen(Point::new(105.0, 148.5));
         assert!((pc - screen.center()).length() < 0.01);
+    }
+
+    /// #4093: a tight fit fills the window with the rectangle, only a
+    /// thin edge left on the side that limits it.
+    #[test]
+    fn a_tight_fit_fills_the_window() {
+        let screen = ERect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(800.0, 600.0));
+        let mut v = View::default();
+        let r = Rect::new(10.0, 10.0, 110.0, 50.0);
+        v.fit_tight(r, screen);
+        let s = v.rect_to_screen(r);
+        assert!(screen.contains_rect(s), "{s:?}");
+        assert!((s.width() - (800.0 - 2.0 * TIGHT_FIT_MARGIN)).abs() < 0.01, "{s:?}");
     }
 
     #[test]

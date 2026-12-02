@@ -225,6 +225,39 @@ pub fn sub_line(source: &str, name: &str) -> Option<u32> {
     })
 }
 
+/// `source` without the `Sub` or `Function` called `name`: from its
+/// first line (with the comment lines right above it) to its `End Sub`
+/// or `End Function`. `None` when no procedure has that name.
+pub fn without_procedure(source: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| proc_name(l).is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    let end = (start..lines.len())
+        .find(|&i| {
+            let l = lines[i].trim().to_ascii_lowercase();
+            l.starts_with("end sub") || l.starts_with("end function")
+        })
+        .unwrap_or(lines.len() - 1);
+    let mut from = start;
+    while from > 0 && lines[from - 1].trim_start().starts_with('\'') {
+        from -= 1;
+    }
+    let mut to = end + 1;
+    // One blank line that separated it from the next goes too.
+    if lines.get(to).is_some_and(|l| l.trim().is_empty()) {
+        to += 1;
+    }
+    let mut out: Vec<&str> = lines[..from].to_vec();
+    out.extend_from_slice(&lines[to..]);
+    let eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = out.join(eol);
+    if source.ends_with('\n') && !text.is_empty() {
+        text.push_str(eol);
+    }
+    Some(text)
+}
+
 /// The procedure a line declares: `[Public|Private] [Static] Sub|Function
 /// Name(`.
 fn proc_name(line: &str) -> Option<String> {
@@ -297,6 +330,9 @@ pub struct MacroState {
     pub chosen: Option<(usize, Option<String>, Option<String>)>,
     /// Renaming a project in the manager: (project, the name typed).
     pub renaming: Option<(usize, String)>,
+    /// The manager asks before deleting its chosen row: (project,
+    /// module, macro) (#4409).
+    pub deleting: Option<(usize, Option<String>, Option<String>)>,
     /// Scripts panel: the snippet is VBA, and the other language's text
     /// (swapped in when the language changes).
     pub scripts_vba: bool,
@@ -436,6 +472,31 @@ impl MacroState {
             let p = self.projects.remove(i);
             let _ = std::fs::remove_file(&p.file);
         }
+    }
+
+    /// Delete a module, or one macro of a module, from project `i` and
+    /// save the project's copy (#4409). A form module takes its form
+    /// along.
+    pub fn delete_part(&mut self, i: usize, module: &str, name: Option<&str>) -> Result<(), String> {
+        let p = self.projects.get_mut(i).ok_or("no project")?;
+        let at = p
+            .project
+            .modules
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(module))
+            .ok_or("no module")?;
+        match name {
+            None => {
+                p.project.modules.remove(at);
+                p.project.forms.retain(|f| !f.name.eq_ignore_ascii_case(module));
+            }
+            Some(n) => {
+                let m = &mut p.project.modules[at];
+                m.source = without_procedure(&m.source, n).ok_or("no macro")?;
+            }
+        }
+        p.warnings = scan(&p.project);
+        p.save()
     }
 
     /// Rename project `i` (its name and its copy's file).
@@ -864,6 +925,10 @@ impl App {
                     file,
                     folder,
                 } => self.macro_file_box(&filter, &title, mode, &file, &folder),
+                Request::DuplicateDocument => {
+                    let doc = self.doc().clone();
+                    self.open_document(doc, None);
+                }
             }
         }
         if !finished {
@@ -1188,6 +1253,58 @@ mod tests {
         }
     }
 
+    /// The Macro Manager deletes one macro or a whole module, and the
+    /// project's copy keeps the change (#4409).
+    #[test]
+    fn the_manager_deletes_a_macro_and_a_module() {
+        let code = "Attribute VB_Name = \"Main\"\r\n\
+                    ' Says hello.\r\n\
+                    Sub Hello()\r\n\
+                    MsgBox \"hi\"\r\n\
+                    End Sub\r\n\
+                    \r\n\
+                    Public Function Twice(x)\r\n\
+                    Twice = x * 2\r\n\
+                    End Function\r\n";
+        assert_eq!(
+            without_procedure(code, "hello").as_deref(),
+            Some(
+                "Attribute VB_Name = \"Main\"\r\n\
+                 Public Function Twice(x)\r\n\
+                 Twice = x * 2\r\n\
+                 End Function\r\n"
+            )
+        );
+        assert!(without_procedure(code, "Nope").is_none());
+        let dir = temp("delete");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = project("Del", code, Vec::new());
+        p.modules.push(vp::Module {
+            name: "Extra".into(),
+            kind: vp::ModuleKind::Standard,
+            source: "Sub Other()\r\nEnd Sub\r\n".into(),
+            has_source: true,
+            read_only: false,
+            private: false,
+        });
+        let mut state = MacroState::default();
+        state.projects.push(MacroProject::new(dir.join("Del.gms"), p));
+        state.delete_part(0, "Main", Some("Hello")).unwrap();
+        let names: Vec<String> = state.projects[0].macros().into_iter().map(|(_, n)| n).collect();
+        assert!(!names.iter().any(|n| n == "Hello"), "{names:?}");
+        assert!(names.iter().any(|n| n == "Other"), "{names:?}");
+        state.delete_part(0, "extra", None).unwrap();
+        assert_eq!(state.projects[0].project.modules.len(), 1);
+        assert!(state.delete_part(0, "Extra", None).is_err());
+        // The copy on disk has the change.
+        let bytes = std::fs::read(dir.join("Del.gms")).unwrap();
+        let back = read_project(&[dir.join("Del.gms")]).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(back.modules.len(), 1);
+        assert!(!back.modules[0].source.contains("Sub Hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn temp(name: &str) -> PathBuf {
         let d =
             std::env::temp_dir().join(format!("tracedraw-macros-{name}-{}", std::process::id()));
@@ -1259,6 +1376,52 @@ mod tests {
     }
 
     #[test]
+    fn the_trace_all_bitmaps_macro_runs() {
+        // #4537: the issue's macro, as written, stopped with error 438 at
+        // Bitmap.Trace; it now traces each bitmap and deletes it.
+        let code = "Attribute VB_Name = \"Module1\"\r\n\
+             Sub TraceAllBitmaps()\r\n\
+             \tDim s As Shape\r\n\
+             \tDim sr As ShapeRange\r\n\
+             \tDim tr As TraceSettings\r\n\
+             \tSet sr = ActivePage.FindShapes(Type:=cdrBitmapShape)\r\n\
+             \tFor Each s In sr\r\n\
+             \t\tSet tr = s.Bitmap.Trace(cdrTraceLogo)\r\n\
+             \t\ttr.Smoothing = 40\r\n\
+             \t\ttr.CornerSmoothness = 40\r\n\
+             \t\ttr.DetailLevelPercent = 75\r\n\
+             \t\ttr.RemoveBackground = True\r\n\
+             \t\ttr.DeleteOriginalObject = True\r\n\
+             \t\ttr.Finish\r\n\
+             \tNext s\r\n\
+             End Sub\r\n";
+        let mut app = app_with(project("Trace", code, Vec::new()));
+        let mut img = image::RgbaImage::from_pixel(40, 40, image::Rgba([255, 255, 255, 255]));
+        for y in 10..30 {
+            for x in 10..30 {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        app.new_shape(tracedraw_core::ShapeKind::Bitmap {
+            rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 40.0, 40.0),
+            width_px: 40,
+            height_px: 40,
+            png: crate::bitmap_fx::encode(&img).expect("png").into(),
+            fx: None,
+        })
+        .expect("bitmap");
+        app.run_macro(0, "Main", "TraceAllBitmaps");
+        drive(&mut app, |_| {});
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let kinds: Vec<_> = app
+            .doc()
+            .all_layers()
+            .flat_map(|l| l.shapes.iter().map(|s| matches!(s.kind, tracedraw_core::ShapeKind::Group { .. })))
+            .collect();
+        assert_eq!(kinds, vec![true], "the bitmap traced and deleted");
+    }
+
+    #[test]
     fn the_members_published_macros_use_work() {
         // #4315: the file box picks the list, texts are found and
         // replaced, ranges are centred and placed, and guidelines are
@@ -1306,6 +1469,106 @@ mod tests {
             "{out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4512: what a booklet imposition macro and a badge maker need:
+    /// the per-user data store, the volume serial number, whole-array
+    /// assignment, the master page, page navigation, drawing on another
+    /// page's layer, groups of one, object names through ObjectData,
+    /// queries on the layer, Autofit, a duplicated and renamed document,
+    /// and an import that fails at once when the file is missing.
+    #[test]
+    fn booklet_and_badge_macros_find_what_they_use() {
+        let code = "Private Declare Function GetVolumeInformation Lib \"kernel32\" Alias \"GetVolumeInformationA\" (ByVal a As String, ByVal b As String, ByVal c As Long, n As Long, m As Long, f As Long, ByVal g As String, ByVal h As Long) As Long\r\n\
+            Sub Go()\r\n\
+            Dim n As Long, parts() As String, r As Shape, s As Shape, p As Page, g As ShapeRange\r\n\
+            If Not GlobalUserData.Exists(\"Runs\", 1) Then GlobalUserData(\"Runs\", 1) = 3\r\n\
+            GlobalUserData(\"Runs\", 1) = GlobalUserData(\"Runs\", 1) + 1\r\n\
+            Debug.Print \"runs \" & GlobalUserData(\"Runs\", 1)\r\n\
+            Call GetVolumeInformation(\"C:\\\", \"\", 0, n, 0, 0, \"\", 0)\r\n\
+            Debug.Print \"serial \" & (n <> 0)\r\n\
+            parts() = Split(\"a,b,c\", \",\")\r\n\
+            Debug.Print \"parts \" & UBound(parts) & parts(2)\r\n\
+            Debug.Print \"folders \" & TypeName(CreateObject(\"WScript.Shell\").SpecialFolders())\r\n\
+            ActiveDocument.Unit = cdrMillimeter\r\n\
+            ActiveDocument.AddPages 1\r\n\
+            ActiveDocument.MasterPage.SetSize 300, 200\r\n\
+            Debug.Print \"sizes \" & Round(ActiveDocument.Pages(1).SizeWidth) & \" \" & Round(ActiveDocument.Pages(2).SizeWidth)\r\n\
+            Set p = ActiveDocument.Pages(1)\r\n\
+            Debug.Print \"next \" & p.Next.Index & \" \" & (p.Next.Next Is Nothing)\r\n\
+            Set r = ActiveDocument.Pages(2).ActiveLayer.CreateRectangle(10, 20, 40, 5)\r\n\
+            Debug.Print \"active \" & ActivePage.Index\r\n\
+            r.ObjectData(\"Name\").Value = \"card\"\r\n\
+            Debug.Print \"name \" & r.Name & \" \" & ActivePage.ActiveLayer.FindShape(\"card\").Name\r\n\
+            Set s = ActivePage.Shapes.All.Group\r\n\
+            Debug.Print \"group \" & s.Shapes.Count\r\n\
+            Debug.Print \"all \" & ActivePage.Shapes.All.All.Count\r\n\
+            Debug.Print \"query \" & ActivePage.Shapes.FindShapes(Query:=\"@com.Layer.Master = 'False'\").Count\r\n\
+            ActivePage.Autofit\r\n\
+            Debug.Print \"fit \" & Round(ActivePage.SizeWidth) & \" \" & Round(s.LeftX)\r\n\
+            On Error Resume Next\r\n\
+            ActiveLayer.ImportEx \"/no/such/picture.png\"\r\n\
+            Debug.Print \"import \" & (Err.Number <> 0)\r\n\
+            On Error GoTo 0\r\n\
+            ActiveDocument.Duplicate\r\n\
+            ActiveDocument.Name = \"Badges\"\r\n\
+            End Sub\r\n";
+        let mut app = app_with(project("Imposition", code, Vec::new()));
+        app.settings.macros_keep_going = false;
+        let tabs = app.docs.len();
+        app.run_macro(0, "Main", "Go");
+        drive(&mut app, crate::files::test_save::finish);
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let out = &app.scripts_output;
+        for want in [
+            "serial True",
+            "parts 2c",
+            "folders Object",
+            "sizes 300 300",
+            "next 2 True",
+            "active 2",
+            "name card card",
+            "group 1",
+            "all 1",
+            "query 2",
+            "fit 30 0",
+            "import True",
+        ] {
+            assert!(out.iter().any(|l| l == want), "{want}: {out:?}");
+        }
+        assert!(out.iter().any(|l| l.starts_with("runs ")), "{out:?}");
+        assert_eq!(app.docs.len(), tabs + 1);
+        assert_eq!(app.doc().title, "Badges");
+    }
+
+    /// #4512: the Unload statement asks the form's QueryClose first, with
+    /// vbFormCode, and a handler that cancels keeps the form.
+    #[test]
+    fn unload_asks_the_forms_query_close() {
+        let f = vp::Form {
+            name: "Ask".into(),
+            caption: "Ask".into(),
+            width: 200.0,
+            height: 100.0,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut p = project(
+            "Unload",
+            "Public Keep As Boolean\r\nSub Go()\r\nKeep = True\r\nLoad Ask\r\nUnload Ask\r\nKeep = False\r\nUnload Ask\r\nDebug.Print \"done\"\r\nEnd Sub\r\n",
+            vec![f],
+        );
+        p.modules[1].source = "Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)\r\n\
+            Debug.Print \"asked \" & CloseMode & \" \" & Keep\r\n\
+            Cancel = Keep\r\n\
+            End Sub\r\n"
+            .into();
+        let mut app = app_with(p);
+        app.run_macro(0, "Main", "Go");
+        drive(&mut app, |_| {});
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let out: Vec<&String> = app.scripts_output.iter().filter(|l| l.starts_with("asked") || *l == "done").collect();
+        assert_eq!(out, vec!["asked 1 True", "asked 1 False", "done"], "{:?}", app.scripts_output);
     }
 
     #[test]
@@ -1821,6 +2084,59 @@ mod tests {
             app.scripts_output
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4610: a form whose designer sets ShowModal False opens with
+    /// `Show` and lets the macro go on and the drawing be used; its
+    /// buttons still work.
+    #[test]
+    fn a_form_designed_modeless_leaves_the_drawing_usable() {
+        let mut form = vp::Form {
+            name: "Box".into(),
+            width: 200.0,
+            height: 100.0,
+            enabled: true,
+            modeless: true,
+            ..Default::default()
+        };
+        form.controls = vec![vp::Control::new(vp::ControlKind::CommandButton, "cbOK")];
+        let mut p = project(
+            "Forms",
+            "Sub Go()\r\nBox.Show\r\nDebug.Print \"after\"\r\nEnd Sub\r\n",
+            vec![form],
+        );
+        p.modules[1].source = "Private Sub cbOK_Click()\r\n\
+            ActiveLayer.CreateEllipse2 1, 1, 0.5\r\n\
+            Unload Me\r\n\
+            End Sub\r\n"
+            .into();
+        let mut app = app_with(p);
+        app.run_macro(0, "Main", "Go");
+        let mut clicked = false;
+        drive(&mut app, |app| {
+            let Some(run) = &app.macros.run else { return };
+            let shown = run
+                .forms
+                .lock()
+                .unwrap()
+                .list
+                .iter()
+                .find(|f| f.visible)
+                .map(|f| (f.id, f.modal));
+            if let (false, Some((id, modal))) = (clicked, shown) {
+                if !app.scripts_output.iter().any(|l| l == "after") {
+                    return;
+                }
+                assert!(!modal, "shown modeless");
+                assert!(!app.macros.modal(), "the drawing stays usable");
+                app.macro_form_event(id, "cbOK", "Click", Vec::new());
+                clicked = true;
+            }
+        });
+        assert!(clicked, "the form was shown and the macro went on");
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let n: usize = app.doc().all_layers().map(|l| l.shapes.len()).sum();
+        assert_eq!(n, 1);
     }
 
     #[test]

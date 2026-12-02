@@ -85,6 +85,14 @@ and **Apply** keeps them for the next time.
   run and the piles go on top of each other in order. 100 records 4 up
   print on 25 sheets, the first holding 1, 26, 51 and 76, the second 2, 27,
   52 and 77.
+- [[print.up_menu]], beside the grid: choose 2 up to 108 pages a sheet
+  and the columns and rows are set to print them largest on the sheet;
+  [[print.up_most]] fills the sheet with as many pages as fit without
+  shrinking them, for printing small cards or labels (A6, A7, A8) on a
+  large sheet.
+- [[print.repeat_sequence]], with several pages on a sheet: three label
+  designs on three pages fill the whole sheet as 1 2 3 1 2 3 ..., each
+  with its own crop marks, without copying the pages in the drawing.
 
 ## Booklets {#booklet}
 
@@ -159,14 +167,14 @@ from the submenu and keep editing; the drawing itself does not change.
 ## Flattening transparency {#flatten-transparency}
 
 Some printers and older file formats cannot mix see-through objects with
-what lies beneath them. [[menu.object > menu.object.flatten_transparency]]
+what lies beneath them. [[menu.object > menu.object.transparency_group > menu.object.flatten_transparency]]
 turns the selected objects into one opaque bitmap of how they look over
 what is under them, at 300 dpi and shaped like them, in their place in the
 stack. The objects beneath stay as they are. One undo step takes it back.
 
 ## Other ways to print {#other}
 
-- [[menu.file > menu.file.send_to]] saves a PDF to your desktop or documents
+- [[menu.file > menu.file.export_group > menu.file.send_to]] saves a PDF to your desktop or documents
   folder, or attaches it to an email.
 - [[menu.file.publish_to_pdf]] writes a PDF with full control of its
   settings; see [Publishing to PDF](../file-formats/publish-pdf.md).

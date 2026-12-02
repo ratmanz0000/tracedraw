@@ -116,14 +116,6 @@ fn style_part(app: &mut App, ui: &mut Ui, style: &DimensionStyle) {
     if arrows != style.arrows {
         app.set_dimension_style(|s| s.arrows = arrows);
     }
-    let mut round = style.round_ends;
-    if ui
-        .checkbox(&mut round, tr("dimension.round_ends"))
-        .rich_tip(crate::ui::tips::keyed("dimension.round_ends"))
-        .changed()
-    {
-        app.set_dimension_style(|s| s.round_ends = round);
-    }
 }
 
 /// A length as printed, mm, in the drawing's units; applied when it
@@ -222,6 +214,24 @@ fn options_part(app: &mut App, ui: &mut Ui, style: &DimensionStyle) {
                 tr("dimension.delete_with_object"),
             )
             .rich_tip(crate::ui::tips::keyed("dimension.delete_with_object"));
+            ui.separator();
+            // The check boxes of the bar in one list (#4568).
+            let mut show = style.show_units;
+            if ui
+                .checkbox(&mut show, tr("dimension.show_units"))
+                .rich_tip(crate::ui::tips::keyed("dimension.show_units"))
+                .changed()
+            {
+                app.set_dimension_style(|s| s.show_units = show);
+            }
+            let mut round = style.round_ends;
+            if ui
+                .checkbox(&mut round, tr("dimension.round_ends"))
+                .rich_tip(crate::ui::tips::keyed("dimension.round_ends"))
+                .changed()
+            {
+                app.set_dimension_style(|s| s.round_ends = round);
+            }
         });
 }
 
@@ -325,8 +335,21 @@ pub(crate) fn drawing_scale_combo(app: &mut App, ui: &mut Ui, salt: &str) {
     }
 }
 
+/// The prefix and the suffix of the label.
+fn affix_part(app: &mut App, ui: &mut Ui, style: &DimensionStyle) {
+    dim(ui, tr("dimension.prefix"));
+    text_field(app, ui, "dimension.prefix", &style.prefix, |s, v| {
+        s.prefix = v
+    });
+    dim(ui, tr("dimension.suffix"));
+    text_field(app, ui, "dimension.suffix", &style.suffix, |s, v| {
+        s.suffix = v
+    });
+}
+
 /// The bar.
 pub fn dimension_bar(app: &mut App, ui: &mut Ui) {
+    use crate::ui::propbar::{on_bar, MORE_DIM_SCALE, MORE_DIM_TEXT};
     // The first selected dimension, read once a frame.
     let first = app.first_selected_dimension();
     let style = first
@@ -391,24 +414,15 @@ pub fn dimension_bar(app: &mut App, ui: &mut Ui) {
     if units != style.units {
         app.set_dimension_style(|s| s.units = units.clone());
     }
-    let mut show = style.show_units;
-    if ui
-        .checkbox(&mut show, tr("dimension.show_units"))
-        .rich_tip(crate::ui::tips::keyed("dimension.show_units"))
-        .changed()
-    {
-        app.set_dimension_style(|s| s.show_units = show);
+    // The drawing scale, the prefix and the suffix: under "···" unless
+    // put on the bar (#4568).
+    if on_bar(app, MORE_DIM_SCALE) {
+        drawing_scale_combo(app, ui, "dimension_drawing_scale");
     }
-    drawing_scale_combo(app, ui, "dimension_drawing_scale");
-    crate::ui::propbar::sep(ui);
-    dim(ui, tr("dimension.prefix"));
-    text_field(app, ui, "dimension.prefix", &style.prefix, |s, v| {
-        s.prefix = v
-    });
-    dim(ui, tr("dimension.suffix"));
-    text_field(app, ui, "dimension.suffix", &style.suffix, |s, v| {
-        s.suffix = v
-    });
+    if on_bar(app, MORE_DIM_TEXT) {
+        crate::ui::propbar::sep(ui);
+        affix_part(app, ui, &style);
+    }
     crate::ui::propbar::sep(ui);
     dim(ui, tr("dimension.text_position"));
     let mut pos = style.text_position;
@@ -460,6 +474,24 @@ pub fn dimension_bar(app: &mut App, ui: &mut Ui) {
     }
     style_part(app, ui, &style);
     options_part(app, ui, &style);
+    crate::ui::propbar::more_menu(
+        app,
+        ui,
+        "dimension",
+        &[
+            (MORE_DIM_TEXT, "dimension.affix_group", true),
+            (MORE_DIM_SCALE, "dimension.drawing_scale", true),
+        ],
+        |app, ui, id| {
+            ui.horizontal(|ui| {
+                if id == MORE_DIM_TEXT {
+                    affix_part(app, ui, &style);
+                } else {
+                    drawing_scale_combo(app, ui, "dimension_drawing_scale_more");
+                }
+            });
+        },
+    );
     if matches!(
         app.tool,
         Tool::ParallelDimension

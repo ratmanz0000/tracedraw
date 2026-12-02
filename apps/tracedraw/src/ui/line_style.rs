@@ -151,13 +151,38 @@ pub fn dash_from_cells(cells: &[bool]) -> Vec<f64> {
 /// most `max` of them; an empty pattern gives one dash and one gap.
 pub fn cells_from_dash(dash: &[f64], max: usize) -> Vec<bool> {
     let max = max.clamp(2, MAX_CELLS);
+    // A pattern longer than the grid (a hairline's 30 and 20 from a
+    // `.cdr` file) is shown by its shape: its entries divided by what
+    // they share (3 and 2), else shrunk to fit. It came up as the usual
+    // dash and gap, with nothing of the pattern in use (#4159).
+    let mut whole: Vec<u64> = dash
+        .iter()
+        .map(|d| if d.is_finite() { d.round().clamp(1.0, 1e6) as u64 } else { 1 })
+        .collect();
+    let total = |w: &[u64]| w.iter().sum::<u64>();
+    if total(&whole) > max as u64 {
+        fn gcd(a: u64, b: u64) -> u64 {
+            if b == 0 {
+                a
+            } else {
+                gcd(b, a % b)
+            }
+        }
+        let g = whole.iter().copied().fold(0, gcd).max(1);
+        for w in &mut whole {
+            *w /= g;
+        }
+        let t = total(&whole);
+        if t > max as u64 {
+            let f = max as f64 / t as f64;
+            for w in &mut whole {
+                *w = ((*w as f64 * f).round() as u64).max(1);
+            }
+        }
+    }
     let mut cells = Vec::new();
-    for (i, d) in dash.iter().enumerate() {
-        let k = if d.is_finite() {
-            d.round().clamp(1.0, max as f64) as usize
-        } else {
-            1
-        };
+    for (i, w) in whole.iter().enumerate() {
+        let k = (*w as usize).clamp(1, max);
         for _ in 0..k {
             if cells.len() < max {
                 cells.push(i % 2 == 0);
@@ -397,6 +422,18 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    /// #4159: a hairline pattern of 30 and 20 opens as its shape, three
+    /// cells of dash and two of gap, not as the usual dash and gap.
+    #[test]
+    fn a_long_pattern_opens_by_its_shape() {
+        let cells = cells_from_dash(&[30.0, 20.0], MAX_CELLS);
+        assert_eq!(dash_from_cells(&cells), vec![3.0, 2.0]);
+        let cells = cells_from_dash(&[25.0, 15.0, 5.0, 15.0], MAX_CELLS);
+        assert_eq!(dash_from_cells(&cells), vec![5.0, 3.0, 1.0, 3.0]);
+        let st = State::for_dash(&[30.0, 20.0], &[]);
+        assert_eq!(dash_from_cells(&st.cells), vec![3.0, 2.0]);
+    }
+
     use super::*;
 
     #[test]

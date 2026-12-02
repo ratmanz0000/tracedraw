@@ -66,6 +66,8 @@ unsafe extern "system" {
     fn GetEnhMetaFileBits(emf: *mut c_void, size: u32, data: *mut u8) -> u32;
     fn SetEnhMetaFileBits(size: u32, data: *const u8) -> *mut c_void;
     fn DeleteEnhMetaFile(emf: *mut c_void) -> i32;
+    fn SetMetaFileBitsEx(size: u32, data: *const u8) -> *mut c_void;
+    fn DeleteMetaFile(mf: *mut c_void) -> i32;
 }
 
 /// The bitmap format numbers.
@@ -74,6 +76,9 @@ const CF_DIBV5: u32 = 17;
 
 /// The enhanced metafile format number.
 const CF_ENHMETAFILE: u32 = 14;
+
+/// The old (16-bit) metafile format number: a `METAFILEPICT`.
+const CF_METAFILEPICT: u32 = 3;
 
 /// The UTF-16 text format number.
 const CF_UNICODETEXT: u32 = 13;
@@ -324,6 +329,9 @@ pub enum Item {
     Text(String),
     /// An enhanced metafile file's bytes (`CF_ENHMETAFILE`).
     Metafile(Vec<u8>),
+    /// A placeable Windows metafile file's bytes and its size in
+    /// millimetres (`CF_METAFILEPICT`).
+    OldMetafile(Vec<u8>, f64, f64),
 }
 
 /// A movable memory block holding `bytes`, as `SetClipboardData` takes.
@@ -379,6 +387,12 @@ pub fn write(items: Vec<Item>) -> bool {
                 ok
             }
             Item::Metafile(bytes) => set_metafile(&bytes),
+            // A help beside the enhanced metafile: without it the copy
+            // still holds everything.
+            Item::OldMetafile(bytes, w, h) => {
+                set_old_metafile(&bytes, w, h);
+                true
+            }
         };
         all &= ok;
     }
@@ -395,6 +409,66 @@ fn set_global(format: u32, bytes: &[u8]) -> bool {
     unsafe {
         if SetClipboardData(format, mem).is_null() {
             GlobalFree(mem);
+            return false;
+        }
+    }
+    true
+}
+
+/// Put the placeable metafile `bytes`, `w` by `h` millimetres, on the
+/// open clipboard as an old metafile. Without it Windows makes one from
+/// the enhanced metafile for the programs that ask for it, at the
+/// screen's pixels, and their curves came in as steps (#4835).
+fn set_old_metafile(bytes: &[u8], w: f64, h: f64) -> bool {
+    // The placeable header (22 bytes) is the file's, not the metafile's.
+    let Some(body) = bytes
+        .strip_prefix(&0x9AC6_CDD7u32.to_le_bytes()[..])
+        .and_then(|_| bytes.get(22..))
+    else {
+        return false;
+    };
+    if body.is_empty() || body.len() > u32::MAX as usize {
+        return false;
+    }
+    // SAFETY: the metafile is made from `body`, read within its length;
+    // the METAFILEPICT block is allocated its size, locked, filled and
+    // unlocked; the clipboard owns both once it takes the block, else
+    // they are freed here.
+    unsafe {
+        let mf = SetMetaFileBitsEx(body.len() as u32, body.as_ptr());
+        if mf.is_null() {
+            return false;
+        }
+        #[repr(C)]
+        struct MetafilePict {
+            mm: i32,
+            x_ext: i32,
+            y_ext: i32,
+            hmf: *mut c_void,
+        }
+        let pict = MetafilePict {
+            mm: 8, // MM_ANISOTROPIC: the size below in 0.01 mm
+            x_ext: (w * 100.0).round().clamp(1.0, i32::MAX as f64) as i32,
+            y_ext: (h * 100.0).round().clamp(1.0, i32::MAX as f64) as i32,
+            hmf: mf,
+        };
+        let size = std::mem::size_of::<MetafilePict>();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, size);
+        if mem.is_null() {
+            DeleteMetaFile(mf);
+            return false;
+        }
+        let ptr = GlobalLock(mem) as *mut MetafilePict;
+        if ptr.is_null() {
+            GlobalFree(mem);
+            DeleteMetaFile(mf);
+            return false;
+        }
+        ptr.write(pict);
+        GlobalUnlock(mem);
+        if SetClipboardData(CF_METAFILEPICT, mem).is_null() {
+            GlobalFree(mem);
+            DeleteMetaFile(mf);
             return false;
         }
     }

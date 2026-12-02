@@ -166,6 +166,9 @@ pub struct Issue {
     pub shape: Option<ShapeId>,
     /// What it is about: a font, a resolution, a size, a layer.
     pub detail: String,
+    /// The objects inside the group or clip frame `shape` that have the
+    /// problem, outermost first (#4514); empty when it is `shape` itself.
+    pub inner: Vec<ShapeId>,
 }
 
 /// Run the checks over `doc`. `missing_fonts` are the font families used
@@ -190,6 +193,7 @@ pub fn run(doc: &Document, missing_fonts: &[String], prefs: &PreflightPrefs) -> 
                     page: Some(pi),
                     shape: None,
                     detail: format!("{} ({})", layer.name, layer.shapes.len()),
+                    inner: Vec::new(),
                 });
             }
             objects += layer.shapes.len();
@@ -200,6 +204,7 @@ pub fn run(doc: &Document, missing_fonts: &[String], prefs: &PreflightPrefs) -> 
                 let ctx = Ctx {
                     page: Some(pi),
                     top: s.id,
+                    at: std::cell::Cell::new(s.id),
                     doc,
                     prefs,
                     missing_fonts,
@@ -211,6 +216,7 @@ pub fn run(doc: &Document, missing_fonts: &[String], prefs: &PreflightPrefs) -> 
                         page: Some(pi),
                         shape: Some(s.id),
                         detail: String::new(),
+                        inner: Vec::new(),
                     });
                 }
                 visit(&ctx, s, Affine::IDENTITY, &mut out);
@@ -222,6 +228,7 @@ pub fn run(doc: &Document, missing_fonts: &[String], prefs: &PreflightPrefs) -> 
                 page: Some(pi),
                 shape: None,
                 detail: page.name.clone(),
+                inner: Vec::new(),
             });
         }
     }
@@ -234,6 +241,7 @@ pub fn run(doc: &Document, missing_fonts: &[String], prefs: &PreflightPrefs) -> 
             let ctx = Ctx {
                 page: None,
                 top: s.id,
+                at: std::cell::Cell::new(s.id),
                 doc,
                 prefs,
                 missing_fonts,
@@ -248,6 +256,8 @@ pub fn run(doc: &Document, missing_fonts: &[String], prefs: &PreflightPrefs) -> 
 struct Ctx<'a> {
     page: Option<usize>,
     top: ShapeId,
+    /// The object being checked: `top` or one inside it.
+    at: std::cell::Cell<ShapeId>,
     doc: &'a Document,
     prefs: &'a PreflightPrefs,
     missing_fonts: &'a [String],
@@ -259,20 +269,30 @@ impl Ctx<'_> {
         if !self.prefs.runs(check) {
             return;
         }
-        // One issue of a kind per object and detail.
-        let dup = out.iter().any(|i| {
+        // One issue of a kind per object and detail; the objects inside a
+        // group or frame that have it are listed under it (#4514).
+        let at = self.at.get();
+        let pos = out.iter().position(|i| {
             i.check == check
                 && i.shape == Some(self.top)
                 && i.page == self.page
                 && i.detail == detail
         });
-        if !dup {
-            out.push(Issue {
-                check,
-                page: self.page,
-                shape: Some(self.top),
-                detail,
-            });
+        let issue = match pos {
+            Some(n) => &mut out[n],
+            None => {
+                out.push(Issue {
+                    check,
+                    page: self.page,
+                    shape: Some(self.top),
+                    detail,
+                    inner: Vec::new(),
+                });
+                out.last_mut().expect("just pushed")
+            }
+        };
+        if at != self.top && !issue.inner.contains(&at) {
+            issue.inner.push(at);
         }
     }
 }
@@ -325,6 +345,7 @@ fn is_rich_black(c: Color) -> bool {
 
 /// Check one object and, for groups and frames, what is inside it.
 fn visit(ctx: &Ctx, s: &Shape, parent: Affine, out: &mut Vec<Issue>) {
+    ctx.at.set(s.id);
     let t = parent * s.transform;
     let mut colors = fill_colors(&s.fill);
     if let Some(st) = &s.stroke {
@@ -372,6 +393,7 @@ fn visit(ctx: &Ctx, s: &Shape, parent: Affine, out: &mut Vec<Issue>) {
         } => bitmap_checks(ctx, t, *rect, *width_px, *height_px, out),
         _ => {}
     }
+    ctx.at.set(s.id);
     if ctx.cmyk && colors.iter().any(|c| is_rgb_like(*c)) {
         ctx.issue(out, Check::RgbColor, String::new());
     }
@@ -640,6 +662,50 @@ mod tests {
         assert!(!checks(&run(&d, &[], &prefs)).contains(&Check::ThinOutline));
         prefs.set_runs(Check::ThinOutline, true);
         assert!(prefs.off.is_empty());
+    }
+
+    /// #4514: an issue found inside a group or clip frame names the
+    /// object inside that has it, so the Preflight can locate it.
+    #[test]
+    fn issues_inside_groups_and_frames_name_the_inner_object() {
+        let mut d = doc();
+        let ok = Shape::new(d.ids_mut().shape(), rect(10.0, 10.0, 10.0, 10.0));
+        let mut thin = Shape::new(d.ids_mut().shape(), rect(30.0, 10.0, 10.0, 10.0));
+        thin.stroke = Some(Stroke::hairline(Color::BLACK));
+        let thin_id = thin.id;
+        let mut ok2 = ok.clone();
+        ok2.stroke = None;
+        let mut inner_group = Shape::new(
+            d.ids_mut().shape(),
+            ShapeKind::Group {
+                children: vec![thin],
+            },
+        );
+        inner_group.stroke = None;
+        let mut group = Shape::new(
+            d.ids_mut().shape(),
+            ShapeKind::Group {
+                children: vec![ok2, inner_group],
+            },
+        );
+        group.stroke = None;
+        let gid = group.id;
+        d.pages[0].layers[0].shapes.push(group);
+        let issues = run(&d, &[], &PreflightPrefs::default());
+        let thin_issue = issues
+            .iter()
+            .find(|i| i.check == Check::ThinOutline)
+            .expect("thin outline found");
+        assert_eq!(thin_issue.shape, Some(gid));
+        assert_eq!(thin_issue.inner, vec![thin_id]);
+        // An object on its own lists nothing inside.
+        let mut d = doc();
+        let lone = add(&mut d, rect(10.0, 10.0, 10.0, 10.0));
+        if let Ok(s) = d.shape_mut(lone) {
+            s.stroke = Some(Stroke::hairline(Color::BLACK));
+        }
+        let issues = run(&d, &[], &PreflightPrefs::default());
+        assert!(issues.iter().all(|i| i.inner.is_empty()));
     }
 
     #[test]
