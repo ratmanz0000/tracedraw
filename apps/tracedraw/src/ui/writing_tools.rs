@@ -1288,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_hyphens_prepare_definitions_and_enable_hyphenation() {
+    fn custom_hyphens_turn_hyphenation_on_and_break_words() {
         let mut app = App::headless();
         app.settings.custom_hyphens = vec![("en".into(), "TraceDraw".into(), "Trace-Draw".into())];
         // Other app tests can replace the process-wide dictionary at startup.
