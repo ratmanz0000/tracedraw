@@ -2200,6 +2200,9 @@ impl App {
     }
 
     pub fn canvas_input(&mut self, response: &Response, mods: Modifiers) {
+        if self.active_plugin_canvas_tool().is_none() {
+            self.plugin_canvas_tool = None;
+        }
         self.snap_mark.set(None);
         self.clear_live_guides();
         self.pointer_screen = response.ctx.pointer_latest_pos();
@@ -2328,6 +2331,14 @@ impl App {
                 if let Some(s) = response.hover_pos() {
                     let now = self.snap_point(self.view.to_page(s));
                     self.box_follow(now, mods);
+                }
+            }
+            return;
+        }
+        if self.active_plugin_canvas_tool().is_some() {
+            if response.clicked_by(PointerButton::Primary) {
+                if let Some(at) = response.interact_pointer_pos().filter(|p| response.rect.contains(*p)) {
+                    self.plugin_canvas_click(self.view.to_page(at));
                 }
             }
             return;
@@ -5717,6 +5728,13 @@ impl App {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             crate::ui::color_picker::finish_pick(ctx, None);
+            return;
+        }
+        if matches!(self.dialog, crate::ui::dialogs::Dialog::None)
+            && self.active_plugin_canvas_tool().is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.plugin_canvas_tool = None;
             return;
         }
         if !matches!(self.dialog, crate::ui::dialogs::Dialog::None) {
