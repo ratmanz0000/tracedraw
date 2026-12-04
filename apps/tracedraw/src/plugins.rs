@@ -120,15 +120,38 @@ impl App {
     /// Run a command of an installed plugin: one undo step; what it
     /// prints goes to the Scripts panel's output.
     pub fn run_plugin_command(&mut self, name: &str, index: usize) {
+        self.run_plugin_action(name, index, None);
+    }
+
+    pub(crate) fn run_plugin_layer_command(
+        &mut self,
+        name: &str,
+        index: usize,
+        layer: tracedraw_core::LayerId,
+    ) {
+        if self.doc().layer(layer).is_ok() {
+            self.run_plugin_action(name, index, Some(layer));
+        }
+    }
+
+    fn run_plugin_action(
+        &mut self,
+        name: &str,
+        index: usize,
+        layer: Option<tracedraw_core::LayerId>,
+    ) {
         let Some(plugin) = self
             .settings
             .plugins
             .iter()
-            .find(|p| p.name == name)
+            .find(|p| p.enabled && p.name == name)
             .cloned()
         else {
             return;
         };
+        let labels = if layer.is_some() { &plugin.layer_commands } else { &plugin.commands };
+        let Some(label) = labels.get(index) else { return };
+        let call = layer.map_or_else(scripting::plugin_call, scripting::plugin_layer_call);
         self.finish_text();
         // A plugin that asks the user for a value runs on a thread of its
         // own, which waits for the input box (#4139).
@@ -140,7 +163,7 @@ impl App {
             match scripting::vba_run::start_script(
                 self,
                 &plugin.source,
-                Some(scripting::plugin_call()),
+                Some(call.clone()),
                 Some(index.to_string()),
                 "Scripts".into(),
             ) {
@@ -152,7 +175,12 @@ impl App {
             }
             return;
         }
-        match scripting::run_plugin(self, &plugin, index) {
+        let result = if layer.is_some() {
+            scripting::run_plugin_action(self, &plugin, index, &call)
+        } else {
+            scripting::run_plugin(self, &plugin, index)
+        };
+        match result {
             Ok(out) => {
                 self.scripts_output.extend(out);
                 if self.status.is_empty() {
@@ -160,7 +188,7 @@ impl App {
                         "status.plugin_done",
                         &[(
                             "name",
-                            plugin.commands.get(index).map_or("", |s| s.as_str()),
+                            label.as_str(),
                         )],
                     );
                 }
@@ -173,6 +201,36 @@ impl App {
     }
 }
 
+/// Disabled plugins are absent from the layer submenu and cannot run.
+fn with_layer_commands(plugins: &[Plugin]) -> impl Iterator<Item = &Plugin> {
+    plugins.iter().filter(|p| p.enabled && !p.layer_commands.is_empty())
+}
+
+/// Layer context menu: use the same menu rows as Tools > Plugins.
+pub(crate) fn layer_menu_items(app: &App, ui: &mut egui::Ui) -> Option<(String, usize)> {
+    if with_layer_commands(&app.settings.plugins).next().is_none() {
+        return None;
+    }
+    let mut action = None;
+    crate::ui::menus::sub_dynamic(
+        ui,
+        "menu.tools.plugins",
+        true,
+        |ui| {
+            for p in with_layer_commands(&app.settings.plugins) {
+                for (index, name) in p.layer_commands.iter().enumerate() {
+                    let label = format!("{}: {name}", p.name);
+                    let key = format!("plugin.layer.{}.{index}", p.name);
+                    if crate::ui::menus::item_text(ui, &label, "", true, None, &key) {
+                        action = Some((p.name.clone(), index));
+                    }
+                }
+            }
+        },
+    );
+    action
+}
+
 /// Tools > Plugins: each plugin that is on (its command, or a submenu of
 /// its commands), then the Plugin Manager, New Plugin and Install Plugin.
 pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
@@ -181,7 +239,7 @@ pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
         .settings
         .plugins
         .iter()
-        .filter(|p| p.enabled)
+        .filter(|p| p.enabled && !p.commands.is_empty())
         .cloned()
         .collect();
     for p in &plugins {
@@ -280,7 +338,7 @@ pub fn manager(app: &mut App, ctx: &egui::Context, close: &mut bool) {
                         ui.label(
                             egui::RichText::new(trf(
                                 "dialog.plugins_commands",
-                                &[("list", &p.commands.join(", "))],
+                                &[("list", &p.commands.iter().chain(&p.layer_commands).cloned().collect::<Vec<_>>().join(", "))],
                             ))
                             .color(crate::theme::Tokens::text_dim()),
                         );
@@ -373,6 +431,33 @@ mod tests {
         assert!(!app.settings.plugins[0].enabled);
         app.remove_plugin("Dot");
         assert!(app.settings.plugins.is_empty());
+    }
+
+    #[test]
+    fn a_layer_only_plugin_acts_on_the_clicked_layer_without_activating_it() {
+        let mut app = App::headless();
+        let _ = scripting::run(&mut app, "ActivePage.CreateLayer('Clicked');").unwrap();
+        let _ = scripting::run(&mut app, "ActivePage.CreateLayer('Other').Activate();").unwrap();
+        let layer = app.doc().pages[0].layers.iter().find(|l| l.name == "Clicked").unwrap().id;
+        let src = r#"const TraceDrawPlugin = {
+            name: 'Layer action',
+            layerCommands: [{ name: 'Mark', run(layer) {
+                print(ActiveLayer.Name);
+                layer.CreateRectangle(0, 0, 10, 10);
+            } }]
+        };"#;
+        assert!(app.install_plugin(src));
+        assert!(app.settings.plugins.last().unwrap().commands.is_empty());
+        assert_eq!(with_layer_commands(&app.settings.plugins).count(), 1);
+        app.run_plugin_layer_command("Layer action", 0, layer);
+        assert_eq!(app.doc().layer(layer).unwrap().shapes.len(), 1);
+        assert_eq!(app.scripts_output.last().map(String::as_str), Some("Other"));
+        app.undo();
+        assert!(app.doc().layer(layer).unwrap().shapes.is_empty());
+        app.set_plugin_enabled("Layer action", false);
+        assert_eq!(with_layer_commands(&app.settings.plugins).count(), 0);
+        app.run_plugin_layer_command("Layer action", 0, layer);
+        assert!(app.doc().layer(layer).unwrap().shapes.is_empty());
     }
 
     #[test]
