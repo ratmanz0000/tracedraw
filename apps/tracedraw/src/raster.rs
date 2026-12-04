@@ -324,6 +324,7 @@ fn nearest_level(
 
 #[derive(Default)]
 pub struct Raster {
+    picture_page: Option<PageId>,
     texture: Option<TextureHandle>,
     key: Option<Key>,
     /// The part of the page the texture shows, page mm.
@@ -1026,6 +1027,17 @@ impl Raster {
         focus: Option<(Vec<ShapeId>, f32)>,
         pixel_dpi: Option<f64>,
     ) -> Option<(TextureId, Rect)> {
+        // A previous picture can bridge an edit or view change, but not a
+        // page change: its paper and objects would flash on the new page.
+        // Start with a fresh picture, just as on the first visit.
+        if self.picture_page != Some(page) {
+            if self.picture_page.is_some() {
+                self.invalidate();
+                self.texture = None;
+                self.page_rect = None;
+            }
+            self.picture_page = Some(page);
+        }
         let ppp = ctx.pixels_per_point();
         let rect = whole_device_pixels(rect, ppp);
         // The picture is drawn for the view the wheel's glide lands at,
@@ -2850,6 +2862,53 @@ mod tests {
         assert_eq!(raster.render_count(), renders + 1);
         assert_eq!(raster.picture_zoom(), Some(view.zoom));
         assert_eq!(screen, rect);
+    }
+
+    #[test]
+    fn the_first_frame_after_a_page_change_shows_the_new_page() {
+        let ctx = Context::default();
+        let mut app = crate::app::App::headless();
+        app.add_page();
+        app.settings.page_size_all = false;
+        let size = app.page_size();
+        crate::ui::propbar::turn_pages(&mut app, size);
+        assert_ne!(app.doc().pages[0].size, app.doc().pages[1].size);
+        app.canvas_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+
+        let mut raster = Raster {
+            threaded: true,
+            ..Default::default()
+        };
+        let mut draw = |app: &crate::app::App| {
+            let mut picture = None;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                picture = raster.texture(
+                    ui.ctx(),
+                    app.doc(),
+                    app.page,
+                    &app.view,
+                    app.canvas_rect,
+                    None,
+                    app.engine.revision(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            });
+            let picture = picture.expect("a picture in the first frame");
+            assert_eq!(raster.key.as_ref().map(|key| key.page), Some(app.page));
+            picture.0
+        };
+        app.goto_page(0);
+        let first = draw(&app);
+        app.goto_page(1);
+        let second = draw(&app);
+        assert_ne!(first, second);
+        app.goto_page(0);
+        assert_ne!(second, draw(&app));
     }
 
     /// A slow page is drawn on a thread of its own: the frame that asks
