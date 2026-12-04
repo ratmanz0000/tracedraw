@@ -43,6 +43,32 @@ const TraceDrawPlugin = {
 - **New Plugin**: an example plugin of two commands in the Scripts panel
   (`plugins::TEMPLATE`).
 
+## Layer context commands
+
+An installed plugin can also declare `layerCommands`. These commands appear
+under **Plugins** in a layer's context menu in the Objects panel. A plugin
+can declare both menu commands and layer actions, or just layer actions.
+
+```javascript
+const TraceDrawPlugin = {
+  name: "Layer tools",
+  layerCommands: [
+    {
+      name: "Count objects",
+      run(layer) {
+        print(layer.Name + ": " + layer.Shapes.Count);
+      }
+    }
+  ]
+};
+```
+
+The callback receives the clicked scripting `Layer`, even if a different
+layer is active or several layers are selected. Opening or using the
+command does not activate the clicked layer. Effects of the script
+follow the same undo and error behavior as regular plugin commands.
+Disabling the plugin removes the actions from the layer menu.
+
 Tests: `plugins::tests`.
 
 ## Window buttons (#2574)
