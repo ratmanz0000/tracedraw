@@ -325,6 +325,9 @@ fn nearest_level(
 #[derive(Default)]
 pub struct Raster {
     picture_page: Option<PageId>,
+    // A page switch must not fall back to the synchronous first render.
+    #[cfg(not(target_arch = "wasm32"))]
+    awaiting_page: bool,
     texture: Option<TextureHandle>,
     key: Option<Key>,
     /// The part of the page the texture shows, page mm.
@@ -1029,9 +1032,13 @@ impl Raster {
     ) -> Option<(TextureId, Rect)> {
         // A previous picture can bridge an edit or view change, but not a
         // page change: its paper and objects would flash on the new page.
-        // Start with a fresh picture, just as on the first visit.
+        // Leave only the canvas paper until the new page is ready.
         if self.picture_page != Some(page) {
             if self.picture_page.is_some() {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.awaiting_page = true;
+                }
                 self.invalidate();
                 self.texture = None;
                 self.page_rect = None;
@@ -1184,6 +1191,14 @@ impl Raster {
         // A render on its thread: taken when ready; while it runs for the
         // view asked for (or the drawing changes faster than it draws), the
         // last picture shows, moved into place.
+        // While there is nothing to show but the paper, do not adopt
+        // even a completed picture if the requested view has changed.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.awaiting_page {
+            if let Some(job) = self.job.as_ref().filter(|job| job.key != key) {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.poll_job(ctx) {
             // A full-quality picture of a view or drawing left behind:
@@ -1286,7 +1301,7 @@ impl Raster {
         // showing until then (#4902). Pictures of a moving view, of a
         // drag and of the pages beside the current one stay quick.
         #[cfg(not(target_arch = "wasm32"))]
-        let mut fine_pass = false;
+        let mut fine_pass = self.awaiting_page;
         #[cfg(not(target_arch = "wasm32"))]
         if self.key.as_ref() == Some(&key)
             && self.texture.is_some()
@@ -1438,7 +1453,7 @@ impl Raster {
         #[cfg(not(test))]
         let threaded = true;
         #[cfg(not(target_arch = "wasm32"))]
-        if threaded && self.texture.is_some() {
+        if self.awaiting_page || (threaded && self.texture.is_some()) {
             // The Pixels view's picture shows where its document pixels
             // now are while the next one is drawn.
             let page_rect = Some(picture_rect);
@@ -1869,6 +1884,10 @@ impl Raster {
         key: Key,
         page_rect: Option<tracedraw_core::geometry::Rect>,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.awaiting_page = false;
+        }
         self.shown_fine = false;
         let keep = cfg!(not(target_arch = "wasm32"))
             && !self.follows_zoom
@@ -2864,8 +2883,9 @@ mod tests {
         assert_eq!(screen, rect);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn the_first_frame_after_a_page_change_shows_the_new_page() {
+    fn the_page_switch_leaves_the_canvas_free_while_the_new_page_renders() {
         let ctx = Context::default();
         let mut app = crate::app::App::headless();
         app.add_page();
@@ -2875,11 +2895,12 @@ mod tests {
         assert_ne!(app.doc().pages[0].size, app.doc().pages[1].size);
         app.canvas_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
 
+        static TURNS: Turns = Turns::new();
         let mut raster = Raster {
-            threaded: true,
+            turns: Some(&TURNS),
             ..Default::default()
         };
-        let mut draw = |app: &crate::app::App| {
+        let draw = |app: &crate::app::App, raster: &mut Raster| {
             let mut picture = None;
             let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
                 picture = raster.texture(
@@ -2899,17 +2920,37 @@ mod tests {
                 );
             });
             full.textures_delta.clear();
-            let picture = picture.expect("a picture in the first frame");
-            assert_eq!(raster.key.as_ref().map(|key| key.page), Some(app.page));
-            picture.0
+            picture.map(|(texture, _)| texture)
         };
         app.goto_page(0);
-        let first = draw(&app);
-        app.goto_page(1);
-        let second = draw(&app);
-        assert_ne!(first, second);
-        app.goto_page(0);
-        assert_ne!(second, draw(&app));
+        let mut previous = draw(&app, &mut raster).expect("initial page picture");
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        raster.hold_renders(hold.clone());
+
+        for page_index in [1, 0] {
+            let held = hold.lock().expect("render lock");
+            app.goto_page(page_index);
+            for _ in 0..2 {
+                assert_eq!(draw(&app, &mut raster), None, "paper only while waiting");
+            }
+            let job = raster.job.as_ref().expect("background render");
+            assert_eq!(job.key.page, app.page);
+            assert!(job.fine);
+            assert!(job.bands.is_none());
+            drop(held);
+
+            let deadline = web_time::Instant::now() + std::time::Duration::from_secs(5);
+            let current = loop {
+                if let Some(texture) = draw(&app, &mut raster) {
+                    break texture;
+                }
+                assert!(web_time::Instant::now() < deadline, "render did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_ne!(previous, current);
+            assert_eq!(raster.key.as_ref().map(|key| key.page), Some(app.page));
+            previous = current;
+        }
     }
 
     /// A slow page is drawn on a thread of its own: the frame that asks
