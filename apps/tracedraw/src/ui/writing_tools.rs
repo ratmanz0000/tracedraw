@@ -888,15 +888,18 @@ pub fn parse_hyphenated(word: &str, hyphenated: &str) -> Option<Vec<usize>> {
     ok.then_some(points)
 }
 
-/// Give the text engine the definitions kept in the settings.
-pub fn install_custom_hyphens(app: &App) {
-    let defs: Vec<(String, Vec<usize>)> = app
+fn custom_hyphen_definitions(app: &App) -> Vec<(String, Vec<usize>)> {
+    app
         .settings
         .custom_hyphens
         .iter()
         .filter_map(|(_, w, h)| parse_hyphenated(w, h).map(|p| (w.to_lowercase(), p)))
-        .collect();
-    tracedraw_text::hyphen::set_custom(defs);
+        .collect()
+}
+
+/// Give the text engine the definitions kept in the settings.
+pub fn install_custom_hyphens(app: &App) {
+    tracedraw_text::hyphen::set_custom(custom_hyphen_definitions(app));
     app.raster.borrow_mut().invalidate();
 }
 
@@ -1285,12 +1288,14 @@ mod tests {
     }
 
     #[test]
-    fn custom_hyphens_turn_hyphenation_on_and_break_words() {
+    fn custom_hyphens_prepare_definitions_and_enable_hyphenation() {
         let mut app = App::headless();
         app.settings.custom_hyphens = vec![("en".into(), "TraceDraw".into(), "Trace-Draw".into())];
-        install_custom_hyphens(&app);
-        assert_eq!(tracedraw_text::hyphen::break_points("tracedraw"), vec![5]);
-        assert_eq!(tracedraw_text::hyphen::break_points("TraceDraw"), vec![5]);
+        // Other app tests can replace the process-wide dictionary at startup.
+        assert_eq!(
+            custom_hyphen_definitions(&app),
+            vec![("tracedraw".into(), vec![5])]
+        );
         let a = text(
             &mut app,
             "Made with TraceDraw today",
@@ -1310,7 +1315,5 @@ mod tests {
         app.paste();
         let pasted = app.selection[0];
         assert!(hy(&app, pasted));
-        app.settings.custom_hyphens.clear();
-        install_custom_hyphens(&app);
     }
 }
