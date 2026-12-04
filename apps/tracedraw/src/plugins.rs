@@ -56,6 +56,20 @@ pub fn command_name(key: &str) -> Option<(String, String)> {
     Some((command.to_string(), plugin.to_string()))
 }
 
+/// Session-only state. Points stay in page millimeters; the painter
+/// projects them again every frame so pan and zoom never move the anchors.
+pub(crate) struct CanvasTool {
+    plugin: String,
+    index: usize,
+    drawing: Option<u64>,
+    page: tracedraw_core::PageId,
+    pointer_label: String,
+    points: Vec<tracedraw_core::Point>,
+    markers: Vec<(tracedraw_core::Point, String)>,
+}
+
+const MAX_TOOL_CLICKS: usize = 64;
+
 impl App {
     /// Install `src` as a plugin, replacing one of the same name (which
     /// keeps whether it was on). Says so on the status line.
@@ -63,6 +77,7 @@ impl App {
         match scripting::plugin_info(src) {
             Ok(mut p) => {
                 let name = p.name.clone();
+                self.stop_canvas_tool_for(&name);
                 let plugins = &mut self.settings.plugins;
                 match plugins.iter_mut().find(|q| q.name == p.name) {
                     Some(q) => {
@@ -97,14 +112,76 @@ impl App {
     }
 
     pub fn remove_plugin(&mut self, name: &str) {
+        self.stop_canvas_tool_for(name);
         self.settings.plugins.retain(|p| p.name != name);
         self.settings.save();
     }
 
     pub fn set_plugin_enabled(&mut self, name: &str, on: bool) {
+        if !on {
+            self.stop_canvas_tool_for(name);
+        }
         if let Some(p) = self.settings.plugins.iter_mut().find(|p| p.name == name) {
             p.enabled = on;
             self.settings.save();
+        }
+    }
+
+    fn stop_canvas_tool_for(&mut self, name: &str) {
+        if self.plugin_canvas_tool.as_ref().is_some_and(|tool| tool.plugin == name) {
+            self.plugin_canvas_tool = None;
+        }
+    }
+
+    pub(crate) fn activate_plugin_canvas_tool(&mut self, name: &str, index: usize) {
+        let Some(tool) = self.settings.plugins.iter()
+            .find(|p| p.enabled && p.name == name)
+            .and_then(|p| p.canvas_tools.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.set_tool(crate::tools::Tool::Pick);
+        self.finish_text();
+        self.status = tool.name;
+        self.plugin_canvas_tool = Some(CanvasTool {
+            plugin: name.to_string(),
+            index,
+            drawing: self.docs.get(self.active_doc).map(|doc| doc.drawing),
+            page: self.page,
+            pointer_label: tool.pointer_label,
+            points: Vec::new(),
+            markers: Vec::new(),
+        });
+    }
+
+    pub(crate) fn active_plugin_canvas_tool(&self) -> Option<&CanvasTool> {
+        self.plugin_canvas_tool.as_ref().filter(|tool| {
+            tool.drawing == self.docs.get(self.active_doc).map(|doc| doc.drawing)
+                && tool.page == self.page
+        })
+    }
+
+    pub(crate) fn plugin_canvas_click(&mut self, point: tracedraw_core::Point) {
+        let Some(tool) = self.plugin_canvas_tool.as_mut() else { return };
+        if tool.points.len() >= MAX_TOOL_CLICKS || !point.x.is_finite() || !point.y.is_finite() {
+            return;
+        }
+        let Some(plugin) = self.settings.plugins.iter().find(|p| p.enabled && p.name == tool.plugin)
+        else {
+            return;
+        };
+        match scripting::plugin_canvas_click(plugin, tool.index, point, &tool.points) {
+            Ok(mark) => {
+                tool.points.push(point);
+                if let Some(mark) = mark {
+                    tool.markers.push((point, mark));
+                }
+            }
+            Err(e) => {
+                self.status = trf("status.plugin_error", &[("name", &plugin.name), ("e", &e)]);
+                self.plugin_canvas_tool = None;
+            }
         }
     }
 
@@ -173,6 +250,36 @@ impl App {
     }
 }
 
+/// Paint outside the document renderer: the marks are never exported or saved.
+pub(crate) fn draw_canvas_tool(app: &App, painter: &egui::Painter, response: &egui::Response) {
+    let Some(tool) = app.active_plugin_canvas_tool() else { return };
+    let painter = painter.with_clip_rect(response.rect);
+    let color = crate::theme::Tokens::SELECTION;
+    let font = egui::FontId::proportional(12.0);
+    for (point, label) in &tool.markers {
+        let at = app.view.to_screen(*point);
+        if response.rect.contains(at) {
+            painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5, color));
+            painter.text(at + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM,
+                label, font.clone(), color);
+        }
+    }
+    if !tool.pointer_label.is_empty() {
+        if let Some(at) = response.hover_pos().filter(|p| response.rect.contains(*p)) {
+            let point = app.view.to_page(at);
+            let label = tool.pointer_label
+                .replace("{x}", &format!("{:.2}", point.x))
+                .replace("{y}", &format!("{:.2}", point.y));
+            let ink = crate::theme::Tokens::text();
+            let galley = painter.layout_no_wrap(label, font, ink);
+            let size = galley.size() + egui::vec2(8.0, 6.0);
+            let pos = (at + egui::vec2(13.0, 16.0)).min(response.rect.max - size).max(response.rect.min);
+            painter.rect_filled(egui::Rect::from_min_size(pos, size), 3.0, response.ctx.global_style().visuals.panel_fill);
+            painter.galley(pos + egui::vec2(4.0, 3.0), galley, ink);
+        }
+    }
+}
+
 /// Tools > Plugins: each plugin that is on (its command, or a submenu of
 /// its commands), then the Plugin Manager, New Plugin and Install Plugin.
 pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
@@ -189,7 +296,7 @@ pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
             if item_text(ui, only, "", true, None, &command_key(&p.name, only)) {
                 app.run_plugin_command(&p.name, 0);
             }
-        } else {
+        } else if !p.commands.is_empty() {
             // Shown as its name: the part of the key after the last dot.
             let key = format!("menu.plugin.{}", p.name.replace('.', "\u{b7}"));
             sub(ui, &key, |ui| {
@@ -199,6 +306,14 @@ pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             });
+        }
+    }
+    for p in &plugins {
+        for (index, tool) in p.canvas_tools.iter().enumerate() {
+            let key = format!("plugin.canvas.{}.{index}", p.name);
+            if item_text(ui, &tool.name, "", true, None, &key) {
+                app.activate_plugin_canvas_tool(&p.name, index);
+            }
         }
     }
     if !plugins.is_empty() {
@@ -373,6 +488,38 @@ mod tests {
         assert!(!app.settings.plugins[0].enabled);
         app.remove_plugin("Dot");
         assert!(app.settings.plugins.is_empty());
+    }
+
+    #[test]
+    fn canvas_tool_clicks_keep_page_coordinates_and_do_not_edit_the_document() {
+        let mut app = App::headless();
+        let src = r#"const TraceDrawPlugin = {
+            name: 'Points',
+            canvasTools: [{ name: 'Pick points', pointerLabel: '{x}, {y}',
+                onClick(event) {
+                    ActiveLayer.CreateRectangle(0, 0, 2, 2);
+                    return String(event.points.length + 1) + ': ' + event.x;
+                }
+            }]
+        };"#;
+        assert!(app.install_plugin(src));
+        app.activate_plugin_canvas_tool("Points", 0);
+        let point = tracedraw_core::Point::new(16.0, 24.0);
+        for zoom in [2.0, 8.0] {
+            app.view.zoom = zoom;
+            let at = app.view.to_screen(point);
+            app.plugin_canvas_click(app.view.to_page(at));
+        }
+        let tool = app.active_plugin_canvas_tool().unwrap();
+        assert_eq!(tool.points, [point, point]);
+        assert_eq!(tool.markers[0].1, "1: 16");
+        assert_eq!(tool.markers[1].1, "2: 16");
+        assert_eq!(shapes(&app), 0);
+        app.set_tool(crate::tools::Tool::Pick);
+        assert!(app.active_plugin_canvas_tool().is_none());
+        app.activate_plugin_canvas_tool("Points", 0);
+        app.set_plugin_enabled("Points", false);
+        assert!(app.active_plugin_canvas_tool().is_none());
     }
 
     #[test]
