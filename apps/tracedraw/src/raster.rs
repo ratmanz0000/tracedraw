@@ -2881,7 +2881,7 @@ mod tests {
         };
         let mut draw = |app: &crate::app::App| {
             let mut picture = None;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
                 picture = raster.texture(
                     ui.ctx(),
                     app.doc(),
@@ -2898,6 +2898,7 @@ mod tests {
                     None,
                 );
             });
+            full.textures_delta.clear();
             let picture = picture.expect("a picture in the first frame");
             assert_eq!(raster.key.as_ref().map(|key| key.page), Some(app.page));
             picture.0
