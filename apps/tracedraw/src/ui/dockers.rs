@@ -2601,14 +2601,17 @@ fn properties(app: &mut App, ui: &mut Ui) {
                     let target = first.clone();
                     app.sync_text_defaults_from(target.id);
                     ui.push_id("prop_char", |ui| {
-                        crate::ui::text_docker::character_panel(
-                            app,
-                            ui,
-                            Some(&target),
-                            "prop_char",
-                            false,
-                            true,
-                        );
+                        crate::ui::text_docker::properties_character_panel(app, ui, &target);
+                        let framed = matches!(target.kind, ShapeKind::Text { frame: Some(_), .. });
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(tr("docker.paragraph"))
+                            .id_salt("properties_paragraph")
+                            .default_open(framed)
+                            .show(ui, |ui| {
+                                crate::ui::text_docker::paragraph_panel(
+                                    app, ui, Some(&target), "prop_para", false, true,
+                                );
+                            });
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             crate::ui::keynav::ComboBox::from_id_salt("prop_char_case")
@@ -2647,17 +2650,7 @@ fn properties(app: &mut App, ui: &mut Ui) {
                             }
                         });
                         ui.add_space(4.0);
-                        ui.collapsing(tr("docker.paragraph"), |ui| {
-                            crate::ui::text_docker::paragraph_panel(
-                                app,
-                                ui,
-                                Some(&target),
-                                "prop_para",
-                                false,
-                                true,
-                            );
-                        });
-                        if matches!(target.kind, ShapeKind::Text { frame: Some(_), .. }) {
+                        if framed {
                             ui.collapsing(tr("docker.frame"), |ui| {
                                 crate::ui::text_docker::frame_panel(
                                     app,
