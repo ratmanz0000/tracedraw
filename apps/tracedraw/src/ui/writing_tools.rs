@@ -1294,7 +1294,7 @@ mod tests {
         // Other app tests can replace the process-wide dictionary at startup.
         assert_eq!(
             custom_hyphen_definitions(&app),
-            vec![("tracedraw".into(), vec![5])]
+            vec![(String::from("tracedraw"), vec![5])]
         );
         let a = text(
             &mut app,
