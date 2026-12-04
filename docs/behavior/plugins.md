@@ -43,6 +43,38 @@ const TraceDrawPlugin = {
 - **New Plugin**: an example plugin of two commands in the Scripts panel
   (`plugins::TEMPLATE`).
 
+## Interactive canvas tools
+
+A plugin can declare `canvasTools` alongside its regular commands or on
+its own. Choose the tool under **Tools > Plugins**. The pointer label
+accepts `{x}` and `{y}`, replaced with page coordinates in millimeters.
+A click calls `onClick(event)`, with `x`, `y`, and the previous clicks
+in `points`. Return a nonempty string to label a marker at that click.
+Return nothing to skip the marker.
+
+```javascript
+const TraceDrawPlugin = {
+  name: "Reference points",
+  canvasTools: [{
+    name: "Pick reference points",
+    pointerLabel: "X {x} mm, Y {y} mm",
+    onClick(event) {
+      if (event.points.length < 3) return String(event.points.length + 1);
+    }
+  }]
+};
+```
+
+Wheel zoom and middle-button pan remain available. Markers stay at the
+same page coordinates and the readout follows the pointer. Escape,
+choosing another tool, or disabling the plugin clears the session.
+The overlays are not artwork and are not saved or exported.
+
+Each click runs with a temporary scripting host. Document mutations
+and JavaScript globals do not persist between clicks. Use the event's
+previous points for session input. The host processes at most 64
+clicks per activation and limits marker and pointer text to 128 characters.
+
 Tests: `plugins::tests`.
 
 ## Window buttons (#2574)
