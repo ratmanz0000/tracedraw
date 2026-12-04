@@ -808,6 +808,24 @@ pub(crate) fn character_panel(
     show_checks: bool,
     force_expanded: bool,
 ) {
+    character_panel_layout(app, ui, first, salt, show_checks, force_expanded, false);
+}
+
+/// Keep the common controls visible in the Properties inspector. The
+/// standalone Text panel keeps its own apply checkboxes and expander.
+pub(crate) fn properties_character_panel(app: &mut App, ui: &mut Ui, first: &Shape) {
+    character_panel_layout(app, ui, Some(first), "prop_char", false, true, true);
+}
+
+fn character_panel_layout(
+    app: &mut App,
+    ui: &mut Ui,
+    first: Option<&Shape>,
+    salt: &str,
+    show_checks: bool,
+    force_expanded: bool,
+    compact: bool,
+) {
     // The character at the caret, the first one chosen with the Shape
     // tool, else the text's first (#1662).
     let span = first.and_then(|t| app.shown_span(t));
@@ -829,7 +847,7 @@ pub(crate) fn character_panel(
         });
         row_check_when(app, ui, "font", show_checks);
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         changed |= style_list(app, ui, salt);
         row_check_when(app, ui, "style", show_checks);
         changed |= crate::ui::toolbar::text_size_list(app, ui);
@@ -1024,14 +1042,22 @@ pub(crate) fn character_panel(
     let Some(sp) = span else {
         return;
     };
-    // Character offsets and angle: the selected characters while editing,
-    // else every character.
+    if compact {
+        egui::CollapsingHeader::new(tr("docker.show_more"))
+            .id_salt("properties_character_more")
+            .show(ui, |ui| advanced_character(app, ui, &sp, first, salt));
+    } else {
+        advanced_character(app, ui, &sp, first, salt);
+    }
+}
+
+fn advanced_character(app: &mut App, ui: &mut Ui, sp: &TextSpan, first: Option<&Shape>, salt: &str) {
     ui.horizontal_wrapped(|ui| {
         crate::ui::propbar::char_offset_part(app, ui);
     });
-    character_styles(app, ui, &sp, first, salt);
-    feature_buttons(app, ui, &sp);
-    font_axes(app, ui, &sp);
+    character_styles(app, ui, sp, first, salt);
+    feature_buttons(app, ui, sp);
+    font_axes(app, ui, sp);
 }
 
 /// The OpenType feature buttons of the Character section (#1201), in
