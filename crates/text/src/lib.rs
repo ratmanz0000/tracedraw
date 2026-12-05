@@ -2947,11 +2947,16 @@ impl FontSystem {
     fn fonts_changed(&self) {
         for shard in &self.cache {
             if let Ok(mut c) = shard.write() {
+                let removed: usize = c.outlines.values().map(|(p, _, _)| p.elements().len().max(1)).sum();
                 c.outlines.clear();
+                // A shard already cleared can be filled again while another
+                // is locked. Subtract only the outlines removed here.
+                if removed != 0 {
+                    self.cached_points.fetch_sub(removed, Ordering::Relaxed);
+                }
                 c.measures.clear();
             }
         }
-        self.cached_points.store(0, Ordering::Relaxed);
         for shard in &self.raw_glyphs {
             if let Ok(mut c) = shard.lock() {
                 c.map.clear();
@@ -4283,21 +4288,21 @@ impl FontSystem {
         &self.cache[((key >> 64) as usize) % OUTLINE_SHARDS]
     }
 
-    /// Keep `entry` for drawing under `key` in `shard`, letting the
-    /// shard's oldest go down to its share of [`OUTLINES_KEPT`] and the
+    /// Keep `entry` for drawing under `key` in `shard`, letting entries
+    /// go down to the shard's share of [`OUTLINES_KEPT`] and the
     /// points down to [`OUTLINE_POINTS_KEPT`] in all. With `evict` false
     /// it is kept only when it fits without letting anything go; the
     /// answer says whether it was kept.
     fn admit(&self, shard: &mut OutlineShard, key: TextKey, entry: CachedOutline, evict: bool) -> bool {
+        // Another thread may have filled this key while it was laid out.
+        if shard.outlines.contains_key(&key) {
+            return true;
+        }
         let size = entry.0.elements().len().max(1);
-        let per_shard = OUTLINES_KEPT / OUTLINE_SHARDS;
-        let over = |shard: &OutlineShard| {
-            shard.outlines.len() >= per_shard
-                || self.cached_points.load(Ordering::Relaxed) + size > OUTLINE_POINTS_KEPT
-        };
-        if !evict && over(shard) {
+        if size > OUTLINE_POINTS_KEPT {
             return false;
         }
+        let per_shard = OUTLINES_KEPT / OUTLINE_SHARDS;
         // Evict down to the limit one entry at a time: clearing the
         // whole cache made every text re-shape after any overflow, which
         // on a drawing with many texts cost a full re-shape per
@@ -4305,26 +4310,33 @@ impl FontSystem {
         // 2000 texts left drawings with thousands of labels shaping again
         // every frame (#4192), and the points keep a drawing of long
         // texts from holding all of its outlines.
-        while !shard.outlines.is_empty() && over(shard) {
-            let Some(k) = shard.outlines.keys().next().copied() else { break };
+        loop {
+            // Reserve the space with a single atomic update. Other shards
+            // can change the total before any separate check and addition.
+            if shard.outlines.len() < per_shard
+                && self
+                    .cached_points
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                        held.checked_add(size).filter(|&total| total <= OUTLINE_POINTS_KEPT)
+                    })
+                    .is_ok()
+            {
+                break;
+            }
+            if !evict {
+                return false;
+            }
+            let Some(k) = shard.outlines.keys().next().copied() else {
+                // The other shards leave no room. Draw without keeping it.
+                return false;
+            };
             if let Some((gone, _, _)) = shard.outlines.remove(&k) {
                 self.cached_points
                     .fetch_sub(gone.elements().len().max(1), Ordering::Relaxed);
             }
         }
-        // What the other shards hold leaves no room: drawn from the
-        // layouts kept, not kept here.
-        if self.cached_points.load(Ordering::Relaxed) + size > OUTLINE_POINTS_KEPT
-            && !shard.outlines.is_empty()
-        {
-            return false;
-        }
-        self.cached_points.fetch_add(size, Ordering::Relaxed);
         shard.measures.remove(&key);
-        if let Some((was, _, _)) = shard.outlines.insert(key, entry) {
-            self.cached_points
-                .fetch_sub(was.elements().len().max(1), Ordering::Relaxed);
-        }
+        shard.outlines.insert(key, entry);
         true
     }
 
@@ -11742,6 +11754,73 @@ mod tests {
         let key = FontSystem::cache_key(&req(&drawn));
         let again = f.shard(key).read().expect("cache").outlines.get(&key).map(|e| e.0.clone());
         assert!(again.is_some_and(|p| Arc::ptr_eq(&p, &kept)));
+    }
+
+    #[test]
+    fn drawing_outlines_does_not_exceed_the_global_budget() {
+        let f = system_with(&[]);
+        let key = 0;
+        let mut shard = f.shard(key).write().expect("cache");
+        // The other shards already use the entire budget.
+        f.cached_points.store(OUTLINE_POINTS_KEPT, Ordering::Relaxed);
+        let entry = (Arc::new(BezPath::new()), None, false);
+        assert!(!f.admit(&mut shard, key, entry, true));
+        assert!(shard.outlines.is_empty());
+        assert_eq!(f.cached_points.load(Ordering::Relaxed), OUTLINE_POINTS_KEPT);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn drawing_outlines_in_different_shards_shares_the_remaining_budget() {
+        let f = system_with(&[]);
+        f.cached_points.store(OUTLINE_POINTS_KEPT - 1, Ordering::Relaxed);
+        let start = std::sync::Barrier::new(2);
+        let admit = |key| {
+            let mut shard = f.shard(key).write().expect("cache");
+            start.wait();
+            f.admit(&mut shard, key, (Arc::new(BezPath::new()), None, false), true)
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| admit(0));
+            let second = admit(1 << 64);
+            assert_ne!(first.join().expect("admission"), second);
+        });
+        assert_eq!(f.cached_points.load(Ordering::Relaxed), OUTLINE_POINTS_KEPT);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn changing_fonts_keeps_refilled_shards_accounted_for() {
+        let f = system_with(&[]);
+        let early = 0;
+        let later = 1 << 64;
+        let entry = (Arc::new(BezPath::new()), None, false);
+        for key in [early, later] {
+            let mut shard = f.shard(key).write().expect("cache");
+            assert!(f.admit(&mut shard, key, entry.clone(), true));
+        }
+        std::thread::scope(|scope| {
+            // The change can clear the first shard but must wait on the second.
+            let blocked = f.shard(later).write().expect("cache");
+            let update = scope.spawn(|| f.fonts_changed());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let refilled = loop {
+                let cleared = f.shard(early).try_write().ok().filter(|c| c.outlines.is_empty());
+                if let Some(mut shard) = cleared {
+                    break f.admit(&mut shard, early, entry.clone(), true);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(blocked);
+            update.join().expect("font change");
+            assert!(refilled, "the first shard was refilled during the change");
+        });
+        assert!(f.shard(early).read().expect("cache").outlines.contains_key(&early));
+        assert!(f.shard(later).read().expect("cache").outlines.is_empty());
+        assert_eq!(f.cached_points.load(Ordering::Relaxed), 1);
     }
 
     /// #4946: glyph outlines read once from the font give the same text

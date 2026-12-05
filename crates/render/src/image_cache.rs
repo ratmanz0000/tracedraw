@@ -219,6 +219,8 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     map: HashMap<u64, Entry>,
+    /// Finished failures do not count toward the decoded-pixel budget.
+    failed: HashMap<u64, Entry>,
     bytes: usize,
     tick: u64,
     /// One picture larger than the whole budget, kept a moment after its
@@ -229,6 +231,9 @@ struct Cache {
     #[cfg(not(target_arch = "wasm32"))]
     oversized: Option<(u64, Slot, std::time::Instant)>,
 }
+
+/// Keep recent failures so they are not decoded again on every frame.
+const FAILED_DECODES_KEPT: usize = 256;
 
 /// How long the picture larger than the budget is kept after its last
 /// use ([`Cache::oversized`]).
@@ -250,13 +255,41 @@ impl Cache {
         }
         self.tick += 1;
         let tick = self.tick;
-        let e = self.map.entry(key).or_insert_with(|| Entry {
-            slot: Slot::default(),
-            size: 0,
-            last_use: tick,
-        });
-        e.last_use = tick;
-        e.slot.clone()
+        match self.map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().last_use = tick;
+                entry.get().slot.clone()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if let Some(failed) = self.failed.get_mut(&key) {
+                    failed.last_use = tick;
+                    return failed.slot.clone();
+                }
+                entry
+                    .insert(Entry {
+                        slot: Slot::default(),
+                        size: 0,
+                        last_use: tick,
+                    })
+                    .slot
+                    .clone()
+            }
+        }
+    }
+
+    /// Retain a completed failure without touching live decodes or pixels.
+    fn remember_failure(&mut self, key: u64) {
+        if let Some(mut entry) = self.map.remove(&key) {
+            self.tick += 1;
+            entry.last_use = self.tick;
+            self.failed.insert(key, entry);
+            if self.failed.len() > FAILED_DECODES_KEPT {
+                let oldest = self.failed.iter().min_by_key(|(_, e)| e.last_use).map(|(&k, _)| k);
+                if let Some(oldest) = oldest {
+                    self.failed.remove(&oldest);
+                }
+            }
+        }
     }
 
     /// Counts the pictures of `keys` that the cache holds as used now,
@@ -296,7 +329,11 @@ impl Cache {
         }
         let size = match slot.get() {
             Some(Some(img)) => img.data().len(),
-            _ => return false,
+            Some(None) => {
+                self.remember_failure(key);
+                return false;
+            }
+            None => return false,
         };
         if size > budget {
             self.map.remove(&key);
@@ -763,6 +800,42 @@ mod tests {
         assert!(decode(b"not a png").is_none());
         assert_ne!(fingerprint(&a), fingerprint(&b));
         assert_ne!(fingerprint(&[]), fingerprint(&[0]));
+    }
+
+    #[test]
+    fn failed_decodes_have_their_own_bounded_cache() {
+        let mut cache = Cache::default();
+        let live = cache.slot(u64::MAX);
+        let picture = cache.slot(u64::MAX - 1);
+        assert!(picture.set(Pixmap::new(2, 2).map(Arc::new)).is_ok());
+        cache.decoded(u64::MAX, &live, 64);
+        cache.decoded(u64::MAX - 1, &picture, 64);
+
+        let keep = cache.slot(0);
+        assert!(keep.set(None).is_ok());
+        cache.decoded(0, &keep, 64);
+        for key in 1..FAILED_DECODES_KEPT as u64 {
+            let slot = cache.slot(key);
+            assert!(slot.set(None).is_ok());
+            cache.decoded(key, &slot, 64);
+        }
+        assert!(Arc::ptr_eq(&keep, &cache.slot(0)));
+
+        let key = FAILED_DECODES_KEPT as u64;
+        let slot = cache.slot(key);
+        assert!(slot.set(None).is_ok());
+        cache.decoded(key, &slot, 64);
+
+        assert_eq!(cache.failed.len(), FAILED_DECODES_KEPT);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.bytes, 16);
+        assert!(Arc::ptr_eq(&keep, &cache.slot(0)));
+        assert!(Arc::ptr_eq(&live, &cache.slot(u64::MAX)));
+        assert!(Arc::ptr_eq(&picture, &cache.slot(u64::MAX - 1)));
+        assert!(
+            cache.slot(1).get().is_none(),
+            "the least recent failure can retry"
+        );
     }
 
     /// Two PNGs of one length whose bytes differ only between the
