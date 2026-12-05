@@ -171,8 +171,19 @@ impl App {
         else {
             return;
         };
+        let trace = log::log_enabled!(target: "tracedraw::plugin_input", log::Level::Debug);
+        if trace {
+            let line = format!("{} {}: dispatch click {} to tool {} on page {:?}", plugin.name, plugin.version, tool.points.len() + 1, tool.index, tool.page);
+            log::debug!(target: "tracedraw::plugin_input", "{line}");
+            self.scripts_output.push(line);
+        }
         match scripting::plugin_canvas_click(plugin, tool.index, point, &tool.points) {
             Ok(mark) => {
+                if trace {
+                    let line = format!("{}: click accepted, marker={}", plugin.name, mark.is_some());
+                    log::debug!(target: "tracedraw::plugin_input", "{line}");
+                    self.scripts_output.push(line);
+                }
                 tool.points.push(point);
                 if let Some(mark) = mark {
                     tool.markers.push((point, mark));
@@ -180,6 +191,7 @@ impl App {
             }
             Err(e) => {
                 self.status = trf("status.plugin_error", &[("name", &plugin.name), ("e", &e)]);
+                if trace { log::debug!(target: "tracedraw::plugin_input", "{}", self.status); self.scripts_output.push(self.status.clone()); }
                 self.plugin_canvas_tool = None;
             }
         }
