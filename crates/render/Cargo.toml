@@ -9,3 +9,4 @@ description = "CPU rasterizer for TraceDraw documents (tiny-skia)"
 tracedraw-core.workspace = true
 tiny-skia.workspace = true
 log.workspace = true
+png = "0.18"

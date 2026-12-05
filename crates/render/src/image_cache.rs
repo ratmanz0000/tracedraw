@@ -413,8 +413,68 @@ fn decode_in(png: &[u8], budget: usize) -> Option<Arc<Pixmap>> {
         if let Some(img) = handed_over(png) {
             return Some(Arc::new(img));
         }
-        Pixmap::decode_png(png).ok().map(Arc::new)
+        decode_png_for_cache(png).map(Arc::new)
     })
+}
+
+/// Expand an ordinary RGB or gray PNG a row at a time. Decoding the
+/// entire source frame first would hold both it and the RGBA picture.
+fn decode_png_for_cache(bytes: &[u8]) -> Option<Pixmap> {
+    // Leave formats not eligible for this path with the original
+    // decoder. Confirm the header hint against the actual reader below.
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.get(24) != Some(&8)
+        || !matches!(bytes.get(25).copied(), Some(0 | 2 | 4))
+        || bytes.get(28) != Some(&0)
+    {
+        return Pixmap::decode_png(bytes).ok();
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (color, depth) = reader.output_color_type();
+    let info = reader.info();
+    if info.interlaced
+        || info.animation_control.is_some()
+        || info.frame_control.is_some()
+        || depth != png::BitDepth::Eight
+        || !matches!(
+            color,
+            png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+        )
+    {
+        drop(reader);
+        return Pixmap::decode_png(bytes).ok();
+    }
+
+    let (w, h) = info.size();
+    let stride = (w as usize).checked_mul(4)?;
+    let samples = color.samples();
+    let row_bytes = (w as usize).checked_mul(samples)?;
+    let mut image = Pixmap::new(w, h)?;
+    for dst in image.data_mut().chunks_exact_mut(stride) {
+        let row = reader.next_row().ok()??;
+        let src = row.data();
+        if src.len() != row_bytes {
+            return None;
+        }
+        for (src, dst) in src.chunks_exact(samples).zip(dst.chunks_exact_mut(4)) {
+            let (r, g, b, a) = match *src {
+                [r, g, b] => (r, g, b, 255),
+                [gray, alpha] => (gray, gray, gray, alpha),
+                [gray] => (gray, gray, gray, 255),
+                _ => return None,
+            };
+            let pixel = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+            dst.copy_from_slice(&[pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]);
+        }
+    }
+    // Like next_frame, finish the current IDAT sequence and check its
+    // remaining data, without requiring a full-size source frame.
+    if reader.next_row().ok()?.is_some() {
+        return None;
+    }
+    Some(image)
 }
 
 /// The picture of `png` from the pixels its importer offered (#4292),
@@ -687,6 +747,54 @@ pub(crate) fn decodes_of(png: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows_png(width: u32, height: u32, color: png::ColorType, animated: bool) -> Vec<u8> {
+        let samples = (width * height) as usize * color.samples();
+        let data: Vec<u8> = (0..samples).map(|i| (i * 47 + 11) as u8).collect();
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(color);
+            if animated {
+                encoder.set_animated(2, 0).expect("enable animation");
+            }
+            let mut writer = encoder.write_header().expect("PNG header");
+            writer.write_image_data(&data).expect("PNG pixels");
+            if animated {
+                writer.write_image_data(&data).expect("second animation frame");
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn row_decoding_matches_the_regular_png_decoder() {
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba};
+
+        for (width, height) in [(1, 5), (5, 1), (5, 7)] {
+            for color in [Rgb, Grayscale, GrayscaleAlpha, Rgba] {
+                let source = rows_png(width, height, color, false);
+                let expected = Pixmap::decode_png(&source).expect("regular decode");
+                let image = decode_png_for_cache(&source).expect("cache decode");
+                assert_eq!(image.width(), expected.width());
+                assert_eq!(image.height(), expected.height());
+                assert_eq!(image.data(), expected.data(), "{color:?}, {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn animated_pngs_keep_the_regular_path_and_truncated_rows_fail() {
+        let source = rows_png(5, 7, png::ColorType::Rgb, true);
+        let expected = Pixmap::decode_png(&source).expect("regular animation decode");
+        let image = decode_png_for_cache(&source).expect("animation cache decode");
+        assert_eq!(image.data(), expected.data());
+
+        let mut truncated = rows_png(5, 7, png::ColorType::Rgb, false);
+        let idat = truncated.windows(4).position(|chunk| chunk == b"IDAT").expect("IDAT");
+        truncated.truncate(idat + 8);
+        assert!(decode_png_for_cache(&truncated).is_none());
+    }
 
     fn png(w: u32, h: u32, shade: u8) -> Vec<u8> {
         let mut p = Pixmap::new(w, h).expect("pixmap");
