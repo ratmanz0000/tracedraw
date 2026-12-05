@@ -535,6 +535,38 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_click_reaches_the_plugin_once_and_escape_releases_it() {
+        let mut app = App::headless();
+        assert!(app.install_plugin("const TraceDrawPlugin = { name: 'Tap', canvasTools: [{ name: 'Tap', onClick() { return 'picked'; } }] };"));
+        app.activate_plugin_canvas_tool("Tap", 0);
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(42.0, 45.0);
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                app.keyboard(&ctx);
+                let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+                app.canvas_input(&response, egui::Modifiers::NONE);
+            });
+        };
+        let click = |app: &mut App| {
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        frame(&mut app, vec![]);
+        click(&mut app);
+        assert_eq!(app.active_plugin_canvas_tool().unwrap().markers.len(), 1);
+        frame(&mut app, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        click(&mut app);
+        assert!(app.active_plugin_canvas_tool().is_none());
+    }
+
+    #[test]
     fn scripts_that_are_not_plugins_are_refused() {
         for src in [
             "const x = 1;",
