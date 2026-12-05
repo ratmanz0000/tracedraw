@@ -60,8 +60,17 @@ impl App {
     /// Install `src` as a plugin, replacing one of the same name (which
     /// keeps whether it was on). Says so on the status line.
     pub fn install_plugin(&mut self, src: &str) -> bool {
+        self.install_plugin_source(src, None, None)
+    }
+
+    fn install_plugin_source(&mut self, src: &str, path: Option<std::path::PathBuf>, expected: Option<&str>) -> bool {
         match scripting::plugin_info(src) {
             Ok(mut p) => {
+                if expected.is_some_and(|name| name != p.name) {
+                    self.status = "Reload failed: the plugin name has changed".into();
+                    return false;
+                }
+                p.source_path = path;
                 let name = p.name.clone();
                 let plugins = &mut self.settings.plugins;
                 match plugins.iter_mut().find(|q| q.name == p.name) {
@@ -89,7 +98,7 @@ impl App {
             .pick_file(self, |app, path| {
                 match crate::files::read_to_string(&path) {
                     Ok(src) => {
-                        app.install_plugin(&src);
+                        app.install_plugin_source(&src, (!crate::files::WEB).then(|| path.to_path_buf()), None);
                     }
                     Err(e) => app.status = format!("{}: {e}", path.display()),
                 }
@@ -221,6 +230,7 @@ pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
 pub fn manager(app: &mut App, ctx: &egui::Context, close: &mut bool) {
     use crate::ui::tips::RichTip as _;
     let mut toggle: Option<(String, bool)> = None;
+    let mut reload = None;
     let mut edit: Option<String> = None;
     let mut remove: Option<String> = None;
     let mut install = false;
@@ -263,6 +273,11 @@ pub fn manager(app: &mut App, ctx: &egui::Context, close: &mut bool) {
                                         .clicked()
                                     {
                                         remove = Some(p.name.clone());
+                                    }
+                                    if let Some(path) = &p.source_path {
+                                        if ui.small_button("Reload from file").clicked() {
+                                            reload = Some((p.name.clone(), path.clone()));
+                                        }
                                     }
                                     if ui
                                         .small_button(tr("docker.edit"))
@@ -313,6 +328,12 @@ pub fn manager(app: &mut App, ctx: &egui::Context, close: &mut bool) {
     }
     if let Some(name) = remove {
         app.remove_plugin(&name);
+    }
+    if let Some((name, path)) = reload {
+        match crate::files::read_to_string(&path) {
+            Ok(src) => { app.install_plugin_source(&src, Some(path), Some(&name)); }
+            Err(err) => app.status = format!("{}: {err}", path.display()),
+        }
     }
     if let Some(src) = edit {
         app.edit_plugin(&src);

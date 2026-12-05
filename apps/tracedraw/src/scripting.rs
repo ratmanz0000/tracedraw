@@ -742,6 +742,8 @@ impl ScriptFilter {
 /// command named after the plugin). See `behavior/plugins.md`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Plugin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<std::path::PathBuf>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -801,6 +803,7 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
         return Err("TraceDrawPlugin has no command with a run() function".into());
     }
     Ok(Plugin {
+        source_path: None,
         name,
         description: field("description"),
         version: field("version"),
