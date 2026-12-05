@@ -229,14 +229,19 @@ fn page_bounds_in(layers: &[PaintLayer<'_>], symbols: &[tracedraw_core::Symbol])
     map
 }
 
-/// Where `s` (inside `parent`) can paint, its box and its objects' boxes
-/// and reaches entered in `map`: the walk of [`page_bounds_in`].
+/// A plain group is culled using the separate union of its members'
+/// paint reaches. Leave its geometry box lazy instead of measuring the
+/// whole subtree here and then visiting each member again.
 #[cfg(not(target_arch = "wasm32"))]
-fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[tracedraw_core::Symbol]) -> Reach {
-    // An object drawn as the picture its bitmap effects make: the
-    // picture's box, which the effects grow past the object (a blur
-    // spreads). The object's own box cut the picture there, a hard
-    // edge round a blurred vector object (#4082).
+fn cache_shape_box(s: &Shape, parent: Affine, map: &mut PageBounds) -> Option<Rect> {
+    if matches!(s.kind, ShapeKind::Group { .. })
+        && s.effects.is_empty()
+        && s.shadow.is_none()
+        && s.raster_fx.is_none()
+    {
+        return None;
+    }
+    // A bitmap effect may paint past the geometry of its object (#4082).
     let own = match s.picture() {
         Some(p) => s.bounds().union(p.bounds()),
         None => s.bounds(),
@@ -247,6 +252,14 @@ fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[trace
         parent.transform_rect_bbox(own)
     };
     map.boxes.insert(s.id, b);
+    Some(b)
+}
+
+/// Where `s` (inside `parent`) can paint, recording the boxes and reaches
+/// the renderer needs in `map`: the walk of [`page_bounds_in`].
+#[cfg(not(target_arch = "wasm32"))]
+fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[tracedraw_core::Symbol]) -> Reach {
+    let b = cache_shape_box(s, parent, map);
     let t = parent * s.transform;
     let inner = match &s.kind {
         ShapeKind::Group { children } => {
@@ -280,7 +293,7 @@ fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[trace
     } else if let Some(r) = inner {
         r
     } else {
-        match Renderer::reach_of(s, parent, b) {
+        match b.and_then(|b| Renderer::reach_of(s, parent, b)) {
             Some(r) => Reach::Inside(r),
             None => Reach::Anywhere,
         }
@@ -2662,13 +2675,13 @@ impl Renderer<'_> {
                 return;
             }
         }
-        let local = shape.local_path();
+        let local = render_local_outline(shape);
         if local.elements().is_empty() {
             return;
         }
         #[cfg(test)]
         PATHS_DRAWN.with(|n| n.set(n.get() + 1));
-        let page_path = transform * local;
+        let page_path = transform * local.as_ref();
         let Some(sk) = to_sk_path_in(self.screen, &page_path) else {
             return;
         };
@@ -7343,6 +7356,66 @@ fn headed_line(page_path: &BezPath, stroke: &Stroke, screen: Affine) -> Option<S
 /// pixels long (a rectangle typed 1,000 km tall ended the program, and
 /// a smaller one drew nothing). Far beyond any picture drawn.
 const MAX_REACH: f64 = (1u32 << 20) as f64;
+
+/// Only shapes without an already stored path need to make a local outline.
+/// Keep the page-space and screen-space transforms separate for rounding.
+fn render_local_outline(shape: &Shape) -> std::borrow::Cow<'_, BezPath> {
+    match &shape.kind {
+        ShapeKind::Path { path, .. } => std::borrow::Cow::Borrowed(path),
+        _ => std::borrow::Cow::Owned(shape.local_path()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn render_borrows_the_geometry_of_a_stored_path() {
+    let mut path = BezPath::new();
+    path.move_to((3.0, 4.0));
+    path.curve_to((10.0, -2.0), (19.0, 24.0), (27.0, 16.0));
+    let shape = Shape::new(ShapeId(1), ShapeKind::Path { path, closed: false });
+    let ShapeKind::Path { path, .. } = &shape.kind else {
+        unreachable!();
+    };
+    let outline = render_local_outline(&shape);
+    assert!(std::ptr::eq(outline.as_ref(), path));
+    let t = Affine::translate((3.25, -5.5)) * Affine::rotate(0.37);
+    assert_eq!(t * outline.as_ref(), t * shape.local_path());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
+    let leaf = Shape::new(
+        ShapeId(1),
+        ShapeKind::Rect {
+            rect: Rect::new(4.0, 5.0, 18.0, 23.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    let mut inner = Shape::new(ShapeId(2), ShapeKind::Group { children: vec![leaf] });
+    inner.transform = Affine::rotate(0.3);
+    let mut outer = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![inner] });
+    outer.transform = Affine::translate((14.0, 17.0));
+    let mut boxes = PageBounds::default();
+    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[]) else {
+        panic!("plain group has finite paint reach");
+    };
+    assert_eq!(boxes.reach.get(&ShapeId(2)), Some(&reach));
+    assert_eq!(boxes.reach.get(&ShapeId(3)), Some(&reach));
+    assert!(boxes.get(&ShapeId(1)).is_some());
+    assert!(boxes.get(&ShapeId(2)).is_none());
+    assert!(boxes.get(&ShapeId(3)).is_none());
+    assert_eq!(
+        Renderer::reach(&outer, Affine::IDENTITY, Some(&boxes)),
+        Renderer::reach(&outer, Affine::IDENTITY, None),
+    );
+
+    outer.shadow = Some(tracedraw_core::Shadow::default());
+    let mut with_shadow = PageBounds::default();
+    assert!(matches!(bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[]), Reach::Anywhere));
+    assert_eq!(with_shadow.get(&ShapeId(3)), Some(&outer.bounds()));
+}
 
 pub fn to_sk_path(path: &BezPath) -> Option<SkPath> {
     let b = bbox(path);
