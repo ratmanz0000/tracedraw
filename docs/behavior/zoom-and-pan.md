@@ -125,6 +125,22 @@
 - On a touch screen two fingers pan the view and a pinch zooms, with any
   tool (the first finger's drag is dropped).
 
+## Retained pictures and render memory
+
+On supported desktop systems, pictures of earlier zooms can stay in
+the cache longer while memory headroom is healthy. The budget drops
+under pressure and recovers only after headroom has stayed available.
+Only inactive pictures are considered. Returning to a kept zoom still
+uses its exact picture. This is a bounded estimate of retained texture
+bytes, not a measurement of free video memory (#5271).
+
+On native systems with memory information, large page-render surfaces
+are checked before allocation. Concurrent renders share the estimate
+instead of each assuming it can use the same free memory. A parallel
+render can use a serial path when it can produce the complete picture
+with less working memory. This guard does not count every allocation
+made by effects, bitmap decoders, or the graphics driver (#5272).
+
 ## Pan (H)
 
 - Drag moves the view; the middle button pans with any tool. Pan never

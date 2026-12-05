@@ -287,18 +287,92 @@ struct Level {
     key: Key,
     texture: TextureHandle,
     page_rect: tracedraw_core::geometry::Rect,
+    bytes: usize,
 }
 
+impl Level {
+    fn new(key: Key, texture: TextureHandle, page_rect: tracedraw_core::geometry::Rect) -> Self {
+        let bytes = Self::texture_bytes(&texture);
+        Self {
+            key,
+            texture,
+            page_rect,
+            bytes,
+        }
+    }
+
+    fn texture_bytes(texture: &TextureHandle) -> usize {
+        let [w, h] = texture.size();
+        w.saturating_mul(h).saturating_mul(4)
+    }
+}
 /// The longest a part of a live drag frame may be expected to take on
 /// the window's thread (#4483).
 #[cfg(not(target_arch = "wasm32"))]
 const DRAG_PART_SECONDS: f64 = 0.008;
 
-/// At most this many pictures of earlier zooms are kept (#3894)...
-const MAX_LEVELS: usize = 6;
-/// ...and at most this many bytes of them (a 1600 x 1000 canvas is
-/// 6.4 MB a picture).
-const MAX_LEVEL_BYTES: usize = 96 << 20;
+/// Estimated RGBA bytes of retained zooms, not a reading of free video
+/// memory. Keep a separate hard texture cap even with plenty of RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum LevelCapacity {
+    Empty,
+    Reduced,
+    #[default]
+    Standard,
+    Expanded,
+}
+
+impl LevelCapacity {
+    fn limits(self) -> (usize, usize) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::Reduced => (3, 48 << 20),
+            Self::Standard => (6, 96 << 20),
+            Self::Expanded => (12, 192 << 20),
+        }
+    }
+}
+
+#[derive(Default)]
+struct LevelBudget {
+    capacity: LevelCapacity,
+    recovery: Option<(LevelCapacity, u8)>,
+    last_sample: Option<web_time::Instant>,
+}
+
+impl LevelBudget {
+    /// Lower the budget immediately when the system is short of memory.
+    /// Increase it only after consecutive samples agree. Unknown memory
+    /// never grants extra retention or reverses a recent reduction.
+    fn sample(&mut self, headroom: Option<usize>, expand: bool) -> bool {
+        use LevelCapacity::{Empty, Expanded, Reduced, Standard};
+        let next = match headroom {
+            None => self.capacity.min(Standard),
+            Some(bytes) if bytes < 256 << 20 => Empty,
+            Some(bytes) if bytes < 512 << 20 => self.capacity.min(Reduced),
+            Some(bytes) if bytes < 1 << 30 => self.capacity.min(Standard),
+            Some(bytes) if expand && (bytes >= 2 << 30 || self.capacity == Expanded) => Expanded,
+            Some(_) => Standard,
+        };
+        let previous = self.capacity;
+        if next <= previous {
+            self.capacity = next;
+            self.recovery = None;
+        } else {
+            let count = match self.recovery {
+                Some((target, count)) if target == next => count + 1,
+                _ => 1,
+            };
+            if count >= 3 {
+                self.capacity = next;
+                self.recovery = None;
+            } else {
+                self.recovery = Some((next, count));
+            }
+        }
+        self.capacity != previous
+    }
+}
 
 /// Which of the pictures (their zoom and the part of the page they show,
 /// page mm) to show for a view at `zoom` showing `visible`: among those
@@ -342,6 +416,7 @@ pub struct Raster {
     /// is drawn, sharper than the last picture scaled, and coming back to
     /// one of them shows it at once.
     levels: Vec<Level>,
+    level_budget: LevelBudget,
     /// While the view moves: the view last asked for and when (egui
     /// time) it will be rendered if it stays.
     settle: Option<(Key, f64)>,
@@ -1304,6 +1379,7 @@ impl Raster {
             && self.key.as_ref() != Some(&key)
             && self.back_to_level(&key)
         {
+            self.refresh_level_budget();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(job) = self.job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1409,6 +1485,9 @@ impl Raster {
             let t = self.texture.as_ref()?;
             let page_rect = self.page_rect?;
             return Some((t.id(), view.rect_to_screen(page_rect)));
+        }
+        if !self.levels.is_empty() {
+            self.refresh_level_budget();
         }
         self.settle = None;
         self.zoom_step = None;
@@ -1889,6 +1968,56 @@ impl Raster {
         ))
     }
 
+    /// Check at cache changes or before a new render, never on an
+    /// unchanged frame. The render crate also shares its short-lived
+    /// system memory sample with the decoded picture cache.
+    fn refresh_level_budget(&mut self) {
+        if cfg!(any(test, target_arch = "wasm32")) {
+            return;
+        }
+        let now = web_time::Instant::now();
+        if self
+            .level_budget
+            .last_sample
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.level_budget.last_sample = Some(now);
+        #[cfg(not(target_arch = "wasm32"))]
+        let expand = cfg!(target_pointer_width = "64")
+            && matches!(
+                crate::gpu::mode_in_use(),
+                Some(crate::gpu::Mode::Hardware | crate::gpu::Mode::Gl)
+            )
+            && !crate::gpu::software();
+        #[cfg(target_arch = "wasm32")]
+        let expand = false;
+        if self.level_budget.sample(tracedraw_render::render_memory_headroom(), expand) {
+            self.trim_levels();
+        }
+    }
+
+    /// Delete only old, retained pictures. Keep the displayed texture
+    /// and the next frame's render separate from this cache.
+    fn trim_levels(&mut self) {
+        let (count, budget) = self.level_budget.capacity.limits();
+        let mut bytes = 0_usize;
+        let retain = self
+            .levels
+            .iter()
+            .rev()
+            .take(count)
+            .take_while(|level| {
+                bytes = bytes.saturating_add(level.bytes);
+                bytes <= budget
+            })
+            .count();
+        if retain < self.levels.len() {
+            drop(self.levels.drain(..self.levels.len() - retain));
+        }
+    }
+
     /// Take `image`, the picture of `key`: the picture it replaces is
     /// kept as a level when it is of another zoom of the drawing as it
     /// stands, and levels of anything else go (#3894).
@@ -1912,14 +2041,18 @@ impl Raster {
                 .key
                 .as_ref()
                 .is_some_and(|old| old.zoom != key.zoom && old.same_but_view(&key, false));
-        if keep && self.texture.is_some() {
-            let old = self.texture.take().expect("texture");
-            if let (Some(k), Some(r)) = (self.key.take(), self.page_rect) {
-                self.levels.push(Level {
-                    key: k,
-                    texture: old,
-                    page_rect: r,
-                });
+        if keep || !self.levels.is_empty() {
+            self.refresh_level_budget();
+        }
+        let (_, budget) = self.level_budget.capacity.limits();
+        if keep
+            && budget != 0
+            && self.texture.as_ref().is_some_and(|t| Level::texture_bytes(t) <= budget)
+        {
+            if let (Some(k), Some(old), Some(r)) =
+                (self.key.take(), self.texture.take(), self.page_rect)
+            {
+                self.levels.push(Level::new(k, old, r));
             }
             self.texture = Some(ctx.load_texture("page", image, filter));
         } else if let Some(t) = &mut self.texture {
@@ -1929,16 +2062,7 @@ impl Raster {
         }
         self.levels
             .retain(|l| l.key.zoom != key.zoom && l.key.same_but_view(&key, false));
-        // The oldest go first, past the count or the bytes.
-        let bytes = |l: &Level| {
-            let [w, h] = l.texture.size();
-            w * h * 4
-        };
-        while self.levels.len() > MAX_LEVELS
-            || self.levels.iter().map(bytes).sum::<usize>() > MAX_LEVEL_BYTES
-        {
-            self.levels.remove(0);
-        }
+        self.trim_levels();
         self.key = Some(key);
         self.page_rect = page_rect;
     }
@@ -1981,17 +2105,17 @@ impl Raster {
         if let (Some(t), Some(k), Some(r)) = (self.texture.take(), self.key.take(), self.page_rect)
         {
             if k.same_but_view(key, false) {
-                self.levels.push(Level {
-                    key: k,
-                    texture: t,
-                    page_rect: r,
-                });
+                let (_, budget) = self.level_budget.capacity.limits();
+                if budget != 0 && Level::texture_bytes(&t) <= budget {
+                    self.levels.push(Level::new(k, t, r));
+                }
             }
         }
         self.texture = Some(level.texture);
         self.page_rect = Some(level.page_rect);
         self.key = Some(key.clone());
         self.shown_fine = false;
+        self.trim_levels();
         true
     }
 
@@ -2205,6 +2329,83 @@ impl Key {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn the_zoom_budget_waits_to_expand_and_gives_space_back_at_once() {
+        let mut budget = LevelBudget::default();
+        let plenty = Some(3 << 30);
+        assert_eq!(budget.capacity.limits(), (6, 96 << 20));
+        assert!(!budget.sample(plenty, true));
+        assert!(!budget.sample(plenty, true));
+        assert!(budget.sample(plenty, true));
+        assert_eq!(budget.capacity.limits(), (12, 192 << 20));
+        assert!(!budget.sample(Some(1536 << 20), true));
+
+        assert!(budget.sample(Some(400 << 20), true));
+        assert_eq!(budget.capacity.limits(), (3, 48 << 20));
+        assert!(budget.sample(Some(100 << 20), true));
+        assert_eq!(budget.capacity.limits(), (0, 0));
+        assert!(!budget.sample(plenty, true));
+        assert!(!budget.sample(None, true));
+        assert!(!budget.sample(plenty, true));
+        assert!(!budget.sample(plenty, true));
+        assert!(budget.sample(plenty, true));
+    }
+
+    #[test]
+    fn an_unknown_or_software_renderer_never_expands_the_zoom_budget() {
+        let mut budget = LevelBudget::default();
+        for _ in 0..4 {
+            assert!(!budget.sample(None, true));
+            assert!(!budget.sample(Some(3 << 30), false));
+        }
+        assert_eq!(budget.capacity, LevelCapacity::Standard);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shrinking_the_zoom_cache_keeps_the_newest_levels_and_the_active_picture() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(10.0, 10.0));
+        let key = Key {
+            page: doc.pages[0].id,
+            revision: 1,
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            size: (16, 16),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut raster = Raster::default();
+        for zoom in 1..=7 {
+            raster.take_picture(
+                &ctx,
+                ColorImage::filled([16, 16], egui::Color32::WHITE),
+                TextureOptions::LINEAR,
+                Key { zoom: zoom as f32, ..key.clone() },
+                Some(area),
+            );
+        }
+        assert_eq!(raster.levels.len(), 6);
+        let current = raster.texture.as_ref().map(TextureHandle::id);
+        assert!(current.is_some());
+
+        assert!(raster.level_budget.sample(Some(400 << 20), true));
+        raster.trim_levels();
+        let zooms: Vec<_> = raster.levels.iter().map(|level| level.key.zoom).collect();
+        assert_eq!(zooms, [4.0, 5.0, 6.0]);
+
+        assert!(raster.level_budget.sample(Some(100 << 20), true));
+        raster.trim_levels();
+        assert!(raster.levels.is_empty());
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), current);
+    }
 
     /// The bands so far cover the rows they hold on screen, runs that
     /// touch as one, so the last picture is left out just there (#3639).

@@ -9,9 +9,17 @@ pub mod bitmap_effects;
 pub mod halftone;
 mod drag_dest;
 mod image_cache;
+mod render_memory;
 mod text_strips;
 pub use text_strips::{set_tiny_text_strips, tiny_text_strips, with_tiny_text_strips_here};
 pub use image_cache::{set_sharpen_reduced, set_smooth_bitmaps, sharpen_reduced, smooth_bitmaps};
+
+/// Cached system/process memory headroom after outstanding large render
+/// plans, in bytes. Not a graphics memory reading. `None` on platforms
+/// without a supported memory probe.
+pub fn render_memory_headroom() -> Option<usize> {
+    render_memory::headroom()
+}
 
 use tiny_skia::{
     Color as SkColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
@@ -827,6 +835,12 @@ pub fn render_page_progressive_prepared(
     let Some(mut bands) = bands.filter(|b| b.len() > 1) else {
         return render_page_cancellable(doc, page, opts, cancel);
     };
+    let workers = cores.min(bands.len() as u32);
+    let Some(scratch) = render_memory::band_peak_bytes(w, h, &bands, Some(workers))
+        .and_then(render_memory::reserve)
+    else {
+        return render_page_on_one_thread_cancellable(doc, page, opts, cancel);
+    };
     let middle = |b: &(u32, u32, u32, u32)| (b.0 + b.1) / 2;
     bands.sort_by_key(|b| middle(b).abs_diff(first));
     // Every band's culling asks every object's box: work the boxes out
@@ -842,10 +856,14 @@ pub fn render_page_progressive_prepared(
     // Assemble each band as it finishes instead of keeping a whole
     // picture of bands beside a second whole picture at the end. Only
     // the workers' current bands and their blur margins stay live.
-    let out = std::sync::Mutex::new(Pixmap::new(w, h)?);
+    let Some(out) = render_memory::pixmap(w, h) else {
+        drop(scratch);
+        return render_page_on_one_thread_cancellable(doc, page, opts, cancel);
+    };
+    let out = std::sync::Mutex::new(out);
     let done = AtomicUsize::new(0);
     std::thread::scope(|sc| {
-        for _ in 0..cores.min(bands.len() as u32) {
+        for _ in 0..workers {
             tracedraw_core::workers::spawn_scoped(sc, || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&(y0, y1, ry0, ry1)) = bands.get(i) else {
@@ -865,7 +883,7 @@ pub fn render_page_progressive_prepared(
                 if cancelled() {
                     return;
                 }
-                let Some(mut rows) = Pixmap::new(w, y1 - y0) else {
+                let Some(mut rows) = render_memory::pixmap(w, y1 - y0) else {
                     return;
                 };
                 let row = w as usize * 4;
@@ -982,7 +1000,8 @@ pub fn render_page_rows(
     o.height = ry1 - ry0;
     o.view.origin_y = opts.view.origin_y - ry0 as f64;
     let part = render_page(doc, page, &o)?;
-    let mut out = Pixmap::new(w, y1 - y0)?;
+    let _copy = render_memory::reserve(render_memory::surface_bytes(w, y1 - y0)?)?;
+    let mut out = render_memory::pixmap(w, y1 - y0)?;
     let row = w as usize * 4;
     let from = (y0 - ry0) as usize * row;
     let len = (y1 - y0) as usize * row;
@@ -1444,6 +1463,7 @@ fn render_page_in_bands(
         return None;
     }
     let bands = band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom))?;
+    let _scratch = render_memory::reserve(render_memory::band_peak_bytes(w, h, &bands, None)?)?;
     // Every band's culling asks every object's box: work the boxes out
     // once here instead of once per band (#3559).
     let own;
@@ -1472,7 +1492,7 @@ fn render_page_in_bands(
             .map(|h| h.join().ok().flatten())
             .collect()
     });
-    let mut out = Pixmap::new(w, h)?;
+    let mut out = render_memory::pixmap(w, h)?;
     let row = w as usize * 4;
     for (&(y0, y1, ry0, _), part) in bands.iter().zip(parts) {
         let part = part?;
@@ -1556,6 +1576,10 @@ fn render_page_whole_in(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     bounds: Option<&PageBounds>,
 ) -> Option<Pixmap> {
+    let _surface = render_memory::reserve(render_memory::surface_bytes(
+        opts.width.max(1),
+        opts.height.max(1),
+    )?)?;
     render_page_whole_layers(doc, page, opts, cancel, bounds, None)
 }
 
@@ -1569,7 +1593,7 @@ fn render_page_whole_layers(
     bounds: Option<&PageBounds>,
     layers: Option<&[PaintLayer<'_>]>,
 ) -> Option<Pixmap> {
-    let mut pixmap = Pixmap::new(opts.width.max(1), opts.height.max(1))?;
+    let mut pixmap = render_memory::pixmap(opts.width.max(1), opts.height.max(1))?;
     let page = doc.page(page).ok()?;
     let screen = opts.view.affine();
     let mut flags = Flags::from_options(opts);

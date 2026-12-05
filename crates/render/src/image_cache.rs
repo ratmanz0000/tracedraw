@@ -66,14 +66,14 @@ fn budget() -> usize {
 /// memory of the machine (a file read on Linux) for each of them cost
 /// more than the draw of a picture already decoded.
 #[cfg(target_arch = "wasm32")]
-fn system_budget_recent() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget_recent() -> Option<(usize, usize, usize)> {
     // No clock in the browser, and nothing to read there anyway.
     system_budget()
 }
 
 /// See the browser's twin above.
 #[cfg(not(target_arch = "wasm32"))]
-fn system_budget_recent() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget_recent() -> Option<(usize, usize, usize)> {
     type Read = Option<(std::time::Instant, Option<(usize, usize, usize)>)>;
     static LAST: Mutex<Read> = Mutex::new(None);
     let now = std::time::Instant::now();
@@ -97,7 +97,7 @@ fn system_budget_recent() -> Option<(usize, usize, usize)> {
 /// plus what the page file may still take), and the memory of the
 /// whole machine. `None` where it cannot be read.
 #[cfg(target_os = "windows")]
-fn system_budget() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget() -> Option<(usize, usize, usize)> {
     use std::mem::size_of;
 
     /// The `MEMORYSTATUSEX` record of the Windows API.
@@ -180,7 +180,7 @@ fn windows_amounts(
 /// memory, that plus the free swap for what the commit limit still
 /// has room for, and `MemTotal` for the memory of the whole machine.
 #[cfg(target_os = "linux")]
-fn system_budget() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget() -> Option<(usize, usize, usize)> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kilobytes = |name: &str| -> Option<usize> {
         info.lines().find_map(|line| {
@@ -202,7 +202,7 @@ fn system_budget() -> Option<(usize, usize, usize)> {
 /// Free memory is not read on macOS, Android and other systems: they
 /// get the fixed default.
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn system_budget() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget() -> Option<(usize, usize, usize)> {
     None
 }
 
