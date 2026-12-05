@@ -543,11 +543,12 @@ mod tests {
         let pos = egui::pos2(42.0, 45.0);
         let frame = |app: &mut App, events| {
             let input = egui::RawInput { events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 app.keyboard(&ctx);
                 let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
                 app.canvas_input(&response, egui::Modifiers::NONE);
             });
+            output.textures_delta.clear();
         };
         let click = |app: &mut App| {
             for pressed in [true, false] {
