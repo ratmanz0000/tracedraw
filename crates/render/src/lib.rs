@@ -6967,30 +6967,101 @@ fn raster_triangles(buf: &mut [[u8; 4]], w: usize, tris: &[[MeshVertex; 3]]) {
     if w == 0 || tris.is_empty() {
         return;
     }
-    let rows = buf.len() / w;
-    let paint_band = |band: &mut [[u8; 4]], y0: usize| {
-        let band_rows = band.len() / w;
-        for t in tris {
-            raster_triangle(band, w, y0, band_rows, *t);
-        }
-    };
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let rows = buf.len() / w;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(8);
+            .min(MESH_WORKERS);
         if threads > 1 && rows >= 64 && tris.len() >= 4096 {
             let per = rows.div_ceil(threads);
+            let bins = mesh_band_bins(tris, rows, per);
             std::thread::scope(|scope| {
                 for (k, band) in buf.chunks_mut(per * w).enumerate() {
-                    tracedraw_core::workers::spawn_scoped(scope, move || paint_band(band, k * per));
+                    let selected = bins
+                        .as_ref()
+                        .and_then(|bins| bins.get(k))
+                        .map(Vec::as_slice);
+                    if selected.is_some_and(<[u32]>::is_empty) {
+                        continue;
+                    }
+                    tracedraw_core::workers::spawn_scoped(scope, move || {
+                        paint_mesh_band(band, w, k * per, tris, selected);
+                    });
                 }
             });
             return;
         }
     }
-    paint_band(buf, 0);
+    paint_mesh_band(buf, w, 0, tris, None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const MESH_WORKERS: usize = 8;
+const MESH_TRIANGLE_REACH: f64 = 0.55;
+
+/// List each triangle in the bands that can see its antialiased edge.
+/// Keep the input order, including overlapping or translucent triangles.
+/// Fall back to scanning the batch when the index would be too large.
+#[cfg(not(target_arch = "wasm32"))]
+fn mesh_band_bins(
+    tris: &[[MeshVertex; 3]],
+    rows: usize,
+    per: usize,
+) -> Option<[Vec<u32>; MESH_WORKERS]> {
+    let mut bins: [Vec<u32>; MESH_WORKERS] = std::array::from_fn(|_| Vec::new());
+    // At most two references per triangle on average, capped even when
+    // the input batch is larger than expected.
+    let limit = tris.len().min(MESH_TRIANGLE_BATCH).saturating_mul(2);
+    let mut refs = 0_usize;
+    let reach = MESH_TRIANGLE_REACH;
+    for (i, v) in tris.iter().enumerate() {
+        let min_y = v.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let max_y = v.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        if !(min_y.is_finite() && max_y.is_finite()) {
+            continue;
+        }
+        let start = (min_y - reach - 0.5).ceil().max(0.0);
+        let end = (max_y + reach - 0.5).floor().min(rows as f64 - 1.0);
+        if end < start {
+            continue;
+        }
+        let first = (start as usize).checked_div(per)?;
+        let last = (end as usize).checked_div(per)?;
+        let band_refs = bins.get_mut(first..=last)?;
+        refs = refs.checked_add(band_refs.len())?;
+        if refs > limit {
+            return None;
+        }
+        let i = u32::try_from(i).ok()?;
+        for bin in band_refs {
+            bin.try_reserve(1).ok()?;
+            bin.push(i);
+        }
+    }
+    Some(bins)
+}
+
+fn paint_mesh_band(
+    band: &mut [[u8; 4]],
+    w: usize,
+    y0: usize,
+    tris: &[[MeshVertex; 3]],
+    selected: Option<&[u32]>,
+) {
+    let band_rows = band.len() / w;
+    if let Some(selected) = selected {
+        for &index in selected {
+            if let Some(&t) = tris.get(index as usize) {
+                raster_triangle(band, w, y0, band_rows, t);
+            }
+        }
+    } else {
+        for &t in tris {
+            raster_triangle(band, w, y0, band_rows, t);
+        }
+    }
 }
 
 /// Paint a triangle into the band `buf` of `band_rows` rows (`w` pixels
@@ -7002,7 +7073,7 @@ fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v
     if !area.is_finite() || area.abs() < 1e-12 {
         return;
     }
-    const REACH: f64 = 0.55;
+    const REACH: f64 = MESH_TRIANGLE_REACH;
     let min_x = v.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
     let max_x = v.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
     let min_y = v.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
@@ -7063,6 +7134,57 @@ fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v
             wgt[1] += dx[1];
             wgt[2] += dx[2];
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mesh_band_tests {
+    use super::*;
+
+    fn triangle(y: f64, color: [f32; 4]) -> [MeshVertex; 3] {
+        [
+            MeshVertex { x: -0.25, y, rgba: color },
+            MeshVertex { x: 9.0, y: y + 0.25, rgba: color },
+            MeshVertex { x: 2.0, y: y + 3.0, rgba: color },
+        ]
+    }
+
+    #[test]
+    fn band_bins_keep_triangle_order_and_antialiased_edge_pixels() {
+        let w = 12;
+        let rows = 17_usize;
+        let per = rows.div_ceil(4);
+        let tris = [
+            triangle(4.75, [0.5, 0.25, 0.0, 1.0]),
+            triangle(4.75, [0.0, 0.25, 1.0, 0.5]),
+            triangle(10.0, [1.0, 0.0, 0.0, 0.5]),
+            triangle(-2.75, [0.0, 1.0, 0.5, 1.0]),
+            triangle(16.75, [0.0, 1.0, 0.0, 1.0]),
+            triangle(19.0, [1.0, 1.0, 0.0, 1.0]),
+        ];
+        let bins = mesh_band_bins(&tris, rows, per).expect("sparse mesh band bins");
+        assert_eq!(bins[0], [0, 1, 3]);
+        assert_eq!(bins[1], [0, 1, 2]);
+        assert_eq!(bins[2], [2]);
+        assert_eq!(bins[3], [4]);
+        assert_eq!(bins.iter().map(Vec::len).sum::<usize>(), 8);
+
+        let seed = [3, 7, 15, 20];
+        let mut serial = vec![seed; w * rows];
+        let mut banded = serial.clone();
+        paint_mesh_band(&mut serial, w, 0, &tris, None);
+        for (k, band) in banded.chunks_mut(per * w).enumerate() {
+            paint_mesh_band(band, w, k * per, &tris, Some(&bins[k]));
+        }
+        assert!(serial.iter().any(|&px| px != seed));
+        assert_eq!(banded, serial);
+    }
+
+    #[test]
+    fn a_widely_overlapping_mesh_does_not_allocate_a_large_band_index() {
+        let mut long = triangle(-2.0, [0.0, 0.0, 0.0, 1.0]);
+        long[2].y = 128.0;
+        assert!(mesh_band_bins(&[long; 5], 128, 16).is_none());
     }
 }
 
