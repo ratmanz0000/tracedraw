@@ -5126,9 +5126,14 @@ impl Renderer<'_> {
         };
         let w = full_w.div_ceil(step).max(1);
         let h = full_h.div_ceil(step).max(1);
+        // The sampler can depend on the page bounds even when the same
+        // pixels cover the same screen rectangle, as for a texture whose
+        // grain is measured in millimetres. The exact screen bounds also
+        // determine the sampling phase inside that rectangle.
+        let page_bounds = [b.x0, b.y0, b.x1, b.y1].map(f64::to_bits);
+        let screen_bounds = [sb.x0, sb.y0, sb.x1, sb.y1].map(f64::to_bits);
         let cache_key = format!(
-            "{key}|{:.2},{:.2},{:.2},{:.2}|{x0},{y0},{w},{h},{step}",
-            sb.x0, sb.y0, sb.x1, sb.y1
+            "{key}|{page_bounds:x?}|{screen_bounds:x?}|{x0},{y0},{w},{h},{step}"
         );
         let pm = match procedural_cache_get(&cache_key) {
             Some(pm) => pm,
@@ -12207,6 +12212,39 @@ mod tests {
         assert_eq!(a.data(), b.data());
         let v: std::collections::HashSet<u8> = (0..30).map(|x| px(&a, x, 15).0).collect();
         assert!(v.len() > 3, "texture should vary");
+    }
+
+    #[test]
+    fn texture_cache_distinguishes_page_sizes_at_the_same_screen_scale() {
+        let texture = Texture {
+            kind: TextureKind::Noise,
+            color_a: Color::BLACK,
+            color_b: Color::WHITE,
+            scale: 0.29,
+            seed: 0x5a62_cb34,
+        };
+        // Remove only this test's texture. Other tests use the same cache.
+        let prefix = format!("{texture:?}|");
+        let clear_texture = || {
+            PROCEDURAL
+                .lock()
+                .unwrap()
+                .retain(|(key, _)| !key.starts_with(&prefix));
+        };
+        let fill = Fill::Texture(texture);
+        let small = Rect::new(0.0, 0.0, 41.0, 25.0);
+        let large = Rect::new(0.0, 0.0, 82.0, 50.0);
+        clear_texture();
+        let first = render_fill_image(&fill, small, 50.8).unwrap();
+        let warm = render_fill_image(&fill, large, 25.4).unwrap();
+        clear_texture();
+        let cold = render_fill_image(&fill, large, 25.4).unwrap();
+        clear_texture();
+
+        assert_eq!(first.width(), cold.width());
+        assert_eq!(first.height(), cold.height());
+        assert_ne!(first.data(), cold.data(), "the two texture densities must differ");
+        assert_eq!(warm.data(), cold.data(), "the first render must not change the second");
     }
 
     /// A bricks fill drawn at 4 px/mm: the mortar between the rows and
