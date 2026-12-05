@@ -363,6 +363,8 @@ pub struct Raster {
     /// The render running on its own thread, if any.
     #[cfg(not(target_arch = "wasm32"))]
     job: Option<Job>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker_retry_until: Option<f64>,
     /// A picture whose canvas follows the zoom (a page beside the current
     /// one in the Multipage View): the last render stays moved and scaled
     /// into place while the view moves even though the canvas changed
@@ -551,22 +553,66 @@ impl ProofLut {
     }
 }
 
+fn display_pixels(size: [usize; 2]) -> Option<Vec<egui::Color32>> {
+    let len = size[0].checked_mul(size[1])?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    Some(pixels)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn transparent_picture(size: [usize; 2]) -> Option<ColorImage> {
+    let mut pixels = display_pixels(size)?;
+    pixels.resize(size[0].checked_mul(size[1])?, egui::Color32::TRANSPARENT);
+    Some(ColorImage {
+        size,
+        source_size: egui::vec2(size[0] as f32, size[1] as f32),
+        pixels,
+    })
+}
+
 /// A rendered pixmap as an egui image, proofed through `lut` when given.
-fn to_image(pixmap: &tiny_skia::Pixmap, lut: Option<&ProofLut>) -> ColorImage {
+fn try_to_image(pixmap: &tiny_skia::Pixmap, lut: Option<&ProofLut>) -> Option<ColorImage> {
     let (w, h) = (pixmap.width(), pixmap.height());
-    let pixels: Vec<egui::Color32> = pixmap
-        .pixels()
-        .iter()
-        .map(|p| match lut {
-            Some(lut) => lut.pixel(p.red(), p.green(), p.blue(), p.alpha()),
-            None => egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()),
-        })
-        .collect();
-    ColorImage {
-        size: [w as usize, h as usize],
+    let size = [w as usize, h as usize];
+    let mut pixels = display_pixels(size)?;
+    pixels.extend(pixmap.pixels().iter().map(|p| match lut {
+        Some(lut) => lut.pixel(p.red(), p.green(), p.blue(), p.alpha()),
+        None => egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()),
+    }));
+    Some(ColorImage {
+        size,
         source_size: egui::vec2(w as f32, h as f32),
         pixels,
+    })
+}
+
+#[cfg(test)]
+fn to_image(pixmap: &tiny_skia::Pixmap, lut: Option<&ProofLut>) -> ColorImage {
+    try_to_image(pixmap, lut).expect("display pixels")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const WORKER_RETRY: f64 = 0.25;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static FAIL_NEXT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A failed start discards the closure and releases what it owns.
+/// Never do the render on the window's thread as a fallback.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_worker(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_WORKER.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::other("test worker unavailable"));
     }
+    drop(std::thread::Builder::new().name(name.into()).spawn(work)?);
+    Ok(())
 }
 
 /// A picture put together from its bands as they arrive, already
@@ -593,14 +639,27 @@ impl Converted {
     fn put(&mut self, y0: u32, part: &ColorImage) {
         let (w, h) = self.size;
         let (y0, [pw, ph]) = (y0 as usize, part.size);
-        if pw != w || y0 + ph > h {
+        if self.rows == usize::MAX {
+            return;
+        }
+        let Some(end) = y0.checked_add(ph).filter(|&end| end <= h) else {
+            self.rows = usize::MAX;
+            return;
+        };
+        if pw != w || w.checked_mul(ph) != Some(part.pixels.len()) {
             self.rows = usize::MAX;
             return;
         }
         if self.pixels.is_empty() {
-            self.pixels = vec![egui::Color32::TRANSPARENT; w * h];
+            let Some(mut pixels) = display_pixels([w, h]) else {
+                self.rows = usize::MAX;
+                return;
+            };
+            // display_pixels checked the full image's product.
+            pixels.resize(w * h, egui::Color32::TRANSPARENT);
+            self.pixels = pixels;
         }
-        self.pixels[y0 * w..(y0 + ph) * w].copy_from_slice(&part.pixels);
+        self.pixels[y0 * w..end * w].copy_from_slice(&part.pixels);
         self.rows = self.rows.saturating_add(ph);
     }
 
@@ -737,7 +796,7 @@ impl Raster {
         });
         let t = web_time::Instant::now();
         let pixmap = render_page(doc, page, &opts)?;
-        let image = to_image(&pixmap, lut.as_deref());
+        let image = try_to_image(&pixmap, lut.as_deref())?;
         self.last_seconds = t.elapsed().as_secs_f64();
         self.renders += 1;
         let texture = self.texture.as_mut()?;
@@ -882,6 +941,26 @@ impl Raster {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn worker_ready(&self, ctx: &Context) -> bool {
+        let Some(until) = self.worker_retry_until else {
+            return true;
+        };
+        let now = ctx.input(|i| i.time);
+        if now >= until {
+            return true;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn worker_failed(&mut self, ctx: &Context, error: std::io::Error) {
+        log::warn!("Cannot start a canvas worker: {error}");
+        self.worker_retry_until = Some(ctx.input(|i| i.time) + WORKER_RETRY);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(WORKER_RETRY));
+    }
+
     /// The margin the picture is drawn with: [`Self::margin`] for the
     /// main canvas, none for the Pixels view (`window`) or a page beside
     /// the current one.
@@ -927,7 +1006,9 @@ impl Raster {
             self.shown_doc = None;
             // Freed on a thread of its own, as a render frees its copy.
             if let Some((_, d)) = self.kept.take() {
-                std::thread::spawn(move || drop(d));
+                if let Err(error) = start_worker("tracedraw-canvas-release", move || drop(d)) {
+                    log::debug!("Cannot start a canvas release worker: {error}");
+                }
             }
         }
     }
@@ -1469,6 +1550,9 @@ impl Raster {
         let threaded = true;
         #[cfg(not(target_arch = "wasm32"))]
         if self.awaiting_page || (threaded && self.texture.is_some()) {
+            if !self.worker_ready(ctx) {
+                return self.shown_meanwhile(view, screen);
+            }
             // The Pixels view's picture shows where its document pixels
             // now are while the next one is drawn.
             let page_rect = Some(picture_rect);
@@ -1521,7 +1605,7 @@ impl Raster {
             let first = ctx.input(|i| i.pointer.hover_pos())
                 .filter(|p| !self.follows_zoom && rect.contains(*p))
                 .map_or(h / 2, |p| ((p.y - rect.top()) * ppp).clamp(0.0, h as f32) as u32);
-            std::thread::spawn(move || {
+            if let Err(error) = start_worker("tracedraw-canvas", move || {
                 #[cfg(test)]
                 let _held = hold.as_ref().map(|m| m.lock());
                 let t = web_time::Instant::now();
@@ -1534,7 +1618,9 @@ impl Raster {
                         // converted again from the whole page (#4597).
                         let whole = std::sync::Mutex::new(Converted::new(w, h));
                         let band = |y0: u32, rows: &tiny_skia::Pixmap| {
-                            let part = to_image(rows, lut);
+                            let Some(part) = try_to_image(rows, lut) else {
+                                return;
+                            };
                             if let Ok(mut whole) = whole.lock() {
                                 whole.put(y0, &part);
                             }
@@ -1544,17 +1630,21 @@ impl Raster {
                         };
                         let pm = render_page_progressive_prepared(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref());
                         let whole = whole.into_inner().ok().and_then(Converted::finished);
-                        pm.map(|pm| whole.unwrap_or_else(|| to_image(&pm, lut)))
+                        pm.and_then(|pm| whole.or_else(|| try_to_image(&pm, lut)))
                     }
                     None => render_page_cancellable(&doc, page, &opts, &gives_up)
-                        .map(|pm| to_image(&pm, lut.as_deref())),
+                        .and_then(|pm| try_to_image(&pm, lut.as_deref())),
                 };
                 let _ = tx.send(image.map(|i| (i, t.elapsed().as_secs_f64())));
                 drop(doc);
                 drop(stale);
                 drop(turn);
                 wake.request_repaint();
-            });
+            }) {
+                self.worker_failed(ctx, error);
+                return self.shown_meanwhile(view, screen);
+            }
+            self.worker_retry_until = None;
             self.renders += 1;
             self.job = Some(Job {
                 key,
@@ -1573,7 +1663,7 @@ impl Raster {
         let t = web_time::Instant::now();
         self.renders += 1;
         let pixmap = render_page(doc, page, &opts)?;
-        let image = to_image(&pixmap, lut.as_deref());
+        let image = try_to_image(&pixmap, lut.as_deref())?;
         self.last_seconds = t.elapsed().as_secs_f64();
         self.take_picture(ctx, image, filter, key, page_rect);
         self.shown_fine = fine_pass;
@@ -1673,7 +1763,7 @@ impl Raster {
             proof,
         };
         let have = self.backdrop.as_ref().is_some_and(|b| b.key == key);
-        if !have && self.backdrop_job.is_none() {
+        if !have && self.backdrop_job.is_none() && self.worker_ready(ctx) {
             let now = ctx.input(|i| i.time);
             // Not in a frame the hand is moving in: the copy of the
             // drawing made below may take that frame's time. (The
@@ -1731,14 +1821,18 @@ impl Raster {
                     let wake = ctx.clone();
                     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let gives_up = cancel.clone();
-                    std::thread::spawn(move || {
+                    if let Err(error) = start_worker("tracedraw-backdrop", move || {
                         let image = render_page_on_one_thread_cancellable(&doc, page, &opts, &gives_up)
-                            .map(|pm| to_image(&pm, lut.as_deref()));
+                            .and_then(|pm| try_to_image(&pm, lut.as_deref()));
                         let _ = tx.send(image);
                         drop(doc);
                         drop(stale);
                         wake.request_repaint();
-                    });
+                    }) {
+                        self.worker_failed(ctx, error);
+                        return None;
+                    }
+                    self.worker_retry_until = None;
                     self.backdrops += 1;
                     self.backdrop_job = Some(BackJob {
                         key,
@@ -2016,7 +2110,6 @@ impl Raster {
         let Some(job) = &mut self.job else {
             return false;
         };
-        job.take_bands(ctx);
         match job.rx.try_recv() {
             Ok(result) => {
                 let job = self.job.take().expect("job");
@@ -2034,7 +2127,12 @@ impl Raster {
                 }
                 false
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if !job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    job.take_bands(ctx);
+                }
+                true
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.job = None;
                 false
@@ -2065,13 +2163,18 @@ impl Job {
                 continue;
             }
             let filter = self.filter;
-            let t = self.incoming.get_or_insert_with(|| {
-                ctx.load_texture(
-                    "page-bands",
-                    ColorImage::filled([w, h], egui::Color32::TRANSPARENT),
-                    filter,
-                )
-            });
+            if self.incoming.is_none() {
+                let Some(pixels) = transparent_picture([w, h]) else {
+                    // Only the preview failed. The final picture still
+                    // goes through its own channel.
+                    self.bands = None;
+                    return;
+                };
+                self.incoming = Some(ctx.load_texture("page-bands", pixels, filter));
+            }
+            let Some(t) = self.incoming.as_mut() else {
+                return;
+            };
             let y1 = y0 + rows.size[1];
             t.set_partial([0, y0], rows, filter);
             self.arrived.push((y0 as u32, y1 as u32));
@@ -2334,6 +2437,48 @@ mod tests {
     /// a job of another test holding its turn leaves this test's pages
     /// free to start theirs, while the pages of one test (one window)
     /// still take turns.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_worker_start_keeps_the_picture_and_gives_the_turn_back() {
+        static TURNS: Turns = Turns::new();
+        let ctx = Context::default();
+        let doc = Document::new("t", Size::new(100.0, 50.0));
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+        let mut view = View::default();
+        let mut raster = Raster {
+            turns: Some(&TURNS),
+            threaded: true,
+            ..Raster::default()
+        };
+        let (first, _) = pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        let renders = raster.render_count();
+        view.zoom_at(rect.center(), 1.15);
+        FAIL_NEXT_WORKER.with(|fail| fail.set(true));
+        let (shown, _) = pass(&ctx, &mut raster, &doc, &view, rect, 0.5);
+        assert!(!FAIL_NEXT_WORKER.with(std::cell::Cell::get));
+        assert_eq!(shown, first);
+        assert_eq!(raster.render_count(), renders);
+        assert!(raster.job.is_none());
+        assert!(TURNS.take(true).is_some(), "failed worker kept the render turn");
+
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.6);
+        assert_eq!(raster.render_count(), renders, "retry is delayed");
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.8);
+        assert!(raster.job.is_some(), "the next request can start after backoff");
+    }
+
+    #[test]
+    fn display_buffers_refuse_unrepresentable_sizes_and_incomplete_data() {
+        assert!(display_pixels([usize::MAX, 2]).is_none());
+        assert!(display_pixels([usize::MAX, 1]).is_none());
+        let mut assembled = Converted::new(4, 4);
+        let mut incomplete = ColorImage::filled([4, 4], egui::Color32::WHITE);
+        assert!(incomplete.pixels.pop().is_some());
+        assembled.put(0, &incomplete);
+        assembled.put(0, &ColorImage::filled([4, 4], egui::Color32::BLACK));
+        assert!(assembled.finished().is_none());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_test_has_render_turns_of_its_own() {
