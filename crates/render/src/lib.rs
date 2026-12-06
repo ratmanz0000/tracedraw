@@ -8309,6 +8309,9 @@ fn page_image_in(
     (w, h, view): (u32, u32, ViewTransform),
     opts: &RenderOptions,
 ) -> Option<Pixmap> {
+    if w == 0 || h == 0 {
+        return None;
+    }
     let mut objects = render_page(
         doc,
         page,
@@ -8327,18 +8330,25 @@ fn page_image_in(
             smooth_bitmaps: opts.smooth_bitmaps,
         },
     )?;
-    let mut out = Pixmap::new(w, h)?;
-    out.fill(SkColor::WHITE);
-    out.draw_pixmap(
-        0,
-        0,
-        objects.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    let _ = &mut objects;
-    Some(out)
+    flatten_on_white(&mut objects);
+    Some(objects)
+}
+
+/// Put white behind the already premultiplied pixels. The renderer still
+/// draws the paper first so document blend modes see the same backdrop.
+fn flatten_on_white(pixmap: &mut Pixmap) {
+    for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+        let [r, g, b, a] = pixel else {
+            continue;
+        };
+        let white = 255 - *a;
+        if white != 0 {
+            *r = r.saturating_add(white);
+            *g = g.saturating_add(white);
+            *b = b.saturating_add(white);
+            *a = 255;
+        }
+    }
 }
 
 /// Whether `png` is a black and white (1-bit) picture: a grey PNG of one
@@ -13115,6 +13125,37 @@ mod tests {
         };
         assert!(partial(&render(true)) > 20);
         assert_eq!(partial(&render(false)), 0);
+    }
+
+    #[test]
+    fn flattening_premultiplied_pixels_on_white_matches_source_over() {
+        let mut objects = Pixmap::new(256, 256).expect("objects");
+        // Every alpha and every legal premultiplied channel value.
+        for (i, pixel) in objects.data_mut().chunks_exact_mut(4).enumerate() {
+            let alpha = (i / 256) as u8;
+            let channel = (i % 256).min(usize::from(alpha)) as u8;
+            pixel.copy_from_slice(&[channel, alpha - channel, channel / 2, alpha]);
+        }
+
+        let mut reference = Pixmap::new(256, 256).expect("reference");
+        reference.fill(SkColor::WHITE);
+        reference.draw_pixmap(
+            0,
+            0,
+            objects.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+
+        flatten_on_white(&mut objects);
+        assert_eq!(objects.data(), reference.data());
+    }
+
+    #[test]
+    fn a_zero_dpi_page_image_is_rejected() {
+        let (doc, page) = doc_with(Vec::new());
+        assert!(render_page_image(&doc, page, 0.0).is_none());
     }
 
     #[test]
