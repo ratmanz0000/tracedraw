@@ -2120,7 +2120,8 @@ impl Raster {
 
     /// Take `image`, the picture of `key`: the picture it replaces is
     /// kept as a level when it is of another zoom of the drawing as it
-    /// stands, and levels of anything else go (#3894).
+    /// stands. Its backing size can differ, but a return still needs an
+    /// exact match in `back_to_level` (#3894).
     fn take_picture(
         &mut self,
         ctx: &Context,
@@ -2140,7 +2141,7 @@ impl Raster {
             && self
                 .key
                 .as_ref()
-                .is_some_and(|old| old.zoom != key.zoom && old.same_but_view(&key, false));
+                .is_some_and(|old| old.zoom != key.zoom && old.same_but_view(&key, true));
         if keep || !self.levels.is_empty() {
             self.refresh_level_budget();
         }
@@ -2161,7 +2162,7 @@ impl Raster {
             self.texture = Some(ctx.load_texture("page", image, filter));
         }
         self.levels
-            .retain(|l| l.key.zoom != key.zoom && l.key.same_but_view(&key, false));
+            .retain(|l| l.key.zoom != key.zoom && l.key.same_but_view(&key, true));
         self.trim_levels();
         self.key = Some(key);
         self.page_rect = page_rect;
@@ -2204,7 +2205,7 @@ impl Raster {
         let level = self.levels.remove(i);
         if let (Some(t), Some(k), Some(r)) = (self.texture.take(), self.key.take(), self.page_rect)
         {
-            if k.same_but_view(key, false) {
+            if k.same_but_view(key, true) {
                 let (_, budget) = self.level_budget.capacity.limits();
                 if budget != 0 && Level::texture_bytes(&t) <= budget {
                     self.levels.push(Level::new(k, t, r));
@@ -2514,6 +2515,62 @@ mod tests {
         raster.trim_levels();
         assert!(raster.levels.is_empty());
         assert_eq!(raster.texture.as_ref().map(TextureHandle::id), current);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zoom_level_survives_a_different_backing_size() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(32.0, 24.0));
+        let wide = Key {
+            page: doc.pages[0].id,
+            revision: 1,
+            zoom: 2.0,
+            offset: egui::Vec2::ZERO,
+            size: (32, 24),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let compact = Key {
+            zoom: 1.0,
+            offset: egui::vec2(4.0, 0.0),
+            size: (16, 12),
+            ..wide.clone()
+        };
+        let resized = Key { size: (24, 16), ..compact.clone() };
+        let wide_area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 12.0);
+        let compact_area = tracedraw_core::geometry::Rect::new(-4.0, 0.0, 12.0, 12.0);
+        let resized_area = tracedraw_core::geometry::Rect::new(-4.0, 0.0, 20.0, 16.0);
+        let draw = |raster: &mut Raster, key: &Key, area| {
+            raster.take_picture(
+                &ctx,
+                ColorImage::filled([key.size.0 as usize, key.size.1 as usize], egui::Color32::WHITE),
+                TextureOptions::LINEAR,
+                key.clone(),
+                Some(area),
+            );
+            raster.texture.as_ref().map(TextureHandle::id)
+        };
+        let mut raster = Raster::default();
+        let wide_texture = draw(&mut raster, &wide, wide_area);
+        assert!(wide_texture.is_some());
+        let _ = draw(&mut raster, &compact, compact_area);
+        let resized_texture = draw(&mut raster, &resized, resized_area);
+        assert_ne!(wide_texture, resized_texture);
+
+        assert!(!raster.back_to_level(&Key { size: resized.size, ..wide.clone() }));
+        assert!(!raster.back_to_level(&Key { revision: 2, ..wide.clone() }));
+        assert!(raster.back_to_level(&wide));
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), wide_texture);
+        assert_eq!(raster.page_rect, Some(wide_area));
+        assert!(raster.back_to_level(&resized));
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), resized_texture);
+        assert_eq!(raster.page_rect, Some(resized_area));
     }
 
     /// The bands so far cover the rows they hold on screen, runs that
