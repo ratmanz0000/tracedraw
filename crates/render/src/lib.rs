@@ -1476,7 +1476,7 @@ fn render_page_in_bands(
         return None;
     }
     let bands = band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom))?;
-    let _scratch = render_memory::reserve(render_memory::band_peak_bytes(w, h, &bands, None)?)?;
+    let (per_batch, _scratch) = render_memory::reserve_ordinary_bands(w, h, &bands)?;
     // Every band's culling asks every object's box: work the boxes out
     // once here instead of once per band (#3559).
     let own;
@@ -1487,34 +1487,38 @@ fn render_page_in_bands(
             &own
         }
     };
-    let parts: Vec<Option<Pixmap>> = std::thread::scope(|sc| {
-        let handles: Vec<_> = bands
-            .iter()
-            .map(|&(_, _, ry0, ry1)| {
-                let mut o = opts.clone();
-                o.height = ry1 - ry0;
-                o.view.origin_y = opts.view.origin_y - ry0 as f64;
-                let layers = &layers[..];
-                tracedraw_core::workers::spawn_scoped(sc, move || {
-                    render_page_whole_layers(doc, page, &o, cancel, Some(boxes), Some(layers))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
-    });
     let mut out = render_memory::pixmap(w, h)?;
-    let row = w as usize * 4;
-    for (&(y0, y1, ry0, _), part) in bands.iter().zip(parts) {
-        let part = part?;
-        let src = part.data();
-        let dst = out.data_mut();
-        for y in y0..y1 {
-            let s = (y - ry0) as usize * row;
-            let d = y as usize * row;
-            dst[d..d + row].copy_from_slice(&src[s..s + row]);
+    let row = render_memory::surface_bytes(w, 1)?;
+    for batch in bands.chunks(per_batch) {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+        let parts: Vec<Option<Pixmap>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|&(_, _, ry0, ry1)| {
+                    let mut o = opts.clone();
+                    o.height = ry1 - ry0;
+                    o.view.origin_y = opts.view.origin_y - ry0 as f64;
+                    let layers = &layers[..];
+                    tracedraw_core::workers::spawn_scoped(sc, move || {
+                        render_page_whole_layers(doc, page, &o, cancel, Some(boxes), Some(layers))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        for (&(y0, y1, ry0, _), part) in batch.iter().zip(parts) {
+            let part = part?;
+            let start = (y0 as usize).checked_mul(row)?;
+            let end = (y1 as usize).checked_mul(row)?;
+            let dst = out.data_mut().get_mut(start..end)?;
+            let start = ((y0 - ry0) as usize).checked_mul(row)?;
+            let src = part.data().get(start..start.checked_add(dst.len())?)?;
+            dst.copy_from_slice(src);
         }
     }
     Some(out)
