@@ -1495,7 +1495,11 @@ fn render_page_in_bands(
                 o.height = ry1 - ry0;
                 o.view.origin_y = opts.view.origin_y - ry0 as f64;
                 let layers = &layers[..];
+                #[cfg(test)]
+                let scratch = SCRATCH_COUNT.with(|slot| slot.borrow().clone());
                 tracedraw_core::workers::spawn_scoped(sc, move || {
+                    #[cfg(test)]
+                    let _scratch = ScratchScope::enter(scratch);
                     render_page_whole_layers(doc, page, &o, cancel, Some(boxes), Some(layers))
                 })
             })
@@ -1899,22 +1903,68 @@ thread_local! {
     static PATHS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The largest scratch buffer (in pixels) a lens, a transparency or a
-/// blur made, on any thread (a page may be drawn in bands on several),
-/// for tests (#3439, #3441, #3442), which hold [`SCRATCH_TEST`] while
-/// they use it.
 #[cfg(test)]
-static LARGEST_SCRATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+type ScratchCount = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
 #[cfg(test)]
-static SCRATCH_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    // Only the measured render and its band workers record scratch sizes.
+    static SCRATCH_COUNT: std::cell::RefCell<Option<ScratchCount>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ScratchScope(Option<ScratchCount>);
+
+#[cfg(test)]
+impl ScratchScope {
+    fn enter(count: Option<ScratchCount>) -> Self {
+        Self(SCRATCH_COUNT.with(|slot| slot.replace(count)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScratchScope {
+    fn drop(&mut self) {
+        let _ = SCRATCH_COUNT.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+#[cfg(test)]
+fn measure_scratch<T>(render: impl FnOnce() -> T) -> (T, usize) {
+    let count = ScratchCount::default();
+    let _scope = ScratchScope::enter(Some(count.clone()));
+    let result = render();
+    (result, count.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Notes a scratch buffer of `w` by `h` pixels, for tests.
 #[inline]
 fn note_scratch(w: u32, h: u32) {
     #[cfg(test)]
-    LARGEST_SCRATCH.fetch_max(w as usize * h as usize, std::sync::atomic::Ordering::Relaxed);
+    SCRATCH_COUNT.with(|slot| {
+        if let Some(count) = slot.borrow().as_ref() {
+            count.fetch_max(w as usize * h as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     #[cfg(not(test))]
     let _ = (w, h);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn scratch_measurement_counts_its_workers_only() {
+    let ((), largest) = measure_scratch(|| {
+        note_scratch(4, 8);
+        let scratch = SCRATCH_COUNT.with(|slot| slot.borrow().clone());
+        std::thread::scope(|threads| {
+            threads.spawn(|| note_scratch(100, 100));
+            threads.spawn(move || {
+                let _scratch = ScratchScope::enter(scratch);
+                note_scratch(6, 9);
+            });
+        });
+    });
+    assert_eq!(largest, 54);
 }
 
 struct Renderer<'a> {
@@ -10093,11 +10143,8 @@ mod tests {
         let mut small = rect(2, Rect::new(40.0, 40.0, 50.0, 50.0), Color::WHITE);
         small.effects.push(Effect::Lens(Lens::Invert));
         let (doc, page) = doc_with(vec![base.clone(), small]);
-        let _one_at_a_time = SCRATCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        LARGEST_SCRATCH.store(0, std::sync::atomic::Ordering::Relaxed);
-        let pm = render_page_image(&doc, page, 254.0).unwrap();
+        let (pm, largest) = measure_scratch(|| render_page_image(&doc, page, 254.0).unwrap());
         let page_px = pm.width() as usize * pm.height() as usize;
-        let largest = LARGEST_SCRATCH.load(std::sync::atomic::Ordering::Relaxed);
         assert!(largest > 0 && largest * 20 < page_px, "{largest} of {page_px}");
         assert_eq!(px(&pm, 450, 550), (0, 255, 255));
         assert_eq!(px(&pm, 350, 550), (255, 0, 0));
@@ -10514,11 +10561,8 @@ mod tests {
         let mut faded = rect(3, Rect::new(60.0, 60.0, 70.0, 70.0), Color::BLACK);
         faded.opacity = 0.5;
         let (doc, page) = doc_with(vec![page_white.clone(), masked, faded]);
-        let _one_at_a_time = SCRATCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        LARGEST_SCRATCH.store(0, std::sync::atomic::Ordering::Relaxed);
-        let pm = render_page_image(&doc, page, 254.0).unwrap();
+        let (pm, largest) = measure_scratch(|| render_page_image(&doc, page, 254.0).unwrap());
         let page_px = pm.width() as usize * pm.height() as usize;
-        let largest = LARGEST_SCRATCH.load(std::sync::atomic::Ordering::Relaxed);
         assert!(largest > 0 && largest * 20 < page_px, "{largest} of {page_px}");
         let grey = px(&pm, 450, 550).0;
         assert!((100..160).contains(&grey), "masked: {grey}");
@@ -10552,11 +10596,8 @@ mod tests {
             pins: Vec::new(),
         });
         let (doc, page) = doc_with(vec![page_white.clone(), small]);
-        let _one_at_a_time = SCRATCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        LARGEST_SCRATCH.store(0, std::sync::atomic::Ordering::Relaxed);
-        let pm = render_page_image(&doc, page, 254.0).unwrap();
+        let (pm, largest) = measure_scratch(|| render_page_image(&doc, page, 254.0).unwrap());
         let page_px = pm.width() as usize * pm.height() as usize;
-        let largest = LARGEST_SCRATCH.load(std::sync::atomic::Ordering::Relaxed);
         assert!(largest > 0 && largest * 8 < page_px, "{largest} of {page_px}");
         assert!(px(&pm, 450, 550).0 < 10, "the middle stays black");
         let edge = px(&pm, 400, 550).0;
