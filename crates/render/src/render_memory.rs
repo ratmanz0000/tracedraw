@@ -52,6 +52,55 @@ pub(crate) fn band_peak_bytes(
     rgba_bytes(width, u64::from(height).checked_add(rows)?)
 }
 
+/// Reserve the final output plus the largest batch of padded bands that
+/// will coexist with it. Try smaller batches before falling back to a
+/// whole render, and preserve the ordinary schedule if the OS memory
+/// query is unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reserve_ordinary_bands(
+    width: u32,
+    height: u32,
+    bands: &[(u32, u32, u32, u32)],
+) -> Option<(usize, Reservation<'static>)> {
+    reserve_ordinary_bands_with(
+        &RENDER_BYTES,
+        width,
+        height,
+        bands,
+        crate::image_cache::system_budget,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reserve_ordinary_bands_with<'a>(
+    counter: &'a AtomicUsize,
+    width: u32,
+    height: u32,
+    bands: &[(u32, u32, u32, u32)],
+    memory: impl FnOnce() -> Option<(usize, usize, usize)>,
+) -> Option<(usize, Reservation<'a>)> {
+    bands.first()?;
+    let full = band_peak_bytes(width, height, bands, None)?;
+    let Some((physical, commit, total)) = (full >= LARGE_SURFACE).then(memory).flatten() else {
+        return Some((bands.len(), Reservation { counter, bytes: 0 }));
+    };
+    let spare = (total / 16).clamp(MIN_HEADROOM, MAX_HEADROOM);
+    let headroom = physical.min(commit);
+    for count in (1..=bands.len()).rev() {
+        let peak = if count == bands.len() {
+            full
+        } else {
+            bands.chunks(count).try_fold(0_usize, |largest, batch| {
+                Some(largest.max(band_peak_bytes(width, height, batch, None)?))
+            })?
+        };
+        if let Some(reservation) = reserve_with(counter, peak, headroom, spare) {
+            return Some((count, reservation));
+        }
+    }
+    None
+}
+
 pub(crate) struct Reservation<'a> {
     counter: &'a AtomicUsize,
     bytes: usize,
@@ -147,6 +196,44 @@ mod tests {
         drop(second);
         assert_eq!(held.load(Ordering::Relaxed), 0);
         assert!(reserve_with(&held, 32 * mib, 64 * mib, 64 * mib).is_none());
+    }
+
+    #[test]
+    fn ordinary_bands_adapt_to_memory_without_abandoning_bands() {
+        let held = AtomicUsize::new(0);
+        let mib = 1 << 20;
+        let width = 1 << 18; // One MiB per row.
+        let bands = [(0, 16, 0, 20), (16, 32, 12, 36), (32, 48, 28, 52), (48, 64, 44, 64)];
+        let (workers, plan) =
+            reserve_ordinary_bands_with(&held, width, 64, &bands, || Some((256 * mib, 256 * mib, 1024 * mib)))
+                .expect("all bands fit");
+        assert_eq!(workers, 4);
+        assert_eq!(held.load(Ordering::Relaxed), 152 * mib);
+        drop(plan);
+        let (workers, plan) =
+            reserve_ordinary_bands_with(&held, width, 64, &bands, || Some((256 * mib, 172 * mib, 1024 * mib)))
+                .expect("two bands fit the commit limit");
+        assert_eq!(workers, 2);
+        assert_eq!(held.load(Ordering::Relaxed), 108 * mib);
+        assert!(reserve_ordinary_bands_with(&held, width, 64, &bands, || Some((256 * mib, 256 * mib, 1024 * mib))).is_none());
+        drop(plan);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+        assert!(reserve_ordinary_bands_with(&held, width, 64, &bands, || Some((151 * mib, 256 * mib, 1024 * mib))).is_none());
+        let (workers, plan) =
+            reserve_ordinary_bands_with(&held, width, 64, &bands, || None).expect("unavailable memory reading");
+        assert_eq!(workers, 4);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+        drop(plan);
+    }
+
+    #[test]
+    fn a_small_ordinary_render_does_not_query_system_memory() {
+        let held = AtomicUsize::new(0);
+        let bands = [(0, 16, 0, 20), (16, 32, 12, 32)];
+        let (workers, _plan) =
+            reserve_ordinary_bands_with(&held, 1600, 32, &bands, || panic!("unexpected memory query"))
+                .expect("small render");
+        assert_eq!(workers, 2);
     }
 
     #[test]
