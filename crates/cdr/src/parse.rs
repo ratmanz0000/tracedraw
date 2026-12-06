@@ -7020,9 +7020,8 @@ impl<'a> Ctx<'a> {
     /// `bmp `: embedded bitmap. Header fields are at fixed positions after
     /// a version dependent gap; pixels are a device-independent bitmap body
     /// (rows padded to 4 bytes, bottom-up). We re-encode as PNG.
-    /// `bmp ` chunks: embedded bitmaps, decoded side by side where the
-    /// platform has threads (opening a file with many large pictures
-    /// spends most of its time here).
+    /// A single queue admits pictures by CPU slots and estimated active
+    /// buffers, keeping the file order for duplicate image IDs and reports.
     fn read_bitmaps(&mut self, chunks: &[&Chunk]) {
         let v = self.v;
         let datas: Vec<&'a [u8]> = chunks.iter().map(|c| self.data(c)).collect();
@@ -7041,8 +7040,16 @@ impl<'a> Ctx<'a> {
             });
         }
         let lut = self.cmyk_lut.as_ref();
-        let scale = plan_bitmap_scale(&datas, v, FREE_RAM.load(Ordering::Relaxed));
-        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, scale)) {
+        let available = FREE_RAM.load(Ordering::Relaxed);
+        let scale = plan_bitmap_scale(&datas, v, available);
+        for decoded in ordered_bitmap_queue(
+            &datas,
+            bitmap_worker_count(),
+            bitmap_parallel_bytes(available),
+            |d| bitmap_work_bytes(d, v, scale),
+            |d, row_workers| decode_bitmap(d, v, lut, scale, row_workers),
+            |_| Some(Err("bitmap decode worker failed".into())),
+        ) {
             match decoded {
                 Some(Ok((id, def))) => {
                     self.bitmaps.insert(id, def);
@@ -7116,6 +7123,50 @@ fn bitmap_header(d: &[u8], v: u16) -> Option<BitmapHeader> {
     })
 }
 
+/// The decode and its queue must agree on output dimensions and whether
+/// full-size separation planes are needed. Width and height are nonzero.
+fn bitmap_output_size(width: u32, height: u32, scale: f64) -> (u32, u32, bool) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.min(1.0)
+    } else {
+        1.0
+    };
+    let full = scale >= 1.0;
+    let scaled = |side| ((f64::from(side) * scale).ceil() as u32).clamp(1, side);
+    (scaled(width), scaled(height), full)
+}
+
+/// An estimate of active decode memory, not the total document footprint.
+/// Charge pixels, full-size CMYK planes, row scratch and both forms of
+/// the PNG data: the growing compressed vector and the final PNG copy.
+fn bitmap_work_bytes(d: &[u8], v: u16, scale: f64) -> u64 {
+    let Some(h) = bitmap_header(d, v)
+        .filter(|h| h.width > 0 && h.height > 0 && matches!(h.bpp, 64 | 48 | 32 | 24 | 8 | 1))
+    else {
+        return 0;
+    };
+    let (width, height, full) = bitmap_output_size(h.width, h.height, scale);
+    let (w, h_out) = (u64::from(width), u64::from(height));
+    let rgba = w.saturating_mul(h_out).saturating_mul(4);
+    let cmyk = full && h.model == BITMAP_CMYK && h.bpp == 32;
+    let planes = if cmyk { rgba } else { 0 };
+    let png_work = |raw: u64, rows| {
+        let filtered = raw.saturating_add(rows);
+        // Allow for compression overhead and vector growth as well as the
+        // final copy. The CMYK encoder also keeps the color PNG live.
+        filtered
+            .saturating_add(filtered.div_ceil(8))
+            .saturating_add(64 << 10)
+            .saturating_mul(3)
+    };
+    let planes_png = if cmyk { png_work(planes, h_out * 4) } else { 0 };
+    rgba.saturating_add(planes)
+        .saturating_add(png_work(rgba, h_out))
+        .saturating_add(planes_png)
+        .saturating_add(w * (8 + std::mem::size_of::<usize>() as u64))
+        .saturating_add(512 << 10)
+}
+
 /// A `bmp ` chunk's picture as (image id, picture), a note on why it is
 /// left out, or `None` for a chunk too short to tell. Rows are padded to 4
 /// bytes and stored bottom-up; 64 and 48 bits are BGR(x) of 16 bits a
@@ -7127,6 +7178,7 @@ fn decode_bitmap(
     v: u16,
     lut: Option<&tracedraw_core::icc::CmykLut>,
     scale: f64,
+    row_workers: usize,
 ) -> Option<Result<(u32, BitmapDef), String>> {
     let h = bitmap_header(d, v)?;
     let (image_id, width, height, bpp) = (h.id, h.width, h.height, h.bpp);
@@ -7138,12 +7190,7 @@ fn decode_bitmap(
     // A scale under 1 samples the picture down as it is read, so a
     // 1600 mm scan does not allocate its full RGBA first. Large sources
     // are then allowed: the output is the smaller one.
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale.min(1.0)
-    } else {
-        1.0
-    };
-    let full = scale >= 1.0;
+    let (out_w, out_h, full) = bitmap_output_size(width, height, scale);
     if full && (width > 32_768 || height > 32_768) {
         return Some(Err(format!(
             "bitmap {image_id}: size {width}x{height} rejected"
@@ -7182,16 +7229,6 @@ fn decode_bitmap(
         )));
     }
     let cmyk = h.model == BITMAP_CMYK && bpp == 32;
-    let out_w = if full {
-        width
-    } else {
-        ((width as f64 * scale).ceil() as u32).clamp(1, width)
-    };
-    let out_h = if full {
-        height
-    } else {
-        ((height as f64 * scale).ceil() as u32).clamp(1, height)
-    };
     let step_x = width as f64 / out_w as f64;
     let step_y = height as f64 / out_h as f64;
     let (w_out, h_out) = (out_w as usize, out_h as usize);
@@ -7271,49 +7308,63 @@ fn decode_bitmap(
     };
     #[cfg(not(target_arch = "wasm32"))]
     let bands = if total_px >= 4_000_000 && h_out >= 4 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(4, 8)
-            .min(h_out)
+        row_workers.min(h_out)
     } else {
         1
     };
     #[cfg(target_arch = "wasm32")]
-    let bands = 1usize;
+    let _ = row_workers;
     #[cfg(not(target_arch = "wasm32"))]
     if bands > 1 {
         let band_rows = h_out.div_ceil(bands);
         let row_bytes = w_out * 4;
-        if cmyk && full {
+        let filled = if cmyk && full {
             let w_src = width as usize;
             let (cp, rest) = planes.split_at_mut(plane);
             let (mp, rest) = rest.split_at_mut(plane);
             let (yp, kp) = rest.split_at_mut(plane);
             std::thread::scope(|scope| {
-                for (bi, ((((r_band, c_band), m_band), y_band), k_band)) in rgba
+                let mut bands = rgba
                     .chunks_mut(band_rows * row_bytes)
                     .zip(cp.chunks_mut(band_rows * w_src))
                     .zip(mp.chunks_mut(band_rows * w_src))
                     .zip(yp.chunks_mut(band_rows * w_src))
                     .zip(kp.chunks_mut(band_rows * w_src))
-                    .enumerate()
-                {
-                    let y0 = bi * band_rows;
-                    scope.spawn(move || {
-                        fill_band(y0, r_band, Some([c_band, m_band, y_band, k_band]));
-                    });
+                    .enumerate();
+                let first = bands.next();
+                let tasks: Vec<_> = bands
+                    .map(|(bi, ((((r_band, c_band), m_band), y_band), k_band))| {
+                        let fill = &fill_band;
+                        tracedraw_core::workers::spawn_scoped(scope, move || {
+                            fill(bi * band_rows, r_band, Some([c_band, m_band, y_band, k_band]));
+                        })
+                    })
+                    .collect();
+                if let Some((_, ((((r_band, c_band), m_band), y_band), k_band))) = first {
+                    fill_band(0, r_band, Some([c_band, m_band, y_band, k_band]));
                 }
-            });
+                tasks.into_iter().fold(true, |ok, task| task.join().is_ok() && ok)
+            })
         } else {
             std::thread::scope(|scope| {
-                for (bi, r_band) in rgba.chunks_mut(band_rows * row_bytes).enumerate() {
-                    let y0 = bi * band_rows;
-                    scope.spawn(move || {
-                        fill_band(y0, r_band, None);
-                    });
+                let mut bands = rgba.chunks_mut(band_rows * row_bytes).enumerate();
+                let first = bands.next();
+                let tasks: Vec<_> = bands
+                    .map(|(bi, r_band)| {
+                        let fill = &fill_band;
+                        tracedraw_core::workers::spawn_scoped(scope, move || {
+                            fill(bi * band_rows, r_band, None);
+                        })
+                    })
+                    .collect();
+                if let Some((_, r_band)) = first {
+                    fill_band(0, r_band, None);
                 }
-            });
+                tasks.into_iter().fold(true, |ok, task| task.join().is_ok() && ok)
+            })
+        };
+        if !filled {
+            return Some(Err(format!("bitmap {image_id}: row decode worker failed; skipped")));
         }
     } else if cmyk && full {
         let (cp, rest) = planes.split_at_mut(plane);
@@ -7325,7 +7376,6 @@ fn decode_bitmap(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = bands;
         if cmyk && full {
             let (cp, rest) = planes.split_at_mut(plane);
             let (mp, rest) = rest.split_at_mut(plane);
@@ -7441,47 +7491,106 @@ fn colour_mono_bitmap(shape: &mut Shape, palette: [[u8; 3]; 2], done: &mut MonoC
 /// how many) and the two colours.
 type MonoColoured = HashMap<(usize, usize, [[u8; 3]; 2]), tracedraw_core::SharedBytes>;
 
-/// `f` over `items` in order, on up to four threads where the platform
-/// has them (a browser does not).
-fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+#[cfg(not(target_arch = "wasm32"))]
+fn bitmap_cpu_slots(logical: usize) -> usize {
+    // On more than two logical CPUs, leave one for interactive work.
+    if logical > 2 {
+        logical - 1
+    } else {
+        logical.max(1)
+    }
+}
+
+fn bitmap_worker_count() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(4)
-            .min(items.len());
-        if threads > 1 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..threads)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut out = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(item) = items.get(i) else {
-                                    break;
-                                };
-                                out.push((i, f(item)));
-                            }
-                            out
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .flat_map(|w| w.join().unwrap_or_default())
-                    .collect()
-            });
-            if done.len() == items.len() {
-                done.sort_by_key(|(i, _)| *i);
-                return done.into_iter().map(|(_, r)| r).collect();
-            }
-            // A worker failed: do it all again in order.
+        bitmap_cpu_slots(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+}
+
+/// The pre-open snapshot also has to cover the archive and other users of
+/// RAM. This is a target for concurrent bitmap work, not a total RSS limit.
+fn bitmap_parallel_bytes(available: u64) -> u64 {
+    let bytes = if available == 0 {
+        256 << 20
+    } else {
+        available / 3
+    };
+    bytes.min(4 << 30).min(usize::MAX as u64 / 4)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bitmap_batch_len(weights: impl Iterator<Item = u64>, threads: usize, byte_limit: u64) -> usize {
+    let mut bytes = 0u64;
+    let mut count = 0;
+    for weight in weights.take(threads.max(1)) {
+        // One image may exceed the concurrency target. Decode it alone
+        // rather than changing its sampling or dropping it just for that.
+        if count != 0 && weight > byte_limit.saturating_sub(bytes) {
+            break;
+        }
+        count += 1;
+        bytes = bytes.saturating_add(weight);
+        if bytes > byte_limit {
+            break;
         }
     }
-    items.iter().map(f).collect()
+    count
+}
+
+/// One ordered queue per import. Several images use one CPU slot each,
+/// or one image uses the available slots for its rows. Those modes never
+/// overlap. The import worker itself uses the first slot.
+fn ordered_bitmap_queue<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    byte_limit: u64,
+    weight: impl Fn(&T) -> u64,
+    decode: impl Fn(&T, usize) -> R + Sync,
+    failed: impl Fn(&T) -> R,
+) -> Vec<R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = threads.max(1);
+        let mut result = Vec::with_capacity(items.len());
+        let mut remaining = items;
+        while !remaining.is_empty() {
+            let count = bitmap_batch_len(remaining.iter().map(&weight), threads, byte_limit);
+            let (batch, tail) = remaining.split_at(count);
+            let Some((first, others)) = batch.split_first() else {
+                break;
+            };
+            if others.is_empty() {
+                result.push(decode(first, threads));
+            } else {
+                std::thread::scope(|scope| {
+                    let decode = &decode;
+                    let tasks: Vec<_> = others
+                        .iter()
+                        .map(|item| {
+                            let task = tracedraw_core::workers::spawn_scoped(scope, move || decode(item, 1));
+                            (item, task)
+                        })
+                        .collect();
+                    result.push(decode(first, 1));
+                    for (item, task) in tasks {
+                        result.push(task.join().unwrap_or_else(|_| failed(item)));
+                    }
+                });
+            }
+            remaining = tail;
+        }
+        result
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (threads, byte_limit, weight, failed);
+        items.iter().map(|item| decode(item, 1)).collect()
+    }
 }
 
 /// Text whose fonts all carry a leading `@` (the name a system gives the
@@ -12555,7 +12664,7 @@ pub(crate) mod tests {
         let ink: Vec<u8> = (0..100u8).map(|i| i | 1).collect();
         bmp.splice(40..40, ink);
         bmp[20..24].copy_from_slice(&(32u32 + 100).to_le_bytes());
-        match decode_bitmap(&bmp, 20, None, 1.0) {
+        match decode_bitmap(&bmp, 20, None, 1.0, 1) {
             Some(Ok((id, def))) => {
                 assert_eq!(id, 34);
                 assert_eq!((def.width_px, def.height_px), (2, 2));
@@ -12579,7 +12688,7 @@ pub(crate) mod tests {
         // Red (189, 14, 21) then blue, each channel as value * 257.
         bmp.extend_from_slice(&[0x15, 0x15, 0x0e, 0x0e, 0xbd, 0xbd]);
         bmp.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
-        match decode_bitmap(&bmp, 27, None, 1.0) {
+        match decode_bitmap(&bmp, 27, None, 1.0, 1) {
             Some(Ok((id, def))) => {
                 assert_eq!(id, 69);
                 assert_eq!((def.width_px, def.height_px), (2, 1));
@@ -12721,7 +12830,7 @@ pub(crate) mod tests {
         assert_eq!(alpha(&bmp), [0, 128, 255, 0]);
         // Sampled down as it is read, the mask is read from its rows in
         // the chunk (#5003): every other pixel of every other row.
-        let Some(Ok((_, small))) = decode_bitmap(&bmp, 13, None, 0.5) else {
+        let Some(Ok((_, small))) = decode_bitmap(&bmp, 13, None, 0.5, 1) else {
             panic!("a smaller bitmap");
         };
         assert_eq!((small.width_px, small.height_px), (1, 1));
@@ -12810,9 +12919,19 @@ pub(crate) mod tests {
             Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), 1.0 - k])
         })
         .unwrap();
-        let (_, def) = decode_bitmap(&bmp, 13, Some(&lut), 1.0)
+        let (_, def) = decode_bitmap(&bmp, 13, Some(&lut), 1.0, 4)
             .expect("header")
             .expect("decoded");
+        let (_, serial) = decode_bitmap(&bmp, 13, Some(&lut), 1.0, 1)
+            .expect("header")
+            .expect("decoded serially");
+        assert_eq!(serial.png, def.png);
+        assert_eq!(
+            serial.inks.as_ref().map(|ink| &ink.png),
+            def.inks.as_ref().map(|ink| &ink.png)
+        );
+        assert!(bitmap_work_bytes(&bmp, 13, 1.0) > (byte_len * 2) as u64);
+        assert!(bitmap_work_bytes(&bmp, 13, 0.5) < bitmap_work_bytes(&bmp, 13, 1.0));
         assert_eq!((def.width_px, def.height_px), (w, h));
         let inks = def.inks.as_ref().expect("inks kept");
         assert!(inks.fits(&def.png));
@@ -16079,9 +16198,29 @@ pub(crate) mod tests {
     #[test]
     fn work_shared_between_threads_comes_back_in_order() {
         let items: Vec<u64> = (0..257).collect();
-        let squares = parallel_map(&items, |x| x * x);
+        let squares = ordered_bitmap_queue(&items, 4, 32, |_| 8, |x, _| x * x, |_| 0);
         assert_eq!(squares, items.iter().map(|x| x * x).collect::<Vec<_>>());
-        assert!(parallel_map(&[] as &[u8], |x| *x).is_empty());
+        assert!(ordered_bitmap_queue(&[] as &[u8], 4, 32, |_| 8, |x, _| *x, |_| 0).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bitmap_queue_uses_the_detected_cpu_count_and_one_memory_budget() {
+        assert_eq!([0, 1, 2, 4, 16, 32].map(bitmap_cpu_slots), [1, 1, 2, 3, 15, 31]);
+        assert_eq!(bitmap_batch_len([60, 50, 10].into_iter(), 4, 100), 1);
+        assert_eq!(bitmap_batch_len([50, 50, 10].into_iter(), 4, 100), 2);
+        assert_eq!(bitmap_batch_len([10, 10, 10].into_iter(), 2, 100), 2);
+        assert_eq!(bitmap_batch_len([u64::MAX, 1].into_iter(), 4, u64::MAX), 1);
+        assert_eq!(bitmap_batch_len([101, 0].into_iter(), 4, 100), 1);
+        assert!(bitmap_parallel_bytes(64 << 20) < bitmap_parallel_bytes(0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bitmap_queue_uses_row_workers_only_for_an_exclusive_job() {
+        let weights = [10, 80, 95, 110, 0, 0];
+        let slots = ordered_bitmap_queue(&weights, 4, 100, |w| *w, |_, slots| slots, |_| 0);
+        assert_eq!(slots, [1, 1, 4, 4, 1, 1]);
     }
 
     #[test]
