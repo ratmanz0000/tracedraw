@@ -2511,23 +2511,37 @@ fn link_ends(path: &BezPath, a: usize, b: usize, fuse: bool) -> Option<BezPath> 
     Some(out)
 }
 
+/// The segment ending at element `index`, with quadratics elevated like
+/// [`normalize`]. Indices and control handles match the Shape tool.
+pub fn segment_ending_at(path: &BezPath, index: usize) -> Option<crate::geometry::PathSeg> {
+    use crate::geometry::{CubicBez, Line, PathSeg};
+    if index == 0 {
+        return None;
+    }
+    let elements = path.elements();
+    let element = *elements.get(index)?;
+    let previous = prev_point(elements, index);
+    match element {
+        PathEl::MoveTo(_) => None,
+        PathEl::LineTo(p) => Some(PathSeg::Line(Line::new(previous, p))),
+        PathEl::QuadTo(c, p) => {
+            let c1 = previous + (c - previous) * (2.0 / 3.0);
+            let c2 = p + (c - p) * (2.0 / 3.0);
+            Some(PathSeg::Cubic(CubicBez::new(previous, c1, c2, p)))
+        }
+        PathEl::CurveTo(c1, c2, p) => Some(PathSeg::Cubic(CubicBez::new(previous, c1, c2, p))),
+        PathEl::ClosePath => Some(PathSeg::Line(Line::new(
+            previous,
+            subpath_start(elements, index),
+        ))),
+    }
+}
+
 /// The point at parameter `t` of the segment ending at element `index`
 /// (a line, a curve or a closing line).
 pub fn point_on_segment(path: &BezPath, index: usize, t: f64) -> Option<Point> {
-    use kurbo::{CubicBez, ParamCurve};
-    let n = normalize(path);
-    let els = n.elements();
-    if index == 0 || index >= els.len() {
-        return None;
-    }
-    let prev = prev_point(els, index);
-    let t = t.clamp(0.0, 1.0);
-    match els[index] {
-        PathEl::LineTo(p) => Some(prev.lerp(p, t)),
-        PathEl::CurveTo(c1, c2, p) => Some(CubicBez::new(prev, c1, c2, p).eval(t)),
-        PathEl::ClosePath => Some(prev.lerp(subpath_start(els, index), t)),
-        _ => None,
-    }
+    use crate::geometry::ParamCurve;
+    Some(segment_ending_at(path, index)?.eval(t.clamp(0.0, 1.0)))
 }
 
 /// Nearest segment to a point: (element index, t, distance).
@@ -2593,6 +2607,49 @@ fn subpath_start(els: &[PathEl], index: usize) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_samples_match_normalized_path_and_handles() {
+        use crate::geometry::{CubicBez, Line, ParamCurve, PathSeg};
+
+        let mut path = BezPath::new();
+        path.move_to((1.0, 2.0));
+        path.line_to((4.0, -1.0));
+        path.quad_to((7.0, 8.0), (10.0, 2.0));
+        path.curve_to((11.0, -2.0), (16.0, 7.0), (20.0, 1.0));
+        path.close_path();
+        path.quad_to((6.0, 8.0), (3.0, 6.0));
+        path.move_to((30.0, 40.0));
+        path.line_to((34.0, 42.0));
+        path.close_path();
+
+        let normalized = normalize(&path);
+        let elements = normalized.elements();
+        for (index, element) in elements.iter().enumerate() {
+            let previous = prev_point(elements, index);
+            let expected = match *element {
+                PathEl::LineTo(p) => Some(PathSeg::Line(Line::new(previous, p))),
+                PathEl::CurveTo(c1, c2, p) => Some(PathSeg::Cubic(CubicBez::new(previous, c1, c2, p))),
+                PathEl::ClosePath => Some(PathSeg::Line(Line::new(
+                    previous,
+                    subpath_start(elements, index),
+                ))),
+                _ => None,
+            };
+            let actual = segment_ending_at(&path, index);
+            assert_eq!(actual, expected, "segment {index}, including controls");
+            if let Some(expected) = expected {
+                for step in 0..=32 {
+                    let t = f64::from(step) / 32.0;
+                    assert_eq!(point_on_segment(&path, index, t), Some(expected.eval(t)));
+                }
+                assert_eq!(point_on_segment(&path, index, -1.0), Some(expected.eval(0.0)));
+                assert_eq!(point_on_segment(&path, index, 2.0), Some(expected.eval(1.0)));
+            }
+        }
+        assert_eq!(segment_ending_at(&path, elements.len()), None);
+        assert_eq!(segment_ending_at(&BezPath::new(), 1), None);
+    }
 
     /// #4929: moving many nodes at once gives what moving them one after
     /// another gave, closing twins included (a closed seam, curves and

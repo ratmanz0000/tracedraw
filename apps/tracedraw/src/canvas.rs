@@ -4580,7 +4580,10 @@ fn draw_node_marquees(app: &App, painter: &Painter) {
 /// curve larger, handles of the selected nodes, and the first and last
 /// nodes turned along the curve to show its direction (#3038).
 fn draw_nodes(app: &App, painter: &Painter) {
-    use tracedraw_core::nodes;
+    use tracedraw_core::{
+        geometry::{ParamCurve, PathSeg},
+        nodes,
+    };
     let view = &app.view;
     let prefs = app.settings.nodes;
     let [r, g, b] = prefs.main_rgb;
@@ -4591,23 +4594,16 @@ fn draw_nodes(app: &App, painter: &Painter) {
     if let Some((id, index)) = chosen_segment {
         if let Some(s) = app.doc().shape_on_page(id) {
             if let ShapeKind::Path { path, .. } = &s.kind {
-                let pts: Vec<Pos2> = (0..=32)
-                    .filter_map(|k| nodes::point_on_segment(path, index, k as f64 / 32.0))
-                    .map(|q| view.to_screen(s.transform * q))
-                    .collect();
-                painter.add(egui::Shape::line(pts, EStroke::new(3.0, main)));
-                if let Some(PathEl::CurveTo(c1, c2, _)) =
-                    nodes::normalize(path).elements().get(index).copied()
-                {
-                    let ends = (
-                        nodes::point_on_segment(path, index, 0.0),
-                        nodes::point_on_segment(path, index, 1.0),
-                    );
-                    if let (Some(a), Some(b)) = ends {
-                        let sp = |q| view.to_screen(s.transform * q);
+                if let Some(segment) = nodes::segment_ending_at(path, index) {
+                    let sp = |q| view.to_screen(s.transform * q);
+                    let pts: Vec<Pos2> = (0..=32)
+                        .map(|k| sp(segment.eval(f64::from(k) / 32.0)))
+                        .collect();
+                    painter.add(egui::Shape::line(pts, EStroke::new(3.0, main)));
+                    if let PathSeg::Cubic(cubic) = segment {
                         let head = prefs.control_head();
-                        draw_control_handle(painter, sp(a), sp(c1), main, head);
-                        draw_control_handle(painter, sp(b), sp(c2), main, head);
+                        draw_control_handle(painter, sp(cubic.eval(0.0)), sp(cubic.p1), main, head);
+                        draw_control_handle(painter, sp(cubic.eval(1.0)), sp(cubic.p2), main, head);
                     }
                 }
             }
