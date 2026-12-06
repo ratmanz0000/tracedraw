@@ -7116,6 +7116,22 @@ fn bitmap_header(d: &[u8], v: u16) -> Option<BitmapHeader> {
     })
 }
 
+fn bitmap_buffer(image_id: u32, bytes: usize, kind: &str) -> Result<Vec<u8>, String> {
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(bytes).map_err(|_| {
+        format!("bitmap {image_id}: could not allocate {bytes} bytes for {kind}; skipped")
+    })?;
+    pixels.resize(bytes, 0);
+    Ok(pixels)
+}
+
+#[test]
+fn bitmap_buffer_reports_refused_reservations() {
+    assert_eq!(bitmap_buffer(42, 8, "RGBA").expect("small buffer"), [0; 8]);
+    let warning = bitmap_buffer(42, usize::MAX, "CMYK").expect_err("capacity overflow");
+    assert!(warning.contains("bitmap 42") && warning.contains("CMYK"));
+}
+
 /// A `bmp ` chunk's picture as (image id, picture), a note on why it is
 /// left out, or `None` for a chunk too short to tell. Rows are padded to 4
 /// bytes and stored bottom-up; 64 and 48 bits are BGR(x) of 16 bits a
@@ -7196,12 +7212,18 @@ fn decode_bitmap(
     let step_y = height as f64 / out_h as f64;
     let (w_out, h_out) = (out_w as usize, out_h as usize);
     let total_px = w_out.checked_mul(h_out)?;
-    let mut rgba = vec![0u8; total_px.checked_mul(4)?];
+    let mut rgba = match bitmap_buffer(image_id, total_px.checked_mul(4)?, "RGBA") {
+        Ok(buffer) => buffer,
+        Err(warning) => return Some(Err(warning)),
+    };
     // A CMYK image's inks, plane after plane (cyan, magenta, yellow,
     // black), for separations (#1659). Sampled pictures skip the planes.
     let plane = (width as usize).checked_mul(height as usize)?;
     let mut planes = if cmyk && full {
-        vec![0u8; plane.checked_mul(4)?]
+        match bitmap_buffer(image_id, plane.checked_mul(4)?, "CMYK") {
+            Ok(buffer) => buffer,
+            Err(warning) => return Some(Err(warning)),
+        }
     } else {
         Vec::new()
     };
