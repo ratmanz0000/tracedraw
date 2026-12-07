@@ -1390,10 +1390,10 @@ impl Raster {
             // the zoom the wheel stopped at would start over from nothing.
             // Each step re-arms the wait, so a wheel that goes on never
             // rests it.
+            // A canvas resize does not make the old zoom useful again.
+            // Only cancellation ignores size here, not exact picture reuse.
             let stale_zoom = self.job.as_ref().is_some_and(|job| {
-                job.key != key
-                    && job.key.same_but_view(&key, self.follows_zoom)
-                    && self.zooms_at_once(&job.key, &key)
+                self.zooms_at_once(&job.key, &key) && job.key.same_but_view(&key, true)
             });
             // A render for an earlier revision of the main canvas is
             // obsolete too (#3903): letting it run to completion wastes
@@ -3863,12 +3863,26 @@ mod tests {
     #[test]
     fn the_latest_zoom_wins_without_restarting_renders() {
         static TURNS: Turns = Turns::new();
+        check_latest_zoom_wins(&TURNS, (320, 200));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_latest_zoom_wins_after_the_viewport_changes_size() {
+        static TURNS: Turns = Turns::new();
+        check_latest_zoom_wins(&TURNS, (400, 240));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_latest_zoom_wins(turns: &'static Turns, final_size: (u32, u32)) {
         let ctx = Context::default();
         let doc = Document::new("t", Size::new(100.0, 50.0));
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 200.0));
         let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
         let mut raster = Raster {
-            turns: Some(&TURNS),
+            turns: Some(turns),
+            // Native rendering uses a worker even when the viewport size changes.
+            threaded: final_size != (320, 200),
             hold: Some(hold.clone()),
             ..Default::default()
         };
@@ -3882,7 +3896,12 @@ mod tests {
         let first_step = view.zoom;
         pass(&ctx, &mut raster, &doc, &view, rect, 0.01);
         assert_eq!(raster.render_count(), renders + 1);
+        assert_eq!(raster.job.as_ref().map(|j| j.key.size), Some((320, 200)));
         let copy = raster.kept_copy().expect("the drawing copied").1;
+        let rect = Rect::from_min_size(
+            rect.min,
+            egui::vec2(final_size.0 as f32, final_size.1 as f32),
+        );
         // Nineteen more steps while it runs: nothing restarted, nothing
         // started beside it.
         for i in 0..19 {
@@ -3940,6 +3959,7 @@ mod tests {
             "no picture of the first step"
         );
         assert_eq!(raster.job.as_ref().map(|j| j.key.zoom), Some(view.zoom));
+        assert_eq!(raster.job.as_ref().map(|j| j.key.size), Some(final_size));
         assert_eq!(raster.render_count(), renders + 2);
         // The second render shares the first one's copy of the drawing.
         let again = raster.kept_copy().expect("kept").1;
@@ -3959,7 +3979,10 @@ mod tests {
         );
         // The picture is the canvas's size and shows only the part of the
         // page on screen.
-        assert_eq!(raster.texture.as_ref().map(|t| t.size()), Some([320, 200]));
+        assert_eq!(
+            raster.texture.as_ref().map(|t| t.size()),
+            Some([final_size.0 as usize, final_size.1 as usize])
+        );
         let shown = raster.page_rect.expect("page rect");
         let want = view.visible_page_rect(rect);
         for (a, b) in [
