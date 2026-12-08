@@ -1163,7 +1163,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // Not while something is previewed or only part of the drawing
     // shows: the backdrop is the drawing as it stands.
     #[cfg(not(target_arch = "wasm32"))]
-    let backdrop = if preview.is_none()
+    let backdrop = if app.raster.borrow().resident_tiles().is_empty() && preview.is_none()
         && !app.raster.borrow().waiting_for_cold_tiles()
         && app.render_focus().is_none()
         && app.view_mode != crate::app::ViewMode::Pixels
@@ -1250,7 +1250,23 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // while the picture is shown scaled or the backdrop fills round it:
     // their paper, smoothed over a pixel or two, covered the border, so
     // it went away while the view zoomed (#5346).
-    if let Some((tex, at)) = main {
+    #[cfg(not(target_arch = "wasm32"))]
+    let resident_drawn = {
+        let raster = app.raster.borrow();
+        let parts = raster.resident_tiles();
+        let uv = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        for &(texture, at, clip) in parts {
+            painter.with_clip_rect(clip).image(texture, at, uv, Color32::WHITE);
+        }
+        !parts.is_empty()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let resident_drawn = false;
+    if resident_drawn {
+        crate::multipage::paint_over_current_page(painter, paper, &over_page);
+        app.paint_edited_text_overlay(painter, rect);
+    }
+    if let Some((tex, at)) = main.filter(|_| !resident_drawn) {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut cover_border = !app.raster.borrow().picture_at_zoom(view.zoom);
         // The bands of the new picture done so far, sharp over the last
