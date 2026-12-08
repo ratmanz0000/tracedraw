@@ -238,10 +238,17 @@ fn pan_ahead_parts(w: u32, h: u32, dx: i64, dy: i64) -> Vec<(i64, i64, u32, u32)
 /// A render running on its own thread: what it is for, and where its
 /// picture will come from.
 #[cfg(not(target_arch = "wasm32"))]
+struct FinishedPicture {
+    image: ColorImage,
+    seconds: f64,
+    from_bands: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct Job {
     key: Key,
     page_rect: Option<tracedraw_core::geometry::Rect>,
-    rx: std::sync::mpsc::Receiver<Option<(ColorImage, f64)>>,
+    rx: std::sync::mpsc::Receiver<Option<FinishedPicture>>,
     /// Set to make the render give up: the view zoomed on before it
     /// was ready (#2522).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2120,12 +2127,20 @@ impl Raster {
                         };
                         let pm = render_page_progressive_prepared(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref());
                         let whole = whole.into_inner().ok().and_then(Converted::finished);
-                        pm.and_then(|pm| whole.or_else(|| try_to_image(&pm, lut)))
+                        pm.and_then(|pm| match whole {
+                            Some(image) => Some((image, true)),
+                            None => try_to_image(&pm, lut).map(|image| (image, false)),
+                        })
                     }
                     None => render_page_cancellable(&doc, page, &opts, &gives_up)
-                        .and_then(|pm| try_to_image(&pm, lut.as_deref())),
+                        .and_then(|pm| try_to_image(&pm, lut.as_deref()))
+                        .map(|image| (image, false)),
                 };
-                let _ = tx.send(image.map(|i| (i, t.elapsed().as_secs_f64())));
+                let _ = tx.send(image.map(|(image, from_bands)| FinishedPicture {
+                    image,
+                    seconds: t.elapsed().as_secs_f64(),
+                    from_bands,
+                }));
                 drop(doc);
                 drop(stale);
                 drop(turn);
@@ -2155,7 +2170,7 @@ impl Raster {
         let pixmap = render_page(doc, page, &opts)?;
         let image = try_to_image(&pixmap, lut.as_deref())?;
         self.last_seconds = t.elapsed().as_secs_f64();
-        self.take_picture(ctx, image, filter, key, page_rect);
+        self.take_picture(ctx, image, filter, key, page_rect, None);
         self.shown_fine = fine_pass;
         self.texture.as_ref().map(|t| (t.id(), screen))
     }
@@ -2534,6 +2549,7 @@ impl Raster {
         filter: TextureOptions,
         key: Key,
         page_rect: Option<tracedraw_core::geometry::Rect>,
+        incoming: Option<TextureHandle>,
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2565,7 +2581,9 @@ impl Raster {
             {
                 self.levels.push(Level::new(k, old, r));
             }
-            self.texture = Some(ctx.load_texture("page", image, filter));
+            self.texture = Some(incoming.unwrap_or_else(|| ctx.load_texture("page", image, filter)));
+        } else if let Some(incoming) = incoming {
+            self.texture = Some(incoming);
         } else if let Some(t) = &mut self.texture {
             t.set(image, filter);
         } else {
@@ -2653,7 +2671,7 @@ impl Raster {
         };
         match job.rx.try_recv() {
             Ok(result) => {
-                let job = self.job.take().expect("job");
+                let mut job = self.job.take().expect("job");
                 // A render told to give up after it had drawn everything
                 // (the drawing changed, or the view zoomed on, between its
                 // last object and this frame) is of a state nobody waits
@@ -2661,9 +2679,10 @@ impl Raster {
                 // with its key, until a render still wanted is ready
                 // (#4335).
                 let given_up = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
-                if let (Some((image, seconds)), false) = (result, given_up) {
-                    self.last_seconds = seconds;
-                    self.take_picture(ctx, image, job.filter, job.key.clone(), job.page_rect);
+                if let (Some(picture), false) = (result, given_up) {
+                    self.last_seconds = picture.seconds;
+                    let incoming = picture.from_bands.then(|| job.finish_bands(&picture.image)).flatten();
+                    self.take_picture(ctx, picture.image, job.filter, job.key.clone(), job.page_rect, incoming);
                     self.shown_fine = job.fine;
                 }
                 false
@@ -2684,6 +2703,41 @@ impl Raster {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Job {
+    /// Make the uploaded bands into the finished texture, filling the
+    /// rows whose band messages the UI had not yet consumed.
+    fn finish_bands(&mut self, image: &ColorImage) -> Option<TextureHandle> {
+        let mut texture = self.incoming.take()?;
+        let [w, h] = image.size;
+        let height = self.size.1;
+        if [self.size.0 as usize, height as usize] != image.size
+            || texture.size() != image.size
+            || w.checked_mul(h) != Some(image.pixels.len())
+            || self.arrived.is_empty()
+        {
+            return None;
+        }
+        self.arrived.sort_unstable();
+        let mut end = 0;
+        for (start, stop) in self.arrived.iter().copied().chain([(height, height)]) {
+            let (start, stop) = (start as usize, stop as usize);
+            if start < end || stop < start || stop > h {
+                return None;
+            }
+            if start > end {
+                let size = [w, start - end];
+                let mut pixels = display_pixels(size)?;
+                pixels.extend_from_slice(image.pixels.get(end * w..start * w)?);
+                texture.set_partial(
+                    [0, end],
+                    ColorImage::new(size, pixels),
+                    self.filter,
+                );
+            }
+            end = stop;
+        }
+        Some(texture)
+    }
+
     /// The bands that came since the last frame, onto the texture of the
     /// bands so far.
     fn take_bands(&mut self, ctx: &Context) {
@@ -2957,6 +3011,7 @@ mod tests {
                 TextureOptions::LINEAR,
                 Key { zoom: zoom as f32, ..key.clone() },
                 Some(area),
+                None,
             );
         }
         assert_eq!(raster.levels.len(), 6);
@@ -3010,6 +3065,7 @@ mod tests {
                 TextureOptions::LINEAR,
                 key.clone(),
                 Some(area),
+                None,
             );
             raster.texture.as_ref().map(TextureHandle::id)
         };
@@ -5688,6 +5744,97 @@ mod tests {
         assert!(odd.finished().is_none(), "another width");
     }
 
+    #[test]
+    fn finished_progressive_picture_reuses_uploaded_rows_and_keeps_the_previous_zoom() {
+        let size = [3, 4];
+        let ctx = Context::default();
+        let doc = Document::new("bands", Size::new(10.0, 10.0));
+        let area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 10.0, 10.0);
+        let key = Key {
+            revision: 1,
+            page: doc.pages[0].id,
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            size: (size[0] as u32, size[1] as u32),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: true,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let filter = TextureOptions::LINEAR;
+        let mut raster = Raster::default();
+        raster.take_picture(
+            &ctx,
+            ColorImage::filled(size, egui::Color32::WHITE),
+            filter,
+            key.clone(),
+            Some(area),
+            None,
+        );
+        let old = raster.texture.as_ref().expect("old zoom").id();
+        let image = ColorImage::new(size, (0..12).map(|i| {
+            egui::Color32::from_rgba_premultiplied(i, i + 2, i * 2, 100)
+        }).collect());
+        let band = |a: usize, b: usize| {
+            ColorImage::new([size[0], b - a], image.pixels[a * size[0]..b * size[0]].to_vec())
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (band_tx, bands) = std::sync::mpsc::channel();
+        band_tx.send((3, band(3, 4))).expect("last row");
+        band_tx.send((0, band(0, 1))).expect("first row");
+        raster.job = Some(Job {
+            key: Key { zoom: 2.0, ..key },
+            page_rect: Some(area),
+            rx,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bands: Some(bands),
+            incoming: None,
+            arrived: Vec::new(),
+            size: (size[0] as u32, size[1] as u32),
+            filter,
+            fine: false,
+        });
+        let mut first = ctx.run_ui(egui::RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
+        let first_rows = std::mem::take(&mut first.textures_delta.set);
+        first.textures_delta.clear();
+        let incoming = raster.job.as_ref().and_then(|job| job.incoming.as_ref()).expect("preview").id();
+        tx.send(Some(FinishedPicture { image: image.clone(), seconds: 0.1, from_bands: true }))
+            .expect("finished whole picture");
+        let mut last = ctx.run_ui(egui::RawInput::default(), |_| assert!(!raster.poll_job(&ctx)));
+        let last_rows = std::mem::take(&mut last.textures_delta.set);
+        last.textures_delta.clear();
+        assert_eq!(raster.texture.as_ref().expect("finished").id(), incoming);
+        assert!(raster.levels.iter().any(|level| level.texture.id() == old));
+        assert_eq!(last_rows.len(), 1);
+        let updates = last_rows.get(&incoming).expect("the preview was patched");
+        assert_eq!(updates.len(), 1);
+        let update = &updates[0];
+        assert_eq!(update.pos, Some([0, 1]));
+        assert_eq!(update.image.size(), [size[0], 2]);
+        // Replay the uploads to the adopted texture, including the transparent
+        // allocation and the two out-of-order bands from the first frame.
+        let mut result = ColorImage::filled(size, egui::Color32::TRANSPARENT);
+        let uploads = [&first_rows, &last_rows]
+            .into_iter()
+            .filter_map(|rows| rows.get(&incoming))
+            .flatten();
+        for delta in uploads {
+            let egui::ImageData::Color(pixels) = &delta.image;
+            if let Some([x, y]) = delta.pos {
+                assert_eq!(x, 0);
+                assert_eq!(pixels.size[0], size[0]);
+                let first = y * size[0];
+                result.pixels[first..first + pixels.pixels.len()].copy_from_slice(&pixels.pixels);
+            } else {
+                result = pixels.as_ref().clone();
+            }
+        }
+        assert_eq!(result.pixels, image.pixels);
+    }
+
     /// #4335: a render that had finished drawing when it was told to give
     /// up, its picture already waiting, does not replace the picture shown
     /// nor its revision.
@@ -5725,8 +5872,12 @@ mod tests {
         let mut key = raster.key.clone().expect("a key");
         key.revision = 2;
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Some((ColorImage::filled([4, 4], egui::Color32::RED), 0.1)))
-            .expect("sent");
+        tx.send(Some(FinishedPicture {
+            image: ColorImage::filled([4, 4], egui::Color32::RED),
+            seconds: 0.1,
+            from_bands: false,
+        }))
+        .expect("sent");
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         raster.job = Some(Job {
             key,
