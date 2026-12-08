@@ -1164,6 +1164,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // shows: the backdrop is the drawing as it stands.
     #[cfg(not(target_arch = "wasm32"))]
     let backdrop = if preview.is_none()
+        && !app.raster.borrow().waiting_for_cold_tiles()
         && app.render_focus().is_none()
         && app.view_mode != crate::app::ViewMode::Pixels
     {
@@ -1296,6 +1297,15 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             page_frame(painter, paper, page_border_stroke(app));
         }
         app.paint_edited_text_overlay(painter, rect);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if main.is_none() {
+        if let Some((texture, at, _)) =
+            app.raster.borrow().incoming(view, painter.ctx().pixels_per_point())
+        {
+            let uv = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.with_clip_rect(rect).image(texture, at, uv, Color32::WHITE);
+        }
     }
     // A contour or shadow being dragged: the object alone, small, until
     // the page's picture shows the drag's latest state (D#4226).

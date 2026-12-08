@@ -14,6 +14,10 @@ mod text_strips;
 pub use text_strips::{set_tiny_text_strips, tiny_text_strips, with_tiny_text_strips_here};
 mod quick_curves;
 pub use quick_curves::{quick_curves, set_quick_curves, with_quick_curves_here};
+#[cfg(not(target_arch = "wasm32"))]
+mod viewport_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+pub use viewport_tiles::render_page_viewport_tiles;
 pub use image_cache::{set_sharpen_reduced, set_smooth_bitmaps, sharpen_reduced, smooth_bitmaps};
 
 /// Cached system/process memory headroom after outstanding large render
@@ -806,12 +810,19 @@ pub struct ProgressivePage {
     page: PageId,
     reach: std::sync::OnceLock<(bool, f64)>,
     bounds: std::sync::OnceLock<PageBounds>,
+    tiles: viewport_tiles::TileCache,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ProgressivePage {
     pub fn new(document: std::sync::Arc<Document>, page: PageId) -> Self {
-        Self { document, page, reach: Default::default(), bounds: Default::default() }
+        Self {
+            document,
+            page,
+            reach: Default::default(),
+            bounds: Default::default(),
+            tiles: Default::default(),
+        }
     }
 
     pub fn matches(&self, document: &Document, page: PageId) -> bool {

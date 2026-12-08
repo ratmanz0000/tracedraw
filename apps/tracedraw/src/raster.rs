@@ -514,6 +514,8 @@ pub struct Raster {
     // A page switch must not fall back to the synchronous first render.
     #[cfg(not(target_arch = "wasm32"))]
     awaiting_page: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    tiled_viewport: bool,
     texture: Option<TextureHandle>,
     key: Option<Key>,
     /// The part of the page the texture shows, page mm.
@@ -1639,7 +1641,25 @@ impl Raster {
         // The picture reaches `margin` device pixels past the canvas on
         // every side, so a short pan shows sharp pixels instead of the
         // small backdrop at the edge it uncovers (#4291).
-        let m = self.margin_for(window.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        let tiled_viewport = !self.follows_zoom
+            && self.snapshot.is_some()
+            && window.is_none()
+            && pixel_dpi.is_none()
+            && preview.is_none()
+            && focus.is_none()
+            && doc.page(page).is_ok_and(|page| {
+                page.layers.iter().fold(0usize, |count, layer| {
+                    count.saturating_add(layer.shapes.len())
+                }) >= 4096
+            });
+        #[cfg(target_arch = "wasm32")]
+        let tiled_viewport = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.tiled_viewport = tiled_viewport;
+        }
+        let m = if tiled_viewport { 0 } else { self.margin_for(window.is_some()) };
         let (w, h) = match window {
             Some(win) => (win.w, win.h),
             None => (
@@ -1682,6 +1702,10 @@ impl Raster {
                 self.shown_doc = Some((revision, snap.clone()));
             }
         }
+        let device_origin = |offset: f32| {
+            let pixel = f64::from(offset * ppp) + f64::from(m);
+            if tiled_viewport { pixel.round() } else { pixel }
+        };
         let vt = match (window, pixel_dpi) {
             // One render pixel per document pixel, the window's top-left
             // one at the corner.
@@ -1693,8 +1717,8 @@ impl Raster {
             },
             _ => ViewTransform {
                 zoom: (key_view.zoom * ppp) as f64,
-                origin_x: ((key_view.origin.x - rect.min.x) * ppp) as f64 + f64::from(m),
-                origin_y: ((key_view.origin.y - rect.min.y) * ppp) as f64 + f64::from(m),
+                origin_x: device_origin(key_view.origin.x - rect.min.x),
+                origin_y: device_origin(key_view.origin.y - rect.min.y),
                 stretch_y: 1.0,
             },
         };
@@ -1974,7 +1998,7 @@ impl Raster {
         // kept, moved by whole device pixels, and only the edge the pan
         // uncovered is drawn (#5458).
         #[cfg(not(target_arch = "wasm32"))]
-        if window.is_none() && !fine_pass && !zoom_now && !self.defer {
+        if window.is_none() && !fine_pass && !zoom_now && !self.defer && !tiled_viewport {
             if let Some(out) = self.pan_from_kept(doc, page, &key, vt, ppp, screen) {
                 return Some(out);
             }
@@ -2005,7 +2029,7 @@ impl Raster {
             simulate_overprints,
             complex_effects,
             anti_alias: true,
-            draft: !fine_pass,
+            draft: !fine_pass && !tiled_viewport,
             focus,
             paper: true,
             smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
@@ -2046,7 +2070,7 @@ impl Raster {
         #[cfg(not(test))]
         let threaded = true;
         #[cfg(not(target_arch = "wasm32"))]
-        if self.awaiting_page || (threaded && self.texture.is_some()) {
+        if self.awaiting_page || tiled_viewport || (threaded && self.texture.is_some()) {
             if !self.worker_ready(ctx) {
                 return self.shown_meanwhile(view, screen);
             }
@@ -2085,8 +2109,8 @@ impl Raster {
                 .key
                 .as_ref()
                 .is_some_and(|old| old.same_but_view(&key, true));
-            // The full-quality picture of what is shown comes whole.
-            let (bands_tx, bands) = if self.follows_zoom || !same_drawing || fine_pass {
+            // Tile rows use the exact physical grid even on the first view.
+            let (bands_tx, bands) = if !tiled_viewport && (self.follows_zoom || !same_drawing || fine_pass) {
                 (None, None)
             } else {
                 let (t, r) = std::sync::mpsc::channel();
@@ -2125,12 +2149,30 @@ impl Raster {
                                 band_wake.request_repaint();
                             }
                         };
-                        let pm = render_page_progressive_prepared(&doc, page, &opts, &gives_up, first, &band, prepared.as_deref());
+                        let pm = if tiled_viewport {
+                            prepared.as_deref().and_then(|prepared| {
+                                tracedraw_render::render_page_viewport_tiles(
+                                    &doc, page, &opts, &gives_up, &band, prepared,
+                                )
+                            })
+                        } else {
+                            render_page_progressive_prepared(
+                                &doc, page, &opts, &gives_up, first, &band, prepared.as_deref(),
+                            )
+                        };
                         let whole = whole.into_inner().ok().and_then(Converted::finished);
-                        pm.and_then(|pm| match whole {
-                            Some(image) => Some((image, true)),
-                            None => try_to_image(&pm, lut).map(|image| (image, false)),
-                        })
+                        if let Some(pm) = pm {
+                            match whole {
+                                Some(image) => Some((image, true)),
+                                None => try_to_image(&pm, lut).map(|image| (image, false)),
+                            }
+                        } else if tiled_viewport {
+                            render_page_cancellable(&doc, page, &opts, &gives_up)
+                                .and_then(|pm| try_to_image(&pm, lut))
+                                .map(|image| (image, false))
+                        } else {
+                            None
+                        }
                     }
                     None => render_page_cancellable(&doc, page, &opts, &gives_up)
                         .and_then(|pm| try_to_image(&pm, lut.as_deref()))
@@ -2161,7 +2203,7 @@ impl Raster {
                 arrived: Vec::new(),
                 size: (w, h),
                 filter,
-                fine: fine_pass,
+                fine: fine_pass || tiled_viewport,
             });
             return self.shown_meanwhile(view, screen);
         }
@@ -2173,6 +2215,11 @@ impl Raster {
         self.take_picture(ctx, image, filter, key, page_rect, None);
         self.shown_fine = fine_pass;
         self.texture.as_ref().map(|t| (t.id(), screen))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn waiting_for_cold_tiles(&self) -> bool {
+        self.tiled_viewport && self.texture.is_none()
     }
 
     /// The whole page drawn small, for the parts of the canvas the page's
@@ -2216,6 +2263,9 @@ impl Raster {
         complex_effects: bool,
         proof: bool,
     ) -> Option<(TextureId, Rect)> {
+        if self.waiting_for_cold_tiles() {
+            return None;
+        }
         // The one on its thread: taken when ready.
         if let Some(job) = &self.backdrop_job {
             match job.rx.try_recv() {
@@ -2950,6 +3000,50 @@ impl Key {
 mod tests {
 
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opening_a_large_page_queues_the_exact_visible_surface() {
+        use tracedraw_core::geometry::{Rect as PageRect, Size};
+        use tracedraw_core::{Shape, ShapeKind};
+
+        static TURNS: Turns = Turns::new();
+        let mut doc = Document::new("cold viewport", Size::new(100.0, 80.0));
+        let page = doc.pages[0].id;
+        let layer = doc.pages[0].layers[0].id;
+        let shapes = &mut doc.layer_mut(layer).expect("layer").shapes;
+        shapes.extend((1..=4096).map(|id| {
+            Shape::new(ShapeId(id), ShapeKind::Rect {
+                rect: PageRect::new(0.0, 0.0, 1.0, 1.0),
+                radius: 0.0,
+                corners: None,
+            })
+        }));
+        let doc = std::sync::Arc::new(doc);
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.25);
+        let view = View { zoom: 1.0, origin: egui::pos2(0.0, 240.0) };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let mut raster = Raster {
+            snapshot: Some(doc.clone()),
+            margin: 80,
+            turns: Some(&TURNS),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            raster.texture(ui.ctx(), &doc, page, &view, rect, None, 1, false, false,
+                true, false, None, None);
+            assert!(raster.waiting_for_cold_tiles());
+            assert!(raster.backdrop(ui.ctx(), &doc, page, PageRect::new(0.0, 0.0, 100.0, 80.0),
+                &view, rect, 1, false, false, true, false).is_none());
+        });
+        output.textures_delta.clear();
+        assert_eq!(raster.backdrops, 0);
+        let job = raster.job.as_ref().expect("visible tile worker");
+        assert_eq!(job.size, (400, 300));
+        assert!(job.bands.is_some());
+        assert!(job.fine);
+    }
 
     #[test]
     fn the_zoom_budget_waits_to_expand_and_gives_space_back_at_once() {
