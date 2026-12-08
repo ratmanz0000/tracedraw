@@ -108,6 +108,11 @@ pub struct FontSystem {
 pub fn install() {
     tracedraw_core::document::text_outline::set(|req| fonts().outline_cached(req).as_ref().clone());
     tracedraw_core::document::text_outline::set_bounds(|req| fonts().bounds_cached(req));
+    tracedraw_core::document::text_outline::set_prepared(
+        |req, tab_step| FontSystem::key_of(req, true, tab_step),
+        |req, key| fonts().cached_keyed(req, key).0.as_ref().clone(),
+        |req, key| fonts().measured_keyed(req, key).0,
+    );
     tracedraw_core::document::text_outline::set_glyphs(|req| fonts().glyph_layout(req));
     tracedraw_core::document::text_outline::set_glyph_indices(|req| {
         fonts().resolve_glyph_indices(req)
@@ -4362,13 +4367,13 @@ impl FontSystem {
     /// hashers (#4943: every lookup built that text, with a string for
     /// each span, on every frame).
     fn cache_key(req: &TextRequest) -> TextKey {
-        Self::key_of(req, true)
+        Self::key_of(req, true, tracedraw_core::default_tab_step().to_bits())
     }
 
     /// [`FontSystem::cache_key`]; with `paint` false the spans' "only laid
     /// out" mark is left out, as it changes what is drawn, not where the
     /// letters go (#4953).
-    fn key_of(req: &TextRequest, paint: bool) -> TextKey {
+    fn key_of(req: &TextRequest, paint: bool, tab_step: u64) -> TextKey {
         use std::fmt::Write as _;
         let mut w = KeyWriter::new();
         let _ = write!(
@@ -4378,7 +4383,7 @@ impl FontSystem {
             req.align,
             req.para,
             // The default tab spacing (Options) moves text after tabs.
-            tracedraw_core::default_tab_step().to_bits(),
+            tab_step,
         );
         if let Some(p) = req.on_path {
             // The whole path, not just its size: two ellipses have the
@@ -4513,7 +4518,10 @@ impl FontSystem {
     /// pass measuring every text of a page let go the outlines the next
     /// render needed).
     fn measured(&self, req: &TextRequest) -> Measure {
-        let key = Self::cache_key(req);
+        self.measured_keyed(req, Self::cache_key(req))
+    }
+
+    fn measured_keyed(&self, req: &TextRequest, key: TextKey) -> Measure {
         let shard = self.shard(key);
         if let Ok(c) = shard.read() {
             if let Some((_, b, o)) = c.outlines.get(&key) {
@@ -4543,7 +4551,10 @@ impl FontSystem {
     /// Cached outline and its box; shaping is expensive and the same text
     /// is asked for every frame. Hits only read their shard (#4943).
     fn cached(&self, req: &TextRequest) -> CachedOutline {
-        let key = Self::cache_key(req);
+        self.cached_keyed(req, Self::cache_key(req))
+    }
+
+    fn cached_keyed(&self, req: &TextRequest, key: TextKey) -> CachedOutline {
         let shard = self.shard(key);
         if let Ok(c) = shard.read() {
             if let Some(hit) = c.outlines.get(&key) {
@@ -5901,6 +5912,7 @@ impl FontSystem {
                 on_path: None,
             },
             false,
+            tracedraw_core::default_tab_step().to_bits(),
         );
         let mut w = KeyWriter::new();
         let _ = write!(w, "{}|{}|{all:x}", self.generation(), size_scale.to_bits());
@@ -11905,6 +11917,38 @@ mod tests {
         assert_eq!(f.shaped.lock().expect("shaped").map.len(), 1);
         assert_eq!(a.bounds, b.bounds);
         assert_eq!(a.fitted_chars, b.fitted_chars);
+    }
+
+    #[test]
+    fn prepared_outline_keys_match_exact_lookups_and_keep_paint_parts_distinct() {
+        let fonts = system_with(&[SELAWIK]);
+        let family = fonts.families().first().cloned().expect("family");
+        let para = ParagraphStyle::default();
+        let mut spans = [
+            TextSpan::new("One\t", &family, 10.0),
+            TextSpan::new("two", &family, 10.0),
+        ];
+        spans[1].italic = true;
+        let mut paint_part = spans.clone();
+        paint_part[0].layout_only = true;
+        let first = TextRequest {
+            spans: &spans,
+            frame: Some(Size::new(80.0, 30.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        let second = TextRequest { spans: &paint_part, ..first };
+        let tab_step = tracedraw_core::default_tab_step().to_bits();
+        let first_key = FontSystem::key_of(&first, true, tab_step);
+        let second_key = FontSystem::key_of(&second, true, tab_step);
+        assert_ne!(first_key, second_key);
+        let different_tab_step = (f64::from_bits(tab_step) + 1.0).to_bits();
+        assert_ne!(first_key, FontSystem::key_of(&first, true, different_tab_step));
+        for (req, key) in [(first, first_key), (second, second_key)] {
+            assert_eq!(fonts.measured_keyed(&req, key), fonts.measured(&req));
+            assert!(Arc::ptr_eq(&fonts.cached_keyed(&req, key).0, &fonts.outline_cached(&req)));
+        }
     }
 
     /// #4944: measuring texts for their bounds never pushes a drawn

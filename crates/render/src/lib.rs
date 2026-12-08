@@ -124,6 +124,11 @@ pub struct Preview {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct PageBounds {
     boxes: std::collections::HashMap<ShapeId, Rect>,
+    /// Lazily prepared for text in layers borrowed from the immutable page.
+    text_keys: std::collections::HashMap<
+        usize,
+        std::sync::OnceLock<Option<tracedraw_core::document::text_outline::PreparedKey>>,
+    >,
     /// Where each group (and clip frame) can paint, page mm: the union of
     /// what its objects' outlines reach. Groups holding an object whose
     /// reach is not its box (effects, shadows, bitmap effects, symbols)
@@ -139,6 +144,12 @@ struct PageBounds {
 impl PageBounds {
     fn get(&self, id: &ShapeId) -> Option<&Rect> {
         self.boxes.get(id)
+    }
+
+    fn text_key(&self, shape: &Shape) -> Option<tracedraw_core::document::text_outline::PreparedKey> {
+        use tracedraw_core::document::text_outline::{TextRequest, prepare_key};
+        let slot = self.text_keys.get(&std::ptr::from_ref(shape).addr())?;
+        *slot.get_or_init(|| TextRequest::from_kind(&shape.kind).and_then(|req| prepare_key(&req)))
     }
 }
 
@@ -245,9 +256,11 @@ fn effects_stay_inside(s: &Shape) -> bool {
 fn page_bounds_in(layers: &[PaintLayer<'_>], symbols: &[tracedraw_core::Symbol]) -> PageBounds {
     let mut map = PageBounds::default();
     for layer in layers {
+        // A temporary layer with resolved fields may be recreated next view.
+        let borrowed = matches!(layer, std::borrow::Cow::Borrowed(_));
         let mut top = Vec::with_capacity(layer.shapes.len());
         for s in &layer.shapes {
-            top.push(match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+            top.push(match bounds_walk(s, Affine::IDENTITY, &mut map, symbols, borrowed) {
                 Reach::Inside(r) => Some(r),
                 // Hidden: [`Renderer::out_of_sight`] says so at once.
                 Reach::Nothing | Reach::Anywhere => None,
@@ -275,10 +288,11 @@ fn cache_shape_box(s: &Shape, parent: Affine, map: &mut PageBounds) -> Option<Re
     // holds them without being laid out: preparing a page laid out every
     // frame on it, off the view or not (#4952). Those drawn are laid
     // out when they are drawn.
-    let own = match (s.picture(), s.text_frame_envelope()) {
-        (_, Some(e)) => s.transform.transform_rect_bbox(e),
-        (Some(p), None) => s.bounds().union(p.bounds()),
-        (None, None) => s.bounds(),
+    let own = if let Some(envelope) = s.text_frame_envelope() {
+        s.transform.transform_rect_bbox(envelope)
+    } else {
+        let own = map.text_key(s).map_or_else(|| s.bounds(), |key| s.bounds_with_text_key(key));
+        s.picture().map_or(own, |picture| own.union(picture.bounds()))
     };
     let b = if parent == Affine::IDENTITY {
         own
@@ -292,22 +306,37 @@ fn cache_shape_box(s: &Shape, parent: Affine, map: &mut PageBounds) -> Option<Re
 /// Where `s` (inside `parent`) can paint, recording the boxes and reaches
 /// the renderer needs in `map`: the walk of [`page_bounds_in`].
 #[cfg(not(target_arch = "wasm32"))]
-fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[tracedraw_core::Symbol]) -> Reach {
+fn bounds_walk(
+    s: &Shape,
+    parent: Affine,
+    map: &mut PageBounds,
+    symbols: &[tracedraw_core::Symbol],
+    borrowed: bool,
+) -> Reach {
+    // Only retain lookup keys. The text engine still budgets the outlines.
+    const TEXT_KEYS_KEPT: usize = 128 * 1024;
+    if borrowed
+        && s.visible
+        && matches!(s.kind, ShapeKind::Text { .. })
+        && map.text_keys.len() < TEXT_KEYS_KEPT
+    {
+        map.text_keys.entry(std::ptr::from_ref(s).addr()).or_default();
+    }
     let b = cache_shape_box(s, parent, map);
     let t = parent * s.transform;
     let inner = match &s.kind {
         ShapeKind::Group { children } => {
             let mut r = Reach::Nothing;
             for c in children {
-                r = r.union(bounds_walk(c, t, map, symbols));
+                r = r.union(bounds_walk(c, t, map, symbols, borrowed));
             }
             Some(r)
         }
         ShapeKind::ClipFrame { frame, contents } => {
             // Nothing shows past the frame.
-            let r = bounds_walk(frame, t, map, symbols);
+            let r = bounds_walk(frame, t, map, symbols, borrowed);
             for c in contents {
-                bounds_walk(c, t, map, symbols);
+                bounds_walk(c, t, map, symbols, borrowed);
             }
             Some(r)
         }
@@ -698,7 +727,7 @@ pub fn redraw_region(before: &Document, after: &Document, page: PageId) -> Optio
     let mut region: Option<Rect> = None;
     for (was, now) in changed {
         for (s, symbols) in [(was, &before.symbols), (now, &after.symbols)] {
-            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols, false) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
@@ -737,7 +766,7 @@ pub fn moved_reach(doc: &Document, ids: &[ShapeId], from: Affine, to: Affine) ->
         let shape = doc.find_shape(*id)?;
         let parent = doc.parent_transform(*id)?;
         for t in [from, to] {
-            match bounds_walk(shape, t * parent, &mut map, &doc.symbols) {
+            match bounds_walk(shape, t * parent, &mut map, &doc.symbols, false) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
@@ -3028,7 +3057,7 @@ impl Renderer<'_> {
                 return;
             }
         }
-        let local = render_local_outline(shape);
+        let local = render_local_outline(shape, self.bounds);
         if local.elements().is_empty() {
             return;
         }
@@ -8166,9 +8195,16 @@ const MAX_REACH: f64 = (1u32 << 20) as f64;
 
 /// Only shapes without an already stored path need to make a local outline.
 /// Keep the page-space and screen-space transforms separate for rounding.
-fn render_local_outline(shape: &Shape) -> std::borrow::Cow<'_, BezPath> {
+fn render_local_outline<'a>(
+    shape: &'a Shape,
+    bounds: Option<&PageBounds>,
+) -> std::borrow::Cow<'a, BezPath> {
     match &shape.kind {
         ShapeKind::Path { path, .. } => std::borrow::Cow::Borrowed(path),
+        ShapeKind::Text { .. } => {
+            let key = bounds.and_then(|boxes| boxes.text_key(shape));
+            std::borrow::Cow::Owned(shape.local_path_with_text_key(key))
+        }
         _ => std::borrow::Cow::Owned(shape.local_path()),
     }
 }
@@ -8183,10 +8219,38 @@ fn render_borrows_the_geometry_of_a_stored_path() {
     let ShapeKind::Path { path, .. } = &shape.kind else {
         unreachable!();
     };
-    let outline = render_local_outline(&shape);
+    let outline = render_local_outline(&shape, None);
     assert!(std::ptr::eq(outline.as_ref(), path));
     let t = Affine::translate((3.25, -5.5)) * Affine::rotate(0.37);
     assert_eq!(t * outline.as_ref(), t * shape.local_path());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn outline_key_slots_belong_to_borrowed_text_and_start_empty_for_envelopes() {
+    let mut doc = Document::new("text", tracedraw_core::geometry::Size::new(100.0, 100.0));
+    let page = doc.pages[0].id;
+    doc.pages[0].layers[0].shapes.push(Shape::new(
+        ShapeId(1),
+        ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new("text", "sans-serif", 10.0)],
+            origin: Point::new(5.0, 5.0),
+            frame: Some(tracedraw_core::geometry::Size::new(80.0, 30.0)),
+            align: tracedraw_core::TextAlign::Left,
+            para: tracedraw_core::ParagraphStyle::default(),
+            on_path: None,
+        },
+    ));
+    let layers = doc.layers_drawn_for_page(page).expect("layers");
+    let shape = &layers[0].shapes[0];
+    let address = std::ptr::from_ref(shape).addr();
+    let boxes = page_bounds_in(&layers, &doc.symbols);
+    assert!(shape.text_frame_envelope().is_some());
+    assert!(boxes.text_keys.get(&address).expect("borrowed text slot").get().is_none());
+    let copy = shape.clone();
+    assert!(boxes.text_key(&copy).is_none());
+    let owned = std::borrow::Cow::Owned(layers[0].as_ref().clone());
+    assert!(page_bounds_in(&[owned], &doc.symbols).text_keys.is_empty());
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -8205,7 +8269,7 @@ fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
     let mut outer = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![inner] });
     outer.transform = Affine::translate((14.0, 17.0));
     let mut boxes = PageBounds::default();
-    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[]) else {
+    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[], false) else {
         panic!("plain group has finite paint reach");
     };
     assert_eq!(boxes.reach.get(&ShapeId(2)), Some(&reach));
@@ -8220,7 +8284,10 @@ fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
 
     outer.shadow = Some(tracedraw_core::Shadow::default());
     let mut with_shadow = PageBounds::default();
-    assert!(matches!(bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[]), Reach::Anywhere));
+    assert!(matches!(
+        bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[], false),
+        Reach::Anywhere
+    ));
     assert_eq!(with_shadow.get(&ShapeId(3)), Some(&outer.bounds()));
 }
 
@@ -15777,7 +15844,7 @@ mod culling_tests {
         );
         let mut map = PageBounds::default();
         assert!(matches!(
-            bounds_walk(&group, Affine::IDENTITY, &mut map, &[]),
+            bounds_walk(&group, Affine::IDENTITY, &mut map, &[], false),
             Reach::Inside(_)
         ));
         // Through the page render: the far one leaves no pixel, the near

@@ -25,6 +25,52 @@ pub mod text_outline {
         pub on_path: Option<&'a TextOnPath>,
     }
 
+    impl<'a> TextRequest<'a> {
+        pub fn from_kind(kind: &'a super::ShapeKind) -> Option<Self> {
+            let super::ShapeKind::Text { spans, frame, align, para, on_path, .. } = kind else {
+                return None;
+            };
+            Some(Self { spans, frame: *frame, align: *align, para, on_path: on_path.as_ref() })
+        }
+    }
+
+    /// An outline lookup key for the same immutable text request.
+    #[derive(Clone, Copy)]
+    pub struct PreparedKey {
+        key: u128,
+        tab_step: u64,
+    }
+
+    type Keyer = fn(&TextRequest, u64) -> u128;
+    type PreparedOutliner = fn(&TextRequest, u128) -> BezPath;
+    type PreparedBounder = fn(&TextRequest, u128) -> Option<crate::geometry::Rect>;
+
+    struct PreparedLookups {
+        key: Keyer,
+        outline: PreparedOutliner,
+        bounds: PreparedBounder,
+    }
+
+    static PREPARED: OnceLock<PreparedLookups> = OnceLock::new();
+
+    pub fn set_prepared(key: Keyer, outline: PreparedOutliner, bounds: PreparedBounder) {
+        let _ = PREPARED.set(PreparedLookups { key, outline, bounds });
+    }
+
+    pub fn prepare_key(req: &TextRequest) -> Option<PreparedKey> {
+        let lookups = PREPARED.get()?;
+        let tab_step = super::default_tab_step().to_bits();
+        Some(PreparedKey { key: (lookups.key)(req, tab_step), tab_step })
+    }
+
+    fn prepared_lookup(key: Option<PreparedKey>) -> Option<(&'static PreparedLookups, u128)> {
+        let key = key?;
+        if key.tab_step != super::default_tab_step().to_bits() {
+            return None;
+        }
+        Some((PREPARED.get()?, key.key))
+    }
+
     type Outliner = fn(&TextRequest) -> BezPath;
     static OUTLINER: OnceLock<Outliner> = OnceLock::new();
 
@@ -34,6 +80,13 @@ pub mod text_outline {
 
     pub fn outline(req: &TextRequest) -> Option<BezPath> {
         OUTLINER.get().map(|f| f(req))
+    }
+
+    pub fn outline_with_key(req: &TextRequest, key: Option<PreparedKey>) -> Option<BezPath> {
+        if let Some((lookups, key)) = prepared_lookup(key) {
+            return Some((lookups.outline)(req, key));
+        }
+        outline(req)
     }
 
     type Bounder = fn(&TextRequest) -> Option<crate::geometry::Rect>;
@@ -57,6 +110,16 @@ pub mod text_outline {
     /// asked for its outline a second time (#4952).
     pub fn measured_bounds(req: &TextRequest) -> Option<Option<crate::geometry::Rect>> {
         BOUNDER.get().map(|f| f(req))
+    }
+
+    pub(super) fn bounds_with_key(
+        req: &TextRequest,
+        key: Option<PreparedKey>,
+    ) -> Option<crate::geometry::Rect> {
+        if let Some((lookups, key)) = prepared_lookup(key) {
+            return (lookups.bounds)(req, key);
+        }
+        bounds(req)
     }
 
     /// One laid-out line: the characters it holds (indexes in the
@@ -5343,6 +5406,11 @@ impl Shape {
     /// Outline of the shape in local coordinates. Text and groups return an
     /// approximation (bounds box) until the type engine exists.
     pub fn local_path(&self) -> BezPath {
+        self.local_path_with_text_key(None)
+    }
+
+    /// Use an outline key prepared for this same immutable text object.
+    pub fn local_path_with_text_key(&self, key: Option<text_outline::PreparedKey>) -> BezPath {
         match &self.kind {
             ShapeKind::Rect {
                 rect,
@@ -5386,7 +5454,7 @@ impl Shape {
                     para,
                     on_path: on_path.as_ref(),
                 };
-                if let Some(p) = text_outline::outline(&req) {
+                if let Some(p) = text_outline::outline_with_key(&req, key) {
                     if on_path.is_some() {
                         return Affine::translate(origin.to_vec2()) * p;
                     }
@@ -6021,7 +6089,7 @@ impl Shape {
     /// for other objects. Asking for the outline itself copies all of its
     /// points, which in a drawing of long, large text took most of every
     /// frame: the box is asked for many times a frame (#802).
-    fn text_bounds(&self) -> Option<Rect> {
+    fn text_bounds(&self, key: Option<text_outline::PreparedKey>) -> Option<Rect> {
         let ShapeKind::Text {
             spans,
             origin,
@@ -6051,7 +6119,7 @@ impl Shape {
         if b.abs() > 1e-12 * scale || c.abs() > 1e-12 * scale {
             return None;
         }
-        let r = text_outline::bounds(&req)?;
+        let r = text_outline::bounds_with_key(&req, key)?;
         let (p, q) = (m * Point::new(r.x0, r.y0), m * Point::new(r.x1, r.y1));
         let out = Rect::from_points(p, q);
         (out.x0.is_finite() && out.y0.is_finite() && out.x1.is_finite() && out.y1.is_finite())
@@ -6060,6 +6128,15 @@ impl Shape {
 
     pub fn bounds(&self) -> Rect {
         self.bounds_under(Affine::IDENTITY)
+    }
+
+    /// The ordinary bounds of the text that supplied this immutable key.
+    pub fn bounds_with_text_key(&self, key: text_outline::PreparedKey) -> Rect {
+        if matches!(self.kind, ShapeKind::Text { .. }) {
+            self.own_bounds(Some(key))
+        } else {
+            self.bounds()
+        }
     }
 
     /// A box, in the shape's own coordinates, that paragraph text cannot
@@ -6224,7 +6301,7 @@ impl Shape {
                     .reduce(|a, b| a.union(b))
                     .unwrap_or_else(|| (outer * self.page_path()).bounding_box())
             }
-            _ if outer == Affine::IDENTITY => self.own_bounds(),
+            _ if outer == Affine::IDENTITY => self.own_bounds(None),
             // A curve's box from its own segments, each placed as it is
             // measured: the whole curve was copied (and copied again with
             // its transformation) for every box asked for, a cost on long
@@ -6233,13 +6310,13 @@ impl Shape {
             _ => {
                 let mut c = self.clone();
                 c.transform = outer * c.transform;
-                c.own_bounds()
+                c.own_bounds(None)
             }
         }
     }
 
     /// [`Shape::bounds`] of an object that is not a group.
-    fn own_bounds(&self) -> Rect {
+    fn own_bounds(&self, key: Option<text_outline::PreparedKey>) -> Rect {
         match &self.kind {
             ShapeKind::Text {
                 origin,
@@ -6254,10 +6331,10 @@ impl Shape {
                     origin.y + f.height.max(0.0),
                 );
                 let fb = (self.transform * frame.to_path(0.01)).bounding_box();
-                if let Some(tb) = self.text_bounds() {
+                if let Some(tb) = self.text_bounds(key) {
                     return tb.union(fb);
                 }
-                let path = self.page_path();
+                let path = self.transform * self.local_path_with_text_key(key);
                 if path.elements().is_empty() {
                     fb
                 } else {
@@ -6265,8 +6342,8 @@ impl Shape {
                 }
             }
             ShapeKind::Text { .. } => self
-                .text_bounds()
-                .unwrap_or_else(|| self.page_path().bounding_box()),
+                .text_bounds(key)
+                .unwrap_or_else(|| (self.transform * self.local_path_with_text_key(key)).bounding_box()),
             ShapeKind::Path { path, .. } => path_bounds_under(path, self.transform),
             // A rectangle, a whole ellipse, a bitmap, a table or a
             // symbol's box is known without an outline; a move, scale or
