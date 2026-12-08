@@ -124,6 +124,8 @@ pub struct Preview {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct PageBounds {
     boxes: std::collections::HashMap<ShapeId, Rect>,
+    /// Local contour paths of the borrowed shapes in these bounds.
+    contours: Option<std::sync::Arc<tracedraw_core::live::ContourCache>>,
     /// Where each group (and clip frame) can paint, page mm: the union of
     /// what its objects' outlines reach. Groups holding an object whose
     /// reach is not its box (effects, shadows, bitmap effects, symbols)
@@ -245,9 +247,11 @@ fn effects_stay_inside(s: &Shape) -> bool {
 fn page_bounds_in(layers: &[PaintLayer<'_>], symbols: &[tracedraw_core::Symbol]) -> PageBounds {
     let mut map = PageBounds::default();
     for layer in layers {
+        // Owned layers with resolved fields are rebuilt for the next view.
+        let borrowed = layer.visible && matches!(layer, std::borrow::Cow::Borrowed(_));
         let mut top = Vec::with_capacity(layer.shapes.len());
         for s in &layer.shapes {
-            top.push(match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+            top.push(match bounds_walk(s, Affine::IDENTITY, &mut map, symbols, borrowed) {
                 Reach::Inside(r) => Some(r),
                 // Hidden: [`Renderer::out_of_sight`] says so at once.
                 Reach::Nothing | Reach::Anywhere => None,
@@ -292,22 +296,32 @@ fn cache_shape_box(s: &Shape, parent: Affine, map: &mut PageBounds) -> Option<Re
 /// Where `s` (inside `parent`) can paint, recording the boxes and reaches
 /// the renderer needs in `map`: the walk of [`page_bounds_in`].
 #[cfg(not(target_arch = "wasm32"))]
-fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[tracedraw_core::Symbol]) -> Reach {
+fn bounds_walk(
+    s: &Shape,
+    parent: Affine,
+    map: &mut PageBounds,
+    symbols: &[tracedraw_core::Symbol],
+    borrowed: bool,
+) -> Reach {
+    let borrowed = borrowed && s.visible;
+    if borrowed {
+        tracedraw_core::live::ContourCache::register(&mut map.contours, s);
+    }
     let b = cache_shape_box(s, parent, map);
     let t = parent * s.transform;
     let inner = match &s.kind {
         ShapeKind::Group { children } => {
             let mut r = Reach::Nothing;
             for c in children {
-                r = r.union(bounds_walk(c, t, map, symbols));
+                r = r.union(bounds_walk(c, t, map, symbols, borrowed));
             }
             Some(r)
         }
         ShapeKind::ClipFrame { frame, contents } => {
             // Nothing shows past the frame.
-            let r = bounds_walk(frame, t, map, symbols);
+            let r = bounds_walk(frame, t, map, symbols, borrowed);
             for c in contents {
-                bounds_walk(c, t, map, symbols);
+                bounds_walk(c, t, map, symbols, borrowed);
             }
             Some(r)
         }
@@ -698,7 +712,7 @@ pub fn redraw_region(before: &Document, after: &Document, page: PageId) -> Optio
     let mut region: Option<Rect> = None;
     for (was, now) in changed {
         for (s, symbols) in [(was, &before.symbols), (now, &after.symbols)] {
-            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols, false) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
@@ -737,7 +751,7 @@ pub fn moved_reach(doc: &Document, ids: &[ShapeId], from: Affine, to: Affine) ->
         let shape = doc.find_shape(*id)?;
         let parent = doc.parent_transform(*id)?;
         for t in [from, to] {
-            match bounds_walk(shape, t * parent, &mut map, &doc.symbols) {
+            match bounds_walk(shape, t * parent, &mut map, &doc.symbols, false) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
@@ -845,6 +859,71 @@ fn prepared_zoom_matches_uncached_zoom_and_rejects_other_snapshots() {
         let cached = render_page_progressive_prepared(&doc, page, &opts, &cancel, 100, &|_, _| {}, Some(&prepared)).expect("cached");
         let fresh = render_page_progressive(&doc, page, &opts, &cancel, 100, &|_, _| {}).expect("fresh");
         assert_eq!(cached.data(), fresh.data());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn prepared_contour_paths_match_fresh_bands_with_shadow() {
+    let mut doc = Document::new("contours", tracedraw_core::geometry::Size::new(100.0, 100.0));
+    let page = doc.pages[0].id;
+    let layer = doc.pages[0].layers[0].id;
+    let mut shape = Shape::new(
+        ShapeId(100),
+        ShapeKind::Rect {
+            rect: Rect::new(15.0, 20.0, 75.0, 80.0),
+            radius: 5.0,
+            corners: None,
+        },
+    );
+    shape.fill = Fill::Solid(Color::BLACK);
+    shape.shadow = Some(tracedraw_core::Shadow {
+        offset: tracedraw_core::geometry::Vec2::new(3.0, -4.0),
+        opacity: 0.8,
+        blur: 2.0,
+        ..Default::default()
+    });
+    shape.effects.push(tracedraw_core::live::Effect::Contour {
+        steps: 2,
+        offset: 0.6,
+        outside: true,
+        to_center: false,
+        both: true,
+        fill_to: Color::WHITE,
+        outline_to: None,
+        fill_end_to: None,
+        color_blend: 0,
+        corners: None,
+        accel_objects: 0.0,
+        accel_colors: 0.0,
+    });
+    doc.layer_mut(layer).unwrap().shapes.push(shape);
+    let layers = doc.layers_drawn_for_page(page).unwrap();
+    let cached = page_bounds_in(&layers, &doc.symbols);
+    assert!(cached.contours.is_some());
+    let mut uncached = page_bounds_in(&layers, &doc.symbols);
+    uncached.contours = None;
+    for (zoom, band_top) in [(4.0, 80.0), (4.0, 138.0), (6.0, 132.0), (6.0, 232.0)] {
+        let opts = RenderOptions {
+            width: 480,
+            height: 192,
+            view: ViewTransform {
+                zoom,
+                origin_x: 0.0,
+                origin_y: zoom * 100.0 - band_top,
+                stretch_y: 1.0,
+            },
+            complex_effects: true,
+            paper: false,
+            ..Default::default()
+        };
+        let paint = |bounds: &PageBounds| {
+            render_page_whole_layers(&doc, page, &opts, None, Some(bounds), Some(&layers))
+                .expect("band rendered")
+        };
+        let fresh = paint(&uncached);
+        assert!(fresh.data().chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert_eq!(paint(&cached).data(), fresh.data());
     }
 }
 
@@ -1796,6 +1875,10 @@ fn render_page_whole_layers(
     bounds: Option<&PageBounds>,
     layers: Option<&[PaintLayer<'_>]>,
 ) -> Option<Pixmap> {
+    // The shape and the bounds and silhouette of its shadow use the same paths.
+    let _contours = bounds
+        .and_then(|bounds| bounds.contours.as_ref())
+        .map(|cache| cache.enter());
     let mut pixmap = render_memory::pixmap(opts.width.max(1), opts.height.max(1))?;
     let page = doc.page(page).ok()?;
     let screen = opts.view.affine();
@@ -8205,7 +8288,7 @@ fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
     let mut outer = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![inner] });
     outer.transform = Affine::translate((14.0, 17.0));
     let mut boxes = PageBounds::default();
-    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[]) else {
+    let Reach::Inside(reach) = bounds_walk(&outer, Affine::IDENTITY, &mut boxes, &[], false) else {
         panic!("plain group has finite paint reach");
     };
     assert_eq!(boxes.reach.get(&ShapeId(2)), Some(&reach));
@@ -8220,7 +8303,7 @@ fn nested_plain_groups_keep_paint_reach_without_remeasuring_geometry() {
 
     outer.shadow = Some(tracedraw_core::Shadow::default());
     let mut with_shadow = PageBounds::default();
-    assert!(matches!(bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[]), Reach::Anywhere));
+    assert!(matches!(bounds_walk(&outer, Affine::IDENTITY, &mut with_shadow, &[], false), Reach::Anywhere));
     assert_eq!(with_shadow.get(&ShapeId(3)), Some(&outer.bounds()));
 }
 
@@ -15777,7 +15860,7 @@ mod culling_tests {
         );
         let mut map = PageBounds::default();
         assert!(matches!(
-            bounds_walk(&group, Affine::IDENTITY, &mut map, &[]),
+            bounds_walk(&group, Affine::IDENTITY, &mut map, &[], false),
             Reach::Inside(_)
         ));
         // Through the page render: the far one leaves no pixel, the near

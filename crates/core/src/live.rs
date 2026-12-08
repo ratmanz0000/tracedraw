@@ -1971,6 +1971,9 @@ impl Evaluations {
 static EVALUATED: std::sync::LazyLock<std::sync::Mutex<Evaluations>> =
     std::sync::LazyLock::new(Default::default);
 
+mod contour_cache;
+pub use contour_cache::{ContourCache, ContourScope};
+
 /// [`evaluate`] with `symbols` resolving the symbol instances a group
 /// with a live fill holds: the instances' objects close the areas as the
 /// symbol draws them (#5162). A bare instance only knows a placeholder
@@ -1996,6 +1999,11 @@ pub fn evaluate_with(shape: &Shape, symbols: &[crate::document::Symbol]) -> Eval
 /// it to draw, to measure and to pick: the evaluations of the latest
 /// shapes are kept, so the same shape is worked out once (#897).
 pub fn evaluate(shape: &Shape) -> Evaluated {
+    if matches!(shape.effects.as_slice(), [Effect::Contour { .. }]) {
+        if let Some(ev) = contour_cache::evaluate(shape) {
+            return ev;
+        }
+    }
     // A warp of a group or clip frame bends every object inside it, each
     // path of each nested level: an envelope on a clip frame holding
     // layers of groups was worked out again for every band of every frame
@@ -2261,6 +2269,13 @@ thread_local! {
 }
 
 fn evaluate_now(shape: &Shape) -> Evaluated {
+    evaluate_now_with_contour(shape, None)
+}
+
+fn evaluate_now_with_contour(
+    shape: &Shape,
+    prepared_contour: Option<contour_cache::PreparedContour<'_>>,
+) -> Evaluated {
     #[cfg(test)]
     WORKED_OUT.with(|n| n.set(n.get() + 1));
     let mut main = shape.clone();
@@ -2322,9 +2337,15 @@ fn evaluate_now(shape: &Shape) -> Evaluated {
                 } else {
                     std::slice::from_ref(outside)
                 };
+                let rule = area_rule(shape);
                 for &out in sides {
-                    let shapes =
-                        contour(&main, area_rule(shape), &params(out, *to_center && !*both));
+                    let p = params(out, *to_center && !*both);
+                    let shapes = if let Some(prepared) = &prepared_contour {
+                        let paths = prepared.paths(out, || contour_paths(&main, rule, &p));
+                        contour_steps(&main, &p, paths.iter().cloned())
+                    } else {
+                        contour_steps(&main, &p, contour_paths(&main, rule, &p).into_iter())
+                    };
                     if out {
                         // Outermost first so the object stays on top.
                         below.extend(shapes.into_iter().rev());
@@ -3807,17 +3828,15 @@ fn opaque_or_page_path(shape: &Shape) -> BezPath {
     }
 }
 
-fn contour(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParams) -> Vec<Shape> {
+fn contour_paths(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParams) -> Vec<BezPath> {
     let to_page = shape.transform;
     let to_local = if to_page.determinant().abs() > 1e-12 {
         to_page.inverse()
     } else {
         return Vec::new();
     };
-    // A group: its objects' area as one, read even-odd as the union is,
-    // and the look of the first object in it (#3245).
+    // A group's objects supply one even-odd area (#3245).
     let group = matches!(shape.kind, ShapeKind::Group { .. });
-    let picture = matches!(shape.kind, ShapeKind::Bitmap { .. });
     let alpha = opaque_area(shape);
     let (base, rule) = if group {
         (to_page * group_area(shape), crate::shaping::FillRule::EvenOdd)
@@ -3826,13 +3845,6 @@ fn contour(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParams) -> 
     } else {
         (to_page * shape.local_path(), rule)
     };
-    let style = if group {
-        group_style(shape).unwrap_or(shape)
-    } else {
-        shape
-    };
-    let from_fill = style.fill.preview_color().unwrap_or(Color::WHITE);
-    let from_outline = style.stroke.as_ref().map(|s| s.color);
     let sign = if p.outside && !p.to_center { 1.0 } else { -1.0 };
     let offset = if p.offset.is_finite() {
         p.offset.abs().max(1e-3)
@@ -3889,9 +3901,25 @@ fn contour(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParams) -> 
             paths.push(to_local * q);
         }
     }
+    paths
+}
+
+fn contour_steps(
+    shape: &Shape,
+    p: &ContourParams,
+    paths: impl ExactSizeIterator<Item = BezPath>,
+) -> Vec<Shape> {
+    let group = matches!(shape.kind, ShapeKind::Group { .. });
+    let picture = matches!(shape.kind, ShapeKind::Bitmap { .. });
+    let style = if group {
+        group_style(shape).unwrap_or(shape)
+    } else {
+        shape
+    };
+    let from_fill = style.fill.preview_color().unwrap_or(Color::WHITE);
+    let from_outline = style.stroke.as_ref().map(|s| s.color);
     let n = paths.len().max(1) as f64;
     paths
-        .into_iter()
         .enumerate()
         .map(|(i, path)| {
             let t = accelerate((i + 1) as f64 / n, p.accel_colors);
