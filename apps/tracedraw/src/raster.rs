@@ -950,55 +950,56 @@ pub fn pixel_window(view: &View, rect: Rect, dpi: f64, ppp: f32) -> Option<Pixel
 }
 
 impl Raster {
-    /// One move of a fill (or an outline colour) dragged in a colour
-    /// picker: the selection's part of the page (`region`, page mm)
-    /// rendered anew into the picture shown, which the next moves render
-    /// into again. `None` when the render failed: the caller then
-    /// renders the whole page as usual.
+    /// Redraw local changes into the picture shown. When two disjoint
+    /// parts are needed, prepare both before publishing either to the texture.
     #[allow(clippy::too_many_arguments)]
     fn live_frame(
         &mut self,
         doc: &Document,
         page: PageId,
-        region: tracedraw_core::geometry::Rect,
+        regions: [Option<tracedraw_core::geometry::Rect>; 2],
         key: &Key,
         vt: ViewTransform,
         screen: Rect,
-        preview: Option<Preview>,
+        mut preview: Option<Preview>,
     ) -> Option<(TextureId, Rect)> {
         let (w, h) = key.size;
-        let Some((x0, y0, rw, rh, sub)) = sub_view(vt, w, h, region) else {
-            // The objects lie off the canvas: the picture shown already
-            // is the page as it stands.
+        let views = regions.map(|region| sub_view(vt, w, h, region?));
+        if views.iter().all(Option::is_none) {
             self.key = Some(key.clone());
             return Some((self.texture.as_ref()?.id(), screen));
-        };
-        let opts = RenderOptions {
-            width: rw,
-            height: rh,
-            view: sub,
-            preview,
-            wireframe: key.wireframe,
-            simulate_overprints: key.simulate_overprints,
-            complex_effects: key.complex_effects,
-            anti_alias: true,
-            draft: true,
-            focus: None,
-            paper: true,
-            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
-        };
+        }
         let lut = key.proof.then(|| {
             self.proof
                 .get_or_insert_with(|| std::sync::Arc::new(ProofLut::new()))
                 .clone()
         });
         let t = web_time::Instant::now();
-        let pixmap = render_page(doc, page, &opts)?;
-        let image = try_to_image(&pixmap, lut.as_deref())?;
+        let mut patches = [None, None];
+        for (patch, (x0, y0, rw, rh, sub)) in patches.iter_mut().zip(views.into_iter().flatten()) {
+            let opts = RenderOptions {
+                width: rw,
+                height: rh,
+                view: sub,
+                preview: preview.take(),
+                wireframe: key.wireframe,
+                simulate_overprints: key.simulate_overprints,
+                complex_effects: key.complex_effects,
+                anti_alias: true,
+                draft: true,
+                focus: None,
+                paper: true,
+                smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
+            };
+            let pixmap = render_page(doc, page, &opts)?;
+            *patch = Some(([x0 as usize, y0 as usize], try_to_image(&pixmap, lut.as_deref())?));
+        }
         self.last_seconds = t.elapsed().as_secs_f64();
         self.renders += 1;
         let texture = self.texture.as_mut()?;
-        texture.set_partial([x0 as usize, y0 as usize], image, TextureOptions::LINEAR);
+        for (at, image) in patches.into_iter().flatten() {
+            texture.set_partial(at, image, TextureOptions::LINEAR);
+        }
         self.key = Some(key.clone());
         self.shown_fine = false;
         self.settle = None;
@@ -1281,18 +1282,18 @@ impl Raster {
     /// picture shown is the whole page of the drawing before the move
     /// (or a frame of its drag: outside the part redrawn, that is the
     /// same picture), shown the same way as asked now, and only the moved objects
-    /// changed, each painting inside its box ([`tracedraw_render::redraw_region`]).
-    /// `None` otherwise, and for a part over a quarter of the picture
+    /// changed, each painting inside its box ([`tracedraw_render::redraw_regions`]).
+    /// `None` otherwise, and when the patches cover over a quarter of the picture
     /// (drawn on the window's thread, it would hold the window up): the
     /// page is then drawn whole as usual (#4556).
     #[cfg(not(target_arch = "wasm32"))]
-    fn moved_region(
+    fn moved_regions(
         &mut self,
         doc: &Document,
         key: &Key,
         no_window: bool,
         vt: ViewTransform,
-    ) -> Option<tracedraw_core::geometry::Rect> {
+    ) -> Option<[Option<tracedraw_core::geometry::Rect>; 2]> {
         let (from, to) = self.move_commit?;
         if key.revision != to {
             if key.revision != from {
@@ -1321,16 +1322,29 @@ impl Raster {
         if *r != from {
             return None;
         }
-        let region = tracedraw_render::redraw_region(before, doc, key.page)?;
         let grow = 2.0 / vt.zoom.max(1e-9);
-        let region = region.inflate(grow, grow);
+        let regions = tracedraw_render::redraw_regions(before, doc, key.page)?
+            .map(|region| region.map(|r| r.inflate(grow, grow)));
         let (w, h) = key.size;
-        if let Some((_, _, rw, rh, _)) = sub_view(vt, w, h, region) {
-            if u64::from(rw) * u64::from(rh) * 4 > u64::from(w) * u64::from(h) {
+        let budget = u64::from(w) * u64::from(h) / 4;
+        let patch_view = |region| sub_view(vt, w, h, region);
+        let area = |(_, _, rw, rh, _)| u64::from(rw) * u64::from(rh);
+        let merged = regions.into_iter().flatten().reduce(|a, b| a.union(b))?;
+        // Keep the usual single render while the enclosing box fits.
+        // Far-apart positions can fit as separate patches instead.
+        if patch_view(merged).map_or(0, area) <= budget {
+            return Some([Some(merged), None]);
+        }
+        let views = regions.map(|region| patch_view(region?));
+        if let [Some((x, y, a, b, _)), Some((u, v, c, d, _))] = views {
+            // Reject overlap after rounding to device pixels: each
+            // affected pixel should be uploaded only once.
+            if x < u + c && u < x + a && y < v + d && v < y + b {
                 return None;
             }
-        }
-        Some(region)
+        };
+        let touched = views.into_iter().flatten().map(area).fold(0, u64::saturating_add);
+        (touched <= budget).then_some(regions)
     }
 
     /// The part of the page (page mm, grown by two device pixels) a frame
@@ -1709,7 +1723,7 @@ impl Raster {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let px = sub_view(vt, w, h, region).map_or(0, |(_, _, rw, rh, _)| u64::from(rw) * u64::from(rh));
-            if let Some(out) = self.live_frame(doc, page, region, &key, vt, screen, Some(pv)) {
+            if let Some(out) = self.live_frame(doc, page, [Some(region), None], &key, vt, screen, Some(pv)) {
                 self.part_rate = (px > 0).then(|| self.last_seconds / px as f64);
                 return Some(out);
             }
@@ -1720,13 +1734,13 @@ impl Raster {
         // changed (#4556). A small object dropped on a large page had the
         // whole page drawn again.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(region) = self.moved_region(doc, &key, window.is_none(), vt) {
+        if let Some(regions) = self.moved_regions(doc, &key, window.is_none(), vt) {
             if let Some(job) = self.job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             // Kept pictures of other zooms show the drawing before it.
             self.levels.clear();
-            if let Some(out) = self.live_frame(doc, page, region, &key, vt, screen, None) {
+            if let Some(out) = self.live_frame(doc, page, regions, &key, vt, screen, None) {
                 return Some(out);
             }
         }
@@ -1751,7 +1765,7 @@ impl Raster {
             if let Some(job) = self.job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            if let Some(out) = self.live_frame(doc, page, region, &key, vt, screen, None) {
+            if let Some(out) = self.live_frame(doc, page, [Some(region), None], &key, vt, screen, None) {
                 return Some(out);
             }
         }
@@ -5251,7 +5265,7 @@ mod tests {
             threaded: true,
             ..Default::default()
         };
-        let mut pass = |raster: &mut Raster, doc: &std::sync::Arc<Document>, revision: u64| {
+        let pass = |raster: &mut Raster, doc: &std::sync::Arc<Document>, revision: u64| {
             raster.snapshot = Some(doc.clone());
             let mut out = None;
             let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5272,34 +5286,52 @@ mod tests {
                 );
             });
             raster.snapshot = None;
+            let updates = std::mem::take(&mut full.textures_delta.set);
             full.textures_delta.clear();
-            out
+            (out, updates)
         };
         let one = std::sync::Arc::new(doc.clone());
-        let (tex, at) = pass(&mut raster, &one, 1).expect("first picture");
-        pass(&mut raster, &one, 1).expect("the same picture");
+        let (tex, at) = pass(&mut raster, &one, 1).0.expect("first picture");
+        pass(&mut raster, &one, 1).0.expect("the same picture");
         let renders = raster.render_count();
         // The small square moved.
         let mut moved = doc.clone();
         moved.pages[0].layers[0].shapes[0].transform = Affine::translate((6.0, 3.0));
         let two = std::sync::Arc::new(moved.clone());
         raster.move_commit = Some((1, 2));
-        let shown = pass(&mut raster, &two, 2);
+        let (shown, _) = pass(&mut raster, &two, 2);
         assert_eq!(shown, Some((tex, at)), "the same picture, patched");
         assert_eq!(raster.render_count(), renders + 1, "one render of the part");
         assert!(raster.job.is_none(), "nothing on a thread");
         assert_eq!(raster.key.as_ref().map(|k| k.revision), Some(2));
         assert_eq!(raster.move_commit, None, "taken");
+        pass(&mut raster, &two, 2).0.expect("the picture before the next move");
+        // The small square moves far enough that its enclosing box
+        // exceeds the budget. Its endpoints still fit in two small parts.
+        let mut far = moved.clone();
+        far.pages[0].layers[0].shapes[0].transform = Affine::translate((75.0, 30.0));
+        let three = std::sync::Arc::new(far.clone());
+        raster.move_commit = Some((2, 3));
+        let (shown, updates) = pass(&mut raster, &three, 3);
+        assert_eq!(shown, Some((tex, at)));
+        let parts = updates.get(&tex).expect("the displayed picture was patched");
+        let uploaded = parts
+            .iter()
+            .map(|part| (part.pos, part.image.size()))
+            .collect::<Vec<_>>();
+        assert_eq!(uploaded, [(Some([58, 226]), [28, 28]), (Some([334, 118]), [28, 28])]);
+        assert!(raster.job.is_none());
+        assert_eq!(raster.key.as_ref().map(|k| k.revision), Some(3));
+
         // The large square moved: over a quarter of the picture, drawn
         // whole on a thread.
-        pass(&mut raster, &two, 2).expect("still shown");
-        let mut far = moved.clone();
+        pass(&mut raster, &three, 3).0.expect("still shown");
         far.pages[0].layers[0].shapes[1].transform = Affine::translate((-35.0, 5.0));
-        let three = std::sync::Arc::new(far);
-        raster.move_commit = Some((2, 3));
-        pass(&mut raster, &three, 3).expect("the last picture meanwhile");
+        let four = std::sync::Arc::new(far);
+        raster.move_commit = Some((3, 4));
+        pass(&mut raster, &four, 4).0.expect("the last picture meanwhile");
         assert!(raster.job.is_some(), "the whole page on its thread");
-        assert_ne!(raster.key.as_ref().map(|k| k.revision), Some(3));
+        assert_ne!(raster.key.as_ref().map(|k| k.revision), Some(4));
     }
 
     /// #4483: each frame of a live drag of a small object draws only the

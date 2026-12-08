@@ -690,22 +690,40 @@ pub fn render_page_progressive(
 /// shadow, a fill drawn on a coarser grid, a table of contents.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn redraw_region(before: &Document, after: &Document, page: PageId) -> Option<Rect> {
+    redraw_regions(before, after, page)?
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| a.union(b))
+}
+
+/// The paint reach of the changed objects in the two drawings, separately.
+/// Either side can be empty if those objects did not paint in that drawing.
+/// The same safety checks as [`redraw_region`] apply.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn redraw_regions(before: &Document, after: &Document, page: PageId) -> Option<[Option<Rect>; 2]> {
     let changed = after.drawn_changes_on_page(before, page)?;
     if !page_redraws_in_parts(before, page) || !page_redraws_in_parts(after, page) {
         return None;
     }
     let mut map = PageBounds::default();
-    let mut region: Option<Rect> = None;
+    let mut regions: [Option<Rect>; 2] = [None, None];
     for (was, now) in changed {
-        for (s, symbols) in [(was, &before.symbols), (now, &after.symbols)] {
+        for (region, (s, symbols)) in regions
+            .iter_mut()
+            .zip([(was, &before.symbols), (now, &after.symbols)])
+        {
             match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
                 Reach::Nothing => {}
-                Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
+                Reach::Inside(r) => *region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere => return None,
             }
         }
     }
-    region.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))
+    if regions.iter().any(Option::is_some) && regions.iter().flatten().all(|r| r.is_finite()) {
+        Some(regions)
+    } else {
+        None
+    }
 }
 
 /// Whether a part of `page` drawn alone, all objects in it in paint
@@ -15997,25 +16015,43 @@ mod band_tests {
             stretch_y: 1.0,
         };
         let (w, h) = (680u32, 410u32);
-        let mut picture = render_page(&doc, page, &opts(w, h, vt)).expect("before");
-        let want = render_page(&after, page, &opts(w, h, vt)).expect("after");
-        // The region on whole pixels, as the canvas cuts it.
-        let x0 = (vt.zoom * region.x0 + vt.origin_x).floor().max(0.0) as u32;
-        let x1 = ((vt.zoom * region.x1 + vt.origin_x).ceil() as u32).min(w);
-        let y0 = (vt.origin_y - vt.zoom * region.y1).floor().max(0.0) as u32;
-        let y1 = ((vt.origin_y - vt.zoom * region.y0).ceil() as u32).min(h);
-        let sub = ViewTransform {
-            origin_x: vt.origin_x - x0 as f64,
-            origin_y: vt.origin_y - y0 as f64,
-            ..vt
+        let patch_picture = |changed: &Document, regions: &[Rect]| {
+            let mut picture = render_page(&doc, page, &opts(w, h, vt)).expect("before");
+            for region in regions {
+                // The region on whole pixels, as the canvas cuts it.
+                let x0 = (vt.zoom * region.x0 + vt.origin_x).floor().max(0.0) as u32;
+                let x1 = ((vt.zoom * region.x1 + vt.origin_x).ceil() as u32).min(w);
+                let y0 = (vt.origin_y - vt.zoom * region.y1).floor().max(0.0) as u32;
+                let y1 = ((vt.origin_y - vt.zoom * region.y0).ceil() as u32).min(h);
+                let sub = ViewTransform {
+                    origin_x: vt.origin_x - x0 as f64,
+                    origin_y: vt.origin_y - y0 as f64,
+                    ..vt
+                };
+                let part = render_page(changed, page, &opts(x1 - x0, y1 - y0, sub)).expect("part");
+                let pw = (x1 - x0) as usize;
+                for y in 0..(y1 - y0) as usize {
+                    let row = (y + y0 as usize) * w as usize + x0 as usize;
+                    picture.pixels_mut()[row..row + pw]
+                        .copy_from_slice(&part.pixels()[y * pw..(y + 1) * pw]);
+                }
+            }
+            picture
         };
-        let part = render_page(&after, page, &opts(x1 - x0, y1 - y0, sub)).expect("part");
-        let pw = (x1 - x0) as usize;
-        for y in 0..(y1 - y0) as usize {
-            let row = (y + y0 as usize) * w as usize + x0 as usize;
-            picture.pixels_mut()[row..row + pw].copy_from_slice(&part.pixels()[y * pw..(y + 1) * pw]);
-        }
+        let want = render_page(&after, page, &opts(w, h, vt)).expect("after");
+        let picture = patch_picture(&after, &[region]);
         assert!(picture.data() == want.data(), "the patched picture is the page after the move");
+
+        let mut farther = after.clone();
+        farther.pages[0].layers[0].shapes[1].transform = Affine::translate((105.3, 47.9));
+        let [Some(old), Some(new)] = redraw_regions(&doc, &farther, page).expect("separate reach") else {
+            panic!("both positions paint");
+        };
+        assert!(old.x1 < new.x0);
+        let fringe = 2.0 / vt.zoom;
+        let picture = patch_picture(&farther, &[old.inflate(fringe, fringe), new.inflate(fringe, fringe)]);
+        let want = render_page(&farther, page, &opts(w, h, vt)).expect("after the diagonal move");
+        assert!(picture.data() == want.data(), "both split patches reproduce the full picture");
         assert!(doc.pages[0].layers[0].shapes != after.pages[0].layers[0].shapes);
         // A blurred shadow on the moved object reaches past its box.
         let mut blurred = after.clone();
