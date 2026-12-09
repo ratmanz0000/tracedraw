@@ -5176,37 +5176,35 @@ impl Renderer<'_> {
     /// fixed to the page (the same wherever the view is drawn in bands).
     fn dither_area(&mut self, sk: &SkPath, rule: FillRule) {
         let (w, h) = (self.pixmap.width(), self.pixmap.height());
-        let Some(mut mask) = tiny_skia::Mask::new(w, h) else {
+        let b = sk.bounds();
+        // Translating a curve to the mask's corner can change its edge coverage.
+        // Keep the mask at the original origin and trim only its right and bottom.
+        // Match tiny-skia's original clip for crossing paths and tiled targets.
+        const TILE_SIDE: u32 = 8191;
+        const PAD: u32 = 2;
+        let ([left, top], [mw, mh]) = if w <= TILE_SIDE && h <= TILE_SIDE
+            && b.left() >= 0.0 && b.top() >= 0.0
+            && b.right() <= w as f32 && b.bottom() <= h as f32
+        {
+            (
+                [
+                    (b.left().floor() as u32).saturating_sub(PAD),
+                    (b.top().floor() as u32).saturating_sub(PAD),
+                ],
+                [
+                    (b.right().ceil() as u32 + PAD).min(w),
+                    (b.bottom().ceil() as u32 + PAD).min(h),
+                ],
+            )
+        } else {
+            ([0, 0], [w, h])
+        };
+        let Some(mut mask) = tiny_skia::Mask::new(mw, mh) else {
             return;
         };
+        note_scratch(mw, mh);
         mask.fill_path(sk, rule, self.flags.anti_alias, Transform::identity());
-        let (ox, oy) = self.origin;
-        let m = mask.data();
-        let data = self.pixmap.data_mut();
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let i = y * w as usize + x;
-                let cover = m[i];
-                if cover == 0 {
-                    continue;
-                }
-                let d = &mut data[i * 4..i * 4 + 4];
-                let a = i32::from(d[3]);
-                if a == 0 {
-                    continue;
-                }
-                // A hash of the page pixel: an even noise from -2 to 2.
-                let (px, py) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
-                let mut z = px.wrapping_mul(0x8DA6_B343) ^ py.wrapping_mul(0xD816_3841);
-                z ^= z >> 13;
-                z = z.wrapping_mul(0x9E37_79B1);
-                z ^= z >> 16;
-                let n = ((z & 0xFF) as i32 - 128) * 2 * i32::from(cover) / (128 * 255);
-                for c in d.iter_mut().take(3) {
-                    *c = (i32::from(*c) + n).clamp(0, a) as u8;
-                }
-            }
-        }
+        apply_gradient_dither(self.pixmap, &mask, self.origin, [left, top]);
     }
 
     /// Fill a screen-space path with any fill type.
@@ -6459,6 +6457,40 @@ fn shadow_pixels_over(
         (right - left) as u32,
         (bottom - top) as u32,
     ))
+}
+
+fn apply_gradient_dither(
+    pixmap: &mut Pixmap,
+    mask: &tiny_skia::Mask,
+    (ox, oy): (i32, i32),
+    [left, top]: [u32; 2],
+) {
+    let stride = pixmap.width() as usize * 4;
+    let coverage = mask.data().chunks_exact(mask.width() as usize);
+    let pixels = pixmap.data_mut().chunks_exact_mut(stride);
+    for (y, (coverage, row)) in coverage.zip(pixels).enumerate().skip(top as usize) {
+        let pixels = row.chunks_exact_mut(4);
+        for (x, (&cover, pixel)) in coverage.iter().zip(pixels).enumerate().skip(left as usize) {
+            if cover == 0 {
+                continue;
+            }
+            let [r, g, b, alpha] = pixel else { continue; };
+            let a = i32::from(*alpha);
+            if a == 0 {
+                continue;
+            }
+            // The hash must use the original target pixel even on a smaller mask.
+            let (px, py) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
+            let mut z = px.wrapping_mul(0x8DA6_B343) ^ py.wrapping_mul(0xD816_3841);
+            z ^= z >> 13;
+            z = z.wrapping_mul(0x9E37_79B1);
+            z ^= z >> 16;
+            let n = ((z & 0xFF) as i32 - 128) * 2 * i32::from(cover) / (128 * 255);
+            for channel in [r, g, b] {
+                *channel = (i32::from(*channel) + n).clamp(0, a) as u8;
+            }
+        }
+    }
 }
 
 /// Fill in white what `shape` covers, its parent's space taken to the
@@ -12831,6 +12863,55 @@ mod tests {
             .collect();
         assert!(diffs.iter().all(|d| *d <= 2), "{:?}", diffs.iter().max());
         assert!(diffs.iter().filter(|d| **d > 0).count() > 100);
+    }
+
+    #[test]
+    fn dithered_curves_match_a_full_mask_at_fractional_and_clipped_edges() {
+        let mut curve = BezPath::new();
+        curve.move_to((0.17, 5.93));
+        curve.curve_to((11.87, -2.4), (30.11, -1.28), (30.03, 17.66));
+        curve.curve_to((28.77, 27.67), (0.25, 34.0), (0.17, 5.93));
+        curve.close_path();
+        curve.move_to((11.51, 8.75));
+        curve.curve_to((20.96, 7.05), (22.93, 24.79), (11.51, 8.75));
+        curve.close_path();
+        let origin = (-71, 93);
+        for (width, height, x, y, crops) in [
+            (530, 360, 101.25, 87.125, true),
+            (530, 360, 101.25, 337.125, false),
+            (530, 360, -4.25, 37.125, false),
+            (8209, 48, 8176.25, 7.125, false),
+        ] {
+            let sk = to_sk_path(&(Affine::translate((x, y)) * &curve)).unwrap();
+            for anti_alias in [false, true] {
+                for rule in [FillRule::EvenOdd, FillRule::Winding] {
+                    let mut actual = Pixmap::new(width, height).unwrap();
+                    actual.fill(tiny_skia::Color::from_rgba8(31, 114, 197, 192));
+                    let mut expected = actual.clone();
+                    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+                    mask.fill_path(&sk, rule, anti_alias, Transform::identity());
+                    apply_gradient_dither(&mut expected, &mask, origin, [0, 0]);
+                    let ((), scratch) = measure_scratch(|| {
+                        let mut renderer = Renderer {
+                            pixmap: &mut actual,
+                            screen: Affine::IDENTITY,
+                            zoom: 1.0,
+                            flags: Flags { anti_alias, ..Flags::default() },
+                            symbols: &[],
+                            preview: None,
+                            bounds: None,
+                            origin,
+                            cancel: None,
+                        };
+                        renderer.dither_area(&sk, rule);
+                    });
+                    assert!(actual.data() == expected.data(), "{x}, {y}, {anti_alias}, {rule:?}");
+                    if crops {
+                        assert!(scratch < width as usize * height as usize / 4);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
