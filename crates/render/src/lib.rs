@@ -1921,7 +1921,7 @@ fn render_page_whole_layers(
                     if b.x1 < visible.x0 || b.x0 > visible.x1 || b.y1 < visible.y0 || b.y0 > visible.y1 {
                         continue;
                     }
-                } else if r.flat_polygon_misses_band(shape) {
+                } else if r.flat_vector_shadow_misses_band(shape) {
                     continue;
                 }
             }
@@ -2316,19 +2316,31 @@ impl Renderer<'_> {
             .then_some(r)
     }
 
-    /// Test a cached plain polygon with a flat shadow against the band target.
+    /// Test a cached simple vector with a flat shadow against the band target.
     /// Both the caster and the cast must miss it. The shadow's pixel halo
     /// depends on the view, so it cannot be stored in the page's bounds cache.
-    fn flat_polygon_misses_band(&self, shape: &Shape) -> bool {
+    fn flat_vector_shadow_misses_band(&self, shape: &Shape) -> bool {
+        use tracedraw_core::live::Effect;
+
+        let extra = match shape.effects.as_slice() {
+            [] | [Effect::Grain { .. }] => 0,
+            [Effect::GaussianBlur { radius, pins }] if radius.is_finite() && pins.is_empty() => {
+                3 * (radius * self.zoom).round().clamp(0.0, 64.0) as u32 + 1
+            }
+            _ => return false,
+        };
         let Some(shadow) = shape.shadow.as_ref() else {
             return false;
         };
         if self.flags.wireframe
             || !self.zoom.is_finite()
             || self.zoom <= 0.0
-            || !matches!(shape.kind, ShapeKind::Polygon { complex: None, .. })
+            || !matches!(shape.kind, ShapeKind::Polygon { complex: None, .. }
+                | ShapeKind::Rect { .. } | ShapeKind::Ellipse { arc: None, .. })
             || !matches!(shape.fill, Fill::Solid(_) | Fill::None)
-            || !shape.effects.is_empty()
+            || shape.spline.is_some()
+            || shape.common_shape.is_some()
+            || shape.opacity_mask.is_some()
             || !shape.extra_fills.is_empty()
             || !shape.extra_strokes.is_empty()
             || shape.raster_fx.is_some()
@@ -2350,7 +2362,7 @@ impl Renderer<'_> {
         let stroke_pad = shape.stroke.as_ref().map_or(0.0, |stroke| {
             (outline * self.zoom).max(stroke.miter_ratio().max(2.0))
         });
-        let pad = stroke_pad + 2.0;
+        let pad = stroke_pad + 2.0 + f64::from(extra);
         let body = self.screen.transform_rect_bbox(base).inflate(pad, pad);
         let (w, h) = (self.pixmap.width(), self.pixmap.height());
         if !body.is_finite()
@@ -2364,7 +2376,14 @@ impl Renderer<'_> {
         // On a flat shadow the silhouette transform only uses the offset.
         shadow.opacity <= 0.0
             || Self::reach_of(shape, Affine::IDENTITY, base).is_some_and(|extent| {
-                shadow_pixels_over(shadow, base, extent, self.screen, self.zoom, w, h).is_none()
+                // The object-layer blur can carry the already blurred cast
+                // into the target. Test the original cast on a larger target.
+                let grow = f64::from(extra);
+                let screen = Affine::translate((grow, grow)) * self.screen;
+                shadow_pixels_over(
+                    shadow, base, extent, screen, self.zoom,
+                    w.saturating_add(2 * extra), h.saturating_add(2 * extra),
+                ).is_none()
             })
     }
 
@@ -9160,6 +9179,47 @@ impl CutLens {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offscreen_simple_shadow_culling_keeps_blurred_and_grained_casts() {
+        use tracedraw_core::{geometry::Vec2, live::Effect};
+
+        let rect = Rect::new(140.0, 24.0, 152.0, 36.0);
+        let make = |id, kind, offset, effects| {
+            let mut shape = Shape::new(ShapeId(id), kind);
+            shape.fill = Fill::Solid(Color::rgb8(90, 120, 190));
+            shape.stroke = Some(Stroke::new(Color::BLACK, 0.35));
+            shape.effects = effects;
+            shape.shadow = Some(tracedraw_core::Shadow { offset, blur: 2.2, ..Default::default() });
+            shape
+        };
+        let rounded = || ShapeKind::Rect { rect, radius: 1.0, corners: None };
+        let ellipse = || ShapeKind::Ellipse { rect, arc: None };
+        let blur = || vec![Effect::GaussianBlur { radius: 2.0, pins: Vec::new() }];
+        let grain = || vec![Effect::Grain { amount: 0.3, size: 0.13, mono: true, seed: 12 }];
+        let (doc, page) = doc_with(vec![
+            make(711, rounded(), Vec2::ZERO, vec![]),
+            make(712, rounded(), Vec2::new(-66.0, 0.0), blur()),
+            make(713, ellipse(), Vec2::ZERO, grain()),
+            make(714, ellipse(), Vec2::new(-71.0, 8.0), grain()),
+        ]);
+        let opts = RenderOptions {
+            width: 125,
+            height: 100,
+            view: ViewTransform { zoom: 1.25, origin_x: 0.0, origin_y: 100.0, stretch_y: 1.0 },
+            complex_effects: true,
+            ..Default::default()
+        };
+        let layers = doc.layers_drawn_for_page(page).expect("layers");
+        let bounds = page_bounds_in(&layers, &doc.symbols);
+        SIGHT_TESTS.with(|n| n.set(0));
+        let reference = render_page_whole_layers(&doc, page, &opts, None, None, Some(&layers)).expect("reference");
+        let reference_visits = SIGHT_TESTS.with(|n| n.replace(0));
+        let culled = render_page_whole_layers(&doc, page, &opts, None, Some(&bounds), Some(&layers)).expect("culled");
+        assert_eq!(SIGHT_TESTS.with(|n| n.get()) + 2, reference_visits);
+        assert!(!reference.data().iter().all(|&channel| channel == 0));
+        assert_eq!(culled.data(), reference.data());
+    }
+
 
     #[test]
     fn one_bit_pictures_are_known_by_their_png() {
