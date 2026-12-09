@@ -1217,6 +1217,19 @@ fn bitmap_level(m: Affine) -> u32 {
     ((1.0 / scale).log2().floor().max(0.0) as u32).min(image_cache::MAX_LEVEL)
 }
 
+fn bitmap_misses_target(full: Affine, source: (f64, f64), target: (u32, u32)) -> bool {
+    let [sx, shear_y, shear_x, sy, _, _] = full.as_coeffs();
+    if shear_y != 0.0 || shear_x != 0.0 || sx == 0.0 || sy == 0.0 {
+        return false;
+    }
+    let ink = full.transform_rect_bbox(Rect::new(0.0, 0.0, source.0, source.1));
+    // Leave room for device-pixel snapping and the missing-image outline.
+    let ink = ink.inflate(2.0, 2.0);
+    ink.is_finite()
+        && (ink.x1 < 0.0 || ink.y1 < 0.0 || ink.x0 > f64::from(target.0)
+            || ink.y0 > f64::from(target.1))
+}
+
 /// A picture's pixels-to-screen map `m` (a `w` x `h` picture) made to
 /// cover whole screen pixels when it is upright (not turned or
 /// slanted): its edges rounded to the nearest pixel boundary, so two
@@ -3130,6 +3143,12 @@ impl Renderer<'_> {
                         rect.x0,
                         rect.y1,
                     ]);
+                if shape.stroke.is_none()
+                    && shape.extra_strokes.is_empty()
+                    && bitmap_misses_target(full, (w0, h0), (self.pixmap.width(), self.pixmap.height()))
+                {
+                    return;
+                }
                 // Drawn much smaller than its pixels: from a reduced level
                 // of the picture near the size drawn (#853).
                 let level = bitmap_level(full);
@@ -9160,6 +9179,21 @@ impl CutLens {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bitmap_decode_culling_keeps_subpixel_edges_and_rotated_images() {
+        let source = (24.0, 24.0);
+        let target = (128, 96);
+        let position = |x, y| {
+            Affine::translate((x, y)) * Affine::scale_non_uniform(1.25, -1.25)
+        };
+        assert!(super::bitmap_misses_target(position(-35.0, 50.0), source, target));
+        assert!(!super::bitmap_misses_target(position(-30.4, 50.0), source, target));
+        assert!(!super::bitmap_misses_target(position(-29.4, 50.0), source, target));
+        assert!(!super::bitmap_misses_target(
+            position(-35.0, 50.0) * Affine::rotate(0.1), source, target,
+        ));
+    }
+
 
     #[test]
     fn one_bit_pictures_are_known_by_their_png() {
