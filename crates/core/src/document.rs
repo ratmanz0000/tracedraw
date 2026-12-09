@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub mod text_outline {
     use super::{ParagraphStyle, TextAlign, TextOnPath, TextSpan};
     use crate::geometry::BezPath;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     /// Everything the text engine needs to lay out one text object.
     pub struct TextRequest<'a> {
@@ -26,14 +26,35 @@ pub mod text_outline {
     }
 
     type Outliner = fn(&TextRequest) -> BezPath;
-    static OUTLINER: OnceLock<Outliner> = OnceLock::new();
+    type SharedOutliner = fn(&TextRequest) -> Arc<BezPath>;
+
+    enum OutlineProvider {
+        Owned(Outliner),
+        Shared(SharedOutliner),
+    }
+
+    static OUTLINER: OnceLock<OutlineProvider> = OnceLock::new();
 
     pub fn set(f: Outliner) {
-        let _ = OUTLINER.set(f);
+        let _ = OUTLINER.set(OutlineProvider::Owned(f));
+    }
+
+    /// Register an outliner that can lend the cached path to a renderer.
+    pub fn set_shared(f: SharedOutliner) {
+        let _ = OUTLINER.set(OutlineProvider::Shared(f));
     }
 
     pub fn outline(req: &TextRequest) -> Option<BezPath> {
-        OUTLINER.get().map(|f| f(req))
+        Some(match OUTLINER.get()? {
+            OutlineProvider::Owned(read) => read(req),
+            OutlineProvider::Shared(read) => read(req).as_ref().clone(),
+        })
+    }
+
+    /// Read the engine's cached outline without making an owned path.
+    pub fn shared_outline(req: &TextRequest) -> Option<Arc<BezPath>> {
+        let OutlineProvider::Shared(read) = OUTLINER.get()? else { return None; };
+        Some(read(req))
     }
 
     type Bounder = fn(&TextRequest) -> Option<crate::geometry::Rect>;

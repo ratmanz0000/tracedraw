@@ -2571,6 +2571,51 @@ impl Renderer<'_> {
         true
     }
 
+    /// Feed the cached glyph points straight to the rasterizer. Keep the
+    /// layout, page and screen transforms separate for exact rounding.
+    fn draw_cached_solid_text(&mut self, shape: &Shape, transform: Affine) -> bool {
+        use tracedraw_core::document::text_outline::{shared_outline, TextRequest};
+        let (ShapeKind::Text { spans, origin, frame, align, para, on_path }, Fill::Solid(color)) = (&shape.kind, &shape.fill) else {
+            return false;
+        };
+        if self.flags.wireframe || shape.stroke.is_some() || shape.shadow.is_some()
+            || shape.opacity != 1.0
+        {
+            return false;
+        }
+        let request = TextRequest {
+            spans, frame: *frame, align: *align, para, on_path: on_path.as_ref(),
+        };
+        let Some(outline) = shared_outline(&request) else { return false; };
+        if outline.elements().is_empty() {
+            return true;
+        }
+        let shift = if request.on_path.is_some() {
+            Affine::translate(origin.to_vec2())
+        } else {
+            tracedraw_core::document::text_layout_shift(
+                *origin, request.frame, false, request.para.columns_from_right(),
+            )
+        };
+        #[cfg(test)]
+        PATHS_DRAWN.with(|n| n.set(n.get() + 1));
+        let screen = self.screen;
+        if let Some(sk) = to_sk_path_mapped(
+            outline.as_ref(), |p| screen * (transform * (shift * p)),
+            || screen * (transform * (shift * outline.as_ref())),
+        ) {
+            let mut paint = Paint::default();
+            paint.anti_alias = self.flags.anti_alias;
+            paint.blend_mode = self.blend_for(shape.overprint_fill);
+            paint.set_color(sk_color(*color));
+            self.pixmap.fill_path(
+                &sk, &paint, shape_fill_rule(shape, self.flags.text_outline),
+                Transform::identity(), None,
+            );
+        }
+        true
+    }
+
     fn draw_shape(&mut self, shape: &Shape, parent: Affine) {
         if self
             .cancel
@@ -3027,6 +3072,9 @@ impl Renderer<'_> {
                 self.draw_in_opacity_layer(shape, parent, opacity, None);
                 return;
             }
+        }
+        if self.draw_cached_solid_text(shape, transform) {
+            return;
         }
         let local = render_local_outline(shape);
         if local.elements().is_empty() {
@@ -8261,11 +8309,19 @@ pub fn to_sk_path(path: &BezPath) -> Option<SkPath> {
 /// of them lands outside the square of [`MAX_REACH`], the path is cut
 /// through that same way.
 pub fn to_sk_path_in(t: Affine, path: &BezPath) -> Option<SkPath> {
+    to_sk_path_mapped(path, |p| t * p, || t * path)
+}
+
+fn to_sk_path_mapped(
+    path: &BezPath,
+    map: impl Fn(Point) -> Point,
+    materialize: impl FnOnce() -> BezPath,
+) -> Option<SkPath> {
     let mut pb = PathBuilder::with_capacity(path.elements().len(), path.elements().len() * 3);
     let m = MAX_REACH;
     let mut inside = true;
     let mut at = |p: Point| {
-        let q = t * p;
+        let q = map(p);
         // A NaN point counts as outside: the path then goes through
         // `to_sk_path` itself, whatever that does with it.
         inside &= q.x >= -m && q.x <= m && q.y >= -m && q.y <= m;
@@ -8295,7 +8351,29 @@ pub fn to_sk_path_in(t: Affine, path: &BezPath) -> Option<SkPath> {
     if inside {
         pb.finish()
     } else {
-        to_sk_path(&(t * path))
+        to_sk_path(&materialize())
+    }
+}
+
+#[test]
+fn streamed_text_fill_keeps_each_point_transform() {
+    let mut outline = BezPath::new();
+    outline.move_to((-6.0, 1.25));
+    outline.line_to((21.5, 1.5));
+    outline.quad_to((20.0, 8.5), (18.25, 12.125));
+    outline.curve_to((10.5, 19.25), (2.75, 12.0), (-6.0, 1.25));
+    outline.close_path();
+    for scale in [0.23218749463558197, MAX_REACH / 8.0] {
+        let shift = Affine::translate((7.81, -2.23));
+        let object = Affine::translate((2.125, -4.75)) * Affine::rotate(0.31);
+        let screen = Affine::translate((-5.1, 7.4)) * Affine::scale_non_uniform(scale, -scale);
+        let expected = to_sk_path_in(screen, &(object * (shift * &outline))).unwrap();
+        let streamed = to_sk_path_mapped(
+            &outline, |point| screen * (object * (shift * point)),
+            || screen * (object * (shift * &outline)),
+        ).unwrap();
+        assert_eq!(streamed.points(), expected.points());
+        assert_eq!(streamed.verbs(), expected.verbs());
     }
 }
 
