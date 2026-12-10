@@ -839,12 +839,19 @@ struct MoveLayers {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct MoveLayerPictures {
+    base: ColorImage,
+    moved: ColorImage,
+    reach: [usize; 4],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::large_enum_variant)]
 enum MoveLayersState {
     /// The drag cannot be shown so: drawn as before.
     Refused,
     Drawing {
-        rx: std::sync::mpsc::Receiver<Option<(ColorImage, ColorImage)>>,
+        rx: std::sync::mpsc::Receiver<Option<MoveLayerPictures>>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     Ready {
@@ -1582,20 +1589,9 @@ impl Raster {
             .is_some_and(|l| l.key == base_key && l.ids == set);
         if !current {
             self.move_layers = None;
-            let (w, h) = key.size;
-            let sy = vt.zoom * vt.stretch_y;
-            let visible = tracedraw_core::geometry::Rect::new(
-                -vt.origin_x / vt.zoom,
-                (vt.origin_y - f64::from(h)) / sy,
-                (f64::from(w) - vt.origin_x) / vt.zoom,
-                vt.origin_y / sy,
-            );
-            let state = if tracedraw_render::moves_as_a_layer(doc, page, ids, visible) {
-                self.start_move_layers(ctx, doc, page, key, vt, ids)
-                    .unwrap_or(MoveLayersState::Refused)
-            } else {
-                MoveLayersState::Refused
-            };
+            let state = self
+                .start_move_layers(ctx, doc, page, key, vt, ids)
+                .unwrap_or(MoveLayersState::Refused);
             self.move_layers = Some(Box::new(MoveLayers {
                 key: base_key,
                 ids: set,
@@ -1606,8 +1602,7 @@ impl Raster {
         let layers = self.move_layers.as_mut()?;
         if let MoveLayersState::Drawing { rx, .. } = &layers.state {
             match rx.try_recv() {
-                Ok(Some((base, moved))) => {
-                    let reach = painted_reach(&moved);
+                Ok(Some(MoveLayerPictures { base, moved, reach })) => {
                     layers.state = MoveLayersState::Ready {
                         base,
                         moved,
@@ -1805,10 +1800,10 @@ impl Raster {
         };
         // They alone, on a clear picture.
         let alone = RenderOptions {
-            focus: Some((ids.to_vec(), 0.0)),
             paper: false,
             ..opts
         };
+        let ids = ids.to_vec();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gives_up = cancel.clone();
@@ -1821,7 +1816,28 @@ impl Raster {
                 let pixmap = render_page(&shared, page, o)?;
                 try_to_image(&pixmap, lut.as_deref())
             };
-            let out = draw(&without).and_then(|base| Some((base, draw(&alone)?)));
+            // Eligibility walks the page; leave it and the alpha scan off the UI thread.
+            let out = (|| {
+                let sy = vt.zoom * vt.stretch_y;
+                let visible = tracedraw_core::geometry::Rect::new(
+                    -vt.origin_x / vt.zoom,
+                    (vt.origin_y - f64::from(h)) / sy,
+                    (f64::from(w) - vt.origin_x) / vt.zoom,
+                    vt.origin_y / sy,
+                );
+                if gives_up.load(std::sync::atomic::Ordering::Relaxed)
+                    || !tracedraw_render::moves_as_a_layer(&shared, page, &ids, visible)
+                {
+                    return None;
+                }
+                let base = draw(&without)?;
+                let moved = draw(&RenderOptions {
+                    focus: Some((ids, 0.0)),
+                    ..alone
+                })?;
+                let reach = painted_reach(&moved);
+                Some(MoveLayerPictures { base, moved, reach })
+            })();
             let _ = tx.send(out);
             wake.request_repaint();
         });
@@ -5988,6 +6004,34 @@ mod tests {
         // The drag over: the pictures go.
         pass(&mut raster, None);
         assert!(raster.move_layers.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn move_layer_worker_rejects_an_ineligible_selection() {
+        let ctx = Context::default();
+        let doc = Document::new("move", Size::new(100.0, 50.0));
+        let page = doc.pages[0].id;
+        let view = View::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 50.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        let key = raster.key.clone().expect("canvas key");
+        let transform = ViewTransform {
+            zoom: 1.0,
+            origin_x: 0.0,
+            origin_y: 50.0,
+            stretch_y: 1.0,
+        };
+        let Some(MoveLayersState::Drawing { rx, .. }) =
+            raster.start_move_layers(&ctx, &doc, page, &key, transform, &[ShapeId(999)])
+        else {
+            panic!("the worker should decide eligibility");
+        };
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker answer")
+            .is_none());
     }
 
     /// #5757: with the objects shown as an outline while they move, the
