@@ -5629,8 +5629,12 @@ impl Renderer<'_> {
         let y0 = area.y0 - pad;
         let w = ((area.width() + 2.0 * pad) / step as f64).ceil().max(1.0) as u32 + 1;
         let h = ((area.height() + 2.0 * pad) / step as f64).ceil().max(1.0) as u32 + 1;
+        let crop_prefix = (huge && step == 1
+            && u64::from(w) * u64::from(h) <= (PROCEDURAL_CACHE_PIXELS / 2) as u64)
+            .then(|| mesh_crop_prefix(&lm, x0, y0, h))
+            .flatten();
         let key = if huge {
-            None
+            crop_prefix.as_ref().map(|prefix| format!("{prefix}{}:{w}", x0 as i32))
         } else {
             use std::hash::{Hash, Hasher};
             let mut hs = std::collections::hash_map::DefaultHasher::new();
@@ -5656,7 +5660,16 @@ impl Renderer<'_> {
         let compute = || {
             let mut pm = Pixmap::new(w, h)?;
             let to_raster = Affine::scale(1.0 / step as f64) * Affine::translate((-x0, -y0));
-            rasterise_mesh(&lm, to_raster, &mut pm);
+            let overlap = crop_prefix
+                .as_deref()
+                .and_then(|prefix| mesh_pan_overlap(prefix, x0 as i32, &mut pm));
+            if let Some(overlap) = overlap {
+                for columns in [0..overlap.start, overlap.end..w as usize] {
+                    rasterise_mesh_columns(&lm, to_raster, &mut pm, columns);
+                }
+            } else {
+                rasterise_mesh(&lm, to_raster, &mut pm);
+            }
             Some(pm)
         };
         let Some(pm) = (match key {
@@ -7469,6 +7482,7 @@ fn mesh_triangles(
     to_raster: Affine,
     w: usize,
     h: usize,
+    columns: std::ops::Range<usize>,
     mut paint: impl FnMut(&[[MeshVertex; 3]]),
 ) {
     use tracedraw_core::geometry::ParamCurve;
@@ -7486,37 +7500,30 @@ fn mesh_triangles(
             (t3 - t2) / 2.0,
         ]
     };
-    let smooth_at = |r: usize, c: usize, u: f64, v: f64| -> Option<[f32; 4]> {
-        let (wu, wv) = (weights(u), weights(v));
+    let smooth_at = |neighbors: &[[[f64; 4]; 4]; 4], wu: &[f64; 4], wv: &[f64; 4]| -> [f32; 4] {
         let mut acc = [0.0f64; 4];
         for (j, wj) in wv.iter().enumerate() {
-            let rr = (r + j).saturating_sub(1).min(m.rows as usize);
             for (i, wi) in wu.iter().enumerate() {
-                let cc = (c + i).saturating_sub(1).min(m.cols as usize);
-                let k = rr * cols + cc;
-                let (n, c3) = (m.nodes.get(k)?, rgb.get(k)?);
                 let wgt = wi * wj;
-                for ch in 0..3 {
-                    acc[ch] += wgt * c3[ch] as f64;
+                for (sum, value) in acc.iter_mut().zip(neighbors[j][i]) {
+                    *sum += wgt * value;
                 }
-                acc[3] += wgt * n.alpha as f64;
             }
         }
-        Some([
+        [
             acc[0].clamp(0.0, 1.0) as f32,
             acc[1].clamp(0.0, 1.0) as f32,
             acc[2].clamp(0.0, 1.0) as f32,
             acc[3].clamp(0.0, 1.0) as f32,
-        ])
+        ]
     };
-    let bilinear = |r: usize, c: usize, u: f64, v: f64| -> Option<[f32; 4]> {
-        let at = |rr: usize, cc: usize| {
-            let k = rr * cols + cc;
-            let n = m.nodes.get(k)?;
-            let c3 = rgb.get(k)?;
-            Some([c3[0], c3[1], c3[2], n.alpha])
-        };
-        let (a, b, d, e) = (at(r, c)?, at(r, c + 1)?, at(r + 1, c)?, at(r + 1, c + 1)?);
+    let color = |r: usize, c: usize| {
+        let k = r * cols + c;
+        let node = m.nodes.get(k)?;
+        let &[r, g, b] = rgb.get(k)?;
+        Some([r, g, b, node.alpha])
+    };
+    let bilinear = |[a, b, d, e]: [[f32; 4]; 4], u: f64, v: f64| -> [f32; 4] {
         let (u, v) = (u as f32, v as f32);
         let mut out = [0.0f32; 4];
         for (ch, o) in out.iter_mut().enumerate() {
@@ -7524,10 +7531,11 @@ fn mesh_triangles(
             let bottom = d[ch] + (e[ch] - d[ch]) * u;
             *o = top + (bottom - top) * v;
         }
-        Some(out)
+        out
     };
     let mut tris: Vec<[MeshVertex; 3]> = Vec::new();
     let mut grid: Vec<MeshVertex> = Vec::new();
+    let mut color_weights = Vec::new();
     let (mut tops, mut bottoms, mut lefts, mut rights) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for r in 0..m.rows {
@@ -7562,6 +7570,29 @@ fn mesh_triangles(
             let Some(k) = mesh_cell_subdivisions(cell, size, w, h) else {
                 continue;
             };
+            let (r, c) = (r as usize, c as usize);
+            let [Some(c00), Some(c10), Some(c01), Some(c11)] =
+                [color(r, c), color(r, c + 1), color(r + 1, c), color(r + 1, c + 1)]
+            else {
+                continue;
+            };
+            let mut neighbors = [[[0.0; 4]; 4]; 4];
+            if m.smooth {
+                let Some(()) = (|| {
+                    for (j, row) in neighbors.iter_mut().enumerate() {
+                        let rr = (r + j).saturating_sub(1).min(m.rows as usize);
+                        for (i, sample) in row.iter_mut().enumerate() {
+                            let cc = (c + i).saturating_sub(1).min(m.cols as usize);
+                            *sample = color(rr, cc)?.map(f64::from);
+                        }
+                    }
+                    Some(())
+                })() else {
+                    continue;
+                };
+                color_weights.clear();
+                color_weights.extend((0..=k).map(|i| weights(i as f64 / k as f64)));
+            }
             // The sides evaluated once each; the Coons patch mixes them.
             let steps = |curve: tracedraw_core::geometry::CubicBez, out: &mut Vec<Point>| {
                 out.clear();
@@ -7579,12 +7610,11 @@ fn mesh_triangles(
                 for i in 0..=k {
                     let u = i as f64 / k as f64;
                     let colour = if m.smooth {
-                        smooth_at(r as usize, c as usize, u, v)
+                        smooth_at(&neighbors, &color_weights[i], &color_weights[j])
                     } else {
-                        bilinear(r as usize, c as usize, u, v)
+                        bilinear([c00, c10, c01, c11], u, v)
                     };
-                    let (Some(rgba), Some(&t), Some(&bo), Some(&l), Some(&ri)) = (
-                        colour,
+                    let (Some(&t), Some(&bo), Some(&l), Some(&ri)) = (
                         tops.get(i),
                         bottoms.get(i),
                         lefts.get(j),
@@ -7604,7 +7634,7 @@ fn mesh_triangles(
                     grid.push(MeshVertex {
                         x: p.x,
                         y: p.y,
-                        rgba,
+                        rgba: colour,
                     });
                 }
             }
@@ -7621,8 +7651,8 @@ fn mesh_triangles(
                     };
                     // A piece off the picture is left out.
                     let q = [v00, v10, v01, v11];
-                    if q.iter().all(|p| p.x < -1.0)
-                        || q.iter().all(|p| p.x > w as f64 + 1.0)
+                    if q.iter().all(|p| p.x < columns.start as f64 - 1.0)
+                        || q.iter().all(|p| p.x > columns.end as f64 + 1.0)
                         || q.iter().all(|p| p.y < -1.0)
                         || q.iter().all(|p| p.y > h as f64 + 1.0)
                     {
@@ -7651,30 +7681,50 @@ fn mesh_triangles(
 /// finds colour under its smoothed edge, and the outermost ring of
 /// pixels is cleared so nothing spreads outside the grid.
 fn rasterise_mesh(m: &tracedraw_core::Mesh, to_raster: Affine, pm: &mut Pixmap) {
+    let w = pm.width() as usize;
+    rasterise_mesh_columns(m, to_raster, pm, 0..w);
+}
+
+fn rasterise_mesh_columns(
+    m: &tracedraw_core::Mesh,
+    to_raster: Affine,
+    pm: &mut Pixmap,
+    columns: std::ops::Range<usize>,
+) {
     let (w, h) = (pm.width() as usize, pm.height() as usize);
-    let mut buf: Vec<[u8; 4]> = vec![[0; 4]; w * h];
-    mesh_triangles(m, to_raster, w, h, |tris| {
-        raster_triangles(&mut buf, w, tris)
+    let start = columns.start.max(1);
+    let end = columns.end.min(w.saturating_sub(1));
+    if start >= end || h < 3 {
+        return;
+    }
+    // The one-pixel dilation needs raw neighbors on both sides.
+    let raw = start - 1..end + 1;
+    let stride = raw.len();
+    let mut buf: Vec<[u8; 4]> = vec![[0; 4]; stride * h];
+    mesh_triangles(m, to_raster, w, h, raw.clone(), |tris| {
+        raster_triangles(&mut buf, stride, [raw.start, w], tris)
     });
-    for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
-        let (x, y) = (i % w, i / w);
-        let ring = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
-        let mut c = if ring { [0; 4] } else { buf[i] };
-        if c[3] == 0 && !ring {
-            for n in [buf[i + 1], buf[i - 1], buf[i + w], buf[i - w]] {
-                if n[3] > c[3] {
-                    c = n;
+    for (y, row) in pm.pixels_mut().chunks_exact_mut(w).enumerate().take(h - 1).skip(1) {
+        let offset = y * stride + 1;
+        for (x, px) in row[start..end].iter_mut().enumerate() {
+            let i = offset + x;
+            let mut c = buf[i];
+            if c[3] == 0 {
+                for n in [buf[i + 1], buf[i - 1], buf[i + stride], buf[i - stride]] {
+                    if n[3] > c[3] {
+                        c = n;
+                    }
                 }
             }
+            *px = tiny_skia::ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
         }
-        *px = tiny_skia::ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
     }
 }
 
 /// Paint the triangles into `buf` (`w` pixels wide): a large batch has
 /// the rows cut into bands, one thread each, every band painting the
 /// triangles that reach it; a small one is painted on this thread.
-fn raster_triangles(buf: &mut [[u8; 4]], w: usize, tris: &[[MeshVertex; 3]]) {
+fn raster_triangles(buf: &mut [[u8; 4]], w: usize, canvas: [usize; 2], tris: &[[MeshVertex; 3]]) {
     if w == 0 || tris.is_empty() {
         return;
     }
@@ -7698,14 +7748,14 @@ fn raster_triangles(buf: &mut [[u8; 4]], w: usize, tris: &[[MeshVertex; 3]]) {
                         continue;
                     }
                     tracedraw_core::workers::spawn_scoped(scope, move || {
-                        paint_mesh_band(band, w, k * per, tris, selected);
+                        paint_mesh_band(band, w, canvas, k * per, tris, selected);
                     });
                 }
             });
             return;
         }
     }
-    paint_mesh_band(buf, w, 0, tris, None);
+    paint_mesh_band(buf, w, canvas, 0, tris, None);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7757,6 +7807,7 @@ fn mesh_band_bins(
 fn paint_mesh_band(
     band: &mut [[u8; 4]],
     w: usize,
+    canvas: [usize; 2],
     y0: usize,
     tris: &[[MeshVertex; 3]],
     selected: Option<&[u32]>,
@@ -7765,12 +7816,12 @@ fn paint_mesh_band(
     if let Some(selected) = selected {
         for &index in selected {
             if let Some(&t) = tris.get(index as usize) {
-                raster_triangle(band, w, y0, band_rows, t);
+                raster_triangle(band, w, canvas, y0, band_rows, t);
             }
         }
     } else {
         for &t in tris {
-            raster_triangle(band, w, y0, band_rows, t);
+            raster_triangle(band, w, canvas, y0, band_rows, t);
         }
     }
 }
@@ -7779,7 +7830,7 @@ fn paint_mesh_band(
 /// wide, starting at row `y0` of the picture), the colour of each pixel
 /// mixed from the corners by where it lies; the edges reach half a pixel
 /// out so neighbouring triangles leave no gaps between them.
-fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v: [MeshVertex; 3]) {
+fn raster_triangle(buf: &mut [[u8; 4]], w: usize, [offset, full_width]: [usize; 2], y0: usize, band_rows: usize, v: [MeshVertex; 3]) {
     let area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
     if !area.is_finite() || area.abs() < 1e-12 {
         return;
@@ -7795,12 +7846,14 @@ fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v
     // The pixels whose centres can be within reach of the triangle, in
     // this band.
     let x_start = (min_x - REACH - 0.5).ceil().max(0.0) as usize;
-    let x_end = (max_x + REACH - 0.5).floor().min(w as f64 - 1.0);
+    let first_column = x_start.max(offset);
+    let x_end = (max_x + REACH - 0.5).floor()
+        .min((offset + w).min(full_width) as f64 - 1.0);
     let y_start = (min_y - REACH - 0.5).ceil().max(y0 as f64) as usize;
     let y_end = (max_y + REACH - 0.5)
         .floor()
         .min((y0 + band_rows) as f64 - 1.0);
-    if x_end < x_start as f64 || y_end < y_start as f64 {
+    if x_end < first_column as f64 || y_end < y_start as f64 {
         return;
     }
     let (x_end, y_end) = (x_end as usize, y_end as usize);
@@ -7823,11 +7876,17 @@ fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v
         (v[0].y - v[1].y) * sign,
     ];
     let limits = [-REACH * lens[0], -REACH * lens[1], -REACH * lens[2]];
+    let opaque = v.iter().all(|p| p.rgba[3] == 1.0);
     for y in y_start..=y_end {
         let py = y as f64 + 0.5;
         let mut wgt = at(x_start as f64 + 0.5, py);
+        for _ in x_start..first_column {
+            wgt[0] += dx[0];
+            wgt[1] += dx[1];
+            wgt[2] += dx[2];
+        }
         let row = &mut buf[(y - y0) * w..(y - y0 + 1) * w];
-        for out in &mut row[x_start..=x_end] {
+        for out in &mut row[first_column - offset..=x_end - offset] {
             if wgt[0] >= limits[0] && wgt[1] >= limits[1] && wgt[2] >= limits[2] {
                 let (b0, b1, b2) = (
                     (wgt[0] / aa).clamp(0.0, 1.0),
@@ -7836,10 +7895,15 @@ fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v
                 );
                 let sum = (b0 + b1 + b2).max(1e-9);
                 let (b0, b1, b2) = ((b0 / sum) as f32, (b1 / sum) as f32, (b2 / sum) as f32);
-                for (ch, o) in out.iter_mut().enumerate() {
+                let mix = |ch: usize| {
                     let x = v[0].rgba[ch] * b0 + v[1].rgba[ch] * b1 + v[2].rgba[ch] * b2;
-                    *o = (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
+                    // Add the half in f64 so a value immediately below a
+                    // midpoint cannot round up before the integer cast.
+                    (f64::from(x.clamp(0.0, 1.0) * 255.0) + 0.5) as u8
+                };
+                // Normalized weights differ from one by far less than
+                // half an 8-bit step after rounding to f32.
+                *out = [mix(0), mix(1), mix(2), if opaque && sum >= 0.5 { 255 } else { mix(3) }];
             }
             wgt[0] += dx[0];
             wgt[1] += dx[1];
@@ -7851,6 +7915,30 @@ fn raster_triangle(buf: &mut [[u8; 4]], w: usize, y0: usize, band_rows: usize, v
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod mesh_band_tests {
     use super::*;
+
+    #[test]
+    fn mesh_column_splits_keep_the_original_triangle_samples() {
+        let mut mesh =
+            tracedraw_core::Mesh::new(Rect::new(0.0, 0.0, 64.0, 38.0), 1, 1, Color::WHITE);
+        mesh.smooth = true;
+        for (node, (color, alpha)) in mesh.nodes.iter_mut().zip([
+            (Color::BLACK, 0.0),
+            (Color::rgb8(222, 50, 80), 0.8),
+            (Color::rgb8(20, 180, 110), 0.5),
+            (Color::WHITE, 1.0),
+        ]) {
+            node.color = color;
+            node.alpha = alpha;
+        }
+        let transform = Affine::translate((1.375, 1.625));
+        let mut full = Pixmap::new(70, 44).expect("full mesh target");
+        let mut parts = Pixmap::new(70, 44).expect("split mesh target");
+        rasterise_mesh(&mesh, transform, &mut full);
+        for columns in [0..18, 18..55, 55..70] {
+            rasterise_mesh_columns(&mesh, transform, &mut parts, columns);
+        }
+        assert_eq!(full.data(), parts.data());
+    }
 
     fn triangle(y: f64, color: [f32; 4]) -> [MeshVertex; 3] {
         [
@@ -7883,12 +7971,53 @@ mod mesh_band_tests {
         let seed = [3, 7, 15, 20];
         let mut serial = vec![seed; w * rows];
         let mut banded = serial.clone();
-        paint_mesh_band(&mut serial, w, 0, &tris, None);
+        paint_mesh_band(&mut serial, w, [0, w], 0, &tris, None);
         for (k, band) in banded.chunks_mut(per * w).enumerate() {
-            paint_mesh_band(band, w, k * per, &tris, Some(&bins[k]));
+            paint_mesh_band(band, w, [0, w], k * per, &tris, Some(&bins[k]));
         }
         assert!(serial.iter().any(|&px| px != seed));
         assert_eq!(banded, serial);
+    }
+
+    #[test]
+    fn mesh_pan_reuses_the_overlap_and_keeps_the_exact_picture_on_return() {
+        let mut mesh = tracedraw_core::Mesh::new(
+            Rect::new(0.0, 0.0, 272.0, 104.0),
+            1,
+            1,
+            Color::WHITE,
+        );
+        mesh.smooth = true;
+        for (node, color) in mesh.nodes.iter_mut().zip([
+            Color::rgb8(15, 29, 110),
+            Color::rgb8(227, 84, 41),
+            Color::rgb8(46, 221, 160),
+            Color::rgb8(239, 210, 109),
+        ]) {
+            node.color = color;
+        }
+        let (w, h) = (181, 109);
+        let (x_a, x_b, y) = (-2, 75, -2);
+        let prefix = mesh_crop_prefix(&mesh, f64::from(x_a), f64::from(y), h).unwrap();
+        let transform = |x: i32| Affine::translate((f64::from(-x), f64::from(-y)));
+        let key = format!("{prefix}{x_a}:{w}");
+        let first = procedural_cached(&key, || {
+            let mut picture = Pixmap::new(w, h)?;
+            rasterise_mesh(&mesh, transform(x_a), &mut picture);
+            Some(picture)
+        })
+        .unwrap();
+        let mut pan = Pixmap::new(w, h).unwrap();
+        let overlap = mesh_pan_overlap(&prefix, x_b, &mut pan).expect("cached mesh overlap");
+        assert_eq!(overlap, 1..102);
+        for columns in [0..overlap.start, overlap.end..w as usize] {
+            rasterise_mesh_columns(&mesh, transform(x_b), &mut pan, columns);
+        }
+        let mut full = Pixmap::new(w, h).unwrap();
+        rasterise_mesh(&mesh, transform(x_b), &mut full);
+        assert_eq!(pan.data(), full.data());
+        let returned = procedural_cached(&key, || panic!("the first view should be cached")).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &returned));
     }
 
     #[test]
@@ -7908,6 +8037,75 @@ const PROCEDURAL_CACHE_PIXELS: usize = 24_000_000;
 
 static PROCEDURAL: std::sync::Mutex<Vec<(String, std::sync::Arc<Pixmap>)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Keep the exact mesh and vertical crop in the key. Only a straight,
+/// opaque cell aligned to the pixel grid is eligible for partial reuse.
+fn mesh_crop_prefix(mesh: &tracedraw_core::Mesh, x0: f64, y0: f64, height: u32) -> Option<String> {
+    use std::fmt::Write as _;
+    let [a, b, c, d] = mesh.nodes.as_slice() else {
+        return None;
+    };
+    let integer_node = |v: f64| {
+        // Scaling document units can round an integer position by a few ULPs.
+        v.abs() <= 16384.0 && (v - v.round()).abs() <= 2.0 * f64::EPSILON * v.abs().max(1.0)
+    };
+    if (mesh.rows, mesh.cols) != (1, 1)
+        || a.pos.x != c.pos.x
+        || b.pos.x != d.pos.x
+        || a.pos.y != b.pos.y
+        || c.pos.y != d.pos.y
+        || mesh.nodes.iter().any(|n| {
+            n.handles.is_some() || n.alpha != 1.0 || !integer_node(n.pos.x) || !integer_node(n.pos.y)
+        })
+        || [x0, y0].iter().any(|v| v.abs() > 32768.0 || v.fract() != 0.0)
+    {
+        return None;
+    }
+    let mut key = format!("mesh-crop|{height}:{}:{}|", y0 as i32, mesh.smooth);
+    for node in &mesh.nodes {
+        let [r, g, b] = node.color.to_rgb_f32().map(f32::to_bits);
+        write!(key, "{}:{}:{r}:{g}:{b}|", node.pos.x.to_bits(), node.pos.y.to_bits()).ok()?;
+    }
+    Some(key)
+}
+
+fn mesh_pan_overlap(prefix: &str, x0: i32, target: &mut Pixmap) -> Option<std::ops::Range<usize>> {
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let (dst, src, picture) = {
+        let cache = PROCEDURAL.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .filter_map(|(old, picture)| {
+                let (old_x, _) = old.strip_prefix(prefix)?.split_once(':')?;
+                let dx = i64::from(x0) - i64::from(old_x.parse::<i32>().ok()?);
+                if dx == 0 {
+                    return None;
+                }
+                // Repaint the moved boundary: the outer ring is clear
+                // and the next column depends on its neighbor.
+                let start = (2 - dx).max(1);
+                let end = (i64::from(picture.width()) - 2 - dx).min(width as i64 - 1);
+                if end - start < 64 {
+                    return None;
+                }
+                Some((start as usize..end as usize, (start + dx) as usize, picture))
+            })
+            .max_by_key(|(range, _, _)| range.len())
+            .map(|(dst, src, picture)| (dst, src, picture.clone()))?
+    };
+    let source_width = picture.width() as usize;
+    for (to, from) in target
+        .pixels_mut()
+        .chunks_exact_mut(width)
+        .zip(picture.pixels().chunks_exact(source_width))
+        .skip(1)
+        .take(height.saturating_sub(2))
+    {
+        to[dst.clone()].copy_from_slice(&from[src..src + dst.len()]);
+    }
+    Some(dst)
+}
 
 fn procedural_cache_get(key: &str) -> Option<std::sync::Arc<Pixmap>> {
     let mut c = PROCEDURAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -12877,7 +13075,7 @@ mod tests {
         let m = tracedraw_core::Mesh::new(Rect::new(0.0, 0.0, 200.0, 200.0), 30, 30, Color::BLACK);
         let (w, h) = (1920usize, 1080usize);
         let (mut total, mut biggest, mut batches) = (0usize, 0usize, 0usize);
-        mesh_triangles(&m, Affine::scale(100.0), w, h, |t| {
+        mesh_triangles(&m, Affine::scale(100.0), w, h, 0..w, |t| {
             total += t.len();
             biggest = biggest.max(t.len());
             batches += 1;
@@ -12893,6 +13091,7 @@ mod tests {
             Affine::translate((-30_000.0, 0.0)) * Affine::scale(100.0),
             w,
             h,
+            0..w,
             |t| none += t.len(),
         );
         assert_eq!(none, 0);
