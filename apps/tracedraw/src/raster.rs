@@ -3492,15 +3492,23 @@ mod tests {
         let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(100.0, 50.0));
         let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 50.0));
         let a = View::default();
-        let b = View { zoom: a.zoom * 2.0, ..a };
         let mut raster = Raster::default();
         let (first, _) = pass(&ctx, &mut raster, &doc, &a, viewport, 0.0);
+        let view_a = raster.key.clone().expect("completed view A");
+        let page_rect = raster.page_rect.expect("canvas bounds");
 
         assert!(raster.level_budget.sample(Some(100 << 20), true));
         raster.level_budget.last_sample = Some(web_time::Instant::now());
         raster.trim_levels();
-        let (second, _) = pass(&ctx, &mut raster, &doc, &b, viewport, 1.0);
-        assert_ne!(first, second);
+        raster.take_picture(
+            &ctx,
+            ColorImage::filled([view_a.size.0 as usize, view_a.size.1 as usize], egui::Color32::BLUE),
+            TextureOptions::LINEAR,
+            Key { zoom: view_a.zoom * 2.0, ..view_a.clone() },
+            Some(page_rect),
+        );
+        assert_ne!(raster.texture.as_ref().map(TextureHandle::id), Some(first));
+        let _ = ctx.tex_manager().write().take_delta();
 
         let input = egui::RawInput { time: Some(2.0), ..Default::default() };
         let output = ctx.run_ui(input, |ui| {
