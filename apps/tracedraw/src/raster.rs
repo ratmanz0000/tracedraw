@@ -424,7 +424,7 @@ const DRAG_PART_SECONDS: f64 = 0.008;
 /// memory. Keep a separate hard texture cap even with plenty of RAM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LevelCapacity {
-    Empty,
+    Critical,
     Reduced,
     #[default]
     Standard,
@@ -434,7 +434,9 @@ enum LevelCapacity {
 impl LevelCapacity {
     fn limits(self) -> (usize, usize) {
         match self {
-            Self::Empty => (0, 0),
+            // One completed viewport can be shown again without allocating
+            // another render surface or uploading its pixels again.
+            Self::Critical => (1, 48 << 20),
             Self::Reduced => (3, 48 << 20),
             Self::Standard => (6, 96 << 20),
             Self::Expanded => (12, 192 << 20),
@@ -454,10 +456,10 @@ impl LevelBudget {
     /// Increase it only after consecutive samples agree. Unknown memory
     /// never grants extra retention or reverses a recent reduction.
     fn sample(&mut self, headroom: Option<usize>, expand: bool) -> bool {
-        use LevelCapacity::{Empty, Expanded, Reduced, Standard};
+        use LevelCapacity::{Critical, Expanded, Reduced, Standard};
         let next = match headroom {
             None => self.capacity.min(Standard),
-            Some(bytes) if bytes < 256 << 20 => Empty,
+            Some(bytes) if bytes < 256 << 20 => Critical,
             Some(bytes) if bytes < 512 << 20 => self.capacity.min(Reduced),
             Some(bytes) if bytes < 1 << 30 => self.capacity.min(Standard),
             Some(bytes) if expand && (bytes >= 2 << 30 || self.capacity == Expanded) => Expanded,
@@ -3419,7 +3421,7 @@ mod tests {
         assert!(budget.sample(Some(400 << 20), true));
         assert_eq!(budget.capacity.limits(), (3, 48 << 20));
         assert!(budget.sample(Some(100 << 20), true));
-        assert_eq!(budget.capacity.limits(), (0, 0));
+        assert_eq!(budget.capacity.limits(), (1, 48 << 20));
         assert!(!budget.sample(plenty, true));
         assert!(!budget.sample(None, true));
         assert!(!budget.sample(plenty, true));
@@ -3478,8 +3480,39 @@ mod tests {
 
         assert!(raster.level_budget.sample(Some(100 << 20), true));
         raster.trim_levels();
-        assert!(raster.levels.is_empty());
+        let zooms: Vec<_> = raster.levels.iter().map(|level| level.key.zoom).collect();
+        assert_eq!(zooms, [6.0]);
         assert_eq!(raster.texture.as_ref().map(TextureHandle::id), current);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_previous_zoom_is_reused_without_uploads_under_critical_pressure() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", tracedraw_core::geometry::Size::new(100.0, 50.0));
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 50.0));
+        let a = View::default();
+        let b = View { zoom: a.zoom * 2.0, ..a };
+        let mut raster = Raster::default();
+        let (first, _) = pass(&ctx, &mut raster, &doc, &a, viewport, 0.0);
+
+        assert!(raster.level_budget.sample(Some(100 << 20), true));
+        raster.level_budget.last_sample = Some(web_time::Instant::now());
+        raster.trim_levels();
+        let (second, _) = pass(&ctx, &mut raster, &doc, &b, viewport, 1.0);
+        assert_ne!(first, second);
+
+        let input = egui::RawInput { time: Some(2.0), ..Default::default() };
+        let output = ctx.run_ui(input, |ui| {
+            let (returned, _) = raster.texture(
+                ui.ctx(), &doc, doc.pages[0].id, &a, viewport, None, 1,
+                false, false, false, false, None, None,
+            ).expect("parked zoom");
+            assert_eq!(returned, first);
+            assert!(raster.job.is_none());
+        });
+        assert!(output.textures_delta.set.is_empty());
+        assert_eq!(raster.levels.len(), 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
