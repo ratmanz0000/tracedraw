@@ -1525,13 +1525,14 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
                 }
             }
         }
+        let uv = app.raster.borrow().picture_uv(tex);
         if covered.is_empty() {
-            painter.image(tex, at, full, Color32::WHITE);
+            painter.image(tex, at, uv, Color32::WHITE);
         } else {
             for part in outside(at.intersect(rect), covered) {
                 painter
                     .with_clip_rect(part)
-                    .image(tex, at, full, Color32::WHITE);
+                    .image(tex, at, uv, Color32::WHITE);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]

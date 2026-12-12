@@ -96,7 +96,9 @@
   the kept pixels exactly, and the edge is at most a quarter of the
   picture; otherwise, and for a zoom, the usual render follows. The
   picture shown is kept as pixels for it while the option is on (memory
-  the size of the picture); the whole picture is uploaded again
+  the size of the picture). The GPU texture wraps on both axes. A pan
+  shifts its sampling origin and uploads only the newly exposed strips.
+  Each corner is uploaded once, including when a strip wraps around
   (`raster::tests::a_pan_at_one_zoom_draws_only_the_uncovered_edge`:
   the result is the whole render of the new view, pixel for pixel).
   The strips of the edge are drawn together with the page's object boxes
