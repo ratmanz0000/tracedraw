@@ -113,7 +113,7 @@ pub fn install() {
         fonts().resolve_glyph_indices(req)
     });
     tracedraw_core::document::text_outline::set_lines(|req| {
-        let layout = fonts().layout(req);
+        let layout = fonts().layout_shared(req);
         // Lines past what fits the frame flow on (to a linked frame);
         // only those inside it are reported.
         layout
@@ -9241,6 +9241,29 @@ mod tests {
             ..req
         });
         assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
+    }
+
+    #[test]
+    fn the_line_callback_keeps_the_layout_for_the_caret() {
+        install();
+        let f = fonts();
+        let spans = [span("Line callback reuses the outline and caret layout")];
+        let para = ParagraphStyle::default();
+        let req = TextRequest {
+            spans: &spans,
+            frame: Some(tracedraw_core::geometry::Size::new(31.0, 23.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        assert!(!f.is_laid(&req));
+        let lines = tracedraw_core::document::text_outline::lines(&req).expect("line callback");
+        assert!(f.is_laid(&req));
+        let layout = f.layout_shared(&req);
+        for (line, laid) in lines.iter().zip(&layout.lines) {
+            assert_eq!(line.edges, laid.edges);
+            assert_eq!(line.baseline.to_bits(), laid.baseline.to_bits());
+        }
     }
 
     #[test]
