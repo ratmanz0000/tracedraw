@@ -303,7 +303,14 @@ With the Table tool, or the Text tool, a click in a cell makes it active
 and puts the caret at the character under the pointer; the Text tool
 makes no new text over the table, and a click off the table lets the
 cell go (#2438,
-`pick_drag_tests::the_text_tool_types_into_the_table_cell_clicked`). Typing, Backspace, Delete, Home, End,
+`pick_drag_tests::the_text_tool_types_into_the_table_cell_clicked`). A
+cell picked with the Shape tool (which a double click on a table with the
+Pick tool chooses) shows the caret and takes what is typed as well (#5697,
+`small_requests_tests::a_cell_picked_with_the_shape_tool_takes_what_is_typed`). The
+bar's text fields (font, size, bold, italic, underline, alignment) show
+those of the cell's text at the caret, read again when the caret, the
+cell or the drawing changes; an empty cell leaves them (#5744,
+`table_tool::tests::the_text_fields_show_the_text_at_the_caret_of_a_cell`). Typing, Backspace, Delete, Home, End,
 Ctrl+Home/End, Ctrl+A and Ctrl+B/I/U work as in text editing (formatting
 applies to the selected characters, or to the whole cell without a
 selection); Enter adds a line, Tab and Shift+Tab move to the next and

@@ -1589,6 +1589,16 @@ impl Shape {
     /// warp it to and the objects they add (contours, blends, extrusions)
     /// included. The same as [`Shape::bounds`] without live effects.
     pub fn visual_bounds(&self) -> Rect {
+        // A clip frame draws its frame and what lies inside it: a frame
+        // with live effects of its own (an envelope, an extrusion, #5999)
+        // reaches as far as they draw.
+        if let (true, ShapeKind::ClipFrame { frame, .. }) = (self.effects.is_empty(), &self.kind) {
+            if !frame.effects.is_empty() {
+                let mut f = (**frame).clone();
+                f.transform_by(self.transform);
+                return f.visual_bounds();
+            }
+        }
         if !self.has_live_effects() {
             return self.bounds();
         }
@@ -4971,7 +4981,7 @@ pub fn symmetry_back_to_turned(
 /// The most mirror lines a symmetry takes (#4272).
 pub const SYMMETRY_MAX_LINES: u8 = 32;
 
-fn symmetry_mirrors(center: Point, angle: f64, lines: u8, rotate: bool) -> Vec<Affine> {
+pub fn symmetry_mirrors(center: Point, angle: f64, lines: u8, rotate: bool) -> Vec<Affine> {
     let n = lines.clamp(1, SYMMETRY_MAX_LINES) as usize;
     let mut out = Vec::with_capacity(2 * n);
     let to_center = Affine::translate(center.to_vec2());

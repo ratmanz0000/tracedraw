@@ -127,6 +127,14 @@ job's box (bottom left at first) into the job.
 - **Mirror** left to right, **Turn 90°** counter-clockwise.
 - **Weeding frame** with its margin (5 mm): a rectangle round the job,
   cut last.
+- **Stop past the job** (off) with **Space past the job** (10 mm): the
+  end string's move back to the start (`PU0,0;`) gives way to a move to
+  `0, height of the job + space` on the second axis, the one the media
+  feeds along, so the knife is left past the job and the next job or
+  copy starts on fresh media on cutters that start where the knife
+  stands. An end string without that move gets the move first; the rest
+  of the string is sent as typed
+  (`the_knife_stops_past_the_job_when_asked`, #5577).
 - **Plan the cut order** (on): nearest outline next from the job's
   bottom-left corner, with **Inner outlines first**; off, the stacking
   order. The drawing does not change (Cut Order changes it).

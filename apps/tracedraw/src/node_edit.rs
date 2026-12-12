@@ -663,6 +663,7 @@ impl App {
             system: Default::default(),
             guides: Vec::new(),
             page_center: None,
+            from: None,
         });
         self.mark_system_clipboard(None);
         true

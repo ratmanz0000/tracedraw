@@ -202,6 +202,65 @@ pub fn thumbnail_rgba(bytes: &[u8], size: u32) -> Option<(u32, u32, Vec<u8>)> {
     drawn_rgba(bytes, size).or(stored)
 }
 
+/// How long a thumbnail may take to draw before the picture the file
+/// carries is given instead ([`thumbnail_rgba_within`]).
+pub const DRAW_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// [`thumbnail_rgba`] that answers within `wait` (#5716): the drawing is
+/// read and drawn on a thread of its own, and when that takes longer
+/// (a very large `.cdr`, or the first drawing with text in a process
+/// that has yet to read thousands of installed fonts), the small picture
+/// the file itself carries is given, or nothing, so the file manager
+/// that asked is never held up. The thread goes on to its end unseen;
+/// `keep` is dropped when it ends.
+pub fn thumbnail_rgba_within<K: Send + 'static>(
+    bytes: std::sync::Arc<Vec<u8>>,
+    size: u32,
+    wait: std::time::Duration,
+    keep: K,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let size = size.clamp(16, 2048);
+    let stored = tracedraw_core::file_preview::stored_picture(&bytes);
+    if let Some(picture) = stored.as_ref().filter(|(w, h, _)| size <= *w.max(h)) {
+        return Some(tracedraw_core::file_preview::fitted(picture, size));
+    }
+    let drawn = {
+        let bytes = bytes.clone();
+        within(wait, keep, move || drawn_rgba(&bytes, size))
+    };
+    match drawn {
+        Some(drawn) => drawn.or(stored),
+        None => stored
+            .or_else(|| tracedraw_cdr::carried_preview(&bytes))
+            .map(|p| tracedraw_core::file_preview::fitted(&p, size)),
+    }
+}
+
+/// What `work` gives, run on a thread of its own, when it comes within
+/// `wait`; `None` when it takes longer (it then runs on to its end
+/// unseen), and when no thread could be made for it. A panic in it
+/// counts as nothing made. `keep` is dropped when the work ends.
+pub fn within<T: Send + 'static, K: Send + 'static>(
+    wait: std::time::Duration,
+    keep: K,
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<Option<T>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("thumbnail".into())
+        .spawn(move || {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .ok()
+                .flatten();
+            let _ = tx.send(made);
+            drop(keep);
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    rx.recv_timeout(wait).ok()
+}
+
 /// [`thumbnail_rgba`] drawn from the drawing itself.
 fn drawn_rgba(bytes: &[u8], size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let doc = read_drawing(bytes)?;
@@ -282,15 +341,37 @@ mod com {
 
     #[implement(IThumbnailProvider, IInitializeWithStream)]
     struct Provider {
-        data: RefCell<Option<Vec<u8>>>,
+        data: RefCell<Option<std::sync::Arc<Vec<u8>>>>,
     }
 
     impl Provider {
         fn new() -> Self {
             LIVE.fetch_add(1, Ordering::SeqCst);
+            // The installed fonts are read off this thread from now, so
+            // that the first drawing with text finds them read or nearly
+            // so (#5716: thousands of fonts take a while).
+            tracedraw_text::load_in_background();
             Provider {
                 data: RefCell::new(None),
             }
+        }
+    }
+
+    /// Counted as a live object while a thumbnail is still being drawn
+    /// after its answer was given, so the library is not unloaded under
+    /// the thread.
+    struct Busy;
+
+    impl Busy {
+        fn new() -> Self {
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Busy
+        }
+    }
+
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -306,7 +387,8 @@ mod com {
             pstream: Ref<'_, IStream>,
             _grfmode: u32,
         ) -> windows::core::Result<()> {
-            *self.data.borrow_mut() = Some(read_for_thumbnail(pstream.ok()?)?);
+            *self.data.borrow_mut() =
+                Some(std::sync::Arc::new(read_for_thumbnail(pstream.ok()?)?));
             Ok(())
         }
     }
@@ -383,12 +465,20 @@ mod com {
                 return Err(E_POINTER.into());
             }
             FONTS.call_once(tracedraw_text::install);
-            let data = self.data.borrow();
-            let bytes = data.as_deref().ok_or(windows::core::Error::from(E_FAIL))?;
-            let (w, h, rgba) = std::panic::catch_unwind(|| super::thumbnail_rgba(bytes, cx))
-                .ok()
-                .flatten()
+            let bytes = self
+                .data
+                .borrow()
+                .clone()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
+            // Explorer is answered within a moment whatever the file
+            // (#5716); the library stays loaded while a drawing that
+            // took longer is still being made.
+            let (w, h, rgba) = std::panic::catch_unwind(|| {
+                super::thumbnail_rgba_within(bytes, cx, super::DRAW_WAIT, Busy::new())
+            })
+            .ok()
+            .flatten()
+            .ok_or(windows::core::Error::from(E_FAIL))?;
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -679,6 +769,81 @@ mod tests {
         let _ = thumbnail_rgba(&bytes[..bytes.len() / 3], 128);
         let _ = thumbnail_rgba(b"RIFF\0\0\0\0junk", 128);
         assert!(thumbnail_rgba(b"PK\x03\x04", 128).is_none());
+    }
+
+    /// #5716: a thumbnail that takes long to draw does not hold up who
+    /// asked. The picture the file carries is given instead, and a
+    /// drawing that comes in time is given as before.
+    #[test]
+    fn a_slow_thumbnail_gives_way_to_the_picture_the_file_carries() {
+        use std::time::{Duration, Instant};
+        // In time: what was made. Too slow: nothing, at the wait's end.
+        assert_eq!(within(Duration::from_secs(5), (), || Some(7)), Some(Some(7)));
+        assert_eq!(within(Duration::from_secs(5), (), || None::<u8>), Some(None));
+        let start = Instant::now();
+        let slow = within(Duration::from_millis(50), (), || {
+            std::thread::sleep(Duration::from_secs(2));
+            Some(7)
+        });
+        assert_eq!(slow, None);
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        // A panic is nothing made, not a wait to the end.
+        let start = Instant::now();
+        let none: Option<Option<u8>> = within(Duration::from_secs(5), (), || panic!("no"));
+        assert_eq!(none, Some(None));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // What is kept goes when the work ends, not when the wait does.
+        let kept = std::sync::Arc::new(());
+        let _ = within(Duration::from_millis(20), kept.clone(), || {
+            std::thread::sleep(Duration::from_millis(300));
+            Some(1)
+        });
+        assert_eq!(std::sync::Arc::strong_count(&kept), 2);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(std::sync::Arc::strong_count(&kept), 1);
+
+        // A `.cdr` saved with its previews: with no time to draw, the
+        // carried picture; with time, the drawing at the size asked.
+        let doc = tracedraw_core::Document::from_tdraw_bytes(
+            &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sample.tdraw"))
+                .expect("sample"),
+        )
+        .expect("drawing");
+        let mut pm = tiny_skia::Pixmap::new(96, 64).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(200, 40, 40, 255));
+        let png = tracedraw_cdr::write::Png {
+            data: pm.encode_png().expect("png"),
+            width: 96,
+            height: 64,
+        };
+        let previews = tracedraw_cdr::write::Previews {
+            thumbnail: Some(png.clone()),
+            pages: vec![png],
+            ..Default::default()
+        };
+        for version in [12u16, 20] {
+            let cdr = std::sync::Arc::new(tracedraw_cdr::write::document_to_cdr_version_with(
+                &doc, version, &previews,
+            ));
+            let (w, h, rgba) = thumbnail_rgba_within(cdr.clone(), 512, Duration::ZERO, ())
+                .expect("the carried picture");
+            assert!(w.max(h) <= 128, "{version}: {w}x{h}");
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            let red = rgba.chunks_exact(4).filter(|p| p[0] > 150 && p[1] < 90).count();
+            assert!(red * 4 > rgba.len() / 4, "{version}: {red} red pixels");
+            let (w, h, _) = thumbnail_rgba_within(cdr, 512, Duration::from_secs(120), ())
+                .expect("the drawing");
+            assert_eq!(w.max(h), 512, "{version}");
+        }
+        // A file that carries none and is not drawn in time: nothing.
+        let fixture = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/cdr/tests/fixtures/gaussian-blur.cdr"),
+        )
+        .expect("fixture");
+        assert!(tracedraw_cdr::carried_preview(&fixture).is_none());
+        assert!(tracedraw_cdr::carried_preview(b"RIFF\0\0\0\0junk").is_none());
+        assert!(tracedraw_cdr::carried_preview(b"PK\x03\x04").is_none());
     }
 
     /// #4455: the Preview Pane lays the pages out one under another, the

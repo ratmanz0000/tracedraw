@@ -522,3 +522,33 @@ left unset follow the theme; Theme default puts everything back. The
 look applies to every page shown, the pages beside the current one in
 the Multipage View too, and is kept with the settings
 (`canvas::tests::the_page_shadow_and_border_look_as_options_set`).
+
+## Edit: last look for new objects, Enter for the tool's options
+
+Two options on the Edit page, off at first:
+
+- "New objects take the outline and fill of the object selected last"
+  (`new_objects_take_last_style`, #5665): a rectangle, ellipse, polygon
+  or curve drawn takes the outline and fill of the last object selected
+  on its own, while that object is still in the drawing; with none, the
+  defaults (`last_style::tests::new_objects_take_the_look_of_the_object_selected_last`).
+- "Enter opens the options of the tool in use" (`enter_opens_tool_options`,
+  #5667): with no curve being drawn and no crop waiting, Enter on the
+  drawing opens the Options page of the tool in use, for the tools that
+  have one (`last_style::tests::enter_opens_the_options_of_the_tool_in_use`).
+- **The Text tool's key edits the selected text** (off,
+  `text_key_edits_selected_text`, #5581): with one text selected and no
+  text being edited, the key of the Text tool (F8 at first) picks the
+  tool and goes into that text, the caret after its last character. With
+  several objects selected, or an object that is no text, it only picks
+  the tool
+  (`the_text_tools_key_goes_into_the_selected_text_when_asked`).
+- **Drag selected characters to move them** (off, `drag_selected_text`,
+  #5609): while a text is edited with the Text tool, a press on its
+  selected characters (without Shift) and a drag moves them to the place
+  under the pointer when the button is let go, each with its own font,
+  size and colours, as one undo step "Move Text"; they stay selected.
+  The caret shows the place while the drag goes on. Let go on the
+  selected characters themselves, nothing moves; a press let go without
+  a drag puts the caret there
+  (`selected_characters_are_dragged_to_another_place_when_asked`).

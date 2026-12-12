@@ -132,10 +132,13 @@ pub mod shelf_docker;
 pub mod simple;
 pub mod sizes;
 pub mod slider;
+pub(crate) mod stars_show;
 pub mod status;
+pub mod help_strip;
 pub mod straighten_dialog;
 pub mod stretch_zones_dialog;
 pub mod pixel_bar;
+pub mod pixel_brush_ui;
 pub mod pixel_canvas;
 pub mod pixel_layers;
 pub mod pixel_cmds;
@@ -144,6 +147,7 @@ pub mod pixel_menu_icons;
 pub mod pixel_mode;
 pub mod pixel_styles;
 pub mod pixel_lights;
+pub mod pixel_lotc;
 pub mod symmetry_bar;
 pub mod font_size_popup;
 pub mod tab_focus;
@@ -395,6 +399,9 @@ fn set_window_title(ctx: &egui::Context, title: String) {
 }
 
 pub fn root(app: &mut App, ui: &mut Ui) {
+    // The thank-you for the stars on GitHub takes this frame's keys and
+    // clicks while it plays.
+    stars_show::begin(app, ui.ctx());
     let steps = app.step_merge_start();
     // The Color Eyedropper's sample of the window's pixels (#3040).
     app.screen_sample_frame(ui.ctx());
@@ -418,10 +425,15 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     detached::show(app, &ctx);
     // Sample from Screen: a cover over everything takes the next click.
     app.screen_pick_cover(&ctx);
+    if stars_show::show(&ctx) {
+        app.open_url(env!("CARGO_PKG_REPOSITORY"));
+    }
     // An import that asked a question first goes where it was placed.
     app.finish_waiting_import_placement();
     // The next of several files picked with File > Import (#2695).
     app.advance_import_queue();
+    // The next file dropped while an import was asking (#5883).
+    app.advance_drop_queue();
     keynav::end_frame(ui.ctx());
     tab_focus::end(ui.ctx());
     // The steps a number field made one after another are one undo step.
@@ -534,6 +546,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     crate::ui::field::set_tall_fields(app.settings.tall_number_boxes);
     crate::ui::propbar::set_alt_node_pics(app.settings.alt_node_icons);
     crate::ui::field::set_value_bars(app.settings.value_bars);
+    crate::ui::field::set_graduated(app.settings.graduated_sliders);
+    crate::ui::help_strip::begin_frame(app.settings.help_strip);
     crate::ui::propbar::set_names_above(app.settings.propbar_names_above);
     menus::invoke::set_bindings(&app.settings.shortcuts);
     menus::set_command_icons(&app.settings.command_icons);
@@ -714,6 +728,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             let split = full.right() - crate::window_buttons::WIDTH;
             let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
             let right = egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max);
+            let field_id = egui::Id::new(command_search::FIELD_RECT);
+            ui.ctx().data_mut(|d| d.remove::<egui::Rect>(field_id));
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| menus(app, ui));
             // The bar takes the whole width it is given: the empty part
             // starts after its last title. Taken from the bar's width it
@@ -726,9 +742,16 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
                 .and_then(|(titles, _)| titles.iter().map(|r| r.right()).reduce(f32::max))
                 .unwrap_or(left.left())
                 .clamp(left.left(), split);
+            // The Find Functions field stands at the end of that part:
+            // the title area stops before it. Laid over the field, it took
+            // the field's clicks (#5684).
+            let end = ui
+                .ctx()
+                .data(|d| d.get_temp::<egui::Rect>(field_id))
+                .map_or(split, |f| f.left().clamp(used, split));
             let gap = egui::Rect::from_min_max(
                 egui::pos2(used, full.top()),
-                egui::pos2(split, full.bottom()),
+                egui::pos2(end, full.bottom()),
             );
             crate::window_buttons::title_area(ui, gap);
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
@@ -1273,7 +1296,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         // (point units) pan while the wheel's notches zoom. Off at first.
         let pixel_pans = app.settings.wheel_zooms && app.settings.smooth_scroll_pans;
         let mut pixel_pan = egui::Vec2::ZERO;
-        let (scroll, notches, any_notches, zoom_delta, mods) = ui.input(|i| {
+        let (scroll, notches, any_notches, zoom_delta, mods, fingers) = ui.input(|i| {
             // Wheel notches this frame (the smoothed delta is spread
             // over several frames, so the zoom steps come from the
             // raw events).
@@ -1335,6 +1358,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                 any_notches,
                 i.zoom_delta(),
                 i.modifiers,
+                i.multi_touch().is_some(),
             )
         });
         let hover = response.hover_pos().or_else(|| {
@@ -1365,11 +1389,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             };
             let anchor = if app.settings.wheel_zoom_centers && zoom_delta == 1.0 && wheel_zooms {
                 let center = canvas_rect.center();
-                if notches != 0.0 && h != center {
-                    app.view.pan(center - h);
+                // Where the pointer is, a pointer the last notch sent to
+                // the middle and the system has not moved yet included
+                // (#5839).
+                let at = crate::view_motion::pointer_after_warp(h, &mut app.wheel_warp);
+                if notches != 0.0 && at != center {
+                    app.view.pan(center - at);
                     if !crate::files::WEB {
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::CursorPosition(center));
+                        app.wheel_warp = Some((h, center));
                     }
                 }
                 center
@@ -1394,6 +1423,24 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     .ctx()
                     .data(|d| d.get_temp::<bool>(pan_id))
                     .unwrap_or(false);
+            // Ctrl+wheel turned in notches (a mouse wheel): egui makes it
+            // a zoom of its own size, spread over a few frames, and one
+            // notch at a 1 % step zoomed from 38 % to 214 %. A notch
+            // zooms by Zoom per wheel notch, as a plain notch does
+            // (#5855); a pinch and a touchpad's fine steps keep egui's
+            // even zoom.
+            let notch_id = egui::Id::new("ctrl_wheel_notched");
+            if (mods.ctrl || mods.command) && wheel_points != egui::Vec2::ZERO {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(notch_id, wheel_notched));
+            }
+            let ctrl_notches = zoom_delta != 1.0
+                && !pinched
+                && !fingers
+                && ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(notch_id))
+                    .unwrap_or(false);
             if pixel_pan != egui::Vec2::ZERO && zoom_delta == 1.0 {
                 app.view.pan(pixel_pan);
             } else if ctrl_pans {
@@ -1403,6 +1450,17 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     } else {
                         wheel_points
                     });
+                }
+            } else if ctrl_notches {
+                if notches != 0.0 {
+                    if app.settings.smooth_zoom && !app.settings.light_zoom {
+                        let now = ui.input(|i| i.time);
+                        app.zoom_glide.set_eased(app.settings.eased_zoom);
+                        app.zoom_glide.add(notches, step, anchor, now, &app.view);
+                    } else {
+                        app.zoom_glide.stop();
+                        app.view.zoom_at(anchor, zoom_factor);
+                    }
                 }
             } else if zoom_delta != 1.0 {
                 app.view.zoom_at(h, zoom_delta);
@@ -1569,6 +1627,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 
     // Scrollbars, document navigator, page tabs, Navigator button.
     window_bars::window_bars(app, ui, full, canvas_rect, ruler);
+    help_strip::draw(app, ui, canvas_rect);
 
     if app.show_rulers {
         rulers::rulers(app, ui, full);
@@ -2878,6 +2937,8 @@ mod tests {
     fn ctrl_from_the_keys_on_the_drawing_keeps_the_pen_to_the_constrain_angle() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+        app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
         app.settings.autocorrect.enabled = false;
         app.show_welcome = false;
         app.set_workspace(crate::app::Workspace::Touch);
@@ -3646,6 +3707,47 @@ mod tests {
         egui::Popup::close_all(&ctx);
         key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
         assert!(app.selection.is_empty());
+    }
+
+    /// A picture imported is one undo step, Import: Ctrl+Z takes it away
+    /// at once and Ctrl+Shift+Z brings it back (#5882: its link to the
+    /// file was a step of its own, so the first Ctrl+Z seemed to do
+    /// nothing).
+    #[test]
+    fn a_picture_imported_goes_and_comes_back_with_one_key_each() {
+        use egui::{Key, Modifiers};
+        let ctx = crate::theme::ui_context();
+        let mut app = mixed_app();
+        app.show_welcome = false;
+        frame(&ctx, &mut app);
+        let dir = std::env::temp_dir().join("td-import-undo-5882");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let png = dir.join("picture.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 30, 255]))
+            .save(&png)
+            .expect("png");
+        let n0 = shape_count(&app);
+        app.import_picked_many(vec![png]);
+        frame(&ctx, &mut app);
+        let at = app.canvas_rect.center();
+        click(&ctx, &mut app, at, egui::PointerButton::Primary);
+        assert_eq!(shape_count(&app), n0 + 1, "placed");
+        let id = app.selection[0];
+        assert!(app.bitmap_link(id).is_some(), "linked to its file");
+        assert_eq!(app.engine.undo_label(), Some("Import"));
+        key(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(shape_count(&app), n0, "one Ctrl+Z takes it away");
+        assert_eq!(app.engine.redo_label(), Some("Import"));
+        key(
+            &ctx,
+            &mut app,
+            Key::Z,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        assert_eq!(shape_count(&app), n0 + 1, "one Ctrl+Shift+Z brings it back");
+        assert!(app.bitmap_link(id).is_some(), "with its link");
+        assert_eq!(app.engine.redo_label(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The browser reports its dark mode as the system theme: the

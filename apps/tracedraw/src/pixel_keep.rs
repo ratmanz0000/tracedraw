@@ -130,6 +130,8 @@ struct SavedLayer {
     style: Option<crate::pixel_style::LayerStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<crate::pixel_text::PixelText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fill: Option<crate::pixel_fill::FillLayer>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,6 +183,7 @@ pub fn save(pi: &PixelImage, png: &[u8]) -> Option<String> {
                 },
                 style: l.style,
                 text: l.text.clone(),
+                fill: l.fill,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -224,6 +227,7 @@ pub fn load(text: &str, png: &[u8]) -> Option<(Vec<PixelLayer>, usize)> {
                 adjust: s.adjust,
                 style: s.style,
                 text: s.text,
+                fill: s.fill,
             })
         })
         .collect::<Option<Vec<_>>>()?;

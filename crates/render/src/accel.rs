@@ -61,6 +61,12 @@ pub(crate) fn on_screen(on_screen: bool) -> OnScreen {
     OnScreen(ON_SCREEN.with(|c| c.replace(on_screen)))
 }
 
+/// Whether the shadows drawn on this thread now go to the screen (not
+/// to an export, a print or Convert to Bitmap).
+pub(crate) fn drawing_on_screen() -> bool {
+    ON_SCREEN.with(|c| c.get())
+}
+
 /// Box blur `pm` with `passes` passes of `radius`: on the graphics card
 /// when one is handed over, the layer is shown on screen and large
 /// enough, else on the CPU.

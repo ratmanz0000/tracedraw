@@ -103,6 +103,29 @@ change marked `TraceDraw:` in a comment.
   0.5 while pressed. The arithmetic is in `web/pen_pressure.rs`, which
   uses nothing of the crate but egui; TraceDraw's tests include and run
   it (`eframe_web_pen_pressure::tests`).
+- Change: a graphics card lost while the window is open stops the
+  painting, not the program (#5610). egui-wgpu panics when the card
+  gives it no buffer for a frame's shapes ("Failed to create staging
+  buffer for index data"), which is what a lost device answers, with no
+  error reported first. `native/card_lost.rs` keeps a flag the
+  application sets from wgpu's device-lost callback
+  (`eframe::note_card_lost`, read with `eframe::card_is_lost`);
+  `wgpu_integration.rs` paints through `card_lost::painted`, which
+  paints nothing once the flag is set and takes a panic of the painter
+  raised with the flag set as a frame not painted (any other panic goes
+  on), then asks for another frame so that the application's `logic`
+  runs: TraceDraw backs the open drawings up there and starts again
+  (`gpu::start_again_after_card_lost`). TraceDraw's tests include and
+  run the guard (`gpu::eframe_card_lost::tests`).
+- Change: on macOS, a program run from inside an app bundle
+  (`….app/Contents/MacOS/`) no longer sets the application's icon at run
+  time (`native/app_icon.rs`), so the Dock keeps the bundle's own icon.
+  The icon set at run time replaced it while the program was open, and
+  TraceDraw's window icon, drawn edge to edge, looked bigger in the Dock
+  than the bundle's icon shown when the program is closed (#5985). A
+  program run on its own still sets it. The check is in
+  `native/app_bundle.rs`; TraceDraw's tests include and run it
+  (`splash::eframe_app_bundle::tests`).
 - Change: the application can keep a paste shortcut from egui-winit's
   clipboard text read (#1488). egui-winit reads the clipboard as text on
   every Ctrl+V, before the application sees the key. On X11, an owner
@@ -496,3 +519,11 @@ change marked `TraceDraw:` in a comment.
   program was ended at once with "panic in a function that cannot
   unwind" and the drawing was lost (#4017, #4042). One event left out
   (a redraw, a pointer move) costs nothing next to that.
+- Change: Windows, a `WM_CHAR` that no key press came before reaches
+  the program as text (`platform_impl/windows/keyboard.rs`,
+  `orphan_char`). Typing programs for fonts made before Unicode post
+  their letters so; winit dropped every such character because it found
+  no key event to attach it to, and those letters never appeared
+  (#5889). The character comes as a key event with an unknown key and
+  only its text, so it types and never runs a shortcut; surrogate pairs
+  are joined and control characters left out.

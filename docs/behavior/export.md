@@ -191,6 +191,13 @@ Preferences saved before are brought back to off once (upgrade 7,
   that draws the same curve in PDF, AI, EPS, PostScript and EMF, and
   stay quadratic in SVG; only DXF, WMF and PLT, which have no curves of
   that kind, approximate them with short lines.
+- Transparency in EPS and PostScript: the format has none. A fully
+  transparent object is left out, a partly transparent one is written in
+  the colour it shows on white, and a picture's transparent parts stay
+  clear (a masked picture; soft edges become hard ones, on white).
+- A fountain fill placed by its Interactive Fill nodes keeps its place in
+  SVG, PDF, EPS and PostScript, and comes back there when the file is
+  opened (`crates/io/tests/placed_fills_round_trip.rs`).
 - The preview and estimate are worked out again only when the drawing,
   the page, the selection or a setting changes.
 - OK asks where to save; the file name is the drawing's with the format's

@@ -656,6 +656,138 @@ pub fn smooth_bitmaps() -> bool {
     SMOOTH_BITMAPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Options > Display > Fine picture resampling (#5924): off at first.
+/// On, exports and other final renders (not the drawing window) draw a
+/// picture shown smaller than its pixels from a copy resampled to the
+/// size drawn with a Lanczos-3 filter, and an enlarged one with bicubic
+/// smoothing, instead of the bilinear smoothing of the nearest reduced
+/// level. Slower, sharper, with less shimmer in fine detail.
+static FINE_RESAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the fine resampling of pictures in final renders on or off.
+pub fn set_fine_resampling(on: bool) {
+    FINE_RESAMPLING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether final renders resample pictures finely ([`set_fine_resampling`]).
+pub fn fine_resampling() -> bool {
+    FINE_RESAMPLING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The largest side [`decode_resampled`] makes: a picture drawn larger
+/// than this keeps the usual way.
+const RESAMPLED_MAX_SIDE: u32 = 16384;
+
+/// `level` of the picture `png` resampled to `w` x `h` pixels with
+/// [`lanczos`], kept in the cache like the levels. `None` for a size of
+/// nothing or past [`RESAMPLED_MAX_SIDE`], or a picture that does not
+/// decode.
+pub(crate) fn decode_resampled(png: &[u8], level: u32, w: u32, h: u32) -> Option<Arc<Pixmap>> {
+    if w == 0 || h == 0 || w > RESAMPLED_MAX_SIDE || h > RESAMPLED_MAX_SIDE {
+        return None;
+    }
+    let budget = budget();
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    (fingerprint(png), level.min(MAX_LEVEL), w, h, "lanczos").hash(&mut hs);
+    made_once(hs.finish(), budget, || {
+        let src = decode_level_in(png, level.min(MAX_LEVEL), budget)?;
+        lanczos(&src, w, h).map(Arc::new)
+    })
+}
+
+/// The Lanczos-3 kernel at `x`.
+fn lanczos3(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1e-9 {
+        1.0
+    } else if x >= 3.0 {
+        0.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        3.0 * px.sin() * (px / 3.0).sin() / (px * px)
+    }
+}
+
+/// For each of `to` output samples along a side of `from` input
+/// samples: the first input sample it reads and the weights of the
+/// samples from there, which sum to one. Reducing, the kernel widens by
+/// the ratio, so every input sample counts.
+fn lanczos_taps(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    let scale = to as f64 / from as f64;
+    let stretch = if scale < 1.0 { 1.0 / scale } else { 1.0 };
+    let reach = 3.0 * stretch;
+    (0..to)
+        .map(|i| {
+            let centre = (i as f64 + 0.5) / scale - 0.5;
+            let first = (centre - reach).ceil().max(0.0) as usize;
+            let last = ((centre + reach).floor() as isize).clamp(0, from as isize - 1) as usize;
+            let first = first.min(last);
+            let mut ws: Vec<f64> = (first..=last)
+                .map(|j| lanczos3((j as f64 - centre) / stretch))
+                .collect();
+            let sum: f64 = ws.iter().sum();
+            if sum.abs() > 1e-12 {
+                ws.iter_mut().for_each(|w| *w /= sum);
+            } else {
+                ws.iter_mut().for_each(|w| *w = 0.0);
+                let n = ws.len();
+                ws[((centre.round().max(0.0) as usize).min(last) - first).min(n - 1)] = 1.0;
+            }
+            (first, ws.into_iter().map(|w| w as f32).collect())
+        })
+        .collect()
+}
+
+/// `src` resampled to `w` x `h` with a separable Lanczos-3 filter, on its
+/// premultiplied pixels; the ringing the filter makes is clamped, each
+/// colour kept within its alpha. `None` for a size of nothing.
+pub(crate) fn lanczos(src: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || sw == 0 || sh == 0 {
+        return None;
+    }
+    let from = src.data();
+    // Across: sh rows of w samples.
+    let across = lanczos_taps(sw, w);
+    let mut mid = vec![0f32; w * sh * 4];
+    for y in 0..sh {
+        let row = &from[y * sw * 4..(y + 1) * sw * 4];
+        for (x, (first, ws)) in across.iter().enumerate() {
+            let mut acc = [0f32; 4];
+            for (k, wt) in ws.iter().enumerate() {
+                let at = (first + k) * 4;
+                for c in 0..4 {
+                    acc[c] += row[at + c] as f32 * wt;
+                }
+            }
+            mid[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&acc);
+        }
+    }
+    // Down: h rows of w samples.
+    let down = lanczos_taps(sh, h);
+    let mut out = Pixmap::new(w as u32, h as u32)?;
+    let to = out.data_mut();
+    for (y, (first, ws)) in down.iter().enumerate() {
+        for x in 0..w {
+            let mut acc = [0f32; 4];
+            for (k, wt) in ws.iter().enumerate() {
+                let at = ((first + k) * w + x) * 4;
+                for c in 0..4 {
+                    acc[c] += mid[at + c] * wt;
+                }
+            }
+            let a = acc[3].round().clamp(0.0, 255.0);
+            let px = &mut to[(y * w + x) * 4..(y * w + x) * 4 + 4];
+            for c in 0..3 {
+                px[c] = acc[c].round().clamp(0.0, a) as u8;
+            }
+            px[3] = a as u8;
+        }
+    }
+    Some(out)
+}
+
 /// [`decode_level`] for the screen: a reduced level lightly sharpened
 /// while [`sharpen_reduced`] is on (kept apart from the plain levels,
 /// which the next levels are made from and exports draw).
@@ -791,6 +923,41 @@ pub(crate) fn decodes_of(png: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Lanczos copy of fine resampling (#5924): a flat colour stays
+    /// that colour, and one-pixel stripes reduced to a third come out an
+    /// even grey instead of the bands a sampled reduction leaves.
+    #[test]
+    fn lanczos_keeps_flat_colours_and_averages_fine_stripes() {
+        let mut flat = Pixmap::new(30, 20).expect("pixmap");
+        flat.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
+        let small = lanczos(&flat, 7, 5).expect("resampled");
+        assert_eq!((small.width(), small.height()), (7, 5));
+        for px in small.data().chunks(4) {
+            assert_eq!(px, [200, 100, 50, 255]);
+        }
+        let mut stripes = Pixmap::new(90, 9).expect("pixmap");
+        for (i, px) in stripes.data_mut().chunks_mut(4).enumerate() {
+            let v = if (i % 90) % 2 == 0 { 255 } else { 0 };
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        let small = lanczos(&stripes, 30, 3).expect("resampled");
+        // Away from the sides, every pixel is near the middle grey.
+        for y in 0..3 {
+            for x in 3..27 {
+                let v = small.data()[(y * 30 + x) * 4];
+                assert!((110..=145).contains(&v), "{x},{y}: {v}");
+            }
+        }
+        // Enlarging keeps the colour within its alpha.
+        let mut dot = Pixmap::new(3, 3).expect("pixmap");
+        dot.data_mut()[16..20].copy_from_slice(&[128, 0, 0, 128]);
+        let big = lanczos(&dot, 12, 12).expect("resampled");
+        for px in big.data().chunks(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+        }
+        assert!(lanczos(&dot, 0, 4).is_none());
+    }
 
     fn rows_png(width: u32, height: u32, color: png::ColorType, animated: bool) -> Vec<u8> {
         let samples = (width * height) as usize * color.samples();

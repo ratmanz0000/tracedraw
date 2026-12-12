@@ -25,8 +25,13 @@ pub const EFFECTS: &[EffectSpec] = &[
         params: &[
             range("distortion", -100.0, 100.0, 0.0, 1.0),
             range("fringe", -100.0, 100.0, 0.0, 1.0),
+            range("fringe_blue", -100.0, 100.0, 0.0, 1.0),
             range("corner_light", -100.0, 100.0, 0.0, 1.0),
+            range("vertical", -100.0, 100.0, 0.0, 1.0),
+            range("horizontal", -100.0, 100.0, 0.0, 1.0),
+            range("angle", -45.0, 45.0, 0.0, 0.1),
             range("scale", 50.0, 150.0, 100.0, 1.0),
+            choice("edge", &["repeat_edges", "transparent"], 0),
         ],
         apply: lens_correction,
         reach: no_reach,
@@ -83,22 +88,38 @@ pub const EFFECTS: &[EffectSpec] = &[
 
 /// Lens faults put right: barrel (Distortion below 0 pulls the edges in,
 /// above 0 pushes them out to undo a barrel), coloured fringes (red and
-/// blue scaled apart), darker or lighter corners, and a scale to fill
-/// the frame.
+/// cyan with Fringe, blue and yellow with Blue fringe), darker or lighter
+/// corners, leaning lines (Vertical widens the top or the bottom,
+/// Horizontal the left or the right side), a turn to straighten the
+/// picture (Angle, degrees) and a scale to fill the frame; past the
+/// picture's edge the edge pixels repeat or it stays clear.
 pub fn lens_correction(img: &RgbaImage, p: &P) -> RgbaImage {
     let (w, h) = img.dimensions();
     let k = p.f32("distortion") / 100.0 * 0.5;
     let fringe = p.f32("fringe") / 100.0 * 0.01;
+    let fringe_blue = p.f32("fringe_blue") / 100.0 * 0.01;
     let light = p.f32("corner_light") / 100.0;
+    let vert = p.f32("vertical") / 100.0 * 0.5;
+    let horiz = p.f32("horizontal") / 100.0 * 0.5;
+    let (sin, cos) = p.f32("angle").to_radians().sin_cos();
     let scale = (p.f32("scale") / 100.0).max(0.01);
+    let clear = p.i("edge") == 1;
     let (cx, cy) = (w as f32 / 2.0 - 0.5, h as f32 / 2.0 - 0.5);
+    let (hw, hh) = ((w as f32 / 2.0).max(1.0), (h as f32 / 2.0).max(1.0));
     let half = ((w * w + h * h) as f32).sqrt().max(1.0) / 2.0;
     map_px(img, |x, y, _| {
-        let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+        let (ox, oy) = (x as f32 - cx, y as f32 - cy);
+        // Turned back by the angle.
+        let (mut dx, mut dy) = (ox * cos + oy * sin, oy * cos - ox * sin);
+        // Leaning lines: each row (column) taken from a narrower or wider
+        // one of the photo.
+        let (ny, nx) = (dy / hh, dx / hw);
+        dx *= 1.0 + vert * ny;
+        dy *= 1.0 + horiz * nx;
         let r2 = (dx * dx + dy * dy) / (half * half);
         let f = (1.0 + k * r2) / scale;
-        let at = |g: f32| bilinear(img, cx + dx * f * g, cy + dy * f * g, false);
-        let (r, g, b) = (at(1.0 + fringe), at(1.0), at(1.0 - fringe));
+        let at = |g: f32| bilinear(img, cx + dx * f * g, cy + dy * f * g, clear);
+        let (r, g, b) = (at(1.0 + fringe), at(1.0), at(1.0 - fringe + fringe_blue));
         let m = (1.0 + light * r2).max(0.0);
         Rgba([
             clamp8(r[0] as f32 * m),
@@ -271,6 +292,20 @@ mod tests {
         let bent = apply_effect(&src, &with("lens_correction", &[("distortion", 100.0)]));
         assert_eq!(bent.get_pixel(20, 20), src.get_pixel(20, 20), "centre kept");
         assert_ne!(bent, src);
+        // Leaning lines and a turn change it; a clear edge leaves the
+        // corners see-through once the picture is turned.
+        let lean = apply_effect(&src, &with("lens_correction", &[("vertical", 60.0)]));
+        assert_ne!(lean, src);
+        assert_eq!(lean.get_pixel(20, 20), src.get_pixel(20, 20), "centre kept");
+        let turned = apply_effect(
+            &src,
+            &with("lens_correction", &[("angle", 20.0), ("edge", 1.0)]),
+        );
+        assert_eq!(turned.get_pixel(0, 0)[3], 0, "clear past the edge");
+        let repeat = apply_effect(&src, &with("lens_correction", &[("angle", 20.0)]));
+        assert_eq!(repeat.get_pixel(0, 0)[3], 255, "edge pixels repeat");
+        let blue = apply_effect(&src, &with("lens_correction", &[("fringe_blue", 100.0)]));
+        assert_ne!(blue, src);
         let lit = apply_effect(&src, &with("lens_correction", &[("corner_light", -100.0)]));
         assert!(lit.get_pixel(1, 1)[0] < 128, "corners darker");
         assert!(lit.get_pixel(21, 21)[0] >= 250, "centre nearly as it was");

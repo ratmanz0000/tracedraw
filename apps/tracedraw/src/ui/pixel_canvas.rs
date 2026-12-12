@@ -27,6 +27,8 @@ pub fn extras(app: &mut App, ui: &mut Ui, resp: &Response, area: Rect) {
     }
     text_box(app, ui, area);
     ask_box(app, ui.ctx());
+    crate::ui::pixel_brush_ui::color_range_box(app, ui.ctx());
+    crate::ui::pixel_lotc::actions_window(app, ui.ctx());
 }
 
 /// A tool that paints with a round brush: its right-click menu sets the

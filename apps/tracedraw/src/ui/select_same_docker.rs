@@ -18,6 +18,16 @@ fn heading(ui: &mut Ui, key: &str) {
     ui.add_space(4.0);
 }
 
+/// A labelled 0 to 100 % slider of the colour frame (#5583).
+fn part_slider(ui: &mut egui::Ui, key: &str, v: &mut f64, w: f32) {
+    ui.label(RichText::new(tr(key)).small().color(Tokens::text_dim()));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = (w - 70.0).max(60.0);
+        ui.add(egui::Slider::new(v, 0.0..=100.0).suffix(" %").fixed_decimals(0))
+            .rich_tip(crate::ui::tips::pair(key, &format!("{key}_desc")));
+    });
+}
+
 fn check(ui: &mut Ui, checked: &mut bool, key: &'static str, width: f32) {
     let response = ui
         .allocate_ui_with_layout(
@@ -144,8 +154,13 @@ pub fn select_same(app: &mut App, ui: &mut Ui) {
         ],
     ) + ui.spacing().icon_width
         + ui.spacing().icon_spacing;
+    let mut alike = options.color_tolerance > 0.0;
+    let mut alike_shown = false;
     if width >= 200.0 && (width - 8.0) / 2.0 >= property_width {
         let column_width = (width - 8.0) / 2.0;
+        let alike_width = widest_label(ui, &["same.opacity", "same.colors_alike"])
+            + ui.spacing().icon_width
+            + ui.spacing().icon_spacing;
         egui::Grid::new("same_attributes")
             .num_columns(2)
             .min_col_width(column_width)
@@ -171,6 +186,12 @@ pub fn select_same(app: &mut App, ui: &mut Ui) {
                 check(ui, &mut options.font, "same.font", column_width);
                 check(ui, &mut options.font_size, "same.font_size", column_width);
                 ui.end_row();
+                if alike_width <= column_width {
+                    check(ui, &mut options.opacity, "same.opacity", column_width);
+                    check(ui, &mut alike, "same.colors_alike", column_width);
+                    ui.end_row();
+                    alike_shown = true;
+                }
             });
     } else {
         check(ui, &mut options.fill, "same.fill", width);
@@ -211,6 +232,73 @@ pub fn select_same(app: &mut App, ui: &mut Ui) {
                     );
                     tolerance(ui, &mut options.tolerance_mm, width);
                 }
+            });
+    }
+    // Colours alike, not only the same (#5583): on while the tolerance is above 0.
+    if !alike_shown {
+        check(ui, &mut options.opacity, "same.opacity", width);
+        check(ui, &mut alike, "same.colors_alike", width);
+    }
+    if alike != (options.color_tolerance > 0.0) {
+        options.color_tolerance = if alike { 10.0 } else { 0.0 };
+    }
+    if alike {
+        egui::Frame::new()
+            .fill(Tokens::field())
+            .corner_radius(4.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let w = ui.available_width();
+                ui.label(RichText::new(tr("same.color_tolerance")).color(Tokens::text_dim()))
+                    .rich_tip(crate::ui::tips::pair("same.color_tolerance", "same.color_tolerance_desc"));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = (w - 70.0).max(60.0);
+                    ui.add(
+                        egui::Slider::new(&mut options.color_tolerance, 1.0..=100.0)
+                            .suffix(" %")
+                            .fixed_decimals(0),
+                    )
+                    .rich_tip(crate::ui::tips::pair("same.color_tolerance", "same.color_tolerance_desc"));
+                });
+                use tracedraw_core::select_same::ColorMeasure;
+                let key = |m: ColorMeasure| match m {
+                    ColorMeasure::Perceptual => "same.measure_perceptual",
+                    ColorMeasure::Hue => "same.measure_hue",
+                    ColorMeasure::Saturation => "same.measure_saturation",
+                    ColorMeasure::Lightness => "same.measure_lightness",
+                    ColorMeasure::Rgb => "same.measure_rgb",
+                    ColorMeasure::DeltaE76 => "same.measure_de76",
+                    ColorMeasure::OkLab => "same.measure_oklab",
+                    ColorMeasure::Hsb => "same.measure_hsb",
+                    ColorMeasure::Separate => "same.measure_separate",
+                };
+                egui::ComboBox::from_id_salt("same_color_measure")
+                    .selected_text(tr(key(options.color_measure)))
+                    .width(w)
+                    .show_ui(ui, |ui| {
+                        for m in ColorMeasure::ALL {
+                            ui.selectable_value(&mut options.color_measure, m, tr(key(m)));
+                        }
+                    })
+                    .response
+                    .rich_tip(crate::ui::tips::pair("same.color_measure", "same.color_measure_desc"));
+                // Hue, saturation and lightness each with its own
+                // tolerance (#5583).
+                if options.color_measure == ColorMeasure::Separate {
+                    for (key, v) in [
+                        ("same.hue_tolerance", &mut options.hue_tolerance),
+                        ("same.saturation_tolerance", &mut options.saturation_tolerance),
+                        ("same.lightness_tolerance", &mut options.lightness_tolerance),
+                    ] {
+                        part_slider(ui, key, v, w);
+                    }
+                }
+                if options.opacity {
+                    part_slider(ui, "same.opacity_tolerance", &mut options.opacity_tolerance, w);
+                }
+                check(ui, &mut options.gradient_colors, "same.gradient_colors", w);
+                check(ui, &mut options.spot_ink, "same.spot_ink", w);
             });
     }
     heading(ui, "same.scope");

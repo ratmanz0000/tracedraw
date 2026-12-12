@@ -110,10 +110,19 @@ impl App {
         };
     }
 
+    /// Whether node tracking (Options > Display) takes a press at `p`
+    /// (page space) for a node: it is on, one object is selected and `p`
+    /// is on one of its nodes. With several objects selected a drag moves
+    /// them all, wherever it begins: begun on a node, it pulled that node
+    /// out of its curve instead (#5687).
+    pub(crate) fn tracks_node_at(&self, p: Point) -> bool {
+        self.settings.node_tracking && self.selection.len() == 1 && self.node_at(p).is_some()
+    }
+
     /// Node tracking (Options > Display): a press with the Pick tool on a
     /// node of a selected curve chooses that node and starts dragging it.
     pub(crate) fn start_tracked_node_drag(&mut self, p: Point) -> bool {
-        if !self.settings.node_tracking {
+        if !self.tracks_node_at(p) {
             return false;
         }
         let Some(hit) = self.node_at(p) else {
@@ -2089,22 +2098,34 @@ impl App {
         self.choose_nodes_at(&spots);
     }
 
+    /// Close Curve: with nodes chosen, the open subpaths that hold them;
+    /// with none, every open subpath of the curves being edited. A curve
+    /// combined of several open curves closes each of them; only its
+    /// first one closed before (#5649).
     pub fn close_selected_curves(&mut self) {
-        let ids: Vec<ShapeId> = if self.node_selection.is_empty() {
-            self.node_targets()
+        let mut chosen: Vec<(ShapeId, Option<Vec<usize>>)> = Vec::new();
+        if self.node_selection.is_empty() {
+            chosen.extend(self.node_targets().into_iter().map(|id| (id, None)));
         } else {
-            self.node_selection.iter().map(|(id, _)| *id).collect()
-        };
+            for (id, index) in &self.node_selection {
+                match chosen.iter_mut().find(|(c, _)| c == id) {
+                    Some((_, Some(v))) => v.push(*index),
+                    Some(_) => {}
+                    None => chosen.push((*id, Some(vec![*index]))),
+                }
+            }
+        }
         let mut cmds = Vec::new();
-        for id in ids {
+        for (id, indices) in chosen {
             if let Some((path, _, _)) = self.path_of(id) {
-                let np = nodes::close_subpath(&path, 0);
+                let np = nodes::close_subpaths(&path, indices.as_deref());
+                if np.elements().len() == nodes::normalize(&path).elements().len() {
+                    continue;
+                }
+                let closed = nodes::all_closed(&np);
                 cmds.push(Command::SetShapeKind {
                     shape: id,
-                    kind: ShapeKind::Path {
-                        path: np,
-                        closed: true,
-                    },
+                    kind: ShapeKind::Path { path: np, closed },
                 });
             }
         }
@@ -2394,6 +2415,9 @@ impl App {
     pub fn toggle_object_hinting(&mut self) {
         let ids = self.selection.clone();
         let all_on = ids.iter().all(|id| self.object_hinted(*id));
+        // One step for the whole selection, the move onto the pixel grid
+        // with it: it was a step an object and another for the move.
+        let mark = self.engine.begin_group();
         for id in &ids {
             let Some(s) = self.doc().find_shape(*id).cloned() else {
                 continue;
@@ -2408,6 +2432,7 @@ impl App {
         if !all_on {
             self.align_shapes_to_pixel_grid(&ids);
         }
+        self.engine.end_group(mark, "Object Hinting");
     }
 
     /// Re-align hinted objects among `ids` (after a transform).

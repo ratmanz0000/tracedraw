@@ -17,7 +17,7 @@ struct TileKey {
     origin: [i64; 2],
     zoom: u64,
     margin: u32,
-    flags: [bool; 7],
+    flags: [bool; 9],
 }
 
 #[derive(Default)]
@@ -106,6 +106,8 @@ pub fn render_page_viewport_tiles(
         opts.draft,
         opts.paper,
         opts.smooth_bitmaps,
+        super::fine_resampling(),
+        super::sharpen_reduced(),
     ];
     let core = IntRect::from_xywh(margin as i32, margin as i32, SIDE as u32, SIDE as u32)?;
     let stride = opts.width as usize * 4;

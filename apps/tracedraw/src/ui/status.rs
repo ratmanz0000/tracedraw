@@ -14,6 +14,7 @@ use crate::ui::tips::RichTip;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 use tracedraw_core::document::ShapeKind;
+use tracedraw_core::ShapeId;
 
 /// Height of the bar: a 1 px line, then 41 px.
 pub const BAR_H: f32 = 42.0;
@@ -91,6 +92,60 @@ pub fn tool_hint_for(tool: Tool, nothing_selected: bool) -> String {
 /// "Rectangle on Layer 1", "3 Objects Selected on Layer 1", and with the
 /// Shape tool "Curve: 17 Nodes". Empty with nothing selected.
 pub fn object_info(app: &App) -> String {
+    let info = object_info_plain(app);
+    // Options > Display: the selection's area after it (#5508).
+    if !app.settings.status_area || app.text_edit.is_some() || app.selection.is_empty() {
+        return info;
+    }
+    let area = selection_area_text(app);
+    if area.is_empty() {
+        info
+    } else if info.is_empty() {
+        area
+    } else {
+        format!("{info}    {area}")
+    }
+}
+
+thread_local! {
+    /// The area text of the selection last asked for, by drawing,
+    /// revision and selection: worked out once, not every frame.
+    static AREA_TEXT: std::cell::RefCell<Option<((u64, u64, Vec<ShapeId>), String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// "Area 0.2919 m² · Box area 0.3716 m²": what the selected objects
+/// cover and the area of their boxes, added up, in the drawing's units
+/// through the drawing scale (#5508).
+fn selection_area_text(app: &App) -> String {
+    let key = (app.engine.instance(), app.engine.revision(), app.selection.clone());
+    if let Some(t) = AREA_TEXT.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
+        return t;
+    }
+    let sizes = crate::sizes::object_sizes(&app.selected_rc());
+    let text = area_line(app.units, &sizes);
+    AREA_TEXT.with(|c| *c.borrow_mut() = Some((key, text.clone())));
+    text
+}
+
+/// The area line for `sizes`: the area covered by the closed objects
+/// (when any) and the box area.
+pub(crate) fn area_line(units: crate::app::Units, sizes: &crate::sizes::ObjectSizes) -> String {
+    if sizes.objects == 0 {
+        return String::new();
+    }
+    let boxes = crate::sizes::area_text(units, sizes.box_area, true);
+    if sizes.closed > 0 {
+        trf(
+            "status.area_and_box",
+            &[("area", &crate::sizes::area_text(units, sizes.filled_area, true)), ("box", &boxes)],
+        )
+    } else {
+        trf("status.box_area", &[("box", &boxes)])
+    }
+}
+
+fn object_info_plain(app: &App) -> String {
     if let Some(te) = &app.text_edit {
         // Typing in a linked text changes the texts linked with it (#1568).
         let doc = app.doc();
@@ -709,6 +764,22 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     if outline_hit && doc {
         app.open_outline_pen();
     }
+    // The part X chose for the eyedropper's Shift+click, underlined
+    // while Options > Edit > "X, Shift+X and D" is on (#5666).
+    if doc && app.settings.fill_outline_keys {
+        let part = if app.color_target_outline {
+            outline_part
+        } else {
+            fill_part
+        };
+        painter.line_segment(
+            [
+                Pos2::new(part.left() + 2.0, part.bottom() - 1.5),
+                Pos2::new(part.right() - 2.0, part.bottom() - 1.5),
+            ],
+            egui::Stroke::new(2.0, Tokens::tool_active()),
+        );
+    }
 
     // Proof colours.
     let proof_resp = ui
@@ -1309,5 +1380,30 @@ mod tests {
         app.units = crate::app::Units::Points;
         assert!(outline_text(&app, &s).ends_with("0.567 pt"));
         assert_eq!(outline_text(&app, &None), "None");
+    }
+}
+
+#[cfg(test)]
+mod area_line_tests {
+    use super::*;
+
+    /// #5508: the area line gives the covered area and the box area;
+    /// with no closed object, the box area alone.
+    #[test]
+    fn the_area_line_shows_the_covered_and_box_areas() {
+        crate::i18n::set_language("en");
+        let s = crate::sizes::ObjectSizes {
+            rows: Vec::new(),
+            objects: 2,
+            box_area: 100_000.0,
+            filled_area: 78_539.8,
+            closed: 1,
+        };
+        let line = area_line(crate::app::Units::Millimeters, &s);
+        assert!(line.contains("0.0785") && line.contains("0.1000"), "{line}");
+        let open = crate::sizes::ObjectSizes { closed: 0, ..s.clone() };
+        let line = area_line(crate::app::Units::Millimeters, &open);
+        assert!(!line.contains("0.0785") && line.contains("0.1000"), "{line}");
+        assert!(area_line(crate::app::Units::Millimeters, &Default::default()).is_empty());
     }
 }

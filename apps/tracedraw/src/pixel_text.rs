@@ -35,6 +35,128 @@ impl Align {
     }
 }
 
+/// How a text layer's letters are bent as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Hash)]
+pub enum TextWarp {
+    #[default]
+    None,
+    Arch,
+    ArcUpper,
+    ArcLower,
+    Bulge,
+    Squeeze,
+    Flag,
+    Wave,
+    Rise,
+    Fish,
+}
+
+impl TextWarp {
+    pub const ALL: [TextWarp; 10] = [
+        TextWarp::None,
+        TextWarp::Arch,
+        TextWarp::ArcUpper,
+        TextWarp::ArcLower,
+        TextWarp::Bulge,
+        TextWarp::Squeeze,
+        TextWarp::Flag,
+        TextWarp::Wave,
+        TextWarp::Rise,
+        TextWarp::Fish,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            TextWarp::None => "pixel.warp.none",
+            TextWarp::Arch => "pixel.warp.arch",
+            TextWarp::ArcUpper => "pixel.warp.arc_upper",
+            TextWarp::ArcLower => "pixel.warp.arc_lower",
+            TextWarp::Bulge => "pixel.warp.bulge",
+            TextWarp::Squeeze => "pixel.warp.squeeze",
+            TextWarp::Flag => "pixel.warp.flag",
+            TextWarp::Wave => "pixel.warp.wave",
+            TextWarp::Rise => "pixel.warp.rise",
+            TextWarp::Fish => "pixel.warp.fish",
+        }
+    }
+
+    /// Where the pixel at (u, v) of the text's box (each -1 to 1 from its
+    /// middle) is taken from, bent by `bend` (-1 to 1).
+    pub fn source(self, u: f32, v: f32, bend: f32) -> (f32, f32) {
+        let k = 1.0 - u * u;
+        match self {
+            TextWarp::None => (u, v),
+            TextWarp::Arch => (u, v + bend * k * 0.8),
+            TextWarp::ArcUpper => {
+                if v < 0.0 {
+                    (u, v / (1.0 + bend * k))
+                } else {
+                    (u, v)
+                }
+            }
+            TextWarp::ArcLower => {
+                if v > 0.0 {
+                    (u, v / (1.0 + bend * k))
+                } else {
+                    (u, v)
+                }
+            }
+            TextWarp::Bulge => (u, v / (1.0 + bend * k * 0.8).max(0.05)),
+            TextWarp::Squeeze => (u, v / (1.0 - bend * k * 0.6).max(0.05)),
+            TextWarp::Flag => (u, v + bend * 0.5 * (u * std::f32::consts::PI).sin()),
+            TextWarp::Wave => (
+                u,
+                (v + bend * 0.5 * (u * std::f32::consts::TAU).sin())
+                    / (1.0 + bend * 0.25 * (u * std::f32::consts::TAU).cos()).max(0.05),
+            ),
+            TextWarp::Rise => (u, v + bend * u * 0.8),
+            TextWarp::Fish => {
+                let s = if v < 0.0 { 1.0 + bend * k * 0.8 } else { 1.0 - bend * k * 0.5 };
+                (u, v / s.max(0.05))
+            }
+        }
+    }
+}
+
+/// `img` with the pixels of box `b` bent by `warp`: the result may reach
+/// a little past the box, as far as the bend takes it.
+pub fn warp_pixels(img: &RgbaImage, b: [u32; 4], warp: TextWarp, bend: f32) -> RgbaImage {
+    if warp == TextWarp::None || bend.abs() < 1e-3 {
+        return img.clone();
+    }
+    let (w, h) = img.dimensions();
+    let (bw, bh) = ((b[2] - b[0]) as f32, (b[3] - b[1]) as f32);
+    if bw < 1.0 || bh < 1.0 {
+        return img.clone();
+    }
+    let (cx, cy) = ((b[0] + b[2]) as f32 / 2.0, (b[1] + b[3]) as f32 / 2.0);
+    let (hw, hh) = (bw / 2.0, bh / 2.0);
+    let reach = (bend.abs() * 1.6 + 0.2) * bh;
+    let y0 = (b[1] as f32 - reach).max(0.0) as u32;
+    let y1 = ((b[3] as f32 + reach).ceil() as u32).min(h);
+    let mut out = img.clone();
+    for y in y0..y1 {
+        for x in b[0]..b[2].min(w) {
+            out.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+        }
+    }
+    for y in y0..y1 {
+        for x in b[0]..b[2].min(w) {
+            let u = (x as f32 + 0.5 - cx) / hw;
+            let v = (y as f32 + 0.5 - cy) / hh;
+            let (su, sv) = warp.source(u, v, bend);
+            if sv.abs() > 1.0 {
+                continue;
+            }
+            let (sx, sy) = (cx + su * hw - 0.5, cy + sv * hh - 0.5);
+            if let Some(q) = crate::pixel_edit::sample_bilinear(img, sx, sy) {
+                out.put_pixel(x, y, q);
+            }
+        }
+    }
+    out
+}
+
 /// A text layer's text and how it looks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +180,12 @@ pub struct PixelText {
     /// with those alignments), in the pixels of the picture as it was
     /// first opened: a crop leaves the text where it was.
     pub at: (f32, f32),
+    /// Set along a curve (round a circle, over an arch, along a bowl or
+    /// a wave), `None` straight.
+    pub curve: Option<tracedraw_core::CurvePreset>,
+    /// The letters bent as a whole, and how much (-100 to 100).
+    pub warp: TextWarp,
+    pub bend: f32,
 }
 
 impl Default for PixelText {
@@ -75,6 +203,9 @@ impl Default for PixelText {
             leading: 100.0,
             tracking: 0.0,
             at: (0.0, 0.0),
+            curve: None,
+            warp: TextWarp::None,
+            bend: 50.0,
         }
     }
 }
@@ -126,6 +257,9 @@ impl PixelText {
         shape.fill = Fill::Solid(Color::rgb8(r, g, b));
         shape.stroke = None;
         shape.opacity = a as f64 / 255.0;
+        if let Some(k) = self.curve {
+            curve_shape(&mut shape, k, self.size as f64);
+        }
         let page = doc.pages[0].id;
         if let Some(l) = doc.pages[0].layers.first_mut() {
             l.shapes.push(shape);
@@ -149,7 +283,35 @@ impl PixelText {
         ) else {
             return blank();
         };
-        crate::pixel_edit::pixmap_to_rgba(&pm, w, h).unwrap_or_else(blank)
+        let img = crate::pixel_edit::pixmap_to_rgba(&pm, w, h).unwrap_or_else(blank);
+        match shown_box(&img) {
+            Some(b) if self.warp != TextWarp::None => warp_pixels(&img, b, self.warp, self.bend / 100.0),
+            _ => img,
+        }
+    }
+}
+
+/// `shape` (an artistic text) set along curve `k` for letters `size`
+/// high, its middle left where the straight text's was.
+fn curve_shape(shape: &mut Shape, k: tracedraw_core::CurvePreset, size: f64) {
+    use tracedraw_core::geometry::Shape as _;
+    let before = shape.bounds();
+    let w = shape.local_path().bounding_box().width();
+    let (path, closed) = crate::text_curve::preset_path(k, w, size, None);
+    let (a, offset) = crate::ops2::placement_on(&path, closed, TextAlign::Center);
+    if let ShapeKind::Text { on_path, align, .. } = &mut shape.kind {
+        *align = a;
+        *on_path = Some(tracedraw_core::TextOnPath {
+            path,
+            offset,
+            preset: Some(k),
+            ..Default::default()
+        });
+    }
+    let after = shape.bounds();
+    let d = before.center() - after.center();
+    if d.x.is_finite() && d.y.is_finite() {
+        shape.transform = tracedraw_core::geometry::Affine::translate(d) * shape.transform;
     }
 }
 
@@ -199,6 +361,53 @@ mod tests {
         let moved = t.render(240, 100, (10, 0));
         let m = shown_box(&moved).expect("still shows");
         assert_eq!(m[0] + 10, b[0]);
+    }
+
+    #[test]
+    fn curved_and_warped_text_bends_its_letters() {
+        tracedraw_text::install();
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let t = PixelText {
+            text: "Bending words".into(),
+            size: 30.0,
+            at: (20.0, 150.0),
+            ..PixelText::default()
+        };
+        let flat = shown_box(&t.render(400, 300, (0, 0))).unwrap();
+        let arch = PixelText {
+            curve: Some(tracedraw_core::CurvePreset::ArcUp),
+            ..t.clone()
+        };
+        let ab = shown_box(&arch.render(400, 300, (0, 0))).expect("curved shows");
+        // Taller than the straight line, about where it was.
+        assert!(ab[3] - ab[1] > (flat[3] - flat[1]) + 10, "{ab:?} {flat:?}");
+        let mid = |b: [u32; 4]| ((b[0] + b[2]) / 2) as i64;
+        assert!((mid(ab) - mid(flat)).abs() < 20, "{ab:?} {flat:?}");
+        // Warped by a bulge: taller in the middle.
+        let bulge = PixelText {
+            warp: TextWarp::Bulge,
+            bend: 80.0,
+            ..t.clone()
+        };
+        let bb = shown_box(&bulge.render(400, 300, (0, 0))).expect("bulge shows");
+        assert!(bb[3] - bb[1] > flat[3] - flat[1] + 4, "{bb:?} {flat:?}");
+        // No bend leaves it as it is.
+        let none = PixelText {
+            warp: TextWarp::Flag,
+            bend: 0.0,
+            ..t.clone()
+        };
+        assert_eq!(shown_box(&none.render(400, 300, (0, 0))), Some(flat));
+    }
+
+    #[test]
+    fn every_warp_takes_the_middle_from_near_the_middle() {
+        for w in TextWarp::ALL {
+            let (u, v) = w.source(0.0, 0.0, 0.0);
+            assert!(u.abs() < 1e-4 && v.abs() < 1e-4, "{w:?}");
+        }
     }
 
     #[test]

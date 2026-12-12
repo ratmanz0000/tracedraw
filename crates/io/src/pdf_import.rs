@@ -189,6 +189,10 @@ pub fn parse_with_options(
             ops: 0,
             curves: options.text_as_curves,
             actual: None,
+            second_strike: false,
+            last_shown: None,
+            shading_frame: None,
+            type3_depth: 0,
             inks: std::mem::take(&mut out.inks),
             max_pixels: options.max_picture_pixels.max(1),
             shrunk: Vec::new(),
@@ -197,7 +201,8 @@ pub fn parse_with_options(
             char_xs: std::mem::take(&mut char_xs),
             clip_texts: Vec::new(),
         };
-        let page = imp.import_page(*page_id, index);
+        let mut page = imp.import_page(*page_id, index);
+        crate::isolate_blends(&mut page.shapes, imp.ids);
         line_widths = std::mem::take(&mut imp.line_widths);
         char_xs = std::mem::take(&mut imp.char_xs);
         out.inks = std::mem::take(&mut imp.inks);
@@ -214,6 +219,7 @@ pub fn parse_with_options(
         crate::pdf_paragraphs::make_paragraphs(&mut out.pages, &line_widths, &char_xs);
     } else if !options.text_as_curves {
         for page in &mut out.pages {
+            crate::pdf_paragraphs::join_line_pieces(&mut page.shapes, &mut line_widths, &char_xs);
             narrow_wide_lines(&mut page.shapes, &line_widths);
         }
     }
@@ -545,12 +551,25 @@ struct GState {
     fill: Option<Color>,
     stroke: Option<Color>,
     fill_pattern: Option<Fill>,
+    /// Where the shading of `fill_pattern` lies on the page (see
+    /// `Importer::shading_frame`).
+    fill_frame: Option<[Point; 3]>,
+    /// A shading chosen as the outline's colour (`/Pattern CS ... SCN`),
+    /// with where it lies on the page, as `fill_pattern`.
+    stroke_pattern: Option<Fill>,
+    stroke_frame: Option<[Point; 3]>,
     fill_cs: ColorSpace,
     stroke_cs: ColorSpace,
     line_width: f64,
     cap: LineCap,
     join: LineJoin,
+    /// The mitre limit as a ratio of mitre length to width (`M`, 10 when
+    /// none is set).
+    miter: f64,
     dash: Vec<f64>,
+    /// How far along the dash pattern each subpath starts (the phase
+    /// of `d`), in user space units.
+    dash_phase: f64,
     fill_alpha: f64,
     stroke_alpha: f64,
     clip: Clip,
@@ -565,6 +584,9 @@ struct GState {
     render_mode: i64,
     /// The luminosity soft mask objects are drawn under, as its fill.
     soft_mask: Option<Fill>,
+    /// The blend mode (`BM`) objects are drawn with, as a merge mode;
+    /// Normal when the state sets none.
+    blend: tracedraw_core::live::MergeMode,
     /// Text drawn with a clipping render mode (4 to 7): what a shading
     /// painted after it fills, as the letters themselves (#5580).
     text_clip: Option<std::rc::Rc<Vec<Shape>>>,
@@ -578,12 +600,17 @@ impl Default for GState {
             fill: Some(Color::BLACK),
             stroke: Some(Color::BLACK),
             fill_pattern: None,
+            fill_frame: None,
+            stroke_pattern: None,
+            stroke_frame: None,
             fill_cs: ColorSpace::Gray,
             stroke_cs: ColorSpace::Gray,
             line_width: 1.0,
             cap: LineCap::Butt,
             join: LineJoin::Miter,
+            miter: 10.0,
             dash: Vec::new(),
+            dash_phase: 0.0,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             clip: None,
@@ -596,6 +623,7 @@ impl Default for GState {
             rise: 0.0,
             render_mode: 0,
             soft_mask: None,
+            blend: Default::default(),
             text_clip: None,
         }
     }
@@ -717,10 +745,32 @@ fn ink_bounds(shape: &Shape) -> Rect {
     if st.cap == LineCap::Square {
         reach = reach.max(std::f64::consts::SQRT_2);
     }
-    if st.join == LineJoin::Miter {
+    // A mitre reaches out only at a corner: a single straight or curved
+    // stroke has none (with PDF's limit of 10, every line counted as ten
+    // half widths wide).
+    if st.join == LineJoin::Miter && has_corner(&shape.page_path()) {
         reach = reach.max(st.miter_ratio());
     }
     b.inflate(0.5 * st.width * reach, 0.5 * st.width * reach)
+}
+
+/// Whether `path` turns a corner a join is drawn at: a subpath of two
+/// segments or more, or a closed one.
+fn has_corner(path: &BezPath) -> bool {
+    let mut segments = 0;
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(_) => segments = 0,
+            PathEl::ClosePath => return true,
+            _ => {
+                segments += 1;
+                if segments >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn rect_contains(r: Rect, b: Rect) -> bool {
@@ -935,6 +985,14 @@ impl ColorSpace {
     }
 }
 
+/// The glyph procedures of a Type 3 font.
+struct Type3Glyphs {
+    procs: HashMap<u32, Vec<u8>>,
+    resources: Dictionary,
+    /// Glyph space to text space.
+    matrix: Affine,
+}
+
 struct FontInfo {
     family: String,
     bold: bool,
@@ -948,13 +1006,17 @@ struct FontInfo {
     one_byte: Option<[Option<char>; 256]>,
     widths: HashMap<u32, f64>,
     default_width: f64,
-    type3_matrix: Option<Affine>,
+    /// A Type 3 font's glyph procedures, by code, with the resources they
+    /// name: run where the glyphs are drawn as they are (text as curves,
+    /// or an outline laid under a text, #5685).
+    type3: Option<Type3Glyphs>,
     /// The embedded font program's outlines, read when text is imported
     /// as curves or when the file does not say what its glyphs stand for.
     glyphs: Option<crate::pdf_glyphs::GlyphSource>,
     /// The file does not say which characters the glyphs are: a two-byte
     /// font with no ToUnicode map, or a symbolic TrueType font with
-    /// neither a map nor an encoding. Its text is drawn as curves from
+    /// neither a map nor an encoding, or a font whose map leaves out
+    /// glyphs the file shows (#5603). Its text is drawn as curves from
     /// the embedded program; as text it came in empty or as wrong
     /// letters, and Hebrew text of such a file was missing (#4645).
     unmapped: bool,
@@ -1024,6 +1086,20 @@ struct Importer<'a> {
     curves: bool,
     /// The `ActualText` of the marked content being drawn.
     actual: Option<ActualText>,
+    /// Inside marked content whose `ActualText` is empty.
+    second_strike: bool,
+    /// Where the last string of a font with a program of its own was
+    /// shown, its text and its size on the page: a Type 3 string that
+    /// repeats it there is its outline (#5685).
+    last_shown: Option<(Point, String, f64)>,
+    /// Where the shading [`Self::shading_fill`] read last lies on the
+    /// page: the start and the end of its line (the centre and a point of
+    /// the circle of a radial one), and a point square to them, as far
+    /// from the start as the end is. [`place_fountain`] sets the fountain's
+    /// nodes from it once the object it fills is known.
+    shading_frame: Option<[Point; 3]>,
+    /// Type 3 glyph procedures being run, one inside another.
+    type3_depth: usize,
     /// The spot inks met so far (all pages).
     inks: Vec<tracedraw_core::document::Ink>,
     /// [`ImportOptions::max_picture_pixels`].
@@ -1062,16 +1138,45 @@ struct ActualText {
 
 /// An object drawn under a soft mask fades as the mask's fill shows: a
 /// transparency on the whole object, white keeping it, black clearing it.
-fn masked(shape: &mut Shape, mask: &Option<Fill>) {
-    if let Some(mask) = mask {
+fn masked(shape: &mut Shape, mask: &Option<Fill>, blend: tracedraw_core::live::MergeMode) {
+    // A blend mode other than Normal goes in as the merge of a
+    // transparency that keeps the object whole when there is no mask: it
+    // was left out, so a multiplied shadow came in as a flat dark shape.
+    let normal = blend == tracedraw_core::live::MergeMode::Normal;
+    if mask.is_some() || !normal {
         shape
             .effects
             .push(tracedraw_core::live::Effect::Transparency {
-                mask: mask.clone(),
-                merge: Default::default(),
+                mask: mask.clone().unwrap_or(Fill::Solid(Color::WHITE)),
+                merge: blend,
                 target: 2,
             });
     }
+}
+
+/// The merge mode a PDF blend mode name draws as (11.3.5); `None` for
+/// a name the format does not have.
+fn merge_of_blend(name: &[u8]) -> Option<tracedraw_core::live::MergeMode> {
+    use tracedraw_core::live::MergeMode as M;
+    Some(match name {
+        b"Normal" | b"Compatible" => M::Normal,
+        b"Multiply" => M::Multiply,
+        b"Screen" => M::Screen,
+        b"Overlay" => M::Overlay,
+        b"Darken" => M::IfDarker,
+        b"Lighten" => M::IfLighter,
+        b"ColorDodge" => M::ColorDodge,
+        b"ColorBurn" => M::ColorBurn,
+        b"HardLight" => M::HardLight,
+        b"SoftLight" => M::SoftLight,
+        b"Difference" => M::Difference,
+        b"Exclusion" => M::Exclusion,
+        b"Hue" => M::Hue,
+        b"Saturation" => M::Saturation,
+        b"Color" => M::Color,
+        b"Luminosity" => M::Lightness,
+        _ => return None,
+    })
 }
 
 /// A run of text being assembled while inside BT ... ET.
@@ -1103,6 +1208,20 @@ struct TextRun {
     /// Where each character of `text` starts along the baseline, in the
     /// units of `end_x`; `None` once they no longer match.
     xs: Option<Vec<f64>>,
+    /// The advance each character of `text` takes beyond its glyph's
+    /// own (character spacing and the numbers of a `TJ` array after it),
+    /// in the units of `end_x`; `None` once they no longer match. Alike
+    /// throughout, it is the text's letter spacing ([`even_spacing`]).
+    extra: Option<Vec<f64>>,
+    /// The spaces put in for gaps the file left between its strings: the
+    /// character index each went in at and the gap, in the units of
+    /// `end_x`.
+    gap_spaces: Vec<(usize, f64)>,
+    /// The em in the units of `end_x`: the font size, scaled across.
+    em: f64,
+    /// The width of the font's space glyph in the units of `end_x`, once
+    /// one is drawn.
+    space_w: Option<f64>,
     /// Where the first glyph that is not a space or a tab starts along
     /// the baseline, in the units of `end_x`: a text that starts with
     /// the space glyph of a tab starts there instead (#3718).
@@ -1117,12 +1236,28 @@ struct TextRun {
     outline: Option<Stroke>,
     /// The soft mask the run was drawn under.
     mask: Option<Fill>,
+    /// The blend mode the run was drawn with.
+    blend: tracedraw_core::live::MergeMode,
     /// Drawn with a clipping render mode (4 to 7): the text clips what
     /// is painted after its text object (#5580).
     clips: bool,
     /// Drawn at all (not render mode 3 or 7).
     drawn: bool,
+    /// The code of each glyph and where it starts on the page, for
+    /// telling a second strike of the same glyphs.
+    spots: Vec<(u32, Point)>,
+    /// How many of the glyphs were struck a second time a hair aside,
+    /// inside marked content that stands for no text: the way some
+    /// programs draw bold in a font that has no bold face (#5603).
+    struck_twice: usize,
 }
+
+/// In a font's ToUnicode fixes, not a code: the file shows glyphs the
+/// map leaves out and nothing told what they stand for.
+const HOLES_LEFT: u32 = u32::MAX;
+
+/// At most this many glyph places are kept for a text.
+const MAX_SPOTS: usize = 4096;
 
 /// A Devanagari consonant (with the nukta forms).
 fn deva_consonant(c: char) -> bool {
@@ -1982,6 +2117,9 @@ impl<'a> Importer<'a> {
         let mut compat = 0usize;
         // Open marked content: whether each set `self.actual`.
         let mut marked: Vec<bool> = Vec::new();
+        // Open marked content: whether each has an empty `ActualText`.
+        let mut no_text: Vec<bool> = Vec::new();
+        let struck_outside = self.second_strike;
 
         for op in content.operations.iter() {
             self.ops += 1;
@@ -2010,20 +2148,12 @@ impl<'a> Importer<'a> {
                     }
                 }
                 "w" => gs.line_width = n(0).max(0.0),
-                "J" => {
-                    gs.cap = match n(0) as i64 {
-                        1 => LineCap::Round,
-                        2 => LineCap::Square,
-                        _ => LineCap::Butt,
-                    }
-                }
-                "j" => {
-                    gs.join = match n(0) as i64 {
-                        1 => LineJoin::Round,
-                        2 => LineJoin::Bevel,
-                        _ => LineJoin::Miter,
-                    }
-                }
+                "J" => gs.cap = pdf_cap(n(0)),
+                "j" => gs.join = pdf_join(n(0)),
+                // The mitre limit was passed over, so every outline took
+                // the program's own (a ratio of 2.6) and corners sharper
+                // than that came in bevelled where the page mitres them.
+                "M" => gs.miter = n(0),
                 "d" => {
                     gs.dash = operands
                         .first()
@@ -2035,6 +2165,11 @@ impl<'a> Importer<'a> {
                     if gs.dash.iter().all(|v| *v == 0.0) {
                         gs.dash.clear();
                     }
+                    gs.dash_phase = operands
+                        .get(1)
+                        .and_then(Self::num)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
                 }
                 "gs" => {
                     if let Some(name) = operands.first().and_then(|o| o.as_name().ok()) {
@@ -2185,6 +2320,7 @@ impl<'a> Importer<'a> {
                     } else {
                         gs.stroke_cs = cs;
                         gs.stroke = initial;
+                        gs.stroke_pattern = None;
                     }
                 }
                 "sc" | "scn" | "SC" | "SCN" => {
@@ -2193,15 +2329,19 @@ impl<'a> Importer<'a> {
                     let vals: Vec<f64> = operands.iter().filter_map(Self::num).collect();
                     if *cs == ColorSpace::Pattern {
                         if let Some(name) = operands.last().and_then(|o| o.as_name().ok()) {
+                            self.shading_frame = None;
                             let pat = self.pattern_fill(resources, name, gs, depth);
                             if is_fill {
                                 gs.fill_pattern = pat.clone();
+                                gs.fill_frame = self.shading_frame.take();
                                 gs.fill = match pat {
                                     Some(Fill::Solid(c)) => Some(c),
                                     Some(_) => Some(Color::Gray { v: 0.5 }),
                                     None => None,
                                 };
                             } else {
+                                gs.stroke_pattern = pat.clone();
+                                gs.stroke_frame = self.shading_frame.take();
                                 gs.stroke = match pat {
                                     Some(Fill::Solid(c)) => Some(c),
                                     Some(Fill::Fountain(f)) => f.stops.first().map(|s| s.color),
@@ -2215,6 +2355,7 @@ impl<'a> Importer<'a> {
                             gs.fill_pattern = None;
                         } else {
                             gs.stroke = None;
+                            gs.stroke_pattern = None;
                         }
                     } else {
                         let c = color_from_components(&vals, cs);
@@ -2224,6 +2365,7 @@ impl<'a> Importer<'a> {
                                 gs.fill_pattern = None;
                             } else {
                                 gs.stroke = Some(c);
+                                gs.stroke_pattern = None;
                             }
                         }
                     }
@@ -2333,6 +2475,11 @@ impl<'a> Importer<'a> {
                                         text_matrix *= Affine::translate((tx, 0.0));
                                         if let Some(r) = run.as_mut() {
                                             r.end_x += tx;
+                                            if let Some(last) =
+                                                r.extra.as_mut().and_then(|e| e.last_mut())
+                                            {
+                                                *last += tx;
+                                            }
                                             // A big gap is a space the producer left
                                             // out, unless a sign of the syllable
                                             // comes next. A step back for a sign
@@ -2352,7 +2499,10 @@ impl<'a> Importer<'a> {
                 "EX" => compat = compat.saturating_sub(1),
                 // Marked content: the text an `ActualText` gives its glyphs
                 // (a word in typed order, whatever the glyphs map to).
-                "BMC" => marked.push(false),
+                "BMC" => {
+                    marked.push(false);
+                    no_text.push(false);
+                }
                 "BDC" => {
                     let actual = match operands.get(1) {
                         Some(Object::Name(n)) => self
@@ -2370,6 +2520,10 @@ impl<'a> Importer<'a> {
                     // An outer ActualText covers the content inside it. An
                     // empty one or a soft hyphen leaves the glyphs (a
                     // hyphen drawn at a line end) their own characters.
+                    // Content that stands for no text at all may strike
+                    // glyphs a second time ([`TextRun::struck_twice`]).
+                    no_text.push(actual.as_ref().is_some_and(|t| t.is_empty()));
+                    self.second_strike = no_text.contains(&true);
                     let actual = actual.filter(|t| !t.trim_matches('\u{AD}').trim().is_empty());
                     let own = actual.is_some() && self.actual.is_none();
                     if own {
@@ -2387,8 +2541,10 @@ impl<'a> Importer<'a> {
                     if marked.pop() == Some(true) {
                         self.actual = None;
                     }
+                    no_text.pop();
+                    self.second_strike = no_text.contains(&true);
                 }
-                "d0" | "d1" | "MP" | "DP" | "ri" | "i" | "M" => {}
+                "d0" | "d1" | "MP" | "DP" | "ri" | "i" => {}
                 other => {
                     if compat == 0 {
                         self.warn(format!("operator {other} not supported"));
@@ -2402,6 +2558,7 @@ impl<'a> Importer<'a> {
         if marked.contains(&true) {
             self.actual = None;
         }
+        self.second_strike = struck_outside;
     }
 
     fn set_color(&mut self, gs: &mut GState, fill: bool, c: Option<Color>, cs: ColorSpace) {
@@ -2412,6 +2569,7 @@ impl<'a> Importer<'a> {
         } else {
             gs.stroke = c;
             gs.stroke_cs = cs;
+            gs.stroke_pattern = None;
         }
     }
 
@@ -2697,6 +2855,16 @@ impl<'a> Importer<'a> {
         if let Some(v) = self.get(&eg, b"LW").and_then(Self::num) {
             gs.line_width = v.max(0.0);
         }
+        // Ends, corners and the mitre limit set by a graphics state.
+        if let Some(v) = self.get(&eg, b"LC").and_then(Self::num) {
+            gs.cap = pdf_cap(v);
+        }
+        if let Some(v) = self.get(&eg, b"LJ").and_then(Self::num) {
+            gs.join = pdf_join(v);
+        }
+        if let Some(v) = self.get(&eg, b"ML").and_then(Self::num) {
+            gs.miter = v;
+        }
         if let Some(Object::Array(font)) = self.get(&eg, b"Font") {
             if let (Some(fd), Some(size)) = (
                 font.first().and_then(|f| self.dict_of(f)).cloned(),
@@ -2707,6 +2875,19 @@ impl<'a> Importer<'a> {
                 gs.font = Some(std::rc::Rc::new(self.font_info(&fd, None)));
                 gs.font_size = size;
             }
+        }
+        // The blend mode: a name, or an array whose first known name
+        // counts (11.3.5).
+        let blend_names = match self.get(&eg, b"BM") {
+            Some(Object::Name(n)) => vec![n.clone()],
+            Some(Object::Array(a)) => a
+                .iter()
+                .filter_map(|o| o.as_name().ok().map(|n| n.to_vec()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(m) = blend_names.iter().find_map(|n| merge_of_blend(n)) {
+            gs.blend = m;
         }
         match self.get(&eg, b"SMask").cloned() {
             Some(Object::Name(n)) if n == b"None" => gs.soft_mask = None,
@@ -2861,6 +3042,17 @@ impl<'a> Importer<'a> {
         if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite()) {
             return;
         }
+        // A fill closes the shapes left open (ISO 32000-1, 8.5.3: "Any
+        // subpaths that are open shall be implicitly closed before being
+        // filled"); with no outline they come in closed, as from SVG, so
+        // formats that fill closed shapes only keep the fill (#5890: open
+        // glyph outlines of a text in curves lost their fill in .cdr).
+        // With an outline the open ends stay open, not outlined across.
+        let path = if fill && !stroke {
+            crate::closed_subpaths(path)
+        } else {
+            path.clone()
+        };
         let closed = path
             .elements()
             .iter()
@@ -2871,7 +3063,7 @@ impl<'a> Importer<'a> {
         });
         shape.fill = if fill {
             match (&gs.fill_pattern, gs.fill) {
-                (Some(p), _) => p.clone(),
+                (Some(p), _) => crate::place_fountain(p.clone(), gs.fill_frame, b),
                 (None, Some(c)) => Fill::Solid(c),
                 (None, None) => Fill::None,
             }
@@ -2880,7 +3072,7 @@ impl<'a> Importer<'a> {
         };
         if even_odd && fill {
             shape.data.push(("fill.rule".into(), "evenodd".into()));
-        } else if fill && crate::nonzero_matters(path) {
+        } else if fill && crate::nonzero_matters(&path) {
             // `f`, `B` and `b` fill by the nonzero rule: overlapping
             // letters of a text in curves stay filled (#3224).
             shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
@@ -2894,8 +3086,14 @@ impl<'a> Importer<'a> {
                 }
                 s.cap = gs.cap;
                 s.join = gs.join;
+                s.miter_limit = Stroke::miter_angle_from_ratio(gs.miter);
                 if !gs.dash.is_empty() && s.width > 0.0 {
-                    s.dash = gs.dash.iter().map(|d| d * scale / s.width).collect();
+                    s.dash = outline_dash(gs, scale, s.width);
+                }
+                // A gradient outline keeps its gradient as the outline's
+                // own fill (it came in as its first colour alone).
+                if let Some(p @ Fill::Fountain(_)) = &gs.stroke_pattern {
+                    s.fill = Some(Box::new(crate::place_fountain(p.clone(), gs.stroke_frame, b)));
                 }
                 s
             })
@@ -2928,7 +3126,7 @@ impl<'a> Importer<'a> {
         } else {
             gs.stroke_alpha
         };
-        masked(&mut shape, &gs.soft_mask);
+        masked(&mut shape, &gs.soft_mask, gs.blend);
         self.push(shape, &gs.clip);
     }
 
@@ -2957,6 +3155,21 @@ impl<'a> Importer<'a> {
                     self.warn("form XObjects nested too deeply; skipped");
                     return;
                 }
+                let group = self
+                    .get(&stream.dict, b"Group")
+                    .and_then(|o| self.dict_of(o))
+                    .and_then(|g| self.get(g, b"S"))
+                    .and_then(|o| o.as_name().ok())
+                    .is_some_and(|n| n == b"Transparency");
+                // Drawn with an alpha or a blend mode, a transparency
+                // group is put together first and then laid over as one
+                // (11.4.7); its content sets its own blend inside.
+                if group
+                    && (gs.fill_alpha < 1.0 || gs.blend != tracedraw_core::live::MergeMode::Normal)
+                {
+                    self.draw_see_through_group(&stream, gs, depth);
+                    return;
+                }
                 let mut inner = gs.clone();
                 self.draw_form(&stream, &mut inner, depth + 1);
             }
@@ -2966,6 +3179,43 @@ impl<'a> Importer<'a> {
                 String::from_utf8_lossy(other)
             )),
         }
+    }
+
+    /// A transparency group form painted with a fill alpha below 1: the
+    /// alpha goes on the group as a whole (11.6.6), its content drawn
+    /// with the alpha, the soft mask and the clip set back, as one group
+    /// drawn as one. The content's own alpha settings replaced the
+    /// group's, so a group a browser printed at half opacity came in
+    /// solid; on each member, overlapping members would show through
+    /// each other.
+    fn draw_see_through_group(&mut self, stream: &Stream, gs: &GState, depth: usize) {
+        let saved_open = self.open.take();
+        let saved = std::mem::take(&mut self.shapes);
+        let mut inner = gs.clone();
+        inner.fill_alpha = 1.0;
+        inner.stroke_alpha = 1.0;
+        inner.soft_mask = None;
+        inner.blend = Default::default();
+        inner.clip = None;
+        self.draw_form(stream, &mut inner, depth + 1);
+        self.close_frame();
+        let mut shapes = std::mem::replace(&mut self.shapes, saved);
+        self.open = saved_open;
+        let mut group = match shapes.len() {
+            0 => return,
+            1 => shapes.pop().expect("one shape"),
+            _ => {
+                let mut g = self.new_shape(ShapeKind::Group { children: shapes });
+                g.group_look = Some(tracedraw_core::document::GroupLook {
+                    as_one: true,
+                    knockout: false,
+                });
+                g
+            }
+        };
+        group.opacity *= gs.fill_alpha;
+        masked(&mut group, &gs.soft_mask, gs.blend);
+        self.push(group, &gs.clip);
     }
 
     fn draw_form(&mut self, stream: &Stream, gs: &mut GState, depth: usize) {
@@ -3011,7 +3261,7 @@ impl<'a> Importer<'a> {
         shape.stroke = None;
         shape.fill = Fill::None;
         shape.opacity = gs.fill_alpha;
-        masked(&mut shape, &gs.soft_mask);
+        masked(&mut shape, &gs.soft_mask, gs.blend);
         self.push(shape, &gs.clip);
     }
 
@@ -3621,9 +3871,11 @@ impl<'a> Importer<'a> {
                 gs.ctm * Rect::new(-10_000.0, -10_000.0, 20_000.0, 20_000.0).to_path(0.01)
             }
         };
+        self.shading_frame = None;
         let Some(f) = self.shading_fill(&sh, gs.ctm) else {
             return;
         };
+        let frame = self.shading_frame.take();
         // Painted through text drawn as a clip: the letters filled with
         // the shading, as text that stays text, instead of a box as big
         // as the clip around them (or as the page's surroundings without
@@ -3641,7 +3893,7 @@ impl<'a> Importer<'a> {
                 shape.fill = Fill::Fountain(f.clone());
                 shape.stroke = None;
                 shape.opacity = gs.fill_alpha;
-                masked(&mut shape, &gs.soft_mask);
+                masked(&mut shape, &gs.soft_mask, gs.blend);
                 self.push(shape, &gs.clip);
             }
             return;
@@ -3650,10 +3902,10 @@ impl<'a> Importer<'a> {
             path: area,
             closed: true,
         });
-        shape.fill = Fill::Fountain(f);
+        shape.fill = crate::place_fountain(Fill::Fountain(f), frame, shape.bounds());
         shape.stroke = None;
         shape.opacity = gs.fill_alpha;
-        masked(&mut shape, &gs.soft_mask);
+        masked(&mut shape, &gs.soft_mask, gs.blend);
         self.push_free(shape);
     }
 
@@ -3669,6 +3921,11 @@ impl<'a> Importer<'a> {
             .as_ref()
             .map(|o| self.color_space_object(o, 0))
             .unwrap_or(ColorSpace::Rgb);
+        if stype == 1 {
+            if let Some(f) = self.function_shading(sh, m, &cs) {
+                return Some(f);
+            }
+        }
         let func = sh.get(b"Function").ok().cloned();
         let stops = match &func {
             Some(f) => self.sample_function(f, &cs),
@@ -3689,12 +3946,31 @@ impl<'a> Importer<'a> {
             .unwrap_or_default();
         let (kind, angle) = match (stype, coords.len()) {
             (2, 4) => {
-                let a = m * Point::new(coords[0], coords[1]);
-                let b = m * Point::new(coords[2], coords[3]);
+                let (p0, p1) = (
+                    Point::new(coords[0], coords[1]),
+                    Point::new(coords[2], coords[3]),
+                );
+                let a = m * p0;
+                let b = m * p1;
                 let d = b - a;
+                // The bands run square to the line in the shading's own
+                // space.
+                let across = p0 + Vec2::new(-(p1.y - p0.y), p1.x - p0.x);
+                self.shading_frame = Some([a, b, m * across]);
                 (FountainKind::Linear, d.y.atan2(d.x).to_degrees())
             }
-            (3, 6) => (FountainKind::Radial, 0.0),
+            (3, 6) => {
+                // The outer circle: its centre and its radius both ways.
+                let (c, r) = (Point::new(coords[3], coords[4]), coords[5]);
+                if r > 0.0 {
+                    self.shading_frame = Some([
+                        m * c,
+                        m * (c + Vec2::new(r, 0.0)),
+                        m * (c + Vec2::new(0.0, r)),
+                    ]);
+                }
+                (FountainKind::Radial, 0.0)
+            }
             (4..=7, _) => {
                 self.warn("mesh shading approximated by a linear fountain");
                 (FountainKind::Linear, 0.0)
@@ -3705,6 +3981,116 @@ impl<'a> Importer<'a> {
             kind,
             stops,
             angle,
+            offset: Point::ZERO,
+            edge_pad: 0.0,
+            ..Default::default()
+        })
+    }
+
+    /// A function-based shading (type 1) whose PostScript calculator
+    /// function varies along the first coordinate only, or with the
+    /// distance from the origin only: a linear or a radial fountain over
+    /// the shading's domain, its colours sampled from the function. This
+    /// is how a browser prints a gradient that repeats or reflects
+    /// (CSS repeating gradients, SVG spread methods); its two inputs were
+    /// read as one, and the gradient came in black to white.
+    fn function_shading(&mut self, sh: &Dictionary, m: Affine, cs: &ColorSpace) -> Option<Fountain> {
+        let func = sh.get(b"Function").ok().cloned()?;
+        let obj = self.deref(&func).clone();
+        let Object::Stream(stream) = &obj else {
+            return None;
+        };
+        let fd = stream.dict.clone();
+        if self.get(&fd, b"FunctionType").and_then(Self::num)? as i64 != 4 {
+            return None;
+        }
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        let range = self
+            .get(&fd, b"Range")
+            .map(|o| self.nums(o))
+            .unwrap_or_default();
+        let domain = self
+            .get(sh, b"Domain")
+            .map(|o| self.nums(o))
+            .unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
+        let [x0, x1, y0, y1] = domain.get(..4)? else {
+            return None;
+        };
+        let (x0, x1, y0, y1) = (*x0, *x1, *y0, *y1);
+        if !(x1 > x0 && y1 > y0) {
+            return None;
+        }
+        let m = m * self
+            .get(sh, b"Matrix")
+            .and_then(|o| self.matrix_of(o))
+            .unwrap_or(Affine::IDENTITY);
+        let colour = |x: f64, y: f64| {
+            crate::pdf_calc::eval(&data, &[x, y], &range)
+                .and_then(|c| color_from_components(&c, cs))
+        };
+        let near = |a: Color, b: Color| {
+            let (a, b) = (a.to_rgb8(), b.to_rgb8());
+            a.iter().zip(b).all(|(p, q)| (i32::from(*p) - i32::from(q)).abs() <= 3)
+        };
+        // Which way the colours run: across the first coordinate alone,
+        // or out from the origin alone.
+        let (mut along_x, mut radial) = (true, true);
+        let n = 12;
+        for i in 0..=n {
+            for j in 0..=n {
+                let x = x0 + (x1 - x0) * f64::from(i) / f64::from(n);
+                let y = y0 + (y1 - y0) * f64::from(j) / f64::from(n);
+                let c = colour(x, y)?;
+                along_x &= near(c, colour(x, y0)?);
+                radial &= near(c, colour(x.hypot(y), 0.0)?);
+            }
+        }
+        // The colours along the run, every step kept where it bends.
+        let sample = |from: f64, to: f64, at: &dyn Fn(f64) -> Option<Color>| {
+            let k = 512;
+            let mut all = Vec::with_capacity(k + 1);
+            for i in 0..=k {
+                let t = i as f64 / k as f64;
+                all.push(Stop::new(t, at(from + (to - from) * t)?));
+            }
+            Some(fewer_stops(all))
+        };
+        let (kind, stops, frame) = if along_x {
+            let yc = (y0 + y1) / 2.0;
+            let stops = sample(x0, x1, &|x| colour(x, yc))?;
+            let (p0, p1) = (Point::new(x0, yc), Point::new(x1, yc));
+            let across = p0 + Vec2::new(0.0, x1 - x0);
+            (FountainKind::Linear, stops, [m * p0, m * p1, m * across])
+        } else if radial {
+            let r = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                .iter()
+                .map(|(x, y)| x.hypot(*y))
+                .fold(0.0, f64::max);
+            let stops = sample(0.0, r, &|d| colour(d, 0.0))?;
+            let c = Point::ZERO;
+            (
+                FountainKind::Radial,
+                stops,
+                [m * c, m * Point::new(r, 0.0), m * Point::new(0.0, r)],
+            )
+        } else {
+            return None;
+        };
+        if stops.len() < 2 {
+            return None;
+        }
+        let d = frame[1] - frame[0];
+        self.shading_frame = Some(frame);
+        Some(Fountain {
+            kind,
+            stops,
+            angle: if kind == FountainKind::Linear {
+                d.y.atan2(d.x).to_degrees()
+            } else {
+                0.0
+            },
             offset: Point::ZERO,
             edge_pad: 0.0,
             ..Default::default()
@@ -4138,13 +4524,21 @@ impl<'a> Importer<'a> {
             drawn_order =
                 self.fix_scrambled_tounicode(map, key, &desc_font, descriptor.as_ref(), &marks);
         }
+        // Glyphs the map leaves out and nothing else could name (#5603).
+        let holes_left = to_unicode
+            .as_mut()
+            .is_some_and(|m| m.remove(&HOLES_LEFT).is_some());
         let type3_matrix = if subtype == b"Type3" {
             self.get(fd, b"FontMatrix").and_then(|o| self.matrix_of(o))
         } else {
             None
         };
+        let type3 = match type3_matrix {
+            Some(matrix) => self.type3_glyphs(fd, matrix),
+            None => None,
+        };
         if subtype == b"Type3" {
-            // Glyph procedures are not run; the widths are in glyph space.
+            // The widths are in glyph space.
             if let Some(m) = type3_matrix {
                 let s = m.as_coeffs()[0] * 1000.0;
                 for w in widths.values_mut() {
@@ -4162,9 +4556,10 @@ impl<'a> Importer<'a> {
             self.get(fd, b"Encoding").and_then(|o| o.as_name().ok()),
             Some(b"Identity-H" | b"Identity-V")
         );
-        let unmapped = to_unicode.as_ref().is_none_or(|m| m.is_empty())
+        let unmapped = (to_unicode.as_ref().is_none_or(|m| m.is_empty())
             && ((two_byte && identity)
-                || (subtype == b"TrueType" && symbolic && self.get(fd, b"Encoding").is_none()));
+                || (subtype == b"TrueType" && symbolic && self.get(fd, b"Encoding").is_none())))
+            || (holes_left && two_byte && identity);
         let glyphs = if (self.curves || unmapped) && type3_matrix.is_none() {
             self.glyph_source(fd, &desc_font, descriptor.as_ref(), two_byte, one_byte)
         } else {
@@ -4180,10 +4575,45 @@ impl<'a> Importer<'a> {
             one_byte,
             widths,
             default_width,
-            type3_matrix,
+            type3,
             glyphs,
             unmapped,
         }
+    }
+
+    /// The glyph procedures of the Type 3 font `fd`, by the codes its
+    /// encoding gives their names.
+    fn type3_glyphs(&self, fd: &Dictionary, matrix: Affine) -> Option<Type3Glyphs> {
+        let names = self.encoding_glyph_names(fd)?;
+        let procs_dict = self.get(fd, b"CharProcs").and_then(|o| self.dict_of(o))?;
+        let mut procs = HashMap::new();
+        for (code, name) in names.iter().enumerate() {
+            let Some(name) = name else {
+                continue;
+            };
+            let Ok(o) = procs_dict.get(name.as_bytes()) else {
+                continue;
+            };
+            if let Object::Stream(st) = self.deref(o) {
+                let data = st
+                    .decompressed_content()
+                    .unwrap_or_else(|_| st.content.clone());
+                procs.insert(code as u32, data);
+            }
+        }
+        if procs.is_empty() {
+            return None;
+        }
+        let resources = self
+            .get(fd, b"Resources")
+            .and_then(|o| self.dict_of(o))
+            .cloned()
+            .unwrap_or_default();
+        Some(Type3Glyphs {
+            procs,
+            resources,
+            matrix,
+        })
     }
 
     /// The outlines of the font program `descriptor` embeds, with the
@@ -4261,15 +4691,17 @@ impl<'a> Importer<'a> {
             .iter()
             .any(|(code, c)| map.get(code).is_some_and(|t| *t != c.to_string()));
         let fixes = if scrambled {
-            let units = self.text_units(key, map);
+            let units = self.text_units(key, map, false);
             // The glyphs whose text their own outlines tell (a letter
             // with a sign, a half form, a longer short i sign).
-            let shaped = self.outline_indic(desc_font, descriptor, &units);
+            let shaped = self.outline_indic(desc_font, descriptor, &units, None);
             let mut fixes = unscramble_tounicode(map, &nominal, &shaped, marks, &units);
             // The same font installed here says outright what each of its
             // glyphs stands for; the map is worked out only for the
             // others.
-            for (code, text) in self.installed_glyph_texts(map, desc_font, descriptor, &units) {
+            for (code, text) in
+                self.installed_glyph_texts(map, desc_font, descriptor, &units, false)
+            {
                 if map.get(&code) == Some(&text) {
                     fixes.remove(&code);
                 } else {
@@ -4278,12 +4710,58 @@ impl<'a> Importer<'a> {
             }
             fixes
         } else {
-            HashMap::new()
+            self.tounicode_holes(map, key, desc_font, descriptor)
         };
         map.extend(fixes.iter().map(|(k, v)| (*k, v.clone())));
         let fixed = !fixes.is_empty();
         self.tounicode_fixes.insert(key, fixes);
         fixed
+    }
+
+    /// The text of the codes a two-byte TrueType font's ToUnicode map
+    /// leaves out although the file shows them, for a font that shows
+    /// Devanagari (#5603). A program that writes each word glyph by
+    /// glyph gives a map from each glyph to one character, and has
+    /// nothing to say for a conjunct, a half form or a longer short i
+    /// sign: those glyphs came in as nothing, the words with letters
+    /// missing. The glyphs' own outlines tell most of them (the map
+    /// names the single letters where the font kept no `cmap`), and the
+    /// same font installed here tells the conjuncts.
+    fn tounicode_holes(
+        &self,
+        map: &HashMap<u32, String>,
+        key: lopdf::ObjectId,
+        desc_font: &Dictionary,
+        descriptor: Option<&Dictionary>,
+    ) -> HashMap<u32, String> {
+        let deva = |c: char| ('\u{0900}'..='\u{097F}').contains(&c);
+        if !map.values().any(|t| t.chars().any(deva)) {
+            return HashMap::new();
+        }
+        // Glyphs inside an `ActualText` need no characters of their own.
+        let units = self.text_units(key, map, true);
+        let holes: std::collections::HashSet<u32> = units
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|c| !map.contains_key(c))
+            .collect();
+        if holes.is_empty() {
+            return HashMap::new();
+        }
+        let mut fixes = self.outline_indic(desc_font, descriptor, &units, Some(map));
+        for (code, text) in self.installed_glyph_texts(map, desc_font, descriptor, &units, true) {
+            fixes.entry(code).or_insert(text);
+        }
+        fixes.retain(|code, _| holes.contains(code));
+        // A glyph still without a text would be left out of its word:
+        // the font's text is then drawn as curves, like that of a font
+        // with no map at all.
+        let drawn = self.outlined_codes(desc_font, descriptor, &holes);
+        if drawn.iter().any(|code| !fixes.contains_key(code)) {
+            fixes.insert(HOLES_LEFT, String::new());
+        }
+        fixes
     }
 
     /// The text of the codes `units` show in a two-byte TrueType font,
@@ -4296,6 +4774,7 @@ impl<'a> Importer<'a> {
         desc_font: &Dictionary,
         descriptor: Option<&Dictionary>,
         units: &[Vec<u32>],
+        renumbered: bool,
     ) -> HashMap<u32, String> {
         let mut out = HashMap::new();
         let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
@@ -4361,13 +4840,55 @@ impl<'a> Importer<'a> {
         }
         families.retain(|f| !f.trim().is_empty());
         families.dedup();
-        let texts = crate::pdf_indic::glyph_texts(&data, &families, &used);
+        let texts = if renumbered {
+            crate::pdf_indic::glyph_texts_renumbered(&data, &families, &used)
+        } else {
+            crate::pdf_indic::glyph_texts(&data, &families, &used)
+        };
         for code in codes {
             if let Some(t) = gid_of(code).and_then(|g| texts.get(&g)) {
                 out.insert(code, t.clone());
             }
         }
         out
+    }
+
+    /// Those of `codes` whose glyph in the embedded TrueType font has an
+    /// outline.
+    fn outlined_codes(
+        &self,
+        desc_font: &Dictionary,
+        descriptor: Option<&Dictionary>,
+        codes: &std::collections::HashSet<u32>,
+    ) -> Vec<u32> {
+        let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
+            return Vec::new();
+        };
+        let Some(data) = s.decompressed_content().ok() else {
+            return Vec::new();
+        };
+        let Ok(face) = ttf_parser::Face::parse(&data, 0) else {
+            return Vec::new();
+        };
+        let cid_to_gid: Option<Vec<u16>> = match self.get(desc_font, b"CIDToGIDMap") {
+            Some(Object::Stream(m)) => m.decompressed_content().ok().map(|b| {
+                b.chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect()
+            }),
+            _ => None,
+        };
+        codes
+            .iter()
+            .copied()
+            .filter(|code| {
+                let gid = match &cid_to_gid {
+                    Some(m) => m.get(*code as usize).copied(),
+                    None => u16::try_from(*code).ok(),
+                };
+                gid.is_some_and(|g| face.glyph_bounding_box(ttf_parser::GlyphId(g)).is_some())
+            })
+            .collect()
     }
 
     /// The text of the codes `units` show in a two-byte TrueType font
@@ -4378,6 +4899,7 @@ impl<'a> Importer<'a> {
         desc_font: &Dictionary,
         descriptor: Option<&Dictionary>,
         units: &[Vec<u32>],
+        named: Option<&HashMap<u32, String>>,
     ) -> HashMap<u32, String> {
         let mut out = HashMap::new();
         let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
@@ -4405,7 +4927,15 @@ impl<'a> Importer<'a> {
         codes.sort_unstable();
         codes.dedup();
         let used: Vec<u16> = codes.iter().filter_map(|c| gid_of(*c)).collect();
-        let texts = crate::pdf_indic_shapes::glyph_texts(&face, &used);
+        // The glyphs the file's map gives one character.
+        let mut more: HashMap<u16, char> = HashMap::new();
+        for (code, text) in named.into_iter().flatten() {
+            let mut chars = text.chars();
+            if let (Some(c), None, Some(g)) = (chars.next(), chars.next(), gid_of(*code)) {
+                more.insert(g, c);
+            }
+        }
+        let texts = crate::pdf_indic_shapes::glyph_texts_named(&face, &used, &more);
         for code in codes {
             if let Some(t) = gid_of(code).and_then(|g| texts.get(&g)) {
                 out.insert(code, t.clone());
@@ -4474,8 +5004,15 @@ impl<'a> Importer<'a> {
 
     /// The codes every text-showing operator of the file shows in font
     /// `key`, page by page in drawing order: one list for each `Tj` or
-    /// `TJ`, split at spaces.
-    fn text_units(&self, key: lopdf::ObjectId, map: &HashMap<u32, String>) -> Vec<Vec<u32>> {
+    /// `TJ`, split at spaces. With `own_text` only what is shown outside
+    /// marked content with an `ActualText`: the glyphs inside take that
+    /// text, whatever the map says of them.
+    fn text_units(
+        &self,
+        key: lopdf::ObjectId,
+        map: &HashMap<u32, String>,
+        own_text: bool,
+    ) -> Vec<Vec<u32>> {
         let mut units = Vec::new();
         let mut ops = 0usize;
         for page_id in self.doc.page_iter() {
@@ -4501,13 +5038,44 @@ impl<'a> Importer<'a> {
             let Ok(content) = Content::decode(&self.doc.get_page_content(page_id)) else {
                 continue;
             };
+            let properties = self
+                .page_attr(page, b"Resources")
+                .and_then(|o| self.dict_of(o))
+                .and_then(|r| self.get(r, b"Properties"))
+                .and_then(|o| self.dict_of(o));
             let mut current = false;
+            // Open marked content: whether each gives an `ActualText`.
+            let mut given: Vec<bool> = Vec::new();
             for op in &content.operations {
                 ops += 1;
                 if ops > MAX_OPS {
                     return units;
                 }
                 let strings: Vec<&Vec<u8>> = match op.operator.as_str() {
+                    "BMC" => {
+                        given.push(false);
+                        continue;
+                    }
+                    "BDC" => {
+                        let dict = match op.operands.get(1) {
+                            Some(Object::Name(n)) => properties
+                                .and_then(|p| self.get(p, n))
+                                .and_then(|o| self.dict_of(o)),
+                            Some(o) => self.dict_of(o),
+                            None => None,
+                        };
+                        given.push(dict.is_some_and(|d| {
+                            matches!(
+                                self.get(d, b"ActualText"),
+                                Some(Object::String(t, _)) if !pdf_string(t).is_empty()
+                            )
+                        }));
+                        continue;
+                    }
+                    "EMC" => {
+                        given.pop();
+                        continue;
+                    }
                     "Tf" => {
                         current = op
                             .operands
@@ -4532,7 +5100,7 @@ impl<'a> Importer<'a> {
                     },
                     _ => continue,
                 };
-                if !current {
+                if !current || (own_text && given.contains(&true)) {
                     continue;
                 }
                 let mut unit = Vec::new();
@@ -4679,6 +5247,57 @@ impl<'a> Importer<'a> {
         }
         let items = font.decode(bytes);
         let invisible = gs.render_mode == 3 || gs.render_mode == 7;
+        // A Type 3 font draws its glyphs itself and no installed font
+        // has them. With text as curves they are drawn as they are. As
+        // text they stay text, but for a string that repeats, in the same
+        // place, the text another font has just shown there: that is an
+        // outline or a shadow laid under the letters, which came in as a
+        // second copy of the text in a stand-in font (#5685).
+        let here = (gs.ctm * *text_matrix * Affine::translate((0.0, gs.rise))) * Point::ZERO;
+        let shown: String = items.iter().map(|i| i.1.as_str()).collect();
+        let under_a_text = font.type3.is_some()
+            && self.last_shown.as_ref().is_some_and(|(at, text, size)| {
+                *text == shown && !shown.trim().is_empty() && (*at - here).hypot() <= 0.05 * size
+            });
+        if font.type3.is_none() {
+            let size = (gs.font_size
+                * Self::scale_of(gs.ctm * *text_matrix))
+                .abs();
+            self.last_shown = Some((here, shown.clone(), size));
+        }
+        if let Some(t3) = font
+            .type3
+            .as_ref()
+            .filter(|_| (self.curves || under_a_text) && self.type3_depth < 2)
+        {
+            if let Some(r) = run.take() {
+                self.flush_run(r);
+            }
+            let trm = gs.ctm * *text_matrix * Affine::translate((0.0, gs.rise));
+            let mut advance = 0.0;
+            for (code, _, is_space) in &items {
+                if !invisible {
+                    if let Some(proc) = t3.procs.get(code) {
+                        let mut inner = gs.clone();
+                        inner.ctm = trm
+                            * Affine::translate((advance, 0.0))
+                            * Affine::scale_non_uniform(gs.font_size * gs.hscale, gs.font_size)
+                            * t3.matrix;
+                        self.type3_depth += 1;
+                        self.run_content(proc, &t3.resources, &mut inner, 0);
+                        self.type3_depth -= 1;
+                    }
+                }
+                let mut tx =
+                    (font.width(*code) / 1000.0 * gs.font_size + gs.char_spacing) * gs.hscale;
+                if *is_space {
+                    tx += gs.word_spacing * gs.hscale;
+                }
+                advance += tx;
+            }
+            *text_matrix *= Affine::translate((advance, 0.0));
+            return;
+        }
         // Text as curves: each glyph's outline from the embedded font, in
         // place, as one filled object per string.
         if let Some(glyphs) = font.glyphs.as_ref().filter(|_| self.curves || font.unmapped) {
@@ -4739,7 +5358,7 @@ impl<'a> Importer<'a> {
                     })
                     .or_else(|| text_outline(gs));
                 shape.opacity = gs.fill_alpha;
-                masked(&mut shape, &gs.soft_mask);
+                masked(&mut shape, &gs.soft_mask, gs.blend);
                 let clip = gs.clip.clone();
                 self.push(shape, &clip);
             }
@@ -4765,6 +5384,41 @@ impl<'a> Importer<'a> {
         let scale = Self::scale_of(trm);
         let size_pt = (gs.font_size * scale / PT_MM).abs();
         let size_pt = if size_pt.is_finite() { size_pt } else { 0.0 };
+        // A second strike of glyphs the text already holds, a hair
+        // aside, makes them bold and is no text of its own: kept, every
+        // word was there twice, one copy on top of the other (#5603).
+        if self.second_strike {
+            let same = run.as_mut().filter(|r| {
+                std::rc::Rc::ptr_eq(&r.font, &font) && (r.size_pt - size_pt).abs() < 1e-6
+            });
+            if let Some(r) = same {
+                let near = 0.08 * (gs.font_size * scale).abs();
+                let mut advance = 0.0;
+                let mut again = !items.is_empty();
+                for (code, _, is_space) in &items {
+                    let at = trm * Point::new(advance, 0.0);
+                    if !r
+                        .spots
+                        .iter()
+                        .any(|(c, p)| c == code && (*p - at).hypot() <= near)
+                    {
+                        again = false;
+                        break;
+                    }
+                    let mut tx =
+                        (font.width(*code) / 1000.0 * gs.font_size + gs.char_spacing) * gs.hscale;
+                    if *is_space {
+                        tx += gs.word_spacing * gs.hscale;
+                    }
+                    advance += tx;
+                }
+                if again {
+                    r.struck_twice += items.len();
+                    *text_matrix *= Affine::translate((advance, 0.0));
+                    return;
+                }
+            }
+        }
         // Where this string starts along the run's baseline (text space
         // units of the run), and whether it continues the run's last
         // syllable: a vowel sign or the rest of a conjunct the producer
@@ -4803,6 +5457,7 @@ impl<'a> Importer<'a> {
                     && r.filled == text_filled(gs)
                     && r.outline == text_outline(gs)
                     && r.mask == gs.soft_mask
+                    && r.blend == gs.blend
                     && (r.size_pt - size_pt).abs() < 1e-6
                     && r.fill == gs.fill
                     && r.pattern == gs.fill_pattern
@@ -4830,6 +5485,7 @@ impl<'a> Importer<'a> {
                     if let Some(a) = self.actual.as_mut() {
                         if let Some(at) = a.at {
                             r.xs = None;
+                            r.extra = None;
                             r.text.truncate(at);
                             r.text.push_str(&a.own);
                             r.typed.retain(|t| t.start < at);
@@ -4867,27 +5523,48 @@ impl<'a> Importer<'a> {
                     typed: Vec::new(),
                     reph_glyph: false,
                     xs: Some(Vec::new()),
+                    extra: Some(Vec::new()),
+                    gap_spaces: Vec::new(),
+                    em: gs.font_size * gs.hscale,
+                    space_w: None,
                     ink_x: None,
                     stroked_bold: fake_bold(gs),
                     filled: text_filled(gs),
                     outline: text_outline(gs),
                     mask: gs.soft_mask.clone(),
+                    blend: gs.blend,
                     clips,
                     drawn: !invisible,
+                    spots: Vec::new(),
+                    struck_twice: 0,
                 });
             }
         } else if let (Some(r), Some((new_end, len))) = (run.as_mut(), along) {
             // Continuing on the same line: a gap means a space, unless the
-            // string continues the syllable.
+            // string continues the syllable or brings the space itself (a
+            // justified line's wider word gap before the space glyph:
+            // the words came in two spaces apart, #5679).
             let gap = (new_end - r.reach) * len;
             let em = r.size_pt * PT_MM;
-            if (gap > em * 0.18 || r.space_pending) && !joins && !r.text.ends_with(' ') {
+            let brings_space = piece.starts_with([' ', '\t', '\u{a0}']);
+            if (gap > em * 0.18 || r.space_pending)
+                && !joins
+                && !brings_space
+                && !r.text.ends_with(' ')
+            {
+                r.gap_spaces.push((r.text.chars().count(), new_end - r.reach));
                 r.text.push(' ');
                 if let Some(xs) = r.xs.as_mut() {
                     xs.push(r.reach);
                 }
             }
             r.space_pending = false;
+            // A string set on by a move of its own (a browser places
+            // every glyph): the move past the last glyph's end is spacing
+            // after it, as a number in a `TJ` array is.
+            if let Some(last) = r.extra.as_mut().and_then(|e| e.last_mut()) {
+                *last += new_end - r.end_x;
+            }
             r.end_x = new_end;
         }
         let mut advance = 0.0; // text space units (before Tm)
@@ -4898,6 +5575,9 @@ impl<'a> Importer<'a> {
                 tx += gs.word_spacing * gs.hscale;
             }
             if let Some(r) = run.as_mut() {
+                if r.spots.len() < MAX_SPOTS {
+                    r.spots.push((code, trm * Point::new(advance, 0.0)));
+                }
                 // One glyph for र् with no advance is a reph, not a ra and
                 // a visible virama.
                 if own == "\u{0930}\u{094D}" && w0.abs() < 0.15 {
@@ -4919,7 +5599,16 @@ impl<'a> Importer<'a> {
                             if let Some(xs) = r.xs.as_mut() {
                                 xs.extend(a.text.chars().map(|_| r.end_x + advance));
                             }
+                            // The text stands for its glyphs as one (a
+                            // ligature's letters): spacing after it all.
+                            if let Some(e) = r.extra.as_mut() {
+                                let n = a.text.chars().count();
+                                e.extend(std::iter::repeat_n(0.0, n.saturating_sub(1)));
+                                e.push(gs.char_spacing * gs.hscale);
+                            }
                             r.typed.push(at..r.text.len());
+                        } else if let Some(last) = r.extra.as_mut().and_then(|e| e.last_mut()) {
+                            *last += gs.char_spacing * gs.hscale;
                         }
                         a.own.push_str(&own);
                     }
@@ -4927,6 +5616,24 @@ impl<'a> Importer<'a> {
                         r.text.push_str(&own);
                         if let Some(xs) = r.xs.as_mut() {
                             xs.extend(own.chars().map(|_| r.end_x + advance));
+                        }
+                        // A glyph's spacing is what the pen moves past
+                        // its own width, after its last character (a
+                        // ligature's first letters take none). A word
+                        // spacing of the file's own is no even spacing.
+                        let n = own.chars().count();
+                        let one = n >= 1;
+                        let worded = is_space && gs.word_spacing != 0.0;
+                        let same_em = (r.em - gs.font_size * gs.hscale).abs() < 1e-9;
+                        if own == " " && r.space_w.is_none() {
+                            r.space_w = Some(w0 * gs.font_size * gs.hscale);
+                        }
+                        match r.extra.as_mut() {
+                            Some(e) if one && !worded && same_em => {
+                                e.extend(std::iter::repeat_n(0.0, n - 1));
+                                e.push(gs.char_spacing * gs.hscale)
+                            }
+                            _ => r.extra = None,
                         }
                     }
                 }
@@ -4943,10 +5650,11 @@ impl<'a> Importer<'a> {
         *text_matrix *= Affine::translate((advance, 0.0));
     }
 
-    fn flush_run(&mut self, r: TextRun) {
+    fn flush_run(&mut self, mut r: TextRun) {
         if r.text.trim().is_empty() {
             return;
         }
+        letter_spaced_gaps(&mut r);
         let scale = Self::scale_of(r.matrix);
         if scale <= 0.0 || !scale.is_finite() {
             return;
@@ -5047,9 +5755,13 @@ impl<'a> Importer<'a> {
         transform *= Affine::translate((shift * scale, 0.0));
         // The characters' places hold only while the text is as drawn.
         let text_chars = text.chars().count();
+        let spacing = even_spacing(&text, r.extra.as_deref(), r.em, r.space_w, shift > 0.0);
         let span = TextSpan {
-            bold: r.font.bold || r.stroked_bold,
+            bold: r.font.bold
+                || r.stroked_bold
+                || (r.struck_twice > 0 && r.struck_twice * 2 >= r.spots.len()),
             italic: r.font.italic || slanted,
+            tracking_pct: spacing.0,
             ..TextSpan::new(text, r.font.family.clone(), r.size_pt)
         };
         let mut shape = self.new_shape(ShapeKind::Text {
@@ -5057,7 +5769,10 @@ impl<'a> Importer<'a> {
             origin: Point::ZERO,
             frame: None,
             align: TextAlign::Left,
-            para: ParagraphStyle::default(),
+            para: ParagraphStyle {
+                word_spacing_pct: spacing.1,
+                ..ParagraphStyle::default()
+            },
             on_path: None,
         });
         shape.transform = transform;
@@ -5069,8 +5784,7 @@ impl<'a> Importer<'a> {
         };
         shape.stroke = r.outline;
         shape.opacity = r.alpha;
-        masked(&mut shape, &r.mask);
-        let _ = r.font.type3_matrix;
+        masked(&mut shape, &r.mask, r.blend);
         self.line_widths.insert(shape.id, (r.reach - shift) * scale);
         if let Some(xs) = xs.filter(|xs| xs.len() == text_chars) {
             self.char_xs
@@ -5083,6 +5797,147 @@ impl<'a> Importer<'a> {
             self.push(shape, &r.clip);
         }
     }
+}
+
+/// How far kerning moves a pair of letters, as a share of the em: gaps
+/// within this of each other are one spacing.
+const KERN_REACH: f64 = 0.12;
+
+/// Letters drawn one string each with an even gap between them (a
+/// text with wide letter spacing) are one word: the spaces put in for
+/// those gaps go, and the gaps stay as the text's spacing. A word set
+/// with letter spacing a quarter of an em came in as "S p a c e d".
+/// Spaces put in between words of several letters stay, even and
+/// uneven alike (a justified line drawn a word at a time).
+fn letter_spaced_gaps(r: &mut TextRun) {
+    if r.gap_spaces.len() < 2 {
+        return;
+    }
+    let chars: Vec<char> = r.text.chars().collect();
+    let em = r.em.abs();
+    let least = r.gap_spaces.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
+    // Kerning moves a pair of letters closer or apart by up to about a
+    // tenth of an em.
+    let tol = em * KERN_REACH;
+    // The gaps near the narrowest are between letters; the rest, clearly
+    // wider, between words. One in between tells nothing.
+    let letters: Vec<usize> = r
+        .gap_spaces
+        .iter()
+        .filter(|g| g.1 - least <= tol)
+        .map(|g| g.0)
+        .collect();
+    let apart = r
+        .gap_spaces
+        .iter()
+        .all(|g| g.1 - least <= tol || g.1 - least > em * 0.18);
+    // Most of what the gaps set apart single letters (a pair kerned
+    // closer than the threshold may stay together): words of several
+    // letters keep their spaces.
+    let pieces: Vec<usize> = r
+        .text
+        .split(' ')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.chars().count())
+        .collect();
+    let singles = pieces.iter().filter(|n| **n == 1).count();
+    let single = singles * 10 >= pieces.len() * 7;
+    if letters.len() < 2 || !apart || !single || least.abs() >= em {
+        return;
+    }
+    let drop: std::collections::HashSet<usize> = letters.into_iter().collect();
+    r.text = chars
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !drop.contains(i))
+        .map(|(_, c)| *c)
+        .collect();
+    if let Some(xs) = r.xs.as_mut() {
+        if xs.len() == chars.len() {
+            *xs = xs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !drop.contains(i))
+                .map(|(_, x)| *x)
+                .collect();
+        } else {
+            r.xs = None;
+        }
+    }
+    r.typed.clear();
+    r.gap_spaces.clear();
+}
+
+/// The letter spacing, % of the em, and the width of its spaces, % of
+/// their own (100 as drawn), of `text` whose characters each took
+/// `extra` beyond their glyphs' own advance (the last's spacing leads
+/// nowhere and does not count). Letters: most alike and the rest a
+/// kerning pair off them, at least three to tell. Spaces: all alike,
+/// wider or narrower than the letters' spacing by more than a hair, on
+/// a space glyph `space_w` wide (a justified line, its word gaps
+/// stretched, as browsers write it). A text written with letter
+/// spacing comes in with it, where its letters came in set tight and
+/// the line short (the spacing was there only as the numbers between
+/// its glyphs), and a justified line comes in as wide as drawn. No
+/// spacing for uneven gaps, and for a text that lost its leading spaces
+/// (`trimmed`).
+fn even_spacing(
+    text: &str,
+    extra: Option<&[f64]>,
+    em: f64,
+    space_w: Option<f64>,
+    trimmed: bool,
+) -> (f64, f64) {
+    const NONE: (f64, f64) = (0.0, 100.0);
+    let chars: Vec<char> = text.chars().collect();
+    let Some(extra) = extra.filter(|e| e.len() == chars.len() && chars.len() >= 3 && !trimmed)
+    else {
+        return NONE;
+    };
+    if !(em.is_finite() && em.abs() > 1e-9) {
+        return NONE;
+    }
+    let em = em.abs();
+    let n = chars.len() - 1;
+    let letters: Vec<f64> = (0..n).filter(|i| chars[*i] != ' ').map(|i| extra[i]).collect();
+    let spaces: Vec<f64> = (0..n).filter(|i| chars[*i] == ' ').map(|i| extra[i]).collect();
+    // Most gaps alike, the others a kerning pair off them: the font's
+    // kerning went out in the same numbers as the spacing.
+    let mut tracking = 0.0;
+    let mut letter_extra = 0.0;
+    if letters.len() >= 2 {
+        let mut sorted = letters.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let close = |v: f64| (v - median).abs() <= (em * 1e-3).max(median.abs() * 0.01);
+        let alike = letters.iter().filter(|v| close(**v)).count();
+        let kerned = letters.iter().all(|v| (v - median).abs() <= em * KERN_REACH);
+        if !kerned || alike * 5 < letters.len() * 3 {
+            return NONE;
+        }
+        if median.abs() >= em * 1e-3 {
+            let mean = letters.iter().filter(|v| close(**v)).sum::<f64>() / alike as f64;
+            let pct = mean / em * 100.0;
+            // Wider than an em between letters is words set apart.
+            if pct.abs() > 100.0 {
+                return NONE;
+            }
+            tracking = (pct * 1000.0).round() / 1000.0;
+            letter_extra = tracking / 100.0 * em;
+        }
+    }
+    let mut words = 100.0;
+    if let (Some(&first), Some(w)) = (spaces.first(), space_w.filter(|w| *w > em * 0.05)) {
+        let alike = spaces.iter().all(|v| (v - first).abs() <= em * 2e-3);
+        let more = first - letter_extra;
+        if alike && more.abs() > em * 2e-3 {
+            let pct = (w + more) / w * 100.0;
+            if (0.0..=2000.0).contains(&pct) {
+                words = (pct * 100.0).round() / 100.0;
+            }
+        }
+    }
+    (tracking, words)
 }
 
 /// `visual`, a line of text in the order its glyphs are drawn (left to
@@ -5156,6 +6011,24 @@ fn text_filled(gs: &GState) -> bool {
     matches!(gs.render_mode, 0 | 2 | 4 | 6)
 }
 
+/// The line end of a PDF line cap number (`J`, `/LC`).
+fn pdf_cap(v: f64) -> LineCap {
+    match v as i64 {
+        1 => LineCap::Round,
+        2 => LineCap::Square,
+        _ => LineCap::Butt,
+    }
+}
+
+/// The corner of a PDF line join number (`j`, `/LJ`).
+fn pdf_join(v: f64) -> LineJoin {
+    match v as i64 {
+        1 => LineJoin::Round,
+        2 => LineJoin::Bevel,
+        _ => LineJoin::Miter,
+    }
+}
+
 /// The outline text is drawn with: outlined only (render mode 1 or 5),
 /// or filled and outlined (2 or 6) in an outline colour other than the
 /// fill's, as TraceDraw writes text with an outline. Filled and outlined
@@ -5171,10 +6044,23 @@ fn text_outline(gs: &GState) -> Option<Stroke> {
     let mut st = Stroke::new(c, (gs.line_width * scale).max(Stroke::HAIRLINE));
     st.cap = gs.cap;
     st.join = gs.join;
+    st.miter_limit = Stroke::miter_angle_from_ratio(gs.miter);
     if !gs.dash.is_empty() && st.width > 0.0 {
-        st.dash = gs.dash.iter().map(|d| d * scale / st.width).collect();
+        st.dash = outline_dash(gs, scale, st.width);
+    }
+    // A gradient outline keeps its gradient, as a gradient fill does.
+    if let Some(p @ Fill::Fountain(_)) = &gs.stroke_pattern {
+        st.fill = Some(Box::new(p.clone()));
     }
     Some(st)
+}
+
+/// The dash pattern of `gs` for an outline `width` wide, in widths, its
+/// phase folded in ([`crate::dash_from_offset`]): dashes started partway
+/// along came in starting at the start of the pattern.
+fn outline_dash(gs: &GState, scale: f64, width: f64) -> Vec<f64> {
+    let dash: Vec<f64> = gs.dash.iter().map(|d| d * scale / width).collect();
+    crate::dash_from_offset(&dash, gs.dash_phase * scale / width, gs.cap == LineCap::Butt)
 }
 
 /// Same baseline and direction, continuing after the previous advance.
@@ -5261,6 +6147,28 @@ fn continues_text(text: &str, piece: &str, backwards: bool) -> bool {
         return backwards && (deva_consonant(prev) || prev == DEVA_NUKTA);
     }
     joins_syllable(prev, first)
+}
+
+/// `stops` sampled closely along a run, without those that lie on the
+/// straight blend between their neighbours: a sawtooth of a few cycles
+/// keeps its corners and edges, not hundreds of stops.
+fn fewer_stops(stops: Vec<Stop>) -> Vec<Stop> {
+    let rgb = |s: &Stop| s.color.to_rgb8().map(f64::from);
+    let mut out: Vec<Stop> = Vec::new();
+    for (i, s) in stops.iter().enumerate() {
+        let (Some(last), Some(next)) = (out.last(), stops.get(i + 1)) else {
+            out.push(*s);
+            continue;
+        };
+        let span = next.pos - last.pos;
+        let t = if span > 1e-12 { (s.pos - last.pos) / span } else { 0.0 };
+        let (a, b, c) = (rgb(last), rgb(next), rgb(s));
+        let on_line = (0..3).all(|k| (a[k] + (b[k] - a[k]) * t - c[k]).abs() <= 2.0);
+        if !on_line {
+            out.push(*s);
+        }
+    }
+    out
 }
 
 fn dedup_stops(mut stops: Vec<Stop>) -> Vec<Stop> {
@@ -5431,7 +6339,9 @@ fn split_font_name(base: &str) -> (String, bool, bool) {
         || lower.contains("black")
         || lower.contains("heavy")
         || lower.contains("semibold");
-    let italic = lower.contains("italic") || lower.contains("oblique");
+    // Older fonts cut the style's words short ("-ReguItal", "-BoldItal").
+    let italic =
+        lower.contains("italic") || lower.contains("oblique") || lower.ends_with("ital");
     // The parts after the last dashes or commas that only name a style
     // go ("-BoldItalicMT", ",Bold"). The rest is the family's own name: a
     // number tells one font of a series from the next ("Raj-01" is not
@@ -5476,14 +6386,15 @@ fn split_font_name(base: &str) -> (String, bool, bool) {
 }
 
 /// Whether what follows a font name's dash or comma only names a style, so
-/// that it can go: "BoldItalicMT" and "Regular" go; "01", "55Roman" and
+/// that it can go: "BoldItalicMT", "Regular" and "Regu" go; "01", "55Roman" and
 /// a word of the name such as "Devanagari" stay (#3651).
 fn style_words_only(tail: &str) -> bool {
     // Longer words first, so "semibold" is not read as "semi" and "bold".
     const WORDS: &str = "semibold demibold extrabold ultrabold extralight ultralight \
         semicondensed extracondensed ultracondensed semiexpanded \
         bolditalic bold italic oblique regular roman light medium black heavy thin book \
-        condensed cond narrow extended expanded normal demi psmt mt ps it bd semi -";
+        condensed cond narrow extended expanded normal demi psmt mt ps regu ital it bd \
+        semi -";
     let mut rest = tail.to_ascii_lowercase();
     rest.retain(|c| c != ',' && c != ' ');
     while !rest.is_empty() {
@@ -5506,7 +6417,8 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
         let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
         (0..t.len().saturating_sub(1))
             .step_by(2)
-            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok())
+            // A damaged map can hold anything between the brackets.
+            .map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok())
             .collect()
     };
     let code_of = |b: &[u8]| -> u32 { b.iter().fold(0u32, |a, x| (a << 8) | *x as u32) };
@@ -6539,6 +7451,96 @@ mod tests {
         pdf(&objs)
     }
 
+    /// A fill closes the shapes left open (ISO 32000-1, 8.5.3): with no
+    /// outline they come in closed, so a format that fills closed shapes
+    /// only keeps the fill; with an outline the open end stays open
+    /// (#5890: glyph outlines a text in curves left open lost their fill
+    /// in .cdr).
+    #[test]
+    fn a_fill_closes_its_open_shapes_unless_outlined() {
+        let bytes = one_page(
+            "0 0 1 rg 20 20 m 90 20 l 55 90 l f \
+             1 0 0 rg 110 20 m 180 20 l 145 90 l h f \
+             0 g 120 10 m 150 10 l 140 30 l B",
+            "<< >>",
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 3);
+        let closes = |s: &Shape| match &s.kind {
+            ShapeKind::Path { path, .. } => path
+                .elements()
+                .iter()
+                .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath))
+                .count(),
+            _ => panic!("curve"),
+        };
+        assert_eq!(closes(&shapes[0]), 1, "the open triangle comes in closed");
+        assert_eq!(closes(&shapes[1]), 1, "the closed one as it was");
+        assert_eq!(closes(&shapes[2]), 0, "filled and outlined: left open");
+        assert!(shapes.iter().all(|s| s.fill != Fill::None));
+    }
+
+    /// #5685: a Type 3 font draws its glyphs with procedures of its own.
+    /// A string of one that repeats, in the same place, the text another
+    /// font has just shown is that text's outline: it comes in as the
+    /// curves its procedures draw, under the text, not as a second copy
+    /// of the text in a stand-in font. A Type 3 string on its own stays
+    /// text; with text as curves every Type 3 glyph is drawn.
+    #[test]
+    fn a_type3_outline_under_a_text_comes_in_as_curves() {
+        let type3 = "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 -0.001 0 0] \
+                     /FontBBox [0 0 1000 -1000] /FirstChar 65 /LastChar 65 /Widths [600] \
+                     /Encoding << /Type /Encoding /Differences [65 /gA] >> \
+                     /CharProcs << /gA 7 0 R >> >>";
+        let extra = [
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+            type3.to_string(),
+            stream("", "600 0 0 -700 600 0 d1 0 0 m 600 0 l 600 -700 l 0 -700 l h f"),
+        ];
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 50 Tm (A) Tj ET \
+             0.5 g BT /F2 10 Tf 1 0 0 1 20 50 Tm (A) Tj ET \
+             BT /F2 10 Tf 1 0 0 1 100 50 Tm (A) Tj ET",
+            "<< /Font << /F1 5 0 R /F2 6 0 R >> >>",
+            &extra,
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        let kinds: Vec<&str> = shapes
+            .iter()
+            .map(|s| match &s.kind {
+                ShapeKind::Text { .. } => "text",
+                ShapeKind::Path { .. } => "curve",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["text", "curve", "text"], "{:?}", imp.warnings);
+        // The glyph's box: 6 by 7 pt, standing on the baseline at 20, 50.
+        let b = shapes[1].bounds();
+        let mm = |pt: f64| pt * PT_MM;
+        assert!((b.x0 - mm(20.0)).abs() < 1e-5 && (b.x1 - mm(26.0)).abs() < 1e-5, "{b:?}");
+        assert!((b.y0 - mm(50.0)).abs() < 1e-5 && (b.y1 - mm(57.0)).abs() < 1e-5, "{b:?}");
+        assert!(matches!(shapes[1].fill, Fill::Solid(_)));
+
+        let mut ids = IdSource::default();
+        let options = ImportOptions {
+            text_as_curves: true,
+            ..Default::default()
+        };
+        let imp = parse_with_options(&bytes, &mut ids, "", options).expect("parse");
+        let curves = imp.pages[0]
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Path { .. }))
+            .count();
+        assert_eq!(curves, 2, "both Type 3 glyphs are drawn");
+    }
+
     /// `f` fills by the nonzero rule, `f*` by even-odd: two overlapping
     /// squares in one path stay filled where they overlap with `f`, as
     /// a letter in curves does (#3224). A one-subpath fill stays as is.
@@ -6563,6 +7565,38 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "fill.rule" && v == "evenodd"));
         assert_eq!(shapes[2].fill_rule, FillRule::EvenOdd);
+    }
+
+    /// The mitre limit comes in from `M` and a graphics state's `/ML`
+    /// (10 when none is set, as PDF has it), with the ends and corners
+    /// a graphics state sets: it was passed over, so sharp corners came
+    /// in bevelled at the program's own limit.
+    #[test]
+    fn the_mitre_limit_and_line_style_come_in() {
+        let bytes = one_page(
+            "4 w 10 10 m 60 40 l 110 10 l S \
+             3 M 10 50 m 60 80 l 110 50 l S \
+             /G1 gs 10 90 m 60 99 l 110 90 l S",
+            "<< /ExtGState << /G1 << /ML 1.5 /LJ 2 /LC 1 >> >> >>",
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 3, "{:?}", imp.warnings);
+        let st: Vec<&Stroke> = shapes
+            .iter()
+            .map(|s| s.stroke.as_ref().expect("outline"))
+            .collect();
+        for (s, ratio) in st.iter().zip([10.0, 3.0, 1.5]) {
+            assert!(
+                (s.miter_ratio() - ratio).abs() < 1e-6,
+                "{} vs {ratio}",
+                s.miter_ratio()
+            );
+        }
+        assert_eq!((st[0].cap, st[0].join), (LineCap::Butt, LineJoin::Miter));
+        assert_eq!((st[2].cap, st[2].join), (LineCap::Round, LineJoin::Bevel));
     }
 
     #[test]
@@ -7223,6 +8257,81 @@ mod tests {
         }
     }
 
+    /// A transparency group painted at half opacity, as a browser prints
+    /// an element with `opacity`: its content sets the alpha back to 1
+    /// with a graphics state of its own, which replaced the group's, so
+    /// the group came in solid. The group's alpha goes on the group as a
+    /// whole, drawn as one.
+    #[test]
+    fn a_see_through_transparency_group_keeps_its_opacity() {
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group << /Type /Group /S /Transparency /I true >> /Resources << /ExtGState << /G3 << /ca 1 >> >> >>",
+            "1 0 0 rg /G3 gs 10 10 40 40 re f 0 0 1 rg 30 30 40 40 re f",
+        );
+        let bytes = one_page(
+            "/G4 gs /X5 Do 0 1 0 rg 150 10 20 20 re f",
+            "<< /XObject << /X5 5 0 R >> /ExtGState << /G4 << /ca 0.5 >> >> >>",
+            &[form],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let p = &imp.pages[0];
+        assert_eq!(p.shapes.len(), 2, "{:?}", imp.warnings);
+        let g = &p.shapes[0];
+        let ShapeKind::Group { children } = &g.kind else {
+            panic!("{:?}", g.kind);
+        };
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().all(|c| (c.opacity - 1.0).abs() < 1e-9));
+        assert!((g.opacity - 0.5).abs() < 1e-9, "{}", g.opacity);
+        assert!(g.group_look.is_some_and(|l| l.as_one), "{:?}", g.group_look);
+        // After the group, the page's own alpha as set.
+        assert!((p.shapes[1].opacity - 0.5).abs() < 1e-9);
+    }
+
+    /// A blend mode set by a graphics state goes in as the object's
+    /// merge, and a transparency group drawn under one comes in as one
+    /// group with it (its content's own Normal inside); both were left
+    /// out, so a multiplied shadow came in as a flat dark shape.
+    #[test]
+    fn a_blend_mode_comes_in_as_the_merge() {
+        use tracedraw_core::live::{Effect, MergeMode};
+        let merge_of = |s: &Shape| {
+            s.effects.iter().find_map(|e| match e {
+                Effect::Transparency { merge, .. } => Some(*merge),
+                _ => None,
+            })
+        };
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group << /Type /Group /S /Transparency /I true >> /Resources << /ExtGState << /G3 << /BM /Normal >> >> >>",
+            "1 1 1 rg /G3 gs 10 10 40 40 re f 1 1 0 rg 30 30 40 40 re f",
+        );
+        let bytes = one_page(
+            "/GM gs 1 0 0 rg 0 0 50 50 re f /GD gs /X5 Do /GN gs 0 1 0 rg 150 10 20 20 re f",
+            "<< /XObject << /X5 5 0 R >> /ExtGState << /GM << /BM /Multiply >> /GD << /BM [/Bogus /Difference] >> /GN << /BM /Normal >> >> >>",
+            &[form],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let p = &imp.pages[0];
+        // What lies up to the last blended object is one group drawn as
+        // one, so the blends mix with the page's objects only (#5887).
+        assert_eq!(p.shapes.len(), 2, "{:?}", imp.warnings);
+        assert!(p.shapes[0].group_look.is_some_and(|l| l.as_one));
+        let ShapeKind::Group { children: page } = &p.shapes[0].kind else {
+            panic!("{:?}", p.shapes[0].kind);
+        };
+        assert_eq!(page.len(), 2);
+        assert_eq!(merge_of(&page[0]), Some(MergeMode::Multiply));
+        let g = &page[1];
+        assert_eq!(merge_of(g), Some(MergeMode::Difference));
+        let ShapeKind::Group { children } = &g.kind else {
+            panic!("{:?}", g.kind);
+        };
+        assert!(children.iter().all(|c| merge_of(c).is_none()));
+        assert_eq!(merge_of(&p.shapes[1]), None, "Normal again");
+    }
+
     #[test]
     fn paint_at_alpha_zero_leaves_no_invisible_object() {
         // Canva lays see-through boxes (ca 0) over its pictures (#2640).
@@ -7638,6 +8747,63 @@ mod tests {
         );
     }
 
+    /// A function-based shading whose calculator takes two inputs, as a
+    /// browser prints a reflected or repeated gradient: the colours run
+    /// along the first input (or out from the origin) and repeat over the
+    /// domain. Its two inputs were read as one: black to white.
+    #[test]
+    fn a_function_shading_of_a_repeating_gradient_keeps_its_colours() {
+        // Reflected: red at whole even x, blue at whole odd x.
+        let linear = stream(
+            "/FunctionType 4 /Domain [-2 3 0 1] /Range [0 1 0 1 0 1]",
+            "{ pop abs dup truncate dup cvi 2 mod 0 gt 3 1 roll sub exch { 1 exch sub } if dup 1 exch sub exch 0 exch }",
+        );
+        // Repeated from the origin: black at each whole distance, white
+        // just before it.
+        let radial = stream(
+            "/FunctionType 4 /Domain [-3 3 -3 3] /Range [0 1 0 1 0 1]",
+            "{ dup mul exch dup mul add sqrt dup truncate sub dup dup }",
+        );
+        let bytes = one_page(
+            "/Pattern cs /P1 scn 0 0 100 100 re f /Pattern cs /P2 scn 100 0 100 100 re f",
+            "<< /Pattern << /P1 << /PatternType 2 /Matrix [20 0 0 100 40 0] /Shading << /ShadingType 1 /ColorSpace /DeviceRGB /Domain [-2 3 0 1] /Function 5 0 R >> >> \
+             /P2 << /PatternType 2 /Matrix [15 0 0 15 150 50] /Shading << /ShadingType 1 /ColorSpace /DeviceRGB /Domain [-3 3 -3 3] /Function 6 0 R >> >> >> >>",
+            &[linear, radial],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 2, "{:?}", imp.warnings);
+        let colour = |s: &Shape, x: f64, y: f64| {
+            let Fill::Fountain(f) = &s.fill else {
+                panic!("{:?}", s.fill);
+            };
+            let b = s.bounds();
+            let t = f.param_at(b, Point::new(x * PT_MM, y * PT_MM)).expect("a run");
+            f.color_at(t).to_rgb8()
+        };
+        let Fill::Fountain(f) = &shapes[0].fill else {
+            panic!("{:?}", shapes[0].fill);
+        };
+        assert_eq!(f.kind, FountainKind::Linear);
+        assert!(f.stops.len() < 40, "{}", f.stops.len());
+        // x = 0 at 40 pt, one unit every 20 pt.
+        for (x, want) in [(40.0, [255, 0, 0]), (60.0, [0, 0, 255]), (70.0, [128, 0, 128]), (80.0, [255, 0, 0]), (20.0, [0, 0, 255])] {
+            let got = colour(&shapes[0], x, 50.0);
+            assert!(got.iter().zip(want).all(|(g, w)| (i32::from(*g) - w).abs() <= 6), "{x}: {got:?}");
+        }
+        let Fill::Fountain(f) = &shapes[1].fill else {
+            panic!("{:?}", shapes[1].fill);
+        };
+        assert_eq!(f.kind, FountainKind::Radial);
+        // Centre at (150, 50), one unit every 15 pt: half way through the
+        // second ring at 22.5 pt from the centre.
+        let got = colour(&shapes[1], 172.5, 50.0);
+        assert!(got.iter().all(|g| (i32::from(*g) - 128).abs() <= 8), "{got:?}");
+        let got = colour(&shapes[1], 150.0, 50.0 + 15.0 * 0.25);
+        assert!(got.iter().all(|g| (i32::from(*g) - 64).abs() <= 8), "{got:?}");
+    }
+
     /// Text filled with a gradient pattern keeps the gradient, in a text
     /// and as curves alike (#4283: gold titles came in grey).
     #[test]
@@ -7662,6 +8828,38 @@ mod tests {
         };
         assert_eq!(f.stops.len(), 2);
         assert_eq!(texts[1].fill, Fill::Solid(Color::Gray { v: 0.0 }));
+    }
+
+    /// An outline drawn with a gradient pattern keeps the gradient as the
+    /// outline's own fill, on a path and on a text alike: it came in as
+    /// the gradient's first colour (a red outline running to blue came
+    /// in all red). A plain outline after it stays plain.
+    #[test]
+    fn a_gradient_outline_keeps_its_gradient() {
+        let res = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> \
+             /Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 110 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >> >>";
+        let bytes = one_page(
+            "/Pattern CS /P1 SCN 8 w 10 10 100 60 re S 1 Tr BT /F1 20 Tf 20 80 Td (Line) Tj ET 0 G 0 Tr 10 120 m 110 120 l S",
+            res,
+            &[],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        let outlined: Vec<&Stroke> = shapes.iter().filter_map(|s| s.stroke.as_ref()).collect();
+        assert_eq!(outlined.len(), 3, "{shapes:?}");
+        for st in &outlined[..2] {
+            let Some(f) = st.fill.as_deref() else {
+                panic!("{st:?}");
+            };
+            let Fill::Fountain(f) = f else {
+                panic!("{f:?}");
+            };
+            assert_eq!(f.stops.first().unwrap().color.to_rgb8(), [255, 0, 0]);
+            assert_eq!(f.stops.last().unwrap().color.to_rgb8(), [0, 0, 255]);
+        }
+        assert!(outlined[2].fill.is_none(), "{:?}", outlined[2]);
+        assert!(matches!(shapes[0].fill, Fill::None), "{:?}", shapes[0].fill);
     }
 
     /// A damaged file opens without taking the program down: a gradient
@@ -8315,6 +9513,18 @@ mod tests {
         );
     }
 
+    /// A damaged map with other bytes between the brackets is read past, and
+    /// the entries that are whole still count.
+    #[test]
+    fn a_damaged_tounicode_map_is_read_past() {
+        let mut cmap = b"1 beginbfchar <".to_vec();
+        cmap.extend_from_slice(&[0x41, 0xEF, 0xBF, 0xBD, 0x31]);
+        cmap.extend_from_slice(b"> <0041> <\xE2\x82\xAC> <0042> <43> <0043> endbfchar");
+        let map = parse_tounicode(&cmap);
+        assert_eq!(map.get(&0x43).map(String::as_str), Some("C"));
+        assert_eq!(map.len(), 1);
+    }
+
     #[test]
     fn a_numbered_font_keeps_its_number() {
         for (base, family, bold, italic) in [
@@ -8430,6 +9640,129 @@ mod tests {
         // The space is 278 thousandths of an em wide, so the letters
         // start 30 points on, as the reference does.
         assert!((x("Pro") - refx).abs() < 1e-3, "{texts:?}");
+    }
+
+    /// #5679: a justified line whose producer widens each word gap with
+    /// a `TJ` step (or by placing the next string further on) and then draws the space itself came
+    /// in with two spaces between its words, most visibly after commas
+    /// and round brackets and before numbers. The space the string
+    /// brings is the gap's space; a gap with no space drawn still makes
+    /// one.
+    #[test]
+    fn a_wide_gap_before_a_drawn_space_is_one_space() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 80 Tm \
+             [(Ram,) -600 ( Shyam) -600 ( \\(25/07\\)) -600 (- 3)] TJ ET \
+             BT /F1 10 Tf 1 0 0 1 20 50 Tm (Ram,) Tj 1 0 0 1 48 50 Tm ( Shyam) Tj \
+             1 0 0 1 86 50 Tm (/ 10) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<String> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => {
+                    Some(spans.iter().map(|p| p.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Ram, Shyam (25/07) - 3", "Ram, Shyam / 10"]);
+    }
+
+    /// A word set with letter spacing, each glyph placed by a move of its
+    /// own as a browser writes it, comes in as the word with that
+    /// spacing: the gaps between its letters were taken for spaces
+    /// ("H i  y o u"), and with its spacing gone the line came in short.
+    #[test]
+    fn letters_placed_apart_come_in_as_letter_spacing() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        // Helvetica at 10 pt: H 7.22, i 2.22, space 2.78, y 5, o 5.56;
+        // each move is the glyph's width and 3 (0.3 em) on.
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 80 Tm (H) Tj 10.22 0 Td (i) Tj 5.22 0 Td ( ) Tj \
+             5.78 0 Td (y) Tj 8 0 Td (o) Tj 8.56 0 Td (u) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<(String, f64)> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((
+                    spans.iter().map(|p| p.text.as_str()).collect(),
+                    spans[0].tracking_pct,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert_eq!(texts[0].0, "Hi you");
+        assert!((texts[0].1 - 30.0).abs() < 0.5, "{texts:?}");
+    }
+
+    /// A dash pattern with a phase starts that far along it: the phase
+    /// was dropped, so the dashes started at the start of the pattern.
+    #[test]
+    fn a_dash_phase_goes_into_the_pattern() {
+        let bytes = one_page("3 w [8 4] 5 d 10 50 m 90 50 l S", "<< >>", &[]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let dash: Vec<f64> = imp.pages[0]
+            .shapes
+            .iter()
+            .find_map(|s| s.stroke.as_ref().map(|st| st.dash.clone()))
+            .expect("a dashed line");
+        // 3 of the first dash left, the gap, the 5 drawn before, in widths.
+        let want = [3.0 / 3.0, 4.0 / 3.0, 5.0 / 3.0, 0.0];
+        assert_eq!(dash.len(), want.len(), "{dash:?}");
+        for (d, w) in dash.iter().zip(want) {
+            assert!((d - w).abs() < 1e-3, "{dash:?}");
+        }
+    }
+
+    /// A justified line, its word gaps stretched and each word placed by
+    /// a move of its own as a browser writes it, comes in with its spaces
+    /// that wide, so the line is as long as drawn: it came in with plain
+    /// spaces, short of the right edge.
+    #[test]
+    fn a_justified_lines_wide_spaces_come_in_as_word_spacing() {
+        let font =
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        // Helvetica at 10 pt: a 5.56, space 2.78, b 5.56, c 5; each space
+        // 4 wider.
+        let bytes = one_page(
+            "BT /F1 10 Tf 1 0 0 1 20 80 Tm (a ) Tj 12.34 0 Td (bc ) Tj 17.34 0 Td (d) Tj ET",
+            "<< /Font << /F1 5 0 R >> >>",
+            &[font.to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let texts: Vec<(String, f64, f64)> = imp.pages[0]
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, para, .. } => Some((
+                    spans.iter().map(|p| p.text.as_str()).collect(),
+                    spans[0].tracking_pct,
+                    para.word_spacing_pct,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert_eq!(texts[0].0, "a bc d");
+        assert_eq!(texts[0].1, 0.0, "{texts:?}");
+        let want = (2.78 + 4.0) / 2.78 * 100.0;
+        assert!((texts[0].2 - want).abs() < 0.5, "{want}: {texts:?}");
     }
 
     /// An embedded font's own weight goes before a wide stem width in its
@@ -9123,6 +10456,129 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["युक्ति", "मुश्किल", "स्कूल", "विश्वास", "उपयुक्त"]);
+    }
+
+    /// A map with one entry for each glyph of a single character and
+    /// none for the others, as a program that writes words glyph by
+    /// glyph gives it (#5603): the glyph of क with the uu sign and the
+    /// half form of श were left out of their words. Their outlines tell
+    /// what they are; with a glyph nothing can name (a half form drawn
+    /// unlike its letter) the font's text is drawn as curves, so that no
+    /// letter goes missing.
+    #[test]
+    fn glyphs_the_map_leaves_out_are_not_dropped() {
+        let texts = |words: &[&[u16]]| -> (Vec<String>, usize) {
+            let map = [
+                (1, "\u{0915}"),
+                (2, "\u{0936}"),
+                (3, "\u{0942}"),
+                (4, "\u{093F}"),
+                (13, "\u{0932}"),
+                (16, "\u{0935}"),
+                (17, "\u{093E}"),
+                (18, "\u{0938}"),
+            ];
+            let bytes = glyph_pdf(words, &map);
+            let mut ids = IdSource::default();
+            let imp = parse(&bytes, &mut ids).expect("parse");
+            let shapes = &imp.pages[0].shapes;
+            let texts = shapes
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, .. } => {
+                        Some(spans.iter().map(|s| s.text.as_str()).collect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let curves = shapes
+                .iter()
+                .filter(|s| matches!(s.kind, ShapeKind::Path { .. }))
+                .count();
+            (texts, curves)
+        };
+        // कूल drawn कू ल, विश्वास drawn ि व श् व ा स.
+        let (text, curves) = texts(&[&[6, 13], &[4, 16, 7, 16, 17, 18]]);
+        assert_eq!(text, ["कूल", "विश्वास"]);
+        assert_eq!(curves, 0);
+        // Glyph 10 (क् in a shape of its own) stays unnamed.
+        let (text, curves) = texts(&[&[6, 13], &[10, 16]]);
+        assert!(text.is_empty(), "{text:?}");
+        assert_eq!(curves, 2);
+        // A file that shows only glyphs the map names is left alone.
+        let (text, curves) = texts(&[&[1, 13]]);
+        assert_eq!((text, curves), (vec!["कल".to_string()], 0));
+    }
+
+    /// Bold made up by striking each word twice, the second time half a
+    /// unit aside inside marked content with an empty ActualText (#5603):
+    /// every word came in twice, one copy on top of the other. The
+    /// second strike is no text; the word is bold. Other glyphs inside
+    /// such content keep their characters.
+    #[test]
+    fn a_word_struck_twice_is_one_bold_word() {
+        let page = |content: &str| -> Vec<(String, bool)> {
+            let cmap = "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <41> <0915> <43> <0924> endbfchar endcmap";
+            let font = "<< /Type /Font /Subtype /TrueType /BaseFont /Mangal /FirstChar 65 /LastChar 67 /Widths [500 500 500] /ToUnicode 6 0 R >>".to_string();
+            let bytes = one_page(
+                content,
+                "<< /Font << /F1 5 0 R >> >>",
+                &[font, stream("", cmap)],
+            );
+            let mut ids = IdSource::default();
+            let imp = parse(&bytes, &mut ids).expect("parse");
+            imp.pages[0]
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, .. } => {
+                        Some((spans[0].text.clone(), spans[0].bold))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            page(
+                "BT /F1 16 Tf 1 0 0 1 0 0 Tm 20 50 Td (A) Tj 8 0 Td (C) Tj 1 0 0 1 0 0 Tm \
+                 /Span << /ActualText <> >> BDC 19.5 50 Td (A) Tj 8 0 Td (C) Tj EMC ET"
+            ),
+            [("कत".to_string(), true)]
+        );
+        // Not a second strike: other letters, or the same ones further on.
+        assert_eq!(
+            page(
+                "BT /F1 16 Tf 1 0 0 1 0 0 Tm 20 50 Td (A) Tj 8 0 Td (C) Tj \
+                 /Span << /ActualText <> >> BDC 8 0 Td (A) Tj 8 0 Td (C) Tj EMC ET"
+            ),
+            [("कतकत".to_string(), false)]
+        );
+        // Struck once, the word is not bold.
+        assert_eq!(
+            page("BT /F1 16 Tf 20 50 Td (A) Tj 8 0 Td (C) Tj ET"),
+            [("कत".to_string(), false)]
+        );
+    }
+
+    /// Older fonts cut the words of a style short: "-Regu" is the
+    /// regular face (it was taken for part of the family's name, and the
+    /// installed font was not found, #5603), "-ReguItal" the italic one.
+    #[test]
+    fn short_style_words_are_not_the_family() {
+        assert_eq!(
+            split_font_name("NimbusSanL-Regu"),
+            ("NimbusSanL".to_string(), false, false)
+        );
+        assert_eq!(
+            split_font_name("ABCDEF+NimbusSanL-ReguItal"),
+            ("NimbusSanL".to_string(), false, true)
+        );
+        assert_eq!(
+            split_font_name("NimbusSanL-BoldItal"),
+            ("NimbusSanL".to_string(), true, true)
+        );
+        // A name that only ends like the short word stays whole.
+        assert_eq!(split_font_name("Capital").0, "Capital");
     }
 
     /// A two-byte font whose file says nothing of what its glyphs stand

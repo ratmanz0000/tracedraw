@@ -24,7 +24,12 @@ baseline point; paragraph text: a frame with wrapping. Shortcut F8.
 ## Property bar
 
 Text tool, and the Pick tool with only text selected (after the object
-fields): the font list (below), the size in points (a field and an arrow
+fields; with Options > Edit "Text fields first on the bar with text
+picked", off at first, the object fields come after them instead, so the
+font, size and style controls stay at the left whether the text is
+selected or being edited, #5536,
+`toolbar::tests::the_text_controls_keep_their_place_when_text_goes_into_editing`):
+the font list (below), the size in points (a field and an arrow
 dropping 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48,
 60, 72, 96, 144 and 288), Bold, Italic, Underline, Strikethrough (an
 S struck through; also beside Underline in the Text docker's Character

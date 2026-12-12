@@ -250,7 +250,12 @@ the default in bold). Pixel values are 0 to 255 per channel, `L` is the
 luminance `0.299 R + 0.587 G + 0.114 B`, and every effect keeps
 transparency unless it says otherwise. Blurs, resampling and mixing work
 on premultiplied alpha, so colours do not darken where they spread into
-transparent areas.
+transparent areas. What an effect shows never depends on the colour kept
+under fully transparent pixels: before an effect runs, each fully
+transparent pixel is given the colour of the nearest pixel that shows
+(its alpha stays 0), so an effect that looks at a pixel's neighbours
+draws no fringe of that hidden colour into the edge of a cut-out
+(`the_colour_under_clear_pixels_does_not_show_in_any_effect`).
 
 ### Adjust
 
@@ -259,7 +264,7 @@ transparent areas.
 | Auto Adjust | none | Each channel stretched between the levels that cut 0.5 % of the opaque pixels at either end. |
 | Image Adjustments | Black point 0 (0 to 254); White point 255 (1 to 255); Temperature 0 (-100 to 100); Tint 0 (-100 to 100); Saturation 0 (-100 to 100); Brightness 0 (-100 to 100); Contrast 0 (-100 to 100); Highlights 0 (-100 to 100); Shadows 0 (-100 to 100); Midtones 0 (-100 to 100) | In this order (settings / 100, values 0 to 1): black and white points map to 0 and 1; temperature `t` scales red by `1 - 0.25 t` and blue by `1 + 0.25 t`; tint `n` scales green by `1 + 0.2 n`, red and blue by `1 - 0.1 n`; saturation moves each channel away from the luminance by `1 + s`; brightness is the gamma `v^(2^-b)`; contrast scales about 0.5 by `1 + c`; then `0.35 (h smoothstep(0.5, 1, L) + s (1 - smoothstep(0, 0.5, L)) + m (1 - abs(2 L - 1)))` is added for highlights, shadows and midtones. |
 | Contrast Enhancement | Channel: **Master**, Red, Green, Blue; Input low 0 (0 to 254); Input high 255 (1 to 255); Output low 0 (0 to 255); Output high 255 (0 to 255); Gamma 1 (0.1 to 10) | Levels: `t = clamp((v - in_low) / (in_high - in_low))^(1 / gamma)`, result `out_low + (out_high - out_low) t`, on every channel (Master) or the channel chosen. |
-| Local Equalization | Width 20 (2 to 255); Height 20 (2 to 255); Lock width and height (on) | Histogram equalization of the brightness in tiles of Width x Height pixels (Width x Width when locked), each level clipped at 1/64 of the tile's pixels, blended bilinearly between tile centres; colours scale with their brightness so hues stay. |
+| Local Equalization | Width 20 (2 to 255); Height 20 (2 to 255); Lock width and height (on) | Histogram equalization of the brightness in tiles of Width x Height pixels (Width x Width when locked), each level clipped at 1/64 of the tile's pixels and what is clipped off shared evenly over all levels (so an area of even colour stays as light as it was, `local_equalization_keeps_even_colour_as_light_as_it_was`), blended bilinearly between tile centres; colours scale with their brightness so hues stay. |
 | Target Color Balance | Channel: **Master**, Red, Green, Blue; Always adjust all channels (off); Shadow sample (#000000); Shadow target (#000000); Midtone sample (#808080); Midtone target (#808080); Highlight sample (#FFFFFF); Highlight target (#FFFFFF) | Per channel, straight segments through (0, 0), each sample to its target, and (255, 255); with Red, Green or Blue chosen only that channel changes, unless Always adjust all channels. |
 | Tone Curve | curves (see below) | A master curve, then red, green and blue curves, each in its style: Curve (smooth monotone cubic through the nodes), Straight, Freehand (drawn, kept as straight segments every 4 levels) or Gamma (`255 (x / 255)^(1 / gamma)`). |
 | Brightness/Contrast/Intensity | Brightness 0 (-100 to 100); Contrast 0 (-100 to 100); Intensity 0 (-100 to 100) | On values 0 to 1 with the settings / 100: `x = v + b / 2`, then `(x - 0.5)(1 + c) + 0.5`, then `x (1 + i / 2)`. |
@@ -387,7 +392,7 @@ transparent areas.
 |---|---|---|
 | Crystallize | Size 10 (3 to 100) | Voronoi cells about Size pixels apart, each in the colour at its seed. |
 | Fabric | Style: **Needlepoint**, Rug hooking, Quilt, Strings, Ribbons, Tissue collage; Size 20 (1 to 100); Completion 100 (1 to 100); Brightness 50 (0 to 100); Rotation 0° | Cells of Size in a needlepoint, rug hooking, quilt, string, ribbon or tissue texture, turned by Rotation; Completion fills that share of them; Brightness. |
-| Frame | Frame: **Plain**, Rounded, Torn edge, Soft edge, Brush stroke; Color (#FFFFFF); Opacity 100 (0 to 100); Blur/Feather 0 (0 to 100); Horizontal 100 (1 to 200); Vertical 100 (1 to 200); Rotation 0°; Flip horizontally (off); Flip vertically (off) | A border (8 % of the shorter side) in the frame colour, plain, rounded, torn, soft or brushed, scaled by Horizontal and Vertical, turned and flipped, with Opacity and Blur/Feather. |
+| Frame | Frame: **Plain**, Rounded, Torn edge, Soft edge, Brush stroke; Color (#FFFFFF); Opacity 100 (0 to 100); Blur/Feather 0 (0 to 100); Horizontal 100 (1 to 200); Vertical 100 (1 to 200); Rotation 0°; Flip horizontally (off); Flip vertically (off) | A border (8 % of the shorter side) in the frame colour, plain, rounded, torn, soft or brushed, scaled by Horizontal and Vertical, turned and flipped (the flips mirror the uneven edge of Torn edge and Brush stroke about the picture's middle; the other frames look the same either way, `end_targets_and_frame_flips_do_something`), with Opacity and Blur/Feather. |
 | Glass Tiles | Width 10 (1 to 100); Height 10 (1 to 100) | Blocks of Width x Height pixels, each magnifying its middle (0.6). |
 | Mosaic | Size 10 (2 to 100); Background color (#FFFFFF); Vignette (off) | Voronoi tiles in the colour at their seeds with grout in the background colour; Vignette fades toward the edges. |
 | Scatter | Horizontal 5 (0 to 100); Vertical 5 (0 to 100) | Each pixel is taken from a random place up to Horizontal and Vertical pixels away. |

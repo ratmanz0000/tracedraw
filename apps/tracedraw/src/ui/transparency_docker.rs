@@ -476,6 +476,9 @@ fn fountain_icon(k: FountainKind) -> (&'static str, fn(f32, f32) -> f32) {
         FountainKind::Square => ("f_square", |u, v| {
             ((u - 0.5).abs().max((v - 0.5).abs()) * 2.0).clamp(0.0, 1.0)
         }),
+        FountainKind::Diamond => ("f_diamond", |u, v| {
+            (((u - 0.5).abs() + (v - 0.5).abs()) * 2.0).clamp(0.0, 1.0)
+        }),
         FountainKind::Shaped => ("f_shaped", |u, v| {
             // A blob, clear at its edge and opaque deep inside.
             let d = ((u - 0.5).powi(2) * 1.6 + (v - 0.5).powi(2)).sqrt();

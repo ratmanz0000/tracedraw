@@ -210,6 +210,9 @@ pub fn page_to_ai8(doc: &Document, page_index: usize) -> String {
     // As the other vector exports see it: an open curve's fill as the
     // screen shows it (none, unless the document fills open curves).
     let doc = &*crate::for_export(doc, Some(page_index));
+    // The format holds no transparency: see-through objects as they
+    // show on white (they went out solid).
+    let doc = &*crate::on_white::opaque_on_white(doc);
     let Some(page) = doc.pages.get(page_index) else {
         return String::new();
     };

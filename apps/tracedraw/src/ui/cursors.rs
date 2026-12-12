@@ -209,10 +209,7 @@ fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
     let pos = pos?;
     // Node tracking: over a node of a selected curve, the Shape tool's
     // arrow with the node mark.
-    if app.settings.node_tracking
-        && !app.rotate_mode
-        && app.node_at(app.view.to_page(pos)).is_some()
-    {
+    if !app.rotate_mode && app.tracks_node_at(app.view.to_page(pos)) {
         return Some(ToolCursor::ShapeArrow(ShapeMark::Node));
     }
     if app.pivot_at(pos) || app.center_mark_at(pos) {
@@ -442,9 +439,9 @@ pub fn for_tool_with_ctrl(
         }
     }
     // The Crop tool over a handle of its area (or dragging one): the
-    // resize arrows of the way it goes, with the Options > Display choice
-    // on (#4918).
-    if app.tool == Tool::Crop && app.settings.crop_handle_arrows {
+    // resize arrows of the way it goes (#4918, #5833), unless Options >
+    // Display keeps the crosshair.
+    if app.tool == Tool::Crop && !app.settings.crop_handle_crosshair {
         let which = match app.crop_drag {
             Some(crate::crop_tool::CropDrag::Handle { which, .. }) => Some(which),
             Some(_) => None,
@@ -2447,7 +2444,7 @@ mod tests {
     }
 
     #[test]
-    fn crop_handles_show_resize_arrows_only_with_the_option() {
+    fn crop_handles_show_resize_arrows_unless_the_crosshair_is_kept() {
         use tracedraw_core::geometry::Rect as R;
         let mut app = App::headless();
         app.tool = Tool::Crop;
@@ -2455,9 +2452,10 @@ mod tests {
         // The top right corner (page y up) and the right side's middle.
         let corner = app.view.to_screen(tracedraw_core::geometry::Point::new(100.0, 50.0));
         let side = app.view.to_screen(tracedraw_core::geometry::Point::new(100.0, 25.0));
+        app.settings.crop_handle_crosshair = true;
         let off = for_tool(&app, false, false, false, Some(corner));
         assert!(!matches!(off, ToolCursor::System(egui::CursorIcon::ResizeNeSw)));
-        app.settings.crop_handle_arrows = true;
+        app.settings.crop_handle_crosshair = false;
         assert_eq!(
             for_tool(&app, false, false, false, Some(corner)),
             ToolCursor::System(egui::CursorIcon::ResizeNeSw)

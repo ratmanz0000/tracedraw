@@ -61,11 +61,13 @@ pub enum PixelCmd {
     Expand,
     Contract,
     StrokeSelection,
+    ColorRange,
+    LensCorrection,
 }
 
 impl PixelCmd {
     /// Every command (the image bar's customize menu lists them).
-    pub const ALL: [PixelCmd; 53] = [
+    pub const ALL: [PixelCmd; 55] = [
         PixelCmd::Finish,
         PixelCmd::Cancel,
         PixelCmd::Undo,
@@ -119,6 +121,8 @@ impl PixelCmd {
         PixelCmd::Expand,
         PixelCmd::Contract,
         PixelCmd::StrokeSelection,
+        PixelCmd::ColorRange,
+        PixelCmd::LensCorrection,
     ];
 
     /// Its button's id on the image bar ("pixel:" and its name).
@@ -202,6 +206,8 @@ impl PixelCmd {
             PixelCmd::Expand => "pixel.sel.expand",
             PixelCmd::Contract => "pixel.sel.contract",
             PixelCmd::StrokeSelection => "pixel.sel.stroke",
+            PixelCmd::ColorRange => "pixel.sel.color_range",
+            PixelCmd::LensCorrection => "fx.lens_correction",
         }
     }
 
@@ -351,10 +357,24 @@ impl PixelCmd {
         if !self.enabled(app) {
             return;
         }
+        crate::pixel_actions::record_cmd(self);
+        // The change the command makes is named after it in the History
+        // panel.
+        if let Some(pe) = app.pixel_edit.as_mut() {
+            pe.panels.next_label = Some(crate::i18n::tr(self.key()));
+        }
+        self.run_body(app);
+        if let Some(pe) = app.pixel_edit.as_mut() {
+            pe.panels.next_label = None;
+        }
+    }
+
+    fn run_body(self, app: &mut App) {
         match self {
             PixelCmd::Finish => {
                 match app.pixel_edit.as_mut() {
                     Some(pe) if pe.warp.is_some() => pe.apply_warp(),
+                    Some(pe) if pe.quad.is_some() => pe.apply_quad(),
                     _ => app.finish_pixel_edit(),
                 }
                 return;
@@ -381,6 +401,14 @@ impl PixelCmd {
             }
             PixelCmd::Hints => {
                 app.open_docker(crate::app::DockerTab::PixelHints);
+                return;
+            }
+            PixelCmd::ColorRange => {
+                crate::ui::pixel_brush_ui::open_color_range(app);
+                return;
+            }
+            PixelCmd::LensCorrection => {
+                crate::ui::pixel_mode::open_effect(app, "lens_correction");
                 return;
             }
             _ => {}
@@ -549,7 +577,9 @@ impl PixelCmd {
             PixelCmd::CanvasSize
             | PixelCmd::SmartResize
             | PixelCmd::Histogram
-            | PixelCmd::Hints => {}
+            | PixelCmd::Hints
+            | PixelCmd::ColorRange
+            | PixelCmd::LensCorrection => {}
         }
     }
 }

@@ -78,7 +78,8 @@ impl View {
         self.fit_with_margin(r, screen, TIGHT_FIT_MARGIN);
     }
 
-    fn fit_with_margin(&mut self, r: Rect, screen: ERect, margin: f32) {
+    /// Fit `r` into `screen` leaving `margin` points round it.
+    pub fn fit_with_margin(&mut self, r: Rect, screen: ERect, margin: f32) {
         let w = (r.width() as f32).max(1e-3);
         let h = (r.height() as f32).max(1e-3);
         let zx = (screen.width() - 2.0 * margin).max(1.0) / w;

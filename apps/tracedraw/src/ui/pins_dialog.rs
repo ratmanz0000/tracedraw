@@ -32,6 +32,48 @@ pub struct PinsState {
     /// The bend the drawing shows now (pins, reach, mode), while Preview
     /// is on (#5184).
     pub shown: Option<(Vec<Pin>, u64, pins::Stiffness)>,
+    /// Each pin's turn, radians, by index (#5724): the part at the pin
+    /// turns about it. Alt+drag on a pin turns it.
+    pub turns: Vec<f64>,
+    /// The pin picked last, whose turn the Turn field shows (#5724).
+    pub picked: Option<usize>,
+    /// Alt+drag: the pin turned, its turn and the pointer's angle when
+    /// the drag began.
+    pub turning: Option<(usize, f64, f64)>,
+    /// The mesh: cells across its longer side, and how far it reaches
+    /// past the objects (mm, #5724).
+    pub mesh_cells: usize,
+    pub mesh_expand: f64,
+    /// The mesh follows the objects' shape (their outlines grown by
+    /// `mesh_expand`), not their bounding box (#5724).
+    pub mesh_fit: bool,
+}
+
+impl PinsState {
+    /// How far from a turned pin its turn is held (page units): a small
+    /// part of the objects' size.
+    fn turn_radius(&self) -> f64 {
+        let b = self.home;
+        0.03 * b.width().hypot(b.height()).max(1e-6)
+    }
+
+    /// The pins that bend: those stuck, with their turns (#5724).
+    pub fn bend_pins(&self) -> Vec<Pin> {
+        pins::with_turns(&self.pins, &self.turns, self.turn_radius())
+    }
+
+    /// Take out pin `i` with its turn.
+    fn remove_pin(&mut self, i: usize) {
+        if i < self.pins.len() {
+            self.pins.remove(i);
+        }
+        if i < self.turns.len() {
+            self.turns.remove(i);
+        }
+        self.picked = None;
+        self.drag = None;
+        self.turning = None;
+    }
 }
 
 impl Default for PinsState {
@@ -46,6 +88,12 @@ impl Default for PinsState {
             mesh: true,
             home: Rect::new(0.0, 0.0, 100.0, 100.0),
             shown: None,
+            turns: Vec::new(),
+            picked: None,
+            turning: None,
+            mesh_cells: MESH_CELLS,
+            mesh_expand: 0.0,
+            mesh_fit: true,
         }
     }
 }
@@ -80,7 +128,7 @@ impl App {
     /// Preview cleared or without pins.
     pub fn preview_pins(&mut self, st: &mut PinsState) {
         let want = (self.dialog_preview && !st.pins.is_empty())
-            .then(|| (st.pins.clone(), st.reach.to_bits(), st.how));
+            .then(|| (st.bend_pins(), st.reach.to_bits(), st.how));
         if want == st.shown && self.pins_preview == want.is_some() {
             return;
         }
@@ -118,6 +166,7 @@ impl App {
             return false;
         }
         let symbols = self.doc().symbols.clone();
+        let bend = st.bend_pins();
         let mut cmds = Vec::new();
         for s in self.selected_shapes() {
             let engine = &mut self.engine;
@@ -125,7 +174,7 @@ impl App {
             let mut c = s
                 .converted_to_curves(&symbols, &mut next_id)
                 .unwrap_or_else(|| s.clone());
-            if !pins::bend_shape_as(&mut c, Affine::IDENTITY, &st.pins, st.reach, st.how) {
+            if !pins::bend_shape_as(&mut c, Affine::IDENTITY, &bend, st.reach, st.how) {
                 continue;
             }
             cmds.push(Command::SetShapeKind {
@@ -159,8 +208,74 @@ impl App {
     }
 }
 
-/// The cells on each side of the mesh drawn over the selection.
+/// The cells on each side of the mesh drawn over the selection, at first
+/// and at most.
 const MESH_CELLS: usize = 12;
+const MESH_MAX: usize = 60;
+
+/// A pin's dot, and how far from it a press still catches it (interface
+/// points): larger than the dot, so a pin is easy to take (#5724).
+const PIN_R: f32 = 6.0;
+const PIN_HIT: f32 = 14.0;
+
+/// The parts of the mesh `lines` over `b` that lie on the objects
+/// (`outlines`, closed ones by their inside, any by their line) or within
+/// `grow` of them (#5724): the mesh takes the objects' shape.
+fn fit_mesh(lines: &[BezPath], outlines: &[BezPath], grow: f64, b: Rect) -> Vec<BezPath> {
+    use tracedraw_core::geometry::Shape as _;
+    let tol = 0.002 * b.width().max(b.height()).max(1e-6);
+    // The outlines as points, to measure how near a mesh point is.
+    let mut pts: Vec<Point> = Vec::new();
+    for o in outlines {
+        kurbo::flatten(o, tol, |el| match el {
+            kurbo::PathEl::MoveTo(q) | kurbo::PathEl::LineTo(q) => pts.push(q),
+            _ => {}
+        });
+    }
+    let reach = grow.max(tol * 4.0);
+    let on = |q: Point| {
+        outlines.iter().any(|o| o.winding(q) != 0)
+            || pts.iter().any(|s| (*s - q).hypot2() <= reach * reach)
+    };
+    let step = (b.width().max(b.height()) / 200.0).max(1e-6);
+    let mut out = Vec::new();
+    for line in lines {
+        let els = line.elements();
+        let (Some(kurbo::PathEl::MoveTo(a)), Some(kurbo::PathEl::LineTo(z))) =
+            (els.first().copied(), els.get(1).copied())
+        else {
+            continue;
+        };
+        let n = ((z - a).hypot() / step).ceil().max(1.0) as usize;
+        let mut run: Option<Point> = None;
+        let mut last = a;
+        for k in 0..=n {
+            let q = a.lerp(z, k as f64 / n as f64);
+            if on(q) {
+                if run.is_none() {
+                    run = Some(q);
+                }
+                last = q;
+            } else if let Some(s) = run.take() {
+                if (last - s).hypot() > 1e-9 {
+                    let mut p = BezPath::new();
+                    p.move_to(s);
+                    p.line_to(last);
+                    out.push(p);
+                }
+            }
+        }
+        if let Some(s) = run {
+            if (last - s).hypot() > 1e-9 {
+                let mut p = BezPath::new();
+                p.move_to(s);
+                p.line_to(last);
+                out.push(p);
+            }
+        }
+    }
+    out
+}
 
 /// The lines of a grid of `n` × `n` cells over `b`.
 fn mesh_lines(b: Rect, n: usize) -> Vec<BezPath> {
@@ -216,7 +331,7 @@ fn pin_at(s: egui::Pos2, pins: &[Pin], to: impl Fn(Point) -> egui::Pos2) -> Opti
     pins.iter()
         .enumerate()
         .map(|(i, pin)| (i, to(pin.to).distance(s)))
-        .filter(|(_, d)| *d <= 10.0)
+        .filter(|(_, d)| *d <= PIN_HIT)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
 }
@@ -296,7 +411,9 @@ fn preview(app: &App, ui: &mut Ui, st: &mut PinsState, height: f32) {
         flush(&mut pts);
     };
     let bent = !st.pins.is_empty();
-    // The mesh the pins pull: a grid over the selection, bent with it.
+    let bend = st.bend_pins();
+    // The mesh the pins pull: a grid over the selection (following its
+    // shape, #5724), bent with it.
     if st.mesh {
         if let Some(b) = st
             .outlines
@@ -304,9 +421,17 @@ fn preview(app: &App, ui: &mut Ui, st: &mut PinsState, height: f32) {
             .map(tracedraw_core::geometry::Shape::bounding_box)
             .reduce(|a, b| a.union(b))
         {
-            for line in mesh_lines(b, MESH_CELLS) {
+            let grow = st.mesh_expand.max(0.0);
+            let b = b.inflate(grow, grow);
+            let lines = mesh_lines(b, st.mesh_cells.clamp(2, MESH_MAX));
+            let lines = if st.mesh_fit {
+                fit_mesh(&lines, &st.outlines, grow, b)
+            } else {
+                lines
+            };
+            for line in lines {
                 let line = if bent {
-                    pins::bend_path_as(&line, Affine::IDENTITY, &st.pins, st.reach, st.how)
+                    pins::bend_path_as(&line, Affine::IDENTITY, &bend, st.reach, st.how)
                 } else {
                     line
                 };
@@ -317,7 +442,7 @@ fn preview(app: &App, ui: &mut Ui, st: &mut PinsState, height: f32) {
     for o in &st.outlines {
         draw(o, Color32::from_rgba_unmultiplied(0x40, 0x40, 0x40, if bent { 0x50 } else { 0xA0 }), 1.0);
         if bent {
-            let b = pins::bend_path_as(o, Affine::IDENTITY, &st.pins, st.reach, st.how);
+            let b = pins::bend_path_as(o, Affine::IDENTITY, &bend, st.reach, st.how);
             draw(&b, Color32::from_rgb(0x20, 0x50, 0xA0), 1.5);
         }
     }
@@ -328,47 +453,90 @@ fn preview(app: &App, ui: &mut Ui, st: &mut PinsState, height: f32) {
         let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
         if let Some(o) = origin {
             st.drag = pin_at(o, &st.pins, to);
-            if st.drag.is_none() && rect.contains(o) {
+            st.picked = st.drag.or(st.picked);
+            let alt = ui.input(|i| i.modifiers.alt);
+            if let (true, Some(i)) = (alt, st.drag) {
+                // Alt+drag on a pin turns it (#5724).
+                st.turns.resize(st.pins.len(), 0.0);
+                let c = to(st.pins[i].to);
+                let a = f64::from((o.y - c.y).atan2(o.x - c.x));
+                st.turning = Some((i, st.turns[i], a));
+                st.drag = None;
+            }
+            if st.drag.is_none() && st.turning.is_none() && rect.contains(o) {
                 // A drag from an empty spot sticks a pin there and moves it.
                 let at = from(o);
+                let bend = st.bend_pins();
                 st.pins.push(Pin {
-                    from: pins::unbend_point_as(&st.pins, at, st.reach, st.how),
+                    from: pins::unbend_point_as(&bend, at, st.reach, st.how),
                     to: at,
                 });
+                st.turns.resize(st.pins.len(), 0.0);
                 st.drag = Some(st.pins.len() - 1);
+                st.picked = st.drag;
             }
         }
     }
     if let Some(pos) = resp.interact_pointer_pos() {
         if resp.dragged_by(egui::PointerButton::Primary) {
-            if let Some(pin) = st.drag.and_then(|i| st.pins.get_mut(i)) {
+            if let Some((i, t0, a0)) = st.turning {
+                if let Some(pin) = st.pins.get(i) {
+                    let c = to(pin.to);
+                    let a = f64::from((pos.y - c.y).atan2(pos.x - c.x));
+                    // The screen's y runs down, the page's up.
+                    if let Some(t) = st.turns.get_mut(i) {
+                        *t = t0 - (a - a0);
+                    }
+                }
+            } else if let Some(pin) = st.drag.and_then(|i| st.pins.get_mut(i)) {
                 pin.to = from(pos);
             }
         }
-        if resp.clicked() && pin_at(pos, &st.pins, to).is_none() {
-            let at = from(pos);
-            let reach = st.reach;
-            st.pins.push(Pin {
-                from: pins::unbend_point_as(&st.pins, at, reach, st.how),
-                to: at,
-            });
+        if resp.clicked() {
+            if let Some(i) = pin_at(pos, &st.pins, to) {
+                st.picked = Some(i);
+            } else {
+                let at = from(pos);
+                let reach = st.reach;
+                let bend = st.bend_pins();
+                st.pins.push(Pin {
+                    from: pins::unbend_point_as(&bend, at, reach, st.how),
+                    to: at,
+                });
+                st.turns.resize(st.pins.len(), 0.0);
+                st.picked = Some(st.pins.len() - 1);
+            }
         }
         if resp.secondary_clicked() {
             if let Some(i) = pin_at(pos, &st.pins, to) {
-                st.pins.remove(i);
+                st.remove_pin(i);
             }
         }
     }
     if resp.drag_stopped() {
         st.drag = None;
+        st.turning = None;
     }
-    for pin in &st.pins {
+    for (i, pin) in st.pins.iter().enumerate() {
         let (a, b) = (to(pin.from), to(pin.to));
         if a.distance(b) > 1.0 {
             p.line_segment([a, b], egui::Stroke::new(1.0, Color32::from_gray(0x90)));
         }
-        p.circle_filled(b, 5.0, Color32::from_rgb(0xD0, 0x30, 0x30));
-        p.circle_stroke(b, 5.0, egui::Stroke::new(1.0, Color32::WHITE));
+        let turn = st.turns.get(i).copied().unwrap_or(0.0);
+        if st.picked == Some(i) || turn.abs() > 1e-9 {
+            // The pin's turn: a line from it the way it points (#5724).
+            let r = PIN_R + 9.0;
+            let (s, c) = (turn as f32).sin_cos();
+            let tip = b + egui::vec2(c * r, -s * r);
+            p.circle_stroke(b, r, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xD0, 0x30, 0x30, 0x60)));
+            p.line_segment([b, tip], egui::Stroke::new(2.0, Color32::from_rgb(0xD0, 0x30, 0x30)));
+        }
+        p.circle_filled(b, PIN_R, Color32::from_rgb(0xD0, 0x30, 0x30));
+        p.circle_stroke(
+            b,
+            PIN_R,
+            egui::Stroke::new(if st.picked == Some(i) { 2.0 } else { 1.0 }, Color32::WHITE),
+        );
     }
     p.rect_stroke(
         rect,
@@ -512,7 +680,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PinsState, close: &mut bool
                     .color(crate::theme::Tokens::text_dim()),
             );
             // The preview takes the room the rows below leave.
-            let rows = 3.0 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y) + 46.0;
+            let rows = 4.0 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y) + 46.0;
             let h = (ui.available_height() - rows).max(260.0);
             preview(app, ui, st, h);
             ui.horizontal(|ui| {
@@ -534,6 +702,40 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PinsState, close: &mut bool
                 ui.checkbox(&mut preview_on, tr("dialog.preview"))
                     .rich_tip(crate::ui::tips::pair("dialog.preview", "dialog.live_preview_desc"));
             });
+            // The mesh: following the objects, how fine, how far out, and
+            // the picked pin's turn (#5724).
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(st.mesh, |ui| {
+                    ui.checkbox(&mut st.mesh_fit, tr("pins.mesh_fit"))
+                        .rich_tip(crate::ui::tips::keyed("pins.mesh_fit"));
+                    ui.label(tr("pins.mesh_cells"));
+                    ui.add(egui::DragValue::new(&mut st.mesh_cells).range(2..=MESH_MAX))
+                        .rich_tip(crate::ui::tips::keyed("pins.mesh_cells"));
+                    ui.label(tr("pins.mesh_expand"));
+                    ui.add(
+                        egui::DragValue::new(&mut st.mesh_expand)
+                            .range(0.0..=1000.0)
+                            .speed(0.5)
+                            .suffix(" mm"),
+                    )
+                    .rich_tip(crate::ui::tips::keyed("pins.mesh_expand"));
+                });
+                let picked = st.picked.filter(|i| *i < st.pins.len());
+                ui.add_enabled_ui(picked.is_some(), |ui| {
+                    ui.label(tr("pins.turn"));
+                    let i = picked.unwrap_or(0);
+                    st.turns.resize(st.pins.len(), 0.0);
+                    let mut deg = st.turns.get(i).copied().unwrap_or(0.0).to_degrees();
+                    let r = ui
+                        .add(egui::DragValue::new(&mut deg).range(-360.0..=360.0).suffix("\u{b0}"))
+                        .rich_tip(crate::ui::tips::keyed("pins.turn"));
+                    if r.changed() && picked.is_some() {
+                        if let Some(t) = st.turns.get_mut(i) {
+                            *t = deg.to_radians();
+                        }
+                    }
+                });
+            });
             ui.horizontal(|ui| {
                 ui.label(tr("pins.reach"));
                 ui.add(egui::Slider::new(&mut st.reach, 1.0..=3.0).step_by(0.1))
@@ -544,6 +746,8 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PinsState, close: &mut bool
                     .clicked()
                 {
                     st.pins.clear();
+                    st.turns.clear();
+                    st.picked = None;
                 }
                 if ui
                     .add_enabled(st.view != st.home, crate::ui::btn_icons::Ib::new("pins.fit"))
@@ -696,6 +900,8 @@ mod tests {
         let pins = [Pin { from: q, to: q }];
         let to = |p: Point| page_to_screen(rect, v, p);
         assert_eq!(pin_at(s + egui::vec2(8.0, 0.0), &pins, to), Some(0));
-        assert_eq!(pin_at(s + egui::vec2(14.0, 0.0), &pins, to), None);
+        // Caught well outside the dot (#5724), but not far off.
+        assert_eq!(pin_at(s + egui::vec2(13.0, 0.0), &pins, to), Some(0));
+        assert_eq!(pin_at(s + egui::vec2(20.0, 0.0), &pins, to), None);
     }
 }

@@ -45,6 +45,14 @@ struct Adjust {
     hue: f64,
     sat: f64,
     bright: f64,
+    /// Degrees the wheel turned so far.
+    turn: f64,
+    /// The picked colours when the sliders started: every change is
+    /// worked out from them (#6023).
+    origin: Vec<Color>,
+    /// The colours last set here; picked colours changed some other
+    /// way (undo, a rule, the mixer) start the sliders again.
+    last: Vec<Color>,
     mark: Option<Option<u64>>,
 }
 
@@ -68,7 +76,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     let styles = app.doc().color_styles.clone();
     app.color_styles_sel.retain(|&i| i < styles.len());
-    new_row(app, ui, &styles);
+    new_row(app, ui);
     if styles.is_empty() {
         dim(ui, tr("docker.cs_drop_hint"));
     } else {
@@ -87,7 +95,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 }
 
 /// New from selection, New color style, New from document and the menu.
-fn new_row(app: &mut App, ui: &mut Ui, styles: &[ColorStyle]) {
+fn new_row(app: &mut App, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         if ui
             .ibutton("docker.new_from_selection")
@@ -97,19 +105,8 @@ fn new_row(app: &mut App, ui: &mut Ui, styles: &[ColorStyle]) {
             ))
             .clicked()
         {
-            let mut st = styles.to_vec();
-            for s in app.selected_shapes() {
-                if let Some(c) = s.fill.preview_color() {
-                    if !st.iter().any(|x| x.color == c) {
-                        st.push(ColorStyle {
-                            name: format!("Color {}", st.len() + 1),
-                            color: c,
-                            harmony: None,
-                        });
-                    }
-                }
-            }
-            app.run(Command::SetColorStyles { styles: st });
+            let n = app.color_styles_from_selection();
+            app.status = trf("status.cs_added", &[("n", &n.to_string())]);
         }
         if ui
             .ibutton("docker.new_color_style")
@@ -269,15 +266,23 @@ fn groups(styles: &[ColorStyle]) -> Vec<(Option<String>, Vec<usize>)> {
     out
 }
 
+/// The harmony to scroll into sight at the next frame.
+fn reveal_id() -> egui::Id {
+    egui::Id::new("color_styles_reveal")
+}
+
 /// A harmony's title: click picks all its styles.
 fn harmony_title(app: &mut App, ui: &mut Ui, name: &str, members: &[usize]) {
     let all = !members.is_empty() && members.iter().all(|i| app.color_styles_sel.contains(i));
     let text = egui::RichText::new(format!("\u{23F7} {name}")).strong();
-    if ui
-        .selectable_label(all, text)
-        .rich_tip(keyed("docker.cs_harmony"))
-        .clicked()
-    {
+    let title = ui.selectable_label(all, text);
+    // A harmony just made is scrolled into sight: made at the end of a
+    // long list, it seemed that New gradient did nothing (#6021).
+    if ui.data(|d| d.get_temp::<String>(reveal_id())).as_deref() == Some(name) {
+        title.scroll_to_me(Some(egui::Align::TOP));
+        ui.data_mut(|d| d.remove::<String>(reveal_id()));
+    }
+    if title.rich_tip(keyed("docker.cs_harmony")).clicked() {
         if ui.input(|i| i.modifiers.command) {
             for &i in members {
                 if !app.color_styles_sel.contains(&i) {
@@ -479,9 +484,13 @@ fn adjust(app: &mut App, ui: &mut Ui) {
     }
     let styles = app.doc().color_styles.clone();
     let mut a = ui.data(|d| d.get_temp::<Adjust>(adjust_id()).unwrap_or_default());
-    if a.pick != sel {
+    let now: Vec<Color> = sel.iter().filter_map(|&i| styles.get(i).map(|s| s.color)).collect();
+    if a.pick != sel || a.last != now {
         a = Adjust {
             pick: sel.clone(),
+            origin: now.clone(),
+            last: now,
+            mark: a.mark.take(),
             ..Default::default()
         };
     }
@@ -535,9 +544,21 @@ fn adjust(app: &mut App, ui: &mut Ui) {
             if turned.is_some_and(|t| t.1) || started {
                 a.mark = Some(app.engine.begin_group());
             }
+            if let Some(t) = turned {
+                a.turn += t.0;
+            }
             if dh != 0.0 || ds != 0.0 || db != 0.0 {
-                let c = cs::adjust(&styles, &sel, dh, ds / 100.0, db / 100.0);
+                let c = cs::adjust_from(
+                    &styles,
+                    &sel,
+                    &a.origin,
+                    a.hue + a.turn,
+                    a.sat / 100.0,
+                    a.bright / 100.0,
+                );
                 app.change_color_styles(c);
+                let st = &app.doc().color_styles;
+                a.last = sel.iter().filter_map(|&i| st.get(i).map(|s| s.color)).collect();
             }
             if turned.is_some_and(|t| t.2) || stopped {
                 if let Some(mark) = a.mark.take() {
@@ -623,6 +644,11 @@ fn gradient_row(app: &mut App, ui: &mut Ui) {
         {
             let h = app.add_color_gradient(base, steps, spread);
             app.color_styles_sel = cs::members(&app.doc().color_styles, &h);
+            app.status = trf(
+                "status.cs_added",
+                &[("n", &app.color_styles_sel.len().to_string())],
+            );
+            ui.data_mut(|d| d.insert_temp(reveal_id(), h));
         }
         crate::ui::tips::tip_over(ui, keyed("docker.cs_steps"), |ui| {
             ui.label(tr("docker.cs_steps"));
@@ -642,7 +668,8 @@ fn gradient_row(app: &mut App, ui: &mut Ui) {
     ui.data_mut(|d| d.insert_temp(id, (steps, spread)));
 }
 
-/// The harmony rules: a harmony of the base colour, as new styles.
+/// The harmony rules: the rule of the harmony picked whole, or a new
+/// harmony of the picked style's colour (the base colour with none).
 fn harmony_editor(app: &mut App, ui: &mut Ui) {
     ui.strong(tr("docker.harmony_editor"));
     ui.horizontal_wrapped(|ui| {
@@ -652,23 +679,28 @@ fn harmony_editor(app: &mut App, ui: &mut Ui) {
                 .rich_tip_with(|| format!("{}\n{}", tr(h.key()), tr(&format!("{}_desc", h.key()))))
                 .clicked()
             {
-                let base = app.mixer_color;
-                let mut st = app.doc().color_styles.clone();
-                let taken = cs::harmonies(&st);
-                let name = tr(h.key());
-                let name = if taken.contains(&name) {
-                    cs::fresh_name(&name, &taken)
+                // A harmony picked whole takes the rule (#6024); else a
+                // new harmony round the picked style's colour, or the
+                // base colour when no style is picked.
+                let st = app.doc().color_styles.clone();
+                let sel = app.color_styles_sel.clone();
+                let whole = sel.first().and_then(|&i| st.get(i)).and_then(|s| s.harmony.clone()).filter(|h| {
+                    let m = cs::members(&st, h);
+                    m.len() == sel.len() && m.iter().all(|i| sel.contains(i))
+                });
+                let name = if let Some(hn) = whole {
+                    app.change_color_styles(cs::set_rule(&st, &hn, h));
+                    hn
                 } else {
+                    let base = sel.first().and_then(|&i| st.get(i)).map_or(app.mixer_color, |s| s.color);
+                    let c = cs::new_harmony(&st, &tr(h.key()), h.colors(base));
+                    let name = c.styles.last().and_then(|s| s.harmony.clone()).unwrap_or_default();
+                    app.run(Command::SetColorStyles { styles: c.styles });
+                    let n = cs::members(&app.doc().color_styles, &name).len();
+                    app.status = trf("status.cs_added", &[("n", &n.to_string())]);
                     name
                 };
-                for (k, c) in h.colors(base).into_iter().enumerate() {
-                    st.push(ColorStyle {
-                        name: format!("{name} {}", k + 1),
-                        color: c,
-                        harmony: Some(name.clone()),
-                    });
-                }
-                app.run(Command::SetColorStyles { styles: st });
+                ui.data_mut(|d| d.insert_temp(reveal_id(), name.clone()));
                 app.color_styles_sel = cs::members(&app.doc().color_styles, &name);
             }
         }

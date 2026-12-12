@@ -312,6 +312,12 @@ fn guide_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
                 app.status = tr("status.guideline_locked");
             }
         }
+        "guides.center_page" => {
+            sep(ui);
+            if ci(ui, close, "guides.center_page", "P", !locked && !selected.is_empty()) {
+                app.center_selected_guides(crate::ops::Align::CenterPage);
+            }
+        }
         guide_lock_key => {
             sep(ui);
             if locked {
@@ -418,6 +424,16 @@ pub(crate) fn text_edit_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
             // ends with the text selected, as Shift+F3 does while typing.
             if ci(ui, close, "menu.text.change_case", "Shift+F3", true) {
                 open_change_case(app);
+            }
+        }
+        "menu.text.highlight" => {
+            if ci(ui, close, "menu.text.highlight", "", picked) {
+                app.highlight_text();
+            }
+        }
+        "menu.text.remove_highlight" => {
+            if ci(ui, close, "menu.text.remove_highlight", "", picked) {
+                app.remove_highlight();
             }
         }
         "menu.table" => {
@@ -1107,6 +1123,16 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                 app.ungroup_all();
             }
         }
+        "menu.object.add_to_group" => {
+            if app.can_add_to_group() && ci(ui, close, "menu.object.add_to_group", "", true) {
+                app.add_to_group();
+            }
+        }
+        "menu.object.extract_from_group" => {
+            if app.can_extract_from_group() && ci(ui, close, "menu.object.extract_from_group", "", true) {
+                app.extract_from_group();
+            }
+        }
         "menu.object.hide_object" => {
             sep(ui);
             if ci(ui, close, "menu.object.hide_object", "", true) {
@@ -1154,6 +1180,20 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                 app.extract_clip_contents();
             }
         }
+        "menu.object.clip_frame_extract_selected" => {
+            if app.can_extract_selected_from_clip()
+                && ci(ui, close, "menu.object.clip_frame_extract_selected", "", true)
+            {
+                app.extract_selected_from_clip();
+            }
+        }
+        // The contents of a clip frame copied into every selected
+        // object at once (#5752, D#4221).
+        "menu.object.clip_frame_copy_from" => {
+            if ci(ui, close, "menu.object.clip_frame_copy_from", "", true) {
+                app.start_copy_clip_contents();
+            }
+        }
         "menu.object.clip_frame_finish" => {
             finish_clip_edit_row(app, ui, close);
         }
@@ -1190,6 +1230,13 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
             sep(ui);
             if ci(ui, close, "menu.object.symmetry_create", "Alt+S", true) {
                 app.create_symmetry();
+            }
+        }
+        // The selection's layers folded in the Objects panel, from the
+        // drawing window (#5800).
+        "context.collapse_layer" => {
+            if ci(ui, close, "context.collapse_layer", "", true) {
+                app.collapse_selection_layers();
             }
         }
         "context.create_symbol" => {
@@ -1327,6 +1374,28 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                     }
                 },
             );
+        }
+        // The lines of a text in order, on the right click too (#5510).
+        "menu.text.sort_a_z" => {
+            if is_text && ci(ui, close, "menu.text.sort_a_z", "", true) {
+                app.sort_text_lines(crate::quick_commands::SortLines::AToZ);
+            }
+        }
+        "menu.text.sort_z_a" => {
+            if is_text && ci(ui, close, "menu.text.sort_z_a", "", true) {
+                app.sort_text_lines(crate::quick_commands::SortLines::ZToA);
+            }
+        }
+        // A colour behind the characters, and off again (#5619).
+        "menu.text.highlight" => {
+            if is_text && ci(ui, close, "menu.text.highlight", "", true) {
+                app.highlight_text();
+            }
+        }
+        "menu.text.remove_highlight" => {
+            if is_text && ci(ui, close, "menu.text.remove_highlight", "", true) {
+                app.remove_highlight();
+            }
         }
         "context.wrap_paragraph_text" => {
             sep(ui);

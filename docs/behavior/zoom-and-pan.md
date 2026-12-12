@@ -14,7 +14,10 @@
   40 px margin: `zoom = min((W - 80) / w, (H - 80) / h)`. Zoom to fit
   (F4) takes what the page draws, objects with their shadows, contours
   and other live effects (`App::drawn_bounds`), 5 % wider on each side,
-  so a shadow keeps a margin too (#2898).
+  so a shadow keeps a margin too (#2898). Zoom to Fit and Zoom to
+  Selection leave a thin edge that is wide enough for the selection
+  handles, which stand outside the selection box (#5717,
+  `pick_drag_tests::zoom_to_fit_keeps_the_selection_handles_whole`).
 - The zoom box (Standard toolbar, Zoom tool bar) shows the zoom as it
   is, also while it has the focus and the wheel zooms on; what it shows
   is applied when it lets go only if something was typed into it.

@@ -611,10 +611,9 @@ pub(crate) fn draw_item(app: &mut App, ui: &mut Ui, bar: &str, id: &str) {
         // Undo and Redo, each with the list of steps behind its arrow.
         "undo" | "redo" => {
             let undo = id == "undo";
-            let steps: Vec<String> = if doc {
+            let steps = if doc {
                 let (u, r) = app.engine.history_labels();
-                let s = if undo { u } else { r };
-                s.iter().rev().map(|s| s.to_string()).collect()
+                if undo { u } else { r }
             } else {
                 Vec::new()
             };
@@ -634,8 +633,8 @@ pub(crate) fn draw_item(app: &mut App, ui: &mut Ui, bar: &str, id: &str) {
             egui::Popup::menu(&arrow)
                 .id(egui::Id::new((id, "list_menu", bar)))
                 .show(|ui| {
-                    for (i, label) in steps.iter().enumerate().take(30) {
-                        if ui.button(label).clicked() {
+                    for (i, label) in steps.iter().rev().enumerate().take(30) {
+                        if ui.button(crate::i18n::history_label(label)).clicked() {
                             for _ in 0..=i {
                                 if undo {
                                     app.undo();
@@ -1004,6 +1003,22 @@ fn launch_button(app: &mut App, ui: &mut Ui, bar: &str) {
             }
             if crate::ui::tracecut::shown(app) && ui.ibutton("menu.tools.tracecut").clicked() {
                 app.open_tracecut();
+                ui.close();
+            }
+            // The image editor on the selected picture, as a double click
+            // on it opens it; greyed out with no picture selected.
+            let picture = app.selected_bitmap();
+            if ui
+                .add_enabled(
+                    picture.is_some(),
+                    crate::ui::btn_icons::Ib::new("menu.tools.image_editor"),
+                )
+                .on_disabled_hover_text(tr("menu.tools.image_editor_no_picture"))
+                .clicked()
+            {
+                if let Some(id) = picture {
+                    app.edit_bitmap_inside(id);
+                }
                 ui.close();
             }
             if ui.ibutton("menu.window.welcome_screen").clicked() {
@@ -1674,21 +1689,34 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                     .all(|s| matches!(s.kind, ShapeKind::Text { .. })) =>
             {
                 // Text selected with the Pick tool: the object fields, then
-                // the text fields. A text fitted to a path also gets how it
-                // follows the path (placement, distance, mirrors) first; a
-                // separate arm for it came after this one and was never
-                // reached (#193).
-                object_properties(app, ui);
-                vsep(ui);
-                if app.fitted_text().is_some() {
-                    crate::ui::text_path_bar::text_path_bar(app, ui);
-                    vsep(ui);
-                }
+                // the text fields. With Options > Edit "Text fields first"
+                // (off at first) the text fields come first, where the Text
+                // tool's bar has them, so the font, size and style controls
+                // stay put when a double click starts editing the text
+                // (#5536). A text fitted to a path also gets how it follows
+                // the path (placement, distance, mirrors); a separate arm
+                // for it came after this one and was never reached (#193).
                 if let Some(first) = shapes.first() {
                     let id = first.id;
                     app.sync_text_defaults_from(id);
                 }
-                text_properties(app, ui);
+                if app.settings.text_fields_first {
+                    text_properties(app, ui);
+                    vsep(ui);
+                    object_properties(app, ui);
+                    if app.fitted_text().is_some() {
+                        vsep(ui);
+                        crate::ui::text_path_bar::text_path_bar(app, ui);
+                    }
+                } else {
+                    object_properties(app, ui);
+                    vsep(ui);
+                    if app.fitted_text().is_some() {
+                        crate::ui::text_path_bar::text_path_bar(app, ui);
+                        vsep(ui);
+                    }
+                    text_properties(app, ui);
+                }
                 crate::ui::propbar::sep(ui);
                 crate::ui::propbar::wrap_part(app, ui);
                 crate::ui::propbar::arrange_part(app, ui);
@@ -1797,6 +1825,21 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 // break it apart.
                 if !many {
                     crate::ui::propbar::arrange_part(app, ui);
+                }
+                // One clip frame: show or hide the dashed outline of its
+                // contents, also in Options > Display (#5775).
+                if shapes.len() == 1
+                    && shapes.first().is_some_and(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+                {
+                    crate::ui::propbar::sep(ui);
+                    ui.itoggle(
+                        &mut app.settings.clip_contents_outline,
+                        "toolbar.clip_contents_outline",
+                    )
+                    .rich_tip(crate::ui::tips::pair(
+                        "toolbar.clip_contents_outline",
+                        "toolbar.clip_contents_outline_desc",
+                    ));
                 }
             }
             Tool::Zoom | Tool::Pan => crate::ui::propbar::zoom_bar(app, ui),
@@ -2414,10 +2457,8 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
     crate::ui::propbar::outline_part(app, ui);
     if selected {
         let open = app.selected_rc().iter().any(|s| match &s.kind {
-            ShapeKind::Path { path, .. } => !path
-                .elements()
-                .iter()
-                .any(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath)),
+            // Any open subpath: a combined curve may hold closed ones too.
+            ShapeKind::Path { path, .. } => !tracedraw_core::nodes::all_closed(path),
             _ => false,
         });
         if pic_button(ui, Pic::CloseCurve, &tr("toolbar.close_tip"), open, false).clicked() {
@@ -2449,6 +2490,16 @@ fn curve_tool_properties(app: &mut App, ui: &mut Ui) {
         .rich_tip(crate::ui::tips::pair(
             "toolbar.freehand_edit_selected",
             "toolbar.freehand_edit_selected_desc",
+        ));
+        // A line of clicks ends at the second click (#3848, #5787), also
+        // in Options > Tools > Curve tools.
+        ui.itoggle(
+            &mut app.settings.curves.freehand_click_ends,
+            "toolbar.freehand_click_ends",
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "toolbar.freehand_click_ends",
+            "options.freehand_click_ends_tip",
         ));
     }
     if app.tool == Tool::Pen {
@@ -5277,6 +5328,72 @@ mod tests {
         assert_eq!(after.tip, before.tip, "same tail tip");
     }
 
+    /// #5536: with Options > Edit "Text fields first", the font, size and
+    /// style controls sit at the same place on the bar with text selected
+    /// by the Pick tool and with the same text in the Text tool (what a
+    /// double click switches to), and the object fields come after them.
+    /// Off (the default) the object fields still come first.
+    #[test]
+    fn the_text_controls_keep_their_place_when_text_goes_into_editing() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.settings.text_fields_first = true;
+        app.start_text(tracedraw_core::geometry::Point::new(10.0, 20.0), None);
+        app.text_insert("Hello");
+        app.finish_text();
+        let id = app.selection[0];
+        let ctx = crate::theme::ui_context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(6000.0, 60.0));
+        // The left edge of the first text on the bar that is `label`.
+        let left_of = |app: &mut App, label: &str| -> Option<f32> {
+            let mut found = None;
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| property_bar(app, ui),
+                );
+                out.textures_delta.clear();
+                found = out
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect().min.x)
+                        }
+                        _ => None,
+                    })
+                    .reduce(f32::min);
+            }
+            found
+        };
+        // The bold, italic, underline and strikethrough buttons.
+        app.select(vec![id]);
+        app.set_tool(Tool::Pick);
+        let picked = left_of(&mut app, "B").expect("Bold on the Pick bar");
+        let size_picked = left_of(&mut app, "U").expect("Underline on the Pick bar");
+        app.set_tool(Tool::Text);
+        let editing = left_of(&mut app, "B").expect("Bold on the Text bar");
+        let size_editing = left_of(&mut app, "U").expect("Underline on the Text bar");
+        assert!((picked - editing).abs() < 1.0, "{picked} against {editing}");
+        assert!(
+            (size_picked - size_editing).abs() < 1.0,
+            "{size_picked} against {size_editing}"
+        );
+        // The object fields (the X of the position) come after them.
+        app.set_tool(Tool::Pick);
+        let x_label = left_of(&mut app, "X:").expect("the X field on the Pick bar");
+        assert!(x_label > picked, "{x_label} after {picked}");
+        // Off, the bar is as before: the object fields first.
+        app.settings.text_fields_first = false;
+        let bold = left_of(&mut app, "B").expect("Bold on the Pick bar");
+        let x_label = left_of(&mut app, "X:").expect("the X field on the Pick bar");
+        assert!(x_label < bold, "{x_label} before {bold}");
+    }
+
     /// #1892: with a drawing tool and nothing selected, the property bar
     /// shows the outline of the next object (width, line style,
     /// arrowheads) and follows the defaults when they change.
@@ -5762,6 +5879,7 @@ mod tests {
         assert!(has("menu.tools.font_manager"));
         assert!(has("menu.tools.tracecut"));
         assert!(has("menu.window.welcome_screen"));
+        assert!(has("menu.tools.image_editor"));
         assert!(
             !has("menu.tools.color_management"),
             "not in the Launch list"
@@ -5784,6 +5902,65 @@ mod tests {
             frame(&ctx, &mut app, Vec::new());
         }
         assert!(matches!(app.dialog, Dialog::FontManager(_)));
+    }
+
+    /// The Launch list opens the image editor on the selected picture,
+    /// and greys the entry out with no picture selected.
+    #[test]
+    fn the_launch_list_opens_the_image_editor_on_the_picture() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 60, 60, 255]));
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: Rect::new(10.0, 10.0, 18.0, 16.0),
+                width_px: 8,
+                height_px: 6,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("a layer");
+        app.select(vec![]);
+        let open = |app: &mut App| {
+            for _ in 0..3 {
+                frame(&ctx, app, Vec::new());
+            }
+            egui::Popup::open_id(&ctx, egui::Id::new(("launch_menu", "standard")));
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = frame(&ctx, app, Vec::new());
+            }
+            texts
+                .iter()
+                .find(|(t, _)| *t == tr("menu.tools.image_editor"))
+                .map(|(_, r)| r.center())
+                .expect("Image Editor in the list")
+        };
+        let click = |app: &mut App, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&ctx, app, vec![egui::Event::PointerMoved(at)]);
+            frame(&ctx, app, vec![button(true)]);
+            frame(&ctx, app, vec![button(false)]);
+            for _ in 0..3 {
+                frame(&ctx, app, Vec::new());
+            }
+        };
+        // Nothing selected: the entry does nothing.
+        let at = open(&mut app);
+        click(&mut app, at);
+        assert!(app.pixel_edit.is_none(), "greyed out with no picture");
+        // The picture selected: it opens in the image editor.
+        app.select(vec![id]);
+        let at = open(&mut app);
+        click(&mut app, at);
+        assert!(app.pixel_edit.is_some(), "the image editor is open");
     }
 
     /// Wrap Paragraph Text is on the bar with paragraph text alone or a

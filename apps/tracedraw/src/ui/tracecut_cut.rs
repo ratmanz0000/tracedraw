@@ -5,7 +5,7 @@
 use crate::ui::btn_icons::IconUi;
 use crate::app::Units;
 use crate::i18n::tr;
-use crate::tracecut::{ToolId, TraceCutState};
+use crate::tracecut::{ToolId, TraceCutState, WeedClick};
 use crate::tracecut_send::{Destination, CAN_SEND};
 use crate::ui::tips::RichTip;
 use crate::ui::tracecut::{length, row};
@@ -163,6 +163,33 @@ pub fn settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) -> Option<Act
                         (0.0, 1000.0),
                         "tracecut.weed_margin",
                     )
+                });
+            }
+            // Lines put in by clicks in the preview, across or up and
+            // down, as many as needed (#5722).
+            let t = &mut st.settings;
+            row(ui, &tr("tracecut.weed_click"), |ui| {
+                choice(
+                    ui,
+                    "weed_click",
+                    &mut t.weed_click,
+                    &[
+                        (WeedClick::Off, "tracecut.weed_click_off"),
+                        (WeedClick::Across, "tracecut.weed_click_across"),
+                        (WeedClick::UpDown, "tracecut.weed_click_updown"),
+                    ],
+                    "tracecut.weed_click",
+                )
+            });
+            if !t.weed_clicks.is_empty() {
+                row(ui, "", |ui| {
+                    if ui
+                        .ibutton("tracecut.weed_click_clear")
+                        .rich_tip(crate::ui::tips::keyed("tracecut.weed_click_clear"))
+                        .clicked()
+                    {
+                        t.weed_clicks.clear();
+                    }
                 });
             }
         }
@@ -903,6 +930,21 @@ fn plotter(ui: &mut Ui, units: Units, st: &mut TraceCutState) -> Option<Action> 
                 &mut p.weed_margin,
                 (0.0, 1000.0),
                 "tracecut.weed_margin",
+            )
+        });
+    }
+    // Stop past the job (#5577), off at first.
+    row(ui, "", |ui| {
+        check(ui, &mut p.advance_after, "tracecut.advance_after")
+    });
+    if p.advance_after {
+        row(ui, &tr("tracecut.advance_gap"), |ui| {
+            length(
+                ui,
+                units,
+                &mut p.advance_gap,
+                (0.0, 1000.0),
+                "tracecut.advance_gap",
             )
         });
     }

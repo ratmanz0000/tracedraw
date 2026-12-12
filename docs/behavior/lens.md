@@ -38,6 +38,12 @@ Shortcut: Alt+F3. Options: Frozen (bakes), Viewpoint, Remove face.
 - Transparency: the panel's Rate is how see-through the lens is:
   `c * rate/100 + k * (1 - rate/100)` (the lens stores the colour's share,
   `100 - rate`).
+  Chosen for an object with a plain fill and no lens yet, its Color
+  starts as that fill's colour, so the object turns see-through in its
+  own colour; selecting another such object with Transparency still
+  chosen takes that object's colour. A colour set on the panel after
+  that stays (#5654,
+  `lens::tests::the_transparency_lens_starts_with_the_objects_fill`).
 - Wireframe: the objects beneath as a wireframe: where the colour beneath
   changes (an edge) the outline colour, inside objects the fill colour,
   the bare (white) page as it is.

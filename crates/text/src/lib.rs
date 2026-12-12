@@ -113,7 +113,9 @@ pub fn install() {
         fonts().resolve_glyph_indices(req)
     });
     tracedraw_core::document::text_outline::set_lines(|req| {
-        let layout = fonts().layout(req);
+        // The layout the caret and the outline share (#4172), not one
+        // made anew for every line asked for (#6065).
+        let layout = fonts().layout_shared(req);
         // Lines past what fits the frame flow on (to a linked frame);
         // only those inside it are reported.
         layout
@@ -1213,6 +1215,7 @@ fn set_axes(
     target: u16,
     italic: bool,
     own: &[tracedraw_core::FontVariation],
+    size_pt: Option<f64>,
 ) -> Instance {
     let upright_face = !(face.is_italic() || face.is_oblique());
     let mut weight = face.weight().to_number();
@@ -1276,6 +1279,19 @@ fn set_axes(
                     value: lo.max(-12.0),
                 });
                 slanted = true;
+            }
+            // Optical size follows the text's size in points, kept within
+            // the axis (#5858): left at the font's default, small text
+            // was drawn with the letters made for its default size, and a
+            // line at 9 pt of a font whose default is 12 came out 7 %
+            // narrower than it was laid out elsewhere.
+            b"opsz" => {
+                if let Some(pt) = size_pt.filter(|v| v.is_finite() && *v > 0.0) {
+                    set.push(rustybuzz::Variation {
+                        tag: axis.tag,
+                        value: (pt as f32).clamp(lo, hi),
+                    });
+                }
             }
             _ => {}
         }
@@ -2856,7 +2872,7 @@ impl FontSystem {
         #[cfg(not(target_arch = "wasm32"))]
         load_code_page_named_in(&mut db, &system_font_roots());
         #[cfg(windows)]
-        installed::drop_unregistered(&mut db);
+        installed::match_registry(&mut db);
         // Type 1 fonts (.pfb with its .pfm) in the system's font folders,
         // as older Windows systems installed many (#193).
         #[cfg(not(target_arch = "wasm32"))]
@@ -3218,7 +3234,7 @@ impl FontSystem {
             fresh.load_fonts_dir(dir);
         }
         #[cfg(windows)]
-        installed::drop_unregistered(&mut fresh);
+        installed::match_registry(&mut fresh);
         let fresh_files: Vec<std::path::PathBuf> = fresh.faces().filter_map(face_file).collect();
         let (new_files, gone) = {
             let db = self.db();
@@ -4003,7 +4019,7 @@ impl FontSystem {
                 catalog::name(&face, a.name_id).unwrap_or(tag)
             })
             .collect();
-        let auto = set_axes(&mut face, &mut hb, target, italic, &[]).coords;
+        let auto = set_axes(&mut face, &mut hb, target, italic, &[], None).coords;
         axes.iter()
             .zip(names)
             .map(|(a, name)| {
@@ -5065,7 +5081,14 @@ impl FontSystem {
             coords,
             own_weight,
             own_slant,
-        } = set_axes(&mut face, &mut hb, target, span.italic, &span.variations);
+        } = set_axes(
+            &mut face,
+            &mut hb,
+            target,
+            span.italic,
+            &span.variations,
+            Some(span.size_pt * size_scale),
+        );
         // The axis values the glyphs are drawn at, for the glyph cache.
         let axes = {
             use std::hash::{Hash, Hasher};
@@ -9220,6 +9243,39 @@ mod tests {
             ..req
         });
         assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
+    }
+
+    /// The lines the core asks for (character backgrounds, the caret's
+    /// line) come from the shared layout, not a new one each time
+    /// (#6065), and are its lines.
+    #[test]
+    fn the_lines_asked_for_come_from_the_shared_layout() {
+        install();
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("lines from the shared layout 6065")];
+        let req = TextRequest {
+            spans: &spans,
+            frame: Some(tracedraw_core::geometry::Size::new(30.0, 40.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        assert!(!f.is_laid(&req));
+        let lines = tracedraw_core::document::text_outline::lines(&req).expect("lines");
+        assert!(f.is_laid(&req), "the lines' layout is kept");
+        let shared = f.layout_shared(&req);
+        let want: Vec<_> = shared
+            .lines
+            .iter()
+            .filter(|l| l.start_char < shared.fitted_chars || shared.fitted_chars == 0)
+            .collect();
+        assert_eq!(lines.len(), want.len());
+        for (got, want) in lines.iter().zip(want) {
+            assert_eq!((got.start_char, got.end_char), (want.start_char, want.end_char));
+            assert_eq!(got.baseline, want.baseline);
+            assert_eq!(got.edges, want.edges);
+        }
     }
 
     #[test]
@@ -14408,6 +14464,44 @@ mod many_tuples {
             width(&narrow),
             width(&plain)
         );
+    }
+}
+
+#[cfg(test)]
+mod optical_size {
+    use super::*;
+
+    /// #5858: a variable font's optical size follows the text's size in
+    /// points (kept within the axis) when the text sets none; one the
+    /// text sets still wins. It stayed at the font's default at every
+    /// size, so small text came out wider or narrower than laid out
+    /// elsewhere.
+    #[test]
+    fn the_optical_size_follows_the_text_size() {
+        const ROBOTO_FLEX: &[u8] = include_bytes!("../testdata/RobotoFlex-subset.ttf");
+        let mut db = fontdb::Database::new();
+        db.load_font_data(ROBOTO_FLEX.to_vec());
+        let f = FontSystem::from_db(db);
+        let axes = f.variation_axes("Roboto Flex", false, false);
+        let opsz = axes.iter().find(|a| a.tag == "opsz").expect("an opsz axis");
+        assert!(opsz.min <= 9.0 && opsz.default > 9.0, "{opsz:?}");
+        let width = |size: f64, opsz: Option<f64>| {
+            let mut s = TextSpan::new("Hello", "Roboto Flex", size);
+            s.set_variation("opsz", opsz);
+            let l = f.outline(&[s]);
+            l.lines[0].edges.last().copied().unwrap_or(0.0)
+        };
+        let default = opsz.default;
+        // At 9 pt: drawn at optical size 9, not the default.
+        assert!((width(9.0, None) - width(9.0, Some(9.0))).abs() < 1e-6);
+        assert!(
+            (width(9.0, None) - width(9.0, Some(default))).abs() > 1e-3,
+            "{} {}",
+            width(9.0, None),
+            width(9.0, Some(default))
+        );
+        // A size past the axis keeps to its end.
+        assert!((width(400.0, None) - width(400.0, Some(opsz.max))).abs() < 1e-6);
     }
 }
 

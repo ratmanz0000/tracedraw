@@ -849,6 +849,30 @@ mod tests {
         assert!(!app.engine.in_preview());
     }
 
+    /// #5859: with Values only, the settings window of an effect with a
+    /// few values fits them, not the size made for the largest effects;
+    /// one with many values grows to hold them. It kept a tall empty
+    /// space under the values of every effect but Gaussian Blur.
+    #[test]
+    fn the_values_only_window_fits_the_effect_values() {
+        let height = |id: &str| {
+            let (ctx, mut app, _) = bitmap_app(40, 32);
+            app.settings.fx_settings_only = true;
+            crate::ui::effect_dialog::choose_effect(&mut app, id);
+            for _ in 0..6 {
+                frame(&ctx, &mut app, Vec::new());
+            }
+            crate::ui::chrome::Window::salted_rect(&ctx, "fx_settings_only")
+                .expect("the window")
+                .height()
+        };
+        let first = crate::ui::effect_dialog::SETTINGS_ONLY_SIZE.y;
+        let small = height("gamma");
+        assert!(small < first - 150.0, "{small}");
+        let large = height("hue_saturation_lightness");
+        assert!(large > small + 20.0, "{large} {small}");
+    }
+
     /// Editing an effect from the FX section: the drawing keeps showing
     /// the effect as it is until a value changes, then shows the change;
     /// OK changes the effect in place as one step.

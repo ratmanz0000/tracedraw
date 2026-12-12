@@ -81,12 +81,16 @@ pub enum DropAction {
     /// object under the drop, which becomes a clip frame if it is not
     /// one (discussion #5219).
     CopyContents,
+    /// The object under the drop takes the rotation, scale, slant and
+    /// mirroring of the first selected object, about its own centre
+    /// (#5752).
+    CopyTransforms,
     FitTextToPath,
     Cancel,
 }
 
 impl DropAction {
-    pub const ALL: [DropAction; 13] = [
+    pub const ALL: [DropAction; 14] = [
         DropAction::Move,
         DropAction::Copy,
         DropAction::CopyFill,
@@ -98,6 +102,7 @@ impl DropAction {
         DropAction::CopyHeight,
         DropAction::PlaceInside,
         DropAction::CopyContents,
+        DropAction::CopyTransforms,
         DropAction::FitTextToPath,
         DropAction::Cancel,
     ];
@@ -115,6 +120,7 @@ impl DropAction {
             DropAction::CopyHeight => "drop.copy_height_here",
             DropAction::PlaceInside => "drop.place_inside",
             DropAction::CopyContents => "drop.copy_contents_here",
+            DropAction::CopyTransforms => "drop.copy_transforms_here",
             DropAction::FitTextToPath => "menu.text.fit_text_to_path",
             DropAction::Cancel => "drop.cancel",
         }
@@ -148,6 +154,7 @@ impl DropAction {
                 | DropAction::CopyHeight
                 | DropAction::PlaceInside
                 | DropAction::CopyContents
+                | DropAction::CopyTransforms
                 | DropAction::FitTextToPath
         )
     }
@@ -362,6 +369,11 @@ impl App {
                     self.copy_contents_onto(target);
                 }
             }
+            DropAction::CopyTransforms => {
+                if let Some(target) = menu.target {
+                    self.copy_transforms_onto(target);
+                }
+            }
             DropAction::FitTextToPath => {
                 let (Some(at), Some((source, target))) =
                     (menu.fit_text_at, self.text_drop_pair(|| menu.target))
@@ -479,6 +491,47 @@ impl App {
             Ok(_) => true,
             Err(e) => {
                 self.status = e.to_string();
+                false
+            }
+        }
+    }
+
+    /// Copy All Transformations Here (#5752): object `target` takes the
+    /// rotation, scale, slant and mirroring of the first selected object
+    /// (the linear part of its transform), staying centred where it is,
+    /// one undo step. False when nothing changed.
+    pub fn copy_transforms_onto(&mut self, target: ShapeId) -> bool {
+        if self.selection.contains(&target) {
+            return false;
+        }
+        let Some(src) = self.selection.first().and_then(|id| self.doc().find_shape(*id)).cloned()
+        else {
+            return false;
+        };
+        let Some(t) = self.doc().find_shape(target).cloned() else {
+            return false;
+        };
+        if t.locked {
+            return false;
+        }
+        let linear = |a: Affine| a.with_translation(Vec2::ZERO);
+        let (from, to) = (linear(t.transform), linear(src.transform));
+        if from.determinant().abs() < 1e-12 {
+            return false;
+        }
+        let c = self.own_visual_bounds(&t).center().to_vec2();
+        let change = Affine::translate(c) * to * from.inverse() * Affine::translate(-c);
+        if change == Affine::IDENTITY {
+            return false;
+        }
+        let cmds = [Command::TransformShapes {
+            shapes: vec![target],
+            transform: change,
+        }];
+        match self.engine.run_batch("Copy Transformations", &cmds) {
+            Ok(_) => true,
+            Err(error) => {
+                self.status = error.to_string();
                 false
             }
         }
@@ -730,6 +783,28 @@ mod tests {
         // Offered in the drop menu with an object under the pointer.
         assert!(DropAction::CopySize.needs_target());
         assert_eq!(DropAction::CopyWidth.key(), "drop.copy_width_here");
+    }
+
+    /// #5752: Copy All Transformations Here turns and scales the object
+    /// under the drop as the dragged one is, about its own centre.
+    #[test]
+    fn copy_all_transformations_here() {
+        let mut app = App::headless();
+        let (a, b) = two_boxes(&mut app);
+        app.select(vec![a]);
+        app.transform_selection(Affine::rotate(0.5) * Affine::scale_non_uniform(2.0, 1.5));
+        let before = app.own_visual_bounds(&app.doc().find_shape(b).unwrap().clone()).center();
+        assert!(app.copy_transforms_onto(b));
+        let (sa, sb) = (
+            app.doc().find_shape(a).unwrap().transform,
+            app.doc().find_shape(b).unwrap().transform,
+        );
+        let (ca, cb) = (sa.as_coeffs(), sb.as_coeffs());
+        for k in 0..4 {
+            assert!((ca[k] - cb[k]).abs() < 1e-9, "{ca:?} {cb:?}");
+        }
+        let after = app.own_visual_bounds(&app.doc().find_shape(b).unwrap().clone()).center();
+        assert!((after - before).hypot() < 1e-6);
     }
 
     /// Discussion #5219: Copy Contents Here puts copies of a clip
