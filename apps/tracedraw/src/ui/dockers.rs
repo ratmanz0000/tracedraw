@@ -2684,13 +2684,13 @@ fn properties(app: &mut App, ui: &mut Ui) {
                         text_everyday_first(app, ui, &target);
                     } else {
                         ui.push_id("prop_char", |ui| {
-                            crate::ui::text_docker::set_everyday(ui.ctx(), true);
+                            let framed = matches!(target.kind, ShapeKind::Text { frame: Some(_), .. });
+                            crate::ui::text_docker::set_everyday(ui.ctx(), framed);
                             crate::ui::text_docker::character_panel(
                                 app, ui, Some(&target), "prop_char", false, true,
                             );
                             crate::ui::text_docker::set_everyday(ui.ctx(), false);
                             ui.add_space(4.0);
-                            let framed = matches!(target.kind, ShapeKind::Text { frame: Some(_), .. });
                             properties_paragraph_header(framed).show(ui, |ui| {
                                 crate::ui::text_docker::paragraph_panel(
                                     app, ui, Some(&target), "prop_para", false, true,
@@ -2698,12 +2698,14 @@ fn properties(app: &mut App, ui: &mut Ui) {
                             });
                             ui.add_space(4.0);
                             text_case_and_edit_row(app, ui, &target);
-                            ui.add_space(4.0);
-                            ui.collapsing(tr("docker.more_character"), |ui| {
-                                crate::ui::text_docker::character_advanced(
-                                    app, ui, Some(&target), "prop_char",
-                                );
-                            });
+                            if framed {
+                                ui.add_space(4.0);
+                                ui.collapsing(tr("docker.more_character"), |ui| {
+                                    crate::ui::text_docker::character_advanced(
+                                        app, ui, Some(&target), "prop_char",
+                                    );
+                                });
+                            }
                             text_frame_fold(app, ui, &target);
                         });
                     }
@@ -6253,12 +6255,13 @@ pub(crate) mod tests {
     #[test]
     fn properties_paragraph_defaults_are_separate_for_frames_and_artistic_text() {
         let ctx = crate::theme::ui_context();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for framed in [false, true] {
                 let response = properties_paragraph_header(framed).show(ui, |_| ());
                 assert_eq!(response.body_returned.is_some(), framed);
             }
         });
+        output.textures_delta.clear();
     }
 
     #[test]
