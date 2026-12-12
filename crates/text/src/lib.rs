@@ -62,8 +62,11 @@ pub struct FontSystem {
     cached_points: AtomicUsize,
     /// The texts laid out last, by [`FontSystem::cache_key`], newest
     /// last: the caret, the marks of non-printing characters and the
-    /// outline of a text being typed share one layout (#4172).
-    laid: Mutex<std::collections::VecDeque<(TextKey, LayoutSlot)>>,
+    /// outline of a text being typed share one layout (#4172). Each
+    /// entry is filled once: a second thread asking for the same text
+    /// while the first lays it out waits for that layout instead of
+    /// making its own (#6082).
+    laid: Mutex<std::collections::VecDeque<(TextKey, LaidCell)>>,
     /// Texts shaped lately, by [`FontSystem::shaping_key`].
     shaped: Mutex<ShapedCache>,
     /// Glyph outlines as the font gives them, in font units (#4946).
@@ -139,6 +142,9 @@ pub fn install() {
     });
 }
 
+/// One text's shared layout, made once (see `FontSystem::laid`).
+type LaidCell = Arc<std::sync::OnceLock<Arc<TextLayout>>>;
+
 /// A cached text outline, its box (`None` for an empty outline) and
 /// whether the text overflows its frame.
 type CachedOutline = (Arc<BezPath>, Option<Rect>, bool);
@@ -150,7 +156,6 @@ type Measure = (Option<Rect>, bool);
 /// depends on (see [`FontSystem::cache_key`]), two 64-bit hashes side by
 /// side.
 type TextKey = u128;
-type LayoutSlot = Arc<OnceLock<Arc<TextLayout>>>;
 
 /// How many shards the outline cache has.
 const OUTLINE_SHARDS: usize = 16;
@@ -5541,31 +5546,32 @@ impl FontSystem {
     fn layout_keyed(&self, req: &TextRequest, key: TextKey) -> Arc<TextLayout> {
         /// Texts kept: those edited and drawn around the same time.
         const KEPT: usize = 16;
-        // Publish a slot before shaping. Never wait for another worker
-        // under the cache lock. An invalidation drops the slot as usual.
-        let slot = {
-            let Ok(mut cache) = self.laid.lock() else {
-                return Arc::new(self.layout(req));
-            };
-            if let Some((_, hit)) = cache.iter().rev().find(|(k, _)| *k == key) {
-                hit.clone()
-            } else {
-                let slot = LayoutSlot::default();
-                cache.push_back((key, slot.clone()));
-                if cache.len() > KEPT {
-                    cache.pop_front();
+        // The entry for this text, made empty when new: only the work for
+        // the same text waits on it, other texts lay out side by side.
+        let cell = match self.laid.lock() {
+            Ok(mut c) => match c.iter().rev().find(|(k, _)| *k == key) {
+                Some((_, cell)) => cell.clone(),
+                None => {
+                    let cell = LaidCell::default();
+                    c.push_back((key, cell.clone()));
+                    while c.len() > KEPT {
+                        c.pop_front();
+                    }
+                    cell
                 }
-                slot
-            }
+            },
+            Err(_) => return Arc::new(self.layout(req)),
         };
-        slot.get_or_init(|| Arc::new(self.layout(req))).clone()
+        cell.get_or_init(|| Arc::new(self.layout(req))).clone()
     }
 
     /// True when [`FontSystem::layout_shared`] keeps `req` laid out.
     #[cfg(test)]
     fn is_laid(&self, req: &TextRequest) -> bool {
         let key = Self::cache_key(req);
-        self.laid.lock().is_ok_and(|c| c.iter().any(|(k, _)| *k == key))
+        self.laid
+            .lock()
+            .is_ok_and(|c| c.iter().any(|(k, cell)| *k == key && cell.get().is_some()))
     }
 
     /// The glyphs of a text object as its fonts draw them, placed as
@@ -9248,6 +9254,44 @@ mod tests {
             ..req
         });
         assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
+    }
+
+    /// Four threads asking at once for the same text nobody laid out
+    /// yet share one layout (#6082: each made its own).
+    #[test]
+    fn concurrent_first_requests_share_one_layout() {
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("four at once 6082 four at once 6082 four at once")];
+        let frame = Some(tracedraw_core::geometry::Size::new(25.0, 60.0));
+        let req = TextRequest {
+            spans: &spans,
+            frame,
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        assert!(!f.is_laid(&req));
+        let start = std::sync::Barrier::new(4);
+        let got: Vec<Arc<TextLayout>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        f.layout_shared(&TextRequest {
+                            spans: &spans,
+                            frame,
+                            align: TextAlign::Left,
+                            para: &para,
+                            on_path: None,
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("thread")).collect()
+        });
+        assert!(got.iter().all(|l| Arc::ptr_eq(l, &got[0])));
+        assert!(Arc::ptr_eq(&got[0], &f.layout_shared(&req)));
     }
 
     /// The lines the core asks for (character backgrounds, the caret's

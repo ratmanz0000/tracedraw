@@ -615,7 +615,8 @@ enum CdrShadow {
     Inner(Box<tracedraw_core::live::Effect>),
     /// A record of kind 4 (versions 23 on): an inner shadow when its
     /// group stands before its object, a perspective shadow when it
-    /// follows it (#5506); both read, the place decides.
+    /// follows it (#5506), or a flat drop shadow there when the record's
+    /// edge is 0 (#6067); both read, the place decides.
     InnerOrPerspective(Box<tracedraw_core::live::Effect>, tracedraw_core::document::Shadow),
     /// A record not read (a warning says so).
     Unread,
@@ -5157,7 +5158,18 @@ impl<'a> Ctx<'a> {
             let turn = f64::from(self.reader_at(rec, 40).i32()?) / 1e6;
             let reach = self.reader_at(rec, 44).f64()?;
             let edge = self.reader_at(rec, 36).u32()?;
-            let perspective = perspective_shadow(turn, reach, edge);
+            // Edge 0 is a flat drop shadow, cast by the record's offset
+            // (#6067, a version 27 file: 0 at 36 and 40, 1.0 at 44, the
+            // shadow down and to the left as its offset says); read as a
+            // perspective one it stood straight up over its object.
+            let (perspective, cast) = if edge == 0 {
+                (None, offset)
+            } else {
+                (
+                    perspective_shadow(turn, reach, edge),
+                    tracedraw_core::geometry::Vec2::ZERO,
+                )
+            };
             return Some(CdrShadow::InnerOrPerspective(
                 Box::new(tracedraw_core::live::Effect::InnerShadow {
                     offset,
@@ -5168,7 +5180,7 @@ impl<'a> Ctx<'a> {
                     spread: 0.0,
                 }),
                 tracedraw_core::document::Shadow {
-                    offset: tracedraw_core::geometry::Vec2::ZERO,
+                    offset: cast,
                     opacity,
                     blur,
                     color,
@@ -6715,7 +6727,8 @@ impl<'a> Ctx<'a> {
                 }
                 // Kind 4 in a group after its object: a perspective shadow,
                 // laid on the page from the object's edge (#5506).
-                CdrShadow::InnerOrPerspective(_, sh) if index.is_some_and(|i| i < at) => {
+                CdrShadow::InnerOrPerspective(_, mut sh) if index.is_some_and(|i| i < at) => {
+                    sh.offset = carry(sh.offset);
                     s.shadow = Some(sh);
                 }
                 CdrShadow::Inner(mut effect) | CdrShadow::InnerOrPerspective(mut effect, _) => {
@@ -6742,8 +6755,20 @@ impl<'a> Ctx<'a> {
             // holds the blend, its steps drawn above it.
             let end = out[at - 1].clone();
             let end_id = end.id;
+            // Ends whose outlines run opposite ways round fold flat in
+            // the middle in versions 9 and 13 (#597); later versions pair
+            // the end the other way round instead (#6067, version 27: a
+            // triangle, top point toward the right, into a circle, top
+            // toward the left, rounds evenly; #1192 likewise).
             let map_nodes = match (blend_nodes(&out[at]), blend_nodes(&end)) {
-                (Some(start), Some(end)) => Some(tracedraw_core::live::BlendNodes { start, end }),
+                (Some(start), Some(mut to)) => {
+                    if self.v > 13 && blend_turn(&out[at], start) * blend_turn(&end, to) < 0.0 {
+                        if let Some(back) = blend_nodes_back(&end) {
+                            to = back;
+                        }
+                    }
+                    Some(tracedraw_core::live::BlendNodes { start, end: to })
+                }
                 _ => None,
             };
             // A blend along a path (#5111): its steps follow the curve
@@ -9187,6 +9212,55 @@ fn blend_nodes(s: &Shape) -> Option<[Point; 2]> {
     let first = nodes.next()?;
     let next = nodes.find(|p| (*p - first).hypot() > 1e-6)?;
     Some([first, next])
+}
+
+/// [`blend_nodes`] the other way round: the same first node, toward the
+/// node before it (#6067).
+fn blend_nodes_back(s: &Shape) -> Option<[Point; 2]> {
+    let [first, _] = blend_nodes(s)?;
+    let back = match &s.kind {
+        ShapeKind::Rect { rect, .. } => {
+            let far = |a: f64, b: f64| if a.abs() <= b.abs() { b } else { a };
+            Point::new(far(rect.x0, rect.x1), first.y)
+        }
+        ShapeKind::Ellipse { rect, arc: None } => {
+            let far = |a: f64, b: f64| if a.abs() <= b.abs() { b } else { a };
+            Point::new(far(rect.x0, rect.x1), rect.center().y)
+        }
+        _ => {
+            use tracedraw_core::geometry::PathEl;
+            let path = s.local_path();
+            let nodes: Vec<Point> = path
+                .elements()
+                .iter()
+                .filter_map(|el| match el {
+                    PathEl::MoveTo(p)
+                    | PathEl::LineTo(p)
+                    | PathEl::QuadTo(_, p)
+                    | PathEl::CurveTo(_, _, p) => Some(*p),
+                    PathEl::ClosePath => None,
+                })
+                .collect();
+            *nodes.iter().rev().find(|p| (**p - first).hypot() > 1e-6)?
+        }
+    };
+    ((back - first).hypot() > 1e-9).then_some([first, back])
+}
+
+/// Which way round the run `nodes` ([`blend_nodes`]) goes about the
+/// middle of the object's box, on the page: the sign tells clockwise
+/// from counter-clockwise (0 when it cannot).
+fn blend_turn(s: &Shape, nodes: [Point; 2]) -> f64 {
+    use tracedraw_core::geometry::Shape as _;
+    let c = s.local_path().bounding_box().center();
+    let (a, b) = (nodes[0] - c, nodes[1] - c);
+    let [m0, m1, m2, m3, _, _] = s.transform.as_coeffs();
+    let turn = (a.x * b.y - a.y * b.x) * (m0 * m3 - m1 * m2);
+    if turn.is_finite() {
+        turn
+    } else {
+        0.0
+    }
 }
 
 fn bounds_of(pts: &[Point]) -> Option<Rect> {
@@ -14979,6 +15053,63 @@ pub(crate) mod tests {
         assert!((p.stretch - 0.9173).abs() < 0.001, "{}", p.stretch);
     }
 
+    /// A kind 4 record after its object whose edge (the u32 at 36) is 0
+    /// is a flat drop shadow cast by its offset (#6067: down and to the
+    /// left in the file, read as a perspective shadow standing straight
+    /// up over the ellipse).
+    #[test]
+    fn a_kind_4_shadow_with_edge_0_is_a_flat_drop_shadow() {
+        let v = 27u16;
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut c = i32s(&[0, -100_000, 200_000, 100_000]);
+        c.extend_from_slice(&u32s(&[0]));
+        let ellipse = list(
+            b"obj ",
+            &[
+                chunk(b"spnd", &u32s(&[7])),
+                chunk(b"loda", &loda(OBJ_ELLIPSE, &[(ARG_COORDS, c)])),
+                chunk(b"trfd", &trfd(v, identity)),
+            ]
+            .concat(),
+        );
+        // The record of the file: offset -176940, -117622, half opaque,
+        // feathering 15, kind 4, edge 0, turn 0, reach 1.0.
+        let mut record = u32s(&[0x898, 111]);
+        record.extend_from_slice(&i32s(&[-176_940, -117_622]));
+        record.extend_from_slice(&u32s(&[125, 15, 4, 0, 15, 0]));
+        record.extend_from_slice(&i32s(&[0]));
+        record.extend_from_slice(&1.0f64.to_le_bytes());
+        record.resize(61, 0);
+        record.extend_from_slice(&[2, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 100]);
+        record.resize(107, 0);
+        record.extend_from_slice(&u32s(&[9]));
+        record.resize(119, 0);
+        let args = vec![(3000, record), (100, u32s(&[15]))];
+        let group = list(
+            b"lnkg",
+            &[chunk(b"spnd", &u32s(&[9])), list(b"lgob", &chunk(b"loda", &loda(23, &args)))]
+                .concat(),
+        );
+        let mut lnkt = u32s(&[52, 1, 12, 20, 52, 0x100, 9, 7]);
+        lnkt.resize(52, 0);
+        let body = [
+            chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+            chunk(b"lnkt", &lnkt),
+            list(b"page", &list(b"layr", &[ellipse, group].concat())),
+        ]
+        .concat();
+        let (doc, rep) = parse(&riff(b"CDRU", &body), v);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 1);
+        let s = shapes[0].shadow.as_ref().expect("a drop shadow");
+        assert!(shapes[0].effects.is_empty(), "{:?}", shapes[0].effects);
+        assert!(s.perspective.is_none(), "{:?}", s.perspective);
+        assert!((s.offset.x + 17.694).abs() < 1e-3, "{:?}", s.offset);
+        assert!((s.offset.y + 11.7622).abs() < 1e-3, "{:?}", s.offset);
+        assert!((s.opacity - 0.5).abs() < 1e-9);
+    }
+
     /// A text fitted to a pie follows the pie's whole ellipse from its
     /// top, clockwise, as a whole ellipse's text does (#5502).
     #[test]
@@ -15706,6 +15837,43 @@ pub(crate) mod tests {
         assert!((b - Point::new(10.0, 0.0)).hypot() < 1e-9, "{b:?}");
         // A flat rectangle has no way to run.
         assert!(blend_nodes(&rect(-5.0, 0.0, 0.0, 0.0)).is_none());
+    }
+
+    /// The ends of #6067 (version 27): a triangle run from its top point
+    /// toward the right and a circle from its top toward the left go
+    /// opposite ways round; the circle the other way round runs from its
+    /// top toward its right, as the triangle does.
+    #[test]
+    fn a_blend_end_running_the_other_way_is_paired_back() {
+        let triangle = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Polygon {
+                rect: Rect::new(-56.3, 30.7, -15.7, 76.6),
+                points: 3,
+                sharpness: 0.0,
+                complex: None,
+                twist: 0.0,
+                bend: 0.0,
+            },
+        );
+        let circle = Shape::new(
+            tracedraw_core::ShapeId(2),
+            ShapeKind::Ellipse {
+                rect: Rect::new(0.0, -25.8, 24.6, 0.0),
+                arc: None,
+            },
+        );
+        let start = blend_nodes(&triangle).expect("nodes");
+        let end = blend_nodes(&circle).expect("nodes");
+        assert!(blend_turn(&triangle, start) * blend_turn(&circle, end) < 0.0);
+        let back = blend_nodes_back(&circle).expect("nodes");
+        assert_eq!(back[0], end[0]);
+        assert!((back[1] - Point::new(24.6, -12.9)).hypot() < 1e-9, "{back:?}");
+        assert!(blend_turn(&triangle, start) * blend_turn(&circle, back) > 0.0);
+        // Mirrored, the circle runs the triangle's way.
+        let mut flipped = circle.clone();
+        flipped.transform = Affine::new([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert!(blend_turn(&triangle, start) * blend_turn(&flipped, end) > 0.0);
     }
 
     /// Version 21 texts fitted to a circle they are not grouped with (as
