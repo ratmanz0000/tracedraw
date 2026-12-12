@@ -3664,9 +3664,9 @@ mod tests {
             raster.level_budget.sample(Some(100 << 20), true);
             assert_eq!(raster.level_budget.capacity, LevelCapacity::Critical);
             let picture = || ColorImage::filled([side, side], egui::Color32::WHITE);
-            raster.take_picture(&ctx, picture(), TextureOptions::LINEAR, key(1.0, side), Some(area));
+            raster.take_picture(&ctx, picture(), TextureOptions::LINEAR, key(1.0, side), Some(area), None);
             let a = raster.texture.as_ref().map(TextureHandle::id);
-            raster.take_picture(&ctx, picture(), TextureOptions::LINEAR, key(2.0, side), Some(area));
+            raster.take_picture(&ctx, picture(), TextureOptions::LINEAR, key(2.0, side), Some(area), None);
             let back = raster.back_to_level(&key(1.0, side));
             (back, back && raster.texture.as_ref().map(TextureHandle::id) == a, raster.levels.len())
         };
