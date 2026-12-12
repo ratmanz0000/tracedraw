@@ -10177,7 +10177,12 @@ impl App {
             self.doc_palette_current = Some(i);
             return;
         }
-        if !self.settings.palette.auto_update_document || matches!(c, Color::Registration) {
+        // A colour passed over while dragging in a picker waits for the
+        // button to be let go (#6030).
+        if self.palette_hold
+            || !self.settings.palette.auto_update_document
+            || matches!(c, Color::Registration)
+        {
             return;
         }
         let mut colors = self.doc().palette.clone();
@@ -10186,6 +10191,25 @@ impl App {
             Ok(_) => self.doc_palette_current = Some(self.doc().palette.len() - 1),
             Err(e) => self.status = e.to_string(),
         }
+    }
+
+    /// An outline colour picked by dragging in a colour picker (the text
+    /// outline swatch of Properties > Character): while the button is held
+    /// every change replaces the step the drag made before, and the colour
+    /// joins the document palette only when the button is let go
+    /// (`end_live_stroke`), not every shade passed over (#6030).
+    pub fn apply_outline_color_live(&mut self, c: Color) {
+        if let Some((rev, _)) = self.live_stroke {
+            if rev == self.engine.revision() {
+                let _ = self.engine.undo();
+            }
+        }
+        let before = self.engine.revision();
+        self.palette_hold = true;
+        self.apply_outline_color(Some(c));
+        self.palette_hold = false;
+        let after = self.engine.revision();
+        self.live_stroke = (after != before).then_some((after, Some(c)));
     }
 
     pub fn apply_outline_color(&mut self, color: Option<Color>) {
@@ -14882,7 +14906,10 @@ pub fn circle_on_base_height(len: f64, height: f64) -> f64 {
 }
 
 /// The curve of the 3-point curve tool from `a` to `b` through `c`: a
-/// quadratic through `c` at its middle, written as a cubic; with `arc`
+/// quadratic through `c`, written as a cubic, that passes `c` at the
+/// share of the way given by the square roots of its distances to the
+/// ends (so a third point near one end still gives a round bow, #6032;
+/// at the middle when `c` is as far from both); with `arc`
 /// (the constrain key held, #934) the arc of the circle through the
 /// three points, a bow standing evenly on its chord wherever `c` is
 /// (the quadratic when the points are in a line or nearly).
@@ -14903,7 +14930,7 @@ pub fn three_point_curve(
             return p;
         }
     }
-    let ctrl = Point::new(2.0 * c.x - 0.5 * (a.x + b.x), 2.0 * c.y - 0.5 * (a.y + b.y));
+    let ctrl = three_point_quad_control(a, b, c);
     let mut path = tracedraw_core::BezPath::new();
     path.move_to(a);
     path.curve_to(
@@ -14912,6 +14939,25 @@ pub fn three_point_curve(
         b,
     );
     path
+}
+
+/// The control point of the quadratic from `a` to `b` that passes `c` at
+/// t = √|ac| / (√|ac| + √|cb|) (#6032). That share keeps the bow round
+/// when `c` lies near one end, where passing it at the middle bent the
+/// curve sharply there. At t = ½ (and when `c` sits on an end) it is the
+/// quadratic through `c` at its middle.
+fn three_point_quad_control(a: Point, b: Point, c: Point) -> Point {
+    let (ra, rb) = ((c - a).hypot().sqrt(), (b - c).hypot().sqrt());
+    let mut t = ra / (ra + rb);
+    if !(t.is_finite() && t > 1e-6 && t < 1.0 - 1e-6) {
+        t = 0.5;
+    }
+    let s = 1.0 - t;
+    let k = 2.0 * t * s;
+    Point::new(
+        (c.x - s * s * a.x - t * t * b.x) / k,
+        (c.y - s * s * a.y - t * t * b.y) / k,
+    )
 }
 
 /// Options > Tools > Curves > Smoother 3-point curves (#5381): one cubic

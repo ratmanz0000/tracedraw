@@ -6930,6 +6930,45 @@ fn smoother_three_point_curves_pass_through_the_third_point() {
     assert_eq!(line.segments().count(), 1);
 }
 
+/// The usual 3-point curve passes the third point at the share of the way
+/// the square roots of its distances to the ends give, so a third point
+/// near one end draws a round bow with the handles the classic tool gives
+/// (#6032); a centred third point gives the curve it always did.
+#[test]
+fn a_three_point_curve_with_its_third_point_off_centre_stays_round() {
+    let mm = |x: f64, y: f64| Point::new(x * 10.0, y * 10.0);
+    let path = crate::app::three_point_curve(mm(1.0, 1.0), mm(6.0, 1.0), mm(6.0, 2.0), false, false);
+    let seg = cubic(path.segments().next().unwrap());
+    let near = |p: Point, q: Point| (p - q).hypot() < 0.02;
+    assert!(near(seg.p1, mm(5.0718, 2.5673)), "{seg:?}");
+    assert!(near(seg.p2, mm(6.7385, 2.5673)), "{seg:?}");
+    // Centred: the quadratic through the third point at its middle.
+    let (a, b, c) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(50.0, 30.0));
+    let seg = cubic(crate::app::three_point_curve(a, b, c, false, false).segments().next().unwrap());
+    assert!(near(seg.p1, Point::new(100.0 / 3.0, 40.0)), "{seg:?}");
+    assert!(near(seg.p2, Point::new(200.0 / 3.0, 40.0)), "{seg:?}");
+}
+
+/// The usual 3-point curve changes little for a small move of the third
+/// point, also while it passes beyond an end of the chord or far from it
+/// (#6032).
+#[test]
+fn a_three_point_curve_follows_the_third_point_without_jumps() {
+    let (a, b) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0));
+    for y in [5.0, 20.0, 60.0, -35.0] {
+        let mut last: Option<(Point, Point)> = None;
+        for i in 0..=1600 {
+            let c = Point::new(-60.0 + i as f64 * 0.1375, y);
+            let seg = cubic(crate::app::three_point_curve(a, b, c, false, false).segments().next().unwrap());
+            if let Some((p1, p2)) = last {
+                let step = (seg.p1 - p1).hypot().max((seg.p2 - p2).hypot());
+                assert!(step < 4.0, "y {y} at {c:?}: jump {step}");
+            }
+            last = Some((seg.p1, seg.p2));
+        }
+    }
+}
+
 /// Ctrl keeps the chord of a 3-point curve (and the base of a 3-point
 /// rectangle) to steps of the constrain angle, so a bow drawn with Ctrl
 /// stands level; Ctrl did nothing there (#934). (With the 3-point
@@ -7157,15 +7196,17 @@ fn ctrl_at_the_third_click_draws_a_bow() {
     );
     assert!(near(s, a) && near(e, b), "{s:?} {e:?}");
     assert!((top - (cy - r)).abs() < 0.05 && top < c.y, "{top}");
-    // Without Ctrl: the curve through c at its middle, as before (a new
-    // curve, not one going on from the bow's end).
+    // Without Ctrl: the curve through c, passing it at the share of the
+    // way the square roots of its distances to the ends give (#6032), as
+    // before (a new curve, not one going on from the bow's end).
     app.select(Vec::new());
     drag(&ctx, &mut app, sa, sb, Modifiers::NONE, Vec::new());
     click_at(&ctx, &mut app, at, Modifiers::NONE);
     let p = last_path(&app);
     let seg = p.segments().next().expect("segment");
-    let mid = tracedraw_core::geometry::ParamCurve::eval(&seg, 0.5);
-    assert!(near(mid, c), "{mid:?}");
+    let (ra, rb) = ((c - a).hypot().sqrt(), (b - c).hypot().sqrt());
+    let on = tracedraw_core::geometry::ParamCurve::eval(&seg, ra / (ra + rb));
+    assert!(near(on, c), "{on:?}");
 }
 
 #[test]

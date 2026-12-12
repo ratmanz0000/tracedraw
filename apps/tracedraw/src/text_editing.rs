@@ -3794,6 +3794,64 @@ mod tests {
         );
     }
 
+    /// #6066: typing new lines in a paragraph frame that grows with its
+    /// text (Options > Text > Frames grow with their text) keeps the
+    /// overlay's background: the page is not drawn again for each line,
+    /// the frame's height and origin changing as it grows.
+    #[test]
+    fn typing_lines_in_a_growing_frame_keeps_the_overlay() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.settings.autocorrect.enabled = false;
+        app.settings.text_frames_grow = true;
+        let bg = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(5.0, 5.0, 180.0, 180.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("backdrop shape");
+        app.run(Command::SetFill {
+            shapes: vec![bg],
+            fill: Fill::Solid(Color::rgb8(220, 230, 240)),
+        });
+        let ctx = crate::theme::ui_context();
+        app.zoom_to_page();
+        overlay_frame(&ctx, &mut app);
+        app.start_text(
+            Point::new(30.0, 100.0),
+            Some(tracedraw_core::geometry::Size::new(60.0, 8.0)),
+        );
+        app.text_insert("First");
+        overlay_frame(&ctx, &mut app);
+        let id = app.text_edit.as_ref().expect("editing").shape;
+        let height = |app: &App| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { frame: Some(f), .. } => f.height,
+            _ => panic!("a frame"),
+        };
+        let renders = app.raster.borrow().render_count();
+        let bg_rev = app
+            .text_edit_overlay
+            .borrow()
+            .session
+            .as_ref()
+            .expect("overlay")
+            .bg_revision;
+        let h0 = height(&app);
+        for line in ["\nSecond", "\nThird", "\nFourth", "\nFifth"] {
+            app.text_insert(line);
+            overlay_frame(&ctx, &mut app);
+            let ov = app.text_edit_overlay.borrow();
+            let sess = ov.session.as_ref().expect("overlay kept");
+            assert_eq!(sess.bg_revision, bg_rev, "{line:?}");
+        }
+        assert!(height(&app) > h0 + 1.0, "the frame grew");
+        assert_eq!(app.raster.borrow().render_count(), renders, "no page drawn again");
+    }
+
     /// A window frame for the overlay tests.
     fn overlay_frame(ctx: &egui::Context, app: &mut App) {
         let input = egui::RawInput {

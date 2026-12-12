@@ -2847,6 +2847,30 @@ fn text_as_records(shape: &Shape, transform: Affine) -> bool {
         })
 }
 
+/// Whether a text can go out as text records under the clip frames
+/// around it (`clip`, their common area on the page): with none, or when
+/// its box lies wholly inside them, as a drawing whose page-sized clip
+/// holds every text, nothing of it is cut away. A text that would be cut
+/// goes in as the curves the clip leaves (#5930: every text inside a
+/// clip frame went in as curves).
+fn text_within(shape: &Shape, transform: Affine, clip: Option<&BezPath>) -> bool {
+    use tracedraw_core::geometry::Shape as _;
+    let Some(clip) = clip else {
+        return true;
+    };
+    let b = shape.local_bounds();
+    if !(b.width().is_finite() && b.height().is_finite()) {
+        return false;
+    }
+    let boxed = transform * b.to_path(0.01);
+    let area = boxed.area().abs();
+    if area.is_nan() || area <= 0.0 {
+        return false;
+    }
+    intersect_shapes(&boxed, clip, tracedraw_core::shaping::FillRule::EvenOdd)
+        .is_some_and(|cut| (cut.area().abs() - area).abs() <= 1e-6 * area)
+}
+
 /// The font a text names in the file: its own family when installed,
 /// else the installed one that draws it here, so that a program reading
 /// the file shows the text in the font the export showed rather than its
@@ -3459,7 +3483,9 @@ impl EmfWriter<'_> {
                 origin,
                 align,
                 ..
-            } if self.clip.is_none() && text_as_records(shape, transform) => {
+            } if text_within(shape, transform, self.clip.as_ref())
+                && text_as_records(shape, transform) =>
+            {
                 self.text(shape, transform, spans, *origin, *align)
             }
             ShapeKind::Bitmap { rect, png, .. } => {
@@ -3655,6 +3681,63 @@ mod export_tests {
         let mut ids2 = IdSource::default();
         let imp = parse(&bytes, &mut ids2).expect("re-read");
         assert!(!imp.shapes.is_empty());
+    }
+
+    /// #5930: a text wholly inside a clip frame (an SVG whose page-sized
+    /// clip path holds every text) goes in as text; one the frame cuts
+    /// goes in as the curves the frame leaves.
+    #[test]
+    fn a_text_inside_a_clip_frame_stays_text() {
+        let clipped = |frame: Rect| {
+            let mut doc = Document::new("t", Size::new(100.0, 50.0));
+            let mut ids = doc.ids().clone();
+            let mut t = Shape::new(
+                ids.shape(),
+                ShapeKind::Text {
+                    spans: vec![TextSpan::new("Hello", "Arial", 24.0)],
+                    origin: Point::new(10.0, 30.0),
+                    frame: None,
+                    align: TextAlign::Left,
+                    para: ParagraphStyle::default(),
+                    on_path: None,
+                },
+            );
+            t.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+            t.stroke = None;
+            let mut f = Shape::new(
+                ids.shape(),
+                ShapeKind::Path {
+                    path: tracedraw_core::geometry::rect_path(frame, 0.0),
+                    closed: true,
+                },
+            );
+            f.fill = Fill::None;
+            f.stroke = None;
+            let clip = Shape::new(
+                ids.shape(),
+                ShapeKind::ClipFrame {
+                    frame: Box::new(f),
+                    contents: vec![t],
+                },
+            );
+            doc.pages[0].layers[0].shapes.push(clip);
+            doc.set_ids(ids);
+            let mut ids2 = IdSource::default();
+            let emf = parse(&page_to_emf(&doc, 0), &mut ids2).expect("emf");
+            let wmf = parse(&page_to_wmf(&doc, 0), &mut ids2).expect("wmf");
+            [emf, wmf].map(|imp| {
+                fn has_text(s: &[Shape]) -> bool {
+                    s.iter().any(|s| match &s.kind {
+                        ShapeKind::Text { .. } => true,
+                        ShapeKind::Group { children } => has_text(children),
+                        _ => false,
+                    })
+                }
+                has_text(&imp.shapes)
+            })
+        };
+        assert_eq!(clipped(Rect::new(0.0, 0.0, 100.0, 50.0)), [true, true], "inside");
+        assert_eq!(clipped(Rect::new(0.0, 0.0, 20.0, 50.0)), [false, false], "cut");
     }
 
     /// Only text a font record can show goes in as text: a paragraph in
@@ -4807,7 +4890,7 @@ impl WmfWriter<'_> {
                 origin,
                 align,
                 ..
-            } if self.clip.is_none()
+            } if text_within(shape, transform, self.clip.as_ref())
                 && text_as_records(shape, transform)
                 && pick_wmf_charset(spans).is_some() =>
             {

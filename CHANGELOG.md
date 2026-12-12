@@ -6,8 +6,13 @@ full, row-by-row status.
 
 ## Unreleased
 
+- Speed: the lines of a text asked for while drawing (the background behind characters, the caret's line) come from the layout the caret and the outline already share, instead of breaking the text's lines again each time (#6065).
+- Speed: typing new lines in a paragraph frame that grows with its text (Options > Text > Frames grow with their text) stays an edit of that text alone while nothing in the drawing wraps text and no other text follows the frame, so the page behind it is not drawn again for every line (#6066).
 - .cdr save (version 16 and later): a gradient on a mirrored object keeps its direction in other programs that open the file; its angle was written as on the page, so a fill on an object flipped upside down ran the other way there (#6055).
 - Text: a double click on a text with the Pick tool goes into it with the caret where the click was, not at the end; while editing, a third click selects the paragraph and a fourth all the text, where they only put the caret down and the word the double click had selected went away (#5884).
+- Properties > Character: dragging in the text outline's colour picker adds only the colour let go to the document palette (it added one swatch for every shade passed over), and a background colour given to characters joins the document palette like the other colours applied (#6030).
+- 3-Point Curve: a third point placed nearer one end gives a round bow, the curve passing it at the share of the way set by the square roots of its distances to the ends (it bent sharply near that end); a centred third point gives the same curve as before (#6032).
+- EMF and WMF export: a text lying wholly inside a clip frame (such as an SVG whose page-sized clip path holds all its text) goes out as text instead of curves; a text the frame cuts still goes out as the curves the frame leaves (#5930).
 - .cdr save (version 16 and later): an object's uniform transparency stays transparent in other programs that open the file; its record named the object's own fill, so they showed the object opaque (#6053).
 - Page curl effect: only the picture's own pixels curl; on a picture turned or cut out inside its box, or an image layer smaller than the image, the curl was painted opaque over the clear corner as well (#5980).
 - Calligraphic outlines (a nib stretched or turned) follow a small curve closely: round a circle 10 mm across they showed as a polygon of about two dozen sides when zoomed in (#6057).

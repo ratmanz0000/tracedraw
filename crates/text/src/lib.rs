@@ -113,7 +113,9 @@ pub fn install() {
         fonts().resolve_glyph_indices(req)
     });
     tracedraw_core::document::text_outline::set_lines(|req| {
-        let layout = fonts().layout(req);
+        // The layout the caret and the outline share (#4172), not one
+        // made anew for every line asked for (#6065).
+        let layout = fonts().layout_shared(req);
         // Lines past what fits the frame flow on (to a linked frame);
         // only those inside it are reported.
         layout
@@ -9241,6 +9243,39 @@ mod tests {
             ..req
         });
         assert!(!Arc::ptr_eq(&a, &c), "a letter more: laid out anew");
+    }
+
+    /// The lines the core asks for (character backgrounds, the caret's
+    /// line) come from the shared layout, not a new one each time
+    /// (#6065), and are its lines.
+    #[test]
+    fn the_lines_asked_for_come_from_the_shared_layout() {
+        install();
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("lines from the shared layout 6065")];
+        let req = TextRequest {
+            spans: &spans,
+            frame: Some(tracedraw_core::geometry::Size::new(30.0, 40.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        assert!(!f.is_laid(&req));
+        let lines = tracedraw_core::document::text_outline::lines(&req).expect("lines");
+        assert!(f.is_laid(&req), "the lines' layout is kept");
+        let shared = f.layout_shared(&req);
+        let want: Vec<_> = shared
+            .lines
+            .iter()
+            .filter(|l| l.start_char < shared.fitted_chars || shared.fitted_chars == 0)
+            .collect();
+        assert_eq!(lines.len(), want.len());
+        for (got, want) in lines.iter().zip(want) {
+            assert_eq!((got.start_char, got.end_char), (want.start_char, want.end_char));
+            assert_eq!(got.baseline, want.baseline);
+            assert_eq!(got.edges, want.edges);
+        }
     }
 
     #[test]

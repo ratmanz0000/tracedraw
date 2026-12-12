@@ -150,66 +150,27 @@ fn isolated_text_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
     else {
         return None;
     };
-    if op1 != op2 || p1.baseline_grid_mm != p2.baseline_grid_mm || p1.flow != p2.flow {
-        return None;
-    }
-    if o1 == o2 && f1 == f2 {
-        return Some(*shape);
-    }
-    // Auto-sizing keeps the top edge and width. Preserve the single-shape
-    // revision only when the changed bottom cannot affect document text flow.
-    let (Some(old), Some(new)) = (f1, f2) else {
-        return None;
-    };
-    let top = o1.y + old.height;
-    (op1.is_none()
-        && p1.inside.is_none()
-        && p2.inside.is_none()
-        && p1.baseline_grid_mm == 0.0
-        && p1.flow.is_empty()
-        && o1.x == o2.x
-        && old.width.is_finite()
-        && old.width > 0.0
-        && old.width == new.width
-        && old.height.is_finite()
-        && new.height.is_finite()
-        && old.height > 0.0
-        && new.height > 0.0
-        && (top - (o2.y + new.height)).abs() < 1e-9
-        && doc.top_level_of(*shape) == Some(*shape)
-        && !doc
-            .all_layers()
-            .flat_map(|layer| &layer.shapes)
-            .any(|other| frame_resize_depends_on(other, *shape, s.uid)))
-    .then_some(*shape)
-}
-
-/// A wrap obstacle can enter the enlarged frame. Other text may also use
-/// the edited outline as its container or as the source of its baseline.
-fn frame_resize_depends_on(
-    other: &crate::Shape,
-    id: ShapeId,
-    uid: Option<crate::document::Uid>,
-) -> bool {
-    use crate::document::ShapeKind;
-    other.wrap_text
-        || match &other.kind {
-            ShapeKind::Text { para, on_path, .. } => {
-                para.inside == Some(id)
-                    || on_path
-                        .as_ref()
-                        .and_then(|path| path.source)
-                        .is_some_and(|source| source.shape == id || Some(source.uid) == uid)
-            }
-            ShapeKind::Group { children } => children
-                .iter()
-                .any(|s| frame_resize_depends_on(s, id, uid)),
-            ShapeKind::ClipFrame { frame, contents } => {
-                frame_resize_depends_on(frame, id, uid)
-                    || contents.iter().any(|s| frame_resize_depends_on(s, id, uid))
-            }
-            _ => false,
+    // The frame grown or shrunk to its text, its width and top edge kept
+    // (Options > Text > Frames grow with their text): its own lines are
+    // all that change while nothing wraps around it and no other text
+    // follows it (#6066: every new line made a full step).
+    let grown_alone = || match (f1, f2) {
+        (Some(a), Some(b)) => {
+            let top = o1.y + a.height;
+            a.width == b.width
+                && o1.x == o2.x
+                && (o2.y + b.height - top).abs() <= 1e-9 * top.abs().max(1.0)
+                && p1.inside.is_none()
+                && p2.inside.is_none()
+                && doc.frame_stands_alone(*shape)
         }
+        _ => false,
+    };
+    (((o1 == o2 && f1 == f2) || grown_alone())
+        && op1 == op2
+        && p1.baseline_grid_mm == p2.baseline_grid_mm
+        && p1.flow == p2.flow)
+        .then_some(*shape)
 }
 
 /// When `cmd` only replaces the outline of an existing curve with another
@@ -2175,6 +2136,88 @@ mod tests {
         add(&mut e);
         e.keep_preview();
         assert!(e.redo_label().is_none());
+    }
+
+    /// #6066: a paragraph frame that grows with its text (width and top
+    /// edge kept) stays an edit of that text alone, so the editing
+    /// overlay keeps its background; with an object wrapping text in the
+    /// drawing the flow is worked out again, the frame now reaching it.
+    #[test]
+    fn a_frame_growing_with_its_text_stays_a_lone_text_edit() {
+        use crate::document::{ParagraphStyle, TextAlign, TextSpan};
+        use crate::geometry::{rect_path, Point, Size};
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let text_id = e.new_shape_id();
+        // Top edge at y = 200 (y up): each line takes 5 mm more.
+        let kind = |lines: usize| {
+            let h = 5.0 * lines as f64;
+            ShapeKind::Text {
+                spans: vec![TextSpan::new(&"line\n".repeat(lines), "Sans", 12.0)],
+                origin: Point::new(10.0, 200.0 - h),
+                frame: Some(Size::new(60.0, h)),
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            }
+        };
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(text_id, kind(1)),
+        })
+        .unwrap();
+        let start_rev = e.revision();
+        e.run_with_label(
+            &Command::SetShapeKind {
+                shape: text_id,
+                kind: kind(2),
+            },
+            "Edit Text",
+        )
+        .unwrap();
+        crate::text_flow::refreshes_for_test(true);
+        for n in 3..8 {
+            e.amend(&Command::SetShapeKind {
+                shape: text_id,
+                kind: kind(n),
+            })
+            .unwrap();
+            assert!(e.unchanged_except(text_id, start_rev), "line {n}");
+        }
+        assert_eq!(crate::text_flow::refreshes_for_test(true), 0);
+        // A width change is no growth with the text.
+        let mut wider = kind(8);
+        if let ShapeKind::Text { frame, .. } = &mut wider {
+            *frame = Some(Size::new(70.0, 40.0));
+        }
+        let cmd = Command::SetShapeKind {
+            shape: text_id,
+            kind: wider,
+        };
+        assert!(isolated_text_shape(e.document(), &cmd).is_none());
+        // Something wrapping text in the drawing: the frame may reach it.
+        let wrap_id = e.new_shape_id();
+        let mut block = Shape::new(
+            wrap_id,
+            ShapeKind::Path {
+                path: rect_path(Rect::new(0.0, 100.0, 100.0, 120.0), 0.0),
+                closed: true,
+            },
+        );
+        block.wrap_text = true;
+        e.run(&Command::AddShape {
+            layer,
+            shape: block,
+        })
+        .unwrap();
+        let cmd = Command::SetShapeKind {
+            shape: text_id,
+            kind: kind(8),
+        };
+        assert!(isolated_text_shape(e.document(), &cmd).is_none());
+        let rev = e.revision();
+        e.run(&cmd).unwrap();
+        assert!(!e.unchanged_except(text_id, rev));
     }
 
     #[test]
