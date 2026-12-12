@@ -4072,6 +4072,9 @@ fn draw_symbol_in_place_box(app: &App, painter: &Painter) {
 /// Positions in an immutable document revision, not copies of the shapes.
 #[derive(Default)]
 pub(crate) struct CanvasMarkers {
+    edited: Option<(tracedraw_core::ShapeId, usize, usize)>,
+    #[cfg(test)]
+    rebuilds: usize,
     key: Option<(u64, u64, tracedraw_core::PageId)>,
     text: Vec<(usize, usize)>,
     clips: Vec<(usize, usize)>,
@@ -4085,6 +4088,29 @@ impl App {
         let key = (self.engine.instance(), self.engine.revision(), self.page);
         let mut index = self.canvas_markers.borrow_mut();
         if index.key != Some(key) {
+            // Only the edited frame may have changed. Verify its membership
+            // and slot before retaining both lists of layer positions.
+            if let (Some((instance, rev, old_page)), Some((id, layer, slot))) =
+                (index.key, index.edited)
+            {
+                if instance == key.0
+                    && old_page == self.page
+                    && self.text_edit.as_ref().is_some_and(|te| te.shape == id)
+                    && self.engine.unchanged_except(id, rev)
+                    && page.layers.get(layer).filter(|l| l.visible)
+                        .and_then(|l| l.shapes.get(slot))
+                        .is_some_and(|s| s.id == id && s.visible && matches!(
+                            s.kind, ShapeKind::Text { frame: Some(_), on_path: None, .. }
+                        ))
+                {
+                    index.key = Some(key);
+                }
+            }
+        }
+        if index.key != Some(key) {
+            #[cfg(test)]
+            { index.rebuilds += 1; }
+            index.edited = None;
             index.key = Some(key);
             index.text.clear();
             index.clips.clear();
@@ -4093,6 +4119,9 @@ impl App {
                     match &s.kind {
                         ShapeKind::Text { frame: Some(_), on_path: None, .. } => {
                             index.text.push((layer, i));
+                            if self.text_edit.as_ref().is_some_and(|te| te.shape == s.id) {
+                                index.edited = Some((s.id, layer, i));
+                            }
                         }
                         ShapeKind::ClipFrame { contents, .. } if contents.is_empty() => {
                             index.clips.push((layer, i));
@@ -6450,6 +6479,23 @@ mod node_look_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typing_keeps_marker_slots() {
+        let mut app = crate::app::App::headless();
+        tracedraw_text::install();
+        app.settings.text_frames_grow = false;
+        app.start_text(tracedraw_core::Point::new(10.0, 20.0),
+            Some(tracedraw_core::Size::new(40.0, 25.0)));
+        app.text_insert("a");
+        app.for_canvas_marker(true, |_| {});
+        let builds = app.canvas_markers.borrow().rebuilds;
+        app.text_insert("b");
+        let mut count = 0;
+        app.for_canvas_marker(true, |_| count += 1);
+        assert_eq!(count, 1);
+        assert_eq!(app.canvas_markers.borrow().rebuilds, builds);
+    }
+
     use super::guide_pixel_grid;
 
     /// #5914: the plain dots grid keeps its mesh for frames that draw the

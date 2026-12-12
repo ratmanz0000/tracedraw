@@ -2059,6 +2059,24 @@ pub fn alt_code_char(code: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlay_rows_cover_insertions_and_erasures() {
+        use egui::{Color32, ColorImage};
+        let mut old = ColorImage::new([2, 5], vec![Color32::TRANSPARENT; 10]);
+        old.pixels[2] = Color32::BLACK;
+        let mut new = old.clone();
+        new.pixels[2] = Color32::TRANSPARENT;
+        new.pixels[7] = Color32::RED;
+        let rows = super::changed_rows(&old, &new).unwrap();
+        assert_eq!(rows, 1..4);
+        let range = rows.start * 2..rows.end * 2;
+        old.pixels[range.clone()].copy_from_slice(&new.pixels[range]);
+        assert_eq!(old.pixels, new.pixels);
+        assert_eq!(super::changed_rows(&old, &new), None);
+        new.size = [5, 2];
+        assert_eq!(super::changed_rows(&old, &new), Some(0..2));
+    }
+
     use super::*;
 
     /// #5203: Ctrl+6 and Ctrl+4 step the selected text through the font
@@ -4068,7 +4086,27 @@ struct OverlayKey {
     interim: bool,
 }
 
+// The texture and this snapshot share the initial upload. Keep only one
+// previous image, bounded to 16 MiB. Larger overlays use full updates.
+type OverlayImage = std::sync::Arc<egui::ColorImage>;
+
+fn overlay_snapshot(image: &OverlayImage) -> Option<OverlayImage> {
+    (image.pixels.len() <= 4 * 1024 * 1024).then(|| image.clone())
+}
+
+fn changed_rows(old: &egui::ColorImage, new: &egui::ColorImage) -> Option<std::ops::Range<usize>> {
+    let [width, height] = new.size;
+    if old.size != new.size || width == 0 {
+        return Some(0..height);
+    }
+    let rows = old.pixels.chunks_exact(width).zip(new.pixels.chunks_exact(width));
+    let first = rows.clone().position(|(a, b)| a != b)?;
+    let last = rows.rev().position(|(a, b)| a != b)?;
+    Some(first..height - last)
+}
+
 struct CachedOverlay {
+    image: Option<OverlayImage>,
     key: OverlayKey,
     texture: egui::TextureHandle,
     page_rect: Rect,
@@ -4548,7 +4586,13 @@ impl App {
             paper: false,
             smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
         };
-        let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
+        // A single focused shape needs neither page reach nor band bounds.
+        let pixmap = if interim {
+            tracedraw_render::render_page(self.doc(), self.page, &opts)
+        } else {
+            tracedraw_render::render_page_on_one_thread(self.doc(), self.page, &opts)
+        };
+        let Some(pixmap) = pixmap else {
             return;
         };
         let (pw, ph) = (pixmap.width() as usize, pixmap.height() as usize);
@@ -4559,18 +4603,30 @@ impl App {
                 egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha())
             })
             .collect();
-        let image = egui::ColorImage {
+        let image = std::sync::Arc::new(egui::ColorImage {
             size: [pw, ph],
             source_size: egui::vec2(pw as f32, ph as f32),
             pixels,
-        };
+        });
         #[cfg(test)]
         {
             ov.overlay_renders += 1;
         }
         match &mut ov.cached {
             Some(c) => {
-                c.texture.set(image, egui::TextureOptions::LINEAR);
+                let rows = match &c.image {
+                    Some(old) => changed_rows(old, &image),
+                    None => Some(0..ph),
+                };
+                if let Some(rows) = rows {
+                    if rows.len() == ph {
+                        c.texture.set(image.clone(), egui::TextureOptions::LINEAR);
+                    } else if let Some(pixels) = image.pixels.get(rows.start * pw..rows.end * pw) {
+                        let patch = egui::ColorImage::new([pw, rows.len()], pixels.to_vec());
+                        c.texture.set_partial([0, rows.start], patch, egui::TextureOptions::LINEAR);
+                    }
+                }
+                c.image = overlay_snapshot(&image);
                 c.key = okey;
                 c.page_rect = sub_page_rect;
                 c.bg_revision = bg_revision;
@@ -4579,8 +4635,9 @@ impl App {
                 let texture =
                     painter
                         .ctx()
-                        .load_texture("edited-text", image, egui::TextureOptions::LINEAR);
+                        .load_texture("edited-text", image.clone(), egui::TextureOptions::LINEAR);
                 ov.cached = Some(CachedOverlay {
+                    image: overlay_snapshot(&image),
                     key: okey,
                     texture,
                     page_rect: sub_page_rect,

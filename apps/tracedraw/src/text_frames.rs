@@ -44,6 +44,13 @@ pub fn grown_frame(
     if !(frame.width > 0.0 && frame.height.is_finite()) || para.vertical {
         return None;
     }
+    // On a fitted single column, the top-aligned lines already give
+    // the height. Keep this layout for the caret and overlay.
+    let simple = para.columns <= 1 && para.column_widths.is_empty()
+        && !para.fit_to_frame && !para.type_block && para.inside.is_none()
+        && para.flow.is_empty() && para.baseline_grid_mm == 0.0
+        && para.vertical_align == tracedraw_core::document::VerticalAlign::Top
+        && frame.height > 0.0;
     let tall = Size::new(frame.width, frame.height.max(1.0) * 4.0 + 10_000.0);
     // Laid from the top, wherever the text sits in its frame.
     let para = tracedraw_core::ParagraphStyle {
@@ -57,7 +64,19 @@ pub fn grown_frame(
         para: &para,
         on_path: None,
     };
-    let layout = tracedraw_text::fonts().layout(&req);
+    let fonts = tracedraw_text::fonts();
+    let fitted = simple.then(|| fonts.layout_shared(&TextRequest {
+        frame: Some(frame),
+        ..req
+    }));
+    let measured;
+    let layout = match fitted.as_deref() {
+        Some(l) if !l.overflow => l,
+        _ => {
+            measured = fonts.layout(&req);
+            &measured
+        }
+    };
     if layout.vertical {
         return None;
     }
@@ -834,6 +853,16 @@ mod tests {
         app.finish_text();
         app.select(vec![id]);
         id
+    }
+
+    #[test]
+    fn fitted_measurement_matches_a_tall_frame() {
+        tracedraw_text::install();
+        let spans = [tracedraw_core::TextSpan::new("first\nsecond", "Arial", 12.0)];
+        let measure = |height| super::grown_frame(
+            &spans, Point::new(0.0, 100.0 - height), Size::new(80.0, height),
+            tracedraw_core::TextAlign::Left, &Default::default());
+        assert_eq!(measure(50.0), measure(0.1));
     }
 
     /// Options > Text > Frames grow with their text (#5339): typing into

@@ -1992,6 +1992,8 @@ fn render_page_whole_layers(
     let rest_hidden = rest_hidden(opts);
     let resolved;
     let layers = match layers {
+        // The focus pass below finds its shapes directly in the document.
+        _ if rest_hidden => &[][..],
         Some(l) => l,
         None => {
             #[cfg(test)]
@@ -17562,7 +17564,9 @@ mod culling_tests {
         assert!(!rest_hidden(&opts(0.2)));
         assert!(!rest_hidden(&RenderOptions::default()));
         let alpha = |pm: &Pixmap, x: u32| pm.pixel(x, 50).unwrap().alpha();
+        PAINT_RESOLVES.with(|n| n.set(0));
         let hidden = render_page(&doc, page, &opts(0.0)).unwrap();
+        assert_eq!(PAINT_RESOLVES.with(|n| n.get()), 0);
         assert_eq!(
             alpha(&hidden, 20),
             0,
