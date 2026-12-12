@@ -6,12 +6,15 @@
 //! edges along x; top edges, centres, gaps and bottom edges along y) and
 //! where they spread the objects (between the outermost, across the page,
 //! or a set spacing apart, whose box and slider spread the selection
-//! again live while they change, see `spacing_row`).
+//! again live while they change, see `spacing_row`). Space by rows and
+//! columns: one button and the gaps between columns and between rows,
+//! which put the selection's rows and columns that far apart, edge to
+//! edge, lined up across (#5180, see `rows_columns_row`).
 //! See `docs/behavior/align-distribute.md`.
 
 use crate::app::App;
 use crate::i18n::tr;
-use crate::ops::{Align, Distribute, DistributeTo};
+use crate::ops::{Align, ButtSide, Distribute, DistributeTo};
 use crate::ops2::AlignTo;
 use crate::theme::Tokens;
 use crate::ui::tips::RichTip;
@@ -29,6 +32,8 @@ enum Icon {
     To(AlignTo),
     Extent(DistributeTo),
     Outline,
+    RowsColumns,
+    Butt(ButtSide),
 }
 
 /// Draws on a 16 x 16 grid in `r`, with x and y swapped when `swap` (the
@@ -267,12 +272,91 @@ fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
                 }
             }
         }
+        Icon::RowsColumns => {
+            // Four blocks in two rows and two columns, the gaps between
+            // them marked across and down.
+            let pen = pen(false);
+            pen.block(1.0, 1.0, 6.0, 6.0);
+            pen.block(10.0, 1.0, 15.0, 6.0);
+            pen.block(1.0, 10.0, 6.0, 15.0);
+            pen.block(10.0, 10.0, 15.0, 15.0);
+            pen.line(6.0, 8.0, 10.0, 8.0, 0.9);
+            pen.line(8.0, 6.0, 8.0, 10.0, 0.9);
+        }
+        Icon::Butt(side) => butt_picture(p, r, side, color),
         Icon::Outline => {
             let pen = pen(false);
             pen.dotted(1.0, 1.0, 15.0, 15.0);
             pen.block(4.0, 4.0, 12.0, 12.0);
             pen.frame(4.0, 4.0, 12.0, 12.0, 2.2);
         }
+    }
+}
+
+/// Butt Shapes pictures (#5512): the key object's frame in the middle and
+/// an arrow from it towards `side`, a block set against that side.
+fn butt_picture(p: &Painter, r: Rect, side: ButtSide, color: Color32) {
+    // Drawn for Right on a 16 x 16 grid, then turned to `side`.
+    let turn = |x: f32, y: f32| -> Pos2 {
+        let (dx, dy) = (x - 8.0, y - 8.0);
+        let (x, y) = match side {
+            ButtSide::Right => (dx, dy),
+            ButtSide::Left => (-dx, dy),
+            ButtSide::Above => (dy, -dx),
+            ButtSide::Below => (dy, dx),
+        };
+        r.min + Vec2::new(x + 8.0, y + 8.0) * (r.width() / 16.0)
+    };
+    let enabled = color == Tokens::icon();
+    let (fill, edge) = if enabled {
+        (BOX, BOX_EDGE)
+    } else {
+        (Tokens::icon_off(), Tokens::icon_off())
+    };
+    let quad = |pts: [(f32, f32); 4]| pts.map(|(x, y)| turn(x, y)).to_vec();
+    // The key object.
+    p.add(egui::Shape::closed_line(
+        quad([(1.0, 2.0), (8.0, 2.0), (8.0, 14.0), (1.0, 14.0)]),
+        Stroke::new(1.0, color),
+    ));
+    // The block against its side, top edges level.
+    p.add(egui::Shape::convex_polygon(
+        quad([(8.0, 2.0), (14.0, 2.0), (14.0, 9.0), (8.0, 9.0)]),
+        fill,
+        Stroke::new(0.8, edge),
+    ));
+    // The arrow inside the key object pointing at the side.
+    p.line_segment([turn(2.5, 11.0), turn(6.5, 11.0)], Stroke::new(1.2, color));
+    p.add(egui::Shape::convex_polygon(
+        vec![turn(7.5, 11.0), turn(5.5, 9.5), turn(5.5, 12.5)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Butt Shapes (#5512, an option): four arrows that set the other selected
+/// objects against a side of the key (last-selected) object.
+fn butt_row(app: &mut App, ui: &mut Ui) {
+    ui.add_space(4.0);
+    ui.separator();
+    ui.label(egui::RichText::new(tr("docker.butt_shapes")).font(crate::theme::bold(13.0)));
+    ui.add_space(2.0);
+    let can = app.selection.len() >= 2;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (side, key) in [
+            (ButtSide::Left, "docker.butt_left"),
+            (ButtSide::Above, "docker.butt_above"),
+            (ButtSide::Below, "docker.butt_below"),
+            (ButtSide::Right, "docker.butt_right"),
+        ] {
+            if button(ui, Icon::Butt(side), &tr(key), can, false).clicked() {
+                app.butt_shapes(side);
+            }
+        }
+    });
+    if !can {
+        dim(ui, tr("docker.butt_hint"));
     }
 }
 
@@ -494,6 +578,93 @@ fn spacing_row(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Space by rows and columns (#5180): the button, then the gap between
+/// columns and the gap between rows (in the ruler unit through the
+/// drawing scale, kept as mm). The button needs two or more objects.
+fn rows_columns_row(app: &mut App, ui: &mut Ui) {
+    let units = app.units;
+    let unit_mm = units.world_mm();
+    let unit_mm = if unit_mm.is_finite() && unit_mm > 0.0 {
+        unit_mm
+    } else {
+        1.0
+    };
+    let can = app.selection.len() >= 2;
+    ui.label(tr("docker.rows_columns"));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if button(
+            ui,
+            Icon::RowsColumns,
+            &crate::ui::tips::pair("docker.rows_columns_button", "docker.rows_columns_tip"),
+            can,
+            false,
+        )
+        .clicked()
+        {
+            keep_gap(app);
+            let [gx, gy] = app.rows_columns_gap;
+            app.space_rows_and_columns(gx, gy);
+        }
+        for (i, (label, tip)) in [
+            ("docker.rows_columns_gap_x", "docker.rows_columns_gap_x_tip"),
+            ("docker.rows_columns_gap_y", "docker.rows_columns_gap_y_tip"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.label(tr(label));
+            let mut v = app.rows_columns_gap[i] / unit_mm;
+            let resp = ui
+                .add(
+                    crate::ui::field::NumField::new(&mut v)
+                        .speed(0.1)
+                        .max_decimals(4)
+                        .suffix(format!(" {}", units.short())),
+                )
+                .rich_tip(crate::ui::tips::pair(label, tip));
+            if resp.changed() && v.is_finite() {
+                app.rows_columns_gap[i] = v * unit_mm;
+                // Live preview: the objects follow the gap typed (#5437).
+                if app.settings.rows_columns_live && can {
+                    app.preview_rows_and_columns();
+                }
+            }
+        }
+    });
+    // Live preview with Apply, OK and Cancel (#5437): Apply shows the
+    // spacing and keeps the controls, OK keeps it as one Undo step,
+    // Cancel puts the objects back, Apply included.
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut app.settings.rows_columns_live, tr("docker.rows_columns_live"))
+            .rich_tip(crate::ui::tips::pair("docker.rows_columns_live", "docker.rows_columns_live_tip"));
+        if app.settings.rows_columns_live {
+            if ui
+                .add_enabled(can, crate::ui::btn_icons::Ib::new("docker.apply"))
+                .rich_tip(crate::ui::tips::pair("docker.apply", "docker.rows_columns_apply_tip"))
+                .clicked()
+            {
+                app.preview_rows_and_columns();
+            }
+            let previewing = app.rows_columns_preview.is_some();
+            if ui
+                .add_enabled(can || previewing, crate::ui::btn_icons::Ib::new("docker.rows_columns_ok"))
+                .rich_tip(crate::ui::tips::pair("docker.rows_columns_ok", "docker.rows_columns_ok_tip"))
+                .clicked()
+            {
+                app.keep_rows_and_columns();
+            }
+            if ui
+                .add_enabled(previewing, crate::ui::btn_icons::Ib::new("docker.rows_columns_cancel"))
+                .rich_tip(crate::ui::tips::pair("docker.rows_columns_cancel", "docker.rows_columns_cancel_tip"))
+                .clicked()
+            {
+                app.cancel_rows_and_columns();
+            }
+        }
+    });
+}
+
 /// Draw the docker.
 pub fn align_distribute(app: &mut App, ui: &mut Ui) {
     let has = !app.selection.is_empty();
@@ -636,6 +807,11 @@ pub fn align_distribute(app: &mut App, ui: &mut Ui) {
             }),
         );
     }
+    ui.add_space(4.0);
+    rows_columns_row(app, ui);
+    if app.settings.butt_shapes {
+        butt_row(app, ui);
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +834,37 @@ mod tests {
 
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn butt_shapes_set_the_others_against_a_side_of_the_last_selected() {
+        let mut app = App::headless();
+        let a = rect(&mut app, 100.0, 10.0, 120.0, 30.0);
+        let b = rect(&mut app, 130.0, 15.0, 140.0, 25.0);
+        let key = rect(&mut app, 10.0, 50.0, 50.0, 90.0);
+        app.select(vec![a, b, key]);
+        // To the right: the block's left edge on the key's right edge,
+        // the tops level; the two keep their places among themselves.
+        app.butt_shapes(ButtSide::Right);
+        assert!(near(bounds(&app, a).x0, 50.0) && near(bounds(&app, a).y1, 90.0));
+        assert!(near(bounds(&app, b).x0, 80.0) && near(bounds(&app, b).y1, 85.0));
+        assert!(near(bounds(&app, key).x0, 10.0), "the key object stays");
+        // One undo step.
+        app.undo();
+        assert!(near(bounds(&app, a).x0, 100.0) && near(bounds(&app, b).x0, 130.0));
+        // To the left, above and below.
+        app.butt_shapes(ButtSide::Left);
+        assert!(near(bounds(&app, b).x1, 10.0) && near(bounds(&app, a).y1, 90.0));
+        app.butt_shapes(ButtSide::Above);
+        assert!(near(bounds(&app, a).y0, 90.0) && near(bounds(&app, a).x0, 10.0));
+        app.butt_shapes(ButtSide::Below);
+        assert!(near(bounds(&app, a).y1, 50.0));
+        assert!(near(bounds(&app, a).x0, 10.0));
+        // One object: nothing moves.
+        app.select(vec![a]);
+        let before = bounds(&app, a);
+        app.butt_shapes(ButtSide::Right);
+        assert!(near(bounds(&app, a).x0, before.x0));
     }
 
     #[test]
@@ -873,6 +1080,36 @@ mod tests {
         assert!(near(bounds(&app, c).x0, 30.0));
     }
 
+    /// #5033: Alt+click marks a key object among the selected ones; it
+    /// stays put when they are spread a set distance apart (the others
+    /// line up either side of it) and when they are aligned to the
+    /// active object.
+    #[test]
+    fn a_key_object_stays_put() {
+        let mut app = App::headless();
+        let a = rect(&mut app, 0.0, 0.0, 10.0, 10.0);
+        let b = rect(&mut app, 30.0, 0.0, 50.0, 10.0);
+        let c = rect(&mut app, 90.0, 0.0, 100.0, 10.0);
+        app.select(vec![a, b, c]);
+        assert!(app.toggle_key_object(b));
+        assert_eq!(app.key_object_in_selection(), Some(b));
+        app.distribute_gap = 5.0;
+        app.distribute_with(Distribute::SpacingH, DistributeTo::Spacing);
+        assert!(near(bounds(&app, b).x0, 30.0), "the key stays");
+        assert!(near(bounds(&app, a).x1, 25.0));
+        assert!(near(bounds(&app, c).x0, 55.0));
+        // Aligned to the active object: the key, not the last selected.
+        app.align_with(Align::Top, crate::ops2::AlignTo::ActiveObject);
+        assert!(near(bounds(&app, c).y1, bounds(&app, b).y1));
+        // A second Alt+click clears it; a selection without it has none.
+        assert!(app.toggle_key_object(b));
+        assert_eq!(app.key_object_in_selection(), None);
+        assert!(app.toggle_key_object(a));
+        app.select(vec![b, c]);
+        assert_eq!(app.key_object_in_selection(), None);
+        assert!(!app.toggle_key_object(a), "not selected");
+    }
+
     /// Live test: the set spacing had no live adjustment. The wheel over
     /// its box and the slider under it spread the selection again at
     /// each new value, as a preview: the whole adjustment is one undo
@@ -1019,6 +1256,8 @@ mod tests {
     fn the_docker_draws_with_and_without_a_selection() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        // Butt Shapes shows too when its option is on (#5512).
+        app.settings.butt_shapes = true;
         for select in [false, true] {
             if select {
                 let a = rect(&mut app, 0.0, 0.0, 10.0, 10.0);
@@ -1035,5 +1274,76 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| align_distribute(&mut app, ui));
             out.textures_delta.clear();
         }
+    }
+
+    /// Space by rows and columns (#5180): a print layout a little out of
+    /// line, with an empty place in its second row, keeps its rows and
+    /// columns, gets the set gaps edge to edge and lines up across; the
+    /// top left corner stays and the whole change is one undo step.
+    #[test]
+    fn space_by_rows_and_columns_keeps_the_grid() {
+        let mut app = App::headless();
+        let a = rect(&mut app, 0.0, 80.0, 20.0, 100.0);
+        let b = rect(&mut app, 27.0, 78.0, 47.0, 98.0);
+        let c = rect(&mut app, 60.0, 81.0, 80.0, 101.0);
+        let d = rect(&mut app, 2.0, 42.0, 22.0, 62.0);
+        let f = rect(&mut app, 58.0, 40.0, 78.0, 60.0);
+        app.select(vec![a, b, c, d, f]);
+        let steps = |app: &App| app.engine.history_labels().0.len();
+        let before = steps(&app);
+        app.space_rows_and_columns(5.0, 4.0);
+        assert_eq!(steps(&app), before + 1, "one undo step");
+        // Columns at x 0, 25 and 50, rows from the top (101) down.
+        for (id, x0, y1) in [
+            (a, 0.0, 101.0),
+            (b, 25.0, 101.0),
+            (c, 50.0, 101.0),
+            (d, 0.0, 77.0),
+            (f, 50.0, 77.0),
+        ] {
+            let r = bounds(&app, id);
+            assert!(near(r.x0, x0) && near(r.y1, y1), "{id:?} {r:?}");
+        }
+        // Edge to edge: 5 between columns, 4 between rows.
+        assert!(near(bounds(&app, b).x0 - bounds(&app, a).x1, 5.0));
+        assert!(near(bounds(&app, a).y0 - bounds(&app, d).y1, 4.0));
+        // Fewer than two objects: nothing moves.
+        app.select(vec![a]);
+        let r = bounds(&app, a);
+        app.space_rows_and_columns(50.0, 50.0);
+        assert_eq!(bounds(&app, a), r);
+    }
+
+    /// Rows and columns of different sizes: each column as wide as its
+    /// widest object, each row as tall as its tallest, every object at
+    /// its cell's centre.
+    #[test]
+    fn rows_and_columns_of_different_sizes_centre_in_their_cells() {
+        use tracedraw_core::Rect as R;
+        let boxes = [
+            R::new(0.0, 90.0, 30.0, 100.0),
+            R::new(40.0, 94.0, 50.0, 100.0),
+            R::new(5.0, 60.0, 25.0, 80.0),
+            R::new(41.0, 70.0, 49.0, 78.0),
+        ];
+        let moves = crate::ops::rows_columns_plan(&boxes, 2.0, 3.0);
+        let placed: Vec<R> = boxes
+            .iter()
+            .zip(&moves)
+            .map(|(b, m)| *b + *m)
+            .collect();
+        // Column 0 is 30 wide, so column 1 (10 wide) is centred at 37.
+        assert!(near(placed[1].center().x, 37.0), "{:?}", placed[1]);
+        assert!(near(placed[2].center().x, 15.0), "{:?}", placed[2]);
+        // Row 0 is 10 tall (90 to 100), row 1 is 20 tall from 87 down.
+        assert!(near(placed[1].center().y, 95.0), "{:?}", placed[1]);
+        assert!(near(placed[2].center().y, 77.0), "{:?}", placed[2]);
+        assert!(near(placed[3].center().y, 77.0), "{:?}", placed[3]);
+        // Nonsense gaps count as none; one box or none moves nothing.
+        let none = crate::ops::rows_columns_plan(&boxes, f64::NAN, f64::INFINITY);
+        assert_eq!(none.len(), 4);
+        assert!(crate::ops::rows_columns_plan(&boxes[..1], 1.0, 1.0)
+            .iter()
+            .all(|m| m.hypot() == 0.0));
     }
 }

@@ -385,29 +385,45 @@ impl Pixels {
 /// markers); `a` and `b` share x or y.
 fn dashed(painter: &Painter, a: Pos2, b: Pos2, color: Color32) {
     let mut pixels = Pixels::default();
-    let (x0, y0) = (a.x.floor(), a.y.floor());
-    if (a.x - b.x).abs() < 0.5 {
-        let mut y = a.y.min(b.y).floor();
-        let end = a.y.max(b.y);
-        while y < end {
-            pixels.rect(
-                Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x0 + 1.0, (y + 3.0).min(end))),
-                color,
-            );
-            y += 6.0;
-        }
-    } else {
-        let mut x = a.x.min(b.x).floor();
-        let end = a.x.max(b.x);
-        while x < end {
-            pixels.rect(
-                Rect::from_min_max(Pos2::new(x, y0), Pos2::new((x + 3.0).min(end), y0 + 1.0)),
-                color,
-            );
-            x += 6.0;
-        }
+    for r in dash_rects(a, b, painter.pixels_per_point()) {
+        pixels.rect(r, color);
     }
     pixels.paint(painter);
+}
+
+/// The dashes of [`dashed`] at `ppp` screen pixels a point: one screen
+/// pixel wide and on whole screen pixels, so the line is as thin
+/// wherever it is when the screen is scaled (125 %, 150 %), where a
+/// point wide dash covered one pixel here and two there (#5416).
+fn dash_rects(a: Pos2, b: Pos2, ppp: f32) -> Vec<Rect> {
+    let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let snap = |v: f32| (v * ppp).floor() / ppp;
+    let one = 1.0 / ppp;
+    let dash = (3.0 * ppp).round().max(1.0) / ppp;
+    let (x0, y0) = (snap(a.x), snap(a.y));
+    let mut out = Vec::new();
+    if (a.x - b.x).abs() < 0.5 {
+        let mut y = snap(a.y.min(b.y));
+        let end = a.y.max(b.y);
+        while y < end {
+            out.push(Rect::from_min_max(
+                Pos2::new(x0, y),
+                Pos2::new(x0 + one, (y + dash).min(end)),
+            ));
+            y += 2.0 * dash;
+        }
+    } else {
+        let mut x = snap(a.x.min(b.x));
+        let end = a.x.max(b.x);
+        while x < end {
+            out.push(Rect::from_min_max(
+                Pos2::new(x, y0),
+                Pos2::new((x + dash).min(end), y0 + one),
+            ));
+            x += 2.0 * dash;
+        }
+    }
+    out
 }
 
 fn draw_horizontal(app: &App, painter: &Painter, top: Rect) {
@@ -630,6 +646,27 @@ pub fn draw_origin_drag(app: &App, painter: &Painter, canvas: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5416: on a screen scaled to 125 % the origin's dashed lines are
+    /// one screen pixel wide wherever they cross, on whole pixels.
+    #[test]
+    fn dashes_are_one_screen_pixel_wide_at_any_scale() {
+        for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            for at in [10.0f32, 10.3, 10.5, 10.8, 11.2, 333.6] {
+                let down = dash_rects(Pos2::new(at, 0.0), Pos2::new(at, 50.0), ppp);
+                let across = dash_rects(Pos2::new(0.0, at), Pos2::new(50.0, at), ppp);
+                assert!(!down.is_empty() && !across.is_empty());
+                for r in down.iter().chain(&across) {
+                    let thin = r.width().min(r.height()) * ppp;
+                    assert!((thin - 1.0).abs() < 1e-3, "{ppp} {at}: {r:?}");
+                    for v in [r.min.x, r.min.y] {
+                        let px = v * ppp;
+                        assert!((px - px.round()).abs() < 1e-3, "{ppp} {at}: {r:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn numbered_marks_keep_their_distance() {

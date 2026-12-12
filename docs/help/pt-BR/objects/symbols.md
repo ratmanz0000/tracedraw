@@ -48,6 +48,12 @@ Desfazer percorre a edição passo a passo como qualquer outra. Clique em
 [[docker.cancel_symbol_edit]] ao lado de [[clip.finish]] no painel para
 descartar as mudanças e deixar o símbolo como estava.
 
+Para editar um símbolo onde ele está, ligue [[docker.symbols_in_place]] no
+alto do painel Símbolos. Editar uma instância então mantém a vista e o resto
+do desenho como estão, desenha um quadro laranja em volta dos objetos em
+edição, e todas as outras instâncias do símbolo mostram cada mudança enquanto
+você a faz. Concluir e Cancelar funcionam como acima.
+
 Instâncias selecionadas, e grupos que as contêm, são contornados pelos objetos
 que mostram, não por um quadrado.
 

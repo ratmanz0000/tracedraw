@@ -222,6 +222,70 @@ mod tests {
         );
     }
 
+    /// #5684: with the buttons on, a click on the Find Functions field
+    /// at the end of the menu bar opens the box as it does without them.
+    /// The part of the bar that moves the window lay over the field and
+    /// took its clicks; a drag just left of the field still moves the
+    /// window.
+    #[test]
+    fn the_find_functions_field_takes_its_click_beside_the_buttons() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.settings.window_buttons = true;
+        app.settings.search_field = true;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1600.0, 900.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+            out.viewport_output
+                .values()
+                .flat_map(|v| v.commands.clone())
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            run(&ctx, &mut app, Vec::new());
+        }
+        let field = ctx
+            .data(|d| {
+                d.get_temp::<Rect>(egui::Id::new(crate::ui::command_search::FIELD_RECT))
+            })
+            .expect("the field is drawn");
+        assert!(field.right() <= screen.right() - WIDTH, "{field:?}");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let at = field.center();
+        run(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        run(&ctx, &mut app, vec![button(at, true)]);
+        run(&ctx, &mut app, vec![button(at, false)]);
+        assert!(app.command_search.open, "the click opens the box");
+        app.command_search.open = false;
+        run(&ctx, &mut app, Vec::new());
+        // Left of the field the bar still moves the window.
+        let at = egui::pos2(field.left() - 30.0, field.center().y);
+        run(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        run(&ctx, &mut app, vec![button(at, true)]);
+        let mut sent = Vec::new();
+        for dx in [-4.0, -12.0, -24.0] {
+            sent.extend(run(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(at + Vec2::new(dx, 0.0))],
+            ));
+        }
+        run(&ctx, &mut app, vec![button(at, false)]);
+        assert!(sent.contains(&egui::ViewportCommand::StartDrag), "{sent:?}");
+    }
+
     #[test]
     fn the_buttons_follow_the_option() {
         let mut app = App::headless();

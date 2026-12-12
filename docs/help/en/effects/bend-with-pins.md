@@ -12,11 +12,19 @@ naturally.
 2. Choose [[menu.effects > menu.effects.bend_pins]] to open [[pins.title]].
 3. Click the objects in the preview to stick pins: one where a part should
    stay, one on each part to move.
-4. Drag a pin to its new place. The preview shows the objects as they were
-   in grey and bent in blue, with a mesh that bends with them (untick
-   **Show mesh** to hide it). Right click a pin to take it out;
-   [[pins.clear]] takes them all out.
-5. Click OK.
+4. Drag a pin to its new place (a drag from an empty spot sticks a pin
+   there and moves it). The preview shows the objects themselves, pictures
+   too, with their outlines as they were in grey and bent in blue, and a
+   mesh that bends with them (untick **Show mesh** to hide it). Right
+   click a pin to take it out; [[pins.clear]] takes them all out.
+5. When a pin is let go, the drawing shows the objects bent, so the result
+   can be seen at its real size; untick **Preview** to see them as they
+   are. Cancel puts them back.
+6. Click OK.
+
+The window can be made larger by its corner or its maximize button. In the
+preview, the mouse wheel zooms about the pointer and the middle button
+drags the view; [[pins.fit]] shows the whole selection again.
 
 The objects become curves (their envelope, perspective and distortion made
 part of the curves) and bend, in one step to undo. Every side is cut into

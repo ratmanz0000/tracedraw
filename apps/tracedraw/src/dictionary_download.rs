@@ -59,7 +59,52 @@ pub const CATALOG: &[Entry] = &[
     },
     Entry {
         code: "es",
-        name: "Español",
+        name: "Español (España)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-MX",
+        name: "Español (México)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-AR",
+        name: "Español (Argentina)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-CO",
+        name: "Español (Colombia)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-CL",
+        name: "Español (Chile)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-PE",
+        name: "Español (Perú)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-VE",
+        name: "Español (Venezuela)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-EC",
+        name: "Español (Ecuador)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-UY",
+        name: "Español (Uruguay)",
+        license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
+    },
+    Entry {
+        code: "es-US",
+        name: "Español (Estados Unidos)",
         license: "GPL-3.0 OR LGPL-3.0 OR MPL-1.1",
     },
     Entry {
@@ -500,7 +545,7 @@ mod tests {
         assert!(entry("de").is_some() && entry("xx").is_none());
         // Every language of the interface that the collection has.
         for code in [
-            "en", "pt", "es", "fr", "de", "it", "nl", "pl", "cs", "ru", "tr",
+            "en", "pt", "es", "es-MX", "es-AR", "fr", "de", "it", "nl", "pl", "cs", "ru", "tr",
         ] {
             assert!(entry(code).is_some(), "{code}");
         }

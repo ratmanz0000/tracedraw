@@ -52,6 +52,12 @@ command, and so do rows the menus show only at times (such as Finish Editing
 Contents). A **Toolbar buttons** list holds every button of the Standard and
 Zoom toolbars: drag a button you removed from a bar back onto it from there.
 
+The **Property bar buttons** list holds the property bar's buttons the bars
+have shown (the Shape tool's node buttons, the page buttons and the rest),
+by the name their tip gives. A shortcut given to one clicks that button on
+the property bar, when the bar shows it and it can be used; otherwise the
+status bar says the command cannot run now.
+
 A command dragged onto a toolbar shows its picture there, or its name when
 it has none. On the **General** tab, **Icon** shows the command's picture:
 **Choose...** opens the pictures of the other commands and of the tools, and

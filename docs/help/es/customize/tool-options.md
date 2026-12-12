@@ -44,6 +44,7 @@ valores también están en la barra de propiedades de cada herramienta.
   breve deslizamiento en lugar de un salto; cuanto más rápido gira la rueda,
   más corto. Desactivado, cada muesca hace zoom al instante.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] cuánto acerca o aleja una muesca, de 1 a 100 por

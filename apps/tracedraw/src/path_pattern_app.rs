@@ -517,4 +517,61 @@ mod tests {
         app.select(vec![]);
         assert!(!app.apply_path_pattern());
     }
+
+    /// Brush settings (#5233): off in Options, the panel shows none of
+    /// them; on, it shows them, and kept ends and scattered copies change
+    /// what is laid. Documents saved before them load with all off.
+    #[test]
+    fn brush_settings_show_with_the_option_and_shape_the_copies() {
+        assert!(!crate::settings::Settings::default().pattern_brush);
+        let old: PathPatternOptions =
+            serde_json::from_str(r#"{"copies":"single_stretched","width":100.0}"#).expect("old");
+        assert_eq!(old.end_length, 0.0);
+        assert!(!old.scatters() && !old.fit_sides);
+        let mut app = App::headless();
+        let pat = rect(&mut app, 10.0, 4.0);
+        let path = line(&mut app, 60.0);
+        app.select(vec![pat, path]);
+        assert!(app.apply_path_pattern());
+        let ctx = crate::theme::ui_context();
+        let texts = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 2400.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::path_pattern_docker::path_pattern(app, ui));
+            out.textures_delta.clear();
+            fn walk(s: &egui::Shape, texts: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut v));
+            v
+        };
+        let seed = crate::i18n::tr("path_pattern.seed");
+        assert!(!texts(&mut app).contains(&seed));
+        app.settings.pattern_brush = true;
+        assert!(texts(&mut app).contains(&seed));
+        // Scattered sizes: the copies no longer all as tall.
+        let (_, e) = app.selected_path_pattern().expect("effect");
+        let mut e2 = e.clone();
+        if let Effect::PathPattern { options, .. } = &mut e2 {
+            options.size_jitter = 60.0;
+            options.seed = 4;
+        }
+        app.set_path_pattern(path, e2, false);
+        let s = app.doc().find_shape(path).expect("path");
+        let ShapeKind::Group { children } = tracedraw_core::live::evaluate(s).main.kind else {
+            panic!("group");
+        };
+        let h: Vec<f64> = children
+            .iter()
+            .map(|c| tracedraw_core::geometry::Shape::bounding_box(&c.page_path()).height())
+            .collect();
+        assert!(h.iter().any(|v| (v - h[0]).abs() > 0.2), "{h:?}");
+    }
 }

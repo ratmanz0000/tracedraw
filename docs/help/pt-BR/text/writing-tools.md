@@ -155,6 +155,18 @@ altura nas unidades do desenho e clique em [[dialog.ok]]: o tamanho em
 pontos de cada carácter muda pelo mesmo fator, por isso tamanhos
 diferentes dentro de um texto mantêm as proporções. Um passo de desfazer.
 
+## Numerar em sequência {#number-in-sequence}
+
+[[menu.text > menu.text.number_texts]] numera os textos selecionados em
+sequência, na posição em que estão na página: pelas linhas a partir do
+topo, da esquerda para a direita, ou pelas colunas a partir da esquerda.
+Em cada texto o último grupo de algarismos vira o número dele, então
+"Nº 000" mantém o "Nº "; um texto sem algarismos recebe o número no fim.
+Escolha o início, o passo e quantos algarismos o número tem no mínimo
+(zeros à esquerda) e clique em [[dialog.ok]]. Textos dentro de grupos
+selecionados também são numerados e continuam editáveis. Um passo para
+desfazer.
+
 ## Estatísticas do texto {#statistics}
 
 [[menu.text > menu.text.text_statistics]] conta os objetos de texto, as linhas,

@@ -483,3 +483,117 @@ fn scripts_keep_name_value_pairs_with_the_drawing() {
     .unwrap();
     assert_eq!(out, vec!["labels 2"]);
 }
+
+/// Script > Record keeps File > Save As and File > Export (#5134), and
+/// the recorded lines write the files again when the script runs.
+#[test]
+fn recording_keeps_saves_and_exports() {
+    let dir = std::env::temp_dir().join(format!("tracedraw-rec-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::headless();
+    js(&mut app, "ActiveLayer.CreateRectangle(10, 10, 20, 20, 0);");
+    app.toggle_recording();
+    app.save_to(dir.join("a.tdraw"));
+    app.note_recorded_line(&crate::scripting::export_script_line(&dir.join("b.dxf"), true));
+    app.toggle_recording();
+    let script = app.script_source.clone();
+    assert!(script.contains("doc.SaveAs("), "{script}");
+    assert!(script.contains("a.tdraw"), "{script}");
+    assert!(script.contains("doc.Export(") && script.contains("b.dxf"), "{script}");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = top(&app)[0].id;
+    app.select(vec![id]);
+    js(&mut app, &format!("const doc = Application.ActiveDocument; {}", script.lines().filter(|l| l.starts_with("doc.")).collect::<Vec<_>>().join("\n")));
+    assert!(dir.join("a.tdraw").exists());
+    assert!(std::fs::read_to_string(dir.join("b.dxf")).unwrap().contains("ENTITIES"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D#5190: a script puts a picture (here a rectangle) into a frame,
+/// reads it back, fits it and takes it out again.
+#[test]
+fn a_script_places_reads_and_extracts_frame_contents() {
+    let mut app = App::headless();
+    let out = js(
+        &mut app,
+        "const f = ActiveLayer.CreateClipFrame(0, 0, 40, 20);\n\
+         const r = ActiveLayer.CreateRectangle(100, 100, 10, 10);\n\
+         print(f.IsClipFrame, f.FrameContents.length, r.IsInsideFrame);\n\
+         r.PlaceInsideFrame(f, true);\n\
+         print(f.FrameContents.length, f.Children.length, r.IsInsideFrame, r.FrameShape.id === f.id);\n\
+         print(ActiveLayer.Shapes.Count);",
+    );
+    assert_eq!(out, vec!["true 0 false", "1 1 true true", "1"]);
+    // Centred on the frame's centre (20, 10).
+    let clip = top(&app)[0].clone();
+    let ShapeKind::ClipFrame { contents, .. } = &clip.kind else {
+        panic!("not a clip frame: {:?}", clip.kind);
+    };
+    let b = contents[0].bounds();
+    assert!((b.center().x - 20.0).abs() < 1e-6 && (b.center().y - 10.0).abs() < 1e-6);
+
+    // Fill covers the frame: 10x10 scaled to 40x40.
+    js(&mut app, "ActiveLayer.Shapes.Item(1).FrameContents[0].FitToFrame('fill');");
+    let ShapeKind::ClipFrame { contents, .. } = &top(&app)[0].kind else {
+        panic!("not a clip frame");
+    };
+    let id = contents[0].id;
+    let b = app.doc().shape_on_page(id).map(|s| s.bounds()).unwrap_or_default();
+    assert!((b.width() - 40.0).abs() < 1e-6, "{b:?}");
+
+    let out = js(
+        &mut app,
+        "const f = ActiveLayer.Shapes.Item(1);\n\
+         const r = f.FrameContents[0];\n\
+         const out = r.ExtractFromFrame();\n\
+         print(out.length, out[0].id === r.id, f.IsClipFrame, f.FrameContents.length, ActiveLayer.Shapes.Count);",
+    );
+    assert_eq!(out, vec!["1 true true 0 2"], "the frame stays, empty");
+}
+
+/// Taking everything out of a frame turns it back into its object; an
+/// object in a group or in another frame is refused with a reason.
+#[test]
+fn frame_scripts_refuse_what_cannot_go_in() {
+    let mut app = App::headless();
+    let out = js(
+        &mut app,
+        "const f = ActiveLayer.CreateRectangle(0, 0, 40, 20);\n\
+         const a = ActiveLayer.CreateEllipse(5, 5, 5, 5);\n\
+         const b = ActiveLayer.CreateEllipse(15, 5, 5, 5);\n\
+         new ShapeRange([a.id, b.id]).PlaceInsideFrame(f, false);\n\
+         print(f.IsClipFrame, f.FrameContents.length);\n\
+         const out = f.ExtractFromFrame();\n\
+         print(out.length, f.IsClipFrame, ActiveLayer.Shapes.Count, f.Type);",
+    );
+    assert_eq!(out, vec!["true 2", "2 false 3 Rectangle"]);
+    let e = run(
+        &mut app,
+        "const g = ActiveLayer.CreateClipFrame(0, 0, 40, 20);\n\
+         const h = ActiveLayer.CreateClipFrame(50, 0, 40, 20);\n\
+         const r = ActiveLayer.CreateRectangle(0, 0, 5, 5);\n\
+         r.PlaceInsideFrame(g);\n\
+         r.PlaceInsideFrame(h);",
+    )
+    .unwrap_err();
+    assert!(e.contains("ExtractFromFrame"), "{e}");
+    let e = run(&mut app, "ActiveLayer.CreateRectangle(0, 0, 5, 5).FitToFrame();").unwrap_err();
+    assert!(e.contains("clip frame"), "{e}");
+}
+
+/// MCP `document_info` lists what a clip frame holds.
+#[test]
+fn document_info_lists_clip_frame_contents() {
+    let mut app = App::headless();
+    js(
+        &mut app,
+        "const f = ActiveLayer.CreateClipFrame(0, 0, 40, 20);\n\
+         ActiveLayer.CreateRectangle(5, 5, 10, 10).PlaceInsideFrame(f);",
+    );
+    let v = crate::describe::document(&app);
+    let obj = &v["pages"][0]["layers"][0]["objects"][0];
+    assert_eq!(obj["type"], "clip_frame");
+    assert_eq!(obj["contents"].as_array().map(|c| c.len()), Some(1));
+    assert_eq!(obj["contents"][0]["bounds_mm"]["x0"], 5.0);
+}

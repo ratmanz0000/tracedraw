@@ -36,6 +36,7 @@ fn two_words_a_line(req: &TextRequest) -> Vec<Line> {
                 edges: Vec::new(),
                 starts: Vec::new(),
                 ends: Vec::new(),
+                col_x: 0.0,
             });
             start = i + 1;
         }

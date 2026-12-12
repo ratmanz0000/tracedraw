@@ -1075,7 +1075,7 @@ pub fn bundled_font_definitions() -> egui::FontDefinitions {
 pub fn needs_system_font(code: &str) -> bool {
     matches!(
         code,
-        "zh-CN" | "zh-TW" | "ja" | "ar" | "hi" | "bn" | "lo" | "vi" | "eo"
+        "zh-CN" | "zh-TW" | "ja" | "ko" | "ar" | "hi" | "bn" | "lo" | "vi" | "eo"
     )
 }
 
@@ -1087,6 +1087,7 @@ pub fn ui_script_family(code: &str) -> Option<&'static str> {
         "zh-CN" => Some("Noto Sans SC"),
         "zh-TW" => Some("Noto Sans TC"),
         "ja" => Some("Noto Sans JP"),
+        "ko" => Some("Noto Sans KR"),
         "lo" => Some("Noto Sans Lao"),
         // The bundled font lacks the Vietnamese letters with two marks
         // and the Esperanto ones with a circumflex or a breve.
@@ -1169,6 +1170,16 @@ const UI_SCRIPT_FONTS: &[&[&str]] = &[
         "Yu Gothic UI",
         "Hiragino Sans",
         "Source Han Sans",
+    ],
+    // Korean (Hangul and the Han characters in their Korean shapes).
+    &[
+        "Noto Sans CJK KR",
+        "Noto Sans KR",
+        "Malgun Gothic",
+        "Apple SD Gothic Neo",
+        "Source Han Sans K",
+        "NanumGothic",
+        "UnDotum",
     ],
     // Lao.
     &[
@@ -1263,6 +1274,7 @@ fn cjk_lead(code: &str) -> Option<&'static str> {
     match code {
         "ja" => Some("Noto Sans CJK JP"),
         "zh-TW" => Some("Noto Sans CJK TC"),
+        "ko" => Some("Noto Sans CJK KR"),
         _ => None,
     }
 }
@@ -1553,10 +1565,11 @@ mod theme_tests {
         };
         assert_eq!(lead("ja"), Some("Noto Sans CJK JP"));
         assert_eq!(lead("zh-TW"), Some("Noto Sans CJK TC"));
+        assert_eq!(lead("ko"), Some("Noto Sans CJK KR"));
         assert_eq!(lead("zh-CN"), Some("Noto Sans CJK SC"));
         assert_eq!(lead("en"), Some("Noto Sans CJK SC"));
         assert_eq!(script_groups_for("en"), UI_SCRIPT_FONTS.to_vec());
-        for code in ["ja", "zh-TW"] {
+        for code in ["ja", "zh-TW", "ko"] {
             let mut a = script_groups_for(code);
             let mut b = UI_SCRIPT_FONTS.to_vec();
             a.sort();
@@ -1575,7 +1588,7 @@ mod theme_tests {
     /// bundled font covers (#561), Lao among them.
     #[test]
     fn cjk_interface_languages_have_a_font_to_fetch() {
-        for code in ["zh-CN", "zh-TW", "ja", "lo", "vi"] {
+        for code in ["zh-CN", "zh-TW", "ja", "ko", "lo", "vi"] {
             assert!(needs_system_font(code));
             assert!(ui_script_family(code).is_some(), "{code}");
         }

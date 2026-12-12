@@ -14,8 +14,12 @@ use tracedraw_core::document::{Document, Shape};
 use tracedraw_core::geometry::Rect;
 use tracedraw_core::{PageId, ShapeId};
 
-/// The longest side of the low-resolution picture, in pixels.
-const PREVIEW_PX: f64 = 480.0;
+/// The most pixels the picture may have. It is drawn at the screen's
+/// own resolution within that: the longest side was held to 480 pixels
+/// for the whole part the drag had passed over, so the object and its
+/// text came out blurred and wobbly while the drag went on, sharper
+/// again only when the page's picture came (#5350).
+const PREVIEW_MAX_PIXELS: f64 = 1_200_000.0;
 
 /// The low-resolution picture last drawn: for which drawing, object and
 /// pixel size, and the part of the page (mm) it covers.
@@ -77,6 +81,21 @@ pub fn render_area(doc: &Document, page: PageId, area: Rect, zoom: f64) -> Optio
     Some((pm.data().to_vec(), w, h))
 }
 
+/// The part of `area` (page mm) the drag picture draws, the part of it
+/// in the window (`seen`), and its pixels per mm: the screen's
+/// (`screen_zoom`), or fewer when that would pass
+/// [`PREVIEW_MAX_PIXELS`]. `None` when none of it is in the window.
+pub fn preview_area(area: Rect, seen: Rect, screen_zoom: f64) -> Option<(Rect, f64)> {
+    let area = area.intersect(seen);
+    if !(area.width() > 0.0 && area.height() > 0.0) {
+        return None;
+    }
+    let zoom = screen_zoom
+        .min((PREVIEW_MAX_PIXELS / (area.width() * area.height())).sqrt())
+        .max(1e-3);
+    Some((area, zoom))
+}
+
 /// Draw the low-resolution picture of the object whose effect is being
 /// dragged, while the page's picture (of drawing `shown`, if any) is not
 /// yet of the drawing as it is now (`revision`).
@@ -105,10 +124,16 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
     if let Some(c) = cached.as_ref().filter(|c| c.key.1 == id) {
         area = area.union(c.covered);
     }
-    let longest = area.width().max(area.height());
+    let covered = area;
+    // Only the part in the window is drawn: what lies outside it is not
+    // seen, and leaving it out keeps the picture at the screen's
+    // resolution.
+    let seen = app.view.visible_page_rect(painter.clip_rect());
     let ppp = f64::from(painter.ctx().pixels_per_point());
     let screen_zoom = f64::from(app.view.zoom) * ppp;
-    let zoom = screen_zoom.min(PREVIEW_PX / longest).max(1e-3);
+    let Some((area, zoom)) = preview_area(area, seen, screen_zoom) else {
+        return;
+    };
     let key = (revision, id, zoom.to_bits());
     if cached.as_ref().is_none_or(|c| c.key != key || c.area != area) {
         let Some((rgba, w, h)) = render_area(app.doc(), app.page, area, zoom) else {
@@ -124,7 +149,10 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
                 .ctx()
                 .load_texture("effect_drag_preview", image, egui::TextureOptions::LINEAR),
         };
-        *cached = Some(EffectPreview { key, texture, area, covered: area });
+        *cached = Some(EffectPreview { key, texture, area, covered });
+    }
+    if let Some(c) = cached.as_mut() {
+        c.covered = covered;
     }
     let Some(c) = cached.as_ref() else {
         return;
@@ -145,6 +173,30 @@ mod tests {
     use crate::tools::Tool;
     use tracedraw_core::geometry::{Point, Vec2};
     use tracedraw_core::{Color, Fill, ShapeKind};
+
+    /// #5350: the drag picture is drawn at the screen's resolution for
+    /// the part in the window, however far the drag has gone (it was
+    /// held to 480 pixels across everything the drag passed over, so a
+    /// text read blurred and wobbly until the page's picture came), and
+    /// held to a pixel budget only for a very large part.
+    #[test]
+    fn the_drag_picture_is_as_sharp_as_the_screen_in_the_window() {
+        // Zoomed in on a 100 mm wide window at 8 px per mm: a drag that
+        // passed over 300 mm still draws only the 100 x 60 mm seen, sharp.
+        let seen = Rect::new(0.0, 0.0, 100.0, 60.0);
+        let passed = Rect::new(-100.0, -50.0, 200.0, 100.0);
+        let (area, zoom) = preview_area(passed, seen, 8.0).expect("in the window");
+        assert_eq!(area, seen);
+        assert_eq!(zoom, 8.0);
+        assert!(area.width() * zoom > 480.0);
+        // A huge window's worth: held to the budget.
+        let big = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let (_, zoom) = preview_area(big, big, 8.0).expect("in the window");
+        assert!(zoom < 8.0);
+        assert!(1000.0 * zoom * 1000.0 * zoom <= PREVIEW_MAX_PIXELS + 1.0);
+        // Nothing in the window: nothing drawn.
+        assert!(preview_area(Rect::new(200.0, 0.0, 210.0, 10.0), seen, 8.0).is_none());
+    }
 
     /// A drop shadow dragged: the object drawn alone shows the shadow
     /// where it is now, beside the object (D#4226).

@@ -14,7 +14,10 @@
   40 px margin: `zoom = min((W - 80) / w, (H - 80) / h)`. Zoom to fit
   (F4) takes what the page draws, objects with their shadows, contours
   and other live effects (`App::drawn_bounds`), 5 % wider on each side,
-  so a shadow keeps a margin too (#2898).
+  so a shadow keeps a margin too (#2898). Zoom to Fit and Zoom to
+  Selection leave a thin edge that is wide enough for the selection
+  handles, which stand outside the selection box (#5717,
+  `pick_drag_tests::zoom_to_fit_keeps_the_selection_handles_whole`).
 - The zoom box (Standard toolbar, Zoom tool bar) shows the zoom as it
   is, also while it has the focus and the wheel zooms on; what it shows
   is applied when it lets go only if something was typed into it.
@@ -72,9 +75,36 @@
   (`view_motion::tests::faster_wheel_turns_glide_shorter`,
   `view_motion::tests::a_glide_adds_up_to_the_steps_and_ends`,
   `pick_drag_tests::a_fast_wheel_turn_glides_shorter`).
+- Eased zoom glide (Options > Tools > Zoom/Pan, off at first, under
+  Smooth zoom, #5178): the glide moves toward the zoom still to come as
+  a critically damped spring (rate `3.89 / T`, `T` 1.8 times as long:
+  0.18 s for a slow wheel). It starts gently, eases out without going
+  past, and keeps its speed when more notches come in the middle of a
+  glide, so a turn of several notches is one smooth motion about the
+  point under the pointer
+  (`view_motion::tests::the_glide_eases_in_and_carries_its_speed`).
 - Smooth zoom (Options > Tools > Zoom/Pan, on at first): off, every notch
   zooms its whole step at once
   (`pick_drag_tests::smooth_zoom_off_zooms_the_fixed_step_at_once`).
+- Reuse pixels when panning (Options > Tools > Zoom/Pan, off at first,
+  #5458): a pan that rests at the zoom of the picture shown, by whole
+  device pixels, with nothing else changed, makes the next picture from
+  that one: the pixels still in view are copied, moved, and only the
+  rows and columns the pan uncovered are drawn (`raster::pan_edges`), in
+  one render on the window's thread. Only when the page draws the same in
+  parts (`tracedraw_render::page_redraws_in_parts`), so the edge meets
+  the kept pixels exactly, and the edge is at most a quarter of the
+  picture; otherwise, and for a zoom, the usual render follows. The
+  picture shown is kept as pixels for it while the option is on (memory
+  the size of the picture); the whole picture is uploaded again
+  (`raster::tests::a_pan_at_one_zoom_draws_only_the_uncovered_edge`:
+  the result is the whole render of the new view, pixel for pixel).
+  The strips of the edge are drawn together with the page's object boxes
+  worked out once (`tracedraw_render::render_page_parts`, #5460), so an
+  object that cannot reach a strip is passed over, and so is a plain
+  polygon with a flat shadow when neither it nor its shadow reaches it;
+  a strip as large as a picture drawn in bands is drawn in bands
+  (`render::tests::parts_skip_shadowed_polygons_that_cannot_reach_them`).
 - Light zoom (Options > Tools > Zoom/Pan, off at first; Help >
   Benchmark turns it on when the score is under 4.0, see `benchmark.md`):
   for slow computers. A notch zooms its whole step at once, without the
@@ -116,6 +146,22 @@
 - A trackpad pinch zooms by the gesture's factor with either setting.
 - On a touch screen two fingers pan the view and a pinch zooms, with any
   tool (the first finger's drag is dropped).
+
+## Retained pictures and render memory
+
+On supported desktop systems, pictures of earlier zooms can stay in
+the cache longer while memory headroom is healthy. The budget drops
+under pressure and recovers only after headroom has stayed available.
+Only inactive pictures are considered. Returning to a kept zoom still
+uses its exact picture. This is a bounded estimate of retained texture
+bytes, not a measurement of free video memory (#5271).
+
+On native systems with memory information, large page-render surfaces
+are checked before allocation. Concurrent renders share the estimate
+instead of each assuming it can use the same free memory. A parallel
+render can use a serial path when it can produce the complete picture
+with less working memory. This guard does not count every allocation
+made by effects, bitmap decoders, or the graphics driver (#5272).
 
 ## Pan (H)
 

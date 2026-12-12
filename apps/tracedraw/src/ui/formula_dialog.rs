@@ -114,6 +114,27 @@ impl App {
     }
 }
 
+impl App {
+    /// An equation pasted from an equation editor (#5573): a formula
+    /// object of `source` at the text size, in the formula font used
+    /// last, centred on the page like other pasted objects. The id of
+    /// the formula.
+    pub fn paste_formula(&mut self, source: String) -> Option<ShapeId> {
+        let font = self.last_formula.as_ref().map(|f| f.font.clone());
+        let st = FormulaState {
+            spec: FormulaSpec {
+                source,
+                font: font.unwrap_or_else(|| FormulaSpec::default().font),
+                size_pt: self.text_size_pt,
+            },
+            editing: None,
+        };
+        let id = self.apply_formula(&st)?;
+        self.bring_pasted_into_edited_frame(&[id]);
+        Some(id)
+    }
+}
+
 /// The formula's curve with the nodes it does not need taken out: the
 /// letters' outlines come with many short pieces, and the curve stays
 /// within a two-thousandth of the formula's height of where it was

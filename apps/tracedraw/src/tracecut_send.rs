@@ -51,6 +51,120 @@ impl Destination {
     }
 }
 
+/// How the bytes are paced on a serial port (#4626).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Flow {
+    /// No handshake.
+    #[default]
+    None,
+    /// RTS/CTS on the cable's wires, which most cutters use.
+    Hardware,
+    /// XON/XOFF characters from the cutter.
+    XonXoff,
+}
+
+impl Flow {
+    pub const ALL: [Flow; 3] = [Flow::None, Flow::Hardware, Flow::XonXoff];
+
+    /// The i18n key of its name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Flow::None => "tracecut.flow_none",
+            Flow::Hardware => "tracecut.flow_hardware",
+            Flow::XonXoff => "tracecut.flow_xon",
+        }
+    }
+}
+
+/// The speeds offered for a port; 0 leaves the port as the system has
+/// it set (as before #4626).
+pub const BAUDS: [u32; 7] = [0, 9600, 19200, 38400, 57600, 115200, 4800];
+
+/// How TraceDraw sets a serial port up before a job goes out (#4626): the
+/// speed (0 leaves the port as it is), 8 data bits, no parity, one stop
+/// bit, and the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PortSetup {
+    pub baud: u32,
+    pub flow: Flow,
+}
+
+/// The system command that sets `port` up as `setup` asks: `mode` on
+/// Windows, `stty` elsewhere (`-f` on macOS, `-F` on Linux). `None`
+/// when the speed is left as it is.
+pub fn port_setup_command(port: &str, setup: PortSetup) -> Option<(String, Vec<String>)> {
+    if setup.baud == 0 {
+        return None;
+    }
+    let port = port.trim();
+    if cfg!(windows) {
+        let name = port.trim_start_matches(r"\\.\").to_string();
+        let (octs, rts, xon) = match setup.flow {
+            Flow::None => ("off", "on", "off"),
+            Flow::Hardware => ("on", "hs", "off"),
+            Flow::XonXoff => ("off", "on", "on"),
+        };
+        let mut args = vec![
+            format!("{name}:"),
+            format!("baud={}", setup.baud),
+            "parity=n".into(),
+            "data=8".into(),
+            "stop=1".into(),
+        ];
+        args.push(format!("octs={octs}"));
+        args.push(format!("rts={rts}"));
+        args.push(format!("xon={xon}"));
+        Some(("mode".into(), args))
+    } else {
+        let flag = if cfg!(target_os = "macos") { "-f" } else { "-F" };
+        let mut args: Vec<String> = vec![
+            flag.into(),
+            port.into(),
+            setup.baud.to_string(),
+            "raw".into(),
+            "cs8".into(),
+            "-parenb".into(),
+            "-cstopb".into(),
+        ];
+        let flow: &[&str] = match setup.flow {
+            Flow::None => &["-crtscts", "-ixon", "-ixoff"],
+            Flow::Hardware => &["crtscts", "-ixon", "-ixoff"],
+            Flow::XonXoff => &["-crtscts", "ixon", "ixoff"],
+        };
+        args.extend(flow.iter().map(|f| f.to_string()));
+        Some(("stty".into(), args))
+    }
+}
+
+/// Set `port` up as `setup` asks (nothing when the speed is left as it
+/// is); the error says what the system answered.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn configure_port(port: &str, setup: PortSetup) -> std::io::Result<()> {
+    let Some((program, args)) = port_setup_command(port, setup) else {
+        return Ok(());
+    };
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // No console window flashing up.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let said = if said.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            said
+        };
+        Err(std::io::Error::other(format!("{program}: {said}")))
+    }
+}
+
 /// The default port path of this system.
 pub fn default_port() -> String {
     if cfg!(windows) {
@@ -126,8 +240,20 @@ static FINISHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// (see [`poll`]). `ctx` is asked to draw again when it is done.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn start(dest: Destination, target: String, bytes: Vec<u8>, ctx: Option<egui::Context>) {
+    start_with(dest, target, bytes, PortSetup::default(), ctx);
+}
+
+/// [`start`], a port set up first as `setup` asks (#4626).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn start_with(
+    dest: Destination,
+    target: String,
+    bytes: Vec<u8>,
+    setup: PortSetup,
+    ctx: Option<egui::Context>,
+) {
     std::thread::spawn(move || {
-        let msg = send(dest, &target, &bytes);
+        let msg = send_with(dest, &target, &bytes, setup);
         if let Ok(mut f) = FINISHED.lock() {
             f.push(msg);
         }
@@ -140,8 +266,15 @@ pub fn start(dest: Destination, target: String, bytes: Vec<u8>, ctx: Option<egui
 /// Send `bytes` to `dest` now and say how it went.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn send(dest: Destination, target: &str, bytes: &[u8]) -> String {
+    send_with(dest, target, bytes, PortSetup::default())
+}
+
+/// [`send`], a port set up first as `setup` asks (#4626).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn send_with(dest: Destination, target: &str, bytes: &[u8], setup: PortSetup) -> String {
     let result = match dest {
-        Destination::Port => crate::files::write_device(target, bytes),
+        Destination::Port => configure_port(target, setup)
+            .and_then(|()| crate::files::write_device(target, bytes)),
         Destination::Network => send_network(target, bytes),
         Destination::File => Ok(()),
     };
@@ -306,6 +439,18 @@ pub fn start(_dest: Destination, _target: String, _bytes: Vec<u8>, _ctx: Option<
     }
 }
 
+/// Where sending is not possible: say so.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+pub fn start_with(
+    dest: Destination,
+    target: String,
+    bytes: Vec<u8>,
+    _setup: PortSetup,
+    ctx: Option<egui::Context>,
+) {
+    start(dest, target, bytes, ctx);
+}
+
 /// Put the message of a finished send on the status line.
 pub fn poll(app: &mut crate::app::App) {
     let Ok(mut f) = FINISHED.try_lock() else {
@@ -347,6 +492,44 @@ mod tests {
             lines
         });
         (to, got)
+    }
+
+    /// #4626: a port's speed and handshake become the system's command;
+    /// "As set" (0) runs nothing, as before.
+    #[test]
+    fn a_port_is_set_to_the_cutter_s_speed() {
+        assert_eq!(port_setup_command("COM3", PortSetup::default()), None);
+        let setup = PortSetup {
+            baud: 9600,
+            flow: Flow::Hardware,
+        };
+        let (program, args) = port_setup_command("/dev/ttyUSB0", setup).unwrap();
+        if cfg!(windows) {
+            assert_eq!(program, "mode");
+        } else {
+            assert_eq!(program, "stty");
+            assert!(args.contains(&"/dev/ttyUSB0".to_string()), "{args:?}");
+            assert!(args.contains(&"9600".to_string()), "{args:?}");
+            assert!(args.contains(&"crtscts".to_string()), "{args:?}");
+            assert!(args.contains(&"cs8".to_string()), "{args:?}");
+            let (_, xon) = port_setup_command(
+                "/dev/ttyUSB0",
+                PortSetup {
+                    baud: 38400,
+                    flow: Flow::XonXoff,
+                },
+            )
+            .unwrap();
+            assert!(xon.contains(&"ixon".to_string()) && xon.contains(&"-crtscts".to_string()));
+        }
+        // A port that cannot be set up says so, and nothing is written.
+        let msg = send_with(
+            Destination::Port,
+            "/nonexistent/tty-for-test",
+            b"IN;",
+            setup,
+        );
+        assert!(msg.contains("/nonexistent/tty-for-test"), "{msg}");
     }
 
     #[test]

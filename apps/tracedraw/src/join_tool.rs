@@ -262,6 +262,53 @@ impl App {
         }
     }
 
+    /// How near two end nodes must lie for a Shift+drag of the Segment
+    /// Delete tool to join them (#5029), in page millimetres: a few
+    /// pick distances on screen.
+    fn join_box_reach(&self) -> f64 {
+        3.0 * self.join_reach()
+    }
+
+    /// Segment Delete with Shift held over a box (#5029): the open end
+    /// nodes inside `rect` that lie near another one there are joined in
+    /// pairs, the nearest first, curves of different objects becoming
+    /// one; ends further apart are left alone. One undo step. The number
+    /// of joins made.
+    pub fn join_ends_in(&mut self, rect: tracedraw_core::geometry::Rect) -> usize {
+        let reach = self.join_box_reach();
+        let inside: Vec<JoinEnd> = self
+            .join_ends_on_page()
+            .into_iter()
+            .filter(|e| rect.contains(e.at))
+            .collect();
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for i in 0..inside.len() {
+            for j in i + 1..inside.len() {
+                let d = (inside[i].at - inside[j].at).hypot();
+                if d <= reach && d.is_finite() {
+                    pairs.push((d, i, j));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut used = vec![false; inside.len()];
+        let mut ends = Vec::new();
+        for (_, i, j) in pairs {
+            if used[i] || used[j] {
+                continue;
+            }
+            used[i] = true;
+            used[j] = true;
+            ends.push(inside[i]);
+            ends.push(inside[j]);
+        }
+        if ends.is_empty() {
+            self.status = tr("status.join_none");
+            return 0;
+        }
+        self.join_end_pairs(&ends)
+    }
+
     /// A stroke of the Join tool ended: join the ends it went over.
     pub fn join_along(&mut self, points: &[Point]) {
         self.join_pending = None;

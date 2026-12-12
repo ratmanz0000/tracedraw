@@ -199,6 +199,32 @@ pub fn service_page(app: &mut App, ui: &mut Ui) {
     }
     service_state(app, ui);
     vectorize_section(app, ui);
+    magnific_section(app, ui);
+}
+
+/// Magnific (#5516): the user's key and the scale of Bitmaps > Upscale
+/// with Magnific. Empty, the row does not show.
+fn magnific_section(app: &mut App, ui: &mut Ui) {
+    crate::ui::chrome::section(ui, &tr("magnific.section"));
+    dim(ui, "magnific.section_hint");
+    let prefs = &mut app.settings.magnific;
+    grid("magnific").show(ui, |ui| {
+        row_label(ui, &tr("ai.key"));
+        ui.add(
+            egui::TextEdit::singleline(&mut prefs.key)
+                .password(true)
+                .desired_width(320.0),
+        )
+        .rich_tip(crate::ui::tips::pair("ai.key", "magnific.key_tip"));
+        ui.end_row();
+        row_label(ui, &tr("magnific.scale"));
+        ui.horizontal(|ui| {
+            for s in crate::magnific::SCALES {
+                ui.radio_value(&mut prefs.scale, s, format!("{s}x"));
+            }
+        });
+        ui.end_row();
+    });
 }
 
 /// The vectorization service of Vectorize with AI (#2713): its address,

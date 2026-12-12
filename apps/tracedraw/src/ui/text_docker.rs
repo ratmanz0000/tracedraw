@@ -693,6 +693,13 @@ fn fill_row(
     out
 }
 
+/// A background colour given to characters joins the document palette
+/// (and its ink the drawing), in the step that applied it (#6030).
+fn remember_background(app: &mut App, c: Color) {
+    app.add_ink_for(c);
+    app.remember_color(c);
+}
+
 /// The style list: the faces the family has (Regular, SemiBold, Bold
 /// ...), else regular, italic, bold and bold italic. A face of a weight
 /// between is the family named with its weight, so the list shows
@@ -800,6 +807,9 @@ pub(crate) fn char_width_icon(ui: &mut Ui) -> egui::Response {
 /// The character widths a field takes (#2190), percent.
 pub(crate) const CHAR_WIDTH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=1000.0;
 
+/// The underline and strikethrough style lists' usual width.
+const LINE_STYLE_LIST_W: f32 = 150.0;
+
 pub(crate) fn character_panel(
     app: &mut App,
     ui: &mut Ui,
@@ -807,24 +817,6 @@ pub(crate) fn character_panel(
     salt: &str,
     show_checks: bool,
     force_expanded: bool,
-) {
-    character_panel_layout(app, ui, first, salt, show_checks, force_expanded, false);
-}
-
-/// Keep the common controls visible in the Properties inspector. The
-/// standalone Text panel keeps its own apply checkboxes and expander.
-pub(crate) fn properties_character_panel(app: &mut App, ui: &mut Ui, first: &Shape) {
-    character_panel_layout(app, ui, Some(first), "prop_char", false, true, true);
-}
-
-fn character_panel_layout(
-    app: &mut App,
-    ui: &mut Ui,
-    first: Option<&Shape>,
-    salt: &str,
-    show_checks: bool,
-    force_expanded: bool,
-    compact: bool,
 ) {
     // The character at the caret, the first one chosen with the Shape
     // tool, else the text's first (#1662).
@@ -882,9 +874,25 @@ fn character_panel_layout(
                 "toolbar.underline",
                 "toolbar.underline_desc",
             ));
-        if let Some(picked) =
-            line_style_list(ui, &format!("{salt}_underline"), style, "toolbar.underline")
-        {
+        // The list takes what the row leaves after Strikethrough (and
+        // its tick), up to its usual width, so the row keeps to a docker
+        // that leaves its scroll bar a strip (#5995).
+        let after = 26.0
+            + ui.spacing().item_spacing.x
+            + if show_checks && app.settings.text_docker_checks {
+                CHECK_W + 6.0
+            } else {
+                0.0
+            };
+        let list_w = (ui.available_width() - after - ui.spacing().item_spacing.x)
+            .clamp(110.0, LINE_STYLE_LIST_W);
+        if let Some(picked) = line_style_list(
+            ui,
+            &format!("{salt}_underline"),
+            style,
+            "toolbar.underline",
+            list_w,
+        ) {
             app.text_underline = picked.is_on();
             if span.is_some() {
                 edit_spans(app, move |sp| sp.underline = picked);
@@ -912,6 +920,28 @@ fn character_panel_layout(
         }
         row_check_when(app, ui, "underline", show_checks);
     });
+    // The underline's place and width (#4674), under its style while the
+    // selected text is underlined.
+    if let Some(sp) = span.as_ref().filter(|s| s.underline.is_on()) {
+        let adjust = sp.underline_adjust.unwrap_or_default();
+        ui.horizontal(|ui| {
+            let (mut off, mut thick) = (adjust.offset_pct, adjust.thickness_pct);
+            ui.label(tr("docker.underline_offset"))
+                .rich_tip(tr("docker.underline_offset_tip"));
+            let oc = number(ui, &mut off, -100.0..=100.0, " %");
+            ui.label(tr("docker.underline_thickness"))
+                .rich_tip(tr("docker.underline_thickness_tip"));
+            let tc = number(ui, &mut thick, 10.0..=1000.0, " %");
+            if oc || tc {
+                let set = tracedraw_core::UnderlineAdjust {
+                    offset_pct: off,
+                    thickness_pct: thick,
+                }
+                .or_none();
+                edit_spans(app, move |sp| sp.underline_adjust = set);
+            }
+        });
+    }
     // Character width (#2190): the letters narrowed or widened, their
     // height kept.
     ui.horizontal(|ui| {
@@ -951,6 +981,14 @@ fn character_panel_layout(
     });
     let mut more_bg = false;
     let bg = span.as_ref().and_then(|s| s.background.clone());
+    // The characters' background colour joins the document palette like
+    // the other colours applied (#6030), once the picker is let go.
+    let bg_pending = egui::Id::new("text_background_palette_pending");
+    if !ui.input(|i| i.pointer.any_down()) {
+        if let Some(c) = ui.data_mut(|d| d.remove_temp::<Option<Color>>(bg_pending)).flatten() {
+            remember_background(app, c);
+        }
+    }
     ui.horizontal(|ui| {
         if let Some(f) = fill_row(
             ui,
@@ -960,7 +998,22 @@ fn character_panel_layout(
             bg.as_ref(),
             &mut more_bg,
         ) {
+            // The colour Text > Highlight puts behind characters (#5619).
+            let solid = match &f {
+                Some(tracedraw_core::Fill::Solid(c)) => Some(*c),
+                _ => None,
+            };
+            if let Some(c) = solid {
+                app.settings.highlight_color = c;
+            }
             edit_spans(app, move |sp| sp.background = f.clone());
+            if let Some(c) = solid {
+                if ui.input(|i| i.pointer.any_down()) {
+                    ui.data_mut(|d| d.insert_temp(bg_pending, Some(c)));
+                } else {
+                    remember_background(app, c);
+                }
+            }
         }
         row_check_when(app, ui, "background", show_checks);
     });
@@ -1025,7 +1078,14 @@ fn character_panel_layout(
         }
         let mut c = stroke.as_ref().map_or(app.current_colors.1, |s| s.color);
         if crate::ui::color_picker::color_button(ui, &mut c) {
-            app.apply_outline_color(Some(c));
+            // Dragging in the picker: one step, and the colour joins the
+            // document palette on release, not every shade passed over
+            // (#6030).
+            if app.live_stroke.is_some() || ui.input(|i| i.pointer.any_down()) {
+                app.apply_outline_color_live(c);
+            } else {
+                app.apply_outline_color(Some(c));
+            }
         }
         if ui
             .small_button("\u{2022}\u{2022}\u{2022}")
@@ -1036,22 +1096,31 @@ fn character_panel_layout(
         }
         row_check_when(app, ui, "outline", show_checks);
     });
+    // The everyday controls alone: the rest goes in a fold the caller
+    // puts after the paragraph (#5135).
+    if everyday(ui.ctx()) {
+        return;
+    }
     if !force_expanded && !expander(ui, "character") {
         return;
     }
     let Some(sp) = span else {
         return;
     };
-    if compact {
-        egui::CollapsingHeader::new(tr("docker.show_more"))
-            .id_salt("properties_character_more")
-            .show(ui, |ui| advanced_character(app, ui, &sp, first, salt));
-    } else {
-        advanced_character(app, ui, &sp, first, salt);
-    }
+    character_more(app, ui, &sp, first, salt);
 }
 
-fn advanced_character(app: &mut App, ui: &mut Ui, sp: &TextSpan, first: Option<&Shape>, salt: &str) {
+/// The Character section's less used settings: the offsets and angle,
+/// the styles, the OpenType features and the font's axes.
+fn character_more(
+    app: &mut App,
+    ui: &mut Ui,
+    sp: &TextSpan,
+    first: Option<&Shape>,
+    salt: &str,
+) {
+    // Character offsets and angle: the selected characters while editing,
+    // else every character.
     ui.horizontal_wrapped(|ui| {
         crate::ui::propbar::char_offset_part(app, ui);
     });
@@ -1060,10 +1129,39 @@ fn advanced_character(app: &mut App, ui: &mut Ui, sp: &TextSpan, first: Option<&
     font_axes(app, ui, sp);
 }
 
+/// [`character_more`] for `first`, on its own: the Properties panel's
+/// fold of advanced character settings with the everyday text controls
+/// first (#5135).
+pub(crate) fn character_advanced(
+    app: &mut App,
+    ui: &mut Ui,
+    first: Option<&tracedraw_core::Shape>,
+    salt: &str,
+) {
+    let Some(sp) = first.and_then(|t| app.shown_span(t)) else {
+        return;
+    };
+    character_more(app, ui, &sp, first, salt);
+}
+
+fn everyday_id() -> egui::Id {
+    egui::Id::new("text_docker_everyday")
+}
+
+/// Set while the Properties panel draws a text's everyday controls
+/// (#5135): [`character_panel`] then stops after the paint rows.
+pub(crate) fn set_everyday(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(everyday_id(), on));
+}
+
+fn everyday(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(everyday_id()).unwrap_or(false))
+}
+
 /// The OpenType feature buttons of the Character section (#1201), in
 /// their order: the feature's tag and the key of its name (the tip's
 /// second line is the `_desc` of the key).
-const FEATURE_BUTTONS: [(&str, &str); 13] = [
+pub(crate) const FEATURE_BUTTONS: [(&str, &str); 13] = [
     ("liga", "docker.ligatures"),
     ("dlig", "docker.discretionary_ligatures"),
     ("smcp", "docker.small_caps"),
@@ -1115,6 +1213,35 @@ fn features_of(ctx: &egui::Context, sp: &TextSpan) -> std::sync::Arc<Vec<String>
     let f = std::sync::Arc::new(fonts.face_features(&sp.font_family, sp.bold, sp.italic));
     ctx.data_mut(|d| d.insert_temp(id, f.clone()));
     f
+}
+
+/// The OpenType features of the font `sp` is drawn with, for the
+/// OpenType button beside a text selection (#5127).
+pub(crate) fn font_features(ctx: &egui::Context, sp: &TextSpan) -> std::sync::Arc<Vec<String>> {
+    features_of(ctx, sp)
+}
+
+/// Turn the OpenType feature `tag` on or off on the selected characters
+/// (one undo step), turning off the feature it excludes (lining and
+/// old-style figures) as the Character section's buttons do (#5127).
+pub(crate) fn set_feature_on_selection(app: &mut App, tag: &str, on: bool) {
+    let tag = tag.to_string();
+    let off: Vec<&'static str> = EXCLUSIVE_FEATURES
+        .iter()
+        .filter_map(|(a, b)| match (tag == *a, tag == *b) {
+            (true, _) => Some(*b),
+            (_, true) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    edit_spans(app, move |s| {
+        s.set_feature(&tag, Some(on));
+        if on {
+            for other in &off {
+                s.set_feature(other, None);
+            }
+        }
+    });
 }
 
 /// A button label of two parts: `big` at the label size and `small`
@@ -1294,10 +1421,16 @@ pub(crate) fn line_style_name(s: LineStyle) -> String {
 
 /// A list of the line styles (#1209) showing `current`, with the tip of
 /// `tip_key`; the style picked, if one was.
-fn line_style_list(ui: &mut Ui, id: &str, current: LineStyle, tip_key: &str) -> Option<LineStyle> {
+fn line_style_list(
+    ui: &mut Ui,
+    id: &str,
+    current: LineStyle,
+    tip_key: &str,
+    width: f32,
+) -> Option<LineStyle> {
     let mut picked = None;
     egui::ComboBox::from_id_salt(id)
-        .width(150.0)
+        .width(width)
         .selected_text(line_style_name(current))
         .show_ui(ui, |ui| {
             for s in LineStyle::ALL {
@@ -1348,6 +1481,7 @@ fn character_styles(app: &mut App, ui: &mut Ui, sp: &TextSpan, first: Option<&Sh
             &format!("{salt}_strikethrough"),
             sp.strikethrough,
             "docker.strikethrough",
+            LINE_STYLE_LIST_W,
         ) {
             edit_spans(app, move |s| s.strikethrough = picked);
         }
@@ -1764,6 +1898,31 @@ pub(crate) fn paragraph_panel(
                 .response
                 .rich_tip(&tip);
         });
+        // The digits numbers are drawn with (#5249): as typed at first.
+        use tracedraw_core::Digits as D;
+        ui.horizontal(|ui| {
+            let tip = crate::ui::tips::pair("docker.digits", "docker.digits_desc");
+            ui.label(tr("docker.digits")).rich_tip(&tip);
+            let name = |d: D| {
+                tr(match d {
+                    D::AsTyped => "docker.digits_as_typed",
+                    D::Persian => "docker.digits_persian",
+                    D::ArabicIndic => "docker.digits_arabic_indic",
+                })
+            };
+            crate::ui::keynav::ComboBox::from_id_salt(format!("{salt}_digits"))
+                .width(120.0)
+                .selected_text(name(p.digits))
+                .show_ui(ui, |ui| {
+                    for d in D::ALL {
+                        if ui.selectable_label(p.digits == d, name(d)).clicked() && p.digits != d {
+                            edit_paragraphs(app, move |q| q.digits = d);
+                        }
+                    }
+                })
+                .response
+                .rich_tip(&tip);
+        });
     }
     let before = p.clone();
     let mut pc = false;
@@ -1908,9 +2067,17 @@ pub(crate) fn char_height_mm(size_pt: f64) -> f64 {
 
 /// The space before (`before`) or after a paragraph: in percent of the
 /// character height while the line spacing is in that unit, as the
-/// reference program shows all three (before 100 % is no extra room,
-/// after 0 % none), else a length. A percent typed is kept as one, so the
-/// room follows the text's size; a length typed replaces it (#2613).
+/// reference program shows all three, else a length. A percent typed is
+/// kept as one, so the room follows the text's size; a length typed
+/// replaces it (#2613).
+///
+/// Before 100 % is no extra room. The space after is shown as the
+/// reference program gives it: the larger of it and the space before
+/// parts two paragraphs, so after 125 % under before 100 % is a quarter
+/// of a line of room, and anything up to the space before is none (0 %
+/// shown). It is kept as the room past the space before, as .cdr files
+/// are read (#4162): kept as typed, 125 % showed as 25 % on a file and,
+/// typed, opened a gap of one and a quarter lines (#5349).
 pub(crate) fn space_field(
     ui: &mut Ui,
     app: &App,
@@ -1919,6 +2086,18 @@ pub(crate) fn space_field(
     size_pt: f64,
 ) -> bool {
     let line = char_height_mm(size_pt);
+    // The space before, in percent: what the space after counts from.
+    let before_pct = p
+        .space_before_pct
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| {
+            if line > 0.0 {
+                100.0 + p.space_before / line * 100.0
+            } else {
+                100.0
+            }
+        })
+        .max(100.0);
     let none = if before { 100.0 } else { 0.0 };
     let (mm, pct) = if before {
         (&mut p.space_before, &mut p.space_before_pct)
@@ -1926,17 +2105,23 @@ pub(crate) fn space_field(
         (&mut p.space_after, &mut p.space_after_pct)
     };
     if p.leading_unit == LeadingUnit::PercentCharHeight {
-        let shown = pct.unwrap_or_else(|| {
+        let kept = pct.unwrap_or_else(|| {
             if line > 0.0 {
                 ((none + *mm / line * 100.0) * 10.0).round() / 10.0
             } else {
                 none
             }
         });
+        let shown = if before {
+            kept
+        } else {
+            after_shown(kept, before_pct)
+        };
         let mut v = shown;
         if number(ui, &mut v, 0.0..=10000.0, " %") && v != shown {
-            *pct = Some(v);
-            *mm = tracedraw_core::document::space_mm(*mm, Some(v), none, line);
+            let k = if before { v } else { after_kept(v, before_pct) };
+            *pct = Some(k);
+            *mm = tracedraw_core::document::space_mm(*mm, Some(k), none, line);
             return true;
         }
         false
@@ -1946,6 +2131,23 @@ pub(crate) fn space_field(
     } else {
         false
     }
+}
+
+/// The space after a paragraph as the docker shows it, percent, from the
+/// room past the space before it keeps (`kept`, percent) under a space
+/// before of `before_pct` (100 or more): no room shows as 0 % (#5349).
+pub(crate) fn after_shown(kept: f64, before_pct: f64) -> f64 {
+    if kept <= 1e-9 {
+        0.0
+    } else {
+        ((kept + before_pct) * 10.0).round() / 10.0
+    }
+}
+
+/// The room past the space before kept for a space after typed as `v`
+/// percent under a space before of `before_pct` (see [`after_shown`]).
+pub(crate) fn after_kept(v: f64, before_pct: f64) -> f64 {
+    (v - before_pct).max(0.0)
 }
 
 /// The largest font size of a text, points.
@@ -2211,6 +2413,22 @@ pub(crate) fn para_icon_shapes(
 mod tests {
     use super::*;
 
+    /// #5349: the space after shows as the reference program gives it,
+    /// counted with the space before: a .cdr's 125 % after under 100 %
+    /// before (kept as 25 % past it) shows 125 %, and 125 % typed keeps
+    /// a quarter of a line of room, not one and a quarter.
+    #[test]
+    fn space_after_shows_and_keeps_the_reference_percent() {
+        assert_eq!(after_shown(25.0, 100.0), 125.0);
+        assert_eq!(after_kept(125.0, 100.0), 25.0);
+        assert_eq!(after_kept(125.0, 150.0), 0.0);
+        assert_eq!(after_shown(0.0, 100.0), 0.0);
+        assert_eq!(after_kept(60.0, 100.0), 0.0);
+        for v in [101.0, 125.0, 300.0] {
+            assert_eq!(after_shown(after_kept(v, 100.0), 100.0), v);
+        }
+    }
+
     /// #4869: dragging in the text's fill picker adds only the colour let
     /// go on to the document palette, not every shade passed over.
     #[test]
@@ -2237,6 +2455,47 @@ mod tests {
         assert_eq!(app.doc().palette.len(), before + 1);
         assert_eq!(app.doc().palette.last(), Some(&tracedraw_core::Color::rgb8(200, 190, 40)));
         assert_eq!(app.doc().find_shape(id).unwrap().fill, Fill::Solid(tracedraw_core::Color::rgb8(200, 190, 40)));
+    }
+
+    /// #6030: dragging in the text outline picker adds only the colour let
+    /// go on to the document palette, not one swatch per shade passed
+    /// over; a background given to the characters joins it too.
+    #[test]
+    fn a_drag_in_the_text_outline_picker_adds_one_palette_colour() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::TextSpan::new("Hi", "Sans", 24.0)],
+                origin: tracedraw_core::geometry::Point::new(10.0, 10.0),
+                frame: None,
+                align: TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .unwrap();
+        app.select(vec![id]);
+        app.apply_outline_width(0.2);
+        let before = app.doc().palette.len();
+        for g in 0..20u8 {
+            app.apply_outline_color_live(Color::rgb8(30, g * 10, 200));
+        }
+        assert_eq!(app.doc().palette.len(), before);
+        app.end_live_stroke();
+        assert_eq!(app.doc().palette.len(), before + 1);
+        let last = Color::rgb8(30, 190, 200);
+        assert_eq!(app.doc().palette.last(), Some(&last));
+        let stroke = app.doc().find_shape(id).unwrap().stroke.clone().unwrap();
+        assert_eq!(stroke.color, last);
+        // One undo step takes the whole drag back.
+        app.undo();
+        let back = app.doc().find_shape(id).unwrap().stroke.clone().unwrap();
+        assert_ne!(back.color, last);
+        app.redo();
+        // The characters' background colour joins the palette.
+        let bg = Color::rgb8(180, 220, 170);
+        edit_spans(&mut app, move |sp| sp.background = Some(Fill::Solid(bg)));
+        remember_background(&mut app, bg);
+        assert!(app.doc().palette.contains(&bg));
     }
 
     /// Every text icon of the panel is in the fonts the app bundles, so

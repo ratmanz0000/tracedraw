@@ -28,6 +28,24 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
+        version: "0.60.1",
+        date: "2026-12-11",
+        title: "welcome.news.v0_60_1_title",
+        body: "welcome.news.v0_60_1_body",
+    },
+    Release {
+        version: "0.60.0",
+        date: "2026-12-10",
+        title: "welcome.news.v0_60_0_title",
+        body: "welcome.news.v0_60_0_body",
+    },
+    Release {
+        version: "0.59.0",
+        date: "2026-12-06",
+        title: "welcome.news.v0_59_0_title",
+        body: "welcome.news.v0_59_0_body",
+    },
+    Release {
         version: "0.58.0",
         date: "2026-12-04",
         title: "welcome.news.v0_58_0_title",
@@ -68,24 +86,6 @@ pub(crate) const RELEASES: &[Release] = &[
         date: "2026-11-30",
         title: "welcome.news.v0_54_1_title",
         body: "welcome.news.v0_54_1_body",
-    },
-    Release {
-        version: "0.54.0",
-        date: "2026-11-30",
-        title: "welcome.news.v0_54_0_title",
-        body: "welcome.news.v0_54_0_body",
-    },
-    Release {
-        version: "0.53.0",
-        date: "2026-11-26",
-        title: "welcome.news.v0_53_0_title",
-        body: "welcome.news.v0_53_0_body",
-    },
-    Release {
-        version: "0.52.0",
-        date: "2026-11-24",
-        title: "welcome.news.v0_52_0_title",
-        body: "welcome.news.v0_52_0_body",
     },
 ];
 

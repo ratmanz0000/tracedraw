@@ -15,6 +15,7 @@
 use crate::app::App;
 use crate::i18n::tr;
 use egui::{PointerButton, Response};
+use std::path::Path;
 use tracedraw_core::geometry::{Affine, Point, Rect};
 use tracedraw_core::{Command, ShapeId};
 
@@ -31,6 +32,8 @@ pub struct ImportPlacing {
 pub enum Placement {
     /// Its top left corner here, at its own size.
     Corner(Point),
+    /// Its centre here, at its own size.
+    Center(Point),
     /// Fitted in this box, its proportions kept, from the box's top left.
     Fit(Rect),
     /// In the middle of the page, at its own size.
@@ -68,6 +71,22 @@ pub fn grid_cells(r: Rect, cols: u32, rows: u32) -> Vec<Rect> {
 pub struct WaitingPlacement {
     pub placement: Placement,
     pub before: Vec<ShapeId>,
+    /// The contact sheet's Rasterize, for what the file brings (#5063).
+    pub rasterize: Option<crate::bitmap_modes::ConvertOptions>,
+    /// A dropped file to make one group of and line up with the files
+    /// dropped with it once it comes, at this drop point (#5883).
+    pub group_at: Option<tracedraw_core::geometry::Point>,
+}
+
+/// What else a contact sheet's cell asks of the file placed in it
+/// (#5063): the page it is on, and whether what comes is made a bitmap.
+/// A PDF of several pages gives each page a cell of its own (#5511):
+/// the file as read and the page the cell holds.
+#[derive(Debug, Clone, Default)]
+pub struct CellJob {
+    pub page: Option<tracedraw_core::PageId>,
+    pub rasterize: Option<crate::bitmap_modes::ConvertOptions>,
+    pub pdf_page: Option<(std::sync::Arc<tracedraw_io::pdf_import::ImportedPdf>, usize)>,
 }
 
 /// Several files coming in from one File > Import.
@@ -90,6 +109,7 @@ pub fn placement_transform(b: Rect, placement: Placement, page: Rect) -> Option<
     let top_left = Point::new(b.x0, b.y1);
     let t = match placement {
         Placement::Corner(p) => Affine::translate(p - top_left),
+        Placement::Center(p) => Affine::translate(p - b.center()),
         Placement::PageCenter => Affine::translate(page.center() - b.center()),
         Placement::AsInFile => Affine::IDENTITY,
         Placement::Fit(r) => {
@@ -161,6 +181,7 @@ impl App {
             Some(next) => self.import_picked(&next),
             None => {
                 self.import_cells.clear();
+            self.import_cell_jobs.clear();
                 let Some(batch) = self.import_batch.take() else {
                     return;
                 };
@@ -181,6 +202,14 @@ impl App {
         // A file picked with others that a drag laid out in a grid goes
         // to its cell.
         if let Some(cell) = self.import_cells.pop_front() {
+            let job = self.import_cell_jobs.pop_front().unwrap_or_default();
+            if let Some(page) = job.page.filter(|p| *p != self.page) {
+                if let Some(i) = self.doc().pages.iter().position(|p| p.id == page) {
+                    self.goto_page(i);
+                }
+            }
+            self.import_rasterize = job.rasterize;
+            self.import_pdf_page = job.pdf_page;
             self.import_placing = Some(ImportPlacing {
                 path: path.to_path_buf(),
                 drag_from: None,
@@ -253,6 +282,7 @@ impl App {
             // before stays, selected together.
             self.import_queue.clear();
             self.import_cells.clear();
+            self.import_cell_jobs.clear();
             self.status = tr("status.cancelled");
         }
     }
@@ -264,13 +294,35 @@ impl App {
             return;
         };
         self.status.clear();
+        self.import_at_placement(&placing.path, placement);
+    }
+
+    /// Import at a known place, retaining it if this file opens a dialog.
+    pub(crate) fn import_at_placement(&mut self, path: &Path, placement: Placement) {
         let before = self.selection.clone();
-        self.import_path_as_in_file(&placing.path);
+        let rasterize = self.import_rasterize.take();
+        match self.import_pdf_page.take() {
+            // One page of a PDF the contact sheet read (#5511).
+            Some((pdf, page)) => self.import_pdf_pages(path, &pdf, &[page], false),
+            None => self.import_path_as_in_file(path),
+        }
         if self.selection != before && !self.selection.is_empty() {
             self.apply_import_placement(placement);
-        } else if self.import_question_open() {
+            if let Some(o) = rasterize {
+                self.convert_to_bitmap_with(&o);
+            }
+            // Another file dropped at the same time may be awaiting an answer.
+            if let Some(waiting) = &mut self.import_place_waiting {
+                waiting.before.clone_from(&self.selection);
+            }
+        } else if self.import_question_path() == Some(path) {
             // The import comes once the question is answered.
-            self.import_place_waiting = Some(WaitingPlacement { placement, before });
+            self.import_place_waiting = Some(WaitingPlacement {
+                placement,
+                before,
+                rasterize,
+                group_at: None,
+            });
         }
     }
 
@@ -289,14 +341,14 @@ impl App {
             }
     }
 
-    /// Whether an import is asking a question before it reads the file.
-    fn import_question_open(&self) -> bool {
+    /// The import that waits for an answer before adding any objects.
+    pub(crate) fn import_question_path(&self) -> Option<&Path> {
         use crate::ui::dialogs::Dialog;
         match &self.dialog {
-            Dialog::PdfText(st) => st.import,
-            Dialog::PdfPassword(st) => st.import,
-            Dialog::PdfPages(_) => true,
-            _ => false,
+            Dialog::PdfText(st) if st.import => Some(&st.path),
+            Dialog::PdfPassword(st) if st.import => Some(&st.path),
+            Dialog::PdfPages(st) => Some(&st.path),
+            _ => None,
         }
     }
 
@@ -304,7 +356,7 @@ impl App {
     /// was placed once it came; called off with the question, nothing
     /// moves.
     pub fn finish_waiting_import_placement(&mut self) {
-        if self.import_place_waiting.is_none() || self.import_question_open() {
+        if self.import_place_waiting.is_none() || self.import_question_path().is_some() {
             return;
         }
         let Some(w) = self.import_place_waiting.take() else {
@@ -312,6 +364,12 @@ impl App {
         };
         if w.before != self.selection && !self.selection.is_empty() {
             self.apply_import_placement(w.placement);
+            if let Some(o) = w.rasterize {
+                self.convert_to_bitmap_with(&o);
+            }
+            if let Some(at) = w.group_at {
+                self.group_and_line_up_drop(at);
+            }
         }
     }
 

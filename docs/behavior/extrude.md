@@ -200,6 +200,8 @@ The panel shows these under the other controls; the bar has them in its
 - `extrude::tests::front_and_vanishing_bodies`
 - `extrude::tests::every_subpath_extrudes_and_holes_show_their_far_walls`
 - `extrude::tests::a_curved_side_is_one_outlined_surface`
+- `extrude::tests::overlapping_sides_draw_farther_before_nearer`
+- `extrude::tests::a_non_wrapping_piece_does_not_wrap_around_the_outline`
 - `extrude::tests::odd_values_give_no_faces`
 - `live::warped_extrusion_tests::an_envelope_on_an_extruded_object_bends_its_body`
 - `extrude::tests::area_fill_reaches_the_side_of_a_back_cylinder`
@@ -218,6 +220,7 @@ The panel shows these under the other controls; the bar has them in its
 - `extrude3d::tests::broken_values_never_panic`
 - `extrude3d::tests::a_turned_body_stays_by_the_object_with_the_vanishing_point_near`
 - `extrude3d::tests::a_turned_parallel_body_keeps_every_corner_in_its_reach`
+- `extrude3d::tests::unturned_vanishing_outlines_stay_behind_nearer_walls`
 - Given a 20 mm square, Back parallel, offset (10, 10), then the far
   face is the square at (10, 10) and only the top and right faces show,
   the top one lighter with the light from the top left.

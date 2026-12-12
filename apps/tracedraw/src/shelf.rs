@@ -144,11 +144,17 @@ pub struct Shelf {
     /// A folder being named in the docker: the folder renamed (`None`
     /// for a new one) and the name typed so far.
     pub folder_edit: Option<(Option<String>, String)>,
+    /// The folder chosen in Options > File Locations to keep the shelf
+    /// file in (#1987); `None` for the preferences folder.
+    pub dir: Option<PathBuf>,
 }
 
-/// Where the shelf is kept (desktop).
-fn path() -> Option<PathBuf> {
-    crate::settings::config_dir().map(|d| d.join("shelf.json"))
+/// Where the shelf is kept (desktop): `shelf.json` in the folder chosen
+/// for it (#1987), else in the preferences folder.
+fn path_in(dir: Option<&Path>) -> Option<PathBuf> {
+    dir.map(Path::to_path_buf)
+        .or_else(crate::settings::config_dir)
+        .map(|d| d.join("shelf.json"))
 }
 
 /// The item's name, cut to `MAX_NAME` characters, on one line.
@@ -253,7 +259,7 @@ impl Shelf {
         #[allow(unreachable_code)]
         {
             self.loaded = true;
-            if let Some(p) = path() {
+            if let Some(p) = path_in(self.dir.as_deref()) {
                 self.load_from(&p);
             }
         }
@@ -332,10 +338,38 @@ impl Shelf {
             return;
         }
         #[allow(unreachable_code)]
-        if let Some(p) = path() {
+        if let Some(p) = path_in(self.dir.as_deref()) {
             if let Err(e) = self.save_to(&p) {
                 log::warn!("could not keep the shelf in {}: {e}", p.display());
             }
+        }
+    }
+
+    /// Keep the shelf in folder `dir` from now on (`None`: the preferences
+    /// folder, #1987). A shelf file already there is read in place of the
+    /// items shown; else the items shown are written there, so nothing is
+    /// lost by moving the shelf.
+    pub fn use_folder(&mut self, dir: Option<PathBuf>) {
+        if self.dir == dir {
+            return;
+        }
+        self.ensure_loaded();
+        self.dir = dir;
+        match path_in(self.dir.as_deref()) {
+            Some(p) if p.is_file() => {
+                self.load_from(&p);
+                self.selected = None;
+                self.folder = None;
+            }
+            Some(p) => {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if let Err(e) = self.save_to(&p) {
+                    log::warn!("could not keep the shelf in {}: {e}", p.display());
+                }
+            }
+            None => {}
         }
     }
 
@@ -1140,6 +1174,39 @@ mod tests {
         assert!(item.shapes.is_empty());
         let mut shelf = Shelf::default();
         assert_eq!(shelf.push(item), None);
+    }
+
+    /// #1987: a folder chosen for the shelf receives the items shown, and
+    /// a shelf already in a folder chosen is read in their place; back to
+    /// the preferences folder, the folder's file stays.
+    #[test]
+    fn the_shelf_moves_to_a_folder_of_choice() {
+        let dir = std::env::temp_dir().join(format!("tracedraw-shelf-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::headless();
+        let a = rect(&mut app, 0.0, 0.0, 5.0, 5.0);
+        app.select(vec![a]);
+        assert!(app.shelf_add_selection());
+        let uid = app.shelf.items[0].uid;
+        assert!(app.shelf_rename(uid, "Flourish"));
+        app.shelf.use_folder(Some(dir.clone()));
+        assert!(dir.join("shelf.json").is_file());
+
+        // Another computer picks the same folder: its shelf shows those.
+        let mut other = Shelf::default();
+        other.use_folder(Some(dir.clone()));
+        assert_eq!(other.items.len(), 1);
+        assert_eq!(other.items[0].name, "Flourish");
+        other.use_folder(None);
+        assert!(dir.join("shelf.json").is_file());
+
+        // Options: the setting moves the shelf as it is applied.
+        let mut app = App::headless();
+        app.settings.shelf_folder = dir.display().to_string();
+        app.apply_runtime_settings();
+        assert_eq!(app.shelf.dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(app.shelf.items.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -67,6 +67,8 @@ struct Actions {
     collapse_all: Option<bool>,
     /// Layers Start Collapsed turned on or off (#4640).
     start_collapsed: Option<bool>,
+    /// Objects: Layers Only turned on or off (#5800).
+    layers_only: Option<bool>,
     pick: Option<LayerId>,
     select: Option<ShapeId>,
     /// An object's eye or padlock was clicked (#832).
@@ -311,13 +313,39 @@ fn effects_tip(s: &Shape) -> String {
         }
         tip.push('\n');
     }
+    for e in bitmap_effects_of(s) {
+        tip.push_str(&tr(&format!("fx.{}", e.id)));
+        if !e.visible {
+            tip.push_str(&format!(" ({})", tr("docker.effect_off")));
+        }
+        tip.push('\n');
+    }
     tip.push_str(&tr("docker.effects_toggle"));
     tip
 }
 
+/// The bitmap effects of `s`: a picture's own, or those a vector object
+/// is drawn with.
+fn bitmap_effects_of(s: &Shape) -> &[tracedraw_core::document::BitmapEffect] {
+    match &s.kind {
+        ShapeKind::Bitmap { fx: Some(st), .. } => &st.effects,
+        _ => s.raster_fx.as_ref().map_or(&[], |r| &r.effects[..]),
+    }
+}
+
+/// Whether an object's row shows the "fx" mark: it has effects, live ones
+/// or bitmap effects (#4680), and whether any of them is drawn.
+fn fx_mark(s: &Shape) -> Option<bool> {
+    let bitmap = bitmap_effects_of(s);
+    (!s.effects.is_empty() || !s.parked_effects.is_empty() || !bitmap.is_empty())
+        .then(|| !s.effects.is_empty() || bitmap.iter().any(|e| e.visible))
+}
+
 /// Switch all the effects of `id` on or off, keeping them in its effect
-/// stack (each at its place) so they come back as they were; with `id`
-/// among several selected objects, theirs too, in one undo step (#4680).
+/// stack (each at its place) so they come back as they were, its bitmap
+/// effects too (each shown or hidden, as the Properties docker does);
+/// with `id` among several selected objects, theirs too, in one undo
+/// step (#4680).
 pub(crate) fn set_object_effects_on(app: &mut App, id: ShapeId, on: bool) {
     let ids = if app.selection.len() > 1 && app.selection.contains(&id) {
         app.selection.clone()
@@ -326,6 +354,18 @@ pub(crate) fn set_object_effects_on(app: &mut App, id: ShapeId, on: bool) {
     };
     let mut cmds = Vec::new();
     for sid in ids {
+        let Some(shape) = app.doc().find_shape(sid) else {
+            continue;
+        };
+        if bitmap_effects_of(shape).iter().any(|e| e.visible != on) {
+            if let Some(c) = app.bitmap_fx_command(sid, |list| {
+                for e in list {
+                    e.visible = on;
+                }
+            }) {
+                cmds.push(c);
+            }
+        }
         let Some(shape) = app.doc().find_shape(sid) else {
             continue;
         };
@@ -1159,7 +1199,7 @@ fn layer_rows(
     active: Option<LayerId>,
     act: &mut Actions,
 ) {
-    let open = !app.objects_collapsed.contains(&layer.id);
+    let open = !app.objects_collapsed.contains(&layer.id) && !app.settings.objects_layers_only;
     let is_active = active == Some(layer.id);
     let is_selected = app.selected_layers.contains(&layer.id);
     act.layer_order.push(layer.id);
@@ -1323,9 +1363,10 @@ fn layer_rows(
         };
         // With several layers picked, the commands act on them all (#3966).
         let aimed = target_layers(app, layer.id);
+        let whole = app.settings.copy_whole_layers;
         let has = aimed
             .iter()
-            .any(|id| app.doc().layer(*id).is_ok_and(|l| !l.shapes.is_empty()));
+            .any(|id| app.doc().layer(*id).is_ok_and(|l| whole || !l.shapes.is_empty()));
         let cuttable = aimed.iter().any(|id| {
             app.doc()
                 .layer(*id)
@@ -1336,8 +1377,8 @@ fn layer_rows(
             .as_ref()
             .is_none_or(|range| range.count_within(app.doc().pages.len()) > 0);
         let range_visible = layer.page_range.is_none() || layer.visible;
-        let can_paste =
-            app.clipboard.is_some() && !layer.locked && range_available && range_visible;
+        let can_paste = (whole && !app.layer_clipboard.is_empty())
+            || (app.clipboard.is_some() && !layer.locked && range_available && range_visible);
         for key in crate::ui::context_menu_filter::ordered_keys(&[
             "docker.rename",
             new_key,
@@ -1361,6 +1402,7 @@ fn layer_rows(
             "docker.collapse_layers",
             "docker.expand_layers",
             "docker.layers_start_collapsed",
+            "docker.layers_only",
             "docker.delete_layer",
         ])
         .iter()
@@ -1653,6 +1695,14 @@ fn layer_rows(
                     let mut on = app.settings.objects_layers_start_collapsed;
                     if show_item(ui, key) && ui.itoggle(&mut on, key).clicked() {
                         act.start_collapsed = Some(on);
+                        ui.close();
+                    }
+                }
+                // Only the layers listed, back and forth (#5800).
+                "docker.layers_only" => {
+                    let mut on = app.settings.objects_layers_only;
+                    if show_item(ui, key) && ui.itoggle(&mut on, key).clicked() {
+                        act.layers_only = Some(on);
                         ui.close();
                     }
                 }
@@ -2251,10 +2301,7 @@ fn guides_row(
             }
         }
     });
-    let base = match page {
-        Some(p) => egui::Id::new(("objects_guides", p.raw())),
-        None => egui::Id::new("objects_guides"),
-    };
+    let base = guides_row_id(page);
     // The row opens to list its guidelines one by one, each with its
     // own eye and padlock (#1775).
     let open_id = base.with("open");
@@ -2330,6 +2377,15 @@ fn guides_row(
     if open && !guides.is_empty() {
         let scroll_to = reveal.then(|| picked[0]);
         guide_rows(app, ui, guides, page, base, shown, scroll_to, act);
+    }
+}
+
+/// The id of the Guides row of `page` (the master page's: `None`); its
+/// open state is kept under `.with("open")`.
+fn guides_row_id(page: Option<PageId>) -> egui::Id {
+    match page {
+        Some(p) => egui::Id::new(("objects_guides", p.raw())),
+        None => egui::Id::new("objects_guides"),
     }
 }
 
@@ -2723,8 +2779,10 @@ fn object_row(
     } else {
         Tokens::text_dim()
     };
-    // An object with effects has an "fx" mark before its eye (#4680).
-    let has_fx = !s.effects.is_empty() || !s.parked_effects.is_empty();
+    // An object with effects has an "fx" mark before its eye (#4680),
+    // bitmap effects included.
+    let fx = fx_mark(s);
+    let has_fx = fx.is_some();
     // The name stops short of the eye and padlock (and the fx mark).
     let end = if has_fx { 70.0 } else { 48.0 };
     let name_room = Rect::from_min_max(rect.min, Pos2::new(rect.right() - end, rect.max.y));
@@ -2752,8 +2810,7 @@ fn object_row(
     if e.rich_tip(tr("docker.show_hide")).clicked() {
         act.object_visible = Some((s.id, !s.visible));
     }
-    if has_fx {
-        let on = !s.effects.is_empty();
+    if let Some(on) = fx {
         let (fr, f) = hot(ui, rect, eye_x - 22.0, 20.0, base.with("fx"));
         paint_fx(ui, fr, on);
         let f = f.rich_tip_with(|| effects_tip(s));
@@ -2936,6 +2993,10 @@ fn bottom_bar(app: &mut App, ui: &mut Ui) {
     paint_bin(p, icon(delete_r), can_delete);
     let mut scoped = None;
     let mut new_range = false;
+    let mut new_desktop = false;
+    // A drawing made before the desktop layer existed, or opened from
+    // another format, can get one (D#4399).
+    let lacks_desktop = !app.doc().master.iter().any(|l| l.desktop);
     crate::ui::context_menus::filter_popup(
         egui::Popup::context_menu(&master),
         &app.settings.context_menus,
@@ -2974,6 +3035,10 @@ fn bottom_bar(app: &mut App, ui: &mut Ui) {
                     new_range = true;
                     ui.close();
                 }
+                if lacks_desktop && ui.ibutton("docker.new_desktop_layer").clicked() {
+                    new_desktop = true;
+                    ui.close();
+                }
             } else {
                 // Which kinds of master layer are drawn over the page's own
                 // layers: the ones the drawing has and the new ones (#1132).
@@ -3006,6 +3071,9 @@ fn bottom_bar(app: &mut App, ui: &mut Ui) {
     }
     if let Some(scope) = scoped {
         new_master_layer(app, scope);
+    }
+    if new_desktop {
+        new_desktop_layer(app);
     }
     if new_range {
         open_new_range_layer(app);
@@ -3094,6 +3162,20 @@ pub fn new_layer(app: &mut App) {
         .map(|l| l.id);
     app.selected_layers = app.picked_layer.into_iter().collect();
     app.objects_closed_pages.remove(&page);
+}
+
+/// Give the drawing the master page's desktop layer when it has none
+/// (D#4399), one undo step, and pick it in the docker.
+pub fn new_desktop_layer(app: &mut App) {
+    if app.doc().master.iter().any(|l| l.desktop) {
+        return;
+    }
+    app.run(Command::AddDesktopLayer {
+        name: tr("docker.desktop_layer"),
+    });
+    app.picked_layer = app.doc().master.iter().find(|l| l.desktop).map(|l| l.id);
+    app.selected_layers = app.picked_layer.into_iter().collect();
+    app.objects_master_closed = false;
 }
 
 /// Add a master layer showing on the pages `scope` names and make it
@@ -3407,6 +3489,88 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     app.picked_layer = Some(layer);
     app.selected_layers.clear();
     app.select(ids);
+    true
+}
+
+/// Options > Edit > "Copy and paste whole layers" (#5389): Copy on a
+/// layer keeps the layer itself (and the other layers picked with it):
+/// its name, visibility, printing, lock and every object on it, hidden
+/// and locked ones too, for Paste to bring in as new layers, in this
+/// drawing or another one.
+pub(crate) fn copy_whole_layers(app: &mut App, layer: LayerId) {
+    let aimed = target_layers(app, layer);
+    let doc = app.doc();
+    let copied: Vec<tracedraw_core::document::Layer> = doc
+        .all_layers()
+        .filter(|l| aimed.contains(&l.id) && !l.desktop)
+        .cloned()
+        .collect();
+    if copied.is_empty() {
+        return;
+    }
+    app.status = crate::i18n::trf(
+        "status.layers_copied",
+        &[("n", &copied.len().to_string())],
+    );
+    app.layer_clipboard = copied;
+}
+
+/// Paste the layers [`copy_whole_layers`] kept as new layers of the
+/// current page, on top, in their order, in one undo step: each with its
+/// name and settings and copies of all its objects (#5389).
+pub(crate) fn paste_whole_layers(app: &mut App) -> bool {
+    let layers = app.layer_clipboard.clone();
+    let page = app.page;
+    let mut first = true;
+    for l in &layers {
+        let add = Command::AddLayer {
+            page,
+            name: l.name.clone(),
+        };
+        let ok = if first {
+            app.engine.run(&add).is_ok()
+        } else {
+            app.engine.amend(&add).is_ok()
+        };
+        first = false;
+        if !ok {
+            break;
+        }
+        let Some(id) = app
+            .doc()
+            .page(page)
+            .ok()
+            .and_then(|p| p.layers.last())
+            .map(|l| l.id)
+        else {
+            break;
+        };
+        let mut cmds = Vec::new();
+        for s in &l.shapes {
+            let nid = app.engine.new_shape_id();
+            let shape = crate::app::reid_pub(s.clone(), nid, &mut app.engine);
+            cmds.push(Command::AddShape { layer: id, shape });
+        }
+        cmds.push(Command::SetLayerVisible {
+            layer: id,
+            visible: l.visible,
+        });
+        cmds.push(Command::SetLayerPrintable {
+            layer: id,
+            printable: l.printable,
+        });
+        cmds.push(Command::SetLayerLocked {
+            layer: id,
+            locked: l.locked,
+        });
+        if app.engine.amend_batch("Paste", &cmds).is_err() {
+            break;
+        }
+    }
+    app.status = crate::i18n::trf(
+        "status.layers_pasted",
+        &[("n", &layers.len().to_string())],
+    );
     true
 }
 
@@ -3848,6 +4012,8 @@ pub struct LayerProps {
     pub use_page_range: bool,
     pub page_range: String,
     pub in_front: bool,
+    /// The layer's own colour, for Wireframe (#5799).
+    pub color: Option<tracedraw_core::Color>,
 }
 
 impl LayerProps {
@@ -3872,6 +4038,7 @@ impl LayerProps {
                 .map(ToString::to_string)
                 .unwrap_or_else(|| (app.page_index() + 1).to_string()),
             in_front: l.in_front,
+            color: doc.layer_color(layer),
         })
     }
 
@@ -3932,6 +4099,12 @@ impl LayerProps {
                 });
             }
         }
+        if self.color != now.color {
+            cmds.push(Command::SetLayerColor {
+                layer,
+                color: self.color,
+            });
+        }
         if now.master && self.in_front != now.in_front {
             cmds.push(Command::SetLayerInFront {
                 layer,
@@ -3963,6 +4136,20 @@ pub fn layer_properties_fields(ui: &mut Ui, st: &mut LayerProps, page_count: usi
         .rich_tip(tr("docker.print_layer"));
     ui.checkbox(&mut st.locked, tr("docker.lock_layer"))
         .rich_tip(tr("docker.lock_layer"));
+    // The layer's colour, which Wireframe can draw it in (#5799).
+    ui.horizontal(|ui| {
+        let mut on = st.color.is_some();
+        if ui
+            .checkbox(&mut on, tr("docker.layer_color"))
+            .rich_tip(crate::ui::tips::pair("docker.layer_color", "docker.layer_color_tip"))
+            .changed()
+        {
+            st.color = on.then(|| st.color.unwrap_or(tracedraw_core::Color::rgb8(0, 0, 255)));
+        }
+        if let Some(c) = st.color.as_mut() {
+            crate::ui::color_picker::color_button(ui, c);
+        }
+    });
     if st.master {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -4577,17 +4764,21 @@ fn frees_clip_contents(app: &App, ids: &[ShapeId], drop: RowDrop) -> bool {
 }
 
 /// Whether rows carrying `ids` can be dropped into `target` as a
-/// PowerClip (#3053): the target lies on a layer (not in a group), is no
-/// group, is not locked nor on a locked layer, and is not among them; the
-/// objects carried lie on layers and are not locked.
+/// clip frame (#3053): the target lies on a layer (not in a group, unless
+/// Options asks, #5391), is no group, is not locked nor on a locked
+/// layer, and is not among them; the objects carried lie on layers and
+/// are not locked.
 fn can_clip_into(app: &App, ids: &[ShapeId], target: ShapeId) -> bool {
     let doc = app.doc();
     // A clip frame inside another one takes objects too (#4227); other
-    // objects must lie on a layer to become a frame.
+    // objects must lie on a layer to become a frame, or in a group when
+    // Options > Clip Frames says so (#5391).
+    let grouped = app.settings.clip_frame.grouped_frames;
     let t = match doc.shape(target) {
         Ok((_, t)) => t,
         Err(_) => match doc.find_shape(target) {
             Some(t) if matches!(t.kind, ShapeKind::ClipFrame { .. }) => t,
+            Some(t) if grouped && doc.top_level_of(target).is_some() => t,
             _ => return false,
         },
     };
@@ -4949,12 +5140,26 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     if let Some(takes) = act.desktop_takes {
         app.settings.desktop_takes_objects_beside_page = takes;
     }
+    if let Some(on) = act.layers_only {
+        app.settings.objects_layers_only = on;
+    }
     if let Some(on) = act.start_collapsed {
         app.settings.objects_layers_start_collapsed = on;
     }
     if let Some(collapse) = act.collapse_all {
         if collapse {
             app.objects_collapsed.extend(all_layer_ids(app));
+            // The Guides rows close too, the master page's and each
+            // page's (#5800: Collapse All Layers left the master page's
+            // guidelines listed).
+            let pages: Vec<Option<PageId>> = std::iter::once(None)
+                .chain(app.doc().pages.iter().map(|p| Some(p.id)))
+                .collect();
+            ui.data_mut(|d| {
+                for page in pages {
+                    d.insert_temp(guides_row_id(page).with("open"), false);
+                }
+            });
         } else {
             app.objects_collapsed.clear();
         }
@@ -5117,10 +5322,18 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
                     app.cut();
                 }
             }
+            LayerClip::Copy if app.settings.copy_whole_layers => {
+                copy_whole_layers(app, layer);
+            }
             LayerClip::Copy => {
                 if select_layer_objects(app, layer) {
                     app.copy();
                 }
+            }
+            LayerClip::Paste
+                if app.settings.copy_whole_layers && !app.layer_clipboard.is_empty() =>
+            {
+                paste_whole_layers(app);
             }
             LayerClip::Paste => {
                 paste_layer(app, layer);
@@ -5326,6 +5539,42 @@ fn select_row(
 pub(crate) mod tests {
     use super::*;
 
+    /// #5389: with the option on, Copy on a layer keeps the whole layer
+    /// and Paste in another drawing brings it in as a new layer with its
+    /// name, lock and objects, in one undo step.
+    #[test]
+    fn a_whole_layer_copies_into_another_drawing() {
+        let mut app = App::headless();
+        app.settings.copy_whole_layers = true;
+        app.new_shape(rect_kind()).expect("shape");
+        app.new_shape(rect_kind()).expect("shape");
+        let layer = app.active_layer().expect("layer");
+        app.run(Command::RenameLayer {
+            layer,
+            name: "Cut lines".into(),
+        });
+        app.run(Command::SetLayerLocked {
+            layer,
+            locked: true,
+        });
+        copy_whole_layers(&mut app, layer);
+        assert_eq!(app.layer_clipboard.len(), 1);
+
+        let mut other = App::headless();
+        other.settings.copy_whole_layers = true;
+        other.layer_clipboard = app.layer_clipboard.clone();
+        let before = other.doc().page(other.page).unwrap().layers.len();
+        assert!(paste_whole_layers(&mut other));
+        let page = other.doc().page(other.page).unwrap();
+        assert_eq!(page.layers.len(), before + 1);
+        let new = page.layers.last().unwrap();
+        assert_eq!(new.name, "Cut lines");
+        assert!(new.locked);
+        assert_eq!(new.shapes.len(), 2);
+        other.undo();
+        assert_eq!(other.doc().page(other.page).unwrap().layers.len(), before);
+    }
+
     /// #2483: in the Objects docker Shift+click selects every row from the
     /// row clicked before to this one, as in a file list, and Ctrl+click
     /// adds or takes out one object. Shift+click added the one object
@@ -5363,6 +5612,35 @@ pub(crate) mod tests {
         // No row clicked before: Shift selects the one row.
         select_row(&mut app, rows[4], &rows, None, true, false);
         assert_eq!(app.selection, vec![rows[4]]);
+    }
+
+    /// #4680: the "fx" mark also shows on an object with bitmap effects,
+    /// and switches them off (hidden, kept in its list) and back on, with
+    /// its live effects.
+    #[test]
+    fn the_fx_mark_switches_bitmap_effects_too() {
+        use tracedraw_core::document::BitmapEffect;
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("shape");
+        assert_eq!(fx_mark(app.doc().find_shape(a).unwrap()), None);
+        app.select(vec![a]);
+        app.add_bitmap_effect(BitmapEffect {
+            id: "gaussian_blur".into(),
+            params: Default::default(),
+            visible: true,
+        });
+        let s = app.doc().find_shape(a).unwrap();
+        assert_eq!(bitmap_effects_of(s).len(), 1, "a bitmap effect");
+        assert_eq!(fx_mark(s), Some(true), "the mark shows it drawn");
+        assert!(effects_tip(s).contains(&tr("fx.gaussian_blur")));
+        set_object_effects_on(&mut app, a, false);
+        let s = app.doc().find_shape(a).unwrap();
+        assert_eq!(bitmap_effects_of(s).len(), 1, "kept in the list");
+        assert!(!bitmap_effects_of(s)[0].visible, "hidden");
+        assert_eq!(fx_mark(s), Some(false), "the mark shows it off");
+        set_object_effects_on(&mut app, a, true);
+        let s = app.doc().find_shape(a).unwrap();
+        assert!(bitmap_effects_of(s)[0].visible, "shown again");
     }
 
     /// #4680: the "fx" mark of an object row switches its effects off and
@@ -6849,6 +7127,30 @@ pub(crate) mod tests {
     /// every page, beside the page or on it. It is not one of the
     /// numbered master layers, and the in-front choice leaves it behind.
     #[test]
+    fn a_drawing_without_a_desktop_layer_can_get_one() {
+        // D#4399: drawings made before the desktop layer, or opened from
+        // another format, have none; one step gives it, once.
+        crate::i18n::set_language("en");
+        let mut app = without_desktop();
+        assert!(!app.doc().master.iter().any(|l| l.desktop));
+        let masters = app.doc().master.len();
+        new_desktop_layer(&mut app);
+        let desktop: Vec<&tracedraw_core::Layer> =
+            app.doc().master.iter().filter(|l| l.desktop).collect();
+        assert_eq!(desktop.len(), 1);
+        assert_eq!(desktop[0].name, "Desktop");
+        assert_eq!(desktop[0].scope, MasterScope::All);
+        assert_eq!(app.picked_layer, Some(desktop[0].id));
+        // A second time adds nothing.
+        new_desktop_layer(&mut app);
+        assert_eq!(app.doc().master.len(), masters + 1);
+        // Objects put beside the page go to it, as in a new drawing.
+        assert!(app.desktop_layer().is_some());
+        app.undo();
+        assert!(!app.doc().master.iter().any(|l| l.desktop));
+    }
+
+    #[test]
     fn a_new_drawing_has_a_desktop_shared_by_every_page() {
         let mut app = App::headless();
         let desktop: Vec<&tracedraw_core::Layer> =
@@ -8244,6 +8546,37 @@ mod drag_tests {
         app2.run(Command::SetLocked { shapes: vec![x], locked: true });
         assert!(!can_clip_into(&app2, &[y], x));
         assert!(!can_clip_into(&app2, &[y], y), "not into itself");
+    }
+
+    /// #5391: an object inside a group takes rows dropped on it only
+    /// when Options > Clip Frames says so; then it becomes a clip frame
+    /// where it lies in the group, in one undo step.
+    #[test]
+    fn an_object_in_a_group_takes_dropped_rows_when_options_say_so() {
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("a");
+        let b = app.new_shape(rect_kind()).expect("b");
+        let c = app.new_shape(rect_kind()).expect("c");
+        app.select(vec![a, b]);
+        app.group_selection();
+        let group = app.doc().top_level_of(a).expect("group");
+        assert_ne!(group, a);
+        assert!(!app.settings.clip_frame.grouped_frames, "off at first");
+        assert!(!can_clip_into(&app, &[c], a));
+        clip_rows(&mut app, &[c], a);
+        assert!(app.doc().shape(c).is_ok(), "refused while off");
+        app.settings.clip_frame.grouped_frames = true;
+        assert!(can_clip_into(&app, &[c], a));
+        assert!(!can_clip_into(&app, &[group], a), "not the group into its own object");
+        clip_rows(&mut app, &[c], a);
+        assert!(matches!(
+            app.doc().find_shape(a).map(|s| &s.kind),
+            Some(ShapeKind::ClipFrame { contents, .. }) if contents.len() == 1
+        ));
+        assert_eq!(app.doc().top_level_of(a), Some(group));
+        app.undo();
+        assert!(app.doc().shape(c).is_ok());
+        assert!(matches!(app.doc().find_shape(a).map(|s| &s.kind), Some(ShapeKind::Rect { .. })));
     }
 
     /// #3935: an object of the facing page selected with the current

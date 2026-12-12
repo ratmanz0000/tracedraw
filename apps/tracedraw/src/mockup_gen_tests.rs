@@ -540,6 +540,38 @@ fn merge_mode_opacity_light_and_grain_go_on_the_print() {
     assert!(points[w - 1].y > points[0].y + 1.0, "{:?} {:?}", points[0], points[w - 1]);
 }
 
+/// #5377: a colour chosen beside the opacity prints the design in that
+/// one colour; none keeps its own colours.
+#[test]
+fn a_chosen_colour_prints_the_design_in_it() {
+    fn fills(s: &tracedraw_core::Shape, out: &mut Vec<Color>) {
+        if let Fill::Solid(c) = &s.fill {
+            out.push(*c);
+        }
+        if let ShapeKind::Group { children } = &s.kind {
+            for c in children {
+                fills(c, out);
+            }
+        }
+    }
+    let green = Color::rgb8(0, 160, 60);
+    for color in [None, Some(green)] {
+        let mut app = App::headless();
+        design(&mut app);
+        let mut s = settings("shirt-white");
+        s.areas[0].color = color;
+        app.apply_mockup(&s);
+        let (_, d) = parts(&app, app.selection[0]);
+        let mut found = Vec::new();
+        fills(&d, &mut found);
+        assert_eq!(found.len(), 2, "{found:?}");
+        match color {
+            Some(c) => assert!(found.iter().all(|f| *f == c), "{found:?}"),
+            None => assert!(found.contains(&Color::rgb8(220, 30, 30)), "{found:?}"),
+        }
+    }
+}
+
 #[test]
 fn an_area_from_a_selected_rectangle_and_the_live_preview() {
     let mut app = App::headless();

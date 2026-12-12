@@ -45,6 +45,7 @@ Werkzeugs.
   Gleitbewegung statt in einem Sprung; je schneller Sie das Rad drehen, desto
   kürzer. Aus: jede Rastung zoomt sofort.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] wie stark eine Rastung hinein- oder herauszoomt,

@@ -73,6 +73,7 @@ pub mod fill_tool_bars;
 pub mod focus_bar;
 pub mod font_list;
 pub mod chart_dialog;
+pub mod font_gallery;
 pub mod font_manager;
 pub mod font_sampler;
 pub mod formula_dialog;
@@ -131,10 +132,13 @@ pub mod shelf_docker;
 pub mod simple;
 pub mod sizes;
 pub mod slider;
+pub(crate) mod stars_show;
 pub mod status;
+pub mod help_strip;
 pub mod straighten_dialog;
 pub mod stretch_zones_dialog;
 pub mod pixel_bar;
+pub mod pixel_brush_ui;
 pub mod pixel_canvas;
 pub mod pixel_layers;
 pub mod pixel_cmds;
@@ -143,6 +147,7 @@ pub mod pixel_menu_icons;
 pub mod pixel_mode;
 pub mod pixel_styles;
 pub mod pixel_lights;
+pub mod pixel_lotc;
 pub mod symmetry_bar;
 pub mod font_size_popup;
 pub mod tab_focus;
@@ -153,6 +158,7 @@ pub mod text_bar;
 pub mod text_docker;
 pub mod text_field_menu;
 pub mod text_path_bar;
+pub mod opentype_popup;
 pub mod time_tracker;
 pub mod workflow;
 pub mod trace_dialog;
@@ -187,6 +193,8 @@ pub mod welcome;
 pub mod window_bars;
 pub mod windows;
 pub mod writing_tools;
+#[cfg(test)]
+mod panel_layout_tests;
 
 use crate::app::App;
 use crate::canvas;
@@ -202,11 +210,44 @@ use tracedraw_core::geometry::Point;
 /// bars and panels relative to the scaling the system gives the monitor
 /// the window is on, as other programs size themselves. 1 (100 %) is the
 /// system's size; 0 (no choice made) is 100 % too.
-pub(crate) fn apply_ui_scale(ctx: &egui::Context, size: f32) {
+///
+/// With `sharp` (Customization > Appearance > Sharp interface, D#5140)
+/// the size is rounded to a whole number of screen pixels per interface
+/// point: on a monitor the system scales by 125 % the interface is drawn
+/// one point to one pixel, so lines, icons and text fall on whole pixels
+/// instead of being smoothed across two.
+pub(crate) fn apply_ui_scale(ctx: &egui::Context, size: f32, sharp: bool) {
+    let wanted = BASE_ZOOM * interface_size(size);
+    let factor = match ctx.native_pixels_per_point() {
+        Some(native) if sharp => sharp_zoom(wanted, native) / wanted,
+        _ => 1.0,
+    };
+    SHARP_FACTOR.store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let zoom = ui_zoom(size);
     if (ctx.zoom_factor() - zoom).abs() > 0.001 {
         ctx.set_zoom_factor(zoom);
     }
+    // Glyphs placed at quarter pixels look soft; on whole pixels they
+    // are as sharp as the font allows.
+    let binning = !sharp;
+    if ctx.global_style().visuals.text_options.subpixel_binning != binning {
+        ctx.all_styles_mut(|s| s.visuals.text_options.subpixel_binning = binning);
+    }
+}
+
+/// How much the sharp interface changes the chosen size (1 when it is
+/// off), so that drawings at zoom 100 % keep their real size.
+static SHARP_FACTOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// The zoom factor nearest `zoom` that gives a whole number of screen
+/// pixels per point on a monitor of `native` pixels per point: at least
+/// one, halves going to the smaller size.
+pub(crate) fn sharp_zoom(zoom: f32, native: f32) -> f32 {
+    if !(native > 0.0 && zoom > 0.0) {
+        return zoom;
+    }
+    let pixels = ((zoom * native) - 0.01).round().max(1.0);
+    pixels / native
 }
 
 /// Use the theme the preferences name, when it is not the one in use.
@@ -305,7 +346,8 @@ pub(crate) fn interface_size(size: f32) -> f32 {
 /// The zoom factor of the interface size `size`: egui multiplies the
 /// monitor's own scaling by it.
 pub(crate) fn ui_zoom(size: f32) -> f32 {
-    BASE_ZOOM * interface_size(size)
+    let sharp = f32::from_bits(SHARP_FACTOR.load(std::sync::atomic::Ordering::Relaxed));
+    BASE_ZOOM * interface_size(size) * sharp
 }
 
 /// A slider whose rail shows on the white and light grey panels. egui
@@ -357,6 +399,9 @@ fn set_window_title(ctx: &egui::Context, title: String) {
 }
 
 pub fn root(app: &mut App, ui: &mut Ui) {
+    // The thank-you for the stars on GitHub takes this frame's keys and
+    // clicks while it plays.
+    stars_show::begin(app, ui.ctx());
     let steps = app.step_merge_start();
     // The Color Eyedropper's sample of the window's pixels (#3040).
     app.screen_sample_frame(ui.ctx());
@@ -380,10 +425,15 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     detached::show(app, &ctx);
     // Sample from Screen: a cover over everything takes the next click.
     app.screen_pick_cover(&ctx);
+    if stars_show::show(&ctx) {
+        app.open_url(env!("CARGO_PKG_REPOSITORY"));
+    }
     // An import that asked a question first goes where it was placed.
     app.finish_waiting_import_placement();
     // The next of several files picked with File > Import (#2695).
     app.advance_import_queue();
+    // The next file dropped while an import was asking (#5883).
+    app.advance_drop_queue();
     keynav::end_frame(ui.ctx());
     tab_focus::end(ui.ctx());
     // The steps a number field made one after another are one undo step.
@@ -447,6 +497,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     app.objects_layer_rows.clear();
     app.objects_docker_rect = None;
     app.palette_strip_rects.clear();
+    app.parked_spots_prev = std::mem::take(&mut app.parked_spots);
     app.docker_preview_point = None;
     let ctx = ui.ctx().clone();
     // Pixels are measured at the active drawing's resolution, distances
@@ -457,9 +508,14 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     phone::update(&ctx);
     // Options > Tools > Curves: palm rejection on Android (#1832).
     crate::palm::set_enabled(app.settings.curves.pen_ignores_hand);
-    apply_ui_scale(&ctx, crate::settings::effective_ui_size(&app.settings));
     crate::theme::set_button_sizes(app.settings.button_size, app.settings.toolbox_button_size);
     apply_theme(&ctx, &crate::settings::effective_theme(&app.settings));
+    // After the theme, which sets the text options anew.
+    apply_ui_scale(
+        &ctx,
+        crate::settings::effective_ui_size(&app.settings),
+        app.settings.sharp_ui,
+    );
     apply_shadows(&ctx, app.settings.ui_shadows && !software_renderer());
     // Customization > Appearance > Translucent menus.
     crate::theme::set_menu_opacity(
@@ -485,7 +541,14 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             Some((app.status.clone(), crate::ui::dialogs::OptionsPage::General));
     }
     crate::ui::icons::set_colored(app.settings.colored_icons);
+    crate::ui::dockers::set_arrows_drawn(app.settings.arrowheads_drawn);
     crate::ui::field::set_drag_on_box(app.settings.drag_number_boxes);
+    crate::ui::field::set_tall_fields(app.settings.tall_number_boxes);
+    crate::ui::propbar::set_alt_node_pics(app.settings.alt_node_icons);
+    crate::ui::field::set_value_bars(app.settings.value_bars);
+    crate::ui::field::set_graduated(app.settings.graduated_sliders);
+    crate::ui::help_strip::begin_frame(app.settings.help_strip);
+    crate::ui::propbar::set_names_above(app.settings.propbar_names_above);
     menus::invoke::set_bindings(&app.settings.shortcuts);
     menus::set_command_icons(&app.settings.command_icons);
     // F1: the Help page of the open dialog, the docker or the tool.
@@ -498,6 +561,16 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
     // The menu bar and an open menu or list take their keys first, so
     // that the arrows never nudge the drawing then (#1839).
     // The preview owns its keys until it returns to the drawing.
+    // One Undo memory budget for all the open drawings (#5006).
+    app.share_undo_budget();
+    // A bar button's shortcut no property bar ran (#5040): the bar is
+    // hidden.
+    if let Some(id) = crate::ui::propbar::age_bar_command() {
+        app.status = crate::i18n::trf(
+            "status.command_unavailable",
+            &[("name", &crate::ui::propbar::bar_command_name(&id))],
+        );
+    }
     if !app.fullscreen_preview {
         keynav::frame(&ctx, app.shortcut_editor.capture.is_some());
         app.keyboard(&ctx);
@@ -655,6 +728,8 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             let split = full.right() - crate::window_buttons::WIDTH;
             let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom()));
             let right = egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max);
+            let field_id = egui::Id::new(command_search::FIELD_RECT);
+            ui.ctx().data_mut(|d| d.remove::<egui::Rect>(field_id));
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| menus(app, ui));
             // The bar takes the whole width it is given: the empty part
             // starts after its last title. Taken from the bar's width it
@@ -667,9 +742,16 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
                 .and_then(|(titles, _)| titles.iter().map(|r| r.right()).reduce(f32::max))
                 .unwrap_or(left.left())
                 .clamp(left.left(), split);
+            // The Find Functions field stands at the end of that part:
+            // the title area stops before it. Laid over the field, it took
+            // the field's clicks (#5684).
+            let end = ui
+                .ctx()
+                .data(|d| d.get_temp::<egui::Rect>(field_id))
+                .map_or(split, |f| f.left().clamp(used, split));
             let gap = egui::Rect::from_min_max(
                 egui::pos2(used, full.top()),
-                egui::pos2(split, full.bottom()),
+                egui::pos2(end, full.bottom()),
             );
             crate::window_buttons::title_area(ui, gap);
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
@@ -949,6 +1031,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| welcome::welcome_screen(app, ui));
         update_card::show(app, &ctx);
         command_search::show(app, &ctx);
+        crate::ui::workflow::window(app, &ctx);
         dialogs::show(app, &ctx);
         return;
     }
@@ -959,6 +1042,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .show(ui, |_| {});
         update_card::show(app, &ctx);
         command_search::show(app, &ctx);
+        crate::ui::workflow::window(app, &ctx);
         dialogs::show(app, &ctx);
         return;
     }
@@ -968,6 +1052,7 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             .show(ui, |ui| preview::page_sorter(app, ui));
         update_card::show(app, &ctx);
         command_search::show(app, &ctx);
+        crate::ui::workflow::window(app, &ctx);
         dialogs::show(app, &ctx);
         return;
     }
@@ -999,10 +1084,14 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         effect_picker::show(app, &ctx);
         crate::sprayer_presets::library_window(app, &ctx);
         crate::cut_tools::grid_cut_window(app, &ctx);
+        crate::cut_tools::sector_cut_window(app, &ctx);
         crate::perspective_draw::show_bar(app, &ctx);
     }
     update_card::show(app, &ctx);
     command_search::show(app, &ctx);
+    // Tools > Workflow: a window beside the main window, not a dialog
+    // (#5144); a dialog opened after it blocks it with the rest.
+    crate::ui::workflow::window(app, &ctx);
     dialogs::show(app, &ctx);
     // A change this frame made to a master shows on its clones at once.
     let before = app.engine.revision();
@@ -1156,6 +1245,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     );
     app.canvas_rect = canvas_rect;
     app.anchor_view(canvas_rect.min);
+    crate::window_drop::note_active(app, ui.ctx());
 
     if app.fit_pending {
         app.view.fit(app.fit_rect(), canvas_rect);
@@ -1201,7 +1291,12 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         // not in a touchpad's fine steps, and whether it held a pinch.
         let mut wheel_notched = false;
         let mut pinched = false;
-        let (scroll, notches, any_notches, zoom_delta, mods) = ui.input(|i| {
+        // Options > Zoom/Pan > "Wheel notches zoom, smooth scrolling pans"
+        // (#5474): a touchpad's or smooth-scrolling mouse's fine steps
+        // (point units) pan while the wheel's notches zoom. Off at first.
+        let pixel_pans = app.settings.wheel_zooms && app.settings.smooth_scroll_pans;
+        let mut pixel_pan = egui::Vec2::ZERO;
+        let (scroll, notches, any_notches, zoom_delta, mods, fingers) = ui.input(|i| {
             // Wheel notches this frame (the smoothed delta is spread
             // over several frames, so the zoom steps come from the
             // raw events).
@@ -1216,6 +1311,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         phase,
                         ..
                     } => {
+                        if pixel_pans
+                            && *u == egui::MouseWheelUnit::Point
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.command
+                        {
+                            if *phase == egui::TouchPhase::Move {
+                                pixel_pan += *delta;
+                            }
+                            return 0.0;
+                        }
                         if *phase == egui::TouchPhase::Move {
                             let scale = match u {
                                 egui::MouseWheelUnit::Point => 1.0,
@@ -1253,6 +1358,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                 any_notches,
                 i.zoom_delta(),
                 i.modifiers,
+                i.multi_touch().is_some(),
             )
         });
         let hover = response.hover_pos().or_else(|| {
@@ -1283,11 +1389,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             };
             let anchor = if app.settings.wheel_zoom_centers && zoom_delta == 1.0 && wheel_zooms {
                 let center = canvas_rect.center();
-                if notches != 0.0 && h != center {
-                    app.view.pan(center - h);
+                // Where the pointer is, a pointer the last notch sent to
+                // the middle and the system has not moved yet included
+                // (#5839).
+                let at = crate::view_motion::pointer_after_warp(h, &mut app.wheel_warp);
+                if notches != 0.0 && at != center {
+                    app.view.pan(center - at);
                     if !crate::files::WEB {
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::CursorPosition(center));
+                        app.wheel_warp = Some((h, center));
                     }
                 }
                 center
@@ -1312,13 +1423,44 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     .ctx()
                     .data(|d| d.get_temp::<bool>(pan_id))
                     .unwrap_or(false);
-            if ctrl_pans {
+            // Ctrl+wheel turned in notches (a mouse wheel): egui makes it
+            // a zoom of its own size, spread over a few frames, and one
+            // notch at a 1 % step zoomed from 38 % to 214 %. A notch
+            // zooms by Zoom per wheel notch, as a plain notch does
+            // (#5855); a pinch and a touchpad's fine steps keep egui's
+            // even zoom.
+            let notch_id = egui::Id::new("ctrl_wheel_notched");
+            if (mods.ctrl || mods.command) && wheel_points != egui::Vec2::ZERO {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(notch_id, wheel_notched));
+            }
+            let ctrl_notches = zoom_delta != 1.0
+                && !pinched
+                && !fingers
+                && ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(notch_id))
+                    .unwrap_or(false);
+            if pixel_pan != egui::Vec2::ZERO && zoom_delta == 1.0 {
+                app.view.pan(pixel_pan);
+            } else if ctrl_pans {
                 if wheel_points != egui::Vec2::ZERO {
                     app.view.pan(if wheel_points.y != 0.0 {
                         egui::vec2(wheel_points.y, wheel_points.x)
                     } else {
                         wheel_points
                     });
+                }
+            } else if ctrl_notches {
+                if notches != 0.0 {
+                    if app.settings.smooth_zoom && !app.settings.light_zoom {
+                        let now = ui.input(|i| i.time);
+                        app.zoom_glide.set_eased(app.settings.eased_zoom);
+                        app.zoom_glide.add(notches, step, anchor, now, &app.view);
+                    } else {
+                        app.zoom_glide.stop();
+                        app.view.zoom_at(anchor, zoom_factor);
+                    }
                 }
             } else if zoom_delta != 1.0 {
                 app.view.zoom_at(h, zoom_delta);
@@ -1335,6 +1477,17 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         scroll
                     });
                 } else if !mods.shift && (zoom_glide_notches != 0.0 || zoom_now_notches != 0.0) {
+                    // A fast wheel zooms more a notch, with the option on
+                    // (#1648).
+                    if app.settings.zoom_wheel_speed {
+                        let now = ui.input(|i| i.time);
+                        let all = zoom_glide_notches + zoom_now_notches;
+                        let k = app.zoom_glide.boosted_notches(all, now) / all;
+                        if k.is_finite() {
+                            zoom_glide_notches *= k;
+                            zoom_now_notches *= k;
+                        }
+                    }
                     // A notch zooms in one glide over a few frames instead
                     // of one jump; its frames multiply to the step a
                     // notch (#766), in the browser too (#1016). The glide
@@ -1348,6 +1501,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                         // Light zoom: no glide, one jump a notch.
                         if app.settings.smooth_zoom && !app.settings.light_zoom {
                             let now = ui.input(|i| i.time);
+                            app.zoom_glide.set_eased(app.settings.eased_zoom);
                             app.zoom_glide.add(zoom_glide_notches, step, anchor, now, &app.view);
                         } else {
                             app.zoom_glide.stop();
@@ -1450,6 +1604,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     extrude_bar::draw_handles(app, &painter);
     crop_bar::draw_area(app, &painter, canvas_rect);
     crop_bar::canvas_buttons(app, ui, canvas_rect);
+    opentype_popup::canvas_button(app, ui, canvas_rect);
     canvas::draw_docker_preview(app, &painter);
     crate::step_repeat::draw_preview(app, &painter);
     canvas::draw_live_guides(app, &painter, canvas_rect);
@@ -1462,6 +1617,8 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     context::context_menu(app, ui, &response);
     crate::drop_menu::drop_menu_ui(app, ui);
     crate::fill_tool::node_bar(app, ui);
+    app.end_stale_arrow_preview(ui.ctx().cumulative_pass_nr());
+    crate::color_points::point_bar(app, ui);
     let listen = response.hovered()
         && matches!(app.dialog, crate::ui::dialogs::Dialog::None)
         && !app.editing_text()
@@ -1470,6 +1627,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 
     // Scrollbars, document navigator, page tabs, Navigator button.
     window_bars::window_bars(app, ui, full, canvas_rect, ruler);
+    help_strip::draw(app, ui, canvas_rect);
 
     if app.show_rulers {
         rulers::rulers(app, ui, full);
@@ -1837,6 +1995,39 @@ mod tests {
         assert_eq!(50.0 / super::wheel_notch(Point, false), 1.0);
         // A zero line speed never divides by zero.
         assert!(super::smooth_wheel_notch(Line, 0.0, 800.0, false) >= 1.0);
+    }
+
+    /// D#5140: the sharp interface gives whole screen pixels per point:
+    /// at 125 % one pixel (a little smaller than the system's size), at
+    /// 150 % one too (halves go to the smaller size), at 175 % two, and
+    /// a monitor at 100 % or 200 % keeps the chosen size.
+    #[test]
+    fn the_sharp_interface_falls_on_whole_pixels() {
+        let px = |zoom: f32, native: f32| sharp_zoom(zoom, native) * native;
+        for (zoom, native, pixels) in [
+            (1.0, 1.25, 1.0),
+            (1.0, 1.5, 1.0),
+            (1.0, 1.75, 2.0),
+            (1.0, 1.0, 1.0),
+            (1.0, 2.0, 2.0),
+            (1.25, 2.0, 2.0),
+            (1.5, 1.25, 2.0),
+            (0.5, 1.0, 1.0),
+        ] {
+            assert!(
+                (px(zoom, native) - pixels).abs() < 1e-4,
+                "{zoom} at {native}"
+            );
+        }
+        assert_eq!(sharp_zoom(1.0, 0.0), 1.0);
+        // Off, the interface keeps the chosen size and smooth glyph places.
+        let ctx = egui::Context::default();
+        apply_ui_scale(&ctx, 1.25, false);
+        assert!((ui_zoom(1.25) - 1.25).abs() < 1e-6);
+        assert!(ctx.global_style().visuals.text_options.subpixel_binning);
+        apply_ui_scale(&ctx, 1.0, true);
+        assert!(!ctx.global_style().visuals.text_options.subpixel_binning);
+        apply_ui_scale(&ctx, 1.0, false);
     }
 
     #[test]
@@ -2746,6 +2937,8 @@ mod tests {
     fn ctrl_from_the_keys_on_the_drawing_keeps_the_pen_to_the_constrain_angle() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        // Ctrl chosen as the constrain key (Options > Tools; Shift at first, #5655).
+        app.settings.curves.constrain_key = crate::prefs::ConstrainKey::Ctrl;
         app.settings.autocorrect.enabled = false;
         app.show_welcome = false;
         app.set_workspace(crate::app::Workspace::Touch);
@@ -3514,6 +3707,47 @@ mod tests {
         egui::Popup::close_all(&ctx);
         key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
         assert!(app.selection.is_empty());
+    }
+
+    /// A picture imported is one undo step, Import: Ctrl+Z takes it away
+    /// at once and Ctrl+Shift+Z brings it back (#5882: its link to the
+    /// file was a step of its own, so the first Ctrl+Z seemed to do
+    /// nothing).
+    #[test]
+    fn a_picture_imported_goes_and_comes_back_with_one_key_each() {
+        use egui::{Key, Modifiers};
+        let ctx = crate::theme::ui_context();
+        let mut app = mixed_app();
+        app.show_welcome = false;
+        frame(&ctx, &mut app);
+        let dir = std::env::temp_dir().join("td-import-undo-5882");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let png = dir.join("picture.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 30, 255]))
+            .save(&png)
+            .expect("png");
+        let n0 = shape_count(&app);
+        app.import_picked_many(vec![png]);
+        frame(&ctx, &mut app);
+        let at = app.canvas_rect.center();
+        click(&ctx, &mut app, at, egui::PointerButton::Primary);
+        assert_eq!(shape_count(&app), n0 + 1, "placed");
+        let id = app.selection[0];
+        assert!(app.bitmap_link(id).is_some(), "linked to its file");
+        assert_eq!(app.engine.undo_label(), Some("Import"));
+        key(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(shape_count(&app), n0, "one Ctrl+Z takes it away");
+        assert_eq!(app.engine.redo_label(), Some("Import"));
+        key(
+            &ctx,
+            &mut app,
+            Key::Z,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        assert_eq!(shape_count(&app), n0 + 1, "one Ctrl+Shift+Z brings it back");
+        assert!(app.bitmap_link(id).is_some(), "with its link");
+        assert_eq!(app.engine.redo_label(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The browser reports its dark mode as the system theme: the

@@ -1104,3 +1104,102 @@ fn break_apart_and_combine_keep_frame_text_as_text() {
     );
     assert_eq!(app.engine.undo_label(), Some("Combine"));
 }
+
+/// #5002: lines of text pasted from another program come as one text per
+/// line, each placed by its own move rather than by its starting point;
+/// Combine makes them one text (not curves), lines in reading order, the
+/// top line keeping its place.
+#[test]
+fn combine_joins_texts_placed_by_their_own_moves() {
+    tracedraw_text::install();
+    let mut app = App::headless();
+    let mut line = |s: &str, at: (f64, f64)| -> ShapeId {
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::document::TextSpan::new(s, "Sans", 24.0)],
+                origin: Point::new(0.0, 0.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.run(tracedraw_core::Command::TransformShapes {
+            shapes: vec![id],
+            transform: tracedraw_core::geometry::Affine::translate(at),
+        });
+        id
+    };
+    let second = line("second line", (20.0, 90.0));
+    let first = line("first line", (20.0, 100.0));
+    let place = app.doc().find_shape(first).expect("first").bounds();
+    app.select(vec![second, first]);
+    app.combine();
+    assert_eq!(app.selection.len(), 1);
+    let one = app.doc().find_shape(app.selection[0]).expect("combined");
+    assert!(
+        matches!(&one.kind, ShapeKind::Text { spans, frame: None, .. } if spans_text(spans) == "first line\nsecond line"),
+        "{:?}",
+        one.kind
+    );
+    let b = one.bounds();
+    assert!(
+        (b.x0 - place.x0).abs() < 0.5 && (b.y1 - place.y1).abs() < 0.5,
+        "{b:?} {place:?}"
+    );
+}
+
+/// #5574: words broken apart, one of them scaled to twice its size; with
+/// the option on Combine makes one text of them (the scaled word's
+/// letters twice the size), with it off the old way (curves) stays.
+#[test]
+fn combine_keeps_texts_sized_apart_as_text_with_the_option() {
+    let setup = |loose: bool| -> (App, Vec<ShapeId>) {
+        let mut app = App::headless();
+        app.settings.combine_text_loose = loose;
+        let id = text(&mut app, Point::new(20.0, 200.0), "big small");
+        app.select(vec![id]);
+        app.break_apart();
+        let words = app.selection.clone();
+        let c = center(&app, words[0]);
+        app.run(tracedraw_core::Command::TransformShapes {
+            shapes: vec![words[0]],
+            transform: tracedraw_core::geometry::Affine::translate(c.to_vec2())
+                * tracedraw_core::geometry::Affine::scale(2.0)
+                * tracedraw_core::geometry::Affine::translate(-c.to_vec2()),
+        });
+        (app, words)
+    };
+    let (mut app, words) = setup(false);
+    app.select(words.clone());
+    app.combine();
+    let one = app.doc().find_shape(app.selection[0]).expect("combined");
+    assert!(!matches!(one.kind, ShapeKind::Text { .. }), "off: as before");
+
+    let (mut app, words) = setup(true);
+    let size = |app: &App, id: ShapeId| match &app.doc().find_shape(id).expect("t").kind {
+        ShapeKind::Text { spans, .. } => spans[0].size_pt,
+        _ => 0.0,
+    };
+    let small = size(&app, words[1]);
+    app.select(words.clone());
+    app.combine();
+    let one = app.doc().find_shape(app.selection[0]).expect("combined").clone();
+    let ShapeKind::Text { spans, .. } = &one.kind else {
+        panic!("still text: {:?}", one.kind);
+    };
+    assert_eq!(spans_text(spans), "big small");
+    let big = spans.iter().find(|s| s.text.contains("big")).expect("big").size_pt;
+    // The word kept its look on the page: twice the small word's size.
+    let small_now = spans.iter().find(|s| s.text.contains("small")).expect("small").size_pt;
+    assert!((big / small_now - 2.0).abs() < 1e-6, "{big} {small_now} {small}");
+}
+
+#[test]
+fn text_scale_ratio_takes_only_even_scales() {
+    use crate::ops::text_scale_ratio;
+    let a = [1.0, 0.0, 0.0, 1.0, 5.0, 5.0];
+    assert_eq!(text_scale_ratio(&a, &[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), Some(2.0));
+    assert_eq!(text_scale_ratio(&a, &[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), None);
+    assert_eq!(text_scale_ratio(&a, &[0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), None);
+}

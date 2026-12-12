@@ -173,3 +173,13 @@ Tests: `live::tests::layer_effect_overlays_and_fill_opacity`,
 `live::tests::an_inner_shadow_saved_without_spread_reads_back`,
 `halftone::tests::*` (dot areas, RGB, CMYK, cut and whole dots, screen
 angle and centre),
+
+## Effect rows alike
+
+Options > Appearance > Effect rows alike (off by default, #5223) gives the
+effect rows of the Properties panel one look: in the bitmap effects list
+the buttons (edit, up, down, remove) sit at the right, clear of the
+scroll bar; in the layer effects list each applied effect has an eye to
+switch it off and on and a × at the right, and each one not applied yet
+is dimmed with a + that adds it, instead of check boxes
+(`ui::dockers::tests::effect_rows_alike_line_their_buttons_up_at_the_right`).

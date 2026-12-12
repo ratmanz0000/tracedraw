@@ -115,16 +115,88 @@ pub fn pages_for_pictures(
     }
 }
 
+/// The pages of a PDF opened as pictures being made pictures (#5126):
+/// the resolution, the next page and how many there are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PagePictures {
+    pub dpi: f64,
+    pub next: usize,
+    pub total: usize,
+}
+
+/// The window of the pages being made pictures: a bar that fills page by
+/// page, and Stop, which keeps the rest of the pages as they were read
+/// (#5126). Each frame makes the next pages for a moment.
+pub fn page_pictures_window(app: &mut App, ctx: &egui::Context) {
+    let Some(job) = app.page_pictures else {
+        return;
+    };
+    let mut stop = false;
+    egui::Modal::new(egui::Id::new("pdf_page_pictures")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(crate::i18n::trf(
+            "pdf.page_pictures",
+            &[
+                ("n", &(job.next + 1).min(job.total).to_string()),
+                ("total", &job.total.to_string()),
+            ],
+        ));
+        ui.add(
+            egui::ProgressBar::new(job.next as f32 / job.total.max(1) as f32).show_percentage(),
+        );
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            if ui
+                .ibutton("pdf.page_pictures_stop")
+                .on_hover_text(crate::i18n::tr("pdf.page_pictures_stop_desc"))
+                .clicked()
+            {
+                stop = true;
+            }
+        });
+    });
+    if stop {
+        app.finish_page_pictures();
+        return;
+    }
+    // A frame's share: the window is drawn between pages.
+    app.make_page_pictures(0.15);
+    ctx.request_repaint();
+}
+
 impl App {
     /// The pages of the PDF just opened as pictures become one picture
     /// each at `dpi`, and the drawing opens with them as it is, with
     /// nothing to undo (#2570).
     pub fn opened_pages_to_pictures(&mut self, dpi: f64) {
+        let total = self.doc().pages.len();
+        self.page_pictures = Some(PagePictures { dpi, next: 0, total });
+        // The program makes them a few each frame, the window answering
+        // and saying how far it got: a book of pages at 300 or 600 dpi
+        // held it long enough for the system to call it not responding
+        // (#5126). The tests make them at once.
+        if cfg!(test) || !self.save_on_worker {
+            while self.page_pictures.is_some() {
+                self.make_page_pictures(f64::INFINITY);
+            }
+        }
+    }
+
+    /// Make the next pages of [`App::page_pictures`] pictures, for about
+    /// `seconds` (one page at least); the last one done, the drawing
+    /// starts its undo list afresh on the first page.
+    pub(crate) fn make_page_pictures(&mut self, seconds: f64) {
+        let Some(mut job) = self.page_pictures.take() else {
+            return;
+        };
         let options = crate::bitmap_modes::ConvertOptions {
-            dpi,
+            dpi: job.dpi,
             ..Default::default()
         };
-        for i in 0..self.doc().pages.len() {
+        let t = web_time::Instant::now();
+        while job.next < job.total.min(self.doc().pages.len()) {
+            let i = job.next;
+            job.next += 1;
             self.goto_page(i);
             let ids: Vec<tracedraw_core::ShapeId> = self.doc().pages[i]
                 .layers
@@ -132,12 +204,25 @@ impl App {
                 .flat_map(|l| &l.shapes)
                 .map(|s| s.id)
                 .collect();
-            if ids.is_empty() {
-                continue;
+            if !ids.is_empty() {
+                self.selection = ids;
+                self.convert_to_bitmap_with(&options);
             }
-            self.selection = ids;
-            self.convert_to_bitmap_with(&options);
+            if t.elapsed().as_secs_f64() >= seconds {
+                break;
+            }
         }
+        if job.next < job.total.min(self.doc().pages.len()) {
+            self.page_pictures = Some(job);
+            return;
+        }
+        self.finish_page_pictures();
+    }
+
+    /// The pages made pictures so far stay; the rest stay as they were
+    /// read. Back on the first page, with a fresh undo list.
+    pub(crate) fn finish_page_pictures(&mut self) {
+        self.page_pictures = None;
         self.goto_page(0);
         self.selection.clear();
         let doc = self.doc().clone();

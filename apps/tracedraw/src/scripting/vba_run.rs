@@ -47,6 +47,8 @@ pub struct Changes {
     pub simulate_overprints: Option<bool>,
     /// Zoom To Fit and the other view steps it took (#4020).
     pub view_steps: Vec<crate::view_steps::Taken>,
+    /// The macro's project as `Application.VBE` left it (#5175).
+    pub vbe: Option<Value>,
 }
 
 /// What the macro asks the app for.
@@ -264,6 +266,7 @@ fn take_changes(ctx: &mut Context, all: bool) -> Changes {
         status: h.status.take(),
         simulate_overprints: h.simulate_overprints.take(),
         view_steps: std::mem::take(&mut h.view_steps),
+        vbe: h.vbe.take(),
     }
 }
 

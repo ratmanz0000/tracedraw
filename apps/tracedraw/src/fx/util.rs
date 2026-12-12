@@ -18,6 +18,81 @@ pub fn rgb(c: u32) -> [u8; 3] {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8]
 }
 
+/// The picture with every fully transparent pixel given the colour of
+/// the nearest pixel that shows (its alpha stays 0), or `None` when no
+/// pixel is fully transparent or none shows. The colour kept under a
+/// fully transparent pixel is whatever the picture's maker left there,
+/// often black or white: an effect that looks at a pixel's neighbours
+/// without weighing them by their alpha drew that colour into the edge
+/// of a cut-out as a dark or light fringe. With the nearest colour that
+/// shows there instead, the edge goes on as the picture does.
+pub fn shown_colour_under_clear(img: &RgbaImage) -> Option<RgbaImage> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let raw = img.as_raw();
+    let n = w * h;
+    let clear = raw.chunks_exact(4).filter(|p| p[3] == 0).count();
+    if clear == 0 || clear == n || n > u32::MAX as usize - 1 {
+        return None;
+    }
+    // For each pixel the nearest one that shows, found in two sweeps
+    // that hand the answer on from neighbour to neighbour.
+    const NONE: u32 = u32::MAX;
+    let mut near: Vec<u32> = raw
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, p)| if p[3] == 0 { NONE } else { i as u32 })
+        .collect();
+    let far = |x: usize, y: usize, s: u32| -> u64 {
+        let (sx, sy) = (s as usize % w, s as usize / w);
+        let (dx, dy) = (x.abs_diff(sx) as u64, y.abs_diff(sy) as u64);
+        dx * dx + dy * dy
+    };
+    let take = |near: &mut Vec<u32>, x: usize, y: usize, nx: isize, ny: isize| {
+        if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+            return;
+        }
+        let s = near[ny as usize * w + nx as usize];
+        if s == NONE {
+            return;
+        }
+        let at = y * w + x;
+        if near[at] == NONE || far(x, y, s) < far(x, y, near[at]) {
+            near[at] = s;
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            if raw[(y * w + x) * 4 + 3] != 0 {
+                continue;
+            }
+            let (xi, yi) = (x as isize, y as isize);
+            for (nx, ny) in [(xi - 1, yi), (xi - 1, yi - 1), (xi, yi - 1), (xi + 1, yi - 1)] {
+                take(&mut near, x, y, nx, ny);
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            if raw[(y * w + x) * 4 + 3] != 0 {
+                continue;
+            }
+            let (xi, yi) = (x as isize, y as isize);
+            for (nx, ny) in [(xi + 1, yi), (xi + 1, yi + 1), (xi, yi + 1), (xi - 1, yi + 1)] {
+                take(&mut near, x, y, nx, ny);
+            }
+        }
+    }
+    let mut out = img.clone();
+    for (i, p) in out.chunks_exact_mut(4).enumerate() {
+        let s = near[i];
+        if p[3] == 0 && s != NONE {
+            let s = s as usize * 4;
+            p[..3].copy_from_slice(&raw[s..s + 3]);
+        }
+    }
+    Some(out)
+}
+
 /// A new image from `f(x, y, pixel)`.
 pub fn map_px(img: &RgbaImage, f: impl Fn(u32, u32, &Rgba<u8>) -> Rgba<u8>) -> RgbaImage {
     let mut out = ImageBuffer::new(img.width(), img.height());
@@ -582,6 +657,38 @@ pub fn shade(h: &[f32], w: u32, hgt: u32, angle: f32, depth: f32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Shade a height field as [`shade`] does, with the slopes measured
+/// against the picture's own: at `depth` 1 the steepest tenth of its
+/// slopes are fully lit or fully shadowed, whatever the picture's size,
+/// blur or contrast (D#4341: a photo's slopes span a few hundredths per
+/// pixel, so a fixed scale left the relief all but invisible). A flat
+/// picture stays flat (0.5).
+pub fn shade_relative(h: &[f32], w: u32, hgt: u32, angle: f32, depth: f32) -> Vec<f32> {
+    let at = |x: i64, y: i64| -> f32 {
+        let x = x.clamp(0, w as i64 - 1) as u32;
+        let y = y.clamp(0, hgt as i64 - 1) as u32;
+        h[(y * w + x) as usize]
+    };
+    let mut slopes: Vec<f32> = Vec::with_capacity(h.len());
+    for y in 0..hgt as i64 {
+        for x in 0..w as i64 {
+            let dx = at(x + 1, y) - at(x - 1, y);
+            let dy = at(x, y + 1) - at(x, y - 1);
+            let m = dx.hypot(dy);
+            if m > 1e-4 {
+                slopes.push(m);
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return vec![0.5; h.len()];
+    }
+    let k = (slopes.len() * 9 / 10).min(slopes.len() - 1);
+    let (_, steep, _) = slopes.select_nth_unstable_by(k, f32::total_cmp);
+    let scale = 0.5 / steep.max(1e-4);
+    shade(h, w, hgt, angle, depth * scale)
 }
 
 pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {

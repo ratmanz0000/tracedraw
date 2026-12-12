@@ -1,5 +1,5 @@
-//! The Knife tool. A cut, a straight line between two points (extended
-//! across the objects) or a freehand stroke, splits the objects it
+//! The Knife tool. A cut, a straight line between two points (only as
+//! far as it is drawn) or a freehand stroke, splits the objects it
 //! crosses: the selection, or every object on the page's unlocked layers.
 //! Closed objects lose a band along the cut (as wide as the bar's gap, a
 //! hair when the parts should meet) and each separate piece becomes an
@@ -52,9 +52,12 @@ impl Default for KnifeSettings {
 /// The band taken out when the parts should meet, mm.
 const HAIR: f64 = 0.01;
 
-/// The cut as a polyline: two points stretched across `reach` (a line), or
-/// the stroke as drawn.
-fn cut_line(points: &[Point], reach: Rect) -> Vec<Point> {
+/// The cut as a polyline: a straight cut is the line as drawn, between
+/// its two points, run on only by a hair at each end so a point put on an
+/// object's edge still cuts through it (#5748: the cut reaches only as
+/// far as the line is drawn, it is not stretched across the whole
+/// object); a freehand cut is the stroke as drawn.
+fn cut_line(points: &[Point], _reach: Rect) -> Vec<Point> {
     match points {
         [a, b] => {
             let d = *b - *a;
@@ -62,12 +65,38 @@ fn cut_line(points: &[Point], reach: Rect) -> Vec<Point> {
             if len < 1e-9 {
                 return points.to_vec();
             }
-            let far = (reach.width() + reach.height()) * 2.0 + (reach.center() - *a).hypot();
-            let u = d / len;
-            vec![*a - u * far, *b + u * far]
+            let u = d / len * EDGE_RUN_ON;
+            vec![*a - u, *b + u]
         }
         _ => points.to_vec(),
     }
+}
+
+/// How far a straight cut runs past each of its ends, mm: enough to go
+/// through an edge the point was put on, too little to be seen.
+const EDGE_RUN_ON: f64 = 0.05;
+
+/// Whether the stretch from `a` to `b` comes into `r`.
+fn reaches(a: Point, b: Point, r: Rect) -> bool {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-d.x, a.x - r.x0),
+        (d.x, r.x1 - a.x),
+        (-d.y, a.y - r.y0),
+        (d.y, r.y1 - a.y),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    t0 <= t1
 }
 
 /// Where the open path `path` crosses the polyline `cut`: (segment, t).
@@ -133,7 +162,10 @@ fn subpaths(path: &BezPath) -> Vec<(BezPath, bool)> {
 /// The pieces `s` (in page space) falls into along `cut` (page space),
 /// each a page-space path with whether it is closed; None when the cut
 /// does not split it.
-fn pieces_of(s: &Shape, cut: &[Point], gap: f64) -> Option<Vec<(BezPath, bool)>> {
+/// With `open` (Options > Edit > "Knife leaves the cut pieces open",
+/// #5246) a closed object's outline is cut where the cut crosses it into
+/// open curves, no line closing them along the cut.
+fn pieces_of(s: &Shape, cut: &[Point], gap: f64, open: bool) -> Option<Vec<(BezPath, bool)>> {
     let page = s.page_path();
     let closed_kind = match &s.kind {
         ShapeKind::Path { closed, .. } => *closed,
@@ -143,7 +175,22 @@ fn pieces_of(s: &Shape, cut: &[Point], gap: f64) -> Option<Vec<(BezPath, bool)>>
     };
     let mut out = Vec::new();
     let mut split = false;
-    if closed_kind {
+    if closed_kind && open {
+        for (sub, closed) in subpaths(&page) {
+            let parts = if closed {
+                open_loop_parts(&sub, cut)
+            } else {
+                let cuts = crossings(&sub, cut);
+                if cuts.is_empty() {
+                    vec![sub]
+                } else {
+                    split_open(&sub, &cuts)
+                }
+            };
+            split |= parts.len() > 1;
+            out.extend(parts.into_iter().map(|p| (p, false)));
+        }
+    } else if closed_kind {
         let band = shaping::stroke_band(cut, gap.max(HAIR), false);
         let parts = shaping::overlay_parts(&page, &band, shaping::Op::Trim);
         // Split means more than one piece, or a piece less (cut away).
@@ -169,6 +216,54 @@ fn pieces_of(s: &Shape, cut: &[Point], gap: f64) -> Option<Vec<(BezPath, bool)>>
         }
     }
     split.then_some(out)
+}
+
+/// The closed loop `sub` cut open where `cut` crosses it (#5246): the
+/// loop is opened at its start (its closing line drawn out), split at the
+/// crossings, and the piece running through the start joined back into
+/// one. One piece, still closed in shape, when the cut misses it or
+/// touches it once.
+fn open_loop_parts(sub: &BezPath, cut: &[Point]) -> Vec<BezPath> {
+    use tracedraw_core::geometry::PathEl;
+    let mut line = BezPath::new();
+    let mut start = None;
+    let mut last = None;
+    for el in sub.elements() {
+        match *el {
+            PathEl::ClosePath => {}
+            PathEl::MoveTo(p) => {
+                start = Some(p);
+                last = Some(p);
+                line.push(*el);
+            }
+            e => {
+                last = e.end_point();
+                line.push(e);
+            }
+        }
+    }
+    if let (Some(s), Some(l)) = (start, last) {
+        if (s - l).hypot() > 1e-9 {
+            line.line_to(s);
+        }
+    }
+    let cuts = crossings(&line, cut);
+    if cuts.len() < 2 {
+        return vec![sub.clone()];
+    }
+    let mut parts = split_open(&line, &cuts);
+    if parts.len() < 2 {
+        return parts;
+    }
+    // The last piece ends where the first starts (the loop's start):
+    // one curve through it.
+    let first = parts.remove(0);
+    if let Some(tail) = parts.last_mut() {
+        for el in first.elements().iter().skip(1) {
+            tail.push(*el);
+        }
+    }
+    parts
 }
 
 /// The picture `s` shows and the outline it shows it through, on the
@@ -350,6 +445,13 @@ impl App {
                 continue;
             }
             let b = s.bounds();
+            // A straight cut cuts only as far as it is drawn; an object
+            // it never came to stays whole (#5748).
+            if let [from, to] = points {
+                if !reaches(*from, *to, b.inflate(HAIR, HAIR)) {
+                    continue;
+                }
+            }
             let cut = cut_line(points, b.inflate(1.0, 1.0));
             let reach = cut
                 .iter()
@@ -397,7 +499,7 @@ impl App {
                 // picture stays where it shows, as Break Apart leaves it.
                 let mut on_page = (**frame).clone();
                 on_page.transform = s.transform * frame.transform;
-                let Some(pieces) = pieces_of(&on_page, &cut, gap) else {
+                let Some(pieces) = pieces_of(&on_page, &cut, gap, false) else {
                     continue;
                 };
                 let inv = s.transform.inverse();
@@ -460,7 +562,7 @@ impl App {
                 }
                 continue;
             }
-            let Some(pieces) = pieces_of(&s, &cut, gap) else {
+            let Some(pieces) = pieces_of(&s, &cut, gap, self.settings.knife_open_cut) else {
                 continue;
             };
             let inv = s.transform.inverse();
@@ -539,6 +641,34 @@ mod tests {
         app.doc().pages[0].layers[0].shapes.len()
     }
 
+    /// #5246: with "leave the cut pieces open" a straight cut through a
+    /// square leaves two open curves, each three sides of half the
+    /// square, no line along the cut.
+    #[test]
+    fn an_open_cut_leaves_open_curves() {
+        let mut app = App::headless();
+        app.settings.knife_open_cut = true;
+        square(&mut app);
+        app.select(Vec::new());
+        app.knife(Point::new(20.0, -10.0), Point::new(20.0, 50.0));
+        let shapes = &app.doc().pages[0].layers[0].shapes;
+        assert_eq!(shapes.len(), 2);
+        for s in shapes {
+            let ShapeKind::Path { path, closed } = &s.kind else {
+                panic!("a curve: {:?}", s.kind);
+            };
+            assert!(!closed);
+            assert!(!path
+                .elements()
+                .iter()
+                .any(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath)));
+            let b = s.bounds();
+            assert!((b.width() - 20.0).abs() < 0.05, "{b:?}");
+        }
+        app.undo();
+        assert_eq!(app.doc().pages[0].layers[0].shapes.len(), 1);
+    }
+
     /// A straight cut through the middle: two halves that meet, one undo
     /// step; with a gap they are that far apart; kept as one object they
     /// are one.
@@ -547,7 +677,7 @@ mod tests {
         let mut app = App::headless();
         square(&mut app);
         app.select(Vec::new());
-        app.knife(Point::new(20.0, 10.0), Point::new(20.0, 30.0));
+        app.knife(Point::new(20.0, -10.0), Point::new(20.0, 50.0));
         assert_eq!(count(&app), 2);
         let bounds: Vec<Rect> = app.doc().pages[0].layers[0]
             .shapes
@@ -561,7 +691,7 @@ mod tests {
         app.undo();
         assert_eq!(count(&app), 1);
         app.knife.gap = 4.0;
-        app.knife(Point::new(20.0, 10.0), Point::new(20.0, 30.0));
+        app.knife(Point::new(20.0, -10.0), Point::new(20.0, 50.0));
         let mut xs: Vec<f64> = app.doc().pages[0].layers[0]
             .shapes
             .iter()
@@ -572,12 +702,74 @@ mod tests {
         app.undo();
         app.knife.gap = 0.0;
         app.knife.one_object = true;
-        app.knife(Point::new(20.0, 10.0), Point::new(20.0, 30.0));
+        app.knife(Point::new(20.0, -10.0), Point::new(20.0, 50.0));
         assert_eq!(count(&app), 1);
         // A cut beside the object leaves it alone.
         app.undo();
         app.knife(Point::new(60.0, 0.0), Point::new(60.0, 10.0));
         assert_eq!(count(&app), 1);
+    }
+
+    /// #5748: a straight cut reaches only as far as it is drawn. A line
+    /// that stops inside a square leaves it whole; one drawn across it
+    /// cuts it; an object farther along the same line, which the drag
+    /// never came to, stays whole; an open line is split only where the
+    /// drawn cut crosses it.
+    #[test]
+    fn a_straight_cut_reaches_only_as_far_as_it_is_drawn() {
+        let mut app = App::headless();
+        square(&mut app);
+        let near = Rect::new(0.0, 0.0, 40.0, 40.0);
+        // A second square far along the line of the cut.
+        let far_id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 200.0, 40.0, 240.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.select(Vec::new());
+        let x = near.center().x;
+        // Drawn only partway into the square: nothing is cut.
+        app.knife(Point::new(x, near.y0 - 5.0), Point::new(x, near.y1 - 5.0));
+        assert_eq!(count(&app), 2, "a cut that stops inside cuts nothing");
+        // Drawn right across the near square only.
+        app.knife(Point::new(x, near.y0 - 5.0), Point::new(x, near.y1 + 5.0));
+        assert_eq!(count(&app), 3, "the near square in two, the far one whole");
+        let far = app.doc().find_shape(far_id).map(|s| s.bounds());
+        assert!(far.is_some_and(|b| (b.width() - 40.0).abs() < 0.05), "{far:?}");
+        // A cut drawn across both cuts both.
+        app.undo();
+        app.select(Vec::new());
+        app.knife(Point::new(x, near.y0 - 5.0), Point::new(x, near.y1 + 205.0));
+        assert_eq!(count(&app), 4);
+        // Points put right on the edges still cut through.
+        app.undo();
+        app.select(Vec::new());
+        app.knife(Point::new(x, near.y0), Point::new(x, near.y1));
+        assert_eq!(count(&app), 3);
+        app.undo();
+        // An open line: split where the drawn cut crosses it.
+        let mut path = BezPath::new();
+        path.move_to(Point::new(100.0, 0.0));
+        path.line_to(Point::new(100.0, 100.0));
+        let l = app
+            .new_shape(ShapeKind::Path {
+                path,
+                closed: false,
+            })
+            .expect("line");
+        app.select(vec![l]);
+        app.knife(Point::new(90.0, 10.0), Point::new(110.0, 10.0));
+        let mut heights: Vec<f64> = app
+            .selection
+            .iter()
+            .filter_map(|id| app.doc().shape_on_page(*id))
+            .map(|s| s.bounds().height())
+            .collect();
+        heights.sort_by(f64::total_cmp);
+        assert_eq!(heights.len(), 2, "{heights:?}");
+        assert!((heights[0] - 10.0).abs() < 1e-6, "{heights:?}");
     }
 
     /// A freehand cut across a square: the pieces on either side of the

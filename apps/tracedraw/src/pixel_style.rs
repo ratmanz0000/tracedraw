@@ -269,6 +269,70 @@ impl Default for GradientOverlay {
     }
 }
 
+/// A satin sheen inside the layer: light and dark bands that follow its
+/// edge, as cloth folds catch the light.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Satin {
+    pub on: bool,
+    pub color: [u8; 3],
+    pub opacity: f32,
+    pub merge: MergeMode,
+    /// Degrees, as the shadows.
+    pub angle: f32,
+    /// How far the two copies of the edge are pulled apart, pixels.
+    pub distance: f32,
+    /// How soft the bands are, pixels.
+    pub size: f32,
+    /// Dark where it would be light.
+    pub invert: bool,
+}
+
+impl Default for Satin {
+    fn default() -> Self {
+        Satin {
+            on: false,
+            color: [0, 0, 0],
+            opacity: 0.5,
+            merge: MergeMode::Multiply,
+            angle: 19.0,
+            distance: 11.0,
+            size: 14.0,
+            invert: true,
+        }
+    }
+}
+
+/// A pattern laid over the layer, keeping its see-through.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PatternOverlay {
+    pub on: bool,
+    pub pattern: crate::pixel_fill::Pattern,
+    pub color: [u8; 4],
+    pub color2: [u8; 4],
+    pub opacity: f32,
+    pub merge: MergeMode,
+    /// The pattern's cell, pixels.
+    pub scale: f32,
+    pub angle: f32,
+}
+
+impl Default for PatternOverlay {
+    fn default() -> Self {
+        PatternOverlay {
+            on: false,
+            pattern: crate::pixel_fill::Pattern::Checks,
+            color: [255, 255, 255, 255],
+            color2: [128, 128, 128, 255],
+            opacity: 1.0,
+            merge: MergeMode::Normal,
+            scale: 16.0,
+            angle: 0.0,
+        }
+    }
+}
+
 /// A layer's styles. All off by default.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -286,6 +350,8 @@ pub struct LayerStyle {
     pub inner_shadow: Shadow,
     pub bevel: Bevel,
     pub stroke: Outline,
+    pub satin: Satin,
+    pub pattern_overlay: PatternOverlay,
 }
 
 impl Default for LayerStyle {
@@ -309,6 +375,8 @@ impl Default for LayerStyle {
             inner_shadow,
             bevel: Bevel::default(),
             stroke: Outline::default(),
+            satin: Satin::default(),
+            pattern_overlay: PatternOverlay::default(),
         }
     }
 }
@@ -325,6 +393,8 @@ impl LayerStyle {
                 || self.inner_shadow.on
                 || self.bevel.on
                 || self.stroke.on
+                || self.satin.on
+                || self.pattern_overlay.on
                 || self.fill_opacity < 1.0)
     }
 
@@ -339,6 +409,8 @@ impl LayerStyle {
             self.inner_shadow.on,
             self.bevel.on,
             self.stroke.on,
+            self.satin.on,
+            self.pattern_overlay.on,
         ]
         .iter()
         .filter(|b| **b)
@@ -366,6 +438,9 @@ impl LayerStyle {
         }
         if self.stroke.on {
             r = r.max(self.stroke.size);
+        }
+        if self.satin.on {
+            r = r.max(self.satin.distance.abs() + self.satin.size);
         }
         (r.max(0.0).ceil() as u32).saturating_add(3).min(2000)
     }
@@ -595,8 +670,13 @@ pub fn render(src: &RgbaImage, style: &LayerStyle) -> RgbaImage {
     let mut content = src.clone();
     let co = style.color_overlay;
     let go = style.gradient_overlay;
-    if co.on || go.on {
+    let po = style.pattern_overlay;
+    if co.on || go.on || po.on {
         if let Some(mut pm) = to_pixmap(src) {
+            if po.on {
+                let p = pattern_picture(src, &po);
+                put(&mut pm, &p, po.merge);
+            }
             if go.on {
                 let g = gradient_picture(src, &go);
                 put(&mut pm, &g, go.merge);
@@ -633,6 +713,11 @@ pub fn render(src: &RgbaImage, style: &LayerStyle) -> RgbaImage {
         };
         put(&mut out, &colored(w, h, ig.color, &cover, ig.opacity), ig.merge);
     }
+    let sa = style.satin;
+    if sa.on && sa.opacity > 0.0 {
+        let cover = satin_cover(&alpha, w, h, &sa);
+        put(&mut out, &colored(w, h, sa.color, &cover, sa.opacity), sa.merge);
+    }
     let is = style.inner_shadow;
     if is.on && is.opacity > 0.0 {
         let (dx, dy) = fall(is.angle, is.distance);
@@ -653,6 +738,37 @@ pub fn render(src: &RgbaImage, style: &LayerStyle) -> RgbaImage {
         put(&mut out, &colored(w, h, st.color, &cover, st.opacity), st.merge);
     }
     from_pixmap(&out)
+}
+
+/// Where the satin's colour lies inside a layer of see-through `alpha`:
+/// the difference of two softened copies of it pulled apart along the
+/// satin's angle, kept inside the layer.
+pub fn satin_cover(alpha: &[f32], w: usize, h: usize, s: &Satin) -> Vec<f32> {
+    let (dx, dy) = fall(s.angle, s.distance / 2.0);
+    let a = blur(&shifted(alpha, w, h, dx, dy, 0.0), w, h, s.size);
+    let b = blur(&shifted(alpha, w, h, -dx, -dy, 0.0), w, h, s.size);
+    a.iter()
+        .zip(&b)
+        .zip(alpha)
+        .map(|((p, q), al)| {
+            let d = (p - q).abs().clamp(0.0, 1.0);
+            let d = if s.invert { 1.0 - d } else { d };
+            d * al
+        })
+        .collect()
+}
+
+/// The pattern overlay's picture over `src`, its see-through from the
+/// overlay's opacity.
+fn pattern_picture(src: &RgbaImage, po: &PatternOverlay) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    let op = po.opacity.clamp(0.0, 1.0);
+    RgbaImage::from_fn(w, h, |x, y| {
+        let t = po.pattern.at(x as f32 + 0.5, y as f32 + 0.5, po.scale.max(2.0), po.angle);
+        let m = |i: usize| (po.color[i] as f32 + (po.color2[i] as f32 - po.color[i] as f32) * t).round() as u8;
+        let a = m(3) as f32 / 255.0 * op * src.get_pixel(x, y)[3] as f32 / 255.0;
+        Rgba([m(0), m(1), m(2), (a * 255.0).round() as u8])
+    })
 }
 
 /// How much an outline `size` pixels wide at `at` covers each pixel of a
@@ -938,6 +1054,30 @@ mod tests {
         // The shadow inside the top left edge (it falls down and right).
         assert!(lum(out.get_pixel(22, 22)) < lum(src.get_pixel(22, 22)));
         assert_eq!(out.get_pixel(37, 37), src.get_pixel(37, 37));
+    }
+
+    #[test]
+    fn satin_and_pattern_overlay_change_the_pixels_inside_only() {
+        let src = square(60, 15, 45);
+        let mut st = LayerStyle::default();
+        st.satin.on = true;
+        st.satin.merge = MergeMode::Normal;
+        st.satin.color = [0, 0, 255];
+        st.satin.opacity = 1.0;
+        let out = render(&src, &st);
+        assert!(out.get_pixel(30, 30)[2] > out.get_pixel(30, 30)[0], "blue in the middle");
+        assert_eq!(out.get_pixel(5, 5)[3], 0, "nothing outside");
+        let mut st = LayerStyle::default();
+        st.pattern_overlay.on = true;
+        st.pattern_overlay.color = [0, 0, 0, 255];
+        st.pattern_overlay.color2 = [255, 255, 255, 255];
+        st.pattern_overlay.scale = 4.0;
+        let out = render(&src, &st);
+        let inside: Vec<u8> = (16..44).map(|x| out.get_pixel(x, 30)[0]).collect();
+        assert!(inside.iter().any(|v| *v < 30) && inside.iter().any(|v| *v > 225));
+        assert_eq!(out.get_pixel(5, 5)[3], 0);
+        assert_eq!(st.count(), 1);
+        assert!(st.shows());
     }
 
     #[test]

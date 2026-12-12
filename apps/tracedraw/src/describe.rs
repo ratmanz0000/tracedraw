@@ -56,6 +56,18 @@ pub fn shape_json(s: &tracedraw_core::document::Shape) -> Value {
     if let ShapeKind::Group { children } = &s.kind {
         v["children"] = json!(children.iter().map(shape_json).collect::<Vec<_>>());
     }
+    // A clip frame lists the objects it holds (D#5190), with their boxes
+    // where they show on the page.
+    if let ShapeKind::ClipFrame { contents, .. } = &s.kind {
+        v["contents"] = json!(contents
+            .iter()
+            .map(|c| {
+                let mut shown = c.clone();
+                shown.transform_by(s.transform);
+                shape_json(&shown)
+            })
+            .collect::<Vec<_>>());
+    }
     if !s.effects.is_empty() {
         v["effects"] = json!(s.effects.len());
     }

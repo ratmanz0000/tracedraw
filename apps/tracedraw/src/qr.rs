@@ -908,6 +908,32 @@ mod tests {
         assert!(v.starts_with("BEGIN:VCARD\nVERSION:3.0\nN:Silva;Ana\nFN:Ana Silva\n"));
         assert!(v.contains("TEL:123\n") && v.ends_with("END:VCARD"));
         assert_eq!(qr(QrKind::Location, &["1", ""]).payload(), "");
+        // A Wi-Fi network (#4987): WPA by default with a password, open
+        // without one, special characters escaped.
+        assert_eq!(
+            qr(QrKind::Wifi, &["Home", "pa;ss", ""]).payload(),
+            "WIFI:T:WPA;S:Home;P:pa\\;ss;;"
+        );
+        assert_eq!(qr(QrKind::Wifi, &["Cafe", "", ""]).payload(), "WIFI:T:nopass;S:Cafe;;");
+        assert_eq!(
+            qr(QrKind::Wifi, &["Old", "k", "wep"]).payload(),
+            "WIFI:T:WEP;S:Old;P:k;;"
+        );
+        assert_eq!(qr(QrKind::Wifi, &["", "k", ""]).payload(), "");
+        // WhatsApp and Telegram chats (D#4425): the links the phones open.
+        assert_eq!(
+            qr(QrKind::WhatsApp, &["+55 (11) 98765-4321", "Olá, quero um orçamento"]).payload(),
+            "https://wa.me/5511987654321?text=Ol%C3%A1%2C%20quero%20um%20or%C3%A7amento"
+        );
+        assert_eq!(
+            qr(QrKind::WhatsApp, &["351 912 345 678", ""]).payload(),
+            "https://wa.me/351912345678"
+        );
+        assert_eq!(qr(QrKind::WhatsApp, &["abc", "hi"]).payload(), "");
+        assert_eq!(qr(QrKind::Telegram, &["@my_shop"]).payload(), "https://t.me/my_shop");
+        assert_eq!(qr(QrKind::Telegram, &["https://t.me/my_shop/"]).payload(), "https://t.me/my_shop");
+        assert_eq!(qr(QrKind::Telegram, &["+351 912 345 678"]).payload(), "https://t.me/+351912345678");
+        assert_eq!(qr(QrKind::Telegram, &["@"]).payload(), "");
         // Fields shared by name carry over to another kind.
         assert_eq!(
             QrKind::Sms.carry(QrKind::Phone, &["123".into()]),

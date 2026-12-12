@@ -555,6 +555,116 @@ pub fn unknown_words(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether any dictionary is in use: without one every word would read
+/// as a mistake, so nothing is underlined.
+pub fn has_dictionary() -> bool {
+    let l = loaded();
+    l.size > 0 || !l.hunspell.is_empty() || l.system
+}
+
+/// The words of `text` the dictionaries do not know, as character ranges
+/// `[start, end)`, for the wavy underline drawn under them while the text
+/// is typed (Options > Text > Spelling > Underline misspelled words,
+/// #4539). The words are split as `unknown_words` splits them, and the
+/// options' skips (words with digits, words in capitals) leave words out.
+/// The result is kept for the last text, so a frame drawn again checks
+/// nothing.
+pub fn misspelled_ranges(
+    text: &str,
+    ignore_digits: bool,
+    ignore_capitals: bool,
+) -> Vec<(usize, usize)> {
+    type Key = (String, u64, usize, bool, bool);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(Key, Vec<(usize, usize)>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let users = user_words().read().map(|u| u.len()).unwrap_or(0);
+    let key: Key = (
+        text.to_string(),
+        generation(),
+        users,
+        ignore_digits,
+        ignore_capitals,
+    );
+    if let Some(hit) = LAST.with(|l| {
+        l.borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
+    let out = if has_dictionary() {
+        find_misspelled(text, ignore_digits, ignore_capitals)
+    } else {
+        Vec::new()
+    };
+    LAST.with(|l| *l.borrow_mut() = Some((key, out.clone())));
+    out
+}
+
+fn find_misspelled(text: &str, ignore_digits: bool, ignore_capitals: bool) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let in_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '-';
+    let edge = |c: char| c == '\'' || c == '-';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !in_word(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && in_word(chars[j]) {
+            j += 1;
+        }
+        let (mut a, mut b) = (i, j);
+        while a < b && edge(chars[a]) {
+            a += 1;
+        }
+        while b > a && edge(chars[b - 1]) {
+            b -= 1;
+        }
+        i = j;
+        let w: String = chars[a..b].iter().collect();
+        if w.is_empty() || !w.chars().any(char::is_alphabetic) {
+            continue;
+        }
+        if (ignore_digits && w.chars().any(|c| c.is_numeric()))
+            || (ignore_capitals && w.chars().all(|c| !c.is_lowercase()))
+        {
+            continue;
+        }
+        let known = if w.chars().any(|c| c.is_numeric()) {
+            w.split(|c: char| c.is_numeric())
+                .map(|p| p.trim_matches(edge))
+                .all(|p| p.chars().count() < 2 || is_known(p))
+        } else {
+            is_known(&w)
+        };
+        if !known {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// The misspelled word of `text` the character index `at` is in or at
+/// the end of, with its range: what the right click offers suggestions
+/// for while the text is typed.
+pub fn misspelled_word_at(
+    text: &str,
+    at: usize,
+    ignore_digits: bool,
+    ignore_capitals: bool,
+) -> Option<(usize, usize, String)> {
+    misspelled_ranges(text, ignore_digits, ignore_capitals)
+        .into_iter()
+        .find(|(a, b)| *a <= at && at <= *b)
+        .map(|(a, b)| (a, b, text.chars().skip(a).take(b - a).collect()))
+}
+
 /// Check every text object on the current page: (shape, word) pairs and
 /// the dictionary size (0 means no dictionary was found).
 pub fn check_document(app: &App) -> (Vec<(ShapeId, String)>, usize) {
@@ -690,6 +800,27 @@ fn replace_whole_word(text: &str, word: &str, replacement: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words to underline while typing: their character ranges, the
+    /// options' skips, and the word under the caret for the right click
+    /// (#4539).
+    #[test]
+    fn misspelled_words_are_found_by_their_ranges() {
+        let text = "the qzxvbnm casa, 'zzqx' NASAQ zq2w";
+        let r = misspelled_ranges(text, false, false);
+        let words: Vec<String> = r
+            .iter()
+            .map(|(a, b)| text.chars().skip(*a).take(b - a).collect())
+            .collect();
+        assert_eq!(words, vec!["qzxvbnm", "zzqx", "NASAQ", "zq2w"]);
+        let skipped = misspelled_ranges(text, true, true);
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        let (a, b, w) = misspelled_word_at(text, 6, false, false).unwrap();
+        assert_eq!((a, b, w.as_str()), (4, 11, "qzxvbnm"));
+        assert!(misspelled_word_at(text, 1, false, false).is_none());
+        // The same text again is answered from the last result.
+        assert_eq!(misspelled_ranges(text, false, false), r);
+    }
 
     #[test]
     fn core_words_are_known_and_nonsense_is_not() {

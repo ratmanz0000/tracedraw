@@ -437,6 +437,77 @@ impl App {
         self.change_contours("Contour", Some(e), true);
     }
 
+    /// Clip Into Contour: each selected object with a contour goes inside
+    /// its outermost contour step, which becomes an object of its own (a
+    /// clip frame with the step's fill and outline, just behind where the
+    /// object was); the contour effect is taken off. A picture gets its
+    /// contour as a frame round it in one step (#5147). One undo step.
+    pub fn clip_into_contour(&mut self) {
+        let mut cmds = Vec::new();
+        let mut frames = Vec::new();
+        for s in self.selected_shapes() {
+            if !s.effects.iter().any(is_contour) {
+                continue;
+            }
+            let Ok((layer, _)) = self.doc().shape(s.id) else {
+                continue;
+            };
+            let layer = layer.id;
+            let ev = tracedraw_core::live::evaluate(&s);
+            let area = |x: &tracedraw_core::Shape| {
+                let b = x.bounds();
+                if b.width().is_finite() && b.height().is_finite() {
+                    b.area()
+                } else {
+                    0.0
+                }
+            };
+            let Some(step) = ev
+                .below
+                .iter()
+                .chain(ev.above.iter())
+                .filter(|x| !matches!(x.kind, ShapeKind::Bitmap { .. } | ShapeKind::Group { .. }))
+                .max_by(|a, b| area(a).total_cmp(&area(b)))
+            else {
+                continue;
+            };
+            let mut frame = step.clone();
+            frame.id = self.engine.new_shape_id();
+            frame.effects.clear();
+            // The steps are worked out in the object's parent's space.
+            if let Some(parent) = self.doc().parent_transform(s.id) {
+                frame.transform = parent * frame.transform;
+            }
+            let id = frame.id;
+            cmds.push(Command::SetEffects {
+                shape: s.id,
+                effects: with_contour(&s.effects, None),
+            });
+            cmds.push(Command::AddShape {
+                layer,
+                shape: frame,
+            });
+            cmds.push(Command::OrderRelative {
+                shapes: vec![id],
+                reference: s.id,
+                in_front: false,
+            });
+            cmds.push(Command::PlaceInside {
+                contents: vec![s.id],
+                frame: id,
+            });
+            frames.push(id);
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Clip Into Contour", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.select(frames);
+    }
+
     /// Clear Contour.
     pub fn clear_contour(&mut self) {
         self.change_contours("Clear Contour", None, false);
@@ -752,6 +823,26 @@ mod tests {
         assert!(b.x0 > 5.0 && b.x1 < 55.0, "round the opaque square: {b:?}");
         app.clear_contour();
         assert!(app.begin_contour(Point::new(30.0, 30.0)));
+        app.contour_drag = None;
+        // #5147: Clip Into Contour puts the picture inside its contour,
+        // which becomes a clip frame of its own, in one undo step.
+        app.select(vec![id]);
+        app.add_contour();
+        let steps = app.engine.history_labels().0.len();
+        app.clip_into_contour();
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        let frame = app.selection[0];
+        assert_ne!(frame, id);
+        let f = app.doc().find_shape(frame).expect("frame");
+        let ShapeKind::ClipFrame { contents, .. } = &f.kind else {
+            panic!("a clip frame: {:?}", f.kind);
+        };
+        assert_eq!(contents.len(), 1);
+        assert!(contents[0].effects.iter().all(|e| !is_contour(e)));
+        let fb = f.bounds();
+        assert!(fb.x0 > 5.0 && fb.x1 < 55.0, "the contour's outline: {fb:?}");
+        app.undo();
+        assert!(contour_of(&app, id).is_some());
     }
 
     /// A group takes a contour (#3245): Apply on a selected group puts
@@ -1071,5 +1162,63 @@ mod tests {
         assert_eq!(s.direction, ContourDirection::Inside);
         assert_eq!((s.steps, s.offset, s.color_blend), (999, 2.0, 2));
         assert_eq!((s.corners, s.accel_objects), (Join::Round, 1.0));
+    }
+}
+
+#[cfg(test)]
+mod clip_frame_nodes_tests {
+    use super::*;
+    use crate::app::App;
+    use tracedraw_core::geometry::Rect;
+
+    fn frame_path(app: &App, clip: ShapeId) -> tracedraw_core::geometry::BezPath {
+        let f = app.doc().find_shape(clip).expect("clip frame");
+        let ShapeKind::ClipFrame { frame, .. } = &f.kind else {
+            panic!("a clip frame: {:?}", f.kind);
+        };
+        let ShapeKind::Path { path, .. } = &frame.kind else {
+            panic!("a curve: {:?}", frame.kind);
+        };
+        path.clone()
+    }
+
+    /// #5319: the frame Clip Into Contour makes is a curve, and with the
+    /// clip frame selected the Shape tool's curve commands reach it: Add
+    /// Node to Every Segment, Reverse, Select All Nodes and then Delete.
+    /// Before, they looked at the clip frame itself, which has no nodes,
+    /// and the property bar offered Convert to Curves instead.
+    #[test]
+    fn the_frame_of_clip_into_contour_takes_node_commands() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        app.select(vec![id]);
+        app.contour.direction = ContourDirection::Outside;
+        app.add_contour();
+        app.clip_into_contour();
+        let clip = app.selection[0];
+        app.tool = crate::tools::Tool::Shape;
+        let target = app.node_target(clip);
+        assert_ne!(target, clip);
+        assert!(app.can_add_node_every_segment());
+        let before = frame_path(&app, clip).elements().len();
+        app.add_node_every_segment();
+        let more = frame_path(&app, clip);
+        assert!(more.elements().len() > before, "{more:?}");
+        app.reverse_selected_curves();
+        assert_ne!(frame_path(&app, clip), more, "reversed");
+        app.select_all_nodes();
+        let all = app.node_selection.len();
+        assert!(all > 4);
+        assert!(app.node_selection.iter().all(|(s, _)| *s == target));
+        app.node_selection.truncate(2);
+        app.delete_nodes_or_selection();
+        let left = tracedraw_core::nodes::nodes(&frame_path(&app, clip)).len();
+        assert_eq!(left, all - 2);
     }
 }

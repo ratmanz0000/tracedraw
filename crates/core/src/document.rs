@@ -79,6 +79,9 @@ pub mod text_outline {
         /// its edges the other way, #629).
         pub starts: Vec<f64>,
         pub ends: Vec<f64>,
+        /// The left edge of the line's column, mm: where its tab stops
+        /// count from.
+        pub col_x: f64,
     }
 
     impl Line {
@@ -474,6 +477,18 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
             }
         }
         parts.push((from, line_chars.len()));
+        // The leaders of the line's tabs (#5347): copies of the stop's
+        // character over the gap, as the frame draws them. A reader
+        // shows the parts placed apart and none of the dots, which went
+        // with the frame's tab stops.
+        if !para.vertical && parts.len() > 1 {
+            let tabs = paragraph_tabs(spans, *align, para, line.start_char);
+            for &(_, b) in &parts[..parts.len() - 1] {
+                if let Some(leader) = tab_leader_piece(&piece, line, b, &tabs) {
+                    pieces.push(leader);
+                }
+            }
+        }
         for (a, b) in parts {
             let (_, tail) = split_spans_at(&piece, a);
             let (mut part, _) = split_spans_at(&tail, b - a);
@@ -505,6 +520,85 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
         });
     }
     Some(out)
+}
+
+/// The tab stops of the paragraph holding the character `at` (its own,
+/// or the object's).
+fn paragraph_tabs(
+    spans: &[TextSpan],
+    align: TextAlign,
+    para: &ParagraphStyle,
+    at: usize,
+) -> Vec<TabStop> {
+    let ranges = crate::paragraphs::paragraph_ranges(spans);
+    let formats = crate::paragraphs::paragraph_formats_of(spans, align, para);
+    let k = ranges
+        .iter()
+        .position(|(a, b)| at >= *a && at <= *b)
+        .unwrap_or(0);
+    formats
+        .get(k)
+        .map(|f| f.tabs.clone())
+        .unwrap_or_else(|| para.tabs.clone())
+}
+
+/// The leader of the tab at character `i` of the laid-out `line` (its
+/// characters `piece`), as an artistic text of the leader's character
+/// repeated over the gap the tab leaves, on the grid the frame draws
+/// leaders on (from the column's edge, so the leaders of neighbouring
+/// lines line up): its spans, x and baseline. `None` when the tab's
+/// stop has no leader or the gap holds none.
+fn tab_leader_piece(
+    piece: &[TextSpan],
+    line: &text_outline::Line,
+    i: usize,
+    tabs: &[TabStop],
+) -> Option<(Vec<TextSpan>, f64, f64)> {
+    let (before, pen) = (*line.edges.get(i)?, *line.edges.get(i + 1)?);
+    let rel = before - line.col_x;
+    // The stop the tab goes to: the first past the pen (a stop of the
+    // default grid, past the last one set, has no leader).
+    let stop = tabs
+        .iter()
+        .filter(|t| t.pos > rel + 1e-6)
+        .min_by(|a, b| a.pos.total_cmp(&b.pos))?;
+    let leader = stop.leader.filter(|c| !c.is_whitespace())?;
+    let (_, tail) = split_spans_at(piece, i);
+    let mut span = tail.into_iter().find(|sp| !sp.text.is_empty())?;
+    span.text = leader.to_string();
+    span.paragraph = None;
+    let para = ParagraphStyle {
+        char_spacing_pct: 0.0,
+        word_spacing_pct: 100.0,
+        first_line_indent: 0.0,
+        left_indent: 0.0,
+        right_indent: 0.0,
+        tabs: Vec::new(),
+        ..ParagraphStyle::default()
+    };
+    let one = std::slice::from_ref(&span);
+    let w = text_outline::lines(&text_outline::TextRequest {
+        spans: one,
+        frame: None,
+        align: TextAlign::Left,
+        para: &para,
+        on_path: None,
+    })?
+    .first()
+    .and_then(|l| Some(l.edges.get(1)? - l.edges.first()?))?;
+    if w.is_nan() || w <= 1e-3 {
+        return None;
+    }
+    let x0 = line.col_x + ((before - line.col_x) / w).ceil() * w;
+    let mut n = 0usize;
+    while x0 + (n as f64 + 1.0) * w <= pen - w * 0.25 + 1e-9 && n < 10_000 {
+        n += 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    span.text = leader.to_string().repeat(n);
+    Some((vec![span], x0, line.baseline))
 }
 
 /// Paper sizes in millimetres.
@@ -1469,6 +1563,52 @@ impl TextPosition {
     }
 }
 
+/// An underline's place and width set by hand (#4674): `offset_pct`
+/// moves it down (up when negative) by that share of the font size from
+/// the face's underline position, and `thickness_pct` scales the width
+/// its style gives (100 as the style draws it).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnderlineAdjust {
+    pub offset_pct: f64,
+    pub thickness_pct: f64,
+}
+
+impl Default for UnderlineAdjust {
+    fn default() -> Self {
+        UnderlineAdjust {
+            offset_pct: 0.0,
+            thickness_pct: 100.0,
+        }
+    }
+}
+
+impl UnderlineAdjust {
+    /// The move down, as a share of the size, kept within a size either
+    /// way.
+    pub fn offset_share(self) -> f64 {
+        if self.offset_pct.is_finite() {
+            (self.offset_pct / 100.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The width scale, 0.1 to 10.
+    pub fn thickness_scale(self) -> f64 {
+        if self.thickness_pct.is_finite() {
+            (self.thickness_pct / 100.0).clamp(0.1, 10.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// `None` for the values that change nothing.
+    pub fn or_none(self) -> Option<Self> {
+        (self.offset_pct.abs() > 1e-9 || (self.thickness_pct - 100.0).abs() > 1e-9).then_some(self)
+    }
+}
+
 /// The look of an underline or a strike line (#1209). A thin line is a
 /// fourteenth of the font size thick, a thick one a seventh; a double
 /// line is two thin lines a thin line apart; a word-only line skips the
@@ -1647,6 +1787,10 @@ pub struct TextSpan {
     /// underline position down.
     #[serde(default, with = "line_style_serde")]
     pub underline: LineStyle,
+    /// The underline moved up or down and made thinner or thicker
+    /// (#4674); `None` keeps the face's position and the style's width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_adjust: Option<UnderlineAdjust>,
     /// The strike line (#1209), centred on the face's strikeout position.
     #[serde(default, with = "line_style_serde")]
     pub strikethrough: LineStyle,
@@ -1751,6 +1895,7 @@ impl TextSpan {
             width_pct: 100.0,
             angle_deg: 0.0,
             underline: LineStyle::None,
+            underline_adjust: None,
             strikethrough: LineStyle::None,
             all_caps: false,
             enclosed: false,
@@ -2022,6 +2167,14 @@ pub struct ParagraphStyle {
     pub leading_pct: f64,
     /// What `leading_pct` measures.
     pub leading_unit: LeadingUnit,
+    /// In percent of the character height, the character height is 1.2
+    /// times the font size, as the Text panel converts between units,
+    /// and not the font's own line height (discussion #1918: a font with
+    /// a tall line height spread lines far apart, and switching to points
+    /// pulled them back). Set on texts made from 0.59.0 on; older texts
+    /// and files keep their spacing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leading_from_size: bool,
     /// Space added after every character, as a percentage of the width
     /// of a space (-100 to 2000).
     pub char_spacing_pct: f64,
@@ -2082,6 +2235,12 @@ pub struct ParagraphStyle {
     /// word keeps its own font.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub type_block: bool,
+    /// The first line of a frame hangs from its top by the ascent the
+    /// font gives for Windows (its `OS/2` table) rather than its line
+    /// ascent: paragraph text read from .cdr files is laid out that way,
+    /// so a face whose two ascents differ keeps its place (#5143).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub first_line_win_ascent: bool,
     /// Align baselines to a grid of this pitch in mm (Text > Align to
     /// Baseline Grid); 0 = off. Only paragraph text snaps. The grid is the
     /// page's (from its top and the grid's start offset) for a frame that
@@ -2116,6 +2275,12 @@ pub struct ParagraphStyle {
     /// between them. Off by default; not in older files.
     #[serde(default, skip_serializing_if = "Kashida::is_off")]
     pub kashida: Kashida,
+    /// The digits the paragraph's numbers are drawn with (#5249): as
+    /// typed, or 0 to 9 drawn as Persian or as Arabic-Indic digits. The
+    /// text keeps the digits typed (search, copy and the saved file see
+    /// them). As typed by default; not in older files.
+    #[serde(default, skip_serializing_if = "Digits::is_as_typed")]
+    pub digits: Digits,
     /// The paragraph frame's background; `None` = transparent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_fill: Option<Fill>,
@@ -2332,6 +2497,9 @@ impl ParagraphStyle {
     /// of `size_mm`.
     pub fn line_step(&self, line_height_mm: f64, size_mm: f64) -> f64 {
         match self.leading_unit {
+            LeadingUnit::PercentCharHeight if self.leading_from_size => {
+                size_mm * 1.2 * self.leading_pct / 100.0
+            }
             LeadingUnit::PercentCharHeight => line_height_mm * self.leading_pct / 100.0,
             LeadingUnit::Points => self.leading_pct * 25.4 / 72.0,
             LeadingUnit::PercentPointSize => size_mm * self.leading_pct / 100.0,
@@ -2403,9 +2571,11 @@ impl TextDirection {
 
 /// How a justified paragraph in Arabic script fills its lines (see
 /// [`ParagraphStyle::kashida`], #3827): only by widening the spaces
-/// between words (`Off`), or also by stretching the joins between
-/// connected letters (kashida), a little (`Low`), more (`Medium`) or as
-/// far as the line needs (`High`).
+/// between words (`Off`), or by stretching the joins between connected
+/// letters (kashida) with the spaces kept at their own width (#5210):
+/// only as much as each line needs (`Low`), or with every word also
+/// lengthened a little (`Medium`) or more (`High`), so the paragraph
+/// runs longer and takes more lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kashida {
@@ -2424,16 +2594,80 @@ impl Kashida {
         *self == Kashida::Off
     }
 
-    /// The share of a line's room the stretched joins take (the rest
-    /// widens the spaces), and the most one join is stretched by, in ems
-    /// of the font size.
+    /// The share of a line's room the stretched joins take (the spaces
+    /// widen only for what is left once every join has its most), and
+    /// the most one join is stretched by to fill a line, in ems of the
+    /// font size. The spaces keep their own width with kashida on
+    /// (#5210).
     pub fn share_and_cap(self) -> (f64, f64) {
         match self {
             Kashida::Off => (0.0, 0.0),
-            Kashida::Low => (0.35, 0.5),
-            Kashida::Medium => (0.7, 1.0),
-            Kashida::High => (1.0, 2.5),
+            Kashida::Low => (1.0, 2.5),
+            Kashida::Medium => (1.0, 3.0),
+            Kashida::High => (1.0, 3.5),
         }
+    }
+
+    /// How far every word of connected letters is lengthened at its best
+    /// join before the lines are broken, in ems of the font size: none
+    /// for `Low`, which only fills each line, a little for `Medium` and
+    /// more for `High`, so the text runs longer and takes more lines
+    /// (#5210).
+    pub fn grow_em(self) -> f64 {
+        match self {
+            Kashida::Off | Kashida::Low => 0.0,
+            Kashida::Medium => 0.5,
+            Kashida::High => 0.8,
+        }
+    }
+}
+
+/// The digits a paragraph's numbers are drawn with (see
+/// [`ParagraphStyle::digits`], #5249).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Digits {
+    /// The digits as typed.
+    #[default]
+    AsTyped,
+    /// 0 to 9, and the Arabic-Indic digits, drawn as the Persian digits
+    /// (U+06F0 to U+06F9).
+    Persian,
+    /// 0 to 9, and the Persian digits, drawn as the Arabic-Indic digits
+    /// (U+0660 to U+0669).
+    ArabicIndic,
+}
+
+impl Digits {
+    /// Every setting, in the order a list shows them.
+    pub const ALL: [Digits; 3] = [Digits::AsTyped, Digits::Persian, Digits::ArabicIndic];
+
+    pub fn is_as_typed(&self) -> bool {
+        *self == Digits::AsTyped
+    }
+
+    /// The character `c` is drawn as: a digit of another script swapped
+    /// for the same digit of this one, everything else as it is.
+    pub fn shown(self, c: char) -> char {
+        let value = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            '\u{0660}'..='\u{0669}' => c as u32 - 0x0660,
+            '\u{06F0}'..='\u{06F9}' => c as u32 - 0x06F0,
+            _ => return c,
+        };
+        let base = match self {
+            Digits::AsTyped => return c,
+            Digits::Persian => 0x06F0,
+            Digits::ArabicIndic => 0x0660,
+        };
+        char::from_u32(base + value).unwrap_or(c)
+    }
+
+    /// `text` as drawn ([`Digits::shown`] for each character); the same
+    /// number of characters.
+    pub fn shown_text(self, text: &str) -> Option<String> {
+        (!self.is_as_typed() && text.chars().any(|c| self.shown(c) != c))
+            .then(|| text.chars().map(|c| self.shown(c)).collect())
     }
 }
 
@@ -2454,6 +2688,7 @@ impl Default for ParagraphStyle {
         ParagraphStyle {
             leading_pct: 100.0,
             leading_unit: LeadingUnit::PercentCharHeight,
+            leading_from_size: false,
             char_spacing_pct: 0.0,
             word_spacing_pct: 100.0,
             space_before: 0.0,
@@ -2477,12 +2712,14 @@ impl Default for ParagraphStyle {
             hyphenate: false,
             fit_to_frame: false,
             type_block: false,
+            first_line_win_ascent: false,
             baseline_grid_mm: 0.0,
             vertical_align: VerticalAlign::Top,
             vertical: false,
             vertical_columns: VerticalColumns::RightToLeft,
             direction: TextDirection::LeftToRight,
             kashida: Kashida::Off,
+            digits: Digits::AsTyped,
             frame_fill: None,
             bullet_part: None,
             flow: crate::text_flow::FrameFlow::default(),
@@ -3588,6 +3825,23 @@ pub struct Shape {
     /// drawn, printed or exported (see [`crate::toc`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toc: Option<crate::toc::TocField>,
+    /// A live area fill made as an object of its own (Area Fill with Live
+    /// and the option to keep live fills as objects, #5064): the point
+    /// inside it, in the object's own space, and whether the outlines
+    /// count as wide as they are drawn. When the outlines around it
+    /// change, the object takes the new shape of the area they close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_area: Option<LiveArea>,
+}
+
+/// See [`Shape::live_area`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LiveArea {
+    /// A point inside the area, in the object's own space.
+    pub seed: Point,
+    /// "Up to outline edges": the area stops at the outlines' inner edges.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edges: bool,
 }
 
 /// What a QR code holds: the kind of content, which decides the fields
@@ -3606,10 +3860,20 @@ pub enum QrKind {
     /// city, and an optional amount, reference and message, written as
     /// the payment code banks' apps read (see [`pix_payload`]).
     Pix,
+    /// A Wi-Fi network (#4987): its name, password and security (WPA,
+    /// WEP or none), written as the network code phones join from.
+    Wifi,
+    /// A WhatsApp chat (D#4425): the phone number with its country code
+    /// and an optional first message, written as the `wa.me` link the
+    /// phone opens the chat from.
+    WhatsApp,
+    /// A Telegram chat (D#4425): a user name (with or without `@`) or a
+    /// phone number, written as the `t.me` link.
+    Telegram,
 }
 
 impl QrKind {
-    pub const ALL: [QrKind; 8] = [
+    pub const ALL: [QrKind; 11] = [
         QrKind::Url,
         QrKind::Email,
         QrKind::Phone,
@@ -3618,6 +3882,9 @@ impl QrKind {
         QrKind::Text,
         QrKind::Location,
         QrKind::Pix,
+        QrKind::Wifi,
+        QrKind::WhatsApp,
+        QrKind::Telegram,
     ];
 
     /// The names of the kind's fields (keys of the interface's strings),
@@ -3647,6 +3914,13 @@ impl QrKind {
                 "qr.field_reference",
                 "qr.field_message",
             ],
+            QrKind::Wifi => &[
+                "qr.field_wifi_name",
+                "qr.field_password",
+                "qr.field_wifi_security",
+            ],
+            QrKind::WhatsApp => &["qr.field_phone", "qr.field_message"],
+            QrKind::Telegram => &["qr.field_telegram_user"],
         }
     }
 
@@ -3925,7 +4199,110 @@ impl QrCode {
             QrKind::Location if f(0).is_empty() || f(1).is_empty() => String::new(),
             QrKind::Location => format!("geo:{},{}", f(0), f(1)),
             QrKind::Pix => pix_payload(f(0), f(1), f(2), f(3), f(4), f(5)),
+            QrKind::Wifi => wifi_payload(f(0), f(1), f(2)),
+            QrKind::WhatsApp => whatsapp_payload(f(0), f(1)),
+            QrKind::Telegram => telegram_payload(f(0)),
         }
+    }
+}
+
+/// A WhatsApp chat link (D#4425): `https://wa.me/<digits>` with the
+/// number's digits only (country code first, no `+`, spaces or dashes)
+/// and `?text=` with the message encoded for a web address. Empty while
+/// the number has no digit.
+pub fn whatsapp_payload(phone: &str, message: &str) -> String {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return String::new();
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        format!("https://wa.me/{digits}")
+    } else {
+        format!("https://wa.me/{digits}?text={}", url_encode(message))
+    }
+}
+
+/// A Telegram chat link (D#4425): `https://t.me/<name>` for a user name
+/// (the `@` and a pasted `t.me/` dropped) or `https://t.me/+<digits>` for
+/// a phone number. Empty when nothing usable is filled in.
+pub fn telegram_payload(user: &str) -> String {
+    let u = user.trim();
+    let u = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .unwrap_or(u);
+    let u = u.strip_prefix("t.me/").unwrap_or(u);
+    let u = u.trim_start_matches('@').trim_end_matches('/');
+    if u.is_empty() {
+        return String::new();
+    }
+    let phone_like = u
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'));
+    if phone_like {
+        let digits: String = u.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return String::new();
+        }
+        return format!("https://t.me/+{digits}");
+    }
+    let name: String = u
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        String::new()
+    } else {
+        format!("https://t.me/{name}")
+    }
+}
+
+/// Percent-encodes text for a web address query: letters, digits and
+/// `-_.~` stay, every other byte of the UTF-8 text becomes `%XX`.
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3);
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A Wi-Fi network code (#4987): `WIFI:T:<security>;S:<name>;P:<password>;;`
+/// with `\`, `;`, `,`, `:` and `"` escaped by a backslash. The security
+/// is WPA (also for WPA2/WPA3, the form phones read), WEP, or none
+/// (written `nopass`, with no password); left empty it is WPA with a
+/// password and none without. Empty while the network name is missing.
+pub fn wifi_payload(name: &str, password: &str, security: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    let esc = |v: &str| {
+        let mut out = String::with_capacity(v.len());
+        for c in v.chars() {
+            if matches!(c, '\\' | ';' | ',' | ':' | '"') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let sec = security.trim().to_ascii_lowercase();
+    let kind = match sec.as_str() {
+        "" if password.is_empty() => "nopass",
+        "" => "WPA",
+        "wep" => "WEP",
+        "none" | "open" | "nopass" | "no" | "nenhuma" | "aberta" => "nopass",
+        _ => "WPA",
+    };
+    if kind == "nopass" {
+        format!("WIFI:T:nopass;S:{};;", esc(name))
+    } else {
+        format!("WIFI:T:{kind};S:{};P:{};;", esc(name), esc(password))
     }
 }
 
@@ -4291,6 +4668,7 @@ impl Shape {
             content_link: None,
             toc_level: None,
             toc: None,
+            live_area: None,
         }
     }
 
@@ -5684,6 +6062,93 @@ impl Shape {
         self.bounds_under(Affine::IDENTITY)
     }
 
+    /// A box, in the shape's own coordinates, that paragraph text cannot
+    /// paint past, found without laying the text out (#4952): its frame
+    /// grown by twice its largest letter size each way, which covers
+    /// what letters reach past their line (accents, swashes, italic
+    /// overhang, underlines). Lines that do not fit the frame are not
+    /// drawn, so nothing goes past its bottom. Only for text whose
+    /// letters stay in their lines: no baseline shift, sideways offset,
+    /// turn or widening of letters, no letters, words, lines or paragraphs
+    /// drawn closer than set (negative spacing), no bullets, columns or tab stops set
+    /// past the frame, no negative indents, not vertical, not fitted to
+    /// a path or set inside a shape, and a frame at least two of its
+    /// largest letters wide. `None` for any other text and for
+    /// every other kind, whose box is then measured as before.
+    pub fn text_frame_envelope(&self) -> Option<Rect> {
+        let ShapeKind::Text {
+            spans,
+            origin,
+            frame: Some(frame),
+            para,
+            on_path: None,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let (w, h) = (frame.width, frame.height);
+        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let no_bullets_or_indents = |bullets: bool, left: f64, right: f64, first: f64| {
+            !bullets && left >= 0.0 && right >= 0.0 && left + first >= 0.0
+        };
+        let tabs_inside = |tabs: &[TabStop]| tabs.iter().all(|t| t.pos.is_finite() && t.pos >= 0.0 && t.pos <= w);
+        let para_plain = !para.vertical
+            && para.inside.is_none()
+            && para.columns <= 1
+            && para.column_widths.is_empty()
+            && para.drop_cap_lines == 0
+            && para.char_spacing_pct >= 0.0
+            && para.word_spacing_pct >= 0.0
+            && para.space_before >= 0.0
+            && para.space_after >= 0.0
+            && para.space_before_pct.is_none_or(|p| p >= 0.0)
+            && para.space_after_pct.is_none_or(|p| p >= 0.0)
+            && para.leading_pct > 0.0
+            && no_bullets_or_indents(para.bullets, para.left_indent, para.right_indent, para.first_line_indent)
+            && tabs_inside(&para.tabs);
+        if !para_plain {
+            return None;
+        }
+        let mut size: f64 = 0.0;
+        for s in spans {
+            let plain = s.baseline_shift_pt == 0.0
+                && s.offset_x_pct == 0.0
+                && s.tracking_pct >= 0.0
+                && s.angle_deg == 0.0
+                && s.width_pct > 0.0
+                && s.width_pct <= 100.0
+                && s.size_pt.is_finite()
+                && s.size_pt > 0.0
+                && s.paragraph.as_deref().is_none_or(|f| {
+                    f.drop_cap_lines == 0
+                        && f.char_spacing_pct >= 0.0
+                        && f.word_spacing_pct >= 0.0
+                        && f.space_before >= 0.0
+                        && f.space_after >= 0.0
+                        && f.space_before_pct.is_none_or(|p| p >= 0.0)
+                        && f.space_after_pct.is_none_or(|p| p >= 0.0)
+                        && f.leading_pct > 0.0
+                        && no_bullets_or_indents(f.bullets, f.left_indent, f.right_indent, f.first_line_indent)
+                        && tabs_inside(&f.tabs)
+                });
+            if !plain {
+                return None;
+            }
+            size = size.max(s.size_pt);
+        }
+        let em = size * 25.4 / 72.0;
+        // A frame narrower than a letter or two takes a long word on one
+        // line, past its right edge.
+        if w < 2.0 * em {
+            return None;
+        }
+        let grow = 2.0 * em + 1.0;
+        Some(Rect::new(origin.x, origin.y, origin.x + w, origin.y + h).inflate(grow, grow))
+    }
+
     /// The exact box of the shape in its own (local) coordinates. Kinds
     /// that know their box answer without an outline; a curve's box is
     /// read off its stored path, not off a copy of it.
@@ -5988,7 +6453,7 @@ impl StyleText {
     }
 
     /// Give every run of `spans` the character part, keeping its text.
-    fn apply_character(&self, spans: &mut [TextSpan]) {
+    pub fn apply_character(&self, spans: &mut [TextSpan]) {
         let c = &self.character;
         for s in spans {
             s.font_family = c.font_family.clone();
@@ -5998,6 +6463,7 @@ impl StyleText {
             s.tracking_pct = c.tracking_pct;
             s.width_pct = c.width_pct;
             s.underline = c.underline;
+            s.underline_adjust = c.underline_adjust;
             s.strikethrough = c.strikethrough;
             s.all_caps = c.all_caps;
             s.fill = c.fill.clone();
@@ -7608,6 +8074,10 @@ pub struct Document {
     /// (`ActiveDocument.Data`, #4137), like an object's own data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<(String, String)>,
+    /// The colours given to layers, which Wireframe can draw each layer's
+    /// objects in (Options > Display, #5799).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_colors: Vec<(LayerId, crate::Color)>,
     /// Where the object found last by its id lay, so looking up the
     /// objects of a selection one after the other does not walk the
     /// whole drawing for each (never saved, never compared).
@@ -8020,6 +8490,7 @@ impl Document {
             inks: Vec::new(),
             comments: Vec::new(),
             data: Vec::new(),
+            layer_colors: Vec::new(),
             find_hint: FindHint::default(),
         }
     }
@@ -8412,6 +8883,11 @@ impl Document {
             .ok_or(Error::PageNotFound(page))
     }
 
+    /// The colour given to layer `id` (#5799), if any.
+    pub fn layer_color(&self, id: LayerId) -> Option<crate::Color> {
+        self.layer_colors.iter().find(|(l, _)| *l == id).map(|(_, c)| *c)
+    }
+
     pub fn layer(&self, id: LayerId) -> Result<&Layer> {
         self.all_layers()
             .find(|l| l.id == id)
@@ -8628,6 +9104,70 @@ impl Document {
         Some(s)
     }
 
+    /// [`Self::shape_on_page`] for each of `ids`, in their order, repeated
+    /// ones repeated and missing ones `None`. A long list is found in one
+    /// walk of the drawing that carries the transforms of the groups and
+    /// clip frames down with it: before, each nested object of a large
+    /// selection walked its group twice, once for its parent transform
+    /// and once for itself (#5007).
+    pub fn shapes_on_page(&self, ids: &[ShapeId]) -> Vec<Option<Shape>> {
+        if ids.len() <= 16 {
+            return ids.iter().map(|id| self.shape_on_page(*id)).collect();
+        }
+        use std::collections::{HashMap, HashSet};
+        let wanted: HashSet<ShapeId> = ids.iter().copied().collect();
+        let mut found: HashMap<ShapeId, (&Shape, Affine)> = HashMap::with_capacity(wanted.len());
+        // Objects on a layer first: one of them is found before a nested
+        // object of the same id, as `shape_on_page` finds it.
+        for s in self.all_layers().flat_map(|l| &l.shapes) {
+            if wanted.contains(&s.id) {
+                found.entry(s.id).or_insert((s, Affine::IDENTITY));
+            }
+        }
+        fn walk<'a>(
+            s: &'a Shape,
+            above: Affine,
+            wanted: &HashSet<ShapeId>,
+            found: &mut HashMap<ShapeId, (&'a Shape, Affine)>,
+            depth: usize,
+        ) {
+            if depth > 0 && wanted.contains(&s.id) {
+                found.entry(s.id).or_insert((s, above));
+            }
+            if depth > 512 {
+                return;
+            }
+            let inner = above * s.transform;
+            match &s.kind {
+                ShapeKind::Group { children } => {
+                    for c in children {
+                        walk(c, inner, wanted, found, depth + 1);
+                    }
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    walk(frame, inner, wanted, found, depth + 1);
+                    for c in contents {
+                        walk(c, inner, wanted, found, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if found.len() < wanted.len() {
+            for s in self.all_layers().flat_map(|l| &l.shapes) {
+                walk(s, Affine::IDENTITY, &wanted, &mut found, 0);
+            }
+        }
+        ids.iter()
+            .map(|id| {
+                let (s, parent) = found.get(id)?;
+                let mut s = (*s).clone();
+                s.transform = *parent * s.transform;
+                Some(s)
+            })
+            .collect()
+    }
+
     /// The groups and clip frames holding `id`, outermost first (empty for
     /// an object on a layer or one that is not there).
     pub fn ancestors(&self, id: ShapeId) -> Vec<ShapeId> {
@@ -8695,6 +9235,57 @@ impl Document {
             .map(|i| i.id)
             .max()
             .map_or(1, |m| m.saturating_add(1))
+    }
+
+    /// Give a new id to every object that repeats one an earlier object
+    /// of the drawing has (on the pages and master layers, in groups and
+    /// clip frames); the number given. Break Symmetry Link left the
+    /// copies' members under the original's id (#5250): only one of them
+    /// could be picked, and the others vanished as the view moved. A clip
+    /// frame whose frame shares its id (an old file) keeps it so.
+    pub fn fresh_repeated_ids(&mut self) -> usize {
+        fn walk(
+            s: &mut Shape,
+            seen: &mut std::collections::HashSet<ShapeId>,
+            ids: &mut IdSource,
+            given: &mut usize,
+        ) {
+            if !seen.insert(s.id) {
+                s.id = ids.shape();
+                seen.insert(s.id);
+                *given += 1;
+            }
+            let own = s.id;
+            match &mut s.kind {
+                ShapeKind::Group { children } => {
+                    for c in children {
+                        walk(c, seen, ids, given);
+                    }
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    if frame.id != own {
+                        walk(frame, seen, ids, given);
+                    }
+                    for c in contents {
+                        walk(c, seen, ids, given);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut given = 0;
+        let ids = &mut self.ids;
+        for l in self
+            .master
+            .iter_mut()
+            .chain(self.pages.iter_mut().flat_map(|p| &mut p.layers))
+        {
+            for s in &mut l.shapes {
+                walk(s, &mut seen, ids, &mut given);
+            }
+        }
+        given
     }
 
     /// Give every object an identity of its own: objects without one, and
@@ -8863,10 +9454,38 @@ impl Document {
     /// starts with gzip's `1f 8b`; [`tdraw_text`] reads both kinds). An
     /// older version is written as plain JSON, as that TraceDraw reads it.
     pub fn write_tdraw_version<W: std::io::Write>(&self, w: W, version: u32) -> Result<()> {
+        self.write_tdraw_version_with_preview(w, version, None)
+    }
+
+    /// [`Document::write_tdraw_version`] with a small picture of the
+    /// drawing (`preview`, a PNG or JPEG file of at most
+    /// [`MAX_PREVIEW_BYTES`]) kept at the start of a packed file, where
+    /// [`tdraw_preview`] finds it without reading the drawing: a file
+    /// manager's thumbnail of a drawing of hundreds of megabytes took the
+    /// whole drawing apart, or was not made at all (#1740). The picture
+    /// sits in the gzip header's extra field, which every reader of
+    /// packed files skips; a plain file, or a picture too large, is
+    /// written without it.
+    pub fn write_tdraw_version_with_preview<W: std::io::Write>(
+        &self,
+        w: W,
+        version: u32,
+        preview: Option<&[u8]>,
+    ) -> Result<()> {
         if version < PACKED_VERSION {
             return self.write_json_version(w, version);
         }
-        let mut gz = flate2::write::GzEncoder::new(w, flate2::Compression::new(TDRAW_GZIP_LEVEL));
+        let level = flate2::Compression::new(TDRAW_GZIP_LEVEL);
+        let mut gz = match preview.filter(|p| !p.is_empty() && p.len() <= MAX_PREVIEW_BYTES) {
+            Some(p) => {
+                let mut extra = Vec::with_capacity(p.len() + 4);
+                extra.extend_from_slice(&PREVIEW_FIELD);
+                extra.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                extra.extend_from_slice(p);
+                flate2::GzBuilder::new().extra(extra).write(w, level)
+            }
+            None => flate2::write::GzEncoder::new(w, level),
+        };
         if self.nesting() <= SHALLOW_NESTING {
             self.write_packed_here(&mut gz)?;
         } else {
@@ -9315,6 +9934,40 @@ pub fn is_gzip(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x1f, 0x8b])
 }
 
+/// The name of the gzip extra subfield that holds a packed `.tdraw`
+/// file's small picture.
+pub const PREVIEW_FIELD: [u8; 2] = *b"TD";
+
+/// The largest small picture a `.tdraw` file keeps (the gzip header's
+/// extra field holds 65535 bytes with its subfield headers).
+pub const MAX_PREVIEW_BYTES: usize = 60_000;
+
+/// The bytes a reader needs from the start of a `.tdraw` file to find
+/// its small picture ([`tdraw_preview`]).
+pub const PREVIEW_HEAD_BYTES: usize = 66_000;
+
+/// The small picture (a PNG or JPEG file) kept at the start of the packed
+/// `.tdraw` file `bytes`, of which only the first [`PREVIEW_HEAD_BYTES`]
+/// are needed; `None` for a file without one, a plain file or anything
+/// else. See [`Document::write_tdraw_version_with_preview`].
+pub fn tdraw_preview(bytes: &[u8]) -> Option<&[u8]> {
+    const FEXTRA: u8 = 0x04;
+    if !is_gzip(bytes) || *bytes.get(2)? != 8 || bytes.get(3)? & FEXTRA == 0 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([*bytes.get(10)?, *bytes.get(11)?]));
+    let mut extra = bytes.get(12..12 + len)?;
+    while extra.len() >= 4 {
+        let n = usize::from(u16::from_le_bytes([extra[2], extra[3]]));
+        let data = extra.get(4..4 + n)?;
+        if extra[..2] == PREVIEW_FIELD {
+            return (!data.is_empty()).then_some(data);
+        }
+        extra = &extra[4 + n..];
+    }
+    None
+}
+
 /// The number TraceDraw 0.5 to 0.9 wrote for the layout of version 0.
 const SAME_AS_ZERO: u64 = 1;
 
@@ -9457,6 +10110,23 @@ mod index_keys {
 
 #[cfg(test)]
 mod tests {
+
+    /// Discussion #1918: new texts count % of the character height from
+    /// 1.2 times the size; older texts (and files without the flag) from
+    /// the font's line height, as before.
+    #[test]
+    fn new_text_leading_counts_from_the_size() {
+        let mut p = ParagraphStyle::default();
+        p.leading_pct = 100.0;
+        // A font whose line height is 1.5 times its size of 10 mm.
+        assert!((p.line_step(15.0, 10.0) - 15.0).abs() < 1e-9);
+        p.leading_from_size = true;
+        assert!((p.line_step(15.0, 10.0) - 12.0).abs() < 1e-9);
+        let old: ParagraphStyle = serde_json::from_str("{\"leading_pct\":100.0}").unwrap();
+        assert!(!old.leading_from_size);
+        let back: ParagraphStyle = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(back.leading_from_size);
+    }
     #[test]
     fn pix_codes_are_written_as_banks_read_them() {
         use super::{crc16_ccitt, pix_payload, QrCode, QrKind};
@@ -11279,6 +11949,48 @@ mod tests {
             .contains(crate::bytes::BLOB_PREFIX));
     }
 
+    /// #1740: a packed file keeps a small picture at its start, found
+    /// without reading the drawing, and opens as the same drawing with
+    /// or without it; a plain file and a picture too large keep none.
+    #[test]
+    fn a_packed_file_keeps_a_small_picture_at_its_start() {
+        let doc = Document::new("p", crate::geometry::Size::new(100.0, 50.0));
+        let picture: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let mut with = Vec::new();
+        doc.write_tdraw_version_with_preview(&mut with, TDRAW_FORMAT_VERSION, Some(&picture))
+            .expect("write");
+        assert_eq!(tdraw_preview(&with), Some(&picture[..]));
+        // The start of the file is enough, and a cut header gives none.
+        assert_eq!(
+            tdraw_preview(&with[..PREVIEW_HEAD_BYTES.min(with.len())]),
+            Some(&picture[..])
+        );
+        for cut in [0, 3, 11, 13, 200, 5015] {
+            assert_eq!(tdraw_preview(&with[..cut]), None, "{cut}");
+        }
+        let mut without = Vec::new();
+        doc.write_tdraw_version(&mut without, TDRAW_FORMAT_VERSION)
+            .expect("write");
+        assert_eq!(tdraw_preview(&without), None);
+        let (a, b) = (
+            Document::from_tdraw_bytes(&with).expect("reads"),
+            Document::from_tdraw_bytes(&without).expect("reads"),
+        );
+        assert_eq!(a.to_json().expect("json"), b.to_json().expect("json"));
+        // Too large a picture and a plain file: written without it.
+        let large = vec![7u8; MAX_PREVIEW_BYTES + 1];
+        let mut out = Vec::new();
+        doc.write_tdraw_version_with_preview(&mut out, TDRAW_FORMAT_VERSION, Some(&large))
+            .expect("write");
+        assert_eq!(out, without);
+        let mut plain = Vec::new();
+        doc.write_tdraw_version_with_preview(&mut plain, 0, Some(&picture))
+            .expect("write");
+        assert!(!is_gzip(&plain));
+        assert_eq!(tdraw_preview(&plain), None);
+        assert_eq!(tdraw_preview(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\xff\xff"), None);
+    }
+
     /// The file is written as it is made, and reads as the same JSON the
     /// tree built in memory gave.
     #[test]
@@ -12391,6 +13103,29 @@ mod tests {
         assert!(!plain.contains("direction"), "{plain}");
     }
 
+    /// #5249: the digits a paragraph draws: as typed by default, not
+    /// saved then; Persian or Arabic-Indic swap every digit of the other
+    /// scripts, one character for one, and leave the rest.
+    #[test]
+    fn paragraph_digits_default_to_as_typed_and_round_trip() {
+        let p = ParagraphStyle::default();
+        assert_eq!(p.digits, Digits::AsTyped);
+        assert!(!serde_json::to_string(&p).unwrap().contains("digits"));
+        let q = ParagraphStyle { digits: Digits::Persian, ..ParagraphStyle::default() };
+        let json = serde_json::to_string(&q).unwrap();
+        assert!(json.contains("\"digits\":\"persian\""), "{json}");
+        let back: ParagraphStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.digits, Digits::Persian);
+        assert_eq!(Digits::Persian.shown_text("Year 1802.").as_deref(), Some("Year \u{06F1}\u{06F8}\u{06F0}\u{06F2}."));
+        assert_eq!(Digits::ArabicIndic.shown_text("\u{06F5}9").as_deref(), Some("\u{0665}\u{0669}"));
+        assert_eq!(Digits::AsTyped.shown_text("1802"), None);
+        assert_eq!(Digits::Persian.shown_text("no digits"), None);
+        let f = crate::paragraphs::ParagraphFormat::of(TextAlign::Left, &q);
+        let mut r = ParagraphStyle::default();
+        f.apply_to(&mut r);
+        assert_eq!(r.digits, Digits::Persian);
+    }
+
     /// Kashida (#3827): older files read as off, which is not written;
     /// a setting is saved, read back and carried by a paragraph format.
     #[test]
@@ -12885,6 +13620,25 @@ mod tests {
         .expect("old");
         assert_eq!(old.position, TextPosition::Normal);
         assert!(old.feature_on("liga") && old.feature_on("smcp"));
+    }
+
+    /// #4674: an underline's own place and width are kept in the file
+    /// only when set, and read back; values that change nothing are none.
+    #[test]
+    fn underline_adjustments_round_trip_only_when_set() {
+        let mut s = TextSpan::new("a", "Arial", 12.0);
+        let plain = serde_json::to_string(&s).expect("json");
+        assert!(!plain.contains("underline_adjust"), "{plain}");
+        s.underline_adjust = UnderlineAdjust {
+            offset_pct: -5.0,
+            thickness_pct: 150.0,
+        }
+        .or_none();
+        let json = serde_json::to_string(&s).expect("json");
+        let back: TextSpan = serde_json::from_str(&json).expect("read");
+        assert_eq!(back.underline_adjust, s.underline_adjust);
+        assert_eq!(UnderlineAdjust::default().or_none(), None);
+        assert!((UnderlineAdjust { offset_pct: 500.0, thickness_pct: 0.0 }.offset_share() - 1.0).abs() < 1e-12);
     }
 
     /// Underline and strike line styles (#1209): `true` and `false` of

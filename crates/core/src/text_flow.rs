@@ -618,6 +618,34 @@ pub(crate) fn refreshes_for_test(reset: bool) -> usize {
 }
 
 impl Document {
+    /// True when the frame of the paragraph text `id` can change alone:
+    /// nothing in the drawing wraps text around it (so no frame's lines
+    /// change with it, its own included), no text was put inside it and
+    /// none is fitted to it. Typing in a frame that grows with its text
+    /// then stays an edit of that text only (#6066).
+    pub(crate) fn frame_stands_alone(&self, id: crate::id::ShapeId) -> bool {
+        fn alone(s: &Shape, id: crate::id::ShapeId) -> bool {
+            if s.wrap_text {
+                return false;
+            }
+            match &s.kind {
+                ShapeKind::Text { para, on_path, .. } => {
+                    para.inside != Some(id)
+                        && on_path
+                            .as_ref()
+                            .and_then(|p| p.source)
+                            .is_none_or(|src| src.shape != id)
+                }
+                ShapeKind::Group { children } => children.iter().all(|c| alone(c, id)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    alone(frame, id) && contents.iter().all(|c| alone(c, id))
+                }
+                _ => true,
+            }
+        }
+        self.all_layers().all(|l| l.shapes.iter().all(|s| alone(s, id)))
+    }
+
     /// Work out again what every paragraph frame's text wraps around and
     /// where the page's baseline grid falls for it (see the module
     /// documentation). Cheap when nothing wraps.

@@ -20,6 +20,7 @@ mod ai;
 mod ai_image;
 mod ai_photo;
 mod ai_retry;
+mod arrowhead_library;
 mod ai_vectorize;
 mod anchors;
 #[cfg(target_os = "android")]
@@ -73,9 +74,12 @@ mod dimensions;
 mod distort_tool;
 mod doc_stats;
 mod documents;
+mod drag_chatter;
 mod drawing_scale;
 mod drop_files;
 mod draw_inside;
+mod line_profile;
+mod magnific;
 mod outline_presets;
 mod canvas_fx;
 mod rotate_lines;
@@ -84,6 +88,7 @@ mod grid_geom;
 mod grid_handles;
 mod drag_copies;
 mod drop_menu;
+mod window_drop;
 mod effect_line;
 #[cfg(test)]
 mod effect_line_tests;
@@ -125,10 +130,12 @@ mod path_pattern_app;
 mod focus;
 mod chart;
 mod formula;
+mod math_paste;
+mod upscale_simple;
 mod pins;
 mod symbol_copies;
 mod weave;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod font_folder;
 mod font_install;
 #[cfg(not(target_arch = "wasm32"))]
@@ -166,14 +173,18 @@ mod input_method_tests;
 #[cfg(test)]
 mod small_requests_tests;
 #[cfg(test)]
+mod requests_1211_tests;
+#[cfg(test)]
 mod stress_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
 mod interaction;
 mod interaction2;
 mod join_tool;
+mod freehand_reshape;
 mod kind_nodes;
 mod knife;
+mod last_style;
 mod lens;
 mod live_fill_pick;
 mod live_guides;
@@ -190,6 +201,7 @@ mod media;
 mod mesh_tool;
 mod color_points;
 mod text_curve;
+mod number_texts;
 mod text_height;
 mod blur_bar;
 mod trace_sketch;
@@ -233,14 +245,21 @@ mod cut_tools;
 mod pick_drag_tests;
 mod picture_mosaic;
 mod picture_plates;
+mod pixel_actions;
 mod pixel_adjust;
+mod pixel_brush;
 mod pixel_edit;
 mod pixel_edit_app;
+mod pixel_files;
+mod pixel_fill;
+mod pixel_history;
 mod pixel_keep;
 mod pixel_light;
 mod pixel_liquify;
 mod pixel_ops;
 mod pixel_paint;
+mod pixel_panels;
+mod pixel_quad;
 mod pixel_spray;
 mod pixel_style;
 mod pixel_surface;
@@ -252,10 +271,13 @@ mod plugins;
 mod pmd_open;
 mod preflight;
 mod prefs;
+mod print_layout;
 mod print_merge;
 #[cfg(all(unix, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod printer_query;
 mod printers;
+#[cfg(target_os = "windows")]
+mod win_print;
 mod qr;
 mod quick_commands;
 mod raster;
@@ -272,6 +294,8 @@ mod scripting;
 mod segment_delete;
 mod select_region;
 mod select_same;
+mod underbase;
+mod quick_cmds;
 mod select_similar;
 mod slices;
 mod settings;
@@ -318,6 +342,7 @@ mod spreadsheet_editor;
 mod spreadsheet_import;
 mod table;
 mod table_clipboard;
+mod html_table;
 mod table_external;
 mod table_graphics;
 mod master_pages;
@@ -357,6 +382,7 @@ mod trace_fine;
 mod trace_fit;
 mod trace_fonts;
 mod trace_job;
+mod trace_native;
 mod trace_preview;
 mod trace_progress;
 mod trace_shapes;
@@ -366,10 +392,13 @@ mod trace_text;
 mod curves_to_text;
 #[cfg(test)]
 mod tiny_text_strips_tests;
+#[cfg(test)]
+mod quick_curves_tests;
 mod tracecut;
 mod tracecut_cut;
 mod tracecut_make;
 mod tracecut_nest;
+mod tracecut_queue;
 mod tracecut_send;
 mod ui;
 mod updates;
@@ -511,7 +540,9 @@ pub fn run() -> eframe::Result<()> {
     let (inbox, handed_over) = std::sync::mpsc::channel();
     let mut primary = None;
     if instance::hands_over(&args) {
-        match instance::claim(settings::config_dir().as_deref(), &files, inbox.clone()) {
+        let dir = settings::config_dir();
+        let one_window = settings::one_window_only(dir.as_deref());
+        match instance::claim_with(dir.as_deref(), &files, inbox.clone(), one_window) {
             instance::Claim::HandedOver => return Ok(()),
             instance::Claim::Primary(p) => primary = Some(p),
             instance::Claim::Alone => {}
@@ -1138,6 +1169,30 @@ pub(crate) fn frame_mark(name: &'static str) {
     let _ = name;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Shell {
+    /// The window's graphics card was lost (#5610): nothing more can be
+    /// drawn in this run. The settings are written, the drawings with
+    /// unsaved changes are backed up as when the system quits the
+    /// program without asking, and TraceDraw starts again, where it
+    /// offers them.
+    fn leave_after_card_lost(&mut self) {
+        external_panel::release();
+        if let Some(app) = self.app.as_mut() {
+            app.wait_for_saving();
+            app.wait_for_exporting();
+            app.save_settings();
+            app.leave_session();
+        }
+        if !gpu::start_again_after_card_lost() {
+            let what = "the graphics card stopped answering and TraceDraw could not start again; drawings with unsaved changes were backed up and are offered at the next start";
+            log::error!("{what}");
+            startup_log::no_window(what);
+        }
+        std::process::exit(0);
+    }
+}
+
 impl eframe::App for Shell {
     /// Characters the windowing layer lost (input methods on Windows,
     /// #1151) and what Android's on-screen keyboard typed (#1309) join the
@@ -1150,6 +1205,9 @@ impl eframe::App for Shell {
         // What Android's on-screen keyboard typed (#1309).
         soft_keyboard::take_into(raw_input);
         pen::filter_raw_input(ctx, raw_input);
+        // A pen that lifts for an instant, or a press reported twice,
+        // keeps one drag one drag (#5353).
+        drag_chatter::DragChatter::filter_raw_input(ctx, raw_input);
         // A text box's right-click menu picked last frame (#3798).
         ui::text_field_menu::raw_input(raw_input);
         interaction::release_chorded_left(ctx, raw_input);
@@ -1177,6 +1235,10 @@ impl eframe::App for Shell {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if gpu::card_lost() {
+            self.leave_after_card_lost();
+        }
         // Files a later start handed over bring the window up, minimized
         // too: a minimized window runs this and no ui (#2129).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1320,6 +1382,17 @@ impl eframe::App for Shell {
         if app.sync_mcp_link(ui.ctx()) {
             ui.ctx().request_repaint();
         }
+        // Equations pasted from an equation editor (#5573): the clipboard
+        // code reads the option off the interface's thread.
+        crate::math_paste::set_enabled(app.settings.paste_equations);
+        // Fonts installed with the program open, read again when the
+        // window gets the focus back (#5550, an option).
+        if app.settings.watch_fonts {
+            let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+            if app.watch_installed_fonts(focused) {
+                ui.ctx().request_repaint();
+            }
+        }
         // Fonts being installed off the interface's thread (d#3200).
         if app.poll_font_installs() {
             ui.ctx()
@@ -1362,6 +1435,11 @@ impl eframe::App for Shell {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // A larger picture from Magnific (#5516).
+        if app.poll_magnific() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         // Curves from the vectorization service (Vectorize with AI).
         if app.poll_ai_vectorize() {
             ui.ctx()
@@ -1377,6 +1455,9 @@ impl eframe::App for Shell {
         #[cfg(not(target_arch = "wasm32"))]
         hang_watch::poll(app);
         frame_mark("before the interface");
+        // File dialogs opened in this frame belong to the main window
+        // (#5539).
+        files::set_dialog_parent(_frame);
         ui::root(app, ui);
         // Another program's window docked as a panel follows it.
         external_panel::sync(app, ui.ctx(), _frame);
@@ -1398,6 +1479,10 @@ impl eframe::App for Shell {
         app.refresh_connectors();
         // Callouts follow their text.
         app.refresh_callouts();
+        // Live area objects follow their outlines (#5435).
+        app.refresh_live_areas();
+        // The text fields show the text at the caret of a table cell.
+        app.sync_text_bar_from_cell();
         // Blends follow their end objects.
         app.refresh_blends();
         // Live fits follow their paths and objects.

@@ -90,14 +90,15 @@ fn tile(ui: &mut Ui, chosen: bool, tex: Option<TextureHandle>, name: &str, size:
 
 /// The background's own picture for the preview, made again when what
 /// it shows changes.
-fn background_texture(app: &App, ui: &Ui) -> Option<(TextureHandle, f32)> {
+fn background_texture(app: &App, ui: &Ui, width: u32) -> Option<(TextureHandle, f32)> {
     let s = &app.mockup;
     if let Some(t) = mockup::template(&s.template) {
-        let tex = thumb(ui, t.id, 480)?;
+        let tex = thumb(ui, t.id, width)?;
         return Some((tex, crate::mockup_photos::REF_W / crate::mockup_photos::REF_H));
     }
     let key = format!(
-        "bg:{}:{:?}:{:?}:{:?}:{}",
+        "bg:{}:{}:{:?}:{:?}:{:?}:{}",
+        width,
         s.template,
         s.background,
         s.file.as_ref().map(|f| (f.name.clone(), f.png.len())),
@@ -106,7 +107,7 @@ fn background_texture(app: &App, ui: &Ui) -> Option<(TextureHandle, f32)> {
     );
     let mut aspect = 1.0;
     let tex = cached(ui, &key, || {
-        let (img, rect) = app.mockup_background_preview(s, 480)?;
+        let (img, rect) = app.mockup_background_preview(s, width)?;
         aspect = (rect.width() / rect.height()) as f32;
         Some(img)
     })?;
@@ -164,11 +165,82 @@ fn live_texture(app: &mut App, ui: &Ui, width: u32) -> Option<TextureHandle> {
     tex
 }
 
+/// How the preview is zoomed: the zoom (1 shows the whole background)
+/// and the point of the background at the middle of the preview, as
+/// fractions of its width and height (#5150).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewView {
+    zoom: f32,
+    center: Vec2,
+}
+
+impl Default for PreviewView {
+    fn default() -> Self {
+        PreviewView {
+            zoom: 1.0,
+            center: Vec2::splat(0.5),
+        }
+    }
+}
+
+/// The most the preview zooms in.
+const PREVIEW_ZOOM_MAX: f32 = 16.0;
+
+impl PreviewView {
+    /// Zoomed to `zoom`, the point `at` (fractions of the background)
+    /// staying where it is in the preview.
+    fn zoomed_about(self, zoom: f32, at: Vec2) -> Self {
+        let zoom = zoom.clamp(1.0, PREVIEW_ZOOM_MAX);
+        let k = self.zoom / zoom;
+        PreviewView {
+            zoom,
+            center: at + (self.center - at) * k,
+        }
+        .kept_in()
+    }
+
+    /// The middle kept where the background still fills the preview.
+    fn kept_in(self) -> Self {
+        let half = 0.5 / self.zoom;
+        PreviewView {
+            zoom: self.zoom,
+            center: Vec2::new(
+                self.center.x.clamp(half, 1.0 - half),
+                self.center.y.clamp(half, 1.0 - half),
+            ),
+        }
+    }
+
+    /// Where the whole background lies for a preview over `frame`.
+    fn content(self, frame: egui::Rect) -> egui::Rect {
+        let size = frame.size() * self.zoom;
+        egui::Rect::from_min_size(frame.center() - self.center * size, size)
+    }
+}
+
+/// A picture width for a preview `px` pixels wide: a few steps, so the
+/// pictures are not made again for every notch of the wheel.
+fn picture_width(px: f32) -> u32 {
+    match px {
+        p if p <= 480.0 => 480,
+        p if p <= 960.0 => 960,
+        _ => 1920,
+    }
+}
+
 /// The background larger with the mockup drawn on it, every print area's
 /// outline, and the active one's corners to drag (the area itself drags
-/// whole; a click picks another area).
-fn preview(ui: &mut Ui, app: &mut App) {
-    let Some((bg, aspect)) = background_texture(app, ui) else {
+/// whole; a click picks another area). The wheel zooms about the pointer
+/// (up to 16 times), a drag on the background (or with the right or
+/// middle button anywhere) moves the zoomed view, a double-click fits it
+/// again, and Shift moves a corner a fifth as far for fine placing
+/// (#5150). `max` is the largest size the preview takes.
+fn preview(ui: &mut Ui, app: &mut App, max: Vec2) {
+    let vid = ui.id().with("mockup_view");
+    let mut v: PreviewView = ui.ctx().data(|d| d.get_temp(vid)).unwrap_or_default();
+    let ppp = ui.ctx().pixels_per_point();
+    let want = picture_width(max.x * v.zoom * ppp);
+    let Some((bg, aspect)) = background_texture(app, ui, want) else {
         let w = ui.available_width().clamp(120.0, 300.0);
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, w * 0.5), Sense::hover());
         ui.painter_at(r).rect_filled(r, 2.0, Tokens::field());
@@ -184,33 +256,81 @@ fn preview(ui: &mut Ui, app: &mut App) {
         );
         return;
     };
-    let avail = ui.available_width().clamp(120.0, 320.0);
+    let avail = ui.available_width().clamp(120.0, max.x);
     let mut w = avail;
     let mut h = w / aspect.max(0.05);
-    if h > 340.0 {
-        h = 340.0;
+    if h > max.y {
+        h = max.y;
         w = h * aspect;
     }
-    let (r, _) = ui.allocate_exact_size(Vec2::new(avail, h), Sense::hover());
-    let r = egui::Rect::from_center_size(r.center(), Vec2::new(w, h));
-    let ppp = ui.ctx().pixels_per_point();
-    let live = live_texture(app, ui, (w * ppp).round() as u32);
-    let painter = ui.painter_at(r.expand(6.0));
+    let (frame, back) = ui.allocate_exact_size(Vec2::new(avail, h), Sense::click_and_drag());
+    let frame = egui::Rect::from_center_size(frame.center(), Vec2::new(w, h));
+    // The wheel (or a pinch) zooms about the pointer, keeping the point
+    // under it.
+    if let Some(pos) = ui.ctx().pointer_hover_pos().filter(|p| frame.contains(*p) && ui.rect_contains_pointer(frame)) {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let f = if pinch != 1.0 {
+            pinch
+        } else if scroll != 0.0 {
+            (scroll / 120.0).exp2()
+        } else {
+            1.0
+        };
+        if f != 1.0 {
+            let r = v.content(frame);
+            let at = (pos - r.min) / r.size();
+            let was = v;
+            v = v.zoomed_about(v.zoom * f, at);
+            // The docker does not scroll under it while the wheel zooms;
+            // past the whole background it scrolls as before.
+            if v != was {
+                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            }
+        }
+    }
+    // A drag on the background (or with the right or middle button
+    // anywhere on the preview) moves the zoomed view.
+    let panning = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
+    if back.dragged() || (panning && ui.rect_contains_pointer(frame)) {
+        let d = if back.dragged() {
+            back.drag_delta()
+        } else {
+            ui.input(|i| i.pointer.delta())
+        };
+        if d != Vec2::ZERO && v.zoom > 1.0 {
+            let size = frame.size() * v.zoom;
+            v.center -= d / size;
+            v = v.kept_in();
+        }
+    }
+    if back.double_clicked() {
+        v = PreviewView::default();
+    }
+    if v.zoom > 1.0 && back.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let r = v.content(frame);
+    let live = live_texture(app, ui, want);
+    let painter = ui.painter_at(frame);
     painter.image(live.as_ref().unwrap_or(&bg).id(), r, FULL_UV, Color32::WHITE);
-    painter.rect_stroke(r, 0.0, Stroke::new(1.0, Tokens::border()), egui::StrokeKind::Outside);
+    let handles = ui.painter_at(frame.expand(6.0));
+    handles.rect_stroke(frame, 0.0, Stroke::new(1.0, Tokens::border()), egui::StrokeKind::Outside);
     let to = |(x, y): (f32, f32)| {
         egui::pos2(
             r.left() + x / crate::mockup_photos::REF_W * r.width(),
             r.top() + y / crate::mockup_photos::REF_H * r.height(),
         )
     };
+    // Shift held: a corner or an area moves a fifth as far as the
+    // pointer, for fine placing.
+    let fine = if ui.input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
     let s = app.mockup.clone();
     let areas = s.areas();
     let active = s.active.min(areas.len() - 1);
     // Every area: its outline, a click picks it, the active one drags.
     for (i, area) in areas.iter().enumerate() {
         let ring: Vec<egui::Pos2> = s.surface(area).ring(12).into_iter().map(to).collect();
-        let bb = egui::Rect::from_points(&ring).intersect(r);
+        let bb = egui::Rect::from_points(&ring).intersect(frame);
         let on = i == active;
         painter.add(egui::Shape::closed_line(
             ring.clone(),
@@ -230,8 +350,11 @@ fn preview(ui: &mut Ui, app: &mut App) {
             if resp.clicked() || resp.drag_started() {
                 app.mockup.active = i;
             }
+            if resp.double_clicked() {
+                v = PreviewView::default();
+            }
             if on && resp.dragged() {
-                let d = resp.drag_delta();
+                let d = resp.drag_delta() * fine;
                 let (dx, dy) = (d.x / r.width(), d.y / r.height());
                 move_corners(&mut app.mockup, |_, (x, y)| (x + dx, y + dy));
             }
@@ -250,28 +373,102 @@ fn preview(ui: &mut Ui, app: &mut App) {
             );
         }
     }
-    // The active area's corners.
+    // The active area's corners: those inside the zoomed view.
     let area = &areas[active];
     if let AreaShape::Quad { corners, .. } = s.quad_of(area) {
         for (k, c) in corners.iter().enumerate() {
             let p = egui::pos2(r.left() + c.0 * r.width(), r.top() + c.1 * r.height());
+            if !frame.expand(4.0).contains(p) {
+                continue;
+            }
             let hr = egui::Rect::from_center_size(p, Vec2::splat(9.0));
             let resp = ui
                 .interact(hr, ui.id().with(("mockup_corner", k)), Sense::drag())
                 .rich_tip(crate::ui::tips::keyed("docker.mockup_corner_drag"));
             let hot = resp.hovered() || resp.dragged();
-            painter.rect_filled(hr, 1.0, if hot { Tokens::selected_row_line() } else { Color32::WHITE });
-            painter.rect_stroke(hr, 1.0, Stroke::new(1.0, Color32::from_black_alpha(180)), egui::StrokeKind::Inside);
+            handles.rect_filled(hr, 1.0, if hot { Tokens::selected_row_line() } else { Color32::WHITE });
+            handles.rect_stroke(hr, 1.0, Stroke::new(1.0, Color32::from_black_alpha(180)), egui::StrokeKind::Inside);
             if hot {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             if resp.dragged() {
-                let d = resp.drag_delta();
+                let d = resp.drag_delta() * fine;
                 let (dx, dy) = (d.x / r.width(), d.y / r.height());
                 move_corners(&mut app.mockup, |j, (x, y)| if j == k { (x + dx, y + dy) } else { (x, y) });
             }
         }
     }
+    ui.ctx().data_mut(|d| d.insert_temp(vid, v));
+}
+
+/// The preview's zoom buttons: zoom in, zoom out, fit, and the larger
+/// preview in a window of its own (#5150).
+fn preview_zoom_row(ui: &mut Ui, view_of: egui::Id, big: &mut bool) {
+    ui.horizontal_wrapped(|ui| {
+        let vid = view_of.with("mockup_view");
+        let mut v: PreviewView = ui.ctx().data(|d| d.get_temp(vid)).unwrap_or_default();
+        let before = v;
+        if ui
+            .add(Ib::with_text("docker.mockup_zoom_in", "").small())
+            .rich_tip(crate::ui::tips::keyed("docker.mockup_zoom_in"))
+            .clicked()
+        {
+            v = v.zoomed_about(v.zoom * 2.0, v.center);
+        }
+        if ui
+            .add(Ib::with_text("docker.mockup_zoom_out", "").small())
+            .rich_tip(crate::ui::tips::keyed("docker.mockup_zoom_out"))
+            .clicked()
+        {
+            v = v.zoomed_about(v.zoom / 2.0, v.center);
+        }
+        if ui
+            .add(Ib::with_text("docker.mockup_zoom_fit", "").small())
+            .rich_tip(crate::ui::tips::keyed("docker.mockup_zoom_fit"))
+            .clicked()
+        {
+            v = PreviewView::default();
+        }
+        ui.label(egui::RichText::new(format!("{:.0}%", v.zoom * 100.0)).small().color(Tokens::text_dim()));
+        if ui
+            .add(Ib::selectable(*big, "docker.mockup_enlarge"))
+            .rich_tip(crate::ui::tips::keyed("docker.mockup_enlarge"))
+            .clicked()
+        {
+            *big = !*big;
+        }
+        if v != before {
+            ui.ctx().data_mut(|d| d.insert_temp(vid, v));
+        }
+    });
+}
+
+/// The preview in a window of its own, as large as the screen allows,
+/// for placing corners on a small part of a product photo (#5150).
+fn big_preview(ctx: &egui::Context, app: &mut App) {
+    let id = egui::Id::new("mockup_big_preview");
+    let mut open: bool = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
+    if !open {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let max = Vec2::new((screen.width() - 80.0).max(320.0), (screen.height() - 160.0).max(240.0));
+    egui::Window::new(tr("docker.mockup_enlarge"))
+        .id(id.with("window"))
+        .open(&mut open)
+        .resizable(true)
+        .default_size(Vec2::new(max.x.min(1000.0), max.y.min(760.0)))
+        .show(ctx, |ui| {
+            let mut big = true;
+            preview_zoom_row(ui, ui.id(), &mut big);
+            let room = ui.available_size().max(Vec2::new(320.0, 240.0));
+            preview(ui, app, room);
+            if !big {
+                ui.ctx().data_mut(|d| d.insert_temp(id, false));
+            }
+        });
+    let still: bool = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
+    ctx.data_mut(|d| d.insert_temp(id, open && still));
 }
 
 /// The active area turned into four corners, each moved by `f` (index,
@@ -459,7 +656,14 @@ pub fn mockup(app: &mut App, ui: &mut Ui) {
         }
     }
     ui.add_space(4.0);
-    preview(ui, app);
+    preview(ui, app, Vec2::new(320.0, 340.0));
+    {
+        let id = egui::Id::new("mockup_big_preview");
+        let mut big: bool = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(false);
+        preview_zoom_row(ui, ui.id(), &mut big);
+        ui.ctx().data_mut(|d| d.insert_temp(id, big));
+        big_preview(ui.ctx(), app);
+    }
     ui.checkbox(&mut app.mockup.live, tr("docker.mockup_live"))
         .rich_tip(crate::ui::tips::keyed("docker.mockup_live"));
 
@@ -577,6 +781,20 @@ pub fn mockup(app: &mut App, ui: &mut Ui) {
     });
     row(ui, &tr("docker.mockup_opacity"), |ui| {
         percent(ui, &mut a.opacity, 0.0, 100.0, "docker.mockup_opacity")
+    });
+    // The design in one colour of the user's, beside the opacity (#5377).
+    row(ui, &tr("docker.mockup_color"), |ui| {
+        let mut on = a.color.is_some();
+        if ui
+            .checkbox(&mut on, "")
+            .rich_tip(crate::ui::tips::keyed("docker.mockup_color"))
+            .changed()
+        {
+            a.color = on.then_some(a.color.unwrap_or(tracedraw_core::Color::BLACK));
+        }
+        if let Some(c) = &mut a.color {
+            crate::ui::color_picker::color_button(ui, c);
+        }
     });
     row(ui, &tr("docker.mockup_light"), |ui| {
         choice(ui, "mockup_light", &mut a.light, &Light::ALL, |l| tr(l.key()), "docker.mockup_light");

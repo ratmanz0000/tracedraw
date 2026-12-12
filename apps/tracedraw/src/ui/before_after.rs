@@ -757,27 +757,40 @@ fn checker_texture(ctx: &Context) -> egui::TextureHandle {
 /// `body` gets the two columns, left then right.
 pub fn columns(ui: &mut Ui, right_w: f32, bottom_h: f32, body: impl FnOnce(&mut Ui, &mut Ui)) {
     let total = ui.available_rect_before_wrap();
-    let body_h = (total.height() - bottom_h).max(200.0);
-    let left_w = (total.width() - right_w - 12.0).max(300.0);
-    let left_rect = Rect::from_min_size(total.min, Vec2::new(left_w, body_h));
-    let right_rect = Rect::from_min_size(
-        total.min + Vec2::new(left_w + 8.0, 0.0),
-        Vec2::new(right_w, body_h),
-    );
+    let (left_rect, right_rect) = column_rects(total, right_w, bottom_h);
     let column = |r: Rect| {
         egui::UiBuilder::new()
             .max_rect(r)
             .layout(egui::Layout::top_down(egui::Align::Min))
     };
     let mut left = ui.new_child(column(left_rect));
-    left.set_width(left_w);
+    left.set_width(left_rect.width());
     let mut right = ui.new_child(column(right_rect));
-    right.set_width(right_w);
+    right.set_width(right_rect.width());
     body(&mut left, &mut right);
-    ui.allocate_rect(
-        Rect::from_min_size(total.min, Vec2::new(total.width(), body_h)),
-        Sense::hover(),
-    );
+    ui.allocate_rect(left_rect.union(right_rect), Sense::hover());
+}
+
+/// The narrowest the preview column is beside the settings.
+const MIN_LEFT_W: f32 = 300.0;
+
+/// Where [`columns`] puts the preview and the settings in `total`: side
+/// by side, or on a screen too narrow for both (a phone held upright,
+/// #5400) the preview above and the settings under it, as wide as the
+/// dialog, so no slider is cut off at the right.
+fn column_rects(total: Rect, right_w: f32, bottom_h: f32) -> (Rect, Rect) {
+    let body_h = (total.height() - bottom_h).max(200.0);
+    if total.width() >= MIN_LEFT_W + 12.0 + right_w {
+        let left_w = total.width() - right_w - 12.0;
+        let left = Rect::from_min_size(total.min, Vec2::new(left_w, body_h));
+        let right = Rect::from_min_size(total.min + Vec2::new(left_w + 8.0, 0.0), Vec2::new(right_w, body_h));
+        return (left, right);
+    }
+    let w = total.width().max(100.0);
+    let top_h = (body_h * 0.4).clamp(140.0, body_h - 100.0).max(100.0);
+    let left = Rect::from_min_size(total.min, Vec2::new(w, top_h));
+    let right = Rect::from_min_size(total.min + Vec2::new(0.0, top_h + 8.0), Vec2::new(w, (body_h - top_h - 8.0).max(100.0)));
+    (left, right)
 }
 
 /// The room left for the panes under the toolbar, and over the status
@@ -861,6 +874,13 @@ pub fn live(
     let full_side = side_for(&ctx, area, st.view, LIVE_CAP);
     let dragging = ctx.input(|i| i.pointer.any_down()) && !ctx.is_being_dragged(id.with("panes"));
     let full = copy_of(app, &ctx, src, full_side);
+    // The panes keep the full copy's size in pixels, also while the small
+    // copy stands in for it mid-drag: the zoom is in points per pixel of
+    // the copy, and the small copy's fewer pixels zoomed the picture out
+    // at each brush stroke (#5538).
+    let full_size = full
+        .as_ref()
+        .map(|c| Vec2::new(c.img.width() as f32, c.img.height() as f32));
     let shown: Option<(Thumb, egui::TextureHandle, Arc<RgbaImage>)> = full.and_then(|copy| {
         let full_key = key ^ copy.shape.raw().rotate_left(17) ^ copy.key.rotate_left(41);
         let name = id.with("after");
@@ -896,7 +916,8 @@ pub fn live(
         before: Some(copy.tex.id()),
         after: Some(after_tex.id()),
         overlay: None,
-        size: Vec2::new(copy.img.width() as f32, copy.img.height() as f32),
+        size: full_size
+            .unwrap_or_else(|| Vec2::new(copy.img.width() as f32, copy.img.height() as f32)),
         sharp: Vec::new(),
     };
     let out = view(ui, id, st, area, &pics, *picking);
@@ -992,6 +1013,12 @@ pub const BOTTOM_H: f32 = 46.0;
 /// The height of the Reset, undo and redo row under the settings panel.
 pub const STEPS_H: f32 = 34.0;
 
+/// Where [`panel`] keeps the room its settings left last time it was
+/// drawn under `id`.
+pub fn panel_spare_id(id: &str) -> egui::Id {
+    egui::Id::new(("panel_spare", id))
+}
+
 /// The settings panel every dialog with the shared preview draws at the
 /// right: a framed panel in the field colour (white in the light theme),
 /// `below` points of room left under it for the dialog's own rows, its
@@ -1010,7 +1037,7 @@ pub fn panel(ui: &mut Ui, id: &str, below: f32, body: impl FnOnce(&mut Ui)) {
         .show(ui, |ui| {
             ui.set_min_size(Vec2::new(w - m, body_h - m));
             ui.set_max_height(body_h - m);
-            egui::ScrollArea::vertical()
+            let out = egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(body_h - m)
                 .show(ui, |ui| {
@@ -1021,6 +1048,11 @@ pub fn panel(ui: &mut Ui, id: &str, below: f32, body: impl FnOnce(&mut Ui)) {
                     ui.set_width(ui.available_width().min(w - m));
                     body(ui);
                 });
+            // The room the settings leave in the panel (less than 0 when
+            // they scroll), for a window that fits them (#5859).
+            let spare = out.inner_rect.height() - out.content_size.y;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(panel_spare_id(id), spare));
         });
     mark(
         ui,
@@ -1196,6 +1228,23 @@ pub fn steps_for<T: Clone + PartialEq + Send + Sync + 'static>(
 mod tests {
     use super::*;
 
+    /// #5400: on a phone held upright the settings go under the preview,
+    /// as wide as the dialog; on a wide window they stay at the right.
+    #[test]
+    fn narrow_dialogs_put_the_settings_under_the_preview() {
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(930.0, 600.0));
+        let (l, r) = column_rects(wide, RIGHT_W, BOTTOM_H);
+        assert_eq!(r.width(), RIGHT_W);
+        assert!(l.right() < r.left() && r.right() <= wide.right() + 0.5, "{l:?} {r:?}");
+        let phone = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 700.0));
+        let (l, r) = column_rects(phone, RIGHT_W, BOTTOM_H);
+        assert!(l.bottom() < r.top(), "{l:?} {r:?}");
+        assert!(r.right() <= phone.right() + 0.5 && l.right() <= phone.right() + 0.5);
+        assert_eq!(r.width(), 360.0);
+        assert!(l.height() >= 140.0 && r.height() >= 200.0, "{l:?} {r:?}");
+        assert!(r.bottom() <= phone.bottom() - BOTTOM_H + 0.5);
+    }
+
     #[test]
     fn turned_points_map_back() {
         for turns in 0..4u8 {
@@ -1249,6 +1298,84 @@ mod tests {
         assert!((fit - 602.0 / 400.0).abs() < 1e-4, "{fit}");
         let fit = fit_zoom(area, View::Stacked, size, 1);
         assert!((fit - 198.0 / 400.0).abs() < 1e-4, "{fit}");
+    }
+
+    /// #5538: zoomed in, a press on the panes (a brush stroke) works on
+    /// the small copy until it is let go, and the picture keeps its zoom
+    /// and place: the small copy's fewer pixels zoomed it out.
+    #[test]
+    fn a_press_keeps_the_zoom_while_the_small_copy_stands_in() {
+        use tracedraw_core::geometry::Rect as MmRect;
+        use tracedraw_core::ShapeKind;
+        let mut app = App::headless();
+        let img = RgbaImage::from_fn(2000, 1500, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255])
+        });
+        let png = crate::bitmap_fx::encode(&img).expect("png");
+        let id = app
+            .new_shape(ShapeKind::Bitmap {
+                rect: MmRect::new(0.0, 0.0, 100.0, 75.0),
+                width_px: 2000,
+                height_px: 1500,
+                png: png.into(),
+                fx: None,
+            })
+            .expect("bitmap");
+        app.select(vec![id]);
+        let ctx = Context::default();
+        let pid = egui::Id::new("test_live_zoom");
+        let frame = |key: u64, events: Vec<egui::Event>| {
+            let mut rects = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = &ui.ctx().clone();
+                {
+                    let mut st = state(ctx, pid);
+                    st.view = View::After;
+                    st.zoom = Some(2.0);
+                    let out = live(
+                        ui,
+                        &app,
+                        pid,
+                        &mut st,
+                        &Source::Shown,
+                        key,
+                        &View::PLAIN,
+                        &mut true,
+                        0.0,
+                        |_, _, _| {},
+                        |img, _| img.clone(),
+                    );
+                    keep(ctx, pid, st);
+                    rects = out.map(|o| o.view.image_rects).unwrap_or_default();
+                }
+            });
+            out.textures_delta.clear();
+            rects
+        };
+        let before = frame(1, Vec::new());
+        assert!(!before.is_empty());
+        // Pressed outside the panes' own drag, with new settings.
+        let at = Pos2::new(450.0, 400.0);
+        let press = vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ];
+        let _ = frame(2, press);
+        let held = frame(3, Vec::new());
+        assert_eq!(before.len(), held.len());
+        for (a, b) in before.iter().zip(&held) {
+            assert!((a.size() - b.size()).length() < 1.0, "{a:?} {b:?}");
+        }
     }
 
     /// A cached result is made once per key and found again without

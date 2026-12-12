@@ -91,6 +91,9 @@ pub struct PrintPreview {
     /// The pointer over the sheet (mm from its top left), for the status
     /// line.
     pointer_mm: Option<(f64, f64)>,
+    /// The options panel's tab with Print Preview in tabs (#4531): 0
+    /// Print, 1 Prepress, 2 Layout and imposition.
+    pub tab: u8,
 }
 
 /// The tool a drag on the sheet uses in Print Preview.
@@ -152,8 +155,23 @@ impl PrintPreview {
             view_moved: 0.0,
             thumbs: (String::new(), Vec::new()),
             pointer_mm: None,
+            tab: 0,
         }
     }
+}
+
+/// The tabs over the options panel with Print Preview in tabs (#4531).
+fn options_tabs(ui: &mut Ui, tab: &mut u8) {
+    ui.horizontal_wrapped(|ui| {
+        for (i, key) in [
+            (0, "dialog.print"),
+            (1, "dialog.prepress"),
+            (2, "print.tab_layout"),
+        ] {
+            ui.selectable_value(tab, i, tr(key));
+        }
+    });
+    ui.separator();
 }
 
 /// The turn Rotation sets: every page's, or the page's in the place
@@ -761,350 +779,387 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let widest = (ui.max_rect().width() * 0.5).max(OPTIONS_MIN);
     let need = pv.options_need.clamp(OPTIONS_MIN, widest);
     let mut options_open = pv.options;
+    let tabs = app.settings.print_preview_tabs;
     let panel = egui::Panel::left(PREVIEW_OPTIONS)
         .resizable(true)
         .default_size(OPTIONS_DEFAULT.max(need))
         .size_range(need..=OPTIONS_MAX.max(need))
         .show_collapsible(ui, &mut options_open, |ui| {
             egui::ScrollArea::both().show(ui, |ui| {
-                let st = &mut pv.st;
-                // Two options to a row, so the panel has room for more
-                // (#951): which pages print, then the marks.
-                egui::Grid::new("print_preview_range")
-                    .num_columns(2)
-                    .spacing([16.0, 4.0])
-                    .show(ui, |ui| {
-                        if ui
-                            .radio_value(&mut st.range, 0, tr("dialog.all_pages"))
-                            .clicked()
-                        {
-                            st.all_pages = true;
-                        }
-                        ui.radio_value(&mut st.range, 1, tr("print.range_page"));
-                        ui.end_row();
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut st.range, 2, tr("print.range_pages"));
-                            ui.add_enabled(
-                                st.range == 2,
-                                egui::TextEdit::singleline(&mut st.pages)
-                                    .hint_text(format!("1-{page_count}"))
-                                    .desired_width(70.0),
-                            );
-                        });
-                        ui.add_enabled_ui(has_selection, |ui| {
-                            ui.radio_value(&mut st.range, 3, tr("print.range_selection"));
-                        });
-                        if st.range == 3 {
-                            ui.checkbox(&mut st.selection_on_page, tr("print.selection_on_page"))
-                                .rich_tip(crate::ui::tips::keyed("print.selection_on_page"));
-                        }
-                        ui.end_row();
-                        ui.horizontal(|ui| {
+                // With the option, the sections one at a time under their
+                // tabs (#4531); else one under the other.
+                if tabs {
+                    options_tabs(ui, &mut pv.tab);
+                }
+                let tab = if tabs { pv.tab } else { u8::MAX };
+                if tab == 0 || !tabs {
+                    let st = &mut pv.st;
+                    // Two options to a row, so the panel has room for more
+                    // (#951): which pages print, then the marks.
+                    egui::Grid::new("print_preview_range")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
                             if ui
-                                .checkbox(&mut st.fit_to_page, tr("dialog.fit_to_page"))
-                                .changed()
-                                && st.fit_to_page
+                                .radio_value(&mut st.range, 0, tr("dialog.all_pages"))
+                                .clicked()
                             {
-                                // Ticked: a page dragged or stretched
-                                // off its place comes back onto the
-                                // sheet, fitted (#1577).
-                                st.art_offset = (0.0, 0.0);
-                                st.art_stretch = (1.0, 1.0);
-                                st.art_rotation = 0.0;
+                                st.all_pages = true;
                             }
-                            if !st.fit_to_page {
-                                ui.add(
-                                    crate::ui::field::NumField::new(&mut st.scale)
-                                        .range(1.0..=1000.0)
-                                        .suffix(" %"),
+                            ui.radio_value(&mut st.range, 1, tr("print.range_page"));
+                            ui.end_row();
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut st.range, 2, tr("print.range_pages"));
+                                ui.add_enabled(
+                                    st.range == 2,
+                                    egui::TextEdit::singleline(&mut st.pages)
+                                        .hint_text(format!("1-{page_count}"))
+                                        .desired_width(70.0),
                                 );
+                            });
+                            ui.add_enabled_ui(has_selection, |ui| {
+                                ui.radio_value(&mut st.range, 3, tr("print.range_selection"));
+                            });
+                            if st.range == 3 {
+                                ui.checkbox(&mut st.selection_on_page, tr("print.selection_on_page"))
+                                    .rich_tip(crate::ui::tips::keyed("print.selection_on_page"));
                             }
+                            ui.end_row();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut st.fit_to_page, tr("dialog.fit_to_page"))
+                                    .changed()
+                                    && st.fit_to_page
+                                {
+                                    // Ticked: a page dragged or stretched
+                                    // off its place comes back onto the
+                                    // sheet, fitted (#1577).
+                                    st.art_offset = (0.0, 0.0);
+                                    st.art_stretch = (1.0, 1.0);
+                                    st.art_rotation = 0.0;
+                                }
+                                if !st.fit_to_page {
+                                    ui.add(
+                                        crate::ui::field::NumField::new(&mut st.scale)
+                                            .range(1.0..=1000.0)
+                                            .suffix(" %"),
+                                    );
+                                }
+                            });
+                            crate::ui::dialogs::parity_combo(ui, st, "print_preview_parity");
+                            ui.end_row();
                         });
-                        crate::ui::dialogs::parity_combo(ui, st, "print_preview_parity");
-                        ui.end_row();
-                    });
+                    // The layout presets stay on the first tab, the settings
+                    // most often picked (#4531).
+                    if tabs {
+                        ui.separator();
+                        crate::ui::dialogs::layout_presets(app, ui, st);
+                    }
+                }
+                let st = &mut pv.st;
                 // As the Print dialog keeps it: every range but the
                 // current page prints more than one page.
                 if st.range == 3 && !has_selection {
                     st.range = 0;
                 }
                 st.all_pages = st.range != 1;
-                ui.separator();
-                ui.strong(tr("dialog.prepress"));
-                ui.checkbox(&mut st.separations, tr("dialog.separations"));
-                if st.separations {
-                    // Each ink with a box under it, always in view: one
-                    // alone shows its plate, several print together
-                    // (#571). The boxes stand side by side and wrap at
-                    // the panel's edge (#1737).
-                    ui.indent("print_preview_inks", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (on, name) in pv.inks.iter_mut().zip(ink_names.iter().skip(1)) {
-                                ui.checkbox(on, name.clone());
-                            }
-                        });
-                        // One ink alone: its plate in grey, as it
-                        // prints, or the colour the ink gives (#1652).
-                        ui.checkbox(&mut pv.ink_in_color, tr("print.ink_in_color"))
-                            .rich_tip(tr("print.ink_in_color_tip"));
-                        // Plates with no ink on a sheet left out of the
-                        // print.
-                        ui.checkbox(&mut pv.st.skip_empty_plates, tr("print.skip_empty_plates"))
-                            .rich_tip(crate::ui::tips::keyed("print.skip_empty_plates"));
-                    });
-                }
-                let rev = app.engine.revision();
-                let overhang = match pv.overhang {
-                    Some((r, v)) if r == rev => v,
-                    _ => {
-                        let v = crate::export::page_overhang(app.doc());
-                        pv.overhang = Some((rev, v));
-                        v
+                if tab == 1 || !tabs {
+                    if !tabs {
+                        ui.separator();
                     }
-                };
-                let st = &mut pv.st;
-                egui::Grid::new("print_preview_marks")
-                    .num_columns(2)
-                    .spacing([16.0, 4.0])
-                    .show(ui, |ui| {
-                        // The bleed limit beside its box, the value the
-                        // Print dialog's Bleed limit sets (#1653).
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut st.bleed, tr("dialog.print_bleed"));
-                            ui.add_enabled(
-                                st.bleed,
-                                crate::ui::field::NumField::new(&mut st.bleed_limit)
-                                    .range(0.0..=50.0)
-                                    .speed(0.5)
-                                    .suffix(" mm"),
-                            )
-                            .rich_tip(bleed_limit_tip());
+                    ui.strong(tr("dialog.prepress"));
+                    ui.checkbox(&mut st.separations, tr("dialog.separations"));
+                    if st.separations {
+                        // Each ink with a box under it, always in view: one
+                        // alone shows its plate, several print together
+                        // (#571). The boxes stand side by side and wrap at
+                        // the panel's edge (#1737).
+                        ui.indent("print_preview_inks", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (on, name) in pv.inks.iter_mut().zip(ink_names.iter().skip(1)) {
+                                    ui.checkbox(on, name.clone());
+                                }
+                            });
+                            // One ink alone: its plate in grey, as it
+                            // prints, or the colour the ink gives (#1652).
+                            ui.checkbox(&mut pv.ink_in_color, tr("print.ink_in_color"))
+                                .rich_tip(tr("print.ink_in_color_tip"));
+                            // Plates with no ink on a sheet left out of the
+                            // print.
+                            ui.checkbox(&mut pv.st.skip_empty_plates, tr("print.skip_empty_plates"))
+                                .rich_tip(crate::ui::tips::keyed("print.skip_empty_plates"));
                         });
-                        ui.checkbox(&mut st.crop_marks, tr("dialog.crop_marks"));
-                        ui.end_row();
-                        // Objects run past the pages but Bleed is off: the
-                        // print cuts them at the page edge, where the crop
-                        // marks are, so the marks seem to sit on their
-                        // edge (#4071). One click prints the bleed.
-                        if !st.bleed && overhang > 0.05 {
-                            let label = trf(
-                                "print.use_bleed",
-                                &[("n", &format!("{overhang:.1}"))],
-                            );
-                            if ui
-                                .add(crate::ui::btn_icons::Ib::with_text("print.use_bleed_title", label))
-                                .rich_tip(crate::ui::tips::pair("print.use_bleed_title", "print.use_bleed_desc"))
-                                .clicked()
-                            {
-                                st.bleed = true;
-                                st.bleed_limit = overhang;
-                            }
-                            ui.end_row();
+                    }
+                    let rev = app.engine.revision();
+                    let overhang = match pv.overhang {
+                        Some((r, v)) if r == rev => v,
+                        _ => {
+                            let v = crate::export::page_overhang(app.doc());
+                            pv.overhang = Some((rev, v));
+                            v
                         }
-                        ui.checkbox(&mut st.registration_marks, tr("dialog.registration_marks"));
-                        ui.checkbox(&mut st.color_bars, tr("print.color_bars"));
-                        ui.end_row();
-                        ui.checkbox(&mut st.densitometer, tr("print.densitometer"));
-                        ui.checkbox(&mut st.page_info, tr("print.page_info_mark"));
-                        ui.end_row();
-                        ui.checkbox(&mut st.mirror, tr("dialog.mirror"));
-                        ui.checkbox(&mut st.invert, tr("dialog.invert"));
-                        ui.end_row();
-                        // Grayscale output and the sheets' order (#1657,
-                        // #1394, #1571).
-                        ui.add_enabled(
-                            !st.separations,
-                            egui::Checkbox::new(&mut st.grayscale, tr("print.grayscale")),
-                        )
-                        .rich_tip(tr("print.grayscale_tip"))
-                        .rich_disabled_tip(tr("print.grayscale_tip"));
-                        ui.checkbox(&mut st.reverse_order, tr("print.reverse_order"))
-                            .rich_tip(tr("print.reverse_order_tip"));
-                        ui.end_row();
-                    });
-                crate::ui::dialogs::crop_mark_fields(ui, st);
-                if st.page_info {
-                    ui.checkbox(&mut pv.move_info, tr("print.move_info"));
-                }
-                let st = &mut pv.st;
-                if st.info_offset != (0.0, 0.0)
-                    && ui
-                        .small_button(tr("print.info_reset"))
-                        .rich_tip(tr("print.info_drag_tip"))
-                        .clicked()
-                {
-                    st.info_offset = (0.0, 0.0);
-                }
-                // Transform: the page stretched on the sheet by handles,
-                // or by these percentages (#595).
-                if ui
-                    .checkbox(&mut pv.transform, tr("print.transform"))
-                    .rich_tip(tr("print.transform_tip"))
-                    .changed()
-                    && pv.transform
-                {
-                    pv.arrange = false;
-                }
-                // Arrange pages: drag a page onto another place.
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut pv.arrange, tr("print.arrange"))
-                        .rich_tip(crate::ui::tips::keyed("print.arrange"))
-                        .changed()
-                        && pv.arrange
-                    {
-                        pv.transform = false;
+                    };
+                    let st = &mut pv.st;
+                    // The two columns of the marks share one width in both
+                    // grids, so the rows under Crop marks' fields line up
+                    // with those above.
+                    let column = ((ui.available_width() - 16.0) / 2.0).max(0.0);
+                    egui::Grid::new("print_preview_marks")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .min_col_width(column)
+                        .show(ui, |ui| {
+                            // The bleed limit beside its box, the value the
+                            // Print dialog's Bleed limit sets (#1653).
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut st.bleed, tr("dialog.print_bleed"));
+                                ui.add_enabled(
+                                    st.bleed,
+                                    crate::ui::field::NumField::new(&mut st.bleed_limit)
+                                        .range(0.0..=50.0)
+                                        .speed(0.5)
+                                        .suffix(" mm"),
+                                )
+                                .rich_tip(bleed_limit_tip());
+                            });
+                            ui.checkbox(&mut st.crop_marks, tr("dialog.crop_marks"));
+                            ui.end_row();
+                        });
+                    // The crop marks' length, gap and width right under
+                    // their box (#5862): they came after every other mark,
+                    // several rows below it.
+                    crate::ui::dialogs::crop_mark_fields(ui, st);
+                    egui::Grid::new("print_preview_marks_more")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .min_col_width(column)
+                        .show(ui, |ui| {
+                            // Objects run past the pages but Bleed is off: the
+                            // print cuts them at the page edge, where the crop
+                            // marks are, so the marks seem to sit on their
+                            // edge (#4071). One click prints the bleed.
+                            if !st.bleed && overhang > 0.05 {
+                                let label = trf(
+                                    "print.use_bleed",
+                                    &[("n", &format!("{overhang:.1}"))],
+                                );
+                                if ui
+                                    .add(crate::ui::btn_icons::Ib::with_text("print.use_bleed_title", label))
+                                    .rich_tip(crate::ui::tips::pair("print.use_bleed_title", "print.use_bleed_desc"))
+                                    .clicked()
+                                {
+                                    st.bleed = true;
+                                    st.bleed_limit = overhang;
+                                }
+                                ui.end_row();
+                            }
+                            ui.checkbox(&mut st.registration_marks, tr("dialog.registration_marks"));
+                            ui.checkbox(&mut st.color_bars, tr("print.color_bars"));
+                            ui.end_row();
+                            ui.checkbox(&mut st.densitometer, tr("print.densitometer"));
+                            ui.checkbox(&mut st.page_info, tr("print.page_info_mark"));
+                            ui.end_row();
+                            ui.checkbox(&mut st.mirror, tr("dialog.mirror"));
+                            ui.checkbox(&mut st.invert, tr("dialog.invert"));
+                            ui.end_row();
+                            // Grayscale output and the sheets' order (#1657,
+                            // #1394, #1571).
+                            ui.add_enabled(
+                                !st.separations,
+                                egui::Checkbox::new(&mut st.grayscale, tr("print.grayscale")),
+                            )
+                            .rich_tip(tr("print.grayscale_tip"))
+                            .rich_disabled_tip(tr("print.grayscale_tip"));
+                            ui.checkbox(&mut st.reverse_order, tr("print.reverse_order"))
+                                .rich_tip(tr("print.reverse_order_tip"));
+                            ui.end_row();
+                        });
+                    if st.page_info {
+                        ui.checkbox(&mut pv.move_info, tr("print.move_info"));
                     }
-                    if !pv.st.cell_order.is_empty()
+                    let st = &mut pv.st;
+                    if st.info_offset != (0.0, 0.0)
                         && ui
-                            .small_button(tr("print.arrange_reset"))
-                            .rich_tip(crate::ui::tips::keyed("print.arrange_reset"))
+                            .small_button(tr("print.info_reset"))
+                            .rich_tip(tr("print.info_drag_tip"))
                             .clicked()
                     {
-                        pv.st.cell_order.clear();
+                        st.info_offset = (0.0, 0.0);
                     }
-                });
-                let chosen = pv.chosen_cell.filter(|_| pv.transform);
-                let transform = pv.transform;
-                let st = &mut pv.st;
-                ui.horizontal(|ui| {
-                    let mut x = st.art_stretch.0 * 100.0;
-                    let mut y = st.art_stretch.1 * 100.0;
-                    let rx = ui.add(
-                        crate::ui::field::NumField::new(&mut x)
-                            .range(1.0..=1000.0)
-                            .speed(0.5)
-                            .prefix("x ")
-                            .suffix(" %")
-                            .width(70.0),
-                    );
-                    let ry = ui.add(
-                        crate::ui::field::NumField::new(&mut y)
-                            .range(1.0..=1000.0)
-                            .speed(0.5)
-                            .prefix("y ")
-                            .suffix(" %")
-                            .width(70.0),
-                    );
-                    if rx.changed() || ry.changed() {
-                        st.art_stretch = (x / 100.0, y / 100.0);
-                    }
-                    if ui
-                        .add_enabled(
-                            st.art_stretch != (1.0, 1.0),
-                            crate::ui::btn_icons::Ib::new("print.art_reset").small(),
-                        )
-                        .clicked()
-                    {
-                        st.art_stretch = (1.0, 1.0);
-                    }
-                });
-                // Rotation: the page turned about its middle, by a quick
-                // 90/180/270 or any angle; every page, or only the one
-                // chosen on the sheet with Transform on (#2587).
-                ui.horizontal(|ui| {
-                    ui.label(tr("print.rotation"))
-                        .rich_tip(tr("print.rotation_pick_tip"));
-                    let turn = rotation_of(st, chosen);
-                    ui.add(
-                        crate::ui::field::NumField::new(turn)
-                            .range(-360.0..=360.0)
-                            .speed(0.5)
-                            .suffix(" \u{b0}")
-                            .width(70.0),
-                    );
-                    for q in [90.0, 180.0, 270.0] {
-                        if ui.small_button(format!("{q}\u{b0}")).clicked() {
-                            let turn = rotation_of(st, chosen);
-                            *turn = (*turn + q).rem_euclid(360.0);
-                        }
-                    }
-                    let turned = *rotation_of(st, chosen) != 0.0;
-                    if ui
-                        .add_enabled(turned, crate::ui::btn_icons::Ib::new("print.art_reset").small())
-                        .clicked()
-                    {
-                        *rotation_of(st, chosen) = 0.0;
-                    }
-                    if st.cell_rotation.iter().all(|t| *t == 0.0) {
-                        st.cell_rotation.clear();
-                    }
-                });
-                if transform {
-                    ui.label(
-                        egui::RichText::new(match chosen {
-                            Some(n) => trf("print.rotation_one", &[("n", &(n + 1).to_string())]),
-                            None => tr("print.rotation_all"),
-                        })
-                        .small()
-                        .weak(),
-                    )
-                    .rich_tip(tr("print.rotation_pick_tip"));
                 }
-                // The pages on the sheet shown and the room they may take,
-                // for the anchor buttons.
-                let shown = pv.sheet;
-                let room = sheets(app, &mut pv).pages.get(shown).map(|p| {
-                    let boxes: Vec<_> = sheet_cells(p).into_iter().map(|(_, r)| r).collect();
-                    (boxes, p.size)
-                });
-                let st = &mut pv.st;
-                // Where the artwork sits on its page: a drag on the sheet
-                // moves it too (#536).
-                ui.horizontal(|ui| {
-                    // The pages put at a corner, side or the middle of the
-                    // paper inside its margins (and the marks' room).
-                    if let Some(a) = anchor_buttons(ui) {
-                        if let Some((boxes, size)) = &room {
-                            let marks = st.crop_marks
-                                || st.registration_marks
-                                || st.color_bars
-                                || st.densitometer
-                                || st.page_info
-                                || st.page_numbers;
-                            let extra = if marks {
-                                crate::imposition::MARK_MARGIN
-                                    + if st.bleed {
-                                        st.bleed_limit.clamp(0.0, 50.0)
-                                    } else {
-                                        0.0
-                                    }
-                            } else {
-                                0.0
-                            };
-                            let inset = st.margins.map(|m| m.max(0.0) + extra);
-                            st.art_offset = anchor_offset(boxes, *size, inset, a, st.art_offset);
-                        }
-                    }
-                    ui.label(tr("print.art_position"));
-                    ui.add(
-                        crate::ui::field::NumField::new(&mut st.art_offset.0)
-                            .range(-1000.0..=1000.0)
-                            .speed(0.5)
-                            .prefix("x ")
-                            .suffix(" mm")
-                            .width(70.0),
-                    );
-                    ui.add(
-                        crate::ui::field::NumField::new(&mut st.art_offset.1)
-                            .range(-1000.0..=1000.0)
-                            .speed(0.5)
-                            .prefix("y ")
-                            .suffix(" mm")
-                            .width(70.0),
-                    );
+                if tab == 2 || !tabs {
+                    // Transform: the page stretched on the sheet by handles,
+                    // or by these percentages (#595).
                     if ui
-                        .add_enabled(
-                            st.art_offset != (0.0, 0.0),
-                            crate::ui::btn_icons::Ib::new("print.art_reset").small(),
-                        )
-                        .clicked()
+                        .checkbox(&mut pv.transform, tr("print.transform"))
+                        .rich_tip(tr("print.transform_tip"))
+                        .changed()
+                        && pv.transform
                     {
-                        st.art_offset = (0.0, 0.0);
+                        pv.arrange = false;
                     }
-                });
-                ui.separator();
-                crate::ui::dialogs::print_layout_fields(app, ui, st);
+                    // Arrange pages: drag a page onto another place.
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut pv.arrange, tr("print.arrange"))
+                            .rich_tip(crate::ui::tips::keyed("print.arrange"))
+                            .changed()
+                            && pv.arrange
+                        {
+                            pv.transform = false;
+                        }
+                        if !pv.st.cell_order.is_empty()
+                            && ui
+                                .small_button(tr("print.arrange_reset"))
+                                .rich_tip(crate::ui::tips::keyed("print.arrange_reset"))
+                                .clicked()
+                        {
+                            pv.st.cell_order.clear();
+                        }
+                    });
+                    let chosen = pv.chosen_cell.filter(|_| pv.transform);
+                    let transform = pv.transform;
+                    let st = &mut pv.st;
+                    ui.horizontal(|ui| {
+                        let mut x = st.art_stretch.0 * 100.0;
+                        let mut y = st.art_stretch.1 * 100.0;
+                        let rx = ui.add(
+                            crate::ui::field::NumField::new(&mut x)
+                                .range(1.0..=1000.0)
+                                .speed(0.5)
+                                .prefix("x ")
+                                .suffix(" %")
+                                .width(70.0),
+                        );
+                        let ry = ui.add(
+                            crate::ui::field::NumField::new(&mut y)
+                                .range(1.0..=1000.0)
+                                .speed(0.5)
+                                .prefix("y ")
+                                .suffix(" %")
+                                .width(70.0),
+                        );
+                        if rx.changed() || ry.changed() {
+                            st.art_stretch = (x / 100.0, y / 100.0);
+                        }
+                        if ui
+                            .add_enabled(
+                                st.art_stretch != (1.0, 1.0),
+                                crate::ui::btn_icons::Ib::new("print.art_reset").small(),
+                            )
+                            .clicked()
+                        {
+                            st.art_stretch = (1.0, 1.0);
+                        }
+                    });
+                    // Rotation: the page turned about its middle, by a quick
+                    // 90/180/270 or any angle; every page, or only the one
+                    // chosen on the sheet with Transform on (#2587).
+                    ui.horizontal(|ui| {
+                        ui.label(tr("print.rotation"))
+                            .rich_tip(tr("print.rotation_pick_tip"));
+                        let turn = rotation_of(st, chosen);
+                        ui.add(
+                            crate::ui::field::NumField::new(turn)
+                                .range(-360.0..=360.0)
+                                .speed(0.5)
+                                .suffix(" \u{b0}")
+                                .width(70.0),
+                        );
+                        for q in [90.0, 180.0, 270.0] {
+                            if ui.small_button(format!("{q}\u{b0}")).clicked() {
+                                let turn = rotation_of(st, chosen);
+                                *turn = (*turn + q).rem_euclid(360.0);
+                            }
+                        }
+                        let turned = *rotation_of(st, chosen) != 0.0;
+                        if ui
+                            .add_enabled(turned, crate::ui::btn_icons::Ib::new("print.art_reset").small())
+                            .clicked()
+                        {
+                            *rotation_of(st, chosen) = 0.0;
+                        }
+                        if st.cell_rotation.iter().all(|t| *t == 0.0) {
+                            st.cell_rotation.clear();
+                        }
+                    });
+                    if transform {
+                        ui.label(
+                            egui::RichText::new(match chosen {
+                                Some(n) => trf("print.rotation_one", &[("n", &(n + 1).to_string())]),
+                                None => tr("print.rotation_all"),
+                            })
+                            .small()
+                            .weak(),
+                        )
+                        .rich_tip(tr("print.rotation_pick_tip"));
+                    }
+                    // The pages on the sheet shown and the room they may take,
+                    // for the anchor buttons.
+                    let shown = pv.sheet;
+                    let room = sheets(app, &mut pv).pages.get(shown).map(|p| {
+                        let boxes: Vec<_> = sheet_cells(p).into_iter().map(|(_, r)| r).collect();
+                        (boxes, p.size)
+                    });
+                    let st = &mut pv.st;
+                    // Where the artwork sits on its page: a drag on the sheet
+                    // moves it too (#536).
+                    ui.horizontal(|ui| {
+                        // The pages put at a corner, side or the middle of the
+                        // paper inside its margins (and the marks' room).
+                        if let Some(a) = anchor_buttons(ui) {
+                            if let Some((boxes, size)) = &room {
+                                let marks = st.crop_marks
+                                    || st.registration_marks
+                                    || st.color_bars
+                                    || st.densitometer
+                                    || st.page_info
+                                    || st.page_numbers
+                                    || (st.fold_arrows && !st.fold_arrows_inside);
+                                let extra = if marks {
+                                    crate::imposition::MARK_MARGIN
+                                        + if st.bleed {
+                                            st.bleed_limit.clamp(0.0, 50.0)
+                                        } else {
+                                            0.0
+                                        }
+                                } else {
+                                    0.0
+                                };
+                                let inset = st.margins.map(|m| m.max(0.0) + extra);
+                                st.art_offset = anchor_offset(boxes, *size, inset, a, st.art_offset);
+                            }
+                        }
+                        ui.label(tr("print.art_position"));
+                        ui.add(
+                            crate::ui::field::NumField::new(&mut st.art_offset.0)
+                                .range(-1000.0..=1000.0)
+                                .speed(0.5)
+                                .prefix("x ")
+                                .suffix(" mm")
+                                .width(70.0),
+                        );
+                        ui.add(
+                            crate::ui::field::NumField::new(&mut st.art_offset.1)
+                                .range(-1000.0..=1000.0)
+                                .speed(0.5)
+                                .prefix("y ")
+                                .suffix(" mm")
+                                .width(70.0),
+                        );
+                        if ui
+                            .add_enabled(
+                                st.art_offset != (0.0, 0.0),
+                                crate::ui::btn_icons::Ib::new("print.art_reset").small(),
+                            )
+                            .clicked()
+                        {
+                            st.art_offset = (0.0, 0.0);
+                        }
+                    });
+                    ui.separator();
+                    crate::ui::dialogs::print_layout_fields(app, ui, st);
+                }
             })
         });
     // A row wider than the panel (a longer language, a setting shown):
@@ -3264,7 +3319,7 @@ mod tests {
         let size = crate::splash::DEFAULT_SIZE;
         for code in [
             "en", "es", "pt-BR", "fr", "de", "it", "nl", "pl", "cs", "ru", "tr", "id", "ar", "hi",
-            "bn", "ja", "zh-CN", "zh-TW", "lo", "vi", "eo",
+            "bn", "ja", "ko", "zh-CN", "zh-TW", "lo", "vi", "eo",
         ] {
             crate::i18n::with_thread_language(code, || {
                 let ctx = crate::theme::ui_context();
@@ -3423,6 +3478,42 @@ mod tests {
         assert!(at("dialog.print_bleed").y > at("dialog.fit_to_page").y);
         assert!(at("dialog.mirror").y > at("print.densitometer").y);
         assert!(at("print.grayscale").y > at("dialog.mirror").y);
+    }
+
+    /// #5862: with Crop marks ticked, its length, gap and width come
+    /// right under the box, before Registration marks; they came after
+    /// every other mark, several rows below it. The marks below keep the
+    /// columns of those above.
+    #[test]
+    fn the_crop_mark_fields_come_under_crop_marks() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.print_preview(None);
+        if let Some(pv) = app.print_preview.as_mut() {
+            pv.st.looking_for_printers = false;
+            pv.st.crop_marks = true;
+        }
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = frame_texts(&mut app, &ctx, egui::vec2(1400.0, 900.0));
+        }
+        let at = |key: &str| {
+            let label = tr(key);
+            texts
+                .iter()
+                .find(|(t, _)| *t == label)
+                .map(|(_, r)| r.left_top())
+                .unwrap_or_else(|| panic!("{key} shown"))
+        };
+        let (crop, length) = (at("dialog.crop_marks"), at("print.crop_length"));
+        let registration = at("dialog.registration_marks");
+        assert!(
+            length.y > crop.y && length.y < registration.y,
+            "{length:?} between {crop:?} and {registration:?}"
+        );
+        assert!((registration.x - at("dialog.print_bleed").x).abs() < 2.0);
+        assert!((at("print.color_bars").x - crop.x).abs() < 2.0);
     }
 
     /// The bleed limit is set beside Bleed, before Crop marks, and is the

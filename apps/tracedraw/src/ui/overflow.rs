@@ -187,6 +187,15 @@ pub fn back_offset(items: &[(f32, f32)], room: f32, offset: f32) -> f32 {
     previous_offset(items, room, offset).max(START)
 }
 
+/// Whether the sliding bar `id_salt` of `ui` was longer than `room` when
+/// it was last drawn: the document tabs keep room for their list of all
+/// the drawings only then (#5132).
+pub fn was_long(ui: &Ui, id_salt: &str, room: f32) -> bool {
+    let id = ui.make_persistent_id(("bar_overflow", id_salt));
+    ui.data(|d| d.get_temp::<State>(id))
+        .is_some_and(|st| st.content > room + 0.5)
+}
+
 /// The largest slide: the bar's end just inside the room.
 pub fn max_offset(content: f32, room: f32) -> f32 {
     if content <= room + 0.5 {

@@ -49,6 +49,7 @@ qrcode-generator = { version = "6.1", default-features = false, features = ["rmq
 csv = "1"
 eframe.workspace = true
 egui.workspace = true
+color_quant = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "ico", "webp", "tiff"] }
 # Reading CMYK TIFF files with their inks (Edit Bitmap, #1834); the same
 # version the image crate reads TIFF with.
@@ -136,7 +137,7 @@ winit = { version = "0.30", default-features = false }
 # system drag sends no pointer moves (#1142).
 [target.'cfg(windows)'.dependencies]
 # The spell checker of Windows (COM, #1405).
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_UI_Shell"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_UI_Shell"] }
 # The window's message hook: characters input methods send that the
 # windowing layer drops (#1151). The same winit eframe uses.
 winit = { version = "0.30", default-features = false }
@@ -199,4 +200,22 @@ assets = [
     ["../../packaging/linux/tracedraw.thumbnailer", "usr/share/thumbnailers/", "644"],
     ["../../assets/icon/tracedraw-256.png", "usr/share/icons/hicolor/256x256/apps/tracedraw.png", "644"],
     ["../../README.md", "usr/share/doc/tracedraw/README", "644"],
+]
+
+# The `.rpm` of Fedora, openSUSE, RHEL and the other rpm systems (#5300),
+# built by cargo-generate-rpm in the release workflow from the same files
+# as the `.deb`. Its version is set there (a build of main gets "~dev").
+[package.metadata.generate-rpm]
+name = "tracedraw"
+summary = "Open-source vector illustration editor"
+license = "MIT OR Apache-2.0"
+url = "https://github.com/tracedraw/tracedraw"
+assets = [
+    { source = "target/release/tracedraw", dest = "/usr/bin/tracedraw", mode = "755" },
+    { source = "target/release/tracedraw-cli", dest = "/usr/bin/tracedraw-cli", mode = "755" },
+    { source = "../../packaging/linux/tracedraw.desktop", dest = "/usr/share/applications/tracedraw.desktop", mode = "644" },
+    { source = "../../packaging/linux/tracedraw-mime.xml", dest = "/usr/share/mime/packages/tracedraw.xml", mode = "644" },
+    { source = "../../packaging/linux/tracedraw.thumbnailer", dest = "/usr/share/thumbnailers/tracedraw.thumbnailer", mode = "644" },
+    { source = "../../assets/icon/tracedraw-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/tracedraw.png", mode = "644" },
+    { source = "../../README.md", dest = "/usr/share/doc/tracedraw/README", mode = "644", doc = true },
 ]

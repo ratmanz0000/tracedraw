@@ -149,7 +149,16 @@ impl Default for NewDocSettings {
     }
 }
 
-const GRAY_PROFILES: [&str; 3] = ["Dot Gain 20%", "Dot Gain 15%", "Gray Gamma 2.2"];
+/// The built-in grayscale profiles: the dot gains a press may need
+/// (#4561) and plain gamma.
+pub const GRAY_PROFILES: [&str; 6] = [
+    "Dot Gain 20%",
+    "Dot Gain 10%",
+    "Dot Gain 15%",
+    "Dot Gain 25%",
+    "Dot Gain 30%",
+    "Gray Gamma 2.2",
+];
 const INTENTS: [&str; 4] = [
     "Perceptual",
     "Relative colorimetric",

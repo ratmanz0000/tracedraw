@@ -31,6 +31,48 @@ const GAP: f32 = 12.0;
 /// The frame's inner margin.
 const MARGIN: f32 = 3.0;
 
+/// Where the column of the touch bars stands (Options > Display, #5042):
+/// beside the selection as at first, or along the drawing's left edge,
+/// its top or its bottom, out of the way of a thumb working on the
+/// selection on a phone held upright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarPlace {
+    #[default]
+    BesideSelection,
+    Left,
+    Top,
+    Bottom,
+}
+
+impl BarPlace {
+    pub const ALL: [BarPlace; 4] = [
+        BarPlace::BesideSelection,
+        BarPlace::Left,
+        BarPlace::Top,
+        BarPlace::Bottom,
+    ];
+
+    pub fn is_beside(&self) -> bool {
+        *self == BarPlace::BesideSelection
+    }
+
+    /// The name shown in Options.
+    pub fn label(self) -> String {
+        tr(match self {
+            BarPlace::BesideSelection => "options.touch_bar_beside",
+            BarPlace::Left => "options.touch_bar_left",
+            BarPlace::Top => "options.touch_bar_top",
+            BarPlace::Bottom => "options.touch_bar_bottom",
+        })
+    }
+
+    /// Whether the buttons lie in a row (along the top or the bottom).
+    pub fn in_a_row(self) -> bool {
+        matches!(self, BarPlace::Top | BarPlace::Bottom)
+    }
+}
+
 /// A command of the touch bars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarCommand {
@@ -184,6 +226,30 @@ pub fn side_place(sel: egui::Rect, canvas: egui::Rect, height: f32) -> egui::Pos
     egui::pos2(x, sel.top().clamp(top, bottom))
 }
 
+/// Where the bar of the `n` side buttons goes in the drawing `canvas`
+/// when it stands at `place` (#5042), its top left corner; `None` beside
+/// the selection ([`side_place`]). Along the left edge it is a column
+/// level with the drawing's middle; along the top or the bottom a row
+/// in the middle of that edge.
+pub fn edge_place(place: BarPlace, canvas: egui::Rect, n: usize) -> Option<egui::Pos2> {
+    let n = n as f32;
+    let long = n * BUTTON + (n - 1.0) * 2.0 + 2.0 * MARGIN;
+    let short = BUTTON + 2.0 * MARGIN;
+    let x_mid = (canvas.center().x - long / 2.0).max(canvas.left() + 4.0);
+    match place {
+        BarPlace::BesideSelection => None,
+        BarPlace::Left => Some(egui::pos2(
+            canvas.left() + 4.0,
+            (canvas.center().y - long / 2.0).max(canvas.top() + 4.0),
+        )),
+        BarPlace::Top => Some(egui::pos2(x_mid, canvas.top() + 4.0)),
+        BarPlace::Bottom => Some(egui::pos2(
+            x_mid,
+            (canvas.bottom() - short - 4.0).max(canvas.top() + 4.0),
+        )),
+    }
+}
+
 /// One button of the bars: the menu item's picture, its name as the tip.
 fn button(ui: &mut egui::Ui, app: &mut App, cmd: BarCommand) {
     let enabled = cmd.enabled(app);
@@ -250,17 +316,25 @@ pub fn bars_on_drawing(app: &mut App, ui: &mut egui::Ui, canvas: egui::Rect) {
     }
     let n = BarCommand::SIDE.len() as f32;
     let height = n * BUTTON + (n - 1.0) * 2.0 + 2.0 * MARGIN;
+    let place = app.settings.touch_bar_place;
+    let at = edge_place(place, canvas, BarCommand::SIDE.len())
+        .unwrap_or_else(|| side_place(sel, canvas, height));
     egui::Area::new(egui::Id::new("touch_selection_column"))
         .order(egui::Order::Middle)
-        .fixed_pos(side_place(sel, canvas, height))
+        .fixed_pos(at)
         .constrain_to(canvas)
         .show(&ctx, |ui| {
             frame(ui, |ui| {
-                ui.vertical(|ui| {
+                let buttons = |ui: &mut egui::Ui, app: &mut App| {
                     for cmd in BarCommand::SIDE {
                         button(ui, app, cmd);
                     }
-                });
+                };
+                if place.in_a_row() {
+                    ui.horizontal(|ui| buttons(ui, app));
+                } else {
+                    ui.vertical(|ui| buttons(ui, app));
+                }
             });
         });
     if app.selection.len() < 2 {
@@ -271,7 +345,17 @@ pub fn bars_on_drawing(app: &mut App, ui: &mut egui::Ui, canvas: egui::Rect) {
     egui::Area::new(egui::Id::new("touch_selection_top"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_TOP)
-        .fixed_pos(egui::pos2(canvas.center().x, canvas.top() + 6.0))
+        .fixed_pos(egui::pos2(
+            canvas.center().x,
+            // Below the row of side buttons when that stands at the top.
+            canvas.top()
+                + 6.0
+                + if place == BarPlace::Top {
+                    BUTTON + 2.0 * MARGIN + 4.0
+                } else {
+                    0.0
+                },
+        ))
         .constrain_to(canvas)
         .show(&ctx, |ui| {
             frame(ui, |ui| {
@@ -422,6 +506,29 @@ mod tests {
         assert_eq!(p.y, 4.0);
         let low = egui::Rect::from_min_size(egui::pos2(50.0, 600.0), egui::vec2(10.0, 10.0));
         assert_eq!(side_place(low, canvas, h).y, 640.0 - h - 4.0);
+    }
+
+    /// #5042: the side buttons stand along the drawing's left edge, its
+    /// top or its bottom when Options asks, wherever the selection is;
+    /// beside the selection at first.
+    #[test]
+    fn the_side_buttons_can_stand_along_an_edge() {
+        assert!(BarPlace::default().is_beside());
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 640.0));
+        let n = BarCommand::SIDE.len();
+        let long = n as f32 * BUTTON + (n as f32 - 1.0) * 2.0 + 2.0 * MARGIN;
+        assert_eq!(edge_place(BarPlace::BesideSelection, canvas, n), None);
+        let left = edge_place(BarPlace::Left, canvas, n).unwrap();
+        assert_eq!(left, egui::pos2(4.0, 320.0 - long / 2.0));
+        let top = edge_place(BarPlace::Top, canvas, n).unwrap();
+        assert_eq!(top.y, 4.0);
+        let bottom = edge_place(BarPlace::Bottom, canvas, n).unwrap();
+        assert_eq!(bottom.y, 640.0 - BUTTON - 2.0 * MARGIN - 4.0);
+        // A phone held upright: the row starts inside the drawing.
+        assert!(top.x >= 4.0 && bottom.x >= 4.0);
+        assert!(!BarPlace::Left.in_a_row() && BarPlace::Bottom.in_a_row());
+        let json = serde_json::to_string(&BarPlace::Bottom).unwrap();
+        assert_eq!(json, "\"bottom\"");
     }
 
     /// A second finger during a finger's move turns the copy on (and a

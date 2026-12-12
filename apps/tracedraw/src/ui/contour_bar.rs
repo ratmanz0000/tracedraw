@@ -268,6 +268,18 @@ pub fn contour_actions_in(app: &mut App, ui: &mut Ui, wrap: bool) {
         {
             app.break_effect_groups();
         }
+        // The object inside its outermost contour step, the step a frame
+        // of its own (#5147).
+        if ui
+            .add_enabled(has, crate::ui::btn_icons::Ib::new("contour.clip_into"))
+            .rich_tip(crate::ui::tips::pair(
+                "contour.clip_into",
+                "contour.clip_into_desc",
+            ))
+            .clicked()
+        {
+            app.clip_into_contour();
+        }
         if ui
             .add_enabled(
                 !app.selection.is_empty(),

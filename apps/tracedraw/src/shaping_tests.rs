@@ -850,3 +850,82 @@ fn boundary_goes_round_a_contour_and_a_block_shadow() {
     assert!(b.x0 < -4.0 && b.x1 > 49.0, "{b:?}");
     assert!(b.y0 < -9.0 && b.y1 > 44.0, "{b:?}");
 }
+
+/// #5153: Intersect of a plain rectangle with a group of artwork (a
+/// background, lettering in a group of its own, a clip frame holding a
+/// picture's stand-in, a shape in front) keeps the artwork: each object
+/// cut to the rectangle with its own fill, in its order, the clip frame
+/// still holding what it holds. It made one curve with the background's
+/// attributes, the lettering and the clip frame's contents lost. Either
+/// selection order gives the same.
+#[test]
+fn intersect_with_a_group_keeps_its_artwork() {
+    for target_last in [true, false] {
+        let mut app = App::headless();
+        let back = filled(
+            &mut app,
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 60.0),
+                radius: 0.0,
+                corners: None,
+            },
+            Color::rgb8(255, 255, 255),
+        );
+        let l1 = rect(&mut app, 10.0, 5.0, 20.0, 25.0);
+        let l2 = rect(&mut app, 30.0, 5.0, 40.0, 25.0);
+        app.select(vec![l1, l2]);
+        app.group_selection();
+        let letters = app.selection[0];
+        let frame = rect(&mut app, 50.0, 0.0, 90.0, 40.0);
+        let inside = curve(&mut app, polygon(&[(55.0, 5.0), (85.0, 5.0), (85.0, 35.0)]));
+        app.place_inside(vec![inside], frame);
+        let clip = app
+            .doc()
+            .all_layers()
+            .flat_map(|l| &l.shapes)
+            .find(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+            .map(|s| s.id)
+            .expect("a clip frame");
+        let front = rect(&mut app, 0.0, 45.0, 100.0, 50.0);
+        app.select(vec![back, letters, clip, front]);
+        app.group_selection();
+        let group = app.selection[0];
+        // The strip: the upper part, unfilled.
+        let strip = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(-5.0, -5.0, 105.0, 15.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("strip");
+        app.run(tracedraw_core::Command::SetFill {
+            shapes: vec![strip],
+            fill: Fill::None,
+        });
+        let before = top_ids(&app);
+        app.select(if target_last { vec![strip, group] } else { vec![group, strip] });
+        app.shaping(Shaping::Intersect);
+        let made = new_objects(&app, &before);
+        assert_eq!(made.len(), 1, "{target_last}");
+        let ShapeKind::Group { children } = &made[0].kind else {
+            panic!("a group: {:?}", made[0].kind);
+        };
+        // The background, the two letters, the clip frame; the shape in
+        // front lies below the strip.
+        assert_eq!(children.len(), 4, "{children:?}");
+        assert_eq!(children[0].fill, Fill::Solid(Color::rgb8(255, 255, 255)));
+        let b = children[0].page_path().bounding_box();
+        assert!((b.y1 - 15.0).abs() < 1e-6 && (b.x1 - 100.0).abs() < 1e-6, "{b:?}");
+        for letter in &children[1..3] {
+            assert_eq!(letter.fill, Fill::Solid(Color::rgb8(255, 0, 0)));
+            assert!((letter.page_path().bounding_box().height() - 10.0).abs() < 1e-6);
+        }
+        let ShapeKind::ClipFrame { frame, contents } = &children[3].kind else {
+            panic!("a clip frame: {:?}", children[3].kind);
+        };
+        assert_eq!(contents.len(), 1, "what it holds stays");
+        assert!((frame.page_path().bounding_box().y1 - 15.0).abs() < 1e-6);
+        // The group and the strip stay as they were.
+        assert!(app.doc().find_shape(group).is_some() && app.doc().find_shape(strip).is_some());
+    }
+}

@@ -25,6 +25,9 @@ pub enum OpenedFile {
     /// A `.cdr` the reader refused as damaged: the error, and why, for
     /// the window that offers to open it anyway (#4332).
     Damaged { message: String, why: String },
+    /// A PDF (or PDF-based AI file) read with the options given; `None`
+    /// when it needs a password the one given does not open (#5126).
+    Pdf(Option<Box<tracedraw_io::pdf_import::ImportedPdf>>),
 }
 
 /// What a finished read gives.
@@ -73,6 +76,41 @@ pub fn wants_background_from(path: &Path, from: u64) -> Option<u64> {
 }
 
 impl Opening {
+    /// A large PDF read on a worker thread with `options`: a file of tens
+    /// of megabytes held the window long enough for the system to call
+    /// the program not responding (#5126).
+    pub fn start_pdf(
+        path: PathBuf,
+        password: String,
+        size: u64,
+        options: tracedraw_io::pdf_import::ImportOptions,
+    ) -> Opening {
+        let done_bytes = Arc::new(AtomicU64::new(0));
+        let building = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (p, d, b, c, pw) = (
+            path.clone(),
+            done_bytes.clone(),
+            building.clone(),
+            cancel.clone(),
+            password.clone(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(read_pdf(&p, &pw, options, &d, &b, &c));
+        });
+        Opening {
+            path,
+            password,
+            size,
+            done_bytes,
+            building,
+            cancel,
+            started: web_time::Instant::now(),
+            rx,
+        }
+    }
+
     pub fn start(path: PathBuf, password: String, size: u64) -> Opening {
         let done_bytes = Arc::new(AtomicU64::new(0));
         let building = Arc::new(AtomicBool::new(false));
@@ -136,8 +174,15 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
         return;
     };
     let waited = job.started.elapsed();
-    if waited < WINDOW_AFTER {
-        ctx.request_repaint_after(WINDOW_AFTER - waited);
+    // Options > General > "Progress bar for every save and open" (#5781):
+    // the window shows at once, for a small file too.
+    let after = if app.settings.progress_every_file {
+        std::time::Duration::ZERO
+    } else {
+        WINDOW_AFTER
+    };
+    if waited < after {
+        ctx.request_repaint_after(after - waited);
         return;
     }
     let name = job
@@ -219,6 +264,34 @@ fn read_tdraw(
         .min(tracedraw_core::document::TDRAW_FORMAT_VERSION);
     let doc = tracedraw_core::Document::from_json(&text).map_err(|e| e.to_string())?;
     Ok(OpenedFile::Tdraw(doc, version))
+}
+
+/// Read a PDF, counting its bytes in `done`, then parsing it with
+/// `options` (#5126).
+fn read_pdf(
+    path: &Path,
+    password: &str,
+    options: tracedraw_io::pdf_import::ImportOptions,
+    done: &Arc<AtomicU64>,
+    building: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+) -> OpenRead {
+    use tracedraw_io::pdf_import::ImportError;
+    let bytes = read_bytes(path, done, cancel).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    building.store(true, Ordering::Relaxed);
+    match tracedraw_io::pdf_import::parse_with_options(
+        &bytes,
+        &mut tracedraw_core::id::IdSource::default(),
+        password,
+        options,
+    ) {
+        Ok(pdf) => Ok(OpenedFile::Pdf(Some(Box::new(pdf)))),
+        Err(ImportError::NeedsPassword) => Ok(OpenedFile::Pdf(None)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Read a `.cdr` or `.cmx` file, counting its bytes in `done`, then

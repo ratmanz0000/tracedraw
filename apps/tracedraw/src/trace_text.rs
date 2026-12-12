@@ -16,8 +16,11 @@
 use crate::trace::{Cancel, Settings, Traced};
 use image::RgbaImage;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tracedraw_core::Color;
+
+mod vector;
 
 /// The letters looked for: capitals and figures, the small print of
 /// logos. A row in lower case does not match and stays traced.
@@ -72,6 +75,8 @@ struct Glyph {
     bbox: Rect,
     /// Centre of its area.
     centre: Point,
+    /// How far the pen moves after it (font units).
+    adv: f64,
 }
 
 /// A face's letters.
@@ -79,6 +84,11 @@ struct Face {
     name: String,
     cap: f64,
     glyphs: Vec<Glyph>,
+    /// Its small letters (those it has), which only curves converted
+    /// from text are read with (`vector.rs`); the trace reads capitals.
+    lower: Vec<Glyph>,
+    /// The width of its word space (font units).
+    space: f64,
 }
 
 struct Pen(BezPath);
@@ -149,41 +159,63 @@ fn load_face(name: &str, data: &[u8], index: u32) -> Option<Face> {
     let face = ttf_parser::Face::parse(data, index).ok()?;
     let mut glyphs = Vec::with_capacity(CHARS.len());
     for ch in CHARS.chars() {
-        let id = face.glyph_index(ch)?;
-        let mut pen = Pen(BezPath::new());
-        face.outline_glyph(id, &mut pen)?;
-        // Fonts may draw a letter with overlapping pieces (filled by the
-        // nonzero rule); curves fill even-odd, so the pieces are joined.
-        // A piece that crosses itself is welded with itself.
-        use tracedraw_core::shaping::{filled_area, overlay_with, FillRule, Op};
-        let raw = pen.0;
-        let nz = filled_area(&raw, FillRule::NonZero);
-        let path = if (filled_area(&raw, FillRule::EvenOdd) - nz).abs() > 1e-6 * nz.abs().max(1.0) {
-            overlay_with(&raw, &BezPath::new(), Op::Weld, FillRule::NonZero)
-        } else {
-            raw
-        };
-        let bbox = path.bounding_box();
-        let centre = area_centre(&path)?;
-        if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
-            return None;
-        }
-        glyphs.push(Glyph {
-            ch,
-            path,
-            bbox,
-            centre,
-        });
+        glyphs.push(load_glyph(&face, ch)?);
     }
+    let lower: Vec<Glyph> = vector::LOWER
+        .chars()
+        .filter_map(|ch| load_glyph(&face, ch))
+        .collect();
     let cap = face
         .capital_height()
         .map(f64::from)
         .filter(|c| *c > 0.0)
         .or_else(|| glyphs.iter().find(|g| g.ch == 'H').map(|g| g.bbox.y1))?;
+    let space = face
+        .glyph_index(' ')
+        .and_then(|id| face.glyph_hor_advance(id))
+        .map(f64::from)
+        .filter(|w| *w > 0.0)
+        .unwrap_or(f64::from(face.units_per_em()) / 4.0);
     Some(Face {
         name: name.to_string(),
         cap,
         glyphs,
+        lower,
+        space,
+    })
+}
+
+/// The letter `ch` of `face`; `None` when the face has none.
+fn load_glyph(face: &ttf_parser::Face, ch: char) -> Option<Glyph> {
+    let id = face.glyph_index(ch)?;
+    let mut pen = Pen(BezPath::new());
+    face.outline_glyph(id, &mut pen)?;
+    // Fonts may draw a letter with overlapping pieces (filled by the
+    // nonzero rule); curves fill even-odd, so the pieces are joined.
+    // A piece that crosses itself is welded with itself.
+    use tracedraw_core::shaping::{filled_area, overlay_with, FillRule, Op};
+    let raw = pen.0;
+    let nz = filled_area(&raw, FillRule::NonZero);
+    let path = if (filled_area(&raw, FillRule::EvenOdd) - nz).abs() > 1e-6 * nz.abs().max(1.0) {
+        overlay_with(&raw, &BezPath::new(), Op::Weld, FillRule::NonZero)
+    } else {
+        raw
+    };
+    let bbox = path.bounding_box();
+    let centre = area_centre(&path)?;
+    if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
+        return None;
+    }
+    let adv = face
+        .glyph_hor_advance(id)
+        .map(f64::from)
+        .unwrap_or(bbox.x1);
+    Some(Glyph {
+        ch,
+        path,
+        bbox,
+        centre,
+        adv,
     })
 }
 
@@ -221,6 +253,35 @@ fn installed_faces() -> &'static [Face] {
 
 #[cfg(target_arch = "wasm32")]
 fn installed_faces() -> &'static [Face] {
+    &[]
+}
+
+/// The installed faces of the bundled families, which come with all
+/// their letters (the bundled ones have capitals and figures only):
+/// for curves converted from text in small letters (`vector.rs`).
+#[cfg(not(target_arch = "wasm32"))]
+fn installed_twins() -> &'static [Face] {
+    static FACES: OnceLock<Vec<Face>> = OnceLock::new();
+    if FACES.get().is_none() && !tracedraw_text::fonts_loaded() {
+        return &[];
+    }
+    FACES.get_or_init(|| {
+        let mut out = Vec::new();
+        let bundled: Vec<&str> = BUNDLED.iter().map(|(n, _, _)| *n).collect();
+        tracedraw_text::fonts().each_upright_face(|family, weight, data, index| {
+            if !bundled.contains(&family) {
+                return;
+            }
+            if let Some(f) = load_face(&format!("{family} {weight}"), data, index) {
+                out.push(f);
+            }
+        });
+        out
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn installed_twins() -> &'static [Face] {
     &[]
 }
 
@@ -740,12 +801,74 @@ pub(crate) struct RowFit {
     pub color: [u8; 3],
 }
 
+/// How far a reading of curves has got, for Text > Curves to Text's
+/// window: the stage ([`ReadProgress::PICTURE`] to
+/// [`ReadProgress::PLACING`]) and how many of its parts are done.
+#[derive(Debug, Default)]
+pub(crate) struct ReadProgress {
+    stage: AtomicU8,
+    done: AtomicUsize,
+    total: AtomicUsize,
+    fonts: AtomicUsize,
+}
+
+impl ReadProgress {
+    /// The curves drawn as a picture.
+    pub const PICTURE: u8 = 0;
+    /// Every font compared with the letters.
+    pub const FONTS: u8 = 1;
+    /// The closest fonts fitted at sizes and blurs around.
+    pub const CLOSEST: u8 = 2;
+    /// The letters placed one by one.
+    pub const PLACING: u8 = 3;
+
+    fn start(&self, stage: u8, total: usize) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        if stage == Self::FONTS {
+            self.fonts.store(total, Ordering::Relaxed);
+        }
+        self.stage.store(stage, Ordering::Relaxed);
+    }
+
+    fn tick(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stage(&self) -> u8 {
+        self.stage.load(Ordering::Relaxed)
+    }
+
+    /// How many fonts the letters are compared with.
+    pub fn fonts(&self) -> usize {
+        self.fonts.load(Ordering::Relaxed)
+    }
+
+    /// How much of the whole reading is done, 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        let part = {
+            let t = self.total.load(Ordering::Relaxed).max(1) as f32;
+            (self.done.load(Ordering::Relaxed) as f32 / t).min(1.0)
+        };
+        let (from, to) = match self.stage() {
+            Self::PICTURE => (0.0, 0.03),
+            Self::FONTS => (0.03, 0.7),
+            Self::CLOSEST => (0.7, 0.95),
+            _ => (0.95, 1.0),
+        };
+        from + (to - from) * part
+    }
+}
+
 /// Reads the row of the picture box `b`; `None` when it is not a row of
-/// capitals and figures that a face draws.
+/// capitals and figures that a face draws. Where the letters stand
+/// apart by more than the face's spacing, by over half a word space, the
+/// text has a space (#4712 follow-up: words ran together).
 fn read_row(
     img: &RgbaImage,
     b: (usize, usize, usize, usize),
     cancel: Option<&Cancel>,
+    progress: Option<&ReadProgress>,
 ) -> Option<RowFit> {
     let (cov, bg, pix) = coverage(img, b)?;
     let runs = runs_of(&cov);
@@ -771,6 +894,9 @@ fn read_row(
         return None;
     }
     let ss = supersampling(cap);
+    if let Some(p) = progress {
+        p.start(ReadProgress::FONTS, faces.len());
+    }
     // 1. Every face at the measured height. A face whose error is
     // already over the TOP_FACES-th best of the faces done stops early.
     let done: Mutex<Vec<f64>> = Mutex::new(Vec::new());
@@ -789,6 +915,9 @@ fn read_row(
             let at = d.partition_point(|v| *v <= total);
             d.insert(at, total);
             d.truncate(TOP_FACES);
+        }
+        if let Some(p) = progress {
+            p.tick();
         }
         total
     })?;
@@ -809,6 +938,9 @@ fn read_row(
     order.sort_by_key(|&j| {
         (j % SCALES.len()).abs_diff(SCALES.len() / 2) * TOP_FACES + j / SCALES.len()
     });
+    if let Some(p) = progress {
+        p.start(ReadProgress::CLOSEST, jobs.len());
+    }
     let best_bits = std::sync::atomic::AtomicU64::new(f64::INFINITY.to_bits());
     let best_bound = || f64::from_bits(best_bits.load(std::sync::atomic::Ordering::Relaxed));
     let scored = par_map(jobs.len(), cancel, |k| {
@@ -822,6 +954,9 @@ fn read_row(
             std::sync::atomic::Ordering::Relaxed,
             |b| (least < f64::from_bits(b)).then_some(least.to_bits()),
         );
+        if let Some(p) = progress {
+            p.tick();
+        }
         (j, r)
     })?;
     let mut scored: Vec<(usize, Vec<(f64, Vec<usize>)>)> = scored;
@@ -837,6 +972,9 @@ fn read_row(
     }
     let (_, fi, s, sigma, letters) = best?;
     let f = faces[fi];
+    if let Some(p) = progress {
+        p.start(ReadProgress::PLACING, runs.len());
+    }
     // 3. Each letter placed finely, then all on the row's baseline.
     let drawn: Vec<Option<Drawn>> = letters
         .iter()
@@ -865,6 +1003,7 @@ fn read_row(
     let mut path = BezPath::new();
     let mut text = String::new();
     let mut drawn_row = vec![0f32; cov.w * cov.h];
+    let mut origins: Vec<f64> = Vec::with_capacity(runs.len());
     for ((r, d), (&gi, p)) in runs.iter().zip(&drawn).zip(letters.iter().zip(&placed)) {
         let d = d.as_ref()?;
         let mut b = (f64::INFINITY, p.1);
@@ -883,6 +1022,7 @@ fn read_row(
         ink += own;
         worst = worst.max(b.0 / own.max(1e-9));
         let g = &f.glyphs[gi];
+        origins.push(b.1);
         text.push(g.ch);
         let tr = Affine::new([s, 0.0, 0.0, -s, b.1, baseline]);
         path.extend((tr * g.path.clone()).elements().iter().copied());
@@ -896,6 +1036,8 @@ fn read_row(
     if ink <= 0.0 {
         return None;
     }
+    let advs: Vec<f64> = letters.iter().map(|&gi| f.glyphs[gi].adv * s).collect();
+    let text = with_spaces(&text, &origins, &advs, f.space * s);
     // The colour that, laid over the background as the letters cover
     // it, gives the picture best (least squares).
     let a = blur(&drawn_row, cov.w, cov.h, sigma);
@@ -917,6 +1059,33 @@ fn read_row(
         worst,
         color,
     })
+}
+
+/// `letters` (the pen at `origins`, moving on by `advs`) with a space
+/// where two stand farther apart than their face sets them, by over half
+/// its word space (`space`). The row's own spacing (letters set wide)
+/// is the lower median of the gaps; with only two letters it is at most
+/// 0.4 of a word space, so "A B" keeps its space.
+fn with_spaces(letters: &str, origins: &[f64], advs: &[f64], space: f64) -> String {
+    let chars: Vec<char> = letters.chars().collect();
+    if chars.len() != origins.len() || chars.len() != advs.len() || chars.len() < 2 {
+        return letters.to_string();
+    }
+    let extra: Vec<f64> = (0..chars.len() - 1)
+        .map(|i| origins[i + 1] - origins[i] - advs[i])
+        .collect();
+    let mut sorted = extra.clone();
+    sorted.sort_by(f64::total_cmp);
+    let lower = sorted[(sorted.len() - 1) / 2];
+    let tracking = if sorted.len() == 1 { lower.min(0.4 * space) } else { lower };
+    let mut out = String::with_capacity(chars.len() * 2);
+    for (i, ch) in chars.iter().enumerate() {
+        out.push(*ch);
+        if extra.get(i).is_some_and(|e| e - tracking > 0.5 * space) {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// Rows read lately, by their pixels: a trace that only changes a
@@ -946,7 +1115,7 @@ fn read_row_cached(
     {
         return r.clone();
     }
-    let r = read_row(img, b, cancel);
+    let r = read_row(img, b, cancel, None);
     if crate::trace::cancelled(cancel) {
         return None;
     }
@@ -975,25 +1144,85 @@ pub(crate) struct CurvesRead {
 /// Capitals drawn this tall (pixels) when curves are read.
 const READ_CAP: f64 = 28.0;
 
+/// Why [`read_curves`] read nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CurvesMiss {
+    /// The curve has no size.
+    Empty,
+    /// The row is too long for one reading.
+    TooLong,
+    /// Fewer than two letters stand apart.
+    TooFew,
+    /// No fonts to compare with.
+    NoFonts,
+    /// No face draws it, not even roughly.
+    NoMatch,
+    /// The closest face (family and weight) reads these letters but
+    /// differs too much from the curves.
+    TooFar { face: String, text: String },
+    /// Stopped (Cancel).
+    Cancelled,
+}
+
 /// Reads a row of capitals and figures drawn as curves (`path`, y up, as
 /// a page has it): the face, among the bundled and installed fonts, that
-/// draws it, and the letters (#4712). `None` when no face draws it well.
-pub(crate) fn read_curves(path: &BezPath) -> Option<CurvesRead> {
+/// draws it, and the letters, with the spaces between words (#4712).
+/// `progress` follows the reading; `cancel` stops it.
+pub(crate) fn read_curves(
+    path: &BezPath,
+    cancel: Option<&Cancel>,
+    progress: Option<&ReadProgress>,
+) -> Result<CurvesRead, CurvesMiss> {
+    if let Some(p) = progress {
+        p.start(ReadProgress::PICTURE, 1);
+    }
     let b = path.bounding_box();
     if !(b.width() > 0.0 && b.height() > 0.0) || !b.is_finite() {
-        return None;
+        return Err(CurvesMiss::Empty);
     }
+    if bundled_faces().is_empty() && installed_faces().is_empty() {
+        return Err(CurvesMiss::NoFonts);
+    }
+    // Text converted to curves: read by the outlines of its letters,
+    // small letters too (#5167). Else as a picture, as the trace reads
+    // small print.
+    let near = match vector::read(path, cancel, progress) {
+        vector::Read::Text(r) => return Ok(r),
+        vector::Read::Near { face, text } => Some(CurvesMiss::TooFar { face, text }),
+        vector::Read::Nothing => None,
+    };
+    if crate::trace::cancelled(cancel) {
+        return Err(CurvesMiss::Cancelled);
+    }
+    let pixels = read_curves_as_picture(path, b, cancel, progress);
+    match (pixels, near) {
+        (Err(CurvesMiss::Cancelled), _) => Err(CurvesMiss::Cancelled),
+        (Err(CurvesMiss::TooFar { .. } | CurvesMiss::NoMatch | CurvesMiss::TooFew), Some(near)) => {
+            Err(near)
+        }
+        (r, _) => r,
+    }
+}
+
+/// [`read_curves`] by a picture of the curve (box `b`), capitals and
+/// figures only.
+fn read_curves_as_picture(
+    path: &BezPath,
+    b: Rect,
+    cancel: Option<&Cancel>,
+    progress: Option<&ReadProgress>,
+) -> Result<CurvesRead, CurvesMiss> {
     // The row's tallest letters as tall as READ_CAP pixels, y down.
     let s = READ_CAP / b.height();
     let pad = 10.0;
     let (w, h) = ((b.width() * s + 2.0 * pad).ceil(), (READ_CAP + 2.0 * pad).ceil());
     if w > 8000.0 {
-        return None;
+        return Err(CurvesMiss::TooLong);
     }
     let to = Affine::new([s, 0.0, 0.0, -s, pad - b.x0 * s, pad + b.y1 * s]);
     // Drawn four times larger and reduced, as a picture of it would be.
     let (bw, bh) = (w as u32 * 4, h as u32 * 4);
-    let mut pm = tiny_skia::Pixmap::new(bw, bh)?;
+    let mut pm = tiny_skia::Pixmap::new(bw, bh).ok_or(CurvesMiss::TooLong)?;
     pm.fill(tiny_skia::Color::WHITE);
     let mut pb = tiny_skia::PathBuilder::new();
     for el in (Affine::scale(4.0) * to * path.clone()).elements() {
@@ -1010,22 +1239,34 @@ pub(crate) fn read_curves(path: &BezPath) -> Option<CurvesRead> {
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     pm.fill_path(
-        &pb.finish()?,
+        &pb.finish().ok_or(CurvesMiss::Empty)?,
         &paint,
         tiny_skia::FillRule::Winding,
         tiny_skia::Transform::identity(),
         None,
     );
-    let big = RgbaImage::from_raw(bw, bh, pm.data().to_vec())?;
+    let big = RgbaImage::from_raw(bw, bh, pm.data().to_vec()).ok_or(CurvesMiss::Empty)?;
     let img = image::imageops::resize(&big, w as u32, h as u32, image::imageops::FilterType::Triangle);
-    let fit = read_row(&img, (0, 0, w as usize, h as usize), None)?;
-    if fit.error > MAX_ROW_ERROR || fit.worst > MAX_LETTER_ERROR {
-        return None;
+    let bx = (0, 0, w as usize, h as usize);
+    let (cov, _, _) = coverage(&img, bx).ok_or(CurvesMiss::NoMatch)?;
+    if runs_of(&cov).len() < 2 {
+        return Err(CurvesMiss::TooFew);
     }
-    let (family, weight) = fit.face.rsplit_once(' ')?;
-    Some(CurvesRead {
+    let fit = read_row(&img, bx, cancel, progress);
+    if crate::trace::cancelled(cancel) {
+        return Err(CurvesMiss::Cancelled);
+    }
+    let fit = fit.ok_or(CurvesMiss::NoMatch)?;
+    let (family, weight) = fit.face.rsplit_once(' ').ok_or(CurvesMiss::NoMatch)?;
+    if fit.error > MAX_ROW_ERROR || fit.worst > MAX_LETTER_ERROR {
+        return Err(CurvesMiss::TooFar {
+            face: fit.face.clone(),
+            text: fit.text,
+        });
+    }
+    Ok(CurvesRead {
         family: family.to_string(),
-        weight: weight.parse().ok()?,
+        weight: weight.parse().map_err(|_| CurvesMiss::NoMatch)?,
         text: fit.text,
         error: fit.error,
     })
@@ -1424,8 +1665,8 @@ mod tests {
             path.extend((tr * g.path.clone()).elements().iter().copied());
             x += g.bbox.width() * s + 2.0;
         }
-        let read = read_curves(&path).expect("read");
-        assert_eq!(read.text.replace(' ', ""), "SALE2026");
+        let read = read_curves(&path, None, None).expect("read");
+        assert_eq!(read.text, "SALE 2026");
         assert_eq!(read.family, "Montserrat");
         assert!((600..=800).contains(&read.weight), "{read:?}");
         // A shape that is no letters reads as nothing.
@@ -1433,8 +1674,46 @@ mod tests {
         blob.move_to((0.0, 0.0));
         blob.curve_to((40.0, 30.0), (10.0, 60.0), (70.0, 20.0));
         blob.close_path();
-        assert!(read_curves(&blob).is_none());
-        assert!(read_curves(&BezPath::new()).is_none());
+        assert!(read_curves(&blob, None, None).is_err());
+        assert_eq!(read_curves(&BezPath::new(), None, None), Err(CurvesMiss::Empty));
+    }
+
+    /// `text` of the bundled `face` as one curve, capitals 20 units tall,
+    /// set as the face sets it plus `tracking` units between letters
+    /// and its own word space for a space.
+    fn set_as_curves(face: &str, text: &str, tracking: f64) -> BezPath {
+        let f = bundled_faces().iter().find(|f| f.name == face).unwrap();
+        let s = 20.0 / f.cap;
+        let mut path = BezPath::new();
+        let mut x = 0.0;
+        for ch in text.chars() {
+            if ch == ' ' {
+                x += f.space * s;
+                continue;
+            }
+            let g = f.glyphs.iter().find(|g| g.ch == ch).unwrap();
+            let tr = Affine::new([s, 0.0, 0.0, s, x, 100.0]);
+            path.extend((tr * g.path.clone()).elements().iter().copied());
+            x += g.adv * s + tracking;
+        }
+        path
+    }
+
+    /// Words keep their spaces, a row set wide gets none, and two words
+    /// in a row set wide still get theirs.
+    #[test]
+    fn words_read_back_with_their_spaces() {
+        for (text, tracking) in [
+            ("BIG SALE 2026", 0.0),
+            ("NO SPACE", 0.0),
+            ("SALE", 6.0),
+            ("OPEN 24H", 3.0),
+            ("A B", 0.0),
+        ] {
+            let read = read_curves(&set_as_curves("Montserrat 700", text, tracking), None, None)
+                .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(read.text, text, "tracking {tracking}");
+        }
     }
 
     fn traced_with_text(img: &RgbaImage) -> (Vec<Traced>, Vec<RowFit>) {
@@ -1449,7 +1728,7 @@ mod tests {
         let img = picture("Montserrat 700", "FIGHT CLUB", 7.0, 4.0, [255, 140, 0]);
         let (traced, rows) = traced_with_text(&img);
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].text, "FIGHTCLUB");
+        assert_eq!(rows[0].text, "FIGHT CLUB");
         assert!(rows[0].face.starts_with("Montserrat"), "{}", rows[0].face);
         assert!(rows[0].error < 0.03, "{}", rows[0].error);
         // The letters are one curve in the trace's orange, with the
@@ -1475,7 +1754,7 @@ mod tests {
         let img = picture("Poppins 600", "EST 2020", 8.0, 5.0, [40, 40, 40]);
         let (_, rows) = traced_with_text(&img);
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].text, "EST2020");
+        assert_eq!(rows[0].text, "EST 2020");
         assert!(rows[0].face.starts_with("Poppins"), "{}", rows[0].face);
     }
 

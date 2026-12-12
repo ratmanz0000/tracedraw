@@ -188,6 +188,39 @@ mod tests {
         assert_eq!(app.selection, vec![group]);
     }
 
+    /// #5105: a copy made with Duplicate of an object of the group in
+    /// focus stays in that group, so it can be picked and edited without
+    /// leaving focus mode.
+    #[test]
+    fn a_duplicate_in_focus_stays_in_the_group() {
+        let mut app = App::headless();
+        let a = rect_at(&mut app, 10.0);
+        let b = rect_at(&mut app, 30.0);
+        app.select(vec![a, b]);
+        app.group_selection();
+        let group = app.selection[0];
+        app.bring_into_focus();
+        app.select(vec![a]);
+        app.duplicate();
+        let [copy] = app.selection[..] else {
+            panic!("one copy selected: {:?}", app.selection);
+        };
+        assert_ne!(copy, a);
+        assert_eq!(app.doc().ancestors(copy), vec![group]);
+        assert_eq!(app.focus_target(), Some(group));
+        // Where the copy shows: the original moved by the offset.
+        let off = app.duplicate_offset;
+        let bb = app.doc().shape_on_page(copy).expect("copy").bounds();
+        assert!((bb.x0 - (10.0 + off.x)).abs() < 1e-6, "{bb:?}");
+        let mid = Point::new(bb.center().x, bb.center().y);
+        assert_eq!(app.hit_test(mid), Some(copy));
+        // Out of focus mode a copy goes on the layer as before.
+        app.exit_focus();
+        app.select(vec![group]);
+        app.duplicate();
+        assert!(app.doc().ancestors(app.selection[0]).is_empty());
+    }
+
     #[test]
     fn the_rest_of_the_drawing_fades() {
         let mut app = App::headless();

@@ -39,6 +39,24 @@ fn color_op(c: Color) -> String {
     }
 }
 
+/// The colour `c` shows on white paper when `opacity` of it is laid
+/// there, in its own model where that has a white.
+fn on_white(c: Color, opacity: f32) -> Color {
+    let o = opacity.clamp(0.0, 1.0);
+    match c {
+        Color::Cmyk { c, m, y, k } => Color::Cmyk {
+            c: c * o,
+            m: m * o,
+            y: y * o,
+            k: k * o,
+        },
+        Color::Gray { v } => Color::Gray {
+            v: 1.0 - (1.0 - v) * o,
+        },
+        other => tracedraw_core::style::lerp_color(other, Color::WHITE, 1.0 - o),
+    }
+}
+
 /// A PostScript string literal: `(` text `)` with `\`, `(` and `)`
 /// escaped and anything outside printable ASCII as an octal escape.
 fn ps_string(text: &str) -> String {
@@ -140,6 +158,7 @@ pub fn page_to_eps(doc: &Document, page_index: usize) -> String {
     // screen shows them, pictures in clip frames without the pixels their
     // frames hide.
     let doc = &*crate::for_export(doc, Some(page_index));
+    let doc = &*crate::on_white::effects_as_pictures(doc);
     let Some(page) = doc.pages.get(page_index) else {
         return String::new();
     };
@@ -175,6 +194,7 @@ pub fn document_to_ps(doc: &Document) -> String {
     // screen shows them, pictures in clip frames without the pixels their
     // frames hide.
     let doc = &*crate::for_export(doc, None);
+    let doc = &*crate::on_white::effects_as_pictures(doc);
     let pt = |mm: f64| mm * MM_PT;
     let (mw, mh) = doc.pages.iter().fold((0.0f64, 0.0f64), |(w, h), p| {
         (w.max(pt(p.size.width)), h.max(pt(p.size.height)))
@@ -325,6 +345,39 @@ impl Writer<'_> {
             f(m[4] * MM_PT),
             f(m[5] * MM_PT)
         );
+        // Clear parts: a masked picture (each sample led by its mask
+        // sample, 0 where it is painted), so what lies under them shows.
+        // Painted white, a cut-out picture hid what it stood on.
+        if pm.pixels().iter().any(|p| p.alpha() < 128) {
+            let _ = writeln!(self.out, "/DeviceRGB setcolorspace");
+            let _ = writeln!(
+                self.out,
+                "<< /ImageType 3 /InterleaveType 1 /DataDict << /ImageType 1 /Width {w} /Height {h} /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /ImageMatrix [{w} 0 0 -{h} 0 {h}] /DataSource currentfile /ASCIIHexDecode filter >> /MaskDict << /ImageType 1 /Width {w} /Height {h} /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [{w} 0 0 -{h} 0 {h}] >> >> image"
+            );
+            let mut line = String::new();
+            for p in pm.pixels() {
+                let d = p.demultiply();
+                let a = d.alpha() as u32;
+                if a < 128 {
+                    line.push_str("ffffffff");
+                } else {
+                    let over = |v: u8| (v as u32 * a + 255 * (255 - a)) / 255;
+                    let _ = write!(
+                        line,
+                        "00{:02x}{:02x}{:02x}",
+                        over(d.red()),
+                        over(d.green()),
+                        over(d.blue())
+                    );
+                }
+                if line.len() >= 72 {
+                    let _ = writeln!(self.out, "{line}");
+                    line.clear();
+                }
+            }
+            let _ = writeln!(self.out, "{line}>");
+            return;
+        }
         let _ = writeln!(self.out, "{w} {h} 8 [{w} 0 0 -{h} 0 {h}]");
         let _ = writeln!(
             self.out,
@@ -354,8 +407,57 @@ impl Writer<'_> {
         if let Some(pic) = shape.drawn_as() {
             return self.shape(&pic, parent);
         }
-        if !shape.visible {
+        // The format has no transparency: an object that is all clear is
+        // left out (it was painted solid, over what it should only lie
+        // on), and a partly clear one goes out in the colour it shows on
+        // white.
+        if !shape.visible || shape.opacity <= 0.0 {
             return;
+        }
+        if shape.opacity < 1.0
+            && !matches!(
+                shape.kind,
+                ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } | ShapeKind::Bitmap { .. }
+            )
+        {
+            let mut shown = shape.clone();
+            let o = shape.opacity as f32;
+            shown.opacity = 1.0;
+            match &mut shown.fill {
+                Fill::Solid(c) => *c = on_white(*c, o),
+                Fill::Fountain(f) => {
+                    for st in f.stops.iter_mut() {
+                        st.color = on_white(st.color, o);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(st) = shown.stroke.as_mut() {
+                st.color = on_white(st.color, o);
+            }
+            return self.shape(&shown, parent);
+        }
+        // A see-through group or clip frame: each member takes its
+        // opacity, so each shows its colour on white (they went out
+        // solid; where members overlap the upper one shows, not both).
+        if shape.opacity < 1.0 && shape.effects.is_empty() {
+            let o = shape.opacity;
+            let mut shown = shape.clone();
+            let fade = |c: &mut Shape| c.opacity *= o;
+            match &mut shown.kind {
+                ShapeKind::Group { children } => {
+                    children.iter_mut().for_each(fade);
+                    shown.opacity = 1.0;
+                    return self.shape(&shown, parent);
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    fade(frame);
+                    contents.iter_mut().for_each(fade);
+                    shown.opacity = 1.0;
+                    return self.shape(&shown, parent);
+                }
+                _ => {}
+            }
         }
         if !shape.effects.is_empty() {
             let ev = tracedraw_core::live::evaluate(shape);
@@ -366,7 +468,51 @@ impl Writer<'_> {
             }
             let mut main = ev.main.clone();
             main.effects.clear();
-            self.shape(&main, parent);
+            // A transparency goes out as the object's opacity (its mask's
+            // average), the colour it shows on white, on the part it
+            // targets; an Invert merge turns its colours round, as the
+            // drawing window lays it over white. The object went out
+            // solid.
+            let mut fade: Option<(f64, u8)> = None;
+            for e in &shape.effects {
+                match e {
+                    tracedraw_core::live::Effect::Transparency {
+                        mask,
+                        merge,
+                        target,
+                    } => {
+                        fade = Some((crate::svg::average_luminance(mask) as f64, *target));
+                        if *merge == tracedraw_core::live::MergeMode::Invert {
+                            tracedraw_core::color_convert::map_shape_colors(
+                                &mut main,
+                                &|c: Color| {
+                                    let [r, g, b] = c.to_rgb8();
+                                    Color::rgb8(255 - r, 255 - g, 255 - b)
+                                },
+                            );
+                        }
+                    }
+                    tracedraw_core::live::Effect::Lens(
+                        tracedraw_core::live::Lens::Transparency { rate, color },
+                    ) => {
+                        main.fill = Fill::Solid(*color);
+                        main.opacity *= rate / 100.0;
+                    }
+                    _ => {}
+                }
+            }
+            match fade {
+                Some((opacity, target)) => {
+                    let parts = tracedraw_core::live::transparency_parts(&main, target);
+                    for (mut part, faded) in parts {
+                        if faded {
+                            part.opacity *= opacity;
+                        }
+                        self.shape(&part, parent);
+                    }
+                }
+                None => self.shape(&main, parent),
+            }
             for a in &ev.above {
                 let mut a = a.clone();
                 a.effects.clear();
@@ -437,7 +583,24 @@ impl Writer<'_> {
                 return;
             }
             ShapeKind::Bitmap { rect, png, .. } => {
-                if let Ok(pm) = tiny_skia::Pixmap::decode_png(png) {
+                if let Ok(mut pm) = tiny_skia::Pixmap::decode_png(png) {
+                    // A see-through picture: its colours as they show on
+                    // white, its clear parts kept clear (it went out
+                    // solid).
+                    if shape.opacity < 1.0 {
+                        let o = shape.opacity.clamp(0.0, 1.0) as f32;
+                        for p in pm.pixels_mut() {
+                            let d = p.demultiply();
+                            let on = |v: u8| (v as f32 * o + 255.0 * (1.0 - o)).round() as u8;
+                            let c = tiny_skia::ColorU8::from_rgba(
+                                on(d.red()),
+                                on(d.green()),
+                                on(d.blue()),
+                                d.alpha(),
+                            );
+                            *p = c.premultiply();
+                        }
+                    }
                     let m = transform
                         * Affine::new([rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0]);
                     let _ = writeln!(self.out, "gsave");
@@ -462,7 +625,7 @@ impl Writer<'_> {
                 self.path_ops(&path);
                 let _ = writeln!(self.out, "{}", if even_odd { "eofill" } else { "fill" });
             }
-            Fill::Fountain(ft) => {
+            Fill::Fountain(ft) => 'drawn: {
                 // Repeats, mirror and inversion worked into the stops; a
                 // shaped gradient as the closest square one.
                 let ft = &ft.to_plain(256);
@@ -514,6 +677,37 @@ impl Writer<'_> {
                     }
                     format!("<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{}] >>", funcs.trim_end(), bounds_s.trim_end(), enc.trim_end())
                 };
+                // Nodes placed freely (Interactive Fill): a unit shading
+                // drawn through the fill's own frame, as the PDF export
+                // writes it. The fill went out by its angle alone, over
+                // the whole object.
+                if let Some(frame) = ft.frame(bounds) {
+                    let m = frame.as_coeffs();
+                    let coords = if ft.kind == FountainKind::Radial {
+                        "0 0 0 0 0 1"
+                    } else {
+                        "0 0 1 0"
+                    };
+                    let _ = writeln!(self.out, "gsave");
+                    self.path_ops(&path);
+                    let _ = writeln!(
+                        self.out,
+                        "{} [{} {} {} {} {} {}] concat << /ShadingType {} /ColorSpace /DeviceRGB /Coords [{coords}] /Function {func} /Extend [true true] >> shfill grestore",
+                        if even_odd {
+                            "eoclip newpath"
+                        } else {
+                            "clip newpath"
+                        },
+                        f(m[0] * MM_PT),
+                        f(m[1] * MM_PT),
+                        f(m[2] * MM_PT),
+                        f(m[3] * MM_PT),
+                        f(m[4] * MM_PT),
+                        f(m[5] * MM_PT),
+                        if ft.kind == FountainKind::Radial { 3 } else { 2 },
+                    );
+                    break 'drawn;
+                }
                 let c = bounds.center();
                 let shading = match ft.kind {
                     FountainKind::Radial => {
@@ -695,6 +889,97 @@ mod tests {
                 "{head}"
             );
         }
+    }
+
+    /// A transparency goes out as the colour the object shows on white,
+    /// on the part it targets; Invert turns the colours round. The
+    /// object went out solid.
+    #[test]
+    fn a_transparency_goes_out_as_the_colour_shown_on_white() {
+        use tracedraw_core::live::{Effect, MergeMode};
+        let eps_with = |merge: MergeMode, target: u8| {
+            let mut doc = Document::default();
+            let layer = doc.pages[0].layers[0].id;
+            let id = doc.ids_mut().shape();
+            let mut s = Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: Rect::new(10.0, 10.0, 30.0, 30.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+            s.stroke = Some(tracedraw_core::Stroke::new(Color::rgb8(0, 0, 255), 1.0));
+            s.effects.push(Effect::Transparency {
+                mask: Fill::Solid(Color::rgb8(128, 128, 128)),
+                merge,
+                target,
+            });
+            doc.layer_mut(layer).unwrap().shapes.push(s);
+            page_to_eps(&doc, 0)
+        };
+        let eps = eps_with(MergeMode::Normal, 2);
+        assert!(eps.contains("1 0.498 0.498 setrgbcolor"), "{eps}");
+        assert!(eps.contains("0.498 0.498 1 setrgbcolor"), "{eps}");
+        assert!(!eps.contains("1 0 0 setrgbcolor"), "{eps}");
+        // The fill alone: the outline stays solid.
+        let eps = eps_with(MergeMode::Normal, 0);
+        assert!(eps.contains("1 0.498 0.498 setrgbcolor"), "{eps}");
+        assert!(eps.contains("0 0 1 setrgbcolor"), "{eps}");
+        // Invert: red turned cyan, blue yellow, then faded on white.
+        let eps = eps_with(MergeMode::Invert, 2);
+        assert!(eps.contains("0.498 1 1 setrgbcolor"), "{eps}");
+        assert!(eps.contains("1 1 0.498 setrgbcolor"), "{eps}");
+    }
+
+    /// A see-through group passes its opacity to its members and a
+    /// see-through picture shows its colours on white; both went out
+    /// solid.
+    #[test]
+    fn see_through_groups_and_pictures_show_on_white() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let mut rect = |ids: &mut Document, x: f64| {
+            let id = ids.ids_mut().shape();
+            let mut s = Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: Rect::new(x, 10.0, x + 10.0, 20.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+            s.stroke = None;
+            s
+        };
+        let children = vec![rect(&mut doc, 10.0), rect(&mut doc, 30.0)];
+        let id = doc.ids_mut().shape();
+        let mut group = Shape::new(id, ShapeKind::Group { children });
+        group.opacity = 0.5;
+        let mut pm = tiny_skia::Pixmap::new(2, 2).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        let id = doc.ids_mut().shape();
+        let mut pic = Shape::new(
+            id,
+            ShapeKind::Bitmap {
+                rect: Rect::new(50.0, 10.0, 60.0, 20.0),
+                width_px: 2,
+                height_px: 2,
+                png: pm.encode_png().unwrap().into(),
+                fx: None,
+            },
+        );
+        pic.opacity = 0.5;
+        let shapes = &mut doc.layer_mut(layer).unwrap().shapes;
+        shapes.push(group);
+        shapes.push(pic);
+        let eps = page_to_eps(&doc, 0);
+        assert_eq!(eps.matches("1 0.502 0.502 setrgbcolor").count(), 2, "{eps}");
+        assert!(!eps.contains("1 0 0 setrgbcolor"), "{eps}");
+        assert!(eps.to_lowercase().contains("8080ff"), "{eps}");
+        assert!(!eps.to_lowercase().contains("0000ff"), "{eps}");
     }
 
     #[test]
@@ -950,11 +1235,17 @@ mod tests {
         doc.layer_mut(layer).unwrap().shapes.push(s);
         let eps = page_to_eps(&doc, 0);
         assert!(eps.contains("eoclip newpath"));
-        assert!(eps.contains("false 3 colorimage"));
+        // The tiles leave gaps: a masked picture, clear between them.
+        assert!(eps.contains("/ImageType 3 /InterleaveType 1"), "{eps}");
         // 20 mm at 150 dpi is 119 px (ceil of 118.1).
-        assert!(eps.contains("119 119 8 [119 0 0 -119 0 119]"), "{eps}");
-        // Red pixels from the tile appear in the hex data.
-        assert!(eps.contains("ff0000ff0000"));
+        assert!(
+            eps.contains("/Width 119 /Height 119 /BitsPerComponent 8 /Decode [0 1 0 1 0 1] /ImageMatrix [119 0 0 -119 0 119]"),
+            "{eps}"
+        );
+        // Red pixels from the tile (each after its mask sample of 0) and
+        // clear ones appear in the hex data.
+        assert!(eps.contains("00ff000000ff0000"));
+        assert!(eps.contains("ffffffffffffffff"));
     }
 }
 

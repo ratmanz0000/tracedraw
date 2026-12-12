@@ -332,6 +332,177 @@ pub fn embedded_metafiles(buf: &[u8]) -> HashMap<String, Vec<u8>> {
         .collect()
 }
 
+/// The cell values of the workbooks kept whole beside the embedded
+/// objects' pictures in the compound file `buf` (a spreadsheet's
+/// `Package` stream, an `.xlsx`), by storage name. The picture can show
+/// question marks where its program could not draw a character; the
+/// workbook still has the cell as typed (#5375).
+pub fn embedded_workbook_cells(buf: &[u8]) -> HashMap<String, Vec<String>> {
+    let Some(c) = Compound::parse(buf) else {
+        return HashMap::new();
+    };
+    c.streams_named("Package")
+        .into_iter()
+        .filter_map(|(name, data)| workbook_cells(&data).map(|cells| (name, cells)))
+        .filter(|(_, cells)| !cells.is_empty())
+        .collect()
+}
+
+/// The workbooks themselves (`.xlsx` bytes) kept beside the embedded
+/// objects' pictures in the compound file `buf`, by storage name: what
+/// an editable table is made of when the user asks (#5375).
+pub fn embedded_workbooks(buf: &[u8]) -> HashMap<String, Vec<u8>> {
+    let Some(c) = Compound::parse(buf) else {
+        return HashMap::new();
+    };
+    c.streams_named("Package")
+        .into_iter()
+        .filter(|(_, data)| workbook_cells(data).is_some_and(|cells| !cells.is_empty()))
+        .collect()
+}
+
+/// The values of every cell of the `.xlsx` workbook `zip`: shared and
+/// inline strings and the cells' own values (numbers as written). `None`
+/// when it is not such a workbook.
+pub fn workbook_cells(zip: &[u8]) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).ok()?;
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(|n| n.ok().map(|n| n.to_string()))
+        .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut read = |name: &str| -> Option<String> {
+        let f = archive.by_name(name).ok()?;
+        let mut s = String::new();
+        f.take(64 << 20).read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    let shared: Vec<String> = read("xl/sharedStrings.xml")
+        .map(|x| elements(&x, "si").iter().map(|si| text_runs(si)).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for n in names {
+        let Some(sheet) = read(&n) else { continue };
+        for (attrs, body) in elements_with_attrs(&sheet, "c") {
+            let value = match attr(&attrs, "t").as_deref() {
+                Some("s") => elements(&body, "v")
+                    .first()
+                    .and_then(|v| unescape(v).trim().parse::<usize>().ok())
+                    .and_then(|i| shared.get(i).cloned()),
+                Some("inlineStr") => elements(&body, "is").first().map(|is| text_runs(is)),
+                _ => elements(&body, "v").first().map(|v| unescape(v)),
+            };
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                out.push(v);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The text of the `<t>` runs inside `xml`, joined.
+fn text_runs(xml: &str) -> String {
+    elements(xml, "t").iter().map(|t| unescape(t)).collect()
+}
+
+/// The bodies of the `<tag ...>body</tag>` elements in `xml`, in order
+/// (an empty `<tag/>` gives an empty body). Not nested in themselves.
+fn elements(xml: &str, tag: &str) -> Vec<String> {
+    elements_with_attrs(xml, tag).into_iter().map(|(_, b)| b).collect()
+}
+
+/// [`elements`] with each element's attribute text.
+fn elements_with_attrs(xml: &str, tag: &str) -> Vec<(String, String)> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = xml[at..].find(&open) {
+        let start = at + i + open.len();
+        // Only this tag, not a longer one sharing its start (<c>, <cols>).
+        match xml[start..].chars().next() {
+            Some(c) if c == '>' || c == '/' || c.is_whitespace() => {}
+            _ => {
+                at = start;
+                continue;
+            }
+        }
+        let Some(end_head) = xml[start..].find('>') else {
+            break;
+        };
+        let head = &xml[start..start + end_head];
+        let body_start = start + end_head + 1;
+        if head.ends_with('/') {
+            out.push((head.trim_end_matches('/').to_string(), String::new()));
+            at = body_start;
+            continue;
+        }
+        let Some(j) = xml[body_start..].find(&close) else {
+            break;
+        };
+        out.push((head.to_string(), xml[body_start..body_start + j].to_string()));
+        at = body_start + j + close.len();
+    }
+    out
+}
+
+/// The value of attribute `name` in an element's attribute text.
+fn attr(attrs: &str, name: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        let key = format!(" {name}={q}");
+        if let Some(i) = attrs.find(&key) {
+            let rest = &attrs[i + key.len()..];
+            return rest.find(q).map(|j| unescape(&rest[..j]));
+        }
+    }
+    None
+}
+
+/// `s` with the XML character references and the five named entities
+/// read.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let c = rest.find(';').filter(|j| *j <= 10).and_then(|j| {
+            let name = &rest[1..j];
+            let c = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+                    None => name
+                        .strip_prefix('#')
+                        .and_then(|d| d.parse().ok())
+                        .and_then(char::from_u32),
+                },
+            };
+            c.map(|c| (c, j))
+        });
+        match c {
+            Some((c, j)) => {
+                out.push(c);
+                rest = &rest[j + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Clipboard formats of a presentation stream: a Windows metafile, an
 /// enhanced one.
 const CF_METAFILEPICT: u32 = 3;
@@ -436,6 +607,58 @@ pub fn decode_bmp_file(b: &[u8]) -> Option<Picture> {
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
+
+    /// An `.xlsx` whose second sheet has `cell` as a shared string, a
+    /// shared string of two runs, an inline string, a number kept as
+    /// written and an empty cell.
+    pub fn workbook(cell: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("xl/sharedStrings.xml", o).unwrap();
+            write!(
+                w,
+                "<?xml version=\"1.0\"?><sst><si><t>{cell}</t></si><si><r><t>A &amp; </t></r><r><t>B</t></r></si></sst>"
+            )
+            .unwrap();
+            w.start_file("xl/worksheets/sheet2.xml", o).unwrap();
+            write!(
+                w,
+                "<worksheet><cols><col min=\"1\"/></cols><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>&#1071;x</t></is></c><c r=\"D1\"><v>00042</v></c><c r=\"E1\"/></row></sheetData></worksheet>"
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        buf
+    }
+
+    /// #5375: the cells of an embedded workbook are read as typed.
+    #[test]
+    fn workbook_cells_are_read_as_typed() {
+        let cells = workbook_cells(&workbook("\u{42f} 7 10")).expect("a workbook");
+        assert_eq!(cells, vec!["\u{42f} 7 10", "A & B", "\u{42f}x", "00042"]);
+        assert!(workbook_cells(b"not a zip").is_none());
+        let z = workbook("x");
+        for cut in (0..z.len()).step_by(7) {
+            let _ = workbook_cells(&z[..cut]);
+        }
+    }
+
+    /// #5375: the workbook kept beside an embedded spreadsheet's picture
+    /// is handed back whole, for an editable table; other streams are not.
+    #[test]
+    fn embedded_workbooks_are_kept_whole() {
+        let mut book = workbook("x");
+        book.resize(4096, 0);
+        let books = embedded_workbooks(&compound_named("Package", &book));
+        assert_eq!(books.len(), 1);
+        let kept = books.values().next().expect("a workbook");
+        assert_eq!(workbook_cells(kept).expect("cells")[0], "x");
+        assert!(embedded_workbooks(&compound_named("Package", &[7; 4096])).is_empty());
+        assert!(embedded_workbooks(b"not a compound file").is_empty());
+    }
 
     /// A 2 by 2 bottom-up 24-bit `.bmp`: red, green / blue, white.
     fn bmp() -> Vec<u8> {

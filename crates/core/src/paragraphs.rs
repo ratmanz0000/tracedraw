@@ -51,6 +51,9 @@ pub struct ParagraphFormat {
     /// files.
     #[serde(skip_serializing_if = "crate::document::Kashida::is_off")]
     pub kashida: crate::document::Kashida,
+    /// The digits numbers are drawn with (#5249); not in older files.
+    #[serde(skip_serializing_if = "crate::document::Digits::is_as_typed")]
+    pub digits: crate::document::Digits,
 }
 
 impl Default for ParagraphFormat {
@@ -84,6 +87,7 @@ impl ParagraphFormat {
             hyphenate: p.hyphenate,
             direction: p.direction,
             kashida: p.kashida,
+            digits: p.digits,
         }
     }
 
@@ -110,6 +114,7 @@ impl ParagraphFormat {
         p.hyphenate = self.hyphenate;
         p.direction = self.direction;
         p.kashida = self.kashida;
+        p.digits = self.digits;
         self.align
     }
 
@@ -144,7 +149,8 @@ impl ParagraphFormat {
             tabs,
             hyphenate,
             direction,
-            kashida
+            kashida,
+            digits
         );
         // The bullet's settings one by one: ticking Restart on one
         // paragraph of a list gave every paragraph edited that

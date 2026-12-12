@@ -24,8 +24,9 @@ use egui::{Color32, Rect, Sense, Stroke, Ui, Vec2};
 /// another is picked from its flyout. Pick first, then the selections,
 /// the view, the retouching, the distortions, the paint, the
 /// transparency and the colours.
-pub const GROUPS: [&[PixelTool]; 14] = [
-    &[PixelTool::Move],
+pub const GROUPS: [&[PixelTool]; 15] = [
+    &[PixelTool::Move, PixelTool::Transform],
+    &[PixelTool::Crop],
     &[
         PixelTool::RectSelect,
         PixelTool::EllipseSelect,
@@ -63,11 +64,12 @@ pub const GROUPS: [&[PixelTool]; 14] = [
     ],
     &[
         PixelTool::Brush,
+        PixelTool::MixerBrush,
         PixelTool::Sprayer,
         PixelTool::Restore,
         PixelTool::ReplaceColor,
     ],
-    &[PixelTool::Eraser],
+    &[PixelTool::Eraser, PixelTool::BackgroundEraser],
     &[PixelTool::Shape],
     &[PixelTool::Text],
     &[
@@ -81,11 +83,11 @@ pub const GROUPS: [&[PixelTool]; 14] = [
 ];
 
 /// A line after these groups.
-const BREAKS: [usize; 4] = [1, 2, 5, 9];
+const BREAKS: [usize; 4] = [2, 3, 6, 10];
 
 /// Each tool's key (with Shift when the flag is on), shown in its
 /// flyout and its tip.
-pub const SHORTCUTS: [(PixelTool, egui::Key, bool); 43] = {
+pub const SHORTCUTS: [(PixelTool, egui::Key, bool); 47] = {
     use egui::Key as K;
     use PixelTool as T;
     [
@@ -132,6 +134,10 @@ pub const SHORTCUTS: [(PixelTool, egui::Key, bool); 43] = {
         (T::Fill, K::F, false),
         (T::Gradient, K::G, false),
         (T::Text, K::T, false),
+        (T::Transform, K::V, true),
+        (T::Crop, K::M, false),
+        (T::MixerBrush, K::I, true),
+        (T::BackgroundEraser, K::E, true),
     ]
 };
 
@@ -170,14 +176,45 @@ pub fn shows_bar(bar: Bar) -> bool {
     )
 }
 
-/// The image panels shown the first time.
+/// The image panels shown the first time: the Navigator, Color, Info
+/// and the tool panels above, Layers, Channels and History below.
 pub fn default_dockers() -> crate::settings::DockerSetup {
     let key = |t: DockerTab| t.key().to_string();
+    let lower = [DockerTab::PixelLayers, DockerTab::PixelChannels, DockerTab::PixelHistory];
     crate::settings::DockerSetup {
         open: DockerTab::PIXEL.iter().map(|t| key(*t)).collect(),
-        front: key(DockerTab::PixelLayers),
+        front: key(DockerTab::PixelNavigator),
+        stacks: vec![crate::settings::StackSetup {
+            column: "right".into(),
+            tab: key(DockerTab::PixelLayers),
+            split: 0.42,
+            group: lower.iter().map(|t| key(*t)).collect(),
+        }],
         ..Default::default()
     }
+}
+
+/// The image panels as they were before the Navigator, Color, Info,
+/// Channels and History panels came: the old panels all in one column.
+fn old_default(setup: &crate::settings::DockerSetup) -> bool {
+    use DockerTab as D;
+    let old = [
+        D::PixelHints,
+        D::PixelLayers,
+        D::PixelEffects,
+        D::PixelSelection,
+        D::PixelRetouch,
+        D::PixelDistort,
+        D::PixelImage,
+        D::PixelHistogram,
+    ];
+    setup.left.is_empty()
+        && setup.inner.is_empty()
+        && setup.left_inner.is_empty()
+        && setup.stacks.is_empty()
+        && setup.floating.is_empty()
+        && setup.open.len() == old.len()
+        && old.iter().all(|t| setup.open.iter().any(|k| k == t.key()))
 }
 
 /// Into the image editing mode: the drawing's panels are kept and the
@@ -199,16 +236,45 @@ pub fn enter(app: &mut App) {
         }
         app.settings.pixel_hints_added = true;
     }
+    // The Navigator, Color, Info, Channels and History panels: the old
+    // panels left as they first were take the new arrangement; panels
+    // arranged by the user get the new ones as tabs.
+    if !app.settings.pixel_panels_added {
+        if old_default(&setup) {
+            setup = default_dockers();
+        } else {
+            for t in [
+                DockerTab::PixelNavigator,
+                DockerTab::PixelColor,
+                DockerTab::PixelInfo,
+                DockerTab::PixelChannels,
+                DockerTab::PixelHistory,
+            ] {
+                let key = t.key().to_string();
+                let lists = [&setup.open, &setup.left, &setup.inner, &setup.left_inner];
+                if !lists.iter().any(|l| l.contains(&key)) {
+                    setup.open.push(key);
+                }
+            }
+        }
+        app.settings.pixel_panels_added = true;
+    }
     app.set_docker_setup(&setup);
     app.show_dockers = !app.open_dockers.is_empty();
+    let prefs = app.settings.pixel_view.clone();
     if let Some(pe) = app.pixel_edit.as_mut() {
         pe.main_dockers = Some(main);
+        pe.opts.color2 = prefs.color2;
+        pe.panels.prefs = prefs;
     }
 }
 
 /// Out of it: the image panels are remembered and the drawing's put
 /// back.
 pub fn leave(app: &mut App, pe: &crate::pixel_edit_app::PixelEdit) {
+    let mut prefs = pe.panels.prefs.clone();
+    prefs.color2 = pe.opts.color2;
+    app.settings.pixel_view = prefs;
     if let Some((main, shown)) = &pe.main_dockers {
         app.settings.pixel_dockers = Some(app.docker_setup());
         app.set_docker_setup(main);
@@ -256,120 +322,221 @@ fn menu_bar_style(style: &mut egui::Style) {
     crate::ui::menus::menu_bar_style(style);
 }
 
-/// The image menus in place of the drawing's.
+/// The image menus in their order, each with what it holds.
+pub(crate) fn image_menus() -> Vec<(&'static str, fn(&mut App, &mut Ui))> {
+    vec![
+        ("menu.file", file_menu),
+        ("menu.edit", edit_menu),
+        ("menu.view", view_menu),
+        ("pixel.menu.image", image_menu),
+        ("menu.effects.adjust", adjust_menu),
+        ("menu.effects", effects_menu),
+        ("pixel.section.selection", selection_menu),
+        ("pixel.section.layers", layers_menu),
+        ("menu.window", window_menu),
+        ("menu.help", help_menu),
+    ]
+}
+
+/// The image menus in place of the drawing's. The titles that do not fit
+/// the bar (a phone held upright) go under the "More" title at its end,
+/// as on the drawing's menu bar (#5405: Window and Help could not be
+/// reached).
 pub fn menu_bar(app: &mut App, ui: &mut Ui) {
     let mut titles: Vec<Rect> = Vec::new();
+    let mut under_more = 0usize;
     egui::MenuBar::new()
         .style(menu_bar_style)
         .config(egui::containers::menu::MenuConfig::new().style(crate::ui::menus::menu_popup_style))
         .ui(ui, |ui| {
-            let mut menu = |ui: &mut Ui, key: &str, f: &mut dyn FnMut(&mut Ui)| {
+            let menus = image_menus();
+            let gap = ui.spacing().item_spacing.x;
+            let width_id = |ui: &Ui, key: &str| ui.id().with(key).with("pixel_title_width");
+            let widths: Vec<f32> = menus
+                .iter()
+                .map(|(key, _)| {
+                    let id = width_id(ui, key);
+                    ui.ctx()
+                        .data(|d| d.get_temp::<f32>(id))
+                        .unwrap_or_else(|| crate::ui::menus::title_width(ui, &tr(key)))
+                })
+                .collect();
+            let all = widths.iter().map(|w| w + gap).sum::<f32>();
+            let room = if all > ui.available_width() {
+                ui.available_width() - crate::ui::menus::MORE_W
+            } else {
+                f32::INFINITY
+            };
+            let mut used = 0.0;
+            let mut more: Vec<(&str, fn(&mut App, &mut Ui))> = Vec::new();
+            for ((key, body), width) in menus.into_iter().zip(widths) {
+                if !more.is_empty() || used + width > room {
+                    more.push((key, body));
+                    continue;
+                }
                 let r = ui.menu_button(tr(key), |ui| {
                     ui.set_min_width(250.0);
-                    crate::ui::menus::body(ui, |ui| f(ui));
+                    crate::ui::menus::body(ui, |ui| body(app, ui));
+                });
+                let id = width_id(ui, key);
+                ui.ctx().data_mut(|d| d.insert_temp(id, r.response.rect.width()));
+                used += r.response.rect.width() + gap;
+                titles.push(r.response.rect);
+            }
+            under_more = more.len();
+            if !more.is_empty() {
+                let r = ui.menu_button(egui::RichText::new("\u{bb}"), |ui| {
+                    ui.set_min_width(250.0);
+                    crate::ui::menus::body(ui, |ui| {
+                        for (key, f) in &more {
+                            sub(ui, key, |ui| f(app, ui));
+                        }
+                    });
                 });
                 titles.push(r.response.rect);
-            };
-            menu(ui, "menu.file", &mut |ui| {
-                cmd(app, ui, PixelCmd::Finish);
-                cmd(app, ui, PixelCmd::Cancel);
-            });
-            menu(ui, "menu.edit", &mut |ui| {
-                cmd(app, ui, PixelCmd::Undo);
-                cmd(app, ui, PixelCmd::Redo);
-                sep(ui);
-                cmd(app, ui, PixelCmd::Cut);
-                cmd(app, ui, PixelCmd::Copy);
-                cmd(app, ui, PixelCmd::Paste);
-                sep(ui);
-                cmd(app, ui, PixelCmd::CopyToLayer);
-                cmd(app, ui, PixelCmd::CutToLayer);
-                cmd(app, ui, PixelCmd::PasteAsLayer);
-                sep(ui);
-                cmd(app, ui, PixelCmd::Delete);
-                cmd(app, ui, PixelCmd::Fill);
-                cmd(app, ui, PixelCmd::ContentFill);
-                // Shown only while AI features are on (#4171).
-                if app.ai_photo_shown() {
-                    let tip = app.ai_image_tip();
-                    if crate::ui::menus::item_tip(ui, "pixel.ai_edit_area", "", app.ai_photo_enabled(), tip.as_deref()) {
-                        app.open_ai_edit_area();
-                    }
-                }
-            });
-            menu(ui, "menu.view", &mut |ui| {
-                cmd(app, ui, PixelCmd::ZoomIn);
-                cmd(app, ui, PixelCmd::ZoomOut);
-                cmd(app, ui, PixelCmd::ZoomFit);
-                cmd(app, ui, PixelCmd::Zoom100);
-            });
-            menu(ui, "pixel.menu.image", &mut |ui| image_menu(app, ui));
-            menu(ui, "menu.effects.adjust", &mut |ui| adjust_menu(app, ui));
-            menu(ui, "menu.effects", &mut |ui| {
-                for (group, list) in crate::fx::groups() {
-                    if group == "menu.effects.adjust" {
-                        continue;
-                    }
-                    sub(ui, group, |ui| effect_items(app, ui, list));
-                }
-            });
-            menu(ui, "pixel.section.selection", &mut |ui| {
-                cmd(app, ui, PixelCmd::SelectAll);
-                cmd(app, ui, PixelCmd::SelectNone);
-                cmd(app, ui, PixelCmd::InvertSelection);
-                sep(ui);
-                cmd(app, ui, PixelCmd::Feather);
-                cmd(app, ui, PixelCmd::Grow);
-                cmd(app, ui, PixelCmd::Border);
-                cmd(app, ui, PixelCmd::Smooth);
-                sep(ui);
-                sub(ui, "pixel.sel.by_tone", |ui| {
-                    cmd(app, ui, PixelCmd::Shadows);
-                    cmd(app, ui, PixelCmd::Midtones);
-                    cmd(app, ui, PixelCmd::Highlights);
-                });
-                cmd(app, ui, PixelCmd::QuickMask);
-                cmd(app, ui, PixelCmd::SaveSelection);
-            });
-            menu(ui, "pixel.section.layers", &mut |ui| {
-                cmd(app, ui, PixelCmd::LayerNew);
-                cmd(app, ui, PixelCmd::LayerDuplicate);
-                cmd(app, ui, PixelCmd::LayerDelete);
-                sep(ui);
-                cmd(app, ui, PixelCmd::LayerUp);
-                cmd(app, ui, PixelCmd::LayerDown);
-                sep(ui);
-                cmd(app, ui, PixelCmd::MergeDown);
-                cmd(app, ui, PixelCmd::Flatten);
-                sep(ui);
-                // What becomes of the layers at Finish (#4112).
-                let keep = app.settings.pixel_keep_layers;
-                if check(ui, "pixel.layers.keep", "", keep) {
-                    app.settings.pixel_keep_layers = !keep;
-                    if keep {
-                        app.pixel_kept.clear();
-                    }
-                    app.settings.save();
-                }
-                let save = app.settings.pixel_save_layers;
-                if check(ui, "pixel.layers.save", "", save) {
-                    app.settings.pixel_save_layers = !save;
-                    app.settings.save();
-                }
-            });
-            menu(ui, "menu.window", &mut |ui| window_menu(app, ui));
-            menu(ui, "menu.help", &mut |ui| {
-                if item(ui, "menu.help.product_help", "F1", true) {
-                    app.open_help("bitmaps/resample-and-straighten#other");
-                }
-            });
+            }
         });
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             egui::Id::new(crate::ui::menus::MENU_BAR_LAYOUT),
-            (titles, 0usize),
+            (titles, under_more),
         )
     });
+}
+
+/// The image File menu.
+fn file_menu(app: &mut App, ui: &mut Ui) {
+    crate::ui::pixel_lotc::file_menu(app, ui);
+    cmd(app, ui, PixelCmd::Finish);
+    cmd(app, ui, PixelCmd::Cancel);
+}
+
+/// The image Edit menu.
+fn edit_menu(app: &mut App, ui: &mut Ui) {
+    cmd(app, ui, PixelCmd::Undo);
+    cmd(app, ui, PixelCmd::Redo);
+    sep(ui);
+    cmd(app, ui, PixelCmd::Cut);
+    cmd(app, ui, PixelCmd::Copy);
+    cmd(app, ui, PixelCmd::Paste);
+    sep(ui);
+    cmd(app, ui, PixelCmd::CopyToLayer);
+    cmd(app, ui, PixelCmd::CutToLayer);
+    cmd(app, ui, PixelCmd::PasteAsLayer);
+    sep(ui);
+    cmd(app, ui, PixelCmd::Delete);
+    cmd(app, ui, PixelCmd::Fill);
+    cmd(app, ui, PixelCmd::ContentFill);
+    // Shown only while AI features are on (#4171).
+    if app.ai_photo_shown() {
+        let tip = app.ai_image_tip();
+        if crate::ui::menus::item_tip(ui, "pixel.ai_edit_area", "", app.ai_photo_enabled(), tip.as_deref()) {
+            app.open_ai_edit_area();
+        }
+    }
+}
+
+/// The image View menu.
+fn view_menu(app: &mut App, ui: &mut Ui) {
+    cmd(app, ui, PixelCmd::ZoomIn);
+    cmd(app, ui, PixelCmd::ZoomOut);
+    cmd(app, ui, PixelCmd::ZoomFit);
+    cmd(app, ui, PixelCmd::Zoom100);
+    sep(ui);
+    let Some(pe) = app.pixel_edit.as_mut() else {
+        return;
+    };
+    let v = &mut pe.panels.prefs;
+    if check(ui, "menu.view.rulers", "", v.rulers) {
+        v.rulers = !v.rulers;
+    }
+    if check(ui, "menu.view.grid", "", v.grid) {
+        v.grid = !v.grid;
+    }
+    if check(ui, "menu.view.pixel_grid", "", v.pixel_grid) {
+        v.pixel_grid = !v.pixel_grid;
+    }
+    if check(ui, "menu.view.guidelines", "", v.guides) {
+        v.guides = !v.guides;
+    }
+    sub(ui, "menu.view.snap_to", |ui| {
+        if check(ui, "menu.view.snap_guidelines", "", v.snap_guides) {
+            v.snap_guides = !v.snap_guides;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr("pixel.grid_step"));
+        ui.add(egui::DragValue::new(&mut v.grid_step).range(2..=2000).suffix(" px"));
+    });
+    if !pe.panels.guides.is_empty() && item(ui, "pixel.guides.clear", "", true) {
+        pe.panels.guides.clear();
+    }
+}
+
+/// The image Effects menu (the adjustments have their own).
+fn effects_menu(app: &mut App, ui: &mut Ui) {
+    for (group, list) in crate::fx::groups() {
+        if group == "menu.effects.adjust" {
+            continue;
+        }
+        sub(ui, group, |ui| effect_items(app, ui, list));
+    }
+}
+
+/// The image Selection menu.
+fn selection_menu(app: &mut App, ui: &mut Ui) {
+    cmd(app, ui, PixelCmd::SelectAll);
+    cmd(app, ui, PixelCmd::SelectNone);
+    cmd(app, ui, PixelCmd::InvertSelection);
+    sep(ui);
+    cmd(app, ui, PixelCmd::Feather);
+    cmd(app, ui, PixelCmd::Grow);
+    cmd(app, ui, PixelCmd::Border);
+    cmd(app, ui, PixelCmd::Smooth);
+    sep(ui);
+    sub(ui, "pixel.sel.by_tone", |ui| {
+        cmd(app, ui, PixelCmd::Shadows);
+        cmd(app, ui, PixelCmd::Midtones);
+        cmd(app, ui, PixelCmd::Highlights);
+    });
+    cmd(app, ui, PixelCmd::ColorRange);
+    cmd(app, ui, PixelCmd::QuickMask);
+    cmd(app, ui, PixelCmd::SaveSelection);
+}
+
+/// The image Layers menu.
+fn layers_menu(app: &mut App, ui: &mut Ui) {
+    cmd(app, ui, PixelCmd::LayerNew);
+    cmd(app, ui, PixelCmd::LayerDuplicate);
+    cmd(app, ui, PixelCmd::LayerDelete);
+    sep(ui);
+    cmd(app, ui, PixelCmd::LayerUp);
+    cmd(app, ui, PixelCmd::LayerDown);
+    sep(ui);
+    cmd(app, ui, PixelCmd::MergeDown);
+    cmd(app, ui, PixelCmd::Flatten);
+    sep(ui);
+    // What becomes of the layers at Finish (#4112).
+    let keep = app.settings.pixel_keep_layers;
+    if check(ui, "pixel.layers.keep", "", keep) {
+        app.settings.pixel_keep_layers = !keep;
+        if keep {
+            app.pixel_kept.clear();
+        }
+        app.settings.save();
+    }
+    let save = app.settings.pixel_save_layers;
+    if check(ui, "pixel.layers.save", "", save) {
+        app.settings.pixel_save_layers = !save;
+        app.settings.save();
+    }
+}
+
+/// The image Help menu.
+fn help_menu(app: &mut App, ui: &mut Ui) {
+    if item(ui, "menu.help.product_help", "F1", true) {
+        app.open_help("bitmaps/resample-and-straighten#other");
+    }
 }
 
 /// A command as a menu item (ticked when it is a toggle), with its
@@ -513,6 +680,7 @@ fn image_menu(app: &mut App, ui: &mut Ui) {
     cmd(app, ui, PixelCmd::SmartResize);
     sep(ui);
     cmd(app, ui, PixelCmd::RedEye);
+    cmd(app, ui, PixelCmd::LensCorrection);
     cmd(app, ui, PixelCmd::Histogram);
 }
 
@@ -592,6 +760,9 @@ pub fn toolbox(app: &mut App, ui: &mut Ui, dock: Dock) {
                 }
             }
         }
+        // The paint and second colours at the end.
+        ui.add_space(4.0);
+        crate::pixel_panels::swatches(app, ui, side);
     };
     match dock {
         Dock::Top | Dock::Bottom => {
@@ -922,7 +1093,9 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
         );
         ui.label(egui::RichText::new(tr(pe.tool.key())).strong());
         ui.separator();
-        crate::ui::pixel_bar::tool_options(ui, pe);
+        if crate::ui::pixel_bar::tool_options(ui, pe, &mut app.settings.pixel_brushes) {
+            app.settings.save();
+        }
     });
 }
 
@@ -952,7 +1125,12 @@ pub fn canvas(app: &mut App, ui: &mut Ui, full: Rect) {
     // Scrollbars along the right and the bottom, the zoom to fit in the
     // corner between them.
     let sb = crate::ui::window_bars::BAR;
-    let area = Rect::from_min_max(full.min, full.max - Vec2::splat(sb));
+    let mut area = Rect::from_min_max(full.min, full.max - Vec2::splat(sb));
+    // The rulers along the top and the left, when shown.
+    let ruled = area;
+    if app.pixel_edit.as_ref().is_some_and(|pe| pe.panels.prefs.rulers) {
+        area.min += Vec2::splat(crate::pixel_panels::ruler_size());
+    }
     scrollbars(app, ui, full, area);
     let resp = ui.allocate_rect(area, Sense::click_and_drag());
     let painter = ui.painter_at(area);
@@ -998,7 +1176,11 @@ pub fn canvas(app: &mut App, ui: &mut Ui, full: Rect) {
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let ws = pe.ws;
     pe.pointer_px = resp.hover_pos().map(|p| ws.to_px(area, p));
-    if panning {
+    // A guide dragged on the picture takes the pointer from the tools.
+    let guide = !panning && crate::pixel_panels::guide_input(pe, &resp, area);
+    if guide {
+        // The guide follows the pointer (pixel_panels::guide_input).
+    } else if panning {
         pe.ws.pan(resp.drag_delta());
     } else if pe.tool == PixelTool::Zoom {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
@@ -1012,7 +1194,7 @@ pub fn canvas(app: &mut App, ui: &mut Ui, full: Rect) {
     } else if !space && !pan_tool && !resp.dragged_by(egui::PointerButton::Middle) {
         let active = resp.dragged() || resp.drag_stopped() || resp.clicked();
         let px = if active || resp.hovered() {
-            pointer.map(|p| ws.to_px(area, p))
+            pointer.map(|p| crate::pixel_panels::snap(pe, ws.to_px(area, p)))
         } else {
             None
         };
@@ -1045,6 +1227,7 @@ pub fn canvas(app: &mut App, ui: &mut Ui, full: Rect) {
     );
     let map = |x: f32, y: f32| ws.to_screen(area, x, y);
     crate::pixel_edit_app::draw_mapped(pe, &painter, &map, pe.pointer_px);
+    crate::pixel_panels::overlays(app, ui, ruled, area);
 }
 
 /// The part of `[a0, a1]` (screen points along one side) the
@@ -1228,6 +1411,11 @@ pub fn docker_body(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         DockerTab::PixelImage => b::picture_section(ui, pe),
         DockerTab::PixelHistogram => b::histogram_section(ui, pe),
         DockerTab::PixelHints => hints(ui, pe),
+        DockerTab::PixelNavigator => crate::pixel_panels::navigator_panel(ui, pe),
+        DockerTab::PixelHistory => crate::pixel_panels::history_panel(ui, pe),
+        DockerTab::PixelChannels => crate::pixel_panels::channels_panel(ui, pe),
+        DockerTab::PixelColor => crate::pixel_panels::color_panel(ui, pe),
+        DockerTab::PixelInfo => crate::pixel_panels::info_panel(ui, pe),
         _ => {}
     }
 }
@@ -1288,6 +1476,44 @@ fn dim_text(s: String) -> egui::RichText {
 pub fn docker_icon(tab: DockerTab) -> Option<crate::ui::dockers::TabIcon> {
     Some(match tab {
         DockerTab::PixelHints => return crate::ui::dockers::tab_icon(DockerTab::Hints),
+        DockerTab::PixelNavigator => |p, r| {
+            let s = Stroke::new(1.2, Tokens::icon());
+            let o = r.shrink(r.width() * 0.15);
+            p.rect_stroke(o, 1.0, s, egui::StrokeKind::Inside);
+            let i = Rect::from_center_size(o.center() + Vec2::new(o.width() * 0.1, 0.0), o.size() * 0.45);
+            p.rect_stroke(i, 0.0, Stroke::new(1.6, Tokens::icon()), egui::StrokeKind::Inside);
+        },
+        DockerTab::PixelHistory => |p, r| {
+            let s = Stroke::new(1.2, Tokens::icon());
+            let c = r.center();
+            let rad = r.width() * 0.34;
+            p.circle_stroke(c, rad, s);
+            p.line_segment([c, c + Vec2::new(0.0, -rad * 0.7)], s);
+            p.line_segment([c, c + Vec2::new(rad * 0.55, rad * 0.2)], s);
+        },
+        DockerTab::PixelChannels => |p, r| {
+            let c = r.center();
+            let rad = r.width() * 0.2;
+            let d = r.width() * 0.13;
+            let s = |col| Stroke::new(1.2, col);
+            p.circle_stroke(c + Vec2::new(0.0, -d), rad, s(Tokens::icon()));
+            p.circle_stroke(c + Vec2::new(-d, d * 0.7), rad, s(Tokens::icon()));
+            p.circle_stroke(c + Vec2::new(d, d * 0.7), rad, s(Tokens::icon()));
+        },
+        DockerTab::PixelColor => |p, r| {
+            let s = Stroke::new(1.2, Tokens::icon());
+            let a = Rect::from_min_size(r.min + r.size() * 0.15, r.size() * 0.45);
+            let b = Rect::from_min_size(r.min + r.size() * 0.4, r.size() * 0.45);
+            p.rect_stroke(b, 0.0, s, egui::StrokeKind::Inside);
+            p.rect_filled(a, 0.0, Tokens::icon());
+        },
+        DockerTab::PixelInfo => |p, r| {
+            let s = Stroke::new(1.2, Tokens::icon());
+            let c = r.center();
+            p.circle_stroke(c, r.width() * 0.36, s);
+            p.line_segment([c + Vec2::new(0.0, -r.height() * 0.02), c + Vec2::new(0.0, r.height() * 0.2)], Stroke::new(1.6, Tokens::icon()));
+            p.circle_filled(c + Vec2::new(0.0, -r.height() * 0.16), 1.2, Tokens::icon());
+        },
         DockerTab::PixelLayers => |p, r| {
             let s = Stroke::new(1.2, Tokens::icon());
             for k in 0..3 {
@@ -1361,6 +1587,41 @@ mod tests {
             })
             .expect("a layer");
         (app, id)
+    }
+
+    /// #5405: on a phone held upright the image menus that do not fit go
+    /// under the "More" title at the bar's end, as on the drawing's bar;
+    /// Window and Help were cut off. A wide window shows them all.
+    #[test]
+    fn image_menus_that_do_not_fit_go_under_more() {
+        let (mut app, id) = app_with_picture();
+        assert!(app.edit_bitmap_inside(id));
+        let ctx = crate::theme::ui_context();
+        let layout = |app: &mut App, width: f32| {
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| menu_bar(app, ui));
+                out.textures_delta.clear();
+            }
+            ctx.data(|d| {
+                d.get_temp::<(Vec<Rect>, usize)>(egui::Id::new(crate::ui::menus::MENU_BAR_LAYOUT))
+            })
+            .expect("laid out")
+        };
+        let (titles, more) = layout(&mut app, 1600.0);
+        assert_eq!((titles.len(), more), (image_menus().len(), 0));
+        let (titles, more) = layout(&mut app, 360.0);
+        assert!(more > 0, "some go under More");
+        assert_eq!(titles.len() - 1 + more, image_menus().len(), "each menu once");
+        for r in &titles {
+            assert!(r.right() <= 360.5, "{r:?} past the screen's edge");
+        }
     }
 
     #[test]
@@ -1458,8 +1719,9 @@ mod tests {
 
     #[test]
     fn pick_and_the_view_tools_lead_the_toolbox_and_every_tool_has_a_key() {
-        assert_eq!(GROUPS[0], &[PixelTool::Move]);
-        assert!(GROUPS[2].contains(&PixelTool::Pan));
+        assert_eq!(GROUPS[0][0], PixelTool::Move);
+        assert_eq!(GROUPS[1], &[PixelTool::Crop]);
+        assert!(GROUPS[3].contains(&PixelTool::Pan));
         for t in PixelTool::ALL {
             assert!(!shortcut(t).is_empty(), "{t:?}");
         }

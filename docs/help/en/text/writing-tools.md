@@ -150,6 +150,17 @@ in the drawing's units and click [[dialog.ok]]: every character's point
 size changes by the same factor, so different sizes inside a text keep
 their proportions. One step to undo.
 
+## Number in sequence {#number-in-sequence}
+
+[[menu.text > menu.text.number_texts]] numbers the selected texts in a
+run, as they lie on the page: along the rows from the top, left to right,
+or down the columns from the left. In each text the last group of digits
+becomes its number, so "Nº 000" keeps its "Nº "; a text without digits
+gets the number at its end. Set where the run starts, the step, and how
+many digits a number has at least (zeros go in front), then click
+[[dialog.ok]]. Texts inside selected groups are numbered too, and the
+texts stay editable. One step to undo.
+
 ## Word count {#statistics}
 
 [[menu.text > menu.text.text_statistics]] counts the text objects, lines,

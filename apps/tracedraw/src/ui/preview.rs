@@ -4,6 +4,7 @@ use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::tr;
 use crate::theme::Tokens;
+use crate::ui::tips::RichTip;
 use egui::Ui;
 use tracedraw_core::Command;
 
@@ -497,7 +498,115 @@ pub fn fullscreen(app: &mut App, ui: &mut Ui) {
 #[path = "preview_tests.rs"]
 mod viewport_tests;
 
+/// What happened to one page of Page Overview this frame.
+#[derive(Default)]
+struct ThumbOut {
+    rect: Option<egui::Rect>,
+    clicked: bool,
+    double: bool,
+    drag_started: bool,
+    mv: Option<usize>,
+    del: bool,
+}
+
+/// One page of Page Overview: its picture, name and buttons.
+#[allow(clippy::too_many_arguments)]
+fn sorter_thumb(
+    ui: &mut Ui,
+    doc: &tracedraw_core::Document,
+    i: usize,
+    n: usize,
+    id: tracedraw_core::PageId,
+    name: &str,
+    size: tracedraw_core::Size,
+    active: bool,
+    picked: bool,
+) -> ThumbOut {
+    let mut out = ThumbOut::default();
+    let thumb_h = 150.0f32;
+    let thumb_w = (thumb_h as f64 * size.width / size.height.max(1e-6)) as f32;
+    ui.vertical(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(thumb_w.max(40.0), thumb_h),
+            egui::Sense::click_and_drag(),
+        );
+        out.rect = Some(rect);
+        ui.painter().rect_filled(
+            rect.expand(3.0),
+            3.0,
+            if active {
+                Tokens::tool_active()
+            } else {
+                Tokens::panel_dark()
+            },
+        );
+        let dpi = thumb_h as f64 / (size.height / 25.4);
+        if let Some(pm) = tracedraw_render::render_page_image(doc, id, dpi.max(4.0)) {
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [pm.width() as usize, pm.height() as usize],
+                pm.data(),
+            );
+            let tex = ui.ctx().load_texture(
+                format!("sorter_{}", id.raw()),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            ui.painter().image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        if picked {
+            // Picked with Ctrl+click to move or copy together (#5721).
+            ui.painter().rect_stroke(
+                rect.expand(5.0),
+                3.0,
+                egui::Stroke::new(2.0, Tokens::ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
+        out.clicked = resp.clicked();
+        out.double = resp.double_clicked();
+        out.drag_started = resp.drag_started();
+        ui.horizontal(|ui| {
+            ui.label(format!("{}. {name}", i + 1));
+            if i > 0 && ui.small_button("\u{25C0}").clicked() {
+                out.mv = Some(i - 1);
+            }
+            if i + 1 < n && ui.small_button("\u{25B6}").clicked() {
+                out.mv = Some(i + 1);
+            }
+            if n > 1 && ui.small_button("x").clicked() {
+                out.del = true;
+            }
+        });
+    });
+    out
+}
+
+/// Where the page dragged in Page Overview is with the pointer `at`:
+/// before the page under it (or after, past its middle).
+fn sorter_slot(
+    rects: &[egui::Rect],
+    at: egui::Pos2,
+    layout: crate::settings::PageOverviewLayout,
+) -> Option<usize> {
+    use crate::settings::PageOverviewLayout as L;
+    let near = rects.iter().enumerate().min_by(|(_, a), (_, b)| {
+        a.distance_sq_to_pos(at).total_cmp(&b.distance_sq_to_pos(at))
+    })?;
+    let (i, r) = near;
+    let after = match layout {
+        L::Vertical => at.y > r.center().y,
+        _ => at.x > r.center().x,
+    };
+    Some(if after { i + 1 } else { i })
+}
+
 pub fn page_sorter(app: &mut App, ui: &mut Ui) {
+    use crate::settings::PageOverviewLayout as L;
     ui.horizontal(|ui| {
         ui.heading(tr("menu.view.page_sorter"));
         if ui.ibutton("preview.back_to_page").clicked() {
@@ -506,6 +615,20 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
         if ui.ibutton("menu.layout.insert_page").clicked() {
             app.add_page();
         }
+        ui.separator();
+        // How the pages are laid out and how far apart (#5721).
+        ui.label(tr("page_overview.layout"));
+        for l in L::ALL {
+            ui.selectable_value(&mut app.settings.page_overview_layout, l, tr(l.key()))
+                .rich_tip(crate::ui::tips::keyed(l.key()));
+        }
+        ui.label(tr("page_overview.gap"));
+        ui.add(
+            egui::DragValue::new(&mut app.settings.page_overview_gap)
+                .range(0.0..=200.0)
+                .speed(1.0),
+        )
+        .rich_tip(crate::ui::tips::keyed("page_overview.gap"));
     });
     ui.separator();
     let pages: Vec<(tracedraw_core::PageId, String, tracedraw_core::Size)> = app
@@ -515,72 +638,135 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
         .map(|p| (p.id, p.name.clone(), p.size))
         .collect();
     let n = pages.len();
+    app.overview_picked
+        .retain(|id| pages.iter().any(|(p, _, _)| p == id));
     let doc = app.engine.document().clone();
+    let layout = app.settings.page_overview_layout;
+    let gap = app.settings.page_overview_gap.clamp(0.0, 200.0);
+    let active = app.page;
+    let picked = app.overview_picked.clone();
+    let mut outs: Vec<ThumbOut> = Vec::with_capacity(n);
+    let mut each = |ui: &mut Ui| {
+        for (i, (id, name, size)) in pages.iter().enumerate() {
+            outs.push(sorter_thumb(
+                ui,
+                &doc,
+                i,
+                n,
+                *id,
+                name,
+                *size,
+                *id == active,
+                picked.contains(id),
+            ));
+        }
+    };
+    match layout {
+        L::Grid => {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().item_spacing.y = gap.max(4.0);
+                ui.horizontal_wrapped(|ui| each(ui));
+            });
+        }
+        L::Vertical => {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = gap.max(4.0);
+                ui.vertical(|ui| each(ui));
+            });
+        }
+        L::Horizontal => {
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.horizontal(|ui| each(ui));
+            });
+        }
+    }
+    // Dragging pages to another place; Shift copies them (#5721).
+    let drag_id = egui::Id::new("page_overview_drag");
+    let rects: Vec<egui::Rect> = outs.iter().filter_map(|o| o.rect).collect();
+    let (pointer, down, released, shift, ctrl) = ui.input(|i| {
+        (
+            i.pointer.interact_pos(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.modifiers.shift,
+            i.modifiers.command,
+        )
+    });
+    let mut dragging: bool = ui.data(|d| d.get_temp(drag_id)).unwrap_or(false);
     let mut goto: Option<usize> = None;
     let mut mv: Option<(tracedraw_core::PageId, usize)> = None;
     let mut del: Option<tracedraw_core::PageId> = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (i, (id, name, size)) in pages.iter().enumerate() {
-                let thumb_h = 150.0f32;
-                let thumb_w = (thumb_h as f64 * size.width / size.height.max(1e-6)) as f32;
-                ui.vertical(|ui| {
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(thumb_w.max(40.0), thumb_h),
-                        egui::Sense::click(),
-                    );
-                    let active = *id == app.page;
-                    ui.painter().rect_filled(
-                        rect.expand(3.0),
-                        3.0,
-                        if active {
-                            Tokens::tool_active()
-                        } else {
-                            Tokens::panel_dark()
-                        },
-                    );
-                    let dpi = thumb_h as f64 / (size.height / 25.4);
-                    if let Some(pm) = tracedraw_render::render_page_image(&doc, *id, dpi.max(4.0)) {
-                        let image = egui::ColorImage::from_rgba_premultiplied(
-                            [pm.width() as usize, pm.height() as usize],
-                            pm.data(),
-                        );
-                        let tex = ui.ctx().load_texture(
-                            format!("sorter_{}", id.raw()),
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        ui.painter().image(
-                            tex.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    if resp.clicked() {
-                        goto = Some(i);
-                    }
-                    if resp.double_clicked() {
-                        goto = Some(i);
-                        app.page_sorter = false;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}. {name}", i + 1));
-                        if i > 0 && ui.small_button("\u{25C0}").clicked() {
-                            mv = Some((*id, i - 1));
-                        }
-                        if i + 1 < n && ui.small_button("\u{25B6}").clicked() {
-                            mv = Some((*id, i + 1));
-                        }
-                        if n > 1 && ui.small_button("x").clicked() {
-                            del = Some(*id);
-                        }
-                    });
-                });
-                ui.add_space(12.0);
+    for (i, o) in outs.iter().enumerate() {
+        let id = pages[i].0;
+        if o.drag_started {
+            if !app.overview_picked.contains(&id) {
+                app.overview_picked = vec![id];
             }
-        });
-    });
+            dragging = true;
+        }
+        if o.clicked {
+            if ctrl {
+                if let Some(k) = app.overview_picked.iter().position(|p| *p == id) {
+                    app.overview_picked.remove(k);
+                } else {
+                    app.overview_picked.push(id);
+                }
+            } else {
+                app.overview_picked = vec![id];
+                goto = Some(i);
+            }
+        }
+        if o.double {
+            goto = Some(i);
+            app.page_sorter = false;
+        }
+        if let Some(to) = o.mv {
+            mv = Some((id, to));
+        }
+        if o.del {
+            del = Some(id);
+        }
+    }
+    if dragging {
+        let slot = pointer.and_then(|p| sorter_slot(&rects, p, layout));
+        if let (Some(s), Some(p)) = (slot, pointer) {
+            // Where the pages will go.
+            let r = rects.get(s).or(rects.last()).copied();
+            if let Some(r) = r {
+                let x = if s < rects.len() { r.left() - gap / 2.0 } else { r.right() + gap / 2.0 };
+                let y = if s < rects.len() { r.top() - gap / 2.0 } else { r.bottom() + gap / 2.0 };
+                let stroke = egui::Stroke::new(3.0, Tokens::ACCENT);
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    drag_id,
+                ));
+                if layout == L::Vertical {
+                    painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], stroke);
+                } else {
+                    painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], stroke);
+                }
+                if shift {
+                    painter.text(
+                        p + egui::vec2(14.0, 14.0),
+                        egui::Align2::LEFT_TOP,
+                        "+",
+                        egui::FontId::proportional(18.0),
+                        Tokens::ACCENT,
+                    );
+                }
+            }
+        }
+        if released || !down {
+            dragging = false;
+            if let Some(s) = slot {
+                let moving = app.overview_picked.clone();
+                app.overview_move_pages(&moving, s, shift);
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(drag_id, dragging));
     if let Some(i) = goto {
         app.goto_page(i);
     }

@@ -45,6 +45,7 @@
   скачком; чем быстрее вращается колесо, тем короче переход. Выключено:
   каждый щелчок масштабирует сразу.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] насколько один щелчок увеличивает или уменьшает

@@ -27,6 +27,22 @@ decompressed, anything else is read as the plain JSON of every earlier
 version, and `blobs` is optional. GitHub (File > GitHub) still writes
 plain JSON, which diffs as text.
 
+A file written by Save or Save As also carries a small picture of its
+first page (256 pixels on the long side, with what lies beside the page)
+for file managers (#1740): a PNG file, or a JPEG file when the PNG is
+over 60 000 bytes, in the gzip header's extra field as the subfield
+`TD` (RFC 1952: `T`, `D`, the length as two bytes, the picture). Every
+gzip reader skips the field, so the drawing reads as before, in older
+versions too. The Windows thumbnail provider, the Quick Look extension
+and `tracedraw-cli thumbnail` (the Linux thumbnailer) show that picture
+when it is at least as large as the one asked for
+(`document::tdraw_preview`, `file_preview.rs`), reading only the first
+66 000 bytes of a file over 16 MB; a larger thumbnail is drawn from the
+drawing, as it is for a file without the picture (auto-backups,
+templates, files written by the command line and by versions before
+0.60). The Windows provider read files of up to 256 MB whole and gave
+no thumbnail past that; a drawing with large pictures is easily larger.
+
 A file of 8 MB or more opens on a worker thread (`opening.rs`); after
 half a second a window shows how much of it is read, then that the
 drawing is being built, with Cancel. A `.cdr` or `.cmx` opens the same

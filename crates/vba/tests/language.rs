@@ -1114,3 +1114,100 @@ End Sub
 "##);
     assert_eq!(out, vec!["work", "done"]);
 }
+
+/// #5818: a local array declared with a type keeps it through a ReDim
+/// without `As`: its elements start at 0 (they started Empty, printed
+/// as nothing) and take the type's conversion.
+#[test]
+fn redim_keeps_the_type_an_array_was_declared_with() {
+    let out = run(r##"
+Sub Main()
+    Dim a() As Double, b() As Byte, c() As Long
+    ReDim a(2): ReDim b(1): ReDim c(1)
+    Debug.Print "[" & a(1) & "]"; "[" & b(0) & "]"
+    c(0) = 2.5: c(1) = 3.5
+    Debug.Print c(0); c(1)
+    On Error Resume Next
+    b(1) = 300
+    Debug.Print Err.Number
+End Sub
+"##);
+    assert_eq!(out[0], "[0][0]");
+    assert_eq!(out[1], "24");
+    assert_eq!(out[2], "6");
+}
+
+/// #5818: arithmetic on numeric variables and on elements of numeric
+/// arrays runs as plain numbers, and a single index takes the quick way;
+/// what VBA does stays: rounding into whole types, overflow on storing,
+/// out-of-range indexes, a fractional index rounded.
+#[test]
+fn numeric_loops_run_as_plain_numbers_with_vba_results() {
+    let src = r##"
+Dim gD() As Double
+Sub Twice(a() As Double, d() As Double, n As Long)
+    Dim q As Long
+    For q = 0 To n - 1
+        d(q) = a(q) * 2# + 0.5
+    Next q
+End Sub
+Sub Main()
+    Dim w As Long, h As Long, i As Long, j As Long, s As Double, k As Integer
+    w = 30: h = 20
+    ReDim gD(w * h - 1)
+    Dim a() As Double, d() As Double
+    ReDim a(h - 1): ReDim d(h - 1)
+    For i = 0 To w - 1
+        For j = 0 To h - 1: a(j) = gD(j * w + i) + i: Next j
+        Twice a, d, h
+        For j = 0 To h - 1: gD(j * w + i) = d(j): Next j
+    Next i
+    For i = 0 To w * h - 1: s = s + gD(i): Next i
+    Debug.Print s
+    Debug.Print gD(1.6), gD(2)
+    For k = 10 To 1 Step -3: Debug.Print k;: Next k
+    Debug.Print
+    i = 7 / 2: Debug.Print i
+    If s > 1500000# Then Debug.Print "big" Else Debug.Print "small"
+    On Error Resume Next
+    k = 30000 + 30000
+    Debug.Print Err.Number: Err.Clear
+    s = gD(w * h)
+    Debug.Print Err.Number: Err.Clear
+    gD(-1) = 1
+    Debug.Print Err.Number: Err.Clear
+    Erase a
+    s = a(0)
+    Debug.Print Err.Number: Err.Clear
+    Dim m(2, 2) As Long
+    m(1, 2) = 7.5
+    Debug.Print m(1, 2) + 1
+End Sub
+"##;
+    let program = compile(&[Module::new("Module1", ModuleKind::Standard, src)]).unwrap();
+    assert!(
+        program.js.contains("__v.ixn($l_a,__ia))*2"),
+        "{}",
+        program.js
+    );
+    // Two indexes go the general way.
+    assert_eq!(
+        program.js.matches("__v.index(").count(),
+        1,
+        "{}",
+        program.js
+    );
+    let out = run(src);
+    // Each column i: 20 cells of 2 * i + 0.5.
+    let want: f64 = (0..30).map(|i| 20.0 * (2.0 * i as f64 + 0.5)).sum();
+    assert_eq!(out[0], format!("{want}"));
+    assert_eq!(out[1], "4.5           4.5");
+    assert_eq!(out[2], "10741");
+    assert_eq!(out[3], "4");
+    assert_eq!(out[4], "small");
+    assert_eq!(out[5], "6");
+    assert_eq!(out[6], "9");
+    assert_eq!(out[7], "9");
+    assert_eq!(out[8], "9");
+    assert_eq!(out[9], "9");
+}

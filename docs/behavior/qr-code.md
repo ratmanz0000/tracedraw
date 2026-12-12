@@ -95,3 +95,12 @@ New objects encode `https://github.com/tracedraw/tracedraw`, black on white.
 - Validate reports grey on white and white on black as unreadable.
 - The settings survive `.tdraw`; a version 27 `.cdr` reads back the
   group of two shapes.
+
+## Wi-Fi network (#4987)
+
+The Wi-Fi network kind takes the network name, the password and the
+security (WPA, WEP or none; left empty it is WPA with a password and none
+without) and writes `WIFI:T:<security>;S:<name>;P:<password>;;`, the form
+phone cameras offer to join, with `\`, `;`, `,`, `:` and `"` escaped by a
+backslash. With no name the code stays empty (test
+`each_kind_writes_the_form_scanners_read`).

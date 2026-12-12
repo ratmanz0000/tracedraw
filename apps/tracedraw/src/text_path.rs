@@ -249,7 +249,8 @@ impl App {
         let [id] = self.selection.as_slice() else {
             return None;
         };
-        let (_, s) = self.doc().shape(*id).ok()?;
+        // A text in a group too, reached with Ctrl+click (#4826).
+        let s = self.doc().find_shape(*id)?;
         match &s.kind {
             ShapeKind::Text {
                 on_path: Some(tp),
@@ -272,7 +273,7 @@ impl App {
         let Some(ft) = self.fitted_text() else {
             return;
         };
-        let Ok((_, s)) = self.doc().shape(ft.id) else {
+        let Some(s) = self.doc().find_shape(ft.id) else {
             return;
         };
         let ShapeKind::Text {
@@ -309,25 +310,123 @@ impl App {
     /// round and a start placement becomes an end one (and back). One
     /// undo step.
     pub fn mirror_fitted_text(&mut self, h: bool, v: bool) {
-        self.edit_fitted_text(|t, align| {
-            // Flipped, the letters stand on the path's other side, whose
-            // line is longer or shorter away from the path: the offset
-            // scales with it, as when the distance changes (#193).
-            let before = t.baseline().length();
-            if t.mirrors().0 != h {
-                t.offset = -t.offset;
-                *align = match *align {
-                    TextAlign::Center => TextAlign::Center,
-                    TextAlign::Right => TextAlign::Left,
-                    _ => TextAlign::Right,
+        self.edit_fitted_text(|t, align| set_fitted_mirrors(t, align, h, v));
+    }
+
+    /// A handle dragged across mirrors the selection (with Ctrl, or
+    /// Ctrl+Shift about the middle): a text fitted to a path flips its
+    /// letters, as a mirrored object does, and stays on its path (#4588).
+    /// On a path object left where it is, the text mirrors along that
+    /// path: left to right it reads backwards, top to bottom its letters
+    /// go to the path's other side, upside down; mirrored again it comes
+    /// back where it was. A path mirrored with it (the object it lies on
+    /// selected too, or the text's own curve) takes the text along, its
+    /// letters flipped to the path's other side, which on the mirrored
+    /// path is the mirror image of the text either way. The rest of the
+    /// selection mirrors as usual, one step. False, doing nothing, without
+    /// such texts.
+    pub(crate) fn mirror_with_fitted_letters(&mut self, m: Affine, horizontal: bool) -> bool {
+        // Whether the text's path mirrors with it: the path object it
+        // follows is selected too, the curve is its own (Curve Text), or a
+        // selected object lies where its path does (fitted to an object
+        // without following it).
+        let doc = self.doc();
+        let texts: Vec<(ShapeId, bool)> = self
+            .selection
+            .iter()
+            .filter_map(|id| {
+                let s = doc.find_shape(*id)?;
+                let ShapeKind::Text {
+                    on_path: Some(tp),
+                    origin,
+                    ..
+                } = &s.kind
+                else {
+                    return None;
                 };
+                let moved = match tp.source {
+                    Some(src) => self.selection.contains(&src.shape),
+                    None if tp.preset.is_some() => true,
+                    None => {
+                        let to_page = s.transform * Affine::translate(origin.to_vec2());
+                        let b = (to_page * tp.path.clone()).bounding_box();
+                        self.selection.iter().filter(|o| *o != id).any(|o| {
+                            doc.find_shape(*o).is_some_and(|o| {
+                                let c = o.bounds();
+                                (c.x0 - b.x0).abs() < 0.5
+                                    && (c.y0 - b.y0).abs() < 0.5
+                                    && (c.x1 - b.x1).abs() < 0.5
+                                    && (c.y1 - b.y1).abs() < 0.5
+                            })
+                        })
+                    }
+                };
+                Some((*id, moved))
+            })
+            .collect();
+        if texts.is_empty() {
+            return false;
+        }
+        let all = self.selection.clone();
+        let mark = self.engine.begin_group();
+        let rest: Vec<ShapeId> = all
+            .iter()
+            .copied()
+            .filter(|id| !texts.iter().any(|(t, _)| t == id))
+            .collect();
+        if !rest.is_empty() {
+            // A path object the text follows takes it along as it moves.
+            self.selection = rest;
+            self.transform_selection(m);
+        }
+        let mut cmds = Vec::new();
+        for (id, path_moved) in texts {
+            let Some(s) = self.doc().find_shape(id) else {
+                continue;
+            };
+            let ShapeKind::Text {
+                spans,
+                origin,
+                frame,
+                align,
+                para,
+                on_path: Some(mut tp),
+            } = s.kind.clone()
+            else {
+                continue;
+            };
+            let to_page = s.transform * Affine::translate(origin.to_vec2());
+            if to_page.determinant().abs() < 1e-12 {
+                continue;
             }
-            t.set_mirrors(h, v);
-            let after = t.baseline().length();
-            if before > 1e-9 && after.is_finite() {
-                t.offset *= after / before;
+            let mut align = align;
+            let (h, v) = tp.mirrors();
+            if path_moved && tp.source.is_none() {
+                tp.path = to_page.inverse() * m * to_page * tp.path.clone();
             }
-        });
+            if path_moved || !horizontal {
+                set_fitted_mirrors(&mut tp, &mut align, h, !v);
+            } else {
+                set_fitted_mirrors(&mut tp, &mut align, !h, v);
+            }
+            cmds.push(Command::SetShapeKind {
+                shape: id,
+                kind: ShapeKind::Text {
+                    spans,
+                    origin,
+                    frame,
+                    align,
+                    para,
+                    on_path: Some(tp),
+                },
+            });
+        }
+        if let Err(e) = self.engine.run_batch("Mirror", &cmds) {
+            self.status = e.to_string();
+        }
+        self.engine.end_group(mark, "Mirror");
+        self.selection = all;
+        true
     }
 
     /// The commands that mirror, by the page transform `m` (a reflection,
@@ -347,7 +446,7 @@ impl App {
         let mut cmds = Vec::new();
         let mut ids = Vec::new();
         for id in &self.selection {
-            let Ok((_, s)) = self.doc().shape(*id) else {
+            let Some(s) = self.doc().find_shape(*id) else {
                 continue;
             };
             let ShapeKind::Text {
@@ -365,6 +464,22 @@ impl App {
             if to_page.determinant().abs() < 1e-12 {
                 continue;
             }
+            // A text following an object left out of the selection stays
+            // on that object: its path mirrors about its own middle, so a
+            // circle stays the same circle and the text goes to the other
+            // side of it, where about the text's own middle the path
+            // left the circle it follows (#5595).
+            let m = if self.follows_unselected_object(*id, &tp, to_page) {
+                let c = (to_page * tp.path.clone()).bounding_box().center();
+                let flip = if horizontal {
+                    Affine::scale_non_uniform(-1.0, 1.0)
+                } else {
+                    Affine::scale_non_uniform(1.0, -1.0)
+                };
+                Affine::translate(c.to_vec2()) * flip * Affine::translate(-c.to_vec2())
+            } else {
+                m
+            };
             let local = to_page.inverse() * m * to_page;
             let mut tp = tp;
             tp.path = local * tp.path.clone();
@@ -392,6 +507,33 @@ impl App {
             });
         }
         (cmds, ids)
+    }
+
+    /// Whether the fitted text `id` (its guide `tp`, placed on the page by
+    /// `to_page`) follows an object that is not selected: the object it
+    /// was attached to, or, fitted to an object without following it, an
+    /// object on the page lying where its path does (#5595).
+    fn follows_unselected_object(&self, id: ShapeId, tp: &TextOnPath, to_page: Affine) -> bool {
+        if let Some(src) = tp.source {
+            return !self.selection.contains(&src.shape);
+        }
+        if tp.preset.is_some() {
+            return false;
+        }
+        let b = (to_page * tp.path.clone()).bounding_box();
+        let Ok(page) = self.doc().page(self.page) else {
+            return false;
+        };
+        page.layers.iter().flat_map(|l| l.shapes.iter()).any(|o| {
+            if o.id == id || self.selection.contains(&o.id) {
+                return false;
+            }
+            let c = o.bounds();
+            (c.x0 - b.x0).abs() < 0.5
+                && (c.y0 - b.y0).abs() < 0.5
+                && (c.x1 - b.x1).abs() < 0.5
+                && (c.y1 - b.y1).abs() < 0.5
+        })
     }
 
     /// Whether the selected fitted text follows a closed path.
@@ -486,6 +628,12 @@ impl App {
             d1 - d0
         };
         ft.on_path.offset += ds;
+        if self.settings.path_text_centre_snap {
+            let tol = 8.0 / f64::from(self.view.zoom.max(1e-3));
+            if let Some(shift) = self.centre_snap_shift(&ft, tol) {
+                ft.on_path.offset += shift;
+            }
+        }
         let mut distance = ft.on_path.distance + across;
         // Tick snapping: away from the path in whole steps.
         let tick = self.settings.path_tick_mm;
@@ -497,11 +645,78 @@ impl App {
         Some(ft)
     }
 
+    /// Centre snapping of text dragged round a closed path (#5529): how
+    /// far along the path the text has to move for its middle to sit on
+    /// the path's top, bottom, left or right (on the page), when it is
+    /// within `tol` mm of one of them.
+    pub(crate) fn centre_snap_shift(&self, ft: &FittedText, tol: f64) -> Option<f64> {
+        let s = self.doc().find_shape(ft.id)?;
+        let ShapeKind::Text { spans, para, .. } = &s.kind else {
+            return None;
+        };
+        let base = ft.on_path.baseline();
+        if !base.is_closed() {
+            return None;
+        }
+        let total = base.length();
+        if total <= 1e-6 {
+            return None;
+        }
+        let straight = tracedraw_core::document::text_outline::TextRequest {
+            spans,
+            frame: None,
+            align: ft.align,
+            para,
+            on_path: None,
+        };
+        let width = tracedraw_core::document::text_outline::outline(&straight)
+            .map(|o| o.bounding_box().width())
+            .unwrap_or(0.0);
+        let begin = ft.on_path.offset
+            + match ft.align {
+                TextAlign::Center => (total - width) / 2.0,
+                TextAlign::Right => total - width,
+                _ => 0.0,
+            };
+        let mid = begin + width / 2.0;
+        // The path's four extremes on the page, by where along it they lie.
+        let steps = ((total / 0.5).ceil() as usize).clamp(16, 4000);
+        let mut ext = [(f64::INFINITY, 0.0), (f64::NEG_INFINITY, 0.0), (f64::INFINITY, 0.0), (f64::NEG_INFINITY, 0.0)];
+        for i in 0..steps {
+            let at = total * i as f64 / steps as f64;
+            let Some((q, _)) = base.at(at) else { continue };
+            let p = ft.to_page * q;
+            if p.x < ext[0].0 {
+                ext[0] = (p.x, at);
+            }
+            if p.x > ext[1].0 {
+                ext[1] = (p.x, at);
+            }
+            if p.y < ext[2].0 {
+                ext[2] = (p.y, at);
+            }
+            if p.y > ext[3].0 {
+                ext[3] = (p.y, at);
+            }
+        }
+        ext.iter()
+            .map(|(_, at)| {
+                let d = (at - mid).rem_euclid(total);
+                if d > total / 2.0 {
+                    d - total
+                } else {
+                    d
+                }
+            })
+            .filter(|d| d.abs() <= tol)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+    }
+
     /// What a drag along the path shows: the letters' outline and the
     /// line they stand on, both in page space.
     pub fn along_path_preview(&self, start: Point, current: Point) -> Option<(BezPath, BezPath)> {
         let ft = self.along_path_settings(start, current)?;
-        let (_, s) = self.doc().shape(ft.id).ok()?;
+        let s = self.doc().find_shape(ft.id)?;
         let ShapeKind::Text { spans, para, .. } = &s.kind else {
             return None;
         };
@@ -542,6 +757,30 @@ impl App {
             tp.offset = ft.on_path.offset;
             tp.distance = ft.on_path.distance;
         });
+    }
+}
+
+/// Set a fitted text's mirrors to `h` and `v`, keeping the letters where
+/// they are along the path: mirrored horizontally the text is measured
+/// from the path's other end, so its offset turns round and a start
+/// placement becomes an end one (and back).
+fn set_fitted_mirrors(t: &mut TextOnPath, align: &mut TextAlign, h: bool, v: bool) {
+    // Flipped, the letters stand on the path's other side, whose line is
+    // longer or shorter away from the path: the offset scales with it, as
+    // when the distance changes (#193).
+    let before = t.baseline().length();
+    if t.mirrors().0 != h {
+        t.offset = -t.offset;
+        *align = match *align {
+            TextAlign::Center => TextAlign::Center,
+            TextAlign::Right => TextAlign::Left,
+            _ => TextAlign::Right,
+        };
+    }
+    t.set_mirrors(h, v);
+    let after = t.baseline().length();
+    if before > 1e-9 && after.is_finite() {
+        t.offset *= after / before;
     }
 }
 
@@ -832,6 +1071,42 @@ mod tests {
         assert_eq!(count(&app), 2);
     }
 
+    /// #5529: with the option on, text dragged round a circle snaps
+    /// when its middle reaches the circle's top, bottom, left or right.
+    #[test]
+    fn text_round_a_circle_snaps_to_its_centres() {
+        tracedraw_text::install();
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let mut app = App::headless();
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(60.0, 110.0, 160.0, 210.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.start_text(Point::new(10.0, 20.0), None);
+        app.text_insert("CENTRE");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.fit_text_to_path();
+        app.selection = vec![t];
+        let mut ft = app.fitted_text().expect("fitted");
+        // Moved so its middle is on an extreme, then 1.5 mm past it.
+        let d0 = app.centre_snap_shift(&ft, 1e9).expect("an extreme");
+        ft.on_path.offset += d0;
+        assert!(app.centre_snap_shift(&ft, 3.0).expect("on it").abs() < 0.6);
+        ft.on_path.offset += 1.5;
+        let back = app.centre_snap_shift(&ft, 3.0).expect("near it");
+        assert!((back + 1.5).abs() < 0.6, "{back}");
+        // A quarter of the way round is another extreme; between two
+        // extremes nothing is near.
+        ft.on_path.offset += 30.0;
+        assert!(app.centre_snap_shift(&ft, 3.0).is_none());
+    }
+
     /// Text centred on the bottom of a circle stays centred there when it
     /// is moved off the path, in or out, from the bar or after the mirror
     /// buttons; it slid round the circle before (#193).
@@ -1001,6 +1276,43 @@ mod tests {
         );
     }
 
+    /// Mirror on the property bar with only a text fitted to a circle
+    /// selected: the text stays on the circle, going to its other side,
+    /// instead of its path mirroring about the text's own middle and
+    /// leaving the circle (#5595).
+    #[test]
+    fn mirroring_a_text_alone_keeps_it_on_the_object_it_follows() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let rect = Rect::new(40.0, 100.0, 140.0, 200.0);
+        let e = app
+            .new_shape(ShapeKind::Ellipse { rect, arc: None })
+            .expect("ellipse");
+        app.start_text(Point::new(10.0, 20.0), None);
+        app.text_insert("@sr_saborequinte");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.fit_text_to_path();
+        app.selection = vec![t];
+        let path_box = |app: &App| {
+            let ft = app.fitted_text().expect("fitted");
+            (ft.to_page * ft.on_path.path.clone()).bounding_box()
+        };
+        for horizontal in [false, true, false, true] {
+            app.mirror(horizontal);
+            app.selection = vec![t];
+            let b = path_box(&app);
+            assert!(
+                (b.x0 - rect.x0).abs() < 0.05
+                    && (b.y0 - rect.y0).abs() < 0.05
+                    && (b.x1 - rect.x1).abs() < 0.05
+                    && (b.y1 - rect.y1).abs() < 0.05,
+                "{horizontal}: {b:?}"
+            );
+        }
+    }
+
     #[test]
     fn top_and_bottom_placement_on_a_closed_path() {
         tracedraw_text::install();
@@ -1099,6 +1411,44 @@ mod tests {
             let b = app.visual_bounds(&sh);
             assert!((b.center().x - 90.0).abs() < 1.0, "{bottom} {b:?}");
         }
+    }
+
+    /// #5929: while a text fitted to a path is scaled with the handles,
+    /// the drag outline shows its letters scaled on the path it stays on,
+    /// as the release leaves them; it showed the text and its path scaled
+    /// together, away from the curve.
+    #[test]
+    fn the_drag_outline_of_a_scaled_fitted_text_stays_on_its_path() {
+        use tracedraw_core::geometry::Shape as _;
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let t = fitted_on_line(&mut app);
+        app.select(vec![t]);
+        // About a point away from the line: the text and its path scaled
+        // together leave the line.
+        let corner = Affine::scale(2.0);
+        assert!(app.resizes_fitted_text(t, corner, &[t]));
+        let before = app.doc().shape(t).expect("text").1.clone();
+        let shown = crate::canvas::transform_outline_paths(&app, &before, corner);
+        let shown = shown
+            .iter()
+            .map(|p| p.bounding_box())
+            .reduce(|a, b| a.union(b))
+            .expect("an outline");
+        app.transform_selection(corner);
+        let after = app.doc().shape(t).expect("text").1.clone();
+        let made = after.page_path().bounding_box();
+        for (a, b) in [
+            (shown.x0, made.x0),
+            (shown.y0, made.y0),
+            (shown.x1, made.x1),
+            (shown.y1, made.y1),
+        ] {
+            assert!((a - b).abs() < 1e-6, "{shown:?} {made:?}");
+        }
+        // Not the text and its path scaled together.
+        let scaled = before.page_path_after(corner).bounding_box();
+        assert!((scaled.y0 - made.y0).abs() > 1.0, "{scaled:?} {made:?}");
     }
 
     /// #2962: scaling a text fitted to a path with the handles scales its

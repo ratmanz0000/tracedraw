@@ -44,6 +44,7 @@ również na pasku właściwości każdego narzędzia.
   ruchu zamiast skoku; im szybciej obraca się kółko, tym krótszym.
   Wyłączone: każdy ząbek powiększa od razu.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] jak bardzo jeden ząbek powiększa lub pomniejsza,

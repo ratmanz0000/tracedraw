@@ -69,6 +69,34 @@ the path (half its thickness times Width, plus the normal offset), the
 copies fold over themselves there. The panel then shows a warning in orange
 (`path_pattern::bends_too_tight`).
 
+## Brush settings
+
+With Options > Edit > Brush settings in Pattern Along Path on (off by
+default, #5233) the panel shows a Brush section, so the same effect
+works as a stretched, a scattered or a tiled brush. Every value is off
+at 0, so documents saved before draw the same.
+
+- Kept ends (0 to 49 %): the share of the pattern at each end that keeps
+  its own length when the copy is stretched; only the middle stretches,
+  so a tip or a serif keeps its shape on any length
+  (`kept_ends_keep_their_length_when_the_copy_stretches`).
+- Random size, turn, spacing, offset and hue: each copy gets its own
+  amount, up to the value asked either way (size in percent, turn in
+  degrees, spacing in percent of a copy's length, offset in percent of
+  the pattern's height across the path, hue in degrees round the hue
+  circle). Seed sets the random amounts: the same seed always scatters
+  the same way, New picks another
+  (`scattered_copies_vary_and_the_seed_repeats_them`,
+  `scattered_hue_turns_each_copys_colours`).
+- Fit each side: the pattern is laid again from every corner sharper
+  than 30 degrees, so each side is filled on its own from corner to
+  corner; with stretched copies no copy bends round a corner. A closed
+  path with no sharp corner stays one run
+  (`fitted_sides_start_again_at_each_corner`).
+
+The panel shows the section only with the option on
+(`brush_settings_show_with_the_option_and_shape_the_copies`).
+
 ## The panel's buttons
 
 - **Select Pattern**: selects the linked pattern object.

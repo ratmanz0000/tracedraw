@@ -112,6 +112,48 @@ pub fn table_of(rows: &[Vec<String>], top_left: Point, size_pt: f64) -> Table {
     t
 }
 
+/// Opening a `.cdr` file with Options > Formats > "Embedded spreadsheets
+/// as editable tables" on (#5375): each embedded spreadsheet's picture
+/// (`books`: the picture's id and the workbook kept with it) becomes a
+/// table of the workbook's first sheet, in the picture's place, its text
+/// sized so the table fits the picture's box, the workbook kept with the
+/// table. A workbook that cannot be read leaves its picture. The number
+/// of tables made.
+pub fn workbook_tables(
+    doc: &mut Document,
+    books: &[(tracedraw_core::ShapeId, Vec<u8>)],
+) -> usize {
+    let mut made = 0;
+    for (id, bytes) in books {
+        let Ok(rows) = rows_from_bytes("xlsx", bytes) else {
+            continue;
+        };
+        let Some(shape) = doc.find_shape_mut(*id) else {
+            continue;
+        };
+        let b = shape.bounds();
+        if !(b.width() > 0.0 && b.height() > 0.0) {
+            continue;
+        }
+        let top_left = Point::new(b.x0, b.y1);
+        let natural = table_of(&rows, top_left, SIZE_PT).rect;
+        let k = (b.width() / natural.width()).min(b.height() / natural.height());
+        let size_pt = if k.is_finite() && k > 0.0 {
+            (SIZE_PT * k).clamp(2.0, 72.0)
+        } else {
+            SIZE_PT
+        };
+        let mut t = table_of(&rows, top_left, size_pt);
+        t.source_xlsx = Some(bytes.clone().into());
+        let mut table = table_shape(*id, t, "");
+        table.name = shape.name.clone();
+        table.visible = shape.visible;
+        *shape = table;
+        made += 1;
+    }
+    made
+}
+
 fn table_shape(id: tracedraw_core::ShapeId, t: Table, name: &str) -> Shape {
     let mut s = Shape::new(id, ShapeKind::Table(t));
     s.fill = Fill::None;
@@ -250,6 +292,51 @@ mod tests {
             rows.push((0..cols).map(|c| format!("{}", r * 10 + c)).collect());
         }
         rows
+    }
+
+    /// #5375: with the option on, an embedded spreadsheet's picture opens
+    /// as an editable table of its workbook, in the picture's box, the
+    /// workbook kept; a workbook that cannot be read leaves the picture.
+    #[test]
+    fn embedded_spreadsheet_pictures_become_tables_when_asked() {
+        let rows = vec![
+            vec!["Name".to_string(), "Qty".to_string()],
+            vec!["\u{42f} 7".to_string(), "10".to_string()],
+        ];
+        let book = tracedraw_io::xlsx::write_rows(&rows, &[]).expect("workbook");
+        let mut doc = Document::new("t", Size::new(210.0, 297.0));
+        let mut ids = doc.ids().clone();
+        let mut picture = |id| {
+            let r = Shape::new(
+                ids.shape(),
+                ShapeKind::Rect {
+                    rect: Rect::new(20.0, 100.0, 80.0, 120.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            Shape::new(id, ShapeKind::Group { children: vec![r] })
+        };
+        let (a, b) = (tracedraw_core::ShapeId(9001), tracedraw_core::ShapeId(9002));
+        let pa = picture(a);
+        let pb = picture(b);
+        doc.pages[0].layers[0].shapes.extend([pa, pb]);
+        let made = workbook_tables(&mut doc, &[(a, book.clone()), (b, b"not a workbook".to_vec())]);
+        assert_eq!(made, 1);
+        let s = doc.find_shape(a).expect("kept");
+        let ShapeKind::Table(t) = &s.kind else {
+            panic!("not a table: {:?}", s.kind);
+        };
+        assert_eq!(t.source_xlsx.as_deref(), Some(&book[..]));
+        let text: Vec<String> = t
+            .cells
+            .iter()
+            .map(|c| c.text.iter().map(|sp| sp.text.as_str()).collect())
+            .collect();
+        assert!(text.contains(&"\u{42f} 7".to_string()));
+        assert!((t.rect.x0 - 20.0).abs() < 1e-6 && (t.rect.y1 - 120.0).abs() < 1e-6);
+        assert!(t.rect.width() <= 60.0 + 1e-6 || t.rect.height() <= 20.0 + 1e-6);
+        assert!(matches!(doc.find_shape(b).expect("kept").kind, ShapeKind::Group { .. }));
     }
 
     fn tables(doc: &Document) -> Vec<Table> {

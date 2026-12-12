@@ -40,6 +40,9 @@ pub struct ColorManagementState {
     pub found: Vec<FoundProfile>,
     /// A preset name being typed after the save button.
     pub new_preset: Option<String>,
+    /// Apply (#5453): the colour settings and the undo depth from before
+    /// the first Apply, for Cancel to put back.
+    pub applied: Option<(ColorPrefs, usize)>,
 }
 
 impl ColorManagementState {
@@ -198,6 +201,18 @@ fn profile_combo(
             {
                 *choice = Some(def);
             }
+            // The built-in grayscale profiles, whose dot gain greys can
+            // show with (#4561).
+            if space == Space::Gray {
+                for name in crate::new_document::GRAY_PROFILES {
+                    if name == default_name {
+                        continue;
+                    }
+                    if ui.selectable_label(shown == name, name).clicked() {
+                        *choice = Some(FoundOrName::Name(name.to_string()));
+                    }
+                }
+            }
             ui.label(RichText::new(tr("color_mgmt.other_profiles")).color(Tokens::ACCENT));
             if ui
                 .iselectable(false, "color_mgmt.load_profiles")
@@ -281,7 +296,9 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut ColorManagementState, close
         st.load(app);
     }
     let mut ok = false;
+    let mut try_now = false;
     let mut help = false;
+    let apply_button = app.settings.color_mgmt_apply_button;
     let mut load: Option<Space> = None;
     let body = egui::vec2(660.0, 500.0);
     let size = egui::vec2(body.x + 30.0, body.y + 110.0);
@@ -329,6 +346,17 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut ColorManagementState, close
                         .rich_tip(crate::ui::tips::keyed("dialog.help_button"))
                         .clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if apply_button
+                            && ui
+                                .add_sized([100.0, 27.0], crate::ui::btn_icons::Ib::new("docker.apply"))
+                                .rich_tip(crate::ui::tips::pair(
+                                    "docker.apply",
+                                    "color_mgmt.apply_tip",
+                                ))
+                                .clicked()
+                        {
+                            try_now = true;
+                        }
                         if ui
                             .add_sized([100.0, 27.0], egui::Button::new(tr("dialog.cancel")))
                             .rich_tip(crate::ui::tips::keyed("dialog.cancel"))
@@ -352,6 +380,12 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut ColorManagementState, close
     );
     if closed {
         *close = true;
+    }
+    if try_now {
+        apply_for_now(app, st);
+    }
+    if *close && !ok {
+        undo_applied(app, st);
     }
     if help {
         app.open_dialog_help();
@@ -475,6 +509,13 @@ fn default_tab(ui: &mut Ui, st: &mut ColorManagementState, load: &mut Option<Spa
                         d.preset = p.key.to_string();
                         set_names(d, p.rgb, p.cmyk, p.gray, &found);
                     }
+                }
+                if ui
+                    .selectable_label(d.preset == CM_OFF, tr(CM_OFF))
+                    .rich_tip(crate::ui::tips::pair(CM_OFF, "color_mgmt.preset_cm_off_tip"))
+                    .clicked()
+                {
+                    simulate_cm_off(d);
                 }
                 for name in &custom {
                     if ui
@@ -629,6 +670,8 @@ fn default_tab(ui: &mut Ui, st: &mut ColorManagementState, load: &mut Option<Spa
                     .rich_tip(crate::ui::tips::keyed("color_mgmt.preserve_black"));
                 ui.checkbox(&mut d.map_gray_to_black, tr("color_mgmt.map_gray"))
                     .rich_tip(crate::ui::tips::keyed("color_mgmt.map_gray"));
+                ui.checkbox(&mut d.apply_gray_profile, tr("color_mgmt.apply_gray_profile"))
+                    .rich_tip(crate::ui::tips::keyed("color_mgmt.apply_gray_profile"));
                 ui.checkbox(&mut d.black_point_compensation, tr("dialog.black_point"))
                     .rich_tip(crate::ui::tips::pair(
                         "dialog.black_point",
@@ -692,6 +735,32 @@ fn default_tab(ui: &mut Ui, st: &mut ColorManagementState, load: &mut Option<Spa
     // alone, so a choice of Lab or RGB values changed nothing.
 }
 
+/// The preset "Simulate color management off" (#5333).
+const CM_OFF: &str = "color_mgmt.preset_cm_off";
+
+/// "Simulate color management off" (#5333): colours keep the numbers
+/// they were given. The built-in formulas replace the ICC engine, opened
+/// and imported drawings keep their values (their profiles assigned, never
+/// converted), no mismatch or missing-profile question comes up and greys
+/// show at their own value. The profiles stay as they were, so a later
+/// preset brings colour management back; the choice is kept in the
+/// settings like any preset.
+pub(crate) fn simulate_cm_off(d: &mut ColorPrefs) {
+    d.preset = CM_OFF.to_string();
+    d.builtin_engine = true;
+    d.open_rgb = 1;
+    d.open_cmyk = 1;
+    d.open_gray = 1;
+    d.import_rgb = 1;
+    d.import_cmyk = 1;
+    d.import_gray = 1;
+    d.warn_open_mismatch = false;
+    d.warn_open_missing = false;
+    d.warn_import_mismatch = false;
+    d.warn_import_missing = false;
+    d.apply_gray_profile = false;
+}
+
 fn preset_label(key: &str) -> String {
     if key.starts_with("color_mgmt.") {
         tr(key)
@@ -725,6 +794,40 @@ fn load_profile_file(app: &mut App, space: Space) {
         Space::Cmyk => app.load_icc_profile(true),
         Space::Gray => app.load_gray_profile(),
     }
+}
+
+/// Apply (#5453): what OK does, the window staying open; the first time,
+/// the settings and the undo depth before it are kept for Cancel.
+fn apply_for_now(app: &mut App, st: &mut ColorManagementState) {
+    if st.applied.is_none() {
+        let depth = app.engine.history_labels().0.len();
+        st.applied = Some((app.settings.color.clone(), depth));
+    }
+    apply(app, st);
+    // The document's profiles as they are now are what the next Apply
+    // starts from: a profile already assigned is not assigned again.
+    let (convert, defaults, tab) = (st.convert, st.defaults.clone(), st.tab);
+    st.load(app);
+    st.loaded = true;
+    st.convert = convert;
+    st.defaults = defaults;
+    st.tab = tab;
+}
+
+/// Cancel after Apply (#5453): the colour settings and the drawing go
+/// back to how they were before the first Apply.
+fn undo_applied(app: &mut App, st: &mut ColorManagementState) {
+    let Some((prefs, depth)) = st.applied.take() else {
+        return;
+    };
+    while app.engine.history_labels().0.len() > depth {
+        if app.engine.undo().is_err() {
+            break;
+        }
+    }
+    app.settings.color = prefs;
+    app.save_settings();
+    app.apply_color_settings();
 }
 
 /// OK: the defaults become the settings, then the drawing takes its
@@ -761,6 +864,31 @@ fn apply(app: &mut App, st: &ColorManagementState) {
 mod tests {
     use super::*;
     use crate::ui::dialogs::Dialog;
+
+    #[test]
+    fn the_grayscale_profiles_dot_gain_applies_when_asked() {
+        let mut app = App::headless();
+        let mut md = app.doc().metadata.clone();
+        md.gray_profile = "Dot Gain 25%".into();
+        app.run(tracedraw_core::Command::SetMetadata { metadata: md });
+        // Off by default: greys keep their value.
+        assert!(!ColorPrefs::default().apply_gray_profile);
+        assert_eq!(app.gray_dot_gain(), 0.0);
+        app.settings.color.apply_gray_profile = true;
+        assert_eq!(app.gray_dot_gain(), 25.0);
+        // A drawing naming no profile takes the default one.
+        let mut md = app.doc().metadata.clone();
+        md.gray_profile.clear();
+        app.run(tracedraw_core::Command::SetMetadata { metadata: md });
+        app.settings.color.gray_profile = "Dot Gain 10%".into();
+        assert_eq!(app.gray_dot_gain(), 10.0);
+        app.settings.color.gray_profile = "Gray Gamma 2.2".into();
+        assert_eq!(app.gray_dot_gain(), 0.0);
+        // The built-in list offers the press's dot gains.
+        for g in ["Dot Gain 10%", "Dot Gain 15%", "Dot Gain 20%", "Dot Gain 25%", "Dot Gain 30%"] {
+            assert!(crate::new_document::GRAY_PROFILES.contains(&g), "{g}");
+        }
+    }
 
     fn frame(ctx: &Context, app: &mut App, enter: bool) {
         let mut input = egui::RawInput {
@@ -816,6 +944,36 @@ mod tests {
         }
     }
 
+    /// #5453: Apply shows the choices on the drawing with the window
+    /// open; Cancel then puts the drawing and the settings back.
+    #[test]
+    fn apply_tries_the_choices_and_cancel_puts_them_back() {
+        let mut app = App::headless();
+        app.settings.color_mgmt_apply_button = true;
+        let before = app.doc().metadata.clone();
+        let colour_before = app.settings.color.clone();
+        let mut st = ColorManagementState::default();
+        st.load(&app);
+        st.doc_primary_rgb = !st.doc_primary_rgb;
+        st.doc_intent = "Perceptual".into();
+        st.defaults.preserve_pure_black = !st.defaults.preserve_pure_black;
+        apply_for_now(&mut app, &mut st);
+        assert_ne!(app.doc().metadata.primary_color_mode, before.primary_color_mode);
+        assert_eq!(app.doc().metadata.rendering_intent, "Perceptual");
+        assert!(st.applied.is_some());
+        // A second Apply keeps the first's starting point.
+        apply_for_now(&mut app, &mut st);
+        undo_applied(&mut app, &mut st);
+        assert_eq!(app.doc().metadata.primary_color_mode, before.primary_color_mode);
+        assert_eq!(app.doc().metadata.rendering_intent, before.rendering_intent);
+        assert_eq!(app.settings.color, colour_before);
+        // The window draws with its Apply button.
+        app.dialog = Dialog::ColorManagement(Box::new(ColorManagementState::default()));
+        let ctx = crate::theme::ui_context();
+        frame(&ctx, &mut app, false);
+        assert!(matches!(app.dialog, Dialog::ColorManagement(_)));
+    }
+
     /// The Default tab shows no choice that changes nothing: drawings
     /// carry a CMYK profile alone, so the open and import policies have a
     /// CMYK row only, and spot inks are defined by CMYK values alone, so
@@ -854,6 +1012,21 @@ mod tests {
         assert_eq!(count(&tr("color_mgmt.grayscale")), 0, "{texts:?}");
         assert_eq!(count("CMYK:"), 2, "open and import: {texts:?}");
         assert_eq!(count(&tr("color_mgmt.spot_definition")), 0);
+    }
+
+    #[test]
+    fn simulate_color_management_off_keeps_every_value() {
+        let mut d = ColorPrefs::default();
+        let rgb = d.rgb_profile.clone();
+        simulate_cm_off(&mut d);
+        assert_eq!(d.preset, CM_OFF);
+        assert!(d.builtin_engine, "no ICC conversion on screen");
+        assert_eq!((d.open_rgb, d.open_cmyk, d.open_gray), (1, 1, 1));
+        assert_eq!((d.import_rgb, d.import_cmyk, d.import_gray), (1, 1, 1));
+        assert!(!d.warn_open_mismatch && !d.warn_import_mismatch);
+        assert!(!d.apply_gray_profile);
+        assert_eq!(d.rgb_profile, rgb, "the profiles stay");
+        assert_eq!(preset_label(CM_OFF), tr(CM_OFF));
     }
 
     #[test]

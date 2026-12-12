@@ -119,7 +119,8 @@ impl App {
         let s = self.doc().shape_on_page(group)?;
         let (fills, edges) = live_paint(&s)?;
         let &(x, y, _) = fills.get(index)?;
-        let area = tracedraw_core::live_paint::region_at_with(&s, Point::new(x, y), edges)?;
+        let walls = self.symbols_drawn(&s);
+        let area = tracedraw_core::live_paint::fill_region_with(&walls, Point::new(x, y), edges)?;
         Some(s.transform * area)
     }
 }

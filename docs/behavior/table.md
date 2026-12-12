@@ -35,6 +35,10 @@ The reach of its lines and edge pointers is 4 screen points.
 
 - Click in a cell: it becomes the active cell (the caret goes to the
   character under the pointer) and the only selected cell.
+- Drag inside a cell (Table tool, or Text tool): the caret goes where
+  the drag starts and the drag selects the cell's characters up to the
+  pointer; once the pointer leaves the cell it selects cells as below
+  (#5484).
 - Drag across cells: the block from the cell where the drag began to
   the cell under the pointer; past the table's edge the edge cells are
   taken. A block always grows to take in whole merged cells.
@@ -170,6 +174,10 @@ With cells selected (the active cell counts), the property bar shows:
   table is the selection. A right click on a palette colour gives every
   border of those cells that colour, keeping the width and style the
   bar shows (No Color takes them away; "Cell Borders" undo step) (#2707).
+  With characters selected in the cell being edited (a drag in it, or
+  Shift+arrows), a palette colour goes to those characters instead: a
+  click their fill ("Character Fill"), a right click their outline
+  ("Character Outline"), each its own undo step (#5484).
 - Border: which borders of the selected cells to set (All, Outside,
   Inside, Top, Bottom, Left, Right, Inner horizontal, Inner vertical),
   then the width (0 = no border), colour and style. Outside, Top,
@@ -295,7 +303,14 @@ With the Table tool, or the Text tool, a click in a cell makes it active
 and puts the caret at the character under the pointer; the Text tool
 makes no new text over the table, and a click off the table lets the
 cell go (#2438,
-`pick_drag_tests::the_text_tool_types_into_the_table_cell_clicked`). Typing, Backspace, Delete, Home, End,
+`pick_drag_tests::the_text_tool_types_into_the_table_cell_clicked`). A
+cell picked with the Shape tool (which a double click on a table with the
+Pick tool chooses) shows the caret and takes what is typed as well (#5697,
+`small_requests_tests::a_cell_picked_with_the_shape_tool_takes_what_is_typed`). The
+bar's text fields (font, size, bold, italic, underline, alignment) show
+those of the cell's text at the caret, read again when the caret, the
+cell or the drawing changes; an empty cell leaves them (#5744,
+`table_tool::tests::the_text_fields_show_the_text_at_the_caret_of_a_cell`). Typing, Backspace, Delete, Home, End,
 Ctrl+Home/End, Ctrl+A and Ctrl+B/I/U work as in text editing (formatting
 applies to the selected characters, or to the whole cell without a
 selection); Enter adds a line, Tab and Shift+Tab move to the next and

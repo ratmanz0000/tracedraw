@@ -29,6 +29,7 @@ pub mod fit;
 pub mod geometry;
 pub mod icc;
 pub mod id;
+pub mod file_preview;
 pub mod jpeg_source;
 pub mod join;
 pub mod linked_text;
@@ -43,6 +44,7 @@ pub mod parallel;
 pub mod patch;
 pub mod path_pattern;
 pub mod picture_inks;
+pub mod png_repair;
 mod press;
 pub mod procedural;
 pub mod rough;
@@ -70,13 +72,13 @@ pub use document::{
     spans_apply, spans_char_count, spans_delete, spans_insert, spans_text, split_spans_at,
     Baseline, BitmapEffect, BitmapFxStack, BulletStyle, ColorStyle, CornerKind, Corners,
     DefaultKind, DefaultProperties, Document, DocumentFont, DocumentProfile, EllipseArc,
-    FollowBlack, FontVariation, Layer, LeadingUnit, LineStyle, MasterScope, Metadata, Numbering,
+    FollowBlack, FontVariation, Layer, LeadingUnit, LineStyle, UnderlineAdjust, MasterScope, Metadata, Numbering,
     ObjectDefaults, ObjectStyle, Page, ParagraphStyle, PathTextOrientation, PathTextVertical,
     EmbeddedFile, QrCode, QrEc, QrEyeStyle, QrFrame, QrKind, QrLogo, QrModuleStyle, QrSymbol, Shadow, Shape, ShapeKind, StyleParts, StyleText, Symbol, TabKind, TabStop, Table,
-    TableCell, TextAlign, TextDirection, Kashida, TextOnPath, CurvePreset, TextPosition, TextSpan, TimeTracker,
+    TableCell, TextAlign, TextDirection, Kashida, Digits, TextOnPath, CurvePreset, TextPosition, TextSpan, TimeTracker,
     TrackedTask, VerticalAlign, VerticalColumns, DEFAULT_TAB_STEP,
 };
-pub use document::{BulletPart, CommonShapeParams, MasterPage, MAX_LIST_LEVEL};
+pub use document::{BulletPart, CommonShapeParams, LiveArea, MasterPage, MAX_LIST_LEVEL};
 pub use engine::Engine;
 pub use geometry::{Affine, BezPath, Point, Rect, Size, Vec2};
 pub use icc::{Intent as RenderingIntent, Profile as IccProfile, Transform as IccTransform};
@@ -93,6 +95,15 @@ pub use table::{
     BorderSet, CellBorders, CellMargins, CellSide, EdgeBorder, RoundCorners, TableHit, TableRounding,
 };
 pub use text_flow::{TextWrap, WrapMode, WrapSide};
+
+/// Forget every picture and outline the core keeps between frames (when
+/// the last drawing closes, so the memory goes back, #5513).
+pub fn forget_kept() {
+    alpha_outline::forget_kept();
+    bitmap_warp::forget_kept();
+    live::forget_kept_cast();
+    shaping::forget_kept_bands();
+}
 
 /// Convenience result type for the core crate.
 pub type Result<T> = std::result::Result<T, Error>;

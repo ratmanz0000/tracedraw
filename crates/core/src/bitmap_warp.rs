@@ -175,6 +175,13 @@ type BentKey = (usize, usize, [u64; 4], [u64; 6], u64);
 static BENT: std::sync::Mutex<Vec<(BentKey, SharedBytes, Option<Picture>)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Forget every kept turned and bent picture, and the source pictures
+/// they keep alive (when the last drawing closes, #5513).
+pub fn forget_kept() {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    BENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// The picture `pic` (in a space `m` maps its local space to) bent by
 /// `map`, a warp of that space such as an envelope (#3608): a new picture
 /// in that space covering where the warp takes it, transparent outside.

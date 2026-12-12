@@ -55,6 +55,16 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
+/// Forget the kept drag pixels and the prepared drag scene (when the last
+/// drawing closes, #5513).
+pub(crate) fn clear() {
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     // How many band pictures this thread started from kept pixels.

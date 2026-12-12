@@ -274,13 +274,234 @@ impl HostInner {
                             })
                         })
                         .collect(),
+                    // A clip frame's children are its contents (D#5190),
+                    // with their boxes where they show on the page.
+                    ShapeKind::ClipFrame { contents, .. } => contents
+                        .iter()
+                        .map(|c| {
+                            let b = self
+                                .doc
+                                .shape_on_page(c.id)
+                                .map(|p| p.bounds())
+                                .unwrap_or_else(|| c.bounds());
+                            json!({
+                                "id": c.id.raw(),
+                                "name": c.name.clone().unwrap_or_default(),
+                                "type": crate::ui::dockers::kind_id(&c.kind),
+                                "is_text": is_text(c),
+                                "bbox": [b.x0, b.y0, b.width(), b.height()],
+                            })
+                        })
+                        .collect(),
                     _ => Vec::new(),
                 };
                 json!({ "children": children })
             }
+            "frame_info" => self.frame_info(ShapeId(id_arg(a, "id")?))?,
+            "place_inside_frame" => {
+                let frame = ShapeId(id_arg(a, "frame")?);
+                let ids: Vec<ShapeId> = a
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .map(|l| l.iter().filter_map(|v| v.as_u64()).map(ShapeId).collect())
+                    .unwrap_or_default();
+                let centered = a.get("centered").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.place_inside_frame(&ids, frame, centered)?;
+                json!({ "id": frame.raw() })
+            }
+            "extract_from_frame" => {
+                let ids = self.extract_from_frame(ShapeId(id_arg(a, "id")?))?;
+                json!({ "ids": ids.iter().map(|i| i.raw()).collect::<Vec<_>>() })
+            }
+            "fit_to_frame" => {
+                let id = ShapeId(id_arg(a, "id")?);
+                let mode = match a.get("mode").and_then(|v| v.as_str()).unwrap_or("proportional") {
+                    "center" | "centre" => crate::ui::clip_bar::FitContents::Center,
+                    "proportional" | "fit" => crate::ui::clip_bar::FitContents::FitProportionally,
+                    "fill" | "cover" => crate::ui::clip_bar::FitContents::FillProportionally,
+                    "stretch" => crate::ui::clip_bar::FitContents::Stretch,
+                    other => {
+                        return Err(format!(
+                            "unknown fit mode {other}: use proportional, fill, stretch or center"
+                        ))
+                    }
+                };
+                self.fit_to_frame(id, mode)?;
+                json!({})
+            }
+            "create_clip_frame" => {
+                let layer = self.layer_for(a)?;
+                let (x, y) = (num(a, "x", 0.0), num(a, "y", 0.0));
+                let (w, h) = (num(a, "w", 0.0), num(a, "h", 0.0));
+                if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+                    return Err("a clip frame needs a width and a height above 0".into());
+                }
+                let id = self.new_id();
+                let mut shape = Shape::new(
+                    id,
+                    ShapeKind::Rect {
+                        rect: Rect::new(x, y, x + w, y + h),
+                        radius: 0.0,
+                        corners: None,
+                    },
+                );
+                shape.stroke = Some(tracedraw_core::Stroke::default());
+                self.run(Command::AddShape { layer, shape })?;
+                self.run(Command::PlaceInside {
+                    contents: Vec::new(),
+                    frame: id,
+                })?;
+                self.selection = vec![id];
+                json!({ "id": id.raw() })
+            }
             "symbolize_groups" => self.symbolize_groups(ShapeId(id_arg(a, "id")?), a)?,
             _ => return Ok(None),
         }))
+    }
+
+    /// The clip frame that holds `id` among its contents, if any.
+    fn frame_of(&self, id: ShapeId) -> Option<ShapeId> {
+        let parent = *self.doc.ancestors(id).last()?;
+        match &self.doc.find_shape(parent)?.kind {
+            ShapeKind::ClipFrame { contents, .. } if contents.iter().any(|c| c.id == id) => {
+                Some(parent)
+            }
+            _ => None,
+        }
+    }
+
+    /// The ids of a clip frame's contents; empty for another object.
+    fn frame_contents(&self, id: ShapeId) -> Vec<ShapeId> {
+        match self.doc.find_shape(id).map(|s| &s.kind) {
+            Some(ShapeKind::ClipFrame { contents, .. }) => contents.iter().map(|c| c.id).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a script reads about clip frames (D#5190): whether the object
+    /// is one, what it holds, and the frame it sits in.
+    fn frame_info(&self, id: ShapeId) -> Result<Value, String> {
+        let s = self.shape(id.raw())?;
+        let is_frame = matches!(s.kind, ShapeKind::ClipFrame { .. });
+        Ok(json!({
+            "is_frame": is_frame,
+            "contents": self.frame_contents(id).iter().map(|i| i.raw()).collect::<Vec<_>>(),
+            "parent": self.frame_of(id).map(|p| p.raw()),
+        }))
+    }
+
+    /// The objects go into `frame` (which becomes a clip frame, or takes
+    /// more contents when it is one); with `centered` their middle is
+    /// moved onto the frame's first. One undo step with the rest of the
+    /// script.
+    fn place_inside_frame(
+        &mut self,
+        ids: &[ShapeId],
+        frame: ShapeId,
+        centered: bool,
+    ) -> Result<(), String> {
+        self.shape(frame.raw())?;
+        for id in ids {
+            self.shape(id.raw())?;
+            if *id == frame {
+                return Err("an object cannot go inside itself".into());
+            }
+            if self.frame_of(*id).is_some() {
+                return Err(format!(
+                    "{} is inside a clip frame already: take it out with ExtractFromFrame first",
+                    id.raw()
+                ));
+            }
+            if self.doc.shape(*id).is_err() {
+                return Err(format!(
+                    "{} is inside a group: only objects on a layer go into a frame",
+                    id.raw()
+                ));
+            }
+        }
+        if centered && !ids.is_empty() {
+            let b = ids
+                .iter()
+                .filter_map(|i| self.doc.shape_on_page(*i).map(|s| s.bounds()))
+                .reduce(|a, b| a.union(b));
+            let f = self.doc.shape_on_page(frame).map(|s| s.bounds());
+            if let (Some(b), Some(f)) = (b, f) {
+                let (dx, dy) = (f.center().x - b.center().x, f.center().y - b.center().y);
+                if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+                    self.run(Command::TransformShapes {
+                        shapes: ids.to_vec(),
+                        transform: Affine::translate((dx, dy)),
+                    })?;
+                }
+            }
+        }
+        self.run(Command::PlaceInside {
+            contents: ids.to_vec(),
+            frame,
+        })?;
+        self.drop_missing_selection();
+        Ok(())
+    }
+
+    /// Out of a clip frame onto the page, where it shows: a clip frame
+    /// gives up all its contents (and becomes the plain object it was
+    /// made from); an object inside one comes out alone and the frame
+    /// keeps the rest (empty, it stays a frame). Returns the objects
+    /// that came out.
+    fn extract_from_frame(&mut self, id: ShapeId) -> Result<Vec<ShapeId>, String> {
+        let s = self.shape(id.raw())?;
+        if matches!(s.kind, ShapeKind::ClipFrame { .. }) {
+            let out = self.frame_contents(id);
+            self.run(Command::ExtractContents { clip: id })?;
+            return Ok(out);
+        }
+        let clip = self
+            .frame_of(id)
+            .ok_or_else(|| format!("{} is not inside a clip frame", id.raw()))?;
+        let rest: Vec<ShapeId> = self
+            .frame_contents(clip)
+            .into_iter()
+            .filter(|c| *c != id)
+            .collect();
+        self.run(Command::ExtractContents { clip })?;
+        self.run(Command::PlaceInside {
+            contents: rest,
+            frame: clip,
+        })?;
+        Ok(vec![id])
+    }
+
+    /// Fit Contents from a script: a clip frame's contents, or one object
+    /// inside a frame, moved and scaled to the frame's box as `mode` says.
+    fn fit_to_frame(
+        &mut self,
+        id: ShapeId,
+        mode: crate::ui::clip_bar::FitContents,
+    ) -> Result<(), String> {
+        let s = self.shape(id.raw())?;
+        let (clip, shapes) = if matches!(s.kind, ShapeKind::ClipFrame { .. }) {
+            (id, self.frame_contents(id))
+        } else {
+            let clip = self.frame_of(id).ok_or_else(|| {
+                format!("{} is neither a clip frame nor inside one", id.raw())
+            })?;
+            (clip, vec![id])
+        };
+        let Some(frame) = self.doc.shape_on_page(clip).map(|c| c.bounds()) else {
+            return Ok(());
+        };
+        let Some(inner) = shapes
+            .iter()
+            .filter_map(|i| self.doc.shape_on_page(*i).map(|s| s.bounds()))
+            .reduce(|a, b| a.union(b))
+        else {
+            return Ok(());
+        };
+        let t = crate::ops2::fit_contents_transform(inner, frame, mode);
+        if t != Affine::IDENTITY {
+            self.run(Command::TransformShapes { shapes, transform: t })?;
+        }
+        Ok(())
     }
 
     fn dimension_info(&self, id: ShapeId) -> Result<Value, String> {

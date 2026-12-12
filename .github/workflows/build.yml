@@ -149,6 +149,7 @@ jobs:
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgtk-3-dev libfuse2 zsync
           cargo install cargo-deb
+          cargo install cargo-generate-rpm
 
       # The spell checker of Windows (apps/tracedraw/src/spell_windows.rs,
       # #1405) on a real Windows: its tests alone, in a crate of their own
@@ -331,6 +332,17 @@ jobs:
         run: |
           mkdir -p dist
           arch=$([[ "${{ matrix.target }}" == aarch64* ]] && echo arm64 || echo x86_64)
+          # The thumbnailer as a static library for the Quick Look
+          # extension (#5501), and the system libraries it links with.
+          rel="target/${{ matrix.target }}/release"
+          if cargo rustc --release --target ${{ matrix.target }} -p tracedraw-thumbnailer --lib \
+              --crate-type staticlib -- --print native-static-libs 2> "$RUNNER_TEMP/ql.txt"; then
+            sed -n 's/.*native-static-libs: //p' "$RUNNER_TEMP/ql.txt" | tail -1 > "$rel/tracedraw_ql_libs.txt"
+            ls -l "$rel/libtracedraw_thumbnailer.a"; cat "$rel/tracedraw_ql_libs.txt"
+          else
+            tail -20 "$RUNNER_TEMP/ql.txt"
+            echo "::error::the thumbnailer static library did not build (#5501)"
+          fi
           packaging/macos/build-dmg.sh "${{ steps.ver.outputs.version }}" "target/${{ matrix.target }}/release" "$arch"
           rm -rf dist/TraceDraw.app
 
@@ -339,6 +351,11 @@ jobs:
         run: |
           mkdir -p dist
           cargo deb -p tracedraw --target ${{ matrix.target }} --no-build --deb-version "${{ steps.ver.outputs.version }}" -o dist/
+          # The .rpm (#5300): rpm versions take no "-", so a build of main
+          # is 0.60.0~dev.abc1234, older than the 0.60.0 release.
+          rpmver="${{ steps.ver.outputs.version }}"; rpmver="${rpmver//-/\~}"
+          cargo generate-rpm -p apps/tracedraw --target ${{ matrix.target }} -o dist/ \
+            --set-metadata "version = \"$rpmver\""
           arch=$([[ "${{ matrix.target }}" == aarch64* ]] && echo arm64 || echo x86_64)
           packaging/linux/build-appimage.sh "${{ steps.ver.outputs.version }}" "target/${{ matrix.target }}/release" "$arch"
           rm -f dist/linuxdeploy.AppImage

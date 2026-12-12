@@ -254,43 +254,68 @@ pub fn starting_printer(remembered: Option<&str>, printers: &[Printer]) -> Optio
 /// driver or desktop (see [`DesktopTool`]) when one is installed, else
 /// the printer's page of the CUPS web interface in the browser.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn properties_command(printer: &str) -> (String, Vec<String>) {
-    let driver = std::fs::read(format!("/etc/cups/ppd/{printer}.ppd")).unwrap_or_default();
+    let mut driver = std::fs::read(format!("/etc/cups/ppd/{printer}.ppd")).unwrap_or_default();
+    // The PPD files are readable by the print system only on many
+    // distributions (root:lp, 0640), so the driver was never seen and a
+    // TurboPrint printer still opened the CUPS page (#4969): CUPS also
+    // tells the printer's make and model and its device to anyone.
+    if !cfg!(any(target_os = "windows", target_os = "macos")) {
+        if let Ok(out) = std::process::Command::new("lpoptions")
+            .args(["-p", printer])
+            .env("LC_ALL", "C")
+            .output()
+        {
+            driver.push(b'\n');
+            driver.extend_from_slice(&out.stdout);
+        }
+    }
     properties_command_with(printer, &driver, &on_path)
 }
 
 /// The desktop's printer settings tool, which opens one printer's
 /// properties with the options of its driver.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const SETTINGS_TOOL: &str = "system-config-printer";
 
 /// A settings window for printers on Linux, tried in this order: the
 /// printer driver's own (TurboPrint printers, #4969), the printer
 /// settings tool, the KDE one and the GNOME one. The browser with the
 /// CUPS page is the last resort: the user wanted the driver's window.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 struct DesktopTool {
     program: &'static str,
-    /// The words the printer's PPD file holds when the tool is the
-    /// driver's own; empty for a tool for every printer.
-    driver: &'static [u8],
+    /// Words one of which the printer's PPD file or its CUPS attributes
+    /// hold when the tool is the driver's own (its name, its backend's
+    /// device address); empty for a tool for every printer.
+    driver: &'static [&'static [u8]],
     /// Whether the printer's name follows the arguments.
     names_printer: bool,
     args: &'static [&'static str],
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const DESKTOP_TOOLS: [DesktopTool; 4] = [
-    DesktopTool { program: "turboprint", driver: b"TurboPrint", names_printer: false, args: &[] },
+    DesktopTool {
+        program: "turboprint",
+        driver: &[b"TurboPrint", b"turboprint", b"tpu:/"],
+        names_printer: false,
+        args: &[],
+    },
     DesktopTool {
         program: SETTINGS_TOOL,
-        driver: b"",
+        driver: &[],
         names_printer: true,
         args: &["--configure-printer"],
     },
-    DesktopTool { program: "configure-printer", driver: b"", names_printer: true, args: &[] },
-    DesktopTool { program: "gnome-control-center", driver: b"", names_printer: false, args: &["printers"] },
+    DesktopTool { program: "configure-printer", driver: &[], names_printer: true, args: &[] },
+    DesktopTool { program: "gnome-control-center", driver: &[], names_printer: false, args: &["printers"] },
 ];
 
 /// Whether `program` is on the PATH (never looked for on Windows or
 /// macOS).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn on_path(program: &str) -> bool {
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         return false;
@@ -302,6 +327,7 @@ fn on_path(program: &str) -> bool {
 
 /// [`properties_command`], given the printer's PPD file `driver` (empty
 /// when none) and told which programs are installed.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn properties_command_with(
     printer: &str,
     driver: &[u8],
@@ -325,7 +351,10 @@ fn properties_command_with(
         );
     }
     let for_printer = |t: &DesktopTool| {
-        t.driver.is_empty() || driver.windows(t.driver.len()).any(|w| w == t.driver)
+        t.driver.is_empty()
+            || t.driver
+                .iter()
+                .any(|word| driver.windows(word.len()).any(|w| w == *word))
     };
     if let Some(t) = DESKTOP_TOOLS
         .iter()
@@ -351,15 +380,36 @@ fn properties_command_with(
 /// Open `printer`'s settings ([`properties_command`]); Err says why not.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_properties(printer: &str) -> Result<(), String> {
+    // On Windows the driver's settings for this drawing's prints, over
+    // TraceDraw's window: the printer's preferences (`properties_command`)
+    // are the defaults of every program, and a change made there for one
+    // print stayed for good (#5892).
+    // The driver's window waits for its answer: on a thread of its own,
+    // as the file dialogs, so the drawing's window keeps painting.
+    #[cfg(target_os = "windows")]
+    {
+        let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let printer = printer.to_string();
+        std::thread::Builder::new()
+            .name("printer-settings".into())
+            .spawn(move || {
+                if let Err(e) = crate::win_print::edit_job_settings(&printer, owner) {
+                    log::warn!("printer settings of {printer}: {e}");
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    open_settings_tool(printer)
+}
+
+/// Start the printer's settings program ([`properties_command`]).
+#[cfg(not(any(target_arch = "wasm32", target_os = "windows")))]
+fn open_settings_tool(printer: &str) -> Result<(), String> {
     let (program, args) = properties_command(printer);
     let mut c = std::process::Command::new(&program);
     c.args(&args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
     // The desktop's settings tool that fails or gives up at once (a
     // printer it does not know by that name, a tool that cannot start on
@@ -792,6 +842,31 @@ pub fn print_sheets_windows(
     title: &str,
     progress: &PrintProgress,
 ) -> Result<String, String> {
+    // Straight through the spooler first (#5469); the script only when
+    // that could not reach the printer.
+    match crate::win_print::print_sheets(printer, sheets, dpi, copies, collate, title, progress) {
+        Ok(said) => {
+            for (_, _, tiles) in sheets {
+                for t in tiles {
+                    let _ = std::fs::remove_file(&t.path);
+                }
+            }
+            log::info!("print on {printer}: {said}");
+            return Ok(String::new());
+        }
+        Err(crate::win_print::PrintError::Failed(e)) => {
+            for (_, _, tiles) in sheets {
+                for t in tiles {
+                    let _ = std::fs::remove_file(&t.path);
+                }
+            }
+            log::warn!("print on {printer} failed: {e}");
+            return Err(e);
+        }
+        Err(crate::win_print::PrintError::NotSent(e)) => {
+            log::warn!("print on {printer} through the spooler did not start ({e}); trying the script");
+        }
+    }
     let script = dir.join("print.ps1");
     // With its byte order mark PowerShell reads the script as UTF-8, so
     // printer and file names in any script survive.
@@ -918,6 +993,23 @@ Write-Output ([TraceDrawRaw]::Send($p, {file}, {title}))
 /// was sent), Err with what went wrong.
 #[cfg(target_os = "windows")]
 pub fn print_postscript_windows(printer: &str, ps: &[u8], title: &str) -> Result<bool, String> {
+    // Straight through the spooler first (#5469); the script only when
+    // that could not reach the printer.
+    match crate::win_print::send_postscript(printer, ps, title) {
+        Ok(sent) => {
+            if !sent {
+                log::info!("{printer} is not a PostScript printer; sending pictures");
+            }
+            return Ok(sent);
+        }
+        Err(crate::win_print::PrintError::Failed(e)) => {
+            log::warn!("PostScript print on {printer} failed: {e}");
+            return Err(e);
+        }
+        Err(crate::win_print::PrintError::NotSent(e)) => {
+            log::warn!("PostScript print on {printer} through the spooler did not start ({e}); trying the script");
+        }
+    }
     let dir = std::env::temp_dir().join("tracedraw-print");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("print.ps");
@@ -1803,6 +1895,14 @@ mod tests {
             let all = |_: &str| true;
             let ppd = b"*PPD-Adobe: \"4.3\"\n*Manufacturer: \"TurboPrint\"\n";
             assert_eq!(properties_command_with("Epson", ppd, &all).0, "turboprint");
+            // The PPD file unreadable: what `lpoptions -p` tells of the
+            // printer (its model, its TurboPrint device) is enough.
+            let cups = b"\ndevice-uri=tpu://Epson/USB printer-make-and-model='Epson XP-950 TurboPrint' printer-type=8564756";
+            assert_eq!(properties_command_with("Epson", cups, &all).0, "turboprint");
+            let uri_only = b"\ndevice-uri=tpu://Epson/USB printer-make-and-model='Epson XP-950'";
+            assert_eq!(properties_command_with("Epson", uri_only, &all).0, "turboprint");
+            let other = b"\ndevice-uri=usb://HP/LaserJet printer-make-and-model='HP LaserJet'";
+            assert_eq!(properties_command_with("HP", other, &all).0, "system-config-printer");
             assert_eq!(properties_command_with("Epson", b"", &all).0, "system-config-printer");
             assert_eq!(
                 properties_command_with("Epson", b"", &|p| p == "configure-printer"),

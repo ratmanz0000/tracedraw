@@ -242,6 +242,7 @@ pub(crate) fn paint_parked(app: &mut App, ui: &Ui, i: usize, rect: Rect) {
         }
     }
     crate::canvas::draw_parked(app, &ui.painter_at(rect), rect);
+    crate::window_drop::note_parked(app, ui.ctx(), i, rect);
     app.drag = drag;
     app.selected_guides = guides;
     app.guide_rotate = rotate;

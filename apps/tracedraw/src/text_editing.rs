@@ -9,7 +9,7 @@ use tracedraw_core::document::text_outline::{merge_stretch, TextRequest};
 use tracedraw_core::geometry::{Affine, Point, Rect};
 use tracedraw_core::{
     merge_equal_spans, spans_apply, spans_char_count, spans_delete, spans_insert, spans_text,
-    split_spans_at, Color, Command, Fill, ShapeId, ShapeKind, Stroke, TextSpan,
+    split_spans_at, Color, Command, Fill, Shape, ShapeId, ShapeKind, Stroke, TextSpan,
 };
 use tracedraw_text::TextLayout;
 
@@ -49,6 +49,9 @@ pub struct NewText {
     /// The step that created it (after a join: the joined step).
     pub step: u64,
 }
+
+/// The undo step of a change autocorrect makes while typing (#5816).
+pub(crate) const AUTOCORRECT_STEP: &str = "Autocorrect";
 
 impl TextEdit {
     pub fn at_end(shape: ShapeId, len: usize) -> Self {
@@ -194,6 +197,24 @@ pub enum CaretMove {
 }
 
 impl App {
+    /// Ctrl+6 and Ctrl+4 (the keypad's right and left with Num Lock on):
+    /// the selected text, or the text being edited, at the next or the
+    /// previous size of the font size list (#5203).
+    pub fn step_text_size_list(&mut self, up: bool) {
+        use crate::ui::toolbar::TEXT_SIZES;
+        let now = self.text_size_pt;
+        let next = if up {
+            TEXT_SIZES.iter().copied().find(|v| *v > now + 1e-6)
+        } else {
+            TEXT_SIZES.iter().rev().copied().find(|v| *v < now - 1e-6)
+        };
+        let Some(size) = next else {
+            return;
+        };
+        self.text_size_pt = size;
+        self.apply_text_style();
+    }
+
     /// The spans of the text being edited.
     pub fn edit_spans(&self) -> Option<Vec<TextSpan>> {
         let te = self.text_edit.as_ref()?;
@@ -406,6 +427,7 @@ impl App {
         label: &'static str,
         merge: bool,
     ) {
+        self.text_flow_prefix = None;
         let Some(te) = self.text_edit.clone() else {
             return;
         };
@@ -441,6 +463,18 @@ impl App {
         {
             align = tracedraw_core::TextAlign::Right;
         }
+        // Options > Text > Frames grow with their text (#5339): the frame
+        // takes the height of its lines, its top edge kept.
+        let (origin, frame) = match frame {
+            Some(f)
+                if self.settings.text_frames_grow
+                    && !self.is_linked_frame(te.shape) =>
+            {
+                crate::text_frames::grown_frame(&spans, origin, f, align, &para)
+                    .map_or((origin, frame), |(o, f)| (o, Some(f)))
+            }
+            _ => (origin, frame),
+        };
         // The text keeps its own hyphenation: typing took the setting for
         // new text, turning it on or off for the text edited (#470).
         let kind = ShapeKind::Text {
@@ -478,13 +512,67 @@ impl App {
             t.step = Some(depth);
         }
         if self.is_linked_frame(te.shape) {
+            self.text_flow_prefix = Some(self.chain_chars_before(te.shape));
             self.reflow_chain(te.shape);
         }
         self.sync_text_defaults_from(te.shape);
     }
 
+    /// The characters of the frames before `id` in its chain of linked
+    /// frames.
+    fn chain_chars_before(&self, id: ShapeId) -> usize {
+        let chain = self.chain_of(id);
+        chain
+            .iter()
+            .take_while(|f| **f != id)
+            .map(|f| self.frame_chars(*f))
+            .sum()
+    }
+
+    fn frame_chars(&self, id: ShapeId) -> usize {
+        match self.doc().find_shape(id).map(|s| &s.kind) {
+            Some(ShapeKind::Text { spans, .. }) => spans_char_count(spans),
+            _ => 0,
+        }
+    }
+
+    /// The caret `caret` of the frame being edited, counted after
+    /// `prefix` characters of the frames before it, placed in the frame
+    /// of the chain that now holds that character: typing past the end of
+    /// a full frame goes on in the next one instead of piling up,
+    /// backwards, at the start of the next (#5139). Switches the edit to
+    /// that frame and returns the caret in it.
+    fn caret_through_chain(&mut self, prefix: usize, caret: usize) -> usize {
+        let Some(shape) = self.text_edit.as_ref().map(|t| t.shape) else {
+            return caret;
+        };
+        let chain = self.chain_of(shape);
+        let mut left = prefix + caret;
+        let mut at = (shape, caret);
+        for (i, f) in chain.iter().enumerate() {
+            let n = self.frame_chars(*f);
+            // A caret at a frame's end stays there, unless that frame is
+            // empty and a later one holds the characters before it.
+            if left <= n || i + 1 == chain.len() {
+                at = (*f, left.min(n));
+                break;
+            }
+            left -= n;
+        }
+        if at.0 != shape {
+            if let Some(te) = self.text_edit.as_mut() {
+                te.shape = at.0;
+                te.created = None;
+                te.goal_x = None;
+            }
+            self.selection = vec![at.0];
+        }
+        at.1
+    }
+
     /// Place the caret at a character index (a click); Shift extends.
     pub fn text_set_caret_at(&mut self, idx: usize, extend: bool) {
+        self.text_flow_prefix = None;
         self.set_caret(idx, extend);
         if let Some(te) = self.text_edit.as_mut() {
             te.goal_x = None;
@@ -521,6 +609,19 @@ impl App {
                 self.text_insert(&ch.to_string());
                 self.alt_composed = Some(ch);
             }
+        }
+        // Ctrl+V (Shift+Insert, the Paste key) that comes as a key press
+        // and not as a paste event, as on some Linux desktops (#5526):
+        // the text is read from the system clipboard, else the
+        // characters copied here. It was lost while the page pasted.
+        let key_paste = !altgr_held
+            && !events.iter().any(|e| matches!(e, Event::Paste(_)))
+            && events.iter().any(|e| {
+                matches!(e, Event::Key { key, pressed: true, modifiers, .. }
+                    if crate::interaction::is_paste_key(*key, *modifiers))
+            });
+        if key_paste {
+            self.text_paste(None);
         }
         for ev in &events {
             // An input method composing text owns the keys until it
@@ -603,6 +704,8 @@ impl App {
                     match key {
                         Key::Num8 if ctrl => self.step_text_size(true),
                         Key::Num2 if ctrl => self.step_text_size(false),
+                        Key::Num6 if ctrl => self.step_text_size_list(true),
+                        Key::Num4 if ctrl => self.step_text_size_list(false),
                         Key::Period if ctrl && shift => {
                             self.step_char_spacing(true);
                         }
@@ -628,6 +731,11 @@ impl App {
                         Key::ArrowRight if ctrl => self.text_move(CaretMove::WordRight, shift),
                         Key::ArrowLeft => self.text_move(CaretMove::Left, shift),
                         Key::ArrowRight => self.text_move(CaretMove::Right, shift),
+                        // Ctrl+Up and Ctrl+Down go to the start and the
+                        // end of the text; with Shift they select up to
+                        // there (#5018, #5021).
+                        Key::ArrowUp if ctrl => self.text_move(CaretMove::TextStart, shift),
+                        Key::ArrowDown if ctrl => self.text_move(CaretMove::TextEnd, shift),
                         Key::ArrowUp => self.text_move(CaretMove::Up, shift),
                         Key::ArrowDown => self.text_move(CaretMove::Down, shift),
                         Key::Home if ctrl => self.text_move(CaretMove::TextStart, shift),
@@ -871,6 +979,12 @@ impl App {
     }
 
     fn set_caret(&mut self, caret: usize, extend: bool) {
+        // After an edit of a linked frame, the caret is where its
+        // characters flowed (#5139).
+        let caret = match self.text_flow_prefix.take() {
+            Some(prefix) if !extend => self.caret_through_chain(prefix, caret),
+            _ => caret,
+        };
         let len = spans_char_count(&self.edit_spans().unwrap_or_default());
         if let Some(te) = self.text_edit.as_mut() {
             te.typing = None;
@@ -916,6 +1030,9 @@ impl App {
             });
         }
         let mut web_link = None;
+        // What was typed before autocorrect changed it, kept so the
+        // change goes as an undo step of its own.
+        let mut typed_as = None;
         // Letters typed in a font with another script at the places of
         // Latin ones (older Tamil fonts) are that script's: capitals and
         // quotes would change them into other letters (#1358).
@@ -932,7 +1049,27 @@ impl App {
                 })
         };
         if self.settings.autocorrect.enabled && !legacy_font {
-            let typed: String = spans_text(&spans).chars().take(caret).collect();
+            // In a linked frame the text before it in the chain counts
+            // too: the first word of the second frame is not the start of
+            // a sentence (#5139).
+            let before: String = if self.is_linked_frame(te.shape) {
+                let chain = self.chain_of(te.shape);
+                chain
+                    .iter()
+                    .take_while(|f| **f != te.shape)
+                    .filter_map(|f| match self.doc().find_shape(*f).map(|s| &s.kind) {
+                        Some(ShapeKind::Text { spans, .. }) => Some(spans_text(spans)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                String::new()
+            };
+            let skip = before.chars().count();
+            let typed: String = before
+                .chars()
+                .chain(spans_text(&spans).chars().take(caret))
+                .collect();
             if self.settings.autocorrect.auto_hyperlinks {
                 web_link = crate::autocorrect::typed_web_address(&typed);
             }
@@ -940,19 +1077,33 @@ impl App {
             if let Some(fixed) =
                 crate::autocorrect::on_typed(&typed, &self.settings.autocorrect, style)
             {
-                // Replace from the first differing character.
+                // Replace from the first differing character, within this
+                // frame.
                 let common = typed
                     .chars()
                     .zip(fixed.chars())
                     .take_while(|(x, y)| x == y)
                     .count();
-                let tail: String = fixed.chars().skip(common).collect();
-                spans_delete(&mut spans, common, caret);
-                spans_insert(&mut spans, common, &tail);
-                caret = common + tail.chars().count();
+                if common >= skip {
+                    typed_as = Some((spans.clone(), caret));
+                    let tail: String = fixed.chars().skip(common).collect();
+                    let common = common - skip;
+                    spans_delete(&mut spans, common, caret);
+                    spans_insert(&mut spans, common, &tail);
+                    caret = common + tail.chars().count();
+                }
             }
         }
-        self.set_edit_spans(spans);
+        // A correction is a step of its own after the typing, so Undo
+        // takes back the correction alone and leaves what was typed (the
+        // capital went with the word's letters, #5816).
+        if let Some((typed, at)) = typed_as {
+            self.set_edit_spans(typed);
+            self.set_caret(at, false);
+            self.set_edit_spans_as(spans, AUTOCORRECT_STEP, false);
+        } else {
+            self.set_edit_spans(spans);
+        }
         self.set_caret(caret, false);
         if let Some(te) = self.text_edit.as_mut() {
             te.goal_x = None;
@@ -985,6 +1136,23 @@ impl App {
         } else if te.caret > 0 {
             (te.caret - 1, te.caret)
         } else {
+            // At the start of a linked frame: the character before is the
+            // last of the frame before (#5139).
+            if let Some(prev) = self.prev_frame(te.shape) {
+                let n = self.frame_chars(prev);
+                if let Some(t) = self.text_edit.as_mut() {
+                    t.shape = prev;
+                    t.caret = n;
+                    t.anchor = n;
+                    t.created = None;
+                    t.goal_x = None;
+                    t.typing = None;
+                }
+                self.selection = vec![prev];
+                if n > 0 {
+                    self.text_delete_backward();
+                }
+            }
             return;
         };
         spans_delete(&mut spans, a, b);
@@ -1108,6 +1276,7 @@ impl App {
                 None => return,
             },
         };
+        self.text_flow_prefix = None;
         self.set_caret(caret, extend);
         if let Some(te) = self.text_edit.as_mut() {
             te.goal_x = goal_x;
@@ -1140,6 +1309,33 @@ impl App {
             b = (idx + 1).min(text.len());
         }
         if let Some(te) = self.text_edit.as_mut() {
+            te.anchor = a;
+            te.caret = b;
+        }
+    }
+
+    /// Select the paragraph around the character index `idx` (triple
+    /// click); with that paragraph already selected, all the text (the
+    /// click after it, which egui also counts as a triple click).
+    pub fn text_select_paragraph_at(&mut self, idx: usize) {
+        let text: Vec<char> = self.edit_text().chars().collect();
+        let idx = idx.min(text.len());
+        let breaks = |c: char| c == '\n' || c == '\r' || c == '\u{2029}';
+        let mut a = idx;
+        while a > 0 && !text.get(a - 1).is_some_and(|c| breaks(*c)) {
+            a -= 1;
+        }
+        let mut b = idx;
+        while b < text.len() && !breaks(text[b]) {
+            b += 1;
+        }
+        let Some(te) = self.text_edit.as_mut() else {
+            return;
+        };
+        if (te.anchor.min(te.caret), te.anchor.max(te.caret)) == (a, b) {
+            te.anchor = 0;
+            te.caret = text.len();
+        } else {
             te.anchor = a;
             te.caret = b;
         }
@@ -1319,11 +1515,17 @@ impl App {
     }
 
     /// The span the property bar shows while editing: the one of the
-    /// character before the caret (the first span at the start).
+    /// character before the caret (the first span at the start), which
+    /// is the one the next letter typed takes; with characters selected,
+    /// the one of the first of them (#5606).
     pub fn text_span_at_caret(&self) -> Option<TextSpan> {
         let te = self.text_edit.as_ref()?;
         let spans = self.edit_spans()?;
-        let at = te.caret.saturating_sub(1);
+        let at = if te.has_selection() {
+            te.selection().0
+        } else {
+            te.caret.saturating_sub(1)
+        };
         let mut seen = 0usize;
         spans
             .iter()
@@ -1347,10 +1549,59 @@ impl App {
         self.edit_text().chars().skip(a).take(b - a).collect()
     }
 
+    /// The selected characters of the text being edited when a press at
+    /// the character place `idx` falls on them and Options > Edit >
+    /// "Drag selected characters to move them" is on (#5609).
+    pub(crate) fn text_drag_range(&self, idx: usize) -> Option<(usize, usize)> {
+        if !self.settings.drag_selected_text {
+            return None;
+        }
+        let te = self.text_edit.as_ref()?;
+        let (a, b) = te.selection();
+        (a < b && a <= idx && idx <= b).then_some((a, b))
+    }
+
+    /// Move the characters `range` of the text being edited, each with
+    /// its own font, size and colours, to the place `to` (counted before
+    /// the move), as one undo step; they stay selected. Nothing when
+    /// `to` lies on them (#5609).
+    pub(crate) fn text_move_chars(&mut self, range: (usize, usize), to: usize) {
+        let Some(spans) = self.edit_spans() else {
+            return;
+        };
+        let (a, b) = range;
+        let len = spans_char_count(&spans);
+        let to = to.min(len);
+        if a >= b || b > len || (a..=b).contains(&to) {
+            return;
+        }
+        let (left, rest) = split_spans_at(&spans, a);
+        let (picked, right) = split_spans_at(&rest, b - a);
+        let mut kept = left;
+        kept.extend(right);
+        let at = if to > b { to - (b - a) } else { to };
+        let (mut out, after) = split_spans_at(&kept, at);
+        out.extend(picked);
+        out.extend(after);
+        let out: Vec<TextSpan> = tracedraw_core::merge_equal_spans(
+            out.into_iter().filter(|s| !s.text.is_empty()).collect(),
+        );
+        self.set_edit_spans_as(out, "Move Text", false);
+        self.set_caret(at, false);
+        self.set_caret(at + (b - a), true);
+    }
+
     /// Screen-independent caret and selection geometry on the page: the
     /// caret segment and one rectangle per selected line.
     pub fn text_caret_geometry(&self) -> Option<(Point, Point, Vec<[Point; 4]>)> {
         let te = self.text_edit.as_ref()?;
+        // While the selected characters are dragged the caret shows
+        // where they would land (#5609).
+        if let crate::app::Drag::TextMove { to, .. } = self.drag {
+            let (layout, to_page) = self.text_layout_of(te.shape)?;
+            let size_pt = self.edit_spans()?.first().map(|s| s.size_pt).unwrap_or(12.0);
+            return caret_geometry_sized(&layout, &to_page, to, te.selection(), size_pt);
+        }
         let (layout, to_page) = self.text_layout_of(te.shape)?;
         let size_pt = self
             .edit_spans()?
@@ -1434,6 +1685,191 @@ impl App {
             });
         }
         out
+    }
+}
+
+/// A warp that bends the letters of a text out of their lines: an
+/// envelope, a perspective or a distortion (#3010).
+fn bends_letters(e: &tracedraw_core::live::Effect) -> bool {
+    use tracedraw_core::live::Effect;
+    matches!(
+        e,
+        Effect::Envelope { .. }
+            | Effect::Perspective { .. }
+            | Effect::Distort(_)
+            | Effect::MeshEnvelope { .. }
+    )
+}
+
+impl App {
+    /// With Options > Text "Show warped text straight while editing" on
+    /// (#3010): the drawing to show while a text drawn through an
+    /// envelope, a perspective or a distortion (its own, or one of a
+    /// group holding it) is edited, those warps left out so the text
+    /// stands straight on its lines where the caret and the letters
+    /// clicked are. Nothing else changes and nothing is saved: the warps
+    /// come back as editing ends. None with the option off, no text
+    /// edited, or a text not warped.
+    pub fn straight_text_doc(&self) -> Option<std::rc::Rc<tracedraw_core::Document>> {
+        if !self.settings.text_edit_unwarped {
+            return None;
+        }
+        let id = self.text_edit.as_ref()?.shape;
+        let doc = self.doc();
+        let mut warped: Vec<ShapeId> = doc.ancestors(id);
+        warped.push(id);
+        warped.retain(|g| {
+            doc.find_shape(*g)
+                .is_some_and(|s| s.effects.iter().any(bends_letters))
+        });
+        if warped.is_empty() {
+            return None;
+        }
+        let rev = self.engine.revision();
+        if let Some((r, t, d)) = self.straight_text_doc.borrow().as_ref() {
+            if *r == rev && *t == id {
+                return Some(d.clone());
+            }
+        }
+        let mut doc = doc.clone();
+        for g in warped {
+            if let Some(s) = doc.find_shape_mut(g) {
+                s.effects.retain(|e| !bends_letters(e));
+            }
+        }
+        let doc = std::rc::Rc::new(doc);
+        *self.straight_text_doc.borrow_mut() = Some((rev, id, doc.clone()));
+        Some(doc)
+    }
+
+    /// The underlines of the misspelled words of the text being typed,
+    /// with Options > Text > Spelling > Underline misspelled words on
+    /// (#4539): for each word, one line per line of text it sits on, a
+    /// little under the baseline, with the line's height (page units).
+    /// None with the option off or no text edited.
+    pub fn misspelled_marks(&self) -> Vec<(Point, Point, f64)> {
+        let prefs = &self.settings.spelling;
+        if !prefs.underline_misspelled {
+            return Vec::new();
+        }
+        let Some(te) = self.text_edit.as_ref() else {
+            return Vec::new();
+        };
+        self.misspelled_marks_of(te.shape, &self.edit_text())
+    }
+
+    /// Options > Text > Spelling > Underline in every text (#5822): the
+    /// underlines of the misspelled words of every text on the page in
+    /// view, whatever tool is in use, the text being typed left out (it
+    /// has its own). Worked out once per drawing revision and page; only
+    /// drawn on screen, never printed or exported.
+    pub fn page_misspelled_marks(&self) -> std::rc::Rc<Vec<(Point, Point, f64)>> {
+        let prefs = &self.settings.spelling;
+        if !prefs.underline_misspelled || !prefs.underline_every_text {
+            return Default::default();
+        }
+        let editing = self.text_edit.as_ref().map(|t| t.shape);
+        let key = (self.engine.instance(), self.engine.revision(), self.page, editing);
+        if let Some((k, marks)) = self.page_spelling_marks.borrow().as_ref() {
+            if *k == key {
+                return marks.clone();
+            }
+        }
+        fn texts(s: &Shape, out: &mut Vec<(ShapeId, String)>) {
+            if !s.visible {
+                return;
+            }
+            match &s.kind {
+                ShapeKind::Text { spans, .. } => out.push((s.id, spans_text(spans))),
+                ShapeKind::Group { children } => children.iter().for_each(|c| texts(c, out)),
+                ShapeKind::ClipFrame { contents, .. } => contents.iter().for_each(|c| texts(c, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for l in self.page_layers().into_iter().filter(|l| l.visible) {
+            l.shapes.iter().for_each(|s| texts(s, &mut found));
+        }
+        let mut marks = Vec::new();
+        for (id, text) in found.into_iter().filter(|(id, _)| Some(*id) != editing).take(2000) {
+            marks.extend(self.misspelled_marks_of(id, &text));
+        }
+        let marks = std::rc::Rc::new(marks);
+        *self.page_spelling_marks.borrow_mut() = Some((key, marks.clone()));
+        marks
+    }
+
+    /// The underlines of the misspelled words of the text object `id`
+    /// whose characters are `text` (#4539, #5822).
+    fn misspelled_marks_of(&self, id: ShapeId, text: &str) -> Vec<(Point, Point, f64)> {
+        let prefs = &self.settings.spelling;
+        let ranges =
+            crate::spell::misspelled_ranges(text, prefs.ignore_digits, prefs.ignore_capitals);
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let Some((layout, to_page)) = self.text_layout_of(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut line = |x0: f64, x1: f64, base: f64, desc: f64, asc: f64| {
+            let y = base - desc * 0.45;
+            let from = to_page * layout.placed(Point::new(x0, y));
+            let to = to_page * layout.placed(Point::new(x1, y));
+            let top = to_page * layout.placed(Point::new(x0, base + asc));
+            let bottom = to_page * layout.placed(Point::new(x0, base - desc));
+            out.push((from, to, (top - bottom).hypot()));
+        };
+        for (a, b) in ranges {
+            let Some((mut x0, mut base, mut asc, mut desc)) = layout.caret(a) else {
+                continue;
+            };
+            let mut x1 = x0;
+            for k in a + 1..=b {
+                let Some((x, bk, ak, dk)) = layout.caret(k) else {
+                    break;
+                };
+                if (bk - base).abs() < 1e-9 {
+                    x1 = x;
+                } else {
+                    // The word goes on on the next line.
+                    line(x0, x1, base, desc, asc);
+                    (x0, x1, base, asc, desc) = (x, x, bk, ak, dk);
+                }
+            }
+            line(x0, x1, base, desc, asc);
+        }
+        out
+    }
+
+    /// The misspelled word of the text being typed under the page point
+    /// `p` (else at the caret), with its character range, for the right
+    /// click's suggestions (#4539); `None` with the option off.
+    pub fn misspelled_word_under(&self, p: Option<Point>) -> Option<(usize, usize, String)> {
+        let prefs = &self.settings.spelling;
+        if !prefs.underline_misspelled {
+            return None;
+        }
+        let te = self.text_edit.as_ref()?;
+        let at = p.and_then(|p| self.text_hit_char(p)).unwrap_or(te.caret);
+        crate::spell::misspelled_word_at(
+            &self.edit_text(),
+            at,
+            prefs.ignore_digits,
+            prefs.ignore_capitals,
+        )
+    }
+
+    /// Put `replacement` in place of the characters `[a, b)` of the text
+    /// being typed, as typing it over them would (#4539).
+    pub fn replace_typed_word(&mut self, a: usize, b: usize, replacement: &str) {
+        let Some(te) = self.text_edit.as_mut() else {
+            return;
+        };
+        te.anchor = a;
+        te.caret = b;
+        te.typing = None;
+        self.text_insert(replacement);
     }
 }
 
@@ -1625,6 +2061,96 @@ pub fn alt_code_char(code: &str) -> Option<char> {
 mod tests {
     use super::*;
 
+    /// #5203: Ctrl+6 and Ctrl+4 step the selected text through the font
+    /// size list, up and down, and stop at its ends.
+    #[test]
+    fn ctrl_4_and_6_step_through_the_size_list() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("name", "Latha", 13.0)],
+                origin: Point::new(10.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.select(vec![id]);
+        app.text_size_pt = 13.0;
+        let size = |app: &App| match app.doc().find_shape(id).map(|s| &s.kind) {
+            Some(ShapeKind::Text { spans, .. }) => spans[0].size_pt,
+            _ => 0.0,
+        };
+        app.step_text_size_list(true);
+        assert_eq!(size(&app), 14.0);
+        app.step_text_size_list(true);
+        assert_eq!(size(&app), 16.0);
+        app.step_text_size_list(false);
+        app.step_text_size_list(false);
+        assert_eq!(size(&app), 12.0);
+        app.text_size_pt = 288.0;
+        app.step_text_size_list(true);
+        assert_eq!(app.text_size_pt, 288.0);
+    }
+
+    /// #5606: with characters selected, the bar shows the font of the
+    /// first of them, whichever way they were selected, not the font of
+    /// the character before the selection; a size set then changes the
+    /// size alone and leaves the fonts as they are.
+    #[test]
+    fn the_bar_shows_the_font_of_the_selected_characters() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![
+                    TextSpan::new("ab", "Latha", 24.0),
+                    TextSpan::new("cd", "Arial", 24.0),
+                ],
+                origin: Point::new(10.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        app.begin_text_edit(id);
+        // Selected from the end back to the middle: the caret at "c".
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(2, true);
+        assert_eq!(app.text_selected(), "cd");
+        assert_eq!(app.text_font, "Arial");
+        assert_eq!(app.text_span_at_caret().map(|s| s.font_family), Some("Arial".into()));
+        // And forward: the caret after "d".
+        app.text_set_caret_at(2, false);
+        app.text_set_caret_at(4, true);
+        assert_eq!(app.text_font, "Arial");
+        // The whole text, either way: its first character's font.
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(0, true);
+        assert_eq!(app.text_font, "Latha");
+        app.text_set_caret_at(0, false);
+        app.text_set_caret_at(4, true);
+        assert_eq!(app.text_font, "Latha");
+        // A new size for "cd" selected backwards keeps its font.
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(2, true);
+        app.text_size_pt = 30.0;
+        app.apply_text_style();
+        let spans = app.edit_spans().unwrap_or_default();
+        let got: Vec<(String, String, f64)> = spans
+            .iter()
+            .map(|s| (s.text.clone(), s.font_family.clone(), s.size_pt))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ab".to_string(), "Latha".to_string(), 24.0),
+                ("cd".to_string(), "Arial".to_string(), 30.0)
+            ]
+        );
+    }
+
     /// A font chosen on the bar with the caret alone in a text goes to
     /// what is typed next there, not to the whole text: "S. " typed in
     /// another font before a word (#4822). Moving the caret away drops it.
@@ -1787,6 +2313,61 @@ mod tests {
             panic!("text");
         };
         assert_eq!(spans_text(spans), "CDE");
+    }
+
+    /// #3010: with Options > Text "Show warped text straight while
+    /// editing" on, a text edited inside a group given a perspective
+    /// shows with the group's warp left out, the drawing itself keeping
+    /// it; off, or once editing ends, the drawing shows as it is.
+    #[test]
+    fn a_warped_text_shows_straight_while_edited_with_the_option() {
+        use tracedraw_core::Command;
+        let mut app = App::headless();
+        let a = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("AB", "Sans", 36.0)],
+                origin: Point::new(0.0, 100.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![a, r]);
+        app.group_selection();
+        let g = app.selection[0];
+        let bb = app.doc().find_shape(g).expect("group").bounds();
+        let corners = [
+            Point::new(bb.x0, bb.y1 + 30.0),
+            Point::new(bb.x0 + 20.0, bb.y0),
+            Point::new(bb.x1 - 20.0, bb.y0),
+            Point::new(bb.x1, bb.y1 + 30.0),
+        ];
+        app.run(Command::SetEffects {
+            shape: g,
+            effects: vec![tracedraw_core::live::Effect::Perspective { corners }],
+        });
+        app.begin_text_edit(a);
+        assert!(app.straight_text_doc().is_none(), "off at first");
+        app.settings.text_edit_unwarped = true;
+        let shown = app.straight_text_doc().expect("straight");
+        assert!(shown.find_shape(g).expect("group").effects.is_empty());
+        assert_eq!(app.doc().find_shape(g).expect("group").effects.len(), 1);
+        app.text_insert("C");
+        let again = app.straight_text_doc().expect("straight");
+        let ShapeKind::Text { spans, .. } = &again.find_shape(a).expect("a").kind else {
+            panic!("text");
+        };
+        assert_eq!(spans_text(spans), "ABC");
+        app.finish_text();
+        assert!(app.straight_text_doc().is_none());
     }
 
     /// A text in a group given an envelope: a Text tool click on one of
@@ -2440,6 +3021,36 @@ mod tests {
         assert_eq!(app.text_selection_span(), None);
     }
 
+    /// The status bar shows the colour of characters that have their own
+    /// (#5317): the selected ones while editing, and a whole text whose
+    /// characters were all coloured once it is picked.
+    #[test]
+    fn the_status_bar_shows_the_characters_own_colour() {
+        let mut app = text_with_cd_selected();
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        assert!(app.text_apply_fill(red.clone()));
+        assert_eq!(app.status_paint().map(|p| p.0), Some(red.clone()));
+        // All characters coloured, the text picked as an object.
+        app.text_select_all();
+        let green = Fill::Solid(Color::rgb8(0, 160, 0));
+        let stroke = Stroke::new(Color::rgb8(0, 0, 200), 0.5);
+        assert!(app.text_apply_fill(green.clone()));
+        assert!(app.text_apply_outline(Some(stroke.clone())));
+        let id = edited_shape(&app).id;
+        app.finish_text();
+        app.select(vec![id]);
+        assert_ne!(app.doc().find_shape(id).map(|s| s.fill.clone()), Some(green.clone()));
+        assert_eq!(app.status_paint(), Some((green, Some(stroke))));
+        // Characters of different colours: the object's own shows.
+        let mut app = text_with_cd_selected();
+        assert!(app.text_apply_fill(red));
+        let object_fill = edited_shape(&app).fill.clone();
+        let id = edited_shape(&app).id;
+        app.finish_text();
+        app.select(vec![id]);
+        assert_eq!(app.status_paint().map(|p| p.0), Some(object_fill));
+    }
+
     #[test]
     fn an_outline_width_picked_with_characters_selected_keeps_their_colour() {
         let mut app = text_with_cd_selected();
@@ -2903,6 +3514,55 @@ mod tests {
         assert_eq!(app.edit_text(), "xHello<b>");
     }
 
+    /// #5018, #5021: Ctrl+Up and Ctrl+Down take the caret to the start and
+    /// the end of the whole text; with Shift they select up to there.
+    #[test]
+    fn ctrl_up_and_down_go_to_the_start_and_end_of_the_text() {
+        let mut app = App::headless();
+        app.start_text(Point::new(0.0, 80.0), None);
+        app.text_insert("one two\nthree four\nfive");
+        let ctx = crate::theme::ui_context();
+        let press = |app: &mut App, key: egui::Key, shift: bool| {
+            let modifiers = egui::Modifiers {
+                shift,
+                ..egui::Modifiers::COMMAND
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.text_keyboard(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        let len = app.edit_text().chars().count();
+        let caret = |app: &App| app.text_edit.as_ref().map(|t| (t.caret, t.anchor));
+        app.text_move(CaretMove::Left, false);
+        app.text_move(CaretMove::Up, false);
+        press(&mut app, egui::Key::ArrowUp, false);
+        assert_eq!(caret(&app), Some((0, 0)));
+        press(&mut app, egui::Key::ArrowDown, false);
+        assert_eq!(caret(&app), Some((len, len)));
+        app.text_move(CaretMove::WordLeft, false);
+        let from = caret(&app).expect("editing").0;
+        press(&mut app, egui::Key::ArrowUp, true);
+        assert_eq!(caret(&app), Some((0, from)));
+        assert_eq!(app.text_selected(), "one two\nthree four\n");
+        app.text_move(CaretMove::Right, false);
+        let from = caret(&app).expect("editing").0;
+        press(&mut app, egui::Key::ArrowDown, true);
+        assert_eq!(caret(&app), Some((len, from)));
+    }
+
     /// Ctrl+C and Ctrl+V as the windowing layer gives them while editing:
     /// copy and paste events.
     #[test]
@@ -2925,6 +3585,21 @@ mod tests {
         app.text_move(CaretMove::LineStart, false);
         send(&mut app, vec![egui::Event::Paste("bcde".into())]);
         assert_eq!(app.edit_text(), "bcdeabcdef");
+        // #5526: Ctrl+V as a key press with no paste event pastes too,
+        // once (the characters copied here, as no system clipboard
+        // answers in a test).
+        app.text_move(CaretMove::LineStart, false);
+        send(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(app.edit_text(), "bcdebcdeabcdef");
         assert_eq!(
             char_fills(&app).get(1).cloned(),
             Some(('c', Some(Fill::Solid(Color::rgb8(255, 0, 0)))))
@@ -3119,6 +3794,64 @@ mod tests {
         );
     }
 
+    /// #6066: typing new lines in a paragraph frame that grows with its
+    /// text (Options > Text > Frames grow with their text) keeps the
+    /// overlay's background: the page is not drawn again for each line,
+    /// the frame's height and origin changing as it grows.
+    #[test]
+    fn typing_lines_in_a_growing_frame_keeps_the_overlay() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.settings.autocorrect.enabled = false;
+        app.settings.text_frames_grow = true;
+        let bg = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(5.0, 5.0, 180.0, 180.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("backdrop shape");
+        app.run(Command::SetFill {
+            shapes: vec![bg],
+            fill: Fill::Solid(Color::rgb8(220, 230, 240)),
+        });
+        let ctx = crate::theme::ui_context();
+        app.zoom_to_page();
+        overlay_frame(&ctx, &mut app);
+        app.start_text(
+            Point::new(30.0, 100.0),
+            Some(tracedraw_core::geometry::Size::new(60.0, 8.0)),
+        );
+        app.text_insert("First");
+        overlay_frame(&ctx, &mut app);
+        let id = app.text_edit.as_ref().expect("editing").shape;
+        let height = |app: &App| match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { frame: Some(f), .. } => f.height,
+            _ => panic!("a frame"),
+        };
+        let renders = app.raster.borrow().render_count();
+        let bg_rev = app
+            .text_edit_overlay
+            .borrow()
+            .session
+            .as_ref()
+            .expect("overlay")
+            .bg_revision;
+        let h0 = height(&app);
+        for line in ["\nSecond", "\nThird", "\nFourth", "\nFifth"] {
+            app.text_insert(line);
+            overlay_frame(&ctx, &mut app);
+            let ov = app.text_edit_overlay.borrow();
+            let sess = ov.session.as_ref().expect("overlay kept");
+            assert_eq!(sess.bg_revision, bg_rev, "{line:?}");
+        }
+        assert!(height(&app) > h0 + 1.0, "the frame grew");
+        assert_eq!(app.raster.borrow().render_count(), renders, "no page drawn again");
+    }
+
     /// A window frame for the overlay tests.
     fn overlay_frame(ctx: &egui::Context, app: &mut App) {
         let input = egui::RawInput {
@@ -3252,6 +3985,85 @@ mod tests {
             assert!(c.key.interim, "drawn with all in its box");
         }
         drop(held);
+    }
+
+    /// #5814: typed on until its box reaches an object above it, the text
+    /// is drawn with the whole page again; until that picture is drawn
+    /// (a while on a full page) the last letters drawn stay over the page
+    /// without the text, so the text does not vanish and come back.
+    #[test]
+    fn a_text_grown_under_an_object_above_stays_until_the_page_is_drawn() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        let b = app.doc().find_shape(text).expect("text").bounds();
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(b.x1 + 20.0, b.y0, b.x1 + 40.0, b.y1),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("an object beside the text, above it");
+        overlay_frame(&ctx, &mut app);
+        app.begin_text_edit(text);
+        let bg = |app: &App| {
+            app.text_edit_overlay
+                .borrow()
+                .session
+                .as_ref()
+                .map(|s| s.bg_revision)
+        };
+        for _ in 0..200 {
+            overlay_frame(&ctx, &mut app);
+            if bg(&app).is_some() && app.raster.borrow().shown_revision() == bg(&app) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bg_rev = bg(&app).expect("typed with the overlay");
+        assert_eq!(app.raster.borrow().shown_revision(), Some(bg_rev));
+        app.text_insert("W");
+        overlay_frame(&ctx, &mut app);
+        assert!(app.text_edit_overlay.borrow().session.is_some());
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        app.raster.borrow_mut().hold_renders(hold.clone());
+        let held = hold.lock().expect("hold");
+        for _ in 0..30 {
+            app.text_insert("W");
+            overlay_frame(&ctx, &mut app);
+        }
+        assert!(
+            app.text_edit_overlay.borrow().session.is_none(),
+            "the text's box reached the object above"
+        );
+        assert_eq!(
+            app.raster.borrow().shown_revision(),
+            Some(bg_rev),
+            "the page with the text is still on its way"
+        );
+        assert!(
+            app.text_edit_overlay.borrow().cached.is_some(),
+            "the text drawn last still shows"
+        );
+        drop(held);
+        for _ in 0..400 {
+            overlay_frame(&ctx, &mut app);
+            if app.raster.borrow().shown_revision() == Some(app.engine.revision()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.raster.borrow().shown_revision(),
+            Some(app.engine.revision())
+        );
+        overlay_frame(&ctx, &mut app);
+        assert!(
+            app.text_edit_overlay.borrow().cached.is_none(),
+            "the page with the text drawn, the old letters go"
+        );
     }
 }
 
@@ -3674,9 +4486,20 @@ impl App {
                 && self.view_mode != crate::app::ViewMode::Pixels
                 && self.render_focus().is_none()
                 && ov.cached.as_ref().is_some_and(|c| {
+                    // Typed on while the overlay stepped aside (the
+                    // text's box reached an object above it): the page
+                    // shown is still the one without the text, so the
+                    // letters drawn last stay over it until the page
+                    // with the text is drawn, or the text vanished
+                    // meanwhile, a flicker at each step aside on a full
+                    // page (#5814).
+                    let typed_on = self.text_edit.as_ref().is_some_and(|te| {
+                        te.shape == c.key.shape
+                            && self.engine.unchanged_except(c.key.shape, c.key.revision)
+                    });
                     c.key.instance == self.engine.instance()
                         && c.key.page == self.page
-                        && c.key.revision == self.engine.revision()
+                        && (c.key.revision == self.engine.revision() || typed_on)
                         && shown_rev == Some(c.bg_revision)
                 });
             if keep {
@@ -3781,6 +4604,7 @@ impl App {
             draft: true,
             focus: (!interim).then(|| (vec![shape], 0.0)),
             paper: false,
+            smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
         };
         let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
             return;

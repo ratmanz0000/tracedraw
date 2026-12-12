@@ -12,7 +12,7 @@ use tiny_skia::Pixmap;
 pub struct Params {
     /// 0 round, 1 square, 2 diamond, 3 line.
     pub pattern: u8,
-    /// 0 RGB, 1 CMYK, 2 one colour.
+    /// 0 RGB, 1 CMYK, 2 one colour, 3 the garment's colour shows through.
     pub mode: u8,
     /// Distance between dots, pixels.
     pub cell: f64,
@@ -26,7 +26,7 @@ pub struct Params {
     pub origin: (f64, f64),
     /// Cut the dots by the picture's own alpha.
     pub clip: bool,
-    /// One colour mode: the dots' colour.
+    /// One colour mode: the dots' colour; garment mode: the garment's.
     pub color: [u8; 3],
 }
 
@@ -174,6 +174,17 @@ fn cmyk(c: [f64; 3]) -> [f64; 4] {
     [f(c[0]), f(c[1]), f(c[2]), k]
 }
 
+/// How far colour `c` is from the garment's colour `garment` (each
+/// channel 0 to 1), from 0 (the garment's colour) to 1 (the colour
+/// farthest from it, such as white on black).
+fn garment_tone(c: [f64; 3], garment: [f64; 3]) -> f64 {
+    let d = |a: [f64; 3], b: [f64; 3]| {
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
+    };
+    let far = garment.map(|v| if v < 0.5 { 1.0 } else { 0.0 });
+    (d(c, garment) / d(far, garment).max(1e-6)).clamp(0.0, 1.0)
+}
+
 /// Turn `pic` into its halftone in place.
 pub fn halftone(pic: &mut Pixmap, p: &Params) {
     let (w, h) = (pic.width() as usize, pic.height() as usize);
@@ -228,6 +239,21 @@ pub fn halftone(pic: &mut Pixmap, p: &Params) {
                         (1.0 - cov[2]) * paper,
                         1.0,
                     ]
+                }
+                3 => {
+                    // The garment's colour shows through (#4562): each dot
+                    // in its cell's own colour, as large as that colour is
+                    // far from the garment's, so where the picture is the
+                    // garment's colour no ink is printed at all.
+                    let g = &grids[0];
+                    let (k, fu, fv) = g.cell_of(px, py);
+                    let (c, a) = straight(g.mean[k]);
+                    let mut t = garment_tone(c, ink);
+                    if !p.clip {
+                        t *= a;
+                    }
+                    let cov = dot(p.pattern, t, scale, fu, fv, soft);
+                    [c[0], c[1], c[2], cov]
                 }
                 2 => {
                     let g = &grids[0];
@@ -305,6 +331,34 @@ mod tests {
         }
         let n = (p.width() * p.height()) as f64;
         s.map(|v| v / n)
+    }
+
+    /// #4562: on a black garment, black in the picture prints no ink,
+    /// white prints dots that cover their cells, a mid grey about half,
+    /// each dot in the picture's own colour.
+    #[test]
+    fn the_garment_colour_shows_through() {
+        let garment = Params {
+            mode: 3,
+            color: [0, 0, 0],
+            ..params(3)
+        };
+        let cover = |rgb: [u8; 3]| {
+            let mut p = flat(100, 100, [rgb[0], rgb[1], rgb[2], 255]);
+            halftone(&mut p, &garment);
+            means(&p)
+        };
+        assert!(cover([0, 0, 0])[3] < 0.01, "the garment's colour: no ink");
+        let white = cover([255, 255, 255]);
+        assert!(white[3] > 0.85, "{white:?}");
+        assert!((white[0] - white[3]).abs() < 0.01, "white dots");
+        let grey = cover([128, 128, 128])[3];
+        assert!((grey - 0.5).abs() < 0.06, "{grey}");
+        // On a white garment white is left out instead.
+        let mut p = flat(100, 100, [255, 255, 255, 255]);
+        halftone(&mut p, &Params { color: [255, 255, 255], ..garment });
+        assert!(means(&p)[3] < 0.01);
+        assert!((garment_tone([1.0, 0.0, 0.0], [0.0, 0.0, 0.0]) - (1.0 / 3f64.sqrt())).abs() < 1e-9);
     }
 
     #[test]

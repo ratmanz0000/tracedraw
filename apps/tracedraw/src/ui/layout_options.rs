@@ -1037,6 +1037,116 @@ pub fn guidelines_page(app: &mut App, ui: &mut Ui) {
 
     section(ui, "options.guidelines_list");
     guide_list(app, ui, None, 220.0);
+    guide_list_actions(app, ui);
+}
+
+/// The guidelines' own undo steps in Document Setup (D#3916): each list
+/// of the page's guidelines before a change, and those undone.
+#[derive(Clone, Default)]
+struct GuideSteps {
+    last: Option<(tracedraw_core::PageId, bool, Vec<tracedraw_core::document::Guide>)>,
+    undo: Vec<Vec<tracedraw_core::document::Guide>>,
+    redo: Vec<Vec<tracedraw_core::document::Guide>>,
+}
+
+impl GuideSteps {
+    /// Take note of the guidelines shown now: a change since the last
+    /// look is a step to undo; another page (or the master page's
+    /// guidelines) starts over.
+    fn watch(&mut self, page: tracedraw_core::PageId, master: bool, now: &[tracedraw_core::document::Guide]) {
+        match &self.last {
+            Some((p, m, before)) if *p == page && *m == master => {
+                if before.as_slice() != now {
+                    let before = before.clone();
+                    self.undo.push(before);
+                    self.redo.clear();
+                }
+            }
+            _ => {
+                self.undo.clear();
+                self.redo.clear();
+            }
+        }
+        self.last = Some((page, master, now.to_vec()));
+    }
+}
+
+/// Under Document Setup's list of guidelines (D#3916): Delete the
+/// selected ones (or the Delete key), Delete All, and Undo and Redo of
+/// the guideline changes made here, which leave the rest of the dialog
+/// as it is. Ctrl+A selects every guideline listed.
+fn guide_list_actions(app: &mut App, ui: &mut Ui) {
+    let id = egui::Id::new("docsetup_guide_steps");
+    let mut steps: GuideSteps = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let (page, master) = (app.page, app.edit_master_guides);
+    steps.watch(page, master, &app.page_guides());
+    let typing = ui.memory(|m| m.focused().is_some());
+    let (del_key, all_key) = if typing {
+        (false, false)
+    } else {
+        ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
+            )
+        })
+    };
+    if all_key {
+        app.selected_guides = (0..app.page_guides().len()).collect();
+        app.guide_rotate = None;
+    }
+    let any = !app.selected_guides.is_empty();
+    let unlocked = app.page_guides().iter().any(|g| !g.locked);
+    ui.horizontal(|ui| {
+        if (ui
+            .add_enabled(any, crate::ui::btn_icons::Ib::new("guides.delete"))
+            .rich_tip(crate::ui::tips::pair("guides.delete", "guides.delete_desc"))
+            .rich_disabled_tip(crate::ui::tips::pair("guides.delete", "guides.delete_desc"))
+            .clicked()
+            || (del_key && any))
+            && !app.delete_selected_guides()
+        {
+            app.status = tr("status.guideline_locked");
+        }
+        if ui
+            .add_enabled(unlocked, crate::ui::btn_icons::Ib::new("guides.delete_all"))
+            .rich_tip(crate::ui::tips::pair("guides.delete_all", "guides.delete_all_tip"))
+            .rich_disabled_tip(crate::ui::tips::pair("guides.delete_all", "guides.delete_all_tip"))
+            .clicked()
+        {
+            app.delete_all_page_guides();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(!steps.undo.is_empty(), crate::ui::btn_icons::Ib::new("guides.undo"))
+            .rich_tip(crate::ui::tips::pair("guides.undo", "guides.undo_tip"))
+            .rich_disabled_tip(crate::ui::tips::pair("guides.undo", "guides.undo_tip"))
+            .clicked()
+        {
+            if let Some(back) = steps.undo.pop() {
+                steps.redo.push(app.page_guides());
+                app.selected_guides.clear();
+                app.guide_rotate = None;
+                app.set_guides(back.clone(), "Undo Guidelines");
+                steps.last = Some((page, master, back));
+            }
+        }
+        if ui
+            .add_enabled(!steps.redo.is_empty(), crate::ui::btn_icons::Ib::new("guides.redo"))
+            .rich_tip(crate::ui::tips::pair("guides.redo", "guides.redo_tip"))
+            .rich_disabled_tip(crate::ui::tips::pair("guides.redo", "guides.redo_tip"))
+            .clicked()
+        {
+            if let Some(again) = steps.redo.pop() {
+                steps.undo.push(app.page_guides());
+                app.selected_guides.clear();
+                app.guide_rotate = None;
+                app.set_guides(again.clone(), "Redo Guidelines");
+                steps.last = Some((page, master, again));
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, steps));
 }
 
 /// The presets and user defined guidelines (margins, columns, a grid),
@@ -1478,20 +1588,32 @@ fn guide_list(app: &mut App, ui: &mut Ui, kind: Option<GuideKind>, height: f32) 
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let shown: Vec<usize> = guides
+                // Options > Display > "Guidelines listed by type" (#5838):
+                // every guideline, under a heading for its type, instead
+                // of those of the type chosen alone.
+                let grouped = kind.is_some() && app.settings.guides_grouped;
+                let kind = if grouped { None } else { kind };
+                let mut order: Vec<usize> = (0..guides.len()).collect();
+                if grouped {
+                    order.sort_by_key(|&i| GuideKind::ALL.iter().position(|k| *k == GuideKind::of(&guides[i].line)));
+                }
+                let shown: Vec<usize> = order
                     .iter()
-                    .enumerate()
-                    .filter(|(_, g)| kind.is_none_or(|k| k == GuideKind::of(&g.line)))
-                    .map(|(i, _)| i)
+                    .copied()
+                    .filter(|&i| kind.is_none_or(|k| k == GuideKind::of(&guides[i].line)))
                     .collect();
-                for (i, g) in guides.iter().enumerate() {
-                    if kind.is_some_and(|k| k != GuideKind::of(&g.line)) {
-                        continue;
+                let mut heading: Option<GuideKind> = None;
+                for &i in &shown {
+                    let g = &guides[i];
+                    let gk = GuideKind::of(&g.line);
+                    if grouped && heading != Some(gk) {
+                        heading = Some(gk);
+                        ui.label(egui::RichText::new(tr(gk.key())).strong().color(Tokens::ACCENT));
                     }
                     let selected = app.selected_guides.contains(&i);
                     let mut text = guide_text(app, g);
-                    if kind.is_none() {
-                        text = format!("{}  {}", tr(GuideKind::of(&g.line).key()), text);
+                    if kind.is_none() && !grouped {
+                        text = format!("{}  {}", tr(gk.key()), text);
                     }
                     if g.locked {
                         text.push_str(&format!("  ({})", tr("guides.locked")));
@@ -1601,6 +1723,14 @@ pub fn guidelines_docker(app: &mut App, ui: &mut Ui) {
     let mut moved = false;
     ui.horizontal(|ui| {
         ui.label(tr("guides.type"));
+        // Listed by type (#5838): the types side by side, not in a list.
+        if app.settings.guides_grouped {
+            for k in GuideKind::ALL {
+                ui.selectable_value(&mut form.kind, k, tr(k.key()))
+                    .rich_tip(crate::ui::tips::pair("guides.type", "guides.type_desc"));
+            }
+            return;
+        }
         crate::ui::keynav::ComboBox::from_id_salt("guide_type")
             .selected_text(tr(form.kind.key()))
             .width(140.0)
@@ -1870,6 +2000,40 @@ mod tests {
         back.load(&app, &GuideLine::Vertical { x: 13.0 });
         assert_eq!(back.kind, GuideKind::Vertical);
         assert!((back.x - 3.0).abs() < 1e-9);
+    }
+
+    /// Document Setup's Delete All and its own Undo and Redo (D#3916):
+    /// locked guidelines stay, each change is one step back, and another
+    /// page starts over.
+    #[test]
+    fn guide_list_delete_all_undo_and_redo() {
+        use tracedraw_core::document::Guide;
+        let mut app = App::headless();
+        app.add_guide(Guide::vertical(10.0));
+        app.add_guide(Guide::vertical(20.0));
+        app.add_guide(Guide::horizontal(30.0));
+        app.set_guides_locked(&[2], true);
+        let mut steps = GuideSteps::default();
+        let page = app.page;
+        steps.watch(page, false, &app.page_guides());
+        assert!(steps.undo.is_empty());
+        let before = app.page_guides();
+        app.delete_all_page_guides();
+        assert_eq!(app.page_guides().len(), 1, "the locked one stays");
+        assert!(app.page_guides()[0].locked);
+        steps.watch(page, false, &app.page_guides());
+        assert_eq!(steps.undo, vec![before.clone()]);
+        // Undo as the button does it.
+        let back = steps.undo.pop().unwrap();
+        steps.redo.push(app.page_guides());
+        app.set_guides(back.clone(), "Undo Guidelines");
+        steps.last = Some((page, false, back));
+        steps.watch(page, false, &app.page_guides());
+        assert_eq!(app.page_guides(), before);
+        assert!(steps.undo.is_empty() && steps.redo.len() == 1, "undoing is no new step");
+        // Another page: nothing to undo there.
+        steps.watch(tracedraw_core::PageId(999), false, &[]);
+        assert!(steps.undo.is_empty() && steps.redo.is_empty());
     }
 
     /// Shift+click in the guideline list (#2883).

@@ -326,8 +326,9 @@ impl App {
     }
 
     /// Open `doc` in a new tab after the others and make it active.
-    pub fn open_document(&mut self, doc: Document, file: Option<PathBuf>) {
+    pub fn open_document(&mut self, mut doc: Document, file: Option<PathBuf>) {
         self.end_transient_editing();
+        crate::page_names::localize_default_names(&mut doc);
         // A new drawing starts in the units in use.
         let units = self.units;
         if self.has_document() {
@@ -444,10 +445,12 @@ impl App {
     /// moved by another program while they are open (#2130; Windows only,
     /// see `file_hold.rs`): the active drawing's file and the files of the
     /// drawings in the other tabs, each for as long as its drawing is
-    /// open under that name. A drawing opened from a file it does not
-    /// save to (a `.cdr`, an SVG) holds that file until it is saved under
-    /// a name of its own. Called every frame; it only compares the paths
-    /// while the open drawings stay the same.
+    /// open under that name. Only TraceDraw's own drawings are held: a
+    /// `.cdr`, an SVG, a PDF are there to be opened in other programs too,
+    /// and a program that asks for a file to itself could not open one
+    /// TraceDraw held, saved or only opened, until the drawing was closed
+    /// (#5541). Called every frame; it only compares the paths while the
+    /// open drawings stay the same.
     pub fn sync_file_holds(&mut self) {
         let active = self.docs.get(self.active_doc).map(|d| d.drawing);
         let files = active
@@ -458,7 +461,8 @@ impl App {
                     .iter()
                     .filter(|d| d.holds && Some(d.drawing) != active)
                     .filter_map(|d| d.file.as_deref().or(d.opened_from.as_deref())),
-            );
+            )
+            .filter(|p| crate::file_hold::held_kind(p));
         self.file_holds.sync(files);
     }
 
@@ -624,6 +628,11 @@ impl App {
         self.status.clear();
         if self.docs.is_empty() {
             self.active_doc = 0;
+            // The last drawing gone, however it was closed (File > Close,
+            // its tab, Close All): the kept pictures, fills, outlines and
+            // picture layers go with it, so the memory goes back (#5513).
+            tracedraw_render::clear_kept_memory();
+            self.pixel_kept.clear();
             // The Welcome Screen comes back unless its tab was closed:
             // then the workspace stays empty.
             self.show_welcome = !self.settings.welcome_tab_closed;
@@ -937,6 +946,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #5006: one Undo budget for all the open drawings; the drawing in
+    /// the background gives up its oldest steps first, keeps its newest,
+    /// and the drawing in front keeps every step and the room left.
+    #[test]
+    fn open_drawings_share_one_undo_budget_background_first() {
+        let mut app = App::headless();
+        app.open_document(Document::default(), None);
+        let first = app.active_doc;
+        let drawing = app.docs[first].drawing;
+        for _ in 0..30 {
+            add_rect(&mut app);
+        }
+        app.open_document(Document::default(), None);
+        for _ in 0..30 {
+            add_rect(&mut app);
+        }
+        let back = |app: &App| {
+            app.docs
+                .iter()
+                .find(|d| d.holds && d.drawing == drawing)
+                .map(|d| (d.engine.history_bytes(), d.engine.undo_len()))
+                .expect("a drawing in the background")
+        };
+        let (a, a_steps) = back(&app);
+        let b = app.engine.history_bytes();
+        let b_steps = app.engine.undo_len();
+        assert!(a > 0 && b > 0 && a_steps >= 30 && b_steps >= 30, "{a} {b}");
+        let budget = a / 2 + b;
+        app.share_undo_budget_of(budget);
+        let (a2, a2_steps) = back(&app);
+        assert!(a2 <= a - a / 2 && a2_steps >= 1 && a2_steps < a_steps, "{a2} of {a}");
+        assert_eq!(app.engine.undo_len(), b_steps, "the front keeps all");
+        assert_eq!(app.engine.max_history_bytes(), budget - a2);
+        // Less than the newest steps: each keeps its newest, Undo works.
+        app.share_undo_budget_of(1);
+        assert_eq!(back(&app).1, 1);
+        assert_eq!(app.engine.undo_len(), 1);
+        let shapes = app.doc().pages[0].layers[0].shapes.len();
+        app.undo();
+        assert_eq!(app.doc().pages[0].layers[0].shapes.len(), shapes - 1);
+        app.redo();
+        assert_eq!(app.doc().pages[0].layers[0].shapes.len(), shapes);
+        app.switch_document(first);
+        app.share_undo_budget_of(usize::MAX / 2);
+        assert_eq!(app.engine.undo_len(), 1, "steps given up stay gone");
+    }
+
     /// Open drawings keep their files (#2130): the file of every open
     /// drawing, in the front tab or another, is held from the frame after
     /// it is opened or saved until the drawing is closed or saved under
@@ -990,8 +1046,9 @@ mod tests {
         app.close_active_document();
         app.sync_file_holds();
         assert!(!app.file_holds.holds(&three));
-        // A drawing opened from a file it does not save to holds that
-        // file until it is saved under a name of its own.
+        // A drawing opened from a file in another program's format (an
+        // SVG, a .cdr) leaves that file free for other programs (#5541);
+        // saved as a drawing of its own, that file is held.
         let svg = dir.join("mark.svg");
         std::fs::write(
             &svg,
@@ -1002,7 +1059,8 @@ mod tests {
         assert_eq!(app.file, None);
         let from = app.opened_from.clone().expect("opened from the SVG");
         app.sync_file_holds();
-        assert!(app.file_holds.holds(&from));
+        assert!(!app.file_holds.holds(&from), "an SVG stays free");
+        assert_eq!(app.file_holds.len(), 0);
         let mark = dir.join("mark.tdraw");
         app.save_to(mark.clone());
         app.sync_file_holds();
@@ -1636,6 +1694,45 @@ mod tests {
         assert!(!app.engine.is_dirty());
         assert_eq!(app.cdr_version, version);
         assert_eq!(app.revert_path(), Some(crate::files::canonical(&path)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5442: File > Revert asks first; No keeps the changes, Revert
+    /// drops them.
+    #[test]
+    fn revert_asks_before_dropping_the_changes() {
+        use crate::ui::dialogs::{answer_revert, Dialog};
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/cdr/tests/fixtures/gaussian-blur.cdr");
+        let dir = std::env::temp_dir().join(format!("td_revert_ask_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("drawing.cdr");
+        std::fs::copy(&fixture, &path).expect("copy");
+        let mut app = App::headless();
+        app.open_path_with_password(path.clone(), "");
+        app.new_shape(tracedraw_core::ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(0.0, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+        // The File menu's item: the question, nothing dropped yet.
+        let ctx = crate::theme::ui_context();
+        let mut ran = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ran = crate::ui::menus::run_command(&mut app, ui.ctx(), "menu.file.revert");
+        });
+        out.textures_delta.clear();
+        assert!(ran);
+        assert!(matches!(app.dialog, Dialog::ConfirmRevert), "{:?}", app.dialog);
+        assert!(app.engine.is_dirty());
+        answer_revert(&mut app, false);
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(app.engine.is_dirty(), "No keeps the changes");
+        app.dialog = Dialog::ConfirmRevert;
+        answer_revert(&mut app, true);
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(!app.engine.is_dirty(), "Revert drops them");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

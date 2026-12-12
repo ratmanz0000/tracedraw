@@ -182,6 +182,10 @@ impl GpuBlur {
     fn run(&self, data: &[u8], w: u32, h: u32, radius: u32, passes: u32) -> Option<Vec<u8>> {
         use wgpu::util::DeviceExt as _;
         let d = &self.device;
+        // An error of the card here makes this blur fail, so the CPU does
+        // it, instead of reaching the window's handler (#5429).
+        let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let size = data.len() as u64;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let a = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -251,6 +255,11 @@ impl GpuBlur {
         }
         enc.copy_buffer_to_buffer(&a, 0, &read, 0, size);
         let index = self.queue.submit([enc.finish()]);
+        let failed = [memory, validation].map(|g| pollster::block_on(g.pop()));
+        if let Some(e) = failed.iter().flatten().next() {
+            log::warn!("the graphics card could not blur a shadow: {e}");
+            return None;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         read.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r.is_ok());

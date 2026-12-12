@@ -80,6 +80,8 @@ const __consts = {
   cdrCuspNode: 0, cdrSmoothNode: 1, cdrSymmetricalNode: 2,
   // cdrSegmentType
   cdrLineSegment: 0, cdrCurveSegment: 1, cdrMixedSegments: 2,
+  // cdrSegmentOffsetType
+  cdrParamSegmentOffset: 0, cdrRelativeSegmentOffset: 1, cdrAbsoluteSegmentOffset: 2,
   // cdrPageOrientation
   cdrPortrait: 0, cdrLandscape: 1,
   // cdrExportRange
@@ -165,7 +167,8 @@ for (const k in __consts) globalThis[k] = __consts[k];
 
 const __filterExt = { [cdrCDR]: 'cdr', [cdrPNG]: 'png', [cdrJPEG]: 'jpg', [cdrBMP]: 'bmp',
   [cdrTIFF]: 'tif', [cdrGIF]: 'gif', [cdrPDF]: 'pdf', [cdrSVG]: 'svg', [cdrEPS]: 'eps',
-  [cdrPSInterpreted]: 'ps', [cdrWEBP]: 'webp' };
+  [cdrPSInterpreted]: 'ps', [cdrWEBP]: 'webp', [cdrAI]: 'ai', [cdrDXF]: 'dxf', [cdrEMF]: 'emf',
+  [cdrWMF]: 'wmf', [cdrPLT]: 'plt' };
 
 // ----- Units and geometry -------------------------------------------------
 
@@ -737,9 +740,40 @@ class __SubPath {
   get Index() { return this.i + 1; }
   get StartNode() { return this.Nodes.First; }
   get EndNode() { return this.Nodes.Last; }
+  get Segments() { return __segments(this.id, this.i); }
+  get Length() { let n = 0; for (const g of __call('curve_segments', { id: this.id }).segments) if (g.sub === this.i) n += g.length; return __un(n); }
 }
+// A segment between two nodes (#5176). `g` is its place among all the
+// curve's segments (0-based), `index` its 1-based place in the collection
+// it came from.
 class __Segment {
-  constructor(start, end, index) { this.StartNode = start; this.EndNode = end; this.Index = index; }
+  constructor(id, g, index) { this.id = id; this.g = g; this.Index = index; }
+  get _s() { const s = __call('curve_segments', { id: this.id }).segments[this.g]; if (!s) throw new Error('the segment is gone'); return s; }
+  get StartNode() { return new __Node(this.id, this._s.start); }
+  get EndNode() { return new __Node(this.id, this._s.end); }
+  get SubPath() { return new __SubPath(this.id, this._s.sub); }
+  get Type() { return this._s.curve ? cdrCurveSegment : cdrLineSegment; }
+  get Length() { return __un(this._s.length); }
+  get StartingControlPointX() { return __un(this._s.p[2]); }
+  get StartingControlPointY() { return __un(this._s.p[3]); }
+  get EndingControlPointX() { return __un(this._s.p[4]); }
+  get EndingControlPointY() { return __un(this._s.p[5]); }
+  // x and y come back through the call (the compiled VBA puts them in
+  // the variables it gave).
+  GetPointPositionAt(x, y, Offset, OffsetType) {
+    const gone = (v) => v === undefined || (typeof __v !== 'undefined' && v === __v.Missing);
+    const kind = gone(OffsetType) ? cdrRelativeSegmentOffset : Number(OffsetType);
+    const off = gone(Offset) ? (kind === cdrAbsoluteSegmentOffset ? 0 : 0.5) : (kind === cdrAbsoluteSegmentOffset ? __mm(Offset) : Number(Offset));
+    const p = __call('segment_point', { id: this.id, seg: this.g, offset: off, kind: kind });
+    return [__un(p.x), __un(p.y)];
+  }
+}
+function __segments(id, sub) {
+  const all = __call('curve_segments', { id: id }).segments;
+  const segs = [];
+  all.forEach((s, g) => { if (sub === null || s.sub === sub) segs.push(new __Segment(id, g, segs.length + 1)); });
+  return { Count: segs.length, Item: (i) => segs[i - 1] || null, get First() { return segs[0] || null; },
+    get Last() { return segs[segs.length - 1] || null; }, [Symbol.iterator]: () => __iter(segs) };
 }
 class __ShapeCurve {
   constructor(id) { this.id = id; }
@@ -750,18 +784,7 @@ class __ShapeCurve {
     return { get Count() { return n(); }, Item: (i) => (i >= 1 && i <= n() ? new __SubPath(id, i - 1) : null),
       [Symbol.iterator]: () => __iter(Array.from({ length: n() }, (_, i) => new __SubPath(id, i))) };
   }
-  get Segments() {
-    const info = __call('curve_info', { id: this.id });
-    const list = [];
-    info.subpaths.forEach((sp, s) => {
-      const nodes = info.nodes.filter(n => n.subpath === s);
-      for (let i = 0; i + 1 < nodes.length; i++) list.push([nodes[i], nodes[i + 1]]);
-      if (sp.closed && nodes.length > 1) list.push([nodes[nodes.length - 1], nodes[0]]);
-    });
-    const id = this.id;
-    const segs = list.map((p, i) => new __Segment(new __Node(id, p[0].index), new __Node(id, p[1].index), i + 1));
-    return { Count: segs.length, Item: (i) => segs[i - 1] || null, [Symbol.iterator]: () => __iter(segs) };
-  }
+  get Segments() { return __segments(this.id, null); }
   get Closed() { return __call('curve_info', { id: this.id }).subpaths.every(p => p.closed); }
   get Length() { return __un(__call('vg_length', { id: this.id }).length); }
 }
@@ -965,7 +988,8 @@ class ShapeRange extends __Geo {
   UngroupAll() { this._ids().forEach(id => __call('vg_ungroup', { id: id, all: true })); }
   UngroupAllEx() { const out = []; this._ids().forEach(id => out.push(...__call('vg_ungroup', { id: id, all: true }).ids)); return new ShapeRange(out); }
   UngroupEx() { const out = []; this._ids().forEach(id => out.push(...__call('vg_ungroup', { id: id, all: false }).ids)); return new ShapeRange(out); }
-  BreakApart() { this._ids().forEach(id => __call('vg_break_apart', { id: id })); }
+  BreakApart() { this.BreakApartEx(); }
+  BreakApartEx() { const out = []; this._ids().forEach(id => out.push(...__call('vg_break_apart', { id: id }).ids)); if (out.length) __call('select', { ids: out, add: false }); return new ShapeRange(out); }
   Duplicate(OffsetX, OffsetY) { return new ShapeRange(__call('vg_duplicate', { ids: this._ids(), dx: __mm(OffsetX || 0), dy: __mm(OffsetY || 0) }).ids); }
   Copy() { __call('vg_copy', { ids: this._ids() }); }
   Cut() { __call('vg_cut', { ids: this._ids() }); }
@@ -1089,6 +1113,8 @@ class Layer {
   get Index() { const p = __call('vg_page', { page: this._l.page }); return p.layers.indexOf(this.id) + 1; }
   Activate() { __call('activate_layer', { layer: this.id }); }
   Delete() { __call('vg_delete_layer', { layer: this.id }); }
+  MoveAbove(Layer) { __call('vg_layer_move', { layer: this.id, other: Layer.id, above: true }); }
+  MoveBelow(Layer) { __call('vg_layer_move', { layer: this.id, other: Layer.id, above: false }); }
   _add(kind, fill, stroke) {
     const a = { layer: this.id, kind: kind };
     if (fill !== undefined) a.fill = fill;
@@ -1317,7 +1343,9 @@ class Pages {
 // An export waiting for Finish (ExportBitmap / ExportEx).
 class ExportFilter {
   constructor(args) { this.args = args; }
-  Finish() { __call('vg_export', this.args); }
+  // The filter's settings a macro sets before Finish: Version picks the
+  // classic AI file (8 and older) or the newer one.
+  Finish() { __call('vg_export', Object.assign({ version: Number(this.Version) || 0 }, this.args)); }
   get HasDialog() { return false; }
   ShowDialog() { return true; }
   Reset() { }
@@ -1396,10 +1424,10 @@ class Document {
   }
   Export(FileName, Filter, Range, Options, PaletteOptions) {
     const fmt = __filterExt[Filter] || '';
-    __call('vg_export', { path: String(FileName), format: fmt, page: this._d.page });
+    __call('vg_export', { path: String(FileName), format: fmt, page: this._d.page, selection: Range === cdrSelection });
   }
   ExportEx(FileName, Filter, Range, Options, PaletteOptions) {
-    return new ExportFilter({ path: String(FileName), format: __filterExt[Filter] || '', page: this._d.page });
+    return new ExportFilter({ path: String(FileName), format: __filterExt[Filter] || '', page: this._d.page, selection: Range === cdrSelection });
   }
   ExportBitmap(FileName, Filter, Range, ImageType, Width, Height, ResolutionX, ResolutionY,
     AntiAliasingType, Dithered, Transparent, UseColorProfile, MaintainLayers, Compression, PaletteOptions, ExportArea) {
@@ -1542,7 +1570,205 @@ Object.defineProperty(Application, 'Status', { get() { return __status; }, confi
 Object.defineProperty(Application, 'CorelScript', { get() { return __corelScript; }, configurable: true });
 Object.defineProperty(Application, 'ColorManager', { get() { return __colorManager; }, configurable: true });
 Object.defineProperty(Application, 'FrameWork', { get() { return __no('Application.FrameWork', 'dockers and commands of other programs'); }, configurable: true });
-Object.defineProperty(Application, 'VBE', { get() { return __no('Application.VBE'); }, configurable: true });
+// Application.VBE (#5175): the running macro's own project, enough to
+// add, change and remove modules and forms from code. What it changes is
+// sent to the app (`vbe_put`) and kept in the project, so a form made
+// this way shows with `Show` in later runs. The app starts the run with
+// the project in `__vbe_src`.
+function __vbeRaise(n, what) {
+  if (typeof __v !== 'undefined' && __v.raise) __v.raise(n, what);
+  throw new Error(what);
+}
+const __vbeKinds = { std: 1, class: 2, form: 3, doc: 100 };
+const __vbeLetters = { 1: 'Module', 2: 'Class', 3: 'UserForm' };
+class __VbeCode {
+  constructor(c) { this._c = c; }
+  get _lines() { return this._c.m.code === '' ? [] : this._c.m.code.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n'); }
+  _put(lines) { this._c.m.code = lines.length ? lines.join('\r\n') + '\r\n' : ''; this._c.m.edited = true; this._c.p._send(); }
+  get CountOfLines() { return this._lines.length; }
+  get CountOfDeclarationLines() {
+    const l = this._lines; let n = 0;
+    for (let i = 0; i < l.length; i++) { if (/^\s*((Public|Private|Friend|Static)\s+)*(Sub|Function|Property)\b/i.test(l[i])) break; n = i + 1; }
+    return n;
+  }
+  get Name() { return this._c.Name; }
+  get Parent() { return this._c; }
+  Lines(StartLine, Count) { return this._lines.slice(StartLine - 1, StartLine - 1 + Count).join('\r\n'); }
+  AddFromString(String_) { const l = this._lines; this._put(l.concat(String(String_ === undefined ? '' : String_).replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n'))); }
+  InsertLines(Line, String_) { const l = this._lines; l.splice(Math.max(0, Line - 1), 0, ...String(String_).replace(/\r\n?/g, '\n').split('\n')); this._put(l); }
+  DeleteLines(StartLine, Count) { const l = this._lines; l.splice(StartLine - 1, Count === undefined ? 1 : Count); this._put(l); }
+  ReplaceLine(Line, String_) { const l = this._lines; if (Line >= 1 && Line <= l.length) { l[Line - 1] = String(String_); this._put(l); } }
+  AddFromFile() { __no('CodeModule.AddFromFile', 'add the module with Tools > Macros instead'); }
+}
+// A control on a form being designed from code.
+class __VbeControl {
+  constructor(d, c) { this._d = d; this._x = c; }
+  _set(k, v) { this._x[k] = v; this._x.dirty = true; this._d._send(); }
+  get Name() { return this._x.name; }
+  set Name(v) { this._set('name', String(v)); }
+  get Left() { return this._x.left; } set Left(v) { this._set('left', Number(v)); }
+  get Top() { return this._x.top; } set Top(v) { this._set('top', Number(v)); }
+  get Width() { return this._x.width; } set Width(v) { this._set('width', Number(v)); }
+  get Height() { return this._x.height; } set Height(v) { this._set('height', Number(v)); }
+  get Caption() { return this._x.caption; } set Caption(v) { this._set('caption', String(v)); }
+  get Text() { return this._x.value; } set Text(v) { this._set('value', String(v)); }
+  get Value() { return this._x.value; } set Value(v) { this._set('value', String(v)); }
+  get ControlTipText() { return this._x.tip || ''; } set ControlTipText(v) { this._set('tip', String(v)); }
+  get Tag() { return this._x.tag || ''; } set Tag(v) { this._set('tag', String(v)); }
+  get Enabled() { return this._x.enabled !== false; } set Enabled(v) { this._set('enabled', !!v); }
+  get Visible() { return this._x.visible !== false; } set Visible(v) { this._set('visible', !!v); }
+  get Default() { return !!this._x.default; } set Default(v) { this._set('default', !!v); }
+  get Cancel() { return !!this._x.cancel; } set Cancel(v) { this._set('cancel', !!v); }
+  get MultiLine() { return !!this._x.multiline; } set MultiLine(v) { this._set('multiline', !!v); }
+  get WordWrap() { return !!this._x.word_wrap; } set WordWrap(v) { this._set('word_wrap', !!v); }
+  get Style() { return this._x.list_style || 0; } set Style(v) { this._set('list_style', Number(v)); }
+  get GroupName() { return this._x.group_name || ''; } set GroupName(v) { this._set('group_name', String(v)); }
+  get Object() { return this; }
+  // The designer's list for a combo or list box is set at run time; these
+  // keep the items written into the form.
+  AddItem(Item) { const l = (this._x.items || []).slice(); l.push(String(Item)); this._set('items', l); }
+  Clear() { this._set('items', []); }
+  // Font: a view whose changes go into the control.
+  get Font() {
+    const c = this;
+    const f = () => c._x.font || { name: 'Tahoma', size: 8, bold: false, italic: false };
+    const put = (k, v) => { const n = Object.assign({}, f()); n[k] = v; c._set('font', n); };
+    return { get Name() { return f().name; }, set Name(v) { put('name', String(v)); },
+      get Size() { return f().size; }, set Size(v) { put('size', Number(v)); },
+      get Bold() { return f().bold; }, set Bold(v) { put('bold', !!v); },
+      get Italic() { return f().italic; }, set Italic(v) { put('italic', !!v); } };
+  }
+}
+class __VbeControls {
+  constructor(d) { this._d = d; }
+  get _l() { return this._d._f.controls; }
+  get Count() { return this._l.length; }
+  _find(Index) {
+    if (typeof Index === 'number' || (typeof Index === 'object' && Index !== null && typeof Index.valueOf() === 'number')) return this._l[Number(Index) - 1];
+    const n = String(Index).toLowerCase();
+    return this._l.find(c => c.name.toLowerCase() === n);
+  }
+  Item(Index) { const c = this._find(Index); if (!c) __vbeRaise(9, 'no control ' + Index); return new __VbeControl(this._d, c); }
+  Add(bstrProgID, Name, Visible) {
+    const kind = String(bstrProgID).replace(/^(Forms|MSForms)\./i, '').replace(/\.\d+$/, '');
+    let name = Name === undefined || Name === '' ? '' : String(Name);
+    if (!name) { let i = 1; while (this._find(kind + i)) i++; name = kind + i; }
+    if (this._find(name)) __vbeRaise(-2147024809, 'There is already a control named ' + name);
+    const c = { name: name, kind: kind, left: 0, top: 0, width: 72, height: 18, caption: '', value: '', isnew: true, dirty: true,
+      visible: Visible === undefined ? true : !!Visible };
+    if (/^label$|^commandbutton$|^checkbox$|^optionbutton$|^togglebutton$|^frame$/i.test(kind)) c.caption = name;
+    this._l.push(c);
+    this._d._send();
+    return new __VbeControl(this._d, c);
+  }
+  Remove(Index) { const c = this._find(Index); if (!c) __vbeRaise(9, 'no control ' + Index); this._l.splice(this._l.indexOf(c), 1); this._d._send(); }
+  [Symbol.iterator]() { return __iter(this._l.map(c => new __VbeControl(this._d, c))); }
+}
+// A form's designer: its size, caption and controls.
+class __VbeDesigner {
+  constructor(c) { this._c = c; }
+  get _f() { return this._c.m.form; }
+  _send() { this._f.edited = true; this._c.p._send(); }
+  get Controls() { return new __VbeControls(this); }
+  get Caption() { return this._f.caption; } set Caption(v) { this._f.caption = String(v); this._send(); }
+  get Width() { return this._f.width; } set Width(v) { this._f.width = Number(v); this._send(); }
+  get Height() { return this._f.height; } set Height(v) { this._f.height = Number(v); this._send(); }
+  get InsideWidth() { return this._f.width; } get InsideHeight() { return this._f.height; }
+  get Name() { return this._c.Name; }
+}
+class __VbeComponent {
+  constructor(p, m) { this.p = p; this.m = m; }
+  get Name() { return this.m.name; }
+  set Name(v) {
+    const n = String(v);
+    if (this.p.m.modules.some(x => x !== this.m && x.name.toLowerCase() === n.toLowerCase())) __vbeRaise(-2147024809, 'There is already a module named ' + n);
+    this.m.name = n; this.m.edited = true; this.p._send();
+  }
+  get Type() { return __vbeKinds[this.m.kind] || 1; }
+  get CodeModule() { return new __VbeCode(this); }
+  get Designer() { return this.m.kind === 'form' ? new __VbeDesigner(this) : null; }
+  get HasOpenDesigner() { return false; }
+  get Collection() { return this.p.VBComponents; }
+  // comp.Properties("Caption") = "x": the form's own properties.
+  get Properties() {
+    const c = this;
+    const map = { caption: 'Caption', width: 'Width', height: 'Height', name: 'Name' };
+    const prop = (k) => {
+      const key = map[String(k).toLowerCase()];
+      return { Name: key || String(k),
+        get Value() { if (key === 'Name') return c.Name; const d = c.Designer; return d && key ? d[key] : undefined; },
+        set Value(v) { if (key === 'Name') { c.Name = v; return; } const d = c.Designer; if (d && key) d[key] = v; } };
+    };
+    return { Item: (k) => prop(k), get Count() { return 4; }, __setItem: (args, v) => { prop(args[0]).Value = v; } };
+  }
+  Activate() { }
+  Export() { __no('VBComponent.Export', 'export modules with Tools > Macros instead'); }
+}
+class __VbeComponents {
+  constructor(p) { this.p = p; }
+  get Count() { return this.p.m.modules.length; }
+  get Parent() { return this.p; }
+  _find(Index) {
+    const l = this.p.m.modules;
+    if (typeof Index === 'number' || (typeof Index === 'object' && Index !== null && typeof Index.valueOf() === 'number')) return l[Number(Index) - 1];
+    const n = String(Index).toLowerCase();
+    return l.find(m => m.name.toLowerCase() === n);
+  }
+  Item(Index) { const m = this._find(Index); if (!m) __vbeRaise(9, 'Subscript out of range'); return new __VbeComponent(this.p, m); }
+  Add(ComponentType) {
+    const t = Number(ComponentType);
+    const kind = t === 2 ? 'class' : t === 3 ? 'form' : t === 1 ? 'std' : null;
+    if (!kind) __vbeRaise(5, 'Invalid procedure call or argument');
+    const base = __vbeLetters[t];
+    let i = 1; while (this._find(base + i)) i++;
+    const m = { name: base + i, kind: kind, code: '', isnew: true, edited: true };
+    if (kind === 'form') m.form = { caption: base + i, width: 240, height: 180, controls: [], edited: true };
+    this.p.m.modules.push(m);
+    this.p._send();
+    return new __VbeComponent(this.p, m);
+  }
+  Remove(VBComponent) {
+    const m = VBComponent instanceof __VbeComponent ? VBComponent.m : this._find(VBComponent);
+    const l = this.p.m.modules, i = l.indexOf(m);
+    if (i < 0) __vbeRaise(9, 'Subscript out of range');
+    l.splice(i, 1);
+    this.p._send();
+  }
+  Import() { __no('VBComponents.Import', 'add module files with Tools > Macros instead'); }
+  [Symbol.iterator]() { return __iter(this.p.m.modules.map(m => new __VbeComponent(this.p, m))); }
+}
+class __VbeProject {
+  constructor(m) { this.m = m; }
+  get Name() { return this.m.name; }
+  get Description() { return ''; }
+  get Protection() { return 0; }
+  get Mode() { return 0; }
+  get VBComponents() { return new __VbeComponents(this); }
+  get References() { return { Count: 0, Item: () => __vbeRaise(9, 'Subscript out of range'), [Symbol.iterator]: () => __iter([]) }; }
+  _send() {
+    __call('vbe_put', { project: { modules: this.m.modules.map(m => ({ name: m.name, orig: m.orig === undefined ? null : m.orig,
+      kind: m.kind, code: m.code, edited: !!m.edited, form: m.form || null })) } });
+  }
+}
+let __vbeProject = null;
+const __VBE = {
+  get _p() {
+    if (!__vbeProject) {
+      const src = typeof __vbe_src === 'object' && __vbe_src ? __vbe_src : null;
+      if (!src) __no('Application.VBE', 'only a macro run from a macro project can reach its project');
+      src.modules.forEach(m => { m.orig = m.name; });
+      __vbeProject = new __VbeProject(src);
+    }
+    return __vbeProject;
+  },
+  get VBProjects() { const p = this._p; return { Count: 1, Item: (i) => (i === 1 || String(i).toLowerCase() === p.Name.toLowerCase() ? p : __vbeRaise(9, 'Subscript out of range')), [Symbol.iterator]: () => __iter([p]) }; },
+  get ActiveVBProject() { return this._p; },
+  get Version() { return '7.01'; },
+  get MainWindow() { return { Visible: false }; },
+  get Windows() { return { Count: 0, [Symbol.iterator]: () => __iter([]) }; },
+  get CodePanes() { return { Count: 0, [Symbol.iterator]: () => __iter([]) }; },
+};
+Object.defineProperty(Application, 'VBE', { get() { return __VBE; }, configurable: true });
 Object.defineProperty(Application, 'UILanguage', { get() { return cdrEnglishUS; }, configurable: true });
 Application.CreateStructCreateOptions = function () { return { Units: cdrMillimeter, PageWidth: 210, PageHeight: 297, Resolution: 300 }; };
 Application.CreateDocumentEx = function () { return __no('Application.CreateDocumentEx', 'a macro works on the active drawing'); };
@@ -2029,6 +2255,18 @@ class Palette {
     const i = this._p.colors.findIndex(e => e.name.toLowerCase() === String(Name).toLowerCase());
     return i < 0 ? null : this.Color(i + 1);
   }
+  // The document palette can be changed (#5835); the Palette Manager's
+  // palettes are read only.
+  RemoveColor(Index) {
+    if (!this._doc) return __no('Palette.RemoveColor', 'only the document palette can be changed by macros');
+    __call('vg_doc_palette_remove', { index: Number(Index) });
+    this._p.colors.splice(Number(Index) - 1, 1);
+  }
+  AddColor(Color, Index) {
+    if (!this._doc) return __no('Palette.AddColor', 'only the document palette can be changed by macros');
+    __call('vg_doc_palette_add', { color: Color.v, index: Index === undefined ? 0 : Number(Index) });
+    this._p = __call('vg_doc_palette', {});
+  }
 }
 class __Palettes {
   constructor() { this._list = __call('vg_palettes', {}).palettes; }
@@ -2043,7 +2281,13 @@ class __Palettes {
 }
 Object.defineProperty(Application, 'Palettes', { get() { return new __Palettes(); }, configurable: true });
 Object.defineProperty(globalThis, 'Palettes', { get() { return new __Palettes(); }, configurable: true });
-__def(Document, 'Palette', function () { return new Palette(__call('vg_doc_palette', {})); });
+__def(Document, 'Palette', function () { const p = new Palette(__call('vg_doc_palette', {})); p._doc = true; return p; });
+// Document.AddColorsToDocPalette (#5835): the colours the drawing uses join
+// the document palette; with AddBitmapColors, also the colours its pictures
+// use most, up to MaxBitmapColors a picture (16 when left out).
+Document.prototype.AddColorsToDocPalette = function (AddBitmapColors, MaxBitmapColors) {
+  __call('vg_add_doc_colors', { bitmaps: !!AddBitmapColors, max: MaxBitmapColors === undefined ? 0 : Number(MaxBitmapColors) });
+};
 __def(Color, 'Name', function () {
   if (this._name) return this._name;
   if (this.v.model === 'spot') return __call('vg_ink_name', { ink: this.v.ink }).name;
@@ -2276,12 +2520,14 @@ globalThis.CreateStructExportOptions = Application.CreateStructExportOptions;
   Document.prototype.Export = function (FileName, Filter, Range, Options, PaletteOptions) {
     if (!Options || typeof Options !== 'object') return plain.call(this, FileName, Filter, Range, Options, PaletteOptions);
     __call('vg_export', { path: String(FileName), format: __filterExt[Filter] || '', page: this._d.page,
+      selection: Range === cdrSelection,
       w: Number(Options.SizeX) || 0, h: Number(Options.SizeY) || 0, dpi: Number(Options.ResolutionX) || 0 });
   };
   const ex = Document.prototype.ExportEx;
   Document.prototype.ExportEx = function (FileName, Filter, Range, Options, PaletteOptions) {
     if (!Options || typeof Options !== 'object') return ex.call(this, FileName, Filter, Range, Options, PaletteOptions);
     return new ExportFilter({ path: String(FileName), format: __filterExt[Filter] || '', page: this._d.page,
+      selection: Range === cdrSelection,
       w: Number(Options.SizeX) || 0, h: Number(Options.SizeY) || 0, dpi: Number(Options.ResolutionX) || 0 });
   };
 }

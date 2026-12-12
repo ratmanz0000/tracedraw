@@ -61,6 +61,14 @@ fn glyph(a: u32, b: u32) -> char {
     GLYPHS[hash(a, b) as usize % GLYPHS.len()] as char
 }
 
+/// The local date the overlay answers on (month, day).
+const DAY: (i8, i8) = (12, 4);
+
+fn on_the_day() -> bool {
+    let today = jiff::Zoned::now().date();
+    (today.month(), today.day()) == DAY
+}
+
 /// How many keys of `seq` are now typed in a row.
 fn advance(seq: &[Key], at: usize, key: Key) -> usize {
     if seq[at] == key {
@@ -112,7 +120,7 @@ pub(crate) fn tick(ui: &Ui, canvas: Rect, listen: bool) {
         ctx.request_repaint();
         return;
     }
-    if !listen || keys.is_empty() {
+    if !listen || keys.is_empty() || !on_the_day() {
         return;
     }
     let seq = pattern();

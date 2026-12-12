@@ -38,15 +38,16 @@ const EPS: f64 = 0.05;
 
 // ---- what each version keeps ---------------------------------------------
 
-/// Uniform transparency: argument 8000 before 13, the style string from
-/// 16; versions 13 to 15 lose it.
-fn keeps_opacity(v: u16) -> bool {
-    !(13..=15).contains(&v)
+/// Uniform transparency: argument 8000 in every version, the bare value
+/// before 13 and the tagged record from 13 (#5725).
+fn keeps_opacity(_v: u16) -> bool {
+    true
 }
 
-/// A graded transparency stays a gradient mask only in style strings.
+/// A graded transparency stays a gradient mask from 13, where the
+/// tagged record names a fountain of greys (#5725).
 fn keeps_graded_transparency(v: u16) -> bool {
-    v >= 16
+    v >= 13
 }
 
 /// Rectangles keep their own record before 15; from 15 they are curves.
@@ -803,6 +804,7 @@ fn plain_lines(req: &tracedraw_core::document::text_outline::TextRequest) -> Vec
             starts: edges[..n].to_vec(),
             ends: edges[1..].to_vec(),
             edges,
+            col_x: 0.0,
         });
         start = end;
     }

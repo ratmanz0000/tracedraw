@@ -102,6 +102,7 @@ impl Preset {
             clean_sketch: false,
             geometric: false,
             color_tolerance: 0.0,
+            noise: 0.0,
         }
     }
 }
@@ -207,9 +208,23 @@ pub struct Settings {
     /// shades the noise of a compressed picture splits a flat colour
     /// into (#4661). 0: only the shades the detail joins by itself.
     pub color_tolerance: f64,
+    /// Noise (#5448): patches of one colour smaller than this many
+    /// pixels of the art take the colour around them. 0: the size the
+    /// detail gives ([`speck_area`]).
+    pub noise: f64,
 }
 
 impl Settings {
+    /// The smallest patch kept, in pixels of the art: [`Settings::noise`]
+    /// when set, else what the detail gives.
+    pub fn speck(&self) -> usize {
+        if self.noise >= 1.0 {
+            self.noise.round() as usize
+        } else {
+            speck_area(self.detail)
+        }
+    }
+
     /// Whether the background is removed at all.
     pub fn removes_background(&self) -> bool {
         self.remove != Remove::None
@@ -1027,8 +1042,16 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
             |end, other| {
                 let c = raw_colors[end];
                 if black_white {
-                    return (0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
-                        >= 128.0) as usize;
+                    // Black or white by its lightness, where that colour
+                    // is still in the trace: a picture all black (or all
+                    // white) keeps one colour, at its own place (#5183).
+                    let light = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
+                        >= 128.0;
+                    let want = if light { [255; 3] } else { [0; 3] };
+                    return palette
+                        .iter()
+                        .position(|p| *p == want)
+                        .unwrap_or(cleaned[end]);
                 }
                 let kept = cleaned[end];
                 let true_end = palette
@@ -1102,16 +1125,18 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
     // Specks: patches of one colour smaller than the detail allows take
     // the colour around them, so stray dots and the fringes of soft edges
     // do not become curves of their own (#611).
-    despeckle_of(
-        &mut labels,
-        w,
-        h,
-        area(speck_area(s.detail)),
-        area(dot_area(s.detail)),
-        (enlarged * enlarged).round() as usize,
-        &palette,
-        cancel,
-    );
+    // With Noise set (#5448) every spot below it goes: no small dot,
+    // glint or gap is kept for standing out (their least sizes, counted
+    // in `unit`s, are put out of reach).
+    let (keep, unit) = if s.noise >= 1.0 {
+        (area(s.speck()), usize::MAX / 64)
+    } else {
+        (
+            area(dot_area(s.speck())),
+            (enlarged * enlarged).round() as usize,
+        )
+    };
+    despeckle_of(&mut labels, w, h, area(s.speck()), keep, unit, &palette, cancel);
     if cancelled(cancel) {
         return None;
     }
@@ -1147,14 +1172,14 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
     // The specks a compressed picture leaves along its edges (the
     // rings of lighter and darker pixels beside a strong edge) go to
     // the colour beside them they are a shade of (#5087).
-    if speck_area(s.detail) > 1 && !black_white {
-        let most = area((3 * speck_area(s.detail)).max(EDGE_SPECK_AREA));
+    if s.speck() > 1 && !black_white {
+        let most = area((3 * s.speck()).max(EDGE_SPECK_AREA));
         let ringing = enlarged <= 1.0 && is_compressed(img);
         join_edge_specks(&mut labels, w, h, &palette, most, ringing);
     }
     // The one-pixel bumps and notches left along the edges go, so the
     // curves fitted to them are smooth (#1250).
-    if speck_area(s.detail) > 1 {
+    if s.speck() > 1 {
         smooth_labels(&mut labels, w, h, cancel)?;
     }
     let art = !black_white && flat_art(img);
@@ -1164,7 +1189,11 @@ fn outline(img: &RgbaImage, s: &Settings, cancel: Option<&Cancel>) -> Option<Vec
     // The bands of a gradient are one region again, drawn as a blend
     // (#2929).
     let (palette, blends) = if art {
-        crate::trace_blend::join_blends(&mut labels, w, h, palette, &raw_colors, &edges, cancel)?
+        let base = palette.len();
+        let (mut palette, blends) =
+            crate::trace_blend::join_blends(&mut labels, w, h, palette, &raw_colors, &edges, cancel)?;
+        keep_to_count(&labels, &mut palette, base, s.colors.clamp(2, 256) as usize);
+        (palette, blends)
     } else {
         let none = vec![None; palette.len()];
         (palette, none)
@@ -2166,6 +2195,60 @@ fn flat_art(img: &RgbaImage) -> bool {
 /// How far along the way from the colour around it to a full colour a
 /// thin colour must lie to be that colour drawn thin.
 const THIN_SHARE: f64 = 0.3;
+
+/// The number of colours asked for holds with blends in the trace too
+/// (#5221): each region joined from the bands of a blend has a palette
+/// colour of its own after `base` (its mean colour), and a picture with
+/// many blends came out with far more colours than asked for. While the
+/// colours in use outnumber `count`, the joined regions whose own colour
+/// lies nearest a colour of the reduction take that colour instead,
+/// the nearest first; the regions are still drawn with their blends.
+fn keep_to_count(labels: &[usize], palette: &mut [[u8; 3]], base: usize, count: usize) {
+    let base = base.min(palette.len());
+    if palette.len() <= base {
+        return;
+    }
+    let mut used = vec![false; palette.len()];
+    for &l in labels {
+        if let Some(u) = used.get_mut(l) {
+            *u = true;
+        }
+    }
+    let targets: Vec<[u8; 3]> = {
+        let own: Vec<[u8; 3]> = (0..base).filter(|i| used[*i]).map(|i| palette[i]).collect();
+        if own.is_empty() {
+            palette[..base].to_vec()
+        } else {
+            own
+        }
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let distinct = |p: &[[u8; 3]]| {
+        let mut seen: Vec<[u8; 3]> = Vec::new();
+        for (i, c) in p.iter().enumerate() {
+            if used[i] && !seen.contains(c) {
+                seen.push(*c);
+            }
+        }
+        seen.len()
+    };
+    let mut added: Vec<(u32, usize, [u8; 3])> = (base..palette.len())
+        .filter(|i| used[*i])
+        .map(|i| {
+            let t = targets[nearest(&targets, palette[i])];
+            (distance2(palette[i], t), i, t)
+        })
+        .collect();
+    added.sort_unstable();
+    for (_, i, t) in added {
+        if distinct(palette) <= count {
+            break;
+        }
+        palette[i] = t;
+    }
+}
 
 /// The colours of thin strokes take the full colour they are a faint
 /// copy of (#2927): a colour with no flat pixel anywhere (every stroke
@@ -4161,11 +4244,11 @@ const ALL_DETAIL: f64 = 99.5;
 const NOISE_STAYS: f64 = 88.0;
 
 /// The smallest dot of the art kept however small the detail asks
-/// patches to be: a quarter of [`speck_area`], at least 2 pixels (4 at
-/// the Clipart detail of 60), so the dots of a halftone and the ends of
-/// fine hatching stay.
-fn dot_area(detail: f64) -> usize {
-    (speck_area(detail) / 4).max(2)
+/// patches to be: a quarter of the smallest patch kept
+/// ([`Settings::speck`]), at least 2 pixels (4 at the Clipart detail of
+/// 60), so the dots of a halftone and the ends of fine hatching stay.
+fn dot_area(speck: usize) -> usize {
+    (speck / 4).max(2)
 }
 
 /// How far (RGB distance) a small patch's colour must be from every
@@ -5582,6 +5665,32 @@ mod tests {
             pal.contains(&[0, 0, 0]) && pal.iter().any(|c| c[0] > 245),
             "{pal:?}"
         );
+    }
+
+    /// Black and white line art whose every pixel comes out black keeps
+    /// one colour: a light grey hairline the smoothing darkens, along
+    /// the top of a picture on a clear background, is black, and the
+    /// end of its edge, light in the picture, takes black too instead of
+    /// the white no longer among the colours, which stopped the program
+    /// (#5183).
+    #[test]
+    fn line_art_of_one_colour_traces_without_stopping() {
+        let w = 60u32;
+        let mut img = RgbaImage::from_pixel(w, w, Rgba([0, 0, 0, 0]));
+        for x in 0..w {
+            img.put_pixel(x, 0, Rgba([130, 130, 130, 255]));
+            for y in 1..4 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 10..50 {
+            for x in 10..22 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let t = trace(&img, &Preset::LineArt.settings());
+        assert!(!t.is_empty());
+        assert!(t.iter().all(|t| t.color.to_rgb8() == [0, 0, 0]));
     }
 
     #[test]
@@ -8064,6 +8173,42 @@ mod tests {
         assert_eq!(denoise_passes(60.0), 2);
     }
 
+    /// Noise (#5448) sets the smallest spot kept, whatever the detail: a
+    /// dot of six by six pixels stays at a high detail, goes once Noise
+    /// asks for spots of 100 pixels, and the square stays either way.
+    #[test]
+    fn noise_takes_out_spots_smaller_than_it_asks_whatever_the_detail() {
+        let black = [0u8, 0, 0];
+        let img = antialiased(200, |x, y| {
+            let square = (40.0..90.0).contains(&x) && (40.0..90.0).contains(&y);
+            let dot = (140.0..146.0).contains(&x) && (100.0..106.0).contains(&y);
+            if square || dot {
+                black
+            } else {
+                WHITE
+            }
+        });
+        let pieces = |noise: f64| {
+            let mut s = Preset::Logo.settings();
+            s.detail = 95.0;
+            s.noise = noise;
+            let t = trace(&img, &s);
+            assert_eq!(t.len(), 1, "one colour");
+            t[0].path
+                .elements()
+                .iter()
+                .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(..)))
+                .count()
+        };
+        assert_eq!(pieces(0.0), 2, "the detail keeps the dot");
+        assert_eq!(pieces(100.0), 1, "Noise takes it out");
+        let mut s = Preset::Logo.settings();
+        s.detail = 95.0;
+        assert_eq!(s.speck(), speck_area(95.0));
+        s.noise = 40.0;
+        assert_eq!(s.speck(), 40);
+    }
+
     /// A picture enlarged four times is measured in pixels of the art:
     /// a dot of two by two pixels is a quarter of a pixel of the art and
     /// a speck, where it stays in a picture traced as it is; the curves
@@ -8705,5 +8850,45 @@ mod photo_tests {
         let mut plain = marked.clone();
         join_edge_specks(&mut plain, w, h, &palette, 12, false);
         assert_eq!(plain, marked);
+    }
+}
+
+#[cfg(test)]
+mod color_count_tests {
+    use super::*;
+
+    /// Bars of blends beside flat bars come out with no more colours
+    /// than asked for (#5221), and the bars are still drawn with their
+    /// blends.
+    #[test]
+    fn blends_keep_to_the_number_of_colours() {
+        let img = RgbaImage::from_fn(240, 240, |x, y| {
+            let (x, y) = (x as f64, y as f64);
+            let t = (x - 20.0) / 200.0;
+            let c: [u8; 3] = if !(20.0..220.0).contains(&x) || (y as usize % 40) < 8 {
+                [255, 255, 255]
+            } else {
+                match (y / 40.0) as usize {
+                    0 => [230, (30.0 + 190.0 * t) as u8, 20],
+                    1 => [(20.0 + 200.0 * t) as u8, 40, 200],
+                    2 => [40, 160, (40.0 + 200.0 * t) as u8],
+                    3 => [200, 30, 30],
+                    4 => [(250.0 - 200.0 * t) as u8, (250.0 - 200.0 * t) as u8, 0],
+                    _ => [10, 10, 10],
+                }
+            };
+            image::Rgba([c[0], c[1], c[2], 255])
+        });
+        for n in [3u32, 5, 11] {
+            for preset in [Preset::DetailedLogo, Preset::Clipart] {
+                let mut s = preset.settings();
+                s.colors = n;
+                s.optimize = false;
+                let t = trace(&img, &s);
+                let colours = color_counts(&t).len();
+                assert!(colours <= n as usize, "{n} {preset:?}: {colours} colours");
+                assert!(t.iter().filter(|t| t.blend.is_some()).count() >= 3, "{n} {preset:?}");
+            }
+        }
     }
 }

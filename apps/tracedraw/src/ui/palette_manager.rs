@@ -190,6 +190,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     {
         crate::ui::palette_bars::start_new_palette(app);
     }
+    // Import Palette Library: palette files one owns kept in the list.
+    if ui
+        .ibutton("menu.window.palette_import_library")
+        .rich_tip(crate::ui::tips::keyed("menu.window.palette_import_library"))
+        .clicked()
+    {
+        app.import_palette_library();
+    }
     ui.add_space(2.0);
     size_controls(app, ui);
     ui.add_space(4.0);

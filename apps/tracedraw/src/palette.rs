@@ -309,6 +309,52 @@ pub fn gray_palette() -> Vec<(String, Color)> {
         .collect()
 }
 
+/// The open spot palette (D#1600): spot inks made by a formula, not
+/// taken from any colour book, so anyone can rebuild, share and embed
+/// it. Each ink is a CIE L*a*b* colour on a grid of lightness (L 30 to
+/// 90), chroma (C 20 to 80) and hue (every 30 degrees), kept only when it
+/// fits the screen's colours, plus a row of neutral grays. The name holds
+/// the exact values ("OS L60 C40 H120"), the process stand-in comes from
+/// them.
+pub fn open_spot_palette() -> Vec<(String, Color)> {
+    let mut v = Vec::new();
+    for l in [20u32, 30, 40, 50, 60, 70, 80, 90] {
+        let name = format!("OS L{l} C0 H0");
+        v.push((name.clone(), spot_color(&name, Color::Lab { l: l as f32, a: 0.0, b: 0.0 })));
+    }
+    for h in (0..360u32).step_by(30) {
+        for l in [30u32, 45, 60, 75, 90] {
+            for c in [20u32, 40, 60, 80] {
+                let (a, b) = open_spot_ab(c as f32, h as f32);
+                let lab = Color::Lab { l: l as f32, a, b };
+                if !lab_fits_screen(l as f32, a, b) {
+                    continue;
+                }
+                let name = format!("OS L{l} C{c} H{h}");
+                v.push((name.clone(), spot_color(&name, lab)));
+            }
+        }
+    }
+    v
+}
+
+/// a* and b* of chroma `c` at hue `h` degrees.
+fn open_spot_ab(c: f32, h: f32) -> (f32, f32) {
+    let r = h.to_radians();
+    ((c * r.cos() * 100.0).round() / 100.0, (c * r.sin() * 100.0).round() / 100.0)
+}
+
+/// Whether a Lab colour comes back from sRGB within half a unit.
+fn lab_fits_screen(l: f32, a: f32, b: f32) -> bool {
+    let [r, g, bb] = tracedraw_core::color::lab_to_rgb(l, a, b);
+    match (Color::Rgb { r, g, b: bb }).convert_to("Lab") {
+        Color::Lab { l: l2, a: a2, b: b2 } => {
+            (l - l2).abs() < 0.5 && (a - a2).abs() < 0.5 && (b - b2).abs() < 0.5
+        }
+        _ => false,
+    }
+}
+
 pub fn builtin_palettes() -> Vec<Palette> {
     vec![
         Palette {
@@ -339,13 +385,30 @@ pub fn builtin_palettes() -> Vec<Palette> {
             builtin: true,
             path: None,
         },
+        Palette {
+            name: "Open Spot Colors".into(),
+            key: "palette.open_spot",
+            colors: open_spot_palette(),
+            builtin: true,
+            path: None,
+        },
     ]
 }
 
 // ----- palette files ---------------------------------------------------------
 
 /// The extensions Open Palette accepts, in the order its filter lists them.
-pub const PALETTE_EXTENSIONS: &[&str] = &["tdpal", "xml", "gpl", "ase", "aco", "json"];
+pub const PALETTE_EXTENSIONS: &[&str] =
+    &["tdpal", "xml", "gpl", "ase", "aco", "acb", "cpl", "json"];
+
+/// The folder Import Palette Library keeps palettes in (`palettes` in
+/// the settings folder); every palette file there is listed at start.
+pub fn library_dir() -> Option<std::path::PathBuf> {
+    if crate::files::WEB {
+        return None;
+    }
+    crate::settings::config_dir().map(|d| d.join("palettes"))
+}
 
 /// A file filter label naming its extensions, "Palettes (*.tdpal, *.xml)":
 /// some file dialogs show only the label, so the label lists them (#882).
@@ -354,7 +417,8 @@ pub fn filter_label(name: &str, extensions: &[&str]) -> String {
     format!("{name} ({})", list.join(", "))
 }
 
-/// Load a palette from .tdpal (JSON), .xml, .gpl, .ase or .aco.
+/// Load a palette from .tdpal (JSON), .xml, .gpl, .ase, .aco, .acb or
+/// .cpl.
 pub fn load_palette(path: &std::path::Path) -> Result<Palette, String> {
     let ext = path
         .extension()
@@ -375,6 +439,21 @@ pub fn load_palette(path: &std::path::Path) -> Result<Palette, String> {
         }
         "ase" => parse_ase(&crate::files::read(path).map_err(|e| e.to_string())?),
         "aco" => parse_aco(&crate::files::read(path).map_err(|e| e.to_string())?),
+        "acb" | "cpl" => {
+            let bytes = crate::files::read(path).map_err(|e| e.to_string())?;
+            let (title, colors) = if ext == "acb" {
+                parse_acb(&bytes)
+            } else {
+                parse_cpl(&bytes)
+            };
+            if colors.is_empty() {
+                return Err(format!("no colours could be read from {}", path.display()));
+            }
+            if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+                name = t.trim().to_string();
+            }
+            colors
+        }
         "xml" => parse_xml(&crate::files::read(path).map_err(|e| e.to_string())?)?,
         "tdpal" | "json" => {
             let src = crate::files::read_to_string(path).map_err(|e| e.to_string())?;
@@ -430,7 +509,7 @@ pub fn save_palette(p: &Palette, path: &std::path::Path) -> Result<(), String> {
             }
             s.into_bytes()
         }
-        _ => {
+        "tdpal" | "json" | "" => {
             let entries: Vec<serde_json::Value> = p
                 .colors
                 .iter()
@@ -439,6 +518,10 @@ pub fn save_palette(p: &Palette, path: &std::path::Path) -> Result<(), String> {
             serde_json::to_vec_pretty(&serde_json::json!({"name": p.name, "colors": entries}))
                 .map_err(|e| e.to_string())?
         }
+        // A colour book, a .cpl, .aco or .xml palette is read but never
+        // written over: a TraceDraw palette in its place would make the
+        // file unreadable to the program it came from.
+        other => return Err(format!("palettes are not written as .{other}; use Save As")),
     };
     crate::files::write(path, data).map_err(|e| e.to_string())
 }
@@ -506,10 +589,16 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Vec<(String, Color)>, String> {
         let tag = &tail[..end];
         rest = &tail[end..];
         let cs = xml_attribute(tag, "cs").unwrap_or_default();
-        if let Some(look) = inks.get(&cs.trim().to_lowercase()) {
+        if let Some(&(look, process)) = inks.get(&cs.trim().to_lowercase()) {
             let name = xml_attribute(tag, "name")
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| cs.trim().to_string());
+            if process {
+                // A named colour space marked process="true" is a process
+                // colour with a name, not an ink of its own (#5252).
+                colors.push((name, look));
+                continue;
+            }
             let tint = xml_attribute(tag, "tints")
                 .and_then(|t| {
                     t.split(',')
@@ -518,7 +607,7 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Vec<(String, Color)>, String> {
                 })
                 .filter(|v| v.is_finite())
                 .map_or(1.0, |v| v.clamp(0.0, 1.0));
-            let mut c = spot_color(cs.trim(), *look);
+            let mut c = spot_color(cs.trim(), look);
             if let Color::Spot { tint: t, .. } = &mut c {
                 *t = tint;
             }
@@ -542,8 +631,10 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Vec<(String, Color)>, String> {
 
 /// The spot inks an XML palette names in `<colorspaces>`, by their names
 /// in lower case, each with its look (CMYK when given, else the first look
-/// that can be read), and the rest of the file without that section.
-fn xml_colorspaces(text: &str) -> (std::collections::HashMap<String, Color>, String) {
+/// that can be read) and whether it is marked `process="true"` (a named
+/// process colour, not an ink), and the rest of the file without that
+/// section.
+fn xml_colorspaces(text: &str) -> (std::collections::HashMap<String, (Color, bool)>, String) {
     let mut inks = std::collections::HashMap::new();
     let Some(start) = text.find("<colorspaces") else {
         return (inks, text.to_string());
@@ -573,8 +664,10 @@ fn xml_colorspaces(text: &str) -> (std::collections::HashMap<String, Color>, Str
             .find(|(_, c)| matches!(c, Color::Cmyk { .. }))
             .or(looks.first())
             .map(|(_, c)| *c);
+        let process = xml_attribute(open, "process")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
         if let Some(look) = look {
-            inks.entry(name.trim().to_lowercase()).or_insert(look);
+            inks.entry(name.trim().to_lowercase()).or_insert((look, process));
         }
     }
     let page = format!("{}{}", &text[..start], &text[end..]);
@@ -674,9 +767,10 @@ pub fn spot_color(name: &str, c: Color) -> Color {
     }
 }
 
-/// A swatch exchange file of `colors` (#4564): every colour an RGB
-/// entry of the normal colour type, named as given (the layout
-/// `parse_ase` reads).
+/// A swatch exchange file of `colors` (#4564), named as given (the
+/// layout `parse_ase` reads): CMYK, Lab and gray colours in their own
+/// model, a spot colour as a spot entry with its process stand-in, every
+/// other colour as RGB.
 pub fn write_ase(colors: &[(String, Color)]) -> Vec<u8> {
     let mut d = Vec::new();
     d.extend_from_slice(b"ASEF");
@@ -691,11 +785,18 @@ pub fn write_ase(colors: &[(String, Color)]) -> Vec<u8> {
             body.extend_from_slice(&u.to_be_bytes());
         }
         body.extend_from_slice(&0u16.to_be_bytes());
-        body.extend_from_slice(b"RGB ");
-        for v in c.to_rgb_f32() {
+        let (model, values, kind): (&[u8; 4], Vec<f32>, u16) = match *c {
+            Color::Cmyk { c, m, y, k } => (b"CMYK", vec![c, m, y, k], 2),
+            Color::Spot { c, m, y, k, .. } => (b"CMYK", vec![c, m, y, k], 1),
+            Color::Lab { l, a, b } => (b"LAB ", vec![l / 100.0, a, b], 2),
+            Color::Gray { v } => (b"Gray", vec![v], 2),
+            _ => (b"RGB ", c.to_rgb_f32().to_vec(), 2),
+        };
+        body.extend_from_slice(model);
+        for v in values {
             body.extend_from_slice(&v.to_be_bytes());
         }
-        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&kind.to_be_bytes());
         d.extend_from_slice(&1u16.to_be_bytes());
         d.extend_from_slice(&(body.len() as u32).to_be_bytes());
         d.extend_from_slice(&body);
@@ -775,17 +876,35 @@ pub fn parse_ase(d: &[u8]) -> Vec<(String, Color)> {
     out
 }
 
-/// Adobe Color (.aco) version 1 and 2.
+/// A colour swatches file (.aco): the list without names, the list with
+/// names, or one after the other; RGB, HSB, CMYK, Lab, grey and CMYK
+/// in hundredths of a percent.
 pub fn parse_aco(d: &[u8]) -> Vec<(String, Color)> {
-    let mut out = Vec::new();
-    let Some(version) = be_u16(d, 0) else {
-        return out;
+    let Some(mut version) = be_u16(d, 0) else {
+        return Vec::new();
     };
-    let count = be_u16(d, 2).unwrap_or(0) as usize;
+    let mut count = be_u16(d, 2).unwrap_or(0) as usize;
     let mut pos = 4;
+    // A file usually holds the colours twice: a first list without
+    // names, then a second one (version 2) with them. The named list is
+    // the one read when it is there.
+    if version == 1 {
+        let second = 4 + count * 10;
+        if be_u16(d, second) == Some(2) {
+            version = 2;
+            count = be_u16(d, second + 2).unwrap_or(0) as usize;
+            pos = second + 4;
+        }
+    }
+    let mut out = Vec::new();
     for i in 0..count {
         let Some(space) = be_u16(d, pos) else { break };
+        if pos + 10 > d.len() {
+            break;
+        }
         let w = |k: usize| be_u16(d, pos + 2 + 2 * k).unwrap_or(0) as f32;
+        // Lab's a and b are signed.
+        let signed = |k: usize| be_u16(d, pos + 2 + 2 * k).unwrap_or(0) as i16 as f32;
         let color = match space {
             0 => Color::Rgb {
                 r: w(0) / 65535.0,
@@ -806,30 +925,303 @@ pub fn parse_aco(d: &[u8]) -> Vec<(String, Color)> {
                 y: 1.0 - w(2) / 65535.0,
                 k: 1.0 - w(3) / 65535.0,
             },
+            // Lightness 0 to 10000 for 0 to 100; a and b in hundredths.
+            7 => Color::Lab {
+                l: (w(0) / 100.0).clamp(0.0, 100.0),
+                a: (signed(1) / 100.0).clamp(-128.0, 127.0),
+                b: (signed(2) / 100.0).clamp(-128.0, 127.0),
+            },
             8 => Color::Gray {
-                v: 1.0 - w(0) / 10000.0,
+                v: (1.0 - w(0) / 10000.0).clamp(0.0, 1.0),
+            },
+            // Inks from 0 to 10000 for 0 to 100%.
+            9 => Color::Cmyk {
+                c: (w(0) / 10000.0).clamp(0.0, 1.0),
+                m: (w(1) / 10000.0).clamp(0.0, 1.0),
+                y: (w(2) / 10000.0).clamp(0.0, 1.0),
+                k: (w(3) / 10000.0).clamp(0.0, 1.0),
             },
             _ => Color::BLACK,
         };
         pos += 10;
         let mut name = format!("Color {}", i + 1);
         if version == 2 {
-            // u16 zero? then u32 length (chars incl. null) and UTF-16BE.
-            let _ = be_u16(d, pos);
-            let len = be_u32(d, pos + 2).unwrap_or(0) as usize;
-            let start = pos + 6;
-            let mut units = Vec::new();
-            for k in 0..len.saturating_sub(1) {
-                if let Some(u) = be_u16(d, start + 2 * k) {
-                    units.push(u);
-                }
+            // The name: how many UTF-16 units it has, its closing null
+            // counted, in four bytes; then the units.
+            let len = be_u32(d, pos).unwrap_or(0) as usize;
+            let start = pos + 4;
+            let Some(end) = len.checked_mul(2).and_then(|n| start.checked_add(n)) else {
+                break;
+            };
+            if end > d.len() {
+                break;
             }
-            name = String::from_utf16_lossy(&units);
-            pos = start + len * 2;
+            let units: Vec<u16> = (0..len)
+                .filter_map(|k| be_u16(d, start + 2 * k))
+                .filter(|u| *u != 0)
+                .collect();
+            let read = String::from_utf16_lossy(&units);
+            if !read.trim().is_empty() {
+                name = read;
+            }
+            pos = end;
         }
         out.push((name, color));
     }
     out
+}
+
+/// A colour book's text: a 4-byte count of UTF-16BE units, then the
+/// units (a closing null dropped). A text of the form `$$$/key=Value`
+/// stands for its value. Returns the text and where the next field starts.
+fn acb_text(d: &[u8], pos: usize) -> Option<(String, usize)> {
+    let n = be_u32(d, pos)? as usize;
+    let start = pos + 4;
+    let end = start.checked_add(n.checked_mul(2)?)?;
+    if end > d.len() {
+        return None;
+    }
+    let units: Vec<u16> = (0..n)
+        .filter_map(|k| be_u16(d, start + 2 * k))
+        .filter(|u| *u != 0)
+        .collect();
+    let mut text = String::from_utf16_lossy(&units);
+    if text.starts_with("$$$/") {
+        text = text.split_once('=').map(|(_, v)| v.to_string()).unwrap_or_default();
+    }
+    Some((text.replace("^R", "\u{ae}").replace("^C", "\u{a9}"), end))
+}
+
+/// A colour book (.acb): the book's title and its colours, each named
+/// with the book's prefix and suffix around the colour's own name. The
+/// colours of a book marked as spot inks (or not marked at all) come as
+/// spot colours named that way; a process book's as plain colours. Empty
+/// places in the book's pages are left out.
+pub fn parse_acb(d: &[u8]) -> (Option<String>, Vec<(String, Color)>) {
+    let mut out = Vec::new();
+    if d.len() < 8 || &d[0..4] != b"8BCB" {
+        return (None, out);
+    }
+    let mut pos = 8;
+    let mut texts = Vec::new();
+    for _ in 0..4 {
+        let Some((t, next)) = acb_text(d, pos) else {
+            return (None, out);
+        };
+        texts.push(t);
+        pos = next;
+    }
+    let (Some(count), Some(space)) = (be_u16(d, pos), be_u16(d, pos + 6)) else {
+        return (None, out);
+    };
+    pos += 8;
+    let parts = match space {
+        0 | 7 => 3,
+        2 => 4,
+        _ => return (texts.first().cloned(), out),
+    };
+    let spot = !d.ends_with(b"spflproc");
+    let (prefix, suffix) = (texts[1].clone(), texts[2].clone());
+    for _ in 0..count {
+        let Some((own, next)) = acb_text(d, pos) else { break };
+        let at = next + 6;
+        let Some(v) = d.get(at..at + parts) else { break };
+        pos = at + parts;
+        if own.trim().is_empty() {
+            continue;
+        }
+        let f = |k: usize| f32::from(v[k]);
+        let color = match space {
+            0 => Color::Rgb {
+                r: f(0) / 255.0,
+                g: f(1) / 255.0,
+                b: f(2) / 255.0,
+            },
+            2 => Color::Cmyk {
+                c: (255.0 - f(0)) / 255.0,
+                m: (255.0 - f(1)) / 255.0,
+                y: (255.0 - f(2)) / 255.0,
+                k: (255.0 - f(3)) / 255.0,
+            },
+            _ => Color::Lab {
+                l: f(0) / 2.55,
+                a: f(1) - 128.0,
+                b: f(2) - 128.0,
+            },
+        };
+        let name = format!("{prefix}{own}{suffix}").trim().to_string();
+        let color = if spot { spot_color(&name, color) } else { color };
+        out.push((name, color));
+    }
+    (texts.first().cloned(), out)
+}
+
+fn le_u16(d: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*d.get(i)?, *d.get(i + 1)?]))
+}
+fn le_u32(d: &[u8], i: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([*d.get(i)?, *d.get(i + 1)?, *d.get(i + 2)?, *d.get(i + 3)?]))
+}
+
+/// A text of a .cpl palette: a byte count, then that many Latin-1
+/// characters (`wide` false) or UTF-16LE units.
+fn cpl_text(d: &[u8], pos: usize, wide: bool) -> Option<(String, usize)> {
+    let n = *d.get(pos)? as usize;
+    let start = pos + 1;
+    let end = start + if wide { 2 * n } else { n };
+    let bytes = d.get(start..end)?;
+    let text = if wide {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .filter(|u| *u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().filter(|b| **b != 0).map(|b| char::from(*b)).collect()
+    };
+    Some((text, end))
+}
+
+/// One colour value of a .cpl palette: a 2-byte model, 2 bytes, then 8
+/// bytes of values laid out by the model. None for a model not read.
+fn cpl_value(d: &[u8], pos: usize) -> Option<Color> {
+    let model = le_u16(d, pos)?;
+    let v = d.get(pos + 4..pos + 12)?;
+    let b = |k: usize| f32::from(v[k]);
+    Some(match model {
+        2 => Color::Cmyk {
+            c: b(4) / 100.0,
+            m: b(5) / 100.0,
+            y: b(6) / 100.0,
+            k: b(7) / 100.0,
+        },
+        3 | 17 => Color::Cmyk {
+            c: b(4) / 255.0,
+            m: b(5) / 255.0,
+            y: b(6) / 255.0,
+            k: b(7) / 255.0,
+        },
+        4 => Color::Cmyk {
+            c: b(4) / 255.0,
+            m: b(5) / 255.0,
+            y: b(6) / 255.0,
+            k: 0.0,
+        },
+        5 | 21 => Color::Rgb {
+            r: b(6) / 255.0,
+            g: b(5) / 255.0,
+            b: b(4) / 255.0,
+        },
+        6 => Color::Hsb {
+            h: f32::from(u16::from_le_bytes([v[4], v[5]])),
+            s: b(6) / 255.0,
+            b: b(7) / 255.0,
+        },
+        7 => Color::Hsl {
+            h: f32::from(u16::from_le_bytes([v[4], v[5]])),
+            l: b(6) / 255.0,
+            s: b(7) / 255.0,
+        },
+        9 => Color::Gray { v: 1.0 - b(4) / 255.0 },
+        12 => Color::Lab {
+            l: b(4) * 100.0 / 255.0,
+            a: f32::from(v[5] as i8),
+            b: f32::from(v[6] as i8),
+        },
+        18 => Color::Lab {
+            l: b(4) * 100.0 / 255.0,
+            a: b(5) - 128.0,
+            b: b(6) - 128.0,
+        },
+        _ => return None,
+    })
+}
+
+/// A .cpl palette, in each of its layouts (told apart by the first two
+/// bytes): its name and its colours. The colours of a spot-ink palette
+/// come as spot colours named as the palette names them; places marked
+/// unassigned are left out.
+pub fn parse_cpl(d: &[u8]) -> (Option<String>, Vec<(String, Color)>) {
+    let mut out = Vec::new();
+    let Some(version) = be_u16(d, 0) else {
+        return (None, out);
+    };
+    let mut title = None;
+    let mut kind = 0u16;
+    let mut spot = false;
+    let (count, mut pos) = match version {
+        0xDCDC => {
+            let Some((t, next)) = cpl_text(d, 2, false) else {
+                return (None, out);
+            };
+            title = Some(t);
+            (le_u16(d, next), next + 2)
+        }
+        0xCCBC | 0xCCDC => (le_u16(d, 2), 4),
+        0xCDBC | 0xCDDC | 0xDDDC | 0xCDDD => {
+            // A table of numbered sections: 0 the name, 1 the palette's
+            // kind, 2 the colours (their count first).
+            let n = le_u32(d, 2).unwrap_or(0).min(64) as usize;
+            let mut at = std::collections::HashMap::new();
+            for k in 0..n {
+                let (Some(id), Some(off)) = (le_u32(d, 6 + 8 * k), le_u32(d, 10 + 8 * k)) else {
+                    return (None, out);
+                };
+                at.insert(id, off as usize);
+            }
+            let (Some(&name_at), Some(&kind_at), Some(&colors_at)) =
+                (at.get(&0), at.get(&1), at.get(&2))
+            else {
+                return (None, out);
+            };
+            title = cpl_text(d, name_at, version != 0xCDDC).map(|t| t.0);
+            kind = le_u16(d, kind_at).unwrap_or(0);
+            spot = matches!(
+                kind,
+                3 | 8..=11 | 16..=18 | 20..=23 | 26..=32 | 35..=37
+            );
+            (le_u16(d, colors_at), colors_at + 2)
+        }
+        _ => return (None, out),
+    };
+    let Some(count) = count else {
+        return (title, out);
+    };
+    let long = matches!(version, 0xCDBC | 0xCDDC | 0xCDDD) && kind < 38 && kind != 5 && kind != 16;
+    let wide = !(matches!(version, 0xDCDC | 0xCCDC) || (version == 0xCDDC && kind != 16));
+    for _ in 0..count {
+        if long {
+            pos += 4;
+        }
+        let first = cpl_value(d, pos);
+        pos += 12;
+        let second = if long {
+            let c = cpl_value(d, pos);
+            pos += 12;
+            c
+        } else {
+            None
+        };
+        let Some((name, next)) = cpl_text(d, pos, wide) else { break };
+        pos = next;
+        if version == 0xCDDD {
+            pos += 12;
+        }
+        let Some(color) = first.or(second) else { continue };
+        let upper = name.to_uppercase();
+        if upper.contains("UNASSIGNED") || upper.contains("NONASSIGNED") {
+            continue;
+        }
+        let name = name.trim().to_string();
+        let color = if spot && !name.is_empty() {
+            spot_color(&name, color)
+        } else {
+            color
+        };
+        out.push((name, color));
+    }
+    (title, out)
 }
 
 // ----- harmonies ---------------------------------------------------------------
@@ -888,6 +1280,31 @@ impl Harmony {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The open spot palette (D#1600): built by its formula, every ink a
+    /// spot colour named by its exact values, no name twice, and the
+    /// stand-in matches the values the name gives.
+    #[test]
+    fn the_open_spot_palette_is_built_from_its_values() {
+        let p = open_spot_palette();
+        assert!(p.len() > 100, "{}", p.len());
+        let names: std::collections::HashSet<_> = p.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names.len(), p.len());
+        for (name, c) in &p {
+            let Color::Spot { ink, tint, .. } = *c else { panic!("{name}") };
+            assert_eq!(ink, spot_ink_id(name));
+            assert_eq!(tint, 1.0);
+            let parts: Vec<f32> = name
+                .trim_start_matches("OS ")
+                .split(' ')
+                .map(|w| w[1..].parse().unwrap())
+                .collect();
+            let (a, b) = open_spot_ab(parts[1], parts[2]);
+            let want = spot_color(name, Color::Lab { l: parts[0], a, b });
+            assert_eq!(*c, want, "{name}");
+        }
+        assert!(builtin_palettes().iter().any(|q| q.key == "palette.open_spot"));
+    }
 
     /// The default palette follows its rule: the basics first (what the
     /// strip always began with), 95 swatches ending with Registration
@@ -969,6 +1386,62 @@ mod tests {
         assert_eq!(values.len(), 94, "RGB values are unique");
     }
 
+    /// A swatches file (.aco) holding its colours twice, first without
+    /// names and then with them, gives the named list; Lab colours, which
+    /// colour libraries are made of, come as Lab (they came as black, each
+    /// named "Color n", #5674), and so do inks in hundredths of a percent.
+    #[test]
+    fn swatch_files_give_lab_colours_and_their_names() {
+        let spec = |space: u16, w: [i32; 4]| {
+            let mut v = space.to_be_bytes().to_vec();
+            for x in w {
+                v.extend((x as i16 as u16).to_be_bytes());
+            }
+            v
+        };
+        let colors = [
+            (7u16, [6000, -2500, 4000, 0], "Ink 101 C"),
+            (9, [10000, 0, 5000, 2500], "Wide"),
+            (0, [65535 - 65536, 0, 0, 0], "Red"),
+        ];
+        let mut first = vec![0u8, 1, 0, 3];
+        let mut second = vec![0u8, 2, 0, 3];
+        for (space, w, name) in colors {
+            first.extend(spec(space, w));
+            second.extend(spec(space, w));
+            let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            second.extend((units.len() as u32).to_be_bytes());
+            for u in units {
+                second.extend(u.to_be_bytes());
+            }
+        }
+        let both: Vec<u8> = first.iter().chain(second.iter()).copied().collect();
+        for (data, named) in [(&both, true), (&second, true), (&first, false)] {
+            let got = parse_aco(data);
+            assert_eq!(got.len(), 3);
+            match got[0].1 {
+                Color::Lab { l, a, b } => {
+                    assert!((l - 60.0).abs() < 1e-3 && (a + 25.0).abs() < 1e-3 && (b - 40.0).abs() < 1e-3)
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_ne!(got[0].1.to_rgb8(), [0, 0, 0]);
+            assert_eq!(got[1].1, Color::Cmyk { c: 1.0, m: 0.0, y: 0.5, k: 0.25 });
+            assert_eq!(got[2].1, Color::Rgb { r: 1.0, g: 0.0, b: 0.0 });
+            let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+            if named {
+                assert_eq!(names, ["Ink 101 C", "Wide", "Red"]);
+            } else {
+                assert_eq!(names, ["Color 1", "Color 2", "Color 3"]);
+            }
+        }
+        // A file cut short anywhere gives what was whole, never a panic.
+        for cut in 0..both.len() {
+            let got = parse_aco(&both[..cut]);
+            assert!(got.len() <= 3);
+        }
+    }
+
     /// Open Palette lists the extensions it accepts, XML among them,
     /// and a small XML palette comes in with its names and values (#882).
     #[test]
@@ -976,7 +1449,7 @@ mod tests {
         assert!(PALETTE_EXTENSIONS.contains(&"xml"));
         assert_eq!(
             filter_label("Palettes", PALETTE_EXTENSIONS),
-            "Palettes (*.tdpal, *.xml, *.gpl, *.ase, *.aco, *.json)"
+            "Palettes (*.tdpal, *.xml, *.gpl, *.ase, *.aco, *.acb, *.cpl, *.json)"
         );
         let xml = br#"<?xml version="1.0" encoding="utf-8"?>
 <palette guid="00000000-0000-0000-0000-000000000000" name="Test Inks">
@@ -1010,6 +1483,27 @@ mod tests {
         );
         assert_eq!(p.colors[1].1.to_rgb8(), [255, 128, 0]);
         assert!(matches!(p.colors[2].1, Color::Lab { .. }));
+    }
+
+    /// A named colour space marked process="true" is a process colour with
+    /// a name: it opens as that colour, not as a spot ink (#5252).
+    #[test]
+    fn process_colour_spaces_in_xml_open_as_process_colours() {
+        let xml = br#"<?xml version="1.0"?>
+<palette name="Mixed.xml"><colorspaces><cs name="Ink Red" fixedID="1"><color cs="CMYK" tints="0,1,1,0"/></cs><cs name="Proc Blue" fixedID="2" process="true"><color cs="CMYK" tints="1,0.5,0,0"/></cs></colorspaces><colors><page><color cs="Ink Red" name="Ink Red" tints="1"/><color cs="Proc Blue" name="Proc Blue" tints="1"/></page></colors></palette>"#;
+        let colors = parse_xml(xml).unwrap();
+        assert_eq!(colors.len(), 2);
+        assert!(matches!(colors[0].1, Color::Spot { .. }));
+        assert_eq!(colors[1].0, "Proc Blue");
+        assert_eq!(
+            colors[1].1,
+            Color::Cmyk {
+                c: 1.0,
+                m: 0.5,
+                y: 0.0,
+                k: 0.0
+            }
+        );
     }
 
     /// A spot colour library as CorelDRAW writes it (a Pantone palette):
@@ -1122,6 +1616,20 @@ mod tests {
         assert_eq!(back[0].0, "Sea");
         assert_eq!(back[1].0, "Sünny");
         assert_eq!(back[1].1.to_rgb8(), [233, 196, 106]);
+    }
+
+    /// CMYK, gray and spot colours keep their model in a written swatch
+    /// exchange file; a spot colour comes back as the same ink.
+    #[test]
+    fn written_ase_keeps_cmyk_and_spot_colours() {
+        let ink = spot_color("Gold 1", Color::Cmyk { c: 0.0, m: 0.2, y: 0.8, k: 0.1 });
+        let colors = vec![
+            ("Cyan".to_string(), Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 }),
+            ("Gold 1".to_string(), ink),
+            ("Mid".to_string(), Color::Gray { v: 0.5 }),
+        ];
+        let back = parse_ase(&write_ase(&colors));
+        assert_eq!(back, colors);
     }
 
     /// A spot entry (colour type 1) of a colour book.
@@ -1266,6 +1774,234 @@ mod tests {
         app.undo();
         app.undo();
         assert!(app.doc().inks.is_empty());
+    }
+
+    fn acb_text_bytes(d: &mut Vec<u8>, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        d.extend_from_slice(&(units.len() as u32).to_be_bytes());
+        for u in units {
+            d.extend_from_slice(&u.to_be_bytes());
+        }
+    }
+
+    /// A small colour book: CMYK records (ink stored as 255 minus the
+    /// amount), one empty place, the given trailer.
+    fn acb_book(trailer: &[u8]) -> Vec<u8> {
+        let mut d = b"8BCB".to_vec();
+        d.extend_from_slice(&1u16.to_be_bytes());
+        d.extend_from_slice(&3001u16.to_be_bytes());
+        acb_text_bytes(&mut d, "$$$/colorbook/shop/title=Shop Inks^R");
+        acb_text_bytes(&mut d, "INK ");
+        acb_text_bytes(&mut d, " C");
+        acb_text_bytes(&mut d, "");
+        d.extend_from_slice(&3u16.to_be_bytes());
+        d.extend_from_slice(&7u16.to_be_bytes());
+        d.extend_from_slice(&0u16.to_be_bytes());
+        d.extend_from_slice(&2u16.to_be_bytes());
+        for (name, code, v) in [
+            ("101", b"INK101", [255u8, 0, 255, 255]),
+            ("", b"      ", [255, 255, 255, 255]),
+            ("Warm Red", b"WARMRD", [255, 51, 0, 255]),
+        ] {
+            acb_text_bytes(&mut d, name);
+            d.extend_from_slice(code);
+            d.extend_from_slice(&v);
+        }
+        d.extend_from_slice(trailer);
+        d
+    }
+
+    #[test]
+    fn colour_books_open_as_named_spot_colours() {
+        let (title, v) = parse_acb(&acb_book(b"spflspot"));
+        assert_eq!(title.as_deref(), Some("Shop Inks\u{ae}"));
+        assert_eq!(v.len(), 2, "the empty place is left out");
+        assert_eq!(v[0].0, "INK 101 C");
+        assert_eq!(v[1].0, "INK Warm Red C");
+        match v[0].1 {
+            Color::Spot { ink, tint, c, m, y, k } => {
+                assert_eq!(ink, spot_ink_id("INK 101 C"));
+                assert_eq!(tint, 1.0);
+                assert!(c.abs() < 1e-3 && (m - 1.0).abs() < 1e-3 && y.abs() < 1e-3 && k.abs() < 1e-3);
+            }
+            ref other => panic!("not a spot colour: {other:?}"),
+        }
+        let (_, process) = parse_acb(&acb_book(b"spflproc"));
+        assert!(matches!(process[1].1, Color::Cmyk { m, y, .. } if (m - 0.8).abs() < 1e-3 && (y - 1.0).abs() < 1e-3));
+        assert!(parse_acb(b"8BCB").1.is_empty());
+        assert!(parse_acb(b"ASEF....").1.is_empty());
+        let mut cut = acb_book(b"spflspot");
+        cut.truncate(60);
+        let _ = parse_acb(&cut);
+    }
+
+    #[test]
+    fn colour_book_lab_and_rgb_records() {
+        let mut d = b"8BCB".to_vec();
+        d.extend_from_slice(&[0, 1, 0, 1]);
+        for t in ["Lab book", "", "", ""] {
+            acb_text_bytes(&mut d, t);
+        }
+        d.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 7]);
+        acb_text_bytes(&mut d, "Mid");
+        d.extend_from_slice(b"MID   ");
+        d.extend_from_slice(&[128, 148, 108]);
+        let (_, v) = parse_acb(&d);
+        match v[0].1 {
+            Color::Spot { .. } => {}
+            ref other => panic!("{other:?}"),
+        }
+        let mut d = b"8BCB".to_vec();
+        d.extend_from_slice(&[0, 1, 0, 1]);
+        for t in ["RGB book", "", "", ""] {
+            acb_text_bytes(&mut d, t);
+        }
+        d.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+        acb_text_bytes(&mut d, "Red");
+        d.extend_from_slice(b"RED   ");
+        d.extend_from_slice(&[255, 0, 0]);
+        d.extend_from_slice(b"spflproc");
+        let (_, v) = parse_acb(&d);
+        assert_eq!(v, vec![("Red".to_string(), Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })]);
+    }
+
+    /// One 12-byte .cpl colour value of `model` with `values` at bytes
+    /// 4.. of its 8-byte block.
+    fn cpl_val(model: u16, values: &[u8]) -> Vec<u8> {
+        let mut d = model.to_le_bytes().to_vec();
+        d.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let mut block = values.to_vec();
+        block.resize(4, 0);
+        d.extend_from_slice(&block);
+        d
+    }
+
+    #[test]
+    fn custom_cpl_palettes_open_with_names() {
+        let mut d = vec![0xDC, 0xDC, 4];
+        d.extend_from_slice(b"Mine");
+        d.extend_from_slice(&3u16.to_le_bytes());
+        d.extend(cpl_val(2, &[0, 100, 100, 0]));
+        d.push(3);
+        d.extend_from_slice(b"Red");
+        d.extend(cpl_val(5, &[255, 0, 0]));
+        d.push(4);
+        d.extend_from_slice(b"Blue");
+        d.extend(cpl_val(9, &[255]));
+        d.push(0);
+        let (title, v) = parse_cpl(&d);
+        assert_eq!(title.as_deref(), Some("Mine"));
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], ("Red".into(), Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 }));
+        assert_eq!(v[1], ("Blue".into(), Color::Rgb { r: 0.0, g: 0.0, b: 1.0 }));
+        assert_eq!(v[2].1, Color::Gray { v: 0.0 });
+    }
+
+    /// A sectioned .cpl (name, kind, colours) of a spot-ink kind, with the
+    /// long records (an id and a second value) and UTF-16 names.
+    #[test]
+    fn spot_cpl_palettes_open_as_named_spot_colours() {
+        let name: Vec<u8> = "Inks".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let mut body = Vec::new();
+        let name_at = 2 + 4 + 3 * 8;
+        body.push(4u8);
+        body.extend_from_slice(&name);
+        let kind_at = name_at + body.len();
+        body.extend_from_slice(&8u16.to_le_bytes());
+        let colors_at = name_at + body.len();
+        body.extend_from_slice(&2u16.to_le_bytes());
+        for (label, cmyk) in [("Gold 1", [0u8, 20, 80, 10]), ("UNASSIGNED", [0, 0, 0, 0])] {
+            body.extend_from_slice(&7u32.to_le_bytes());
+            body.extend(cpl_val(2, &cmyk));
+            body.extend(cpl_val(2, &cmyk));
+            let units: Vec<u16> = label.encode_utf16().collect();
+            body.push(units.len() as u8);
+            for u in units {
+                body.extend_from_slice(&u.to_le_bytes());
+            }
+            body.extend_from_slice(&[0; 12]);
+        }
+        let mut d = vec![0xCD, 0xDD];
+        d.extend_from_slice(&3u32.to_le_bytes());
+        for (id, at) in [(0u32, name_at), (1, kind_at), (2, colors_at)] {
+            d.extend_from_slice(&id.to_le_bytes());
+            d.extend_from_slice(&(at as u32).to_le_bytes());
+        }
+        d.extend(body);
+        let (title, v) = parse_cpl(&d);
+        assert_eq!(title.as_deref(), Some("Inks"));
+        assert_eq!(v.len(), 1, "unassigned places are left out");
+        assert_eq!(v[0].0, "Gold 1");
+        assert!(matches!(v[0].1, Color::Spot { ink, .. } if ink == spot_ink_id("Gold 1")));
+        assert!(parse_cpl(&[0xCD, 0xDD, 9]).1.is_empty());
+        assert!(parse_cpl(b"").1.is_empty());
+    }
+
+    /// Read-only palette formats are never written over.
+    #[test]
+    fn read_only_palette_files_are_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("td-pal-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.acb");
+        let bytes = acb_book(b"spflspot");
+        std::fs::write(&path, &bytes).unwrap();
+        let p = load_palette(&path).unwrap();
+        assert!(save_palette(&p, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the book is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colour_book_files_open_with_their_title() {
+        let dir = std::env::temp_dir().join(format!("td-pal-acb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.acb");
+        std::fs::write(&path, acb_book(b"spflspot")).unwrap();
+        let p = load_palette(&path).unwrap();
+        assert_eq!(p.name, "Shop Inks\u{ae}");
+        assert_eq!(p.colors.len(), 2);
+        let bad = dir.join("bad.cpl");
+        std::fs::write(&bad, [1u8, 2, 3]).unwrap();
+        assert!(load_palette(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Import Palette Library copies the files that read as palettes into
+    /// the palette folder and lists them without opening bars; the next
+    /// start lists them again; a bad file is named in the status bar.
+    #[test]
+    fn imported_palette_libraries_stay_listed() {
+        let root = std::env::temp_dir().join(format!("td-pal-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("from");
+        let lib = root.join("palettes");
+        std::fs::create_dir_all(&src).unwrap();
+        let book = src.join("inks.acb");
+        std::fs::write(&book, acb_book(b"spflspot")).unwrap();
+        let bad = src.join("broken.cpl");
+        std::fs::write(&bad, [0u8; 3]).unwrap();
+        let mut app = crate::app::App::headless();
+        let before = app.palettes.len();
+        let bars = app.settings.palette_bars.len();
+        let n = app.import_palette_files_to(&lib, &[book.clone(), bad.clone()]);
+        assert_eq!(n, 1);
+        assert!(lib.join("inks.acb").is_file(), "copied into the folder");
+        assert!(!lib.join("broken.cpl").exists());
+        assert_eq!(app.palettes.len(), before + 1);
+        assert_eq!(app.settings.palette_bars.len(), bars, "no bar opens");
+        assert!(app.status.contains("broken.cpl"), "{}", app.status);
+        let p = app.palettes.last().unwrap();
+        assert_eq!(p.name, "Shop Inks\u{ae}");
+        assert_eq!(p.path.as_deref(), Some(lib.join("inks.acb").as_path()));
+        // Imported again: replaced, not doubled.
+        app.import_palette_files_to(&lib, &[book]);
+        assert_eq!(app.palettes.len(), before + 1);
+        // The next start.
+        let mut next = crate::app::App::headless();
+        next.restore_library_palettes_from(&lib);
+        next.restore_library_palettes_from(&lib);
+        assert_eq!(next.palettes.len(), before + 1, "listed once");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

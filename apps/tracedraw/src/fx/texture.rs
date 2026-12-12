@@ -307,8 +307,8 @@ pub fn page_curl(img: &RgbaImage, p: &P) -> RgbaImage {
         }
         let fold = 1.0 - s;
         if s < 1.0 - 2.0 * fold.min(0.5) && s < 0.5 {
-            // Uncovered: the background.
-            return Rgba([bg[0], bg[1], bg[2], 255]);
+            // Uncovered: the background, where the picture was.
+            return Rgba([bg[0], bg[1], bg[2], q[3]]);
         }
         // On the curl: shaded by its roundness.
         let t = ((1.0 - s) * 2.0).min(1.0);
@@ -323,11 +323,15 @@ pub fn page_curl(img: &RgbaImage, p: &P) -> RgbaImage {
         } else {
             curl.map(|v| v as f32)
         };
+        // The curl is the picture's own paper: where its pixels are
+        // clear (round a turned or cut out picture, or a layer smaller
+        // than the image) nothing curls, as on the rest of it (#5980).
+        // It was opaque over the whole corner of the box.
         Rgba([
             clamp8(base[0] * (shade + grain)),
             clamp8(base[1] * (shade + grain)),
             clamp8(base[2] * (shade + grain)),
-            255,
+            q[3],
         ])
     })
 }
@@ -505,16 +509,30 @@ fn metal_relief(
     })
 }
 
+/// The picture as lines cut in a metal plate (D#4341): the plate's colour
+/// lit from the light's side, the picture's edges cut into it, darker
+/// with depth, and its dark parts etched deeper than its light ones.
 pub fn etching(img: &RgbaImage, p: &P) -> RgbaImage {
-    metal_relief(
-        img,
-        p.f32("detail") / 100.0,
-        p.f32("depth") / 100.0,
-        0.0,
-        p.f32("light_direction"),
-        p.rgb("metal_color"),
-        (p.f32("brightness") - 50.0) * 1.5,
-    )
+    let (w, h) = img.dimensions();
+    let detail = p.f32("detail") / 100.0;
+    let depth = p.f32("depth") / 100.0;
+    let metal = p.rgb("metal_color");
+    let bright = (p.f32("brightness") - 50.0) * 1.5;
+    let base = gaussian(img, 0.4 + (1.0 - detail) * 2.5);
+    let hm = heights(&base);
+    let lit = shade_relative(&hm, w, h, p.f32("light_direction"), depth);
+    map_px(img, |x, y, q| {
+        let i = (y * w + x) as usize;
+        // Dark parts of the picture are the bitten lines of the plate.
+        let bite = 1.0 - depth * 0.55 * (1.0 - hm[i]);
+        let k = (0.35 + lit[i] * 1.3) * bite;
+        Rgba([
+            clamp8(metal[0] as f32 * k + bright),
+            clamp8(metal[1] as f32 * k + bright),
+            clamp8(metal[2] as f32 * k + bright),
+            q[3],
+        ])
+    })
 }
 
 pub fn relief_sculpture(img: &RgbaImage, p: &P) -> RgbaImage {
@@ -529,25 +547,72 @@ pub fn relief_sculpture(img: &RgbaImage, p: &P) -> RgbaImage {
     )
 }
 
+/// The side, pixels, of the smallest preview copy, up to which Plastic
+/// shapes a picture with its settings as they read: a larger one is
+/// shaped alike, only larger.
+const PLASTIC_REF_SIDE: f32 = 240.0;
+
+/// The picture wrapped in shiny plastic (#5244): its lights and darks
+/// (and the edges of what shows of it) read as a surface, smoothed by Smoothness, raised by Depth and lit from
+/// Light direction; the slopes facing the light get a glossy highlight of
+/// Light color (as strong as Highlight), those facing away a shade, and
+/// flat parts keep their colours. (It used to tilt the surface by the
+/// change between neighbouring pixels of a blurred picture, which is
+/// tiny, so most pictures came out only blurred.)
 pub fn plastic(img: &RgbaImage, p: &P) -> RgbaImage {
     let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
     let smooth = p.f32("smoothness") / 100.0;
-    let base = gaussian(img, 0.5 + smooth * 3.0);
-    let hm = heights(&base);
-    let lit = shade(
-        &hm,
-        w,
-        h,
-        p.f32("light_direction"),
-        p.f32("depth") / 100.0 * 10.0,
-    );
+    // How wide the bevels and the softening are goes with the size of the
+    // picture, so the result looks like the preview, a smaller copy of
+    // it: measured in pixels, a 300 dpi picture of a group got edges a
+    // few pixels wide, a fraction of what the preview showed (#5386).
+    // A picture no larger than the preview stays as it was.
+    let size = (w.max(h) as f32 / PLASTIC_REF_SIDE).max(1.0);
+    let base = gaussian(img, ((0.5 + smooth * 3.0) * size).max(0.3));
+    // The surface rises with the lights of the picture and with what
+    // shows of it: a shape of one flat colour on see-through pixels (text
+    // made a picture) is a raised plate whose edges catch the light.
+    let hm: Vec<f32> = base
+        .pixels()
+        .map(|q| f32::from(q[3]) / 255.0 * (0.35 + 0.65 * luma(q) / 255.0))
+        .collect();
+    // The slopes are read across `reach` pixels each way.
+    let reach = ((1.0 + smooth * 3.0) * size).round().max(1.0) as i64;
+    let lift = 2.0 + p.f32("depth") / 100.0 * 60.0;
     let hl = p.f32("highlight") / 100.0;
     let lc = p.rgb("light_color").map(|v| v as f32);
+    let a = p.f32("light_direction").to_radians();
+    // The light 45 degrees up, from its direction (y down).
+    let light = {
+        let (x, y, z) = (a.cos(), -a.sin(), 1.0f32);
+        let n = (x * x + y * y + z * z).sqrt();
+        [x / n, y / n, z / n]
+    };
+    let half = {
+        let (x, y, z) = (light[0], light[1], light[2] + 1.0);
+        let n = (x * x + y * y + z * z).sqrt();
+        [x / n, y / n, z / n]
+    };
+    let shine = 12.0 + smooth * 36.0;
+    let flat_spec = half[2].powf(shine);
+    let at = |x: i64, y: i64| -> f32 {
+        let x = x.clamp(0, w as i64 - 1) as u32;
+        let y = y.clamp(0, h as i64 - 1) as u32;
+        hm[(y * w + x) as usize]
+    };
     map_px(&base, |x, y, q| {
-        let l = lit[(y * w + x) as usize];
-        // A specular sheen on the lit slopes.
-        let spec = ((l - 0.5).max(0.0) * 2.0).powf(3.0) * hl;
-        let k = 0.6 + l * 0.8;
+        let (xi, yi) = (x as i64, y as i64);
+        let gx = (at(xi + reach, yi) - at(xi - reach, yi)) / (2 * reach) as f32 * lift;
+        let gy = (at(xi, yi + reach) - at(xi, yi - reach)) / (2 * reach) as f32 * lift;
+        let len = (gx * gx + gy * gy + 1.0).sqrt();
+        let n = [-gx / len, -gy / len, 1.0 / len];
+        let dot = |v: [f32; 3]| (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]).max(0.0);
+        // Flat parts keep their colours (k = 1).
+        let k = 0.35 + 0.65 * dot(light) / light[2];
+        let spec = ((dot(half).powf(shine) - flat_spec).max(0.0) / (1.0 - flat_spec)) * hl * 1.6;
         Rgba([
             clamp8(q[0] as f32 * k + lc[0] * spec),
             clamp8(q[1] as f32 * k + lc[1] * spec),
@@ -577,4 +642,121 @@ pub fn stone(img: &RgbaImage, p: &P) -> RgbaImage {
             q[3],
         ])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: &str, img: &RgbaImage) -> RgbaImage {
+        apply_effect(img, &new_effect(id))
+    }
+
+    /// Plastic at its defaults shows on an ordinary picture (#5244): a
+    /// soft light spot on grey gets a glossy highlight on the side facing
+    /// the light and a shade on the other, while the flat grey around it
+    /// keeps its colour.
+    #[test]
+    fn plastic_shows_a_highlight_and_a_shade() {
+        let (w, h) = (80u32, 80u32);
+        let img = RgbaImage::from_fn(w, h, |x, y| {
+            let d = ((x as f32 - 40.0).powi(2) + (y as f32 - 40.0).powi(2)).sqrt();
+            let v = 90.0 + 120.0 * (-(d / 14.0).powi(2)).exp();
+            Rgba([v as u8, v as u8, v as u8, 255])
+        });
+        let out = run("plastic", &img);
+        let diff = |x: u32, y: u32| out.get_pixel(x, y)[0] as i32 - img.get_pixel(x, y)[0] as i32;
+        // The light comes from the top left (135 degrees): the spot's top
+        // left slope shines, its bottom right slope is shaded.
+        let lit = (0..20).map(|k| diff(40 - 12 + k / 4, 40 - 12 + k % 4)).max().unwrap();
+        let dark = (0..20).map(|k| diff(40 + 12 - k / 4, 40 + 12 - k % 4)).min().unwrap();
+        assert!(lit > 40, "highlight {lit}");
+        assert!(dark < -20, "shade {dark}");
+        // Far from the spot, flat grey stays as it was.
+        assert!(diff(3, 3).abs() <= 3, "{}", diff(3, 3));
+        assert_eq!(out.get_pixel(5, 70)[3], 255);
+    }
+
+    /// A shape of one flat colour on see-through pixels (text made a
+    /// picture, as in #5244) shines along its edges facing the light.
+    #[test]
+    fn plastic_shows_on_a_flat_colour_shape() {
+        let img = RgbaImage::from_fn(80, 80, |x, y| {
+            let inside = (15..65).contains(&x) && (15..65).contains(&y);
+            Rgba([0, 130, 70, if inside { 255 } else { 0 }])
+        });
+        let out = run("plastic", &img);
+        // Just inside the top left edges (towards the light).
+        let lit = (16..22)
+            .flat_map(|x| (16..22).map(move |y| (x, y)))
+            .map(|(x, y)| out.get_pixel(x, y)[1] as i32 - 130)
+            .max()
+            .unwrap();
+        assert!(lit > 40, "highlight {lit}");
+        // The middle of the plate keeps its colour.
+        assert!((out.get_pixel(40, 40)[1] as i32 - 130).abs() <= 3);
+    }
+
+    /// Page curl curls the picture's own pixels (#5980): on a picture
+    /// turned inside its box, the corner's clear pixels stay clear, while
+    /// the picture's pixels in the corner curl, opaque.
+    #[test]
+    fn page_curl_leaves_clear_pixels_clear() {
+        // Clear right of the slanted line x + y / 4 = 70.
+        let img = RgbaImage::from_fn(80, 80, |x, y| {
+            let inside = (x as f32) + (y as f32) / 4.0 < 70.0;
+            Rgba([200, 120, 40, if inside { 255 } else { 0 }])
+        });
+        let out = run("page_curl", &img);
+        // The default curl is at the bottom right corner.
+        assert_eq!(out.get_pixel(79, 79)[3], 0, "a clear corner stays clear");
+        assert_eq!(out.get_pixel(76, 60)[3], 0);
+        let curled = out.get_pixel(48, 76);
+        assert_eq!(curled[3], 255);
+        assert_ne!(*curled, *img.get_pixel(48, 76), "the picture curls there");
+        // Away from the corner nothing changes.
+        assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
+    }
+}
+
+#[cfg(test)]
+mod plastic_size_tests {
+    use super::*;
+    use crate::fx::{apply_effect, new_effect, scaled};
+
+    fn board(tile: u32) -> RgbaImage {
+        RgbaImage::from_fn(tile * 4, tile * 4, |x, y| {
+            if ((x / tile) + (y / tile)) % 2 == 0 {
+                Rgba([0, 160, 80, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        })
+    }
+
+    /// The share of pixels whose colour the effect changed visibly.
+    fn changed(a: &RgbaImage, b: &RgbaImage) -> f64 {
+        let n = a
+            .pixels()
+            .zip(b.pixels())
+            .filter(|(p, q)| (0..3).any(|i| (p[i] as i32 - q[i] as i32).abs() > 12))
+            .count();
+        n as f64 / f64::from(a.width() * a.height())
+    }
+
+    /// Plastic on a large picture (green and white tiles made a picture
+    /// at 300 dpi) looks like it does on the preview, a small copy: the
+    /// same share of the tiles is shaped, not a thin line along each edge
+    /// (#5386).
+    #[test]
+    fn plastic_on_a_large_picture_looks_like_its_preview() {
+        let e = new_effect("plastic");
+        let large = board(236);
+        let full = changed(&large, &apply_effect(&large, &e));
+        // The preview copy: 240 pixels across.
+        let small = board(60);
+        let preview = changed(&small, &apply_effect(&small, &scaled(&e, 60.0 / 236.0)));
+        assert!(full > 0.1, "only {full} of the large picture changed");
+        assert!((full - preview).abs() < 0.03, "result {full}, preview {preview}");
+    }
 }

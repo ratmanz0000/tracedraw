@@ -45,6 +45,7 @@ strumento.
   scorrimento invece di un salto; più veloce gira la rotellina, più è breve.
   Disattivo, ogni scatto zooma subito.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] di quanto uno scatto ingrandisce o riduce, da 1 a

@@ -5,7 +5,7 @@
 use crate::ui::btn_icons::IconUi;
 use crate::app::Units;
 use crate::i18n::tr;
-use crate::tracecut::{ToolId, TraceCutState};
+use crate::tracecut::{ToolId, TraceCutState, WeedClick};
 use crate::tracecut_send::{Destination, CAN_SEND};
 use crate::ui::tips::RichTip;
 use crate::ui::tracecut::{length, row};
@@ -163,6 +163,33 @@ pub fn settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) -> Option<Act
                         (0.0, 1000.0),
                         "tracecut.weed_margin",
                     )
+                });
+            }
+            // Lines put in by clicks in the preview, across or up and
+            // down, as many as needed (#5722).
+            let t = &mut st.settings;
+            row(ui, &tr("tracecut.weed_click"), |ui| {
+                choice(
+                    ui,
+                    "weed_click",
+                    &mut t.weed_click,
+                    &[
+                        (WeedClick::Off, "tracecut.weed_click_off"),
+                        (WeedClick::Across, "tracecut.weed_click_across"),
+                        (WeedClick::UpDown, "tracecut.weed_click_updown"),
+                    ],
+                    "tracecut.weed_click",
+                )
+            });
+            if !t.weed_clicks.is_empty() {
+                row(ui, "", |ui| {
+                    if ui
+                        .ibutton("tracecut.weed_click_clear")
+                        .rich_tip(crate::ui::tips::keyed("tracecut.weed_click_clear"))
+                        .clicked()
+                    {
+                        t.weed_clicks.clear();
+                    }
                 });
             }
         }
@@ -906,6 +933,21 @@ fn plotter(ui: &mut Ui, units: Units, st: &mut TraceCutState) -> Option<Action> 
             )
         });
     }
+    // Stop past the job (#5577), off at first.
+    row(ui, "", |ui| {
+        check(ui, &mut p.advance_after, "tracecut.advance_after")
+    });
+    if p.advance_after {
+        row(ui, &tr("tracecut.advance_gap"), |ui| {
+            length(
+                ui,
+                units,
+                &mut p.advance_gap,
+                (0.0, 1000.0),
+                "tracecut.advance_gap",
+            )
+        });
+    }
     row(ui, "", |ui| {
         check(ui, &mut s.optimize, "tracecut.optimize");
         if s.optimize {
@@ -925,6 +967,36 @@ fn plotter(ui: &mut Ui, units: Units, st: &mut TraceCutState) -> Option<Action> 
                     ui.add_sized([200.0, 22.0], egui::TextEdit::singleline(&mut s.port))
                         .rich_tip(crate::ui::tips::keyed("tracecut.port"));
                 });
+                // The port's speed and handshake, set before each job
+                // (#4626); "As set" leaves the port alone.
+                row(ui, &tr("tracecut.port_speed"), |ui| {
+                    let name = |b: u32| {
+                        if b == 0 {
+                            tr("tracecut.port_speed_as_set")
+                        } else {
+                            b.to_string()
+                        }
+                    };
+                    crate::ui::keynav::ComboBox::from_id_salt(("tracecut", "port_speed"))
+                        .selected_text(name(s.port_setup.baud))
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for b in crate::tracecut_send::BAUDS {
+                                ui.selectable_value(&mut s.port_setup.baud, b, name(b));
+                            }
+                        })
+                        .response
+                        .rich_tip(crate::ui::tips::keyed("tracecut.port_speed"));
+                });
+                if s.port_setup.baud != 0 {
+                    row(ui, &tr("tracecut.port_flow"), |ui| {
+                        let options: Vec<_> = crate::tracecut_send::Flow::ALL
+                            .iter()
+                            .map(|f| (*f, f.key()))
+                            .collect();
+                        choice(ui, "port_flow", &mut s.port_setup.flow, &options, "tracecut.port_flow");
+                    });
+                }
             }
             Destination::Network => {
                 row(ui, &tr("tracecut.host"), |ui| {
@@ -963,5 +1035,133 @@ fn machine_key(m: Machine) -> &'static str {
         Machine::Hpgl => "tracecut.machine_hpgl",
         Machine::HpglPenSelect => "tracecut.machine_hpgl_pen",
         Machine::HpglLines => "tracecut.machine_hpgl_lines",
+    }
+}
+
+/// TraceCut > Cut Queue (#5236): how the knife moves, where the jobs go,
+/// the buttons that add the selection and send the queue, and the list
+/// of jobs with their material, copies and place.
+pub fn queue_panel(app: &mut crate::app::App, ui: &mut Ui, st: &mut TraceCutState) {
+    use crate::tracecut_queue::MAX_COPIES;
+    let q = &mut st.settings.queue;
+    row(ui, "", |ui| check(ui, &mut q.smooth_curves, "tracecut.queue_smooth"));
+    row(ui, &tr("tracecut.queue_corner_limit"), |ui| {
+        number(ui, &mut q.corner_limit, (0.0, 180.0), 0, "tracecut.queue_corner_limit")
+    });
+    row(ui, &tr("tracecut.queue_corner_speed"), |ui| {
+        number(ui, &mut q.corner_velocity, (0.0, 2000.0), 1, "tracecut.queue_corner_speed")
+    });
+    row(ui, "", |ui| check(ui, &mut q.pause_between, "tracecut.queue_pause"));
+    // Nested copies (#5419, Options > General, off at first).
+    if app.settings.tracecut.nest_queue {
+        row(ui, "", |ui| check(ui, &mut q.nest, "tracecut.queue_nest"));
+        if q.nest {
+            row(ui, &tr("tracecut.queue_media_width"), |ui| {
+                number(ui, &mut q.media_width, (10.0, 10_000.0), 0, "tracecut.queue_media_width")
+            });
+            row(ui, &tr("tracecut.queue_nest_gap"), |ui| {
+                number(ui, &mut q.nest_gap, (0.0, 100.0), 1, "tracecut.queue_nest_gap")
+            });
+        }
+    } else {
+        q.nest = false;
+    }
+    let q = q.clone();
+    let plotter = st.plotter_settings();
+    let dest = plotter.destination.usable();
+    let to = match dest {
+        Destination::File => tr(dest.key()),
+        _ => format!("{} {}", tr(dest.key()), plotter.target()),
+    };
+    row(ui, &tr("tracecut.destination"), |ui| {
+        ui.label(to);
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!app.selection.is_empty(), crate::ui::btn_icons::Ib::new("tracecut.queue_add"))
+            .rich_tip(crate::ui::tips::keyed("tracecut.queue_add"))
+            .clicked()
+        {
+            app.tracecut_queue_add(&plotter, &q);
+        }
+        let send = if q.pause_between {
+            "tracecut.queue_send_next"
+        } else {
+            "tracecut.queue_send_all"
+        };
+        if ui
+            .add_enabled(
+                !app.tracecut_queue_pending().is_empty(),
+                crate::ui::btn_icons::Ib::new(send),
+            )
+            .rich_tip(crate::ui::tips::keyed(send))
+            .clicked()
+        {
+            app.tracecut_queue_send(&plotter, &q, Some(ui.ctx().clone()));
+        }
+        if ui
+            .add_enabled(
+                app.cut_queue.iter().any(|j| j.sent),
+                crate::ui::btn_icons::Ib::new("tracecut.queue_clear_sent"),
+            )
+            .rich_tip(crate::ui::tips::keyed("tracecut.queue_clear_sent"))
+            .clicked()
+        {
+            app.cut_queue.retain(|j| !j.sent);
+        }
+    });
+    let n = app.cut_queue.len();
+    // (job, -1 up, 1 down, 0 remove)
+    let mut change: Option<(usize, i8)> = None;
+    egui::Grid::new("tracecut_cut_queue")
+        .num_columns(5)
+        .striped(true)
+        .show(ui, |ui| {
+            for i in 0..n {
+                let Some(j) = app.cut_queue.get_mut(i) else {
+                    break;
+                };
+                ui.label(if j.sent { "\u{2714}" } else { " " })
+                    .rich_tip(tr("tracecut.queue_sent"));
+                ui.label(j.name.as_str());
+                ui.add(
+                    egui::TextEdit::singleline(&mut j.material)
+                        .desired_width(90.0)
+                        .hint_text(tr("tracecut.queue_material")),
+                )
+                .rich_tip(crate::ui::tips::keyed("tracecut.queue_material"));
+                count(ui, &mut j.copies, (1, MAX_COPIES), "tracecut.queue_copies");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("\u{23F6}").small())
+                        .rich_tip(tr("docker.move_up"))
+                        .clicked()
+                    {
+                        change = Some((i, -1));
+                    }
+                    if ui
+                        .add_enabled(i + 1 < n, egui::Button::new("\u{23F7}").small())
+                        .rich_tip(tr("docker.move_down"))
+                        .clicked()
+                    {
+                        change = Some((i, 1));
+                    }
+                    if ui
+                        .small_button("\u{00D7}")
+                        .rich_tip(tr("effects.remove"))
+                        .clicked()
+                    {
+                        change = Some((i, 0));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    match change {
+        Some((i, 0)) if i < app.cut_queue.len() => {
+            app.cut_queue.remove(i);
+        }
+        Some((i, d)) => app.tracecut_queue_move(i, d < 0),
+        None => {}
     }
 }

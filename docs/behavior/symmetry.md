@@ -166,3 +166,7 @@ symmetry is edited (unless Show symmetry lines is off).
 - Given a symmetry object out of edit mode, when it is moved, then the
   copies and the mirror lines move with it (the copies are recomputed
   from the carried lines, nothing else is stored).
+- Given a symmetry being edited with Show symmetry lines on and Snap to
+  Guidelines on, when the pointer comes near a mirror line, then it snaps
+  onto the line as onto an angled guideline; hidden lines take no snap
+  (app test `symmetry_lines_snap_like_guidelines`, #5092).

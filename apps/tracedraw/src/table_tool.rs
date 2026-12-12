@@ -37,6 +37,10 @@ pub struct TablePrefs {
 pub enum TableDragKind {
     /// Selecting the block of cells from this cell to the pointer.
     Select { start: (u32, u32) },
+    /// Selecting characters of the text of this cell, from where the
+    /// drag started to the pointer; leaving the cell selects cells
+    /// instead (#5484).
+    SelectText { cell: (u32, u32) },
     /// Moving the vertical line `k` (1..=cols).
     ColLine(u32),
     /// Moving the horizontal line `k` (1..=rows).
@@ -104,9 +108,14 @@ impl App {
     pub fn table_target(&self) -> Option<(ShapeId, Affine, Table)> {
         let id = match &self.table_edit {
             Some(e) => e.shape,
-            None => self.selected_table()?.0,
+            None => match self.selected_table() {
+                Some((id, _)) => id,
+                // Several tables selected (a calendar's months), with the
+                // option on: the first stands for them all (#5558).
+                None => *self.many_tables()?.first()?,
+            },
         };
-        let (_, s) = self.doc().shape(id).ok()?;
+        let s = self.table_shape(id)?;
         match &s.kind {
             ShapeKind::Table(t) => Some((id, s.transform, t.clone())),
             _ => None,
@@ -121,8 +130,66 @@ impl App {
         }
     }
 
-    /// Store an edited table as one labelled undo step.
+    /// The tables a table style change goes to (#5558, Options > Edit,
+    /// off at first): two or more tables selected, also inside selected
+    /// groups (a calendar is a group of one table per month), while no
+    /// table is being edited with the Table tool. `None` otherwise.
+    pub fn many_tables(&self) -> Option<Vec<ShapeId>> {
+        if !self.settings.table_style_many || self.table_edit.is_some() {
+            return None;
+        }
+        fn walk(s: &tracedraw_core::Shape, out: &mut Vec<ShapeId>) {
+            match &s.kind {
+                ShapeKind::Table(_) => out.push(s.id),
+                ShapeKind::Group { children } => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for id in &self.selection {
+            if let Some(s) = self.doc().find_shape(*id) {
+                walk(s, &mut out);
+            }
+        }
+        out.dedup();
+        (out.len() >= 2).then_some(out)
+    }
+
+    /// Store an edited table as one labelled undo step. With several
+    /// tables selected and the option on (#5558), what changed in the
+    /// table's look goes to the other selected tables too, in the same
+    /// step.
     pub fn set_table_as(&mut self, id: ShapeId, mut t: Table, label: &'static str) {
+        if let Some(ids) = self.many_tables().filter(|ids| ids.contains(&id)) {
+            if let Some(before) = self.table_of(id) {
+                let mut cmds = Vec::new();
+                for other in ids {
+                    let new = if other == id {
+                        t.clone()
+                    } else {
+                        let Some(mut o) = self.table_of(other) else {
+                            continue;
+                        };
+                        crate::table_tool::copy_table_look(&before, &t, &mut o);
+                        o
+                    };
+                    let mut new = new;
+                    new.refit();
+                    cmds.push(Command::SetShapeKind {
+                        shape: other,
+                        kind: ShapeKind::Table(new),
+                    });
+                }
+                if let Err(e) = self.engine.run_batch(label, &cmds) {
+                    self.status = e.to_string();
+                }
+                return;
+            }
+        }
         t.refit();
         if let Err(e) = self.engine.run_with_label(
             &Command::SetShapeKind {
@@ -135,8 +202,8 @@ impl App {
         }
     }
 
-    fn table_of(&self, id: ShapeId) -> Option<Table> {
-        let (_, s) = self.doc().shape(id).ok()?;
+    pub(crate) fn table_of(&self, id: ShapeId) -> Option<Table> {
+        let s = self.table_shape(id)?;
         match &s.kind {
             ShapeKind::Table(t) => Some(t.clone()),
             _ => None,
@@ -175,15 +242,13 @@ impl App {
     /// the property bar has the cells' borders, fill, merge and split.
     /// False when no table is under `p` (#2434, #2436).
     pub fn pick_table_cell(&mut self, p: Point, how: CellPick) -> bool {
-        let Some(id) = self.hit_test(p) else {
+        let Some(id) = self.table_under(p) else {
             return false;
         };
         let Some(tf) = self
-            .doc()
-            .shape(id)
-            .ok()
-            .filter(|(_, s)| matches!(s.kind, ShapeKind::Table(_)))
-            .map(|(_, s)| s.transform)
+            .table_shape(id)
+            .filter(|s| matches!(s.kind, ShapeKind::Table(_)))
+            .map(|s| s.transform)
         else {
             return false;
         };
@@ -333,9 +398,11 @@ impl App {
                 ) {
                     (true, Some((first, count)), _) => TableDragKind::MoveRows { first, count },
                     (true, _, Some((first, count))) => TableDragKind::MoveCols { first, count },
+                    // In a cell, the drag selects its characters (the
+                    // caret where it starts) until it leaves the cell.
                     _ => {
-                        self.set_table_cells(id, vec![rc]);
-                        TableDragKind::Select { start: rc }
+                        self.table_click(id, local, false);
+                        TableDragKind::SelectText { cell: rc }
                     }
                 }
             }
@@ -349,13 +416,49 @@ impl App {
         true
     }
 
+    /// The Text tool pressed in a cell of table `id` at a local point and
+    /// dragging: the caret goes there and the drag selects the cell's
+    /// characters, as with the Table tool (#5484).
+    pub fn table_text_drag_begin(&mut self, id: ShapeId, local: Point) {
+        let Some(t) = self.table_of(id) else {
+            return;
+        };
+        let Some(rc) = t.cell_at(local).and_then(|i| t.cells.get(i)).map(|c| (c.row, c.col)) else {
+            return;
+        };
+        self.table_click(id, local, false);
+        self.table_ui.drag = Some(TableDrag {
+            shape: id,
+            kind: TableDragKind::SelectText { cell: rc },
+            start: local,
+            current: local,
+        });
+    }
+
     /// The drag went on to a local point.
     pub fn table_drag_to(&mut self, local: Point) {
         let Some(d) = self.table_ui.drag.as_mut() else {
             return;
         };
         d.current = local;
-        let d = *d;
+        let mut d = *d;
+        if let TableDragKind::SelectText { cell } = d.kind {
+            let Some(t) = self.table_of(d.shape) else {
+                return;
+            };
+            if Self::cell_near(&t, local) == Some(cell) {
+                if let Some(i) = self.cell_hit_char(local) {
+                    self.set_cell_caret(i, true);
+                }
+                return;
+            }
+            // Out of the cell: the block of cells from it to the pointer.
+            d.kind = TableDragKind::Select { start: cell };
+            if let Some(drag) = self.table_ui.drag.as_mut() {
+                drag.kind = d.kind;
+            }
+            self.set_table_cells(d.shape, vec![cell]);
+        }
         if let TableDragKind::Select { start } = d.kind {
             let Some(t) = self.table_of(d.shape) else {
                 return;
@@ -409,7 +512,7 @@ impl App {
             return;
         };
         match d.kind {
-            TableDragKind::Select { .. } => {}
+            TableDragKind::Select { .. } | TableDragKind::SelectText { .. } => {}
             TableDragKind::ColLine(_) | TableDragKind::RowLine(_) => {
                 if (d.current - d.start).hypot() < 1e-9 {
                     return;
@@ -466,8 +569,8 @@ impl App {
             let local = tf.inverse() * p;
             t.hit(local, tol / scale_of(tf)).map(|h| (*id, h))
         });
-        let over_table = self.hit_test(p).and_then(|id| {
-            let (_, s) = self.doc().shape(id).ok()?;
+        let over_table = self.table_under(p).and_then(|id| {
+            let s = self.table_shape(id)?;
             matches!(s.kind, ShapeKind::Table(_)).then_some((id, s.transform))
         });
         if response.clicked_by(PointerButton::Primary) {
@@ -500,9 +603,8 @@ impl App {
             let start = hit.map(|(id, _)| id).or(over_table.map(|(id, _)| id));
             if let Some(id) = start {
                 let tf = self
-                    .doc()
-                    .shape(id)
-                    .map(|(_, s)| s.transform)
+                    .table_shape(id)
+                    .map(|s| s.transform)
                     .unwrap_or(Affine::IDENTITY);
                 if self.table_drag_begin(id, tf.inverse() * p, tol / scale_of(&tf)) {
                     self.select(vec![id]);
@@ -513,9 +615,8 @@ impl App {
         }
         if let Some(d) = self.table_ui.drag {
             let tf = self
-                .doc()
-                .shape(d.shape)
-                .map(|(_, s)| s.transform)
+                .table_shape(d.shape)
+                .map(|s| s.transform)
                 .unwrap_or(Affine::IDENTITY);
             if response.dragged_by(PointerButton::Primary) {
                 self.table_drag_to(tf.inverse() * p);
@@ -552,9 +653,8 @@ impl App {
             return false;
         };
         let tf = self
-            .doc()
-            .shape(d.shape)
-            .map(|(_, s)| s.transform)
+            .table_shape(d.shape)
+            .map(|s| s.transform)
             .unwrap_or(Affine::IDENTITY);
         let primary_down = response.ctx.input(|i| i.pointer.primary_down());
         if response.dragged_by(PointerButton::Primary) {
@@ -580,6 +680,7 @@ impl App {
                     ToolCursor::System(egui::CursorIcon::Grabbing)
                 }
                 TableDragKind::Select { .. } => ToolCursor::System(egui::CursorIcon::Cell),
+                TableDragKind::SelectText { .. } => ToolCursor::System(egui::CursorIcon::Text),
             };
         }
         let Some(pos) = pos else {
@@ -601,10 +702,7 @@ impl App {
                 None => {}
             }
         }
-        let over = self
-            .hit_test(p)
-            .and_then(|id| self.doc().find_shape(id))
-            .is_some_and(|s| matches!(s.kind, ShapeKind::Table(_)));
+        let over = self.table_under(p).is_some();
         if over {
             ToolCursor::IBeam
         } else {
@@ -1154,7 +1252,7 @@ pub fn draw_table_drag(app: &App, painter: &egui::Painter) {
     let Some(d) = &app.table_ui.drag else {
         return;
     };
-    let Ok((_, s)) = app.doc().shape(d.shape) else {
+    let Some(s) = app.table_shape(d.shape) else {
         return;
     };
     let ShapeKind::Table(t) = &s.kind else {
@@ -1197,7 +1295,7 @@ pub fn draw_table_drag(app: &App, painter: &egui::Painter) {
                 line(Point::new(x, r.y0), Point::new(x, r.y1));
             }
         }
-        TableDragKind::Select { .. } => {}
+        TableDragKind::Select { .. } | TableDragKind::SelectText { .. } => {}
     }
 }
 
@@ -1331,6 +1429,72 @@ mod tests {
         let mut c = app.table_edit.as_ref().unwrap().cells.clone();
         c.sort_unstable();
         c
+    }
+
+    /// #5484: a drag inside a cell selects its characters (with the
+    /// Table and the Text tool), leaving the cell it selects cells; a
+    /// palette colour then goes to the selected characters, not to the
+    /// cell, one undo step of its own.
+    #[test]
+    fn a_drag_in_a_cell_selects_its_characters_and_they_take_the_colour() {
+        use tracedraw_core::{Color, Fill};
+        let (mut app, id) = app_with_table();
+        app.table_click(id, at(0, 0), false);
+        app.cell_insert("Hello world");
+        let y = at(0, 0).y;
+        let from = app.cell_hit_char(Point::new(1.0, y)).expect("a character");
+        let to = app.cell_hit_char(Point::new(12.0, y)).expect("a character");
+        assert!(to > from, "the text runs past the drag");
+        // The Table tool: press near the start, drag along the text.
+        assert!(app.table_drag_begin(id, Point::new(1.0, y), 0.5));
+        app.table_drag_to(Point::new(6.0, y));
+        app.table_drag_to(Point::new(12.0, y));
+        app.table_drag_end();
+        let e = app.table_edit.clone().expect("editing");
+        assert_eq!(e.cells, vec![(0, 0)]);
+        assert_eq!(e.selection(), (from, to));
+        let steps = app.engine.history_labels().0.len();
+        let red = Color::rgb8(220, 0, 0);
+        app.apply_fill(Fill::Solid(red));
+        let t = table(&app);
+        let cell = &t.cells[t.cell_index(0, 0).unwrap()];
+        assert_eq!(cell.fill, None, "the cell keeps its fill");
+        let mut i = 0;
+        for sp in &cell.text {
+            let n = sp.text.chars().count();
+            let inside = i >= from && i + n <= to;
+            let outside = i + n <= from || i >= to;
+            if inside {
+                assert_eq!(sp.fill, Some(Fill::Solid(red)), "{:?}", sp.text);
+            } else {
+                assert!(outside, "a span across the selection's edge");
+                assert_ne!(sp.fill, Some(Fill::Solid(red)), "{:?}", sp.text);
+            }
+            i += n;
+        }
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert_eq!(app.engine.undo_label(), Some("Character Fill"));
+        // A right click: their outline.
+        app.apply_outline_color(Some(red));
+        let t = table(&app);
+        let cell = &t.cells[t.cell_index(0, 0).unwrap()];
+        assert!(cell.text.iter().any(|sp| sp.outline.as_ref().is_some_and(|o| o.color == red)));
+        assert_eq!(app.engine.undo_label(), Some("Character Outline"));
+        // Leaving the cell, the drag selects cells as before.
+        assert!(app.table_drag_begin(id, Point::new(1.0, y), 0.5));
+        app.table_drag_to(at(1, 1));
+        app.table_drag_end();
+        assert_eq!(cells(&app), vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+        assert!(!app.table_edit.as_ref().unwrap().has_selection());
+        // The Text tool: a drag in a cell selects its characters too.
+        app.tool = Tool::Text;
+        app.table_text_drag_begin(id, Point::new(1.0, y));
+        app.table_drag_to(Point::new(12.0, y));
+        app.table_drag_end();
+        let e = app.table_edit.clone().expect("editing");
+        assert_eq!(e.cells, vec![(0, 0)]);
+        assert_eq!(e.selection(), (from, to));
+        assert!(app.palette_goes_to_cells());
     }
 
     #[test]
@@ -1544,6 +1708,43 @@ mod tests {
             .all(|c| c.fill.is_none() && c.borders.is_default()));
     }
 
+    /// #5744: with the caret in a cell the bar's text fields show the
+    /// font and size of the text there, each cell its own, and follow
+    /// the caret into a part of the cell set in another size; an empty
+    /// cell leaves them.
+    #[test]
+    fn the_text_fields_show_the_text_at_the_caret_of_a_cell() {
+        let (mut app, id) = app_with_table();
+        app.table_click(id, at(0, 0), false);
+        app.cell_insert("one");
+        app.text_size_pt = 30.0;
+        app.text_bold = true;
+        app.apply_text_style();
+        app.table_next_cell(false);
+        app.cell_insert("two");
+        app.text_size_pt = 9.0;
+        app.text_bold = false;
+        app.apply_text_style();
+        // Back in the first cell the fields are still those of the second.
+        app.table_click(id, at(0, 0), false);
+        assert!((app.text_size_pt - 9.0).abs() < 1e-9);
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 30.0).abs() < 1e-9, "{}", app.text_size_pt);
+        assert!(app.text_bold);
+        app.table_click(id, at(0, 1), false);
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 9.0).abs() < 1e-9 && !app.text_bold);
+        // A size set in the bar is not read back over until the cell,
+        // the caret or the drawing changes.
+        app.text_size_pt = 14.0;
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 14.0).abs() < 1e-9);
+        // An empty cell leaves the fields.
+        app.table_click(id, at(1, 0), false);
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 14.0).abs() < 1e-9);
+    }
+
     #[test]
     fn text_style_reaches_every_selected_cell() {
         let (mut app, id) = app_with_table();
@@ -1640,5 +1841,139 @@ mod tests {
         app.apply_text_style();
         assert!(app.doc().find_shape(id).is_some());
         assert_eq!(app.cell_text(), "abc");
+    }
+}
+
+/// Carry what changed in a table's look from `before` to `after` over to
+/// `other` (#5558): the table's border, cell fill, margins, separated
+/// borders and rounding where they changed, and the cells' borders and
+/// fills that changed, in the cell of the same row and column; a change
+/// every cell got alike goes to every cell of `other` (a month of six
+/// weeks gets it in its last row too). Text, sizes, rows and columns
+/// stay as they are.
+pub fn copy_table_look(before: &Table, after: &Table, other: &mut Table) {
+    if before.border != after.border {
+        other.border = after.border.clone();
+    }
+    if before.cell_fill != after.cell_fill {
+        other.cell_fill = after.cell_fill.clone();
+    }
+    if before.padding != after.padding {
+        other.padding = after.padding;
+    }
+    if before.margins != after.margins {
+        other.margins = after.margins;
+    }
+    if before.spacing != after.spacing {
+        other.spacing = after.spacing;
+    }
+    if before.rounding != after.rounding {
+        other.rounding = after.rounding;
+    }
+    let pairs: Vec<(&tracedraw_core::TableCell, &tracedraw_core::TableCell)> = before
+        .cells
+        .iter()
+        .filter_map(|b| {
+            let a = after
+                .cells
+                .iter()
+                .find(|a| a.row == b.row && a.col == b.col)?;
+            Some((b, a))
+        })
+        .collect();
+    let borders: Vec<_> = pairs.iter().filter(|(b, a)| b.borders != a.borders).collect();
+    let fills: Vec<_> = pairs.iter().filter(|(b, a)| b.fill != a.fill).collect();
+    let all = |changed: usize| changed == pairs.len() && changed > 0;
+    if all(borders.len()) && borders.iter().all(|(_, a)| a.borders == borders[0].1.borders) {
+        for c in other.cells.iter_mut() {
+            c.borders = borders[0].1.borders.clone();
+        }
+    } else {
+        for (_, a) in &borders {
+            if let Some(c) = other.cells.iter_mut().find(|c| c.row == a.row && c.col == a.col) {
+                c.borders = a.borders.clone();
+            }
+        }
+    }
+    if all(fills.len()) && fills.iter().all(|(_, a)| a.fill == fills[0].1.fill) {
+        for c in other.cells.iter_mut() {
+            c.fill = fills[0].1.fill.clone();
+        }
+    } else {
+        for (_, a) in &fills {
+            if let Some(c) = other.cells.iter_mut().find(|c| c.row == a.row && c.col == a.col) {
+                c.fill = a.fill.clone();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod many_tables_tests {
+    use super::*;
+    use crate::ui::calendar::Calendar;
+
+    fn month_tables(app: &App) -> Vec<Table> {
+        let mut out = Vec::new();
+        for id in app.many_tables().unwrap_or_default() {
+            if let Some(ShapeKind::Table(t)) = app.doc().find_shape(id).map(|s| &s.kind) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    /// #5558: a year calendar selected, with the option on, takes a table
+    /// style, a border and separated borders in all twelve months at
+    /// once, each in one undo step; with the option off nothing is a
+    /// table target.
+    #[test]
+    fn a_calendar_takes_table_settings_in_every_month() {
+        let mut app = App::headless();
+        let cal = Calendar {
+            year: 2027,
+            month: 0,
+            ..Default::default()
+        };
+        app.insert_calendar(&cal).expect("a calendar");
+        assert!(app.many_tables().is_none(), "off at first");
+        assert!(app.table_target().is_none());
+        app.settings.table_style_many = true;
+        assert_eq!(app.many_tables().map(|v| v.len()), Some(12));
+        assert!(app.table_target().is_some());
+
+        let red = Stroke::new(tracedraw_core::Color::rgb8(255, 0, 0), 0.7);
+        app.table_apply_borders(Some(red.clone()));
+        assert!(month_tables(&app).iter().all(|t| t.border.as_ref() == Some(&red)));
+        app.table_set_spacing(Some([1.0, 1.5]));
+        assert!(month_tables(&app).iter().all(|t| t.spacing == Some([1.0, 1.5])));
+        app.engine.undo().expect("undo");
+        assert!(month_tables(&app).iter().all(|t| t.spacing.is_none()), "one step");
+
+        let tpl = &crate::table_templates::TEMPLATES[1];
+        app.table_apply_template(tpl);
+        let tables = month_tables(&app);
+        for t in &tables {
+            let mut want = t.clone();
+            (tpl.apply)(&mut want);
+            assert_eq!(t.cells.iter().map(|c| &c.fill).collect::<Vec<_>>(), want.cells.iter().map(|c| &c.fill).collect::<Vec<_>>());
+        }
+    }
+
+    /// The cells' own borders changed alike in every cell go to every
+    /// cell of a taller month; the text stays.
+    #[test]
+    fn a_change_in_every_cell_reaches_the_extra_row() {
+        let small = Table::new(tracedraw_core::geometry::Rect::new(0.0, 0.0, 70.0, 50.0), 5, 7, None);
+        let mut after = small.clone();
+        let edge = tracedraw_core::table::EdgeBorder::None;
+        let all = after.all_cells();
+        after.apply_borders(&all, BorderSet::All, edge);
+        let mut tall = Table::new(tracedraw_core::geometry::Rect::new(0.0, 0.0, 70.0, 60.0), 6, 7, None);
+        tall.cells[40].text = vec![tracedraw_core::TextSpan::new("31", "Arial", 9.0)];
+        copy_table_look(&small, &after, &mut tall);
+        let want = &after.cells[0].borders;
+        assert!(tall.cells.iter().all(|c| &c.borders == want));
+        assert_eq!(tall.cells[40].text[0].text, "31");
     }
 }

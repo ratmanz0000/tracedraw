@@ -226,6 +226,14 @@ curve and the range the `.cdr` files' blends use, #1192;
   through HSB around the hue circle (Clockwise: the hue rising from the
   start; Counterclockwise: falling), `t'` of the colour acceleration of
   the way.
+- Fountain fills: two fountains of one kind and number of colours mix
+  colour by colour, with their angle, centre and handles (#5111); a
+  fountain and a flat colour, or two fountains of different kinds or
+  numbers of colours, give steps shaded by fountains too: both read as
+  plain stops at every place either has one and mixed, the step taking
+  the kind, angle and centre of the nearer end (mixed when the kinds
+  match). A fill of colour points, or two flat colours, gives flat
+  steps (#5039, `live::tests::steps_between_unlike_fills_carry_the_fountain`).
 - Transparency: the object's uniform transparency (its opacity) mixed
   from the start's to the end's like the colours, so a blend to a faded
   end fades; every step took the start's before
@@ -266,6 +274,27 @@ is one undo step. The blend stays live: steps, spacing, acceleration,
 rotation and colours still edit it. Detach from path drops the path,
 the range and Blend along full path, a straight blend again
 (`blend_link::tests::a_blend_fitted_to_a_path_places_its_ends_anywhere_along_it`).
+
+New path also takes the start and end objects onto the curve, one at
+each end (a chain of blends shares the curve out, each blend its own
+part), and when the two objects and the curve lie on one layer they
+become one group with it, which stays selected: the blend and its path
+move as one, and the group's blend is the selection's blend for the bar
+and the panel. A group of a blend and the curve of its path follows the
+curve: when the curve alone changes (its nodes edited, or it is moved
+inside the group), the blend takes its new outline and the two objects
+go back onto it, in the same undo step. One undo step takes the whole
+New path back (#5039,
+`blend_link::tests::a_new_path_takes_the_ends_and_groups_the_blend_with_it`,
+`blend_link::tests::a_blend_grouped_with_its_path_moves_with_it_and_follows_the_curve`).
+
+A double click with the Pick tool on a blend's steps, or on the group
+of a blend and its path, selects the whole blend (the group in focus)
+and takes the Blend tool, so the object and colour acceleration guide
+shows again, as when the blend was made; a double click on the group's
+curve picks the curve, and one on the start or end object itself edits
+its nodes as before (#5039,
+`blend_link::tests::a_double_click_on_a_blend_shows_its_acceleration_guide`).
 
 ## Saving as `.cdr`
 

@@ -19,15 +19,17 @@ contributor's own GitHub identity.
 | [@notmarinho](https://github.com/notmarinho) | `.cdr`: a group's vector pattern transparency is read as its mask (PR #2490) |
 | Bone NI | The interface in Lao (#2062) |
 | [@viethuongdesign-ship-it](https://github.com/viethuongdesign-ship-it) | The interface in Vietnamese (#3692) |
-| [@muchenkezhan](https://github.com/muchenkezhan) | F9 preview keeps the canvas scale in borderless full screen (PR #3197); smooth mesh fill guides at every zoom (PR #3201); layers shown on a range of pages (PR #2950); customizable context menus (PR #3170); Quick Export panel (PR #4530) |
+| [@muchenkezhan](https://github.com/muchenkezhan) | F9 preview keeps the canvas scale in borderless full screen (PR #3197); smooth mesh fill guides at every zoom (PR #3201); layers shown on a range of pages (PR #2950); customizable context menus (PR #3170); Quick Export panel (PR #4530); dropped files land at the pointer (PR #4886) |
 | [@LaMka21](https://github.com/LaMka21) | Moving goes on after a right click during a drag (#174); files dropped on the window are opened or imported (#177); Paste takes what was copied last, files and pictures included (#183) |
 | [@awd-studio](https://github.com/awd-studio) | The interface in Ukrainian (#3709); sprayer presets for Fit Objects to Path (PR #4305) |
 | [@muchenkezhan](https://github.com/muchenkezhan) | Smooth Mesh Fill guides, the F9 preview at the canvas scale, node marks, palette colours on drop shadows and gradients on detached shadows, text dropped on outlines, the Select Same panel and pasting large pictures (#3201, #3197, #3267, #3669, #3681, #3274, #3226, #3193) |
 | [@fegrifo](https://github.com/fegrifo) | Perimeter and curve length in the Properties panel (#3034); the colour panel's hex field; bullets in text (#2987) |
 | [@LeoSantosRS](https://github.com/LeoSantosRS) | Vertical alignment after Convert to Paragraph (#2645) |
-| [@ratmanz0000](https://github.com/ratmanz0000) | Symbols (Find the same, Replace, instances with their own transparency and shadow), faster drawing, zoom and text editing (#3475, #3559, #3899-#3904) |
+| [@ratmanz0000](https://github.com/ratmanz0000) | Symbols (Find the same, Replace, instances with their own transparency and shadow), faster drawing, zoom and text editing (#3475, #3559, #3899-#3904); layered move previews prepared off the window's thread (PR #5836, for #5832); a huge mesh's pixels reused across pans (PR #5908, for #5903); the zoom just left kept under critical memory pressure (PR #6018, for #6015) |
 | [@SnakyWarrior](https://github.com/SnakyWarrior) | Ctrl+Shift+V on Windows with no text on the clipboard (PR #4382); another program's window docked as a panel (PR #4286) |
 | [@vegegoku](https://github.com/vegegoku) | File and folder dialogs that no longer block the window (#3941); dimensions in an opened .cdr keep their anchors (#4429) |
+| Ogi | Extrude: wall outlines stay behind nearer walls on vanishing-point bodies, and checks of the order of overlapping sides (PR #5035) |
+| [@davifontesm](https://github.com/davifontesm) | An open B-spline taken up again from one of its ends shows only the live curve, without its old outline and selection handles behind it (PR #5871, for #5869); while zooming, the page border stays behind artwork that crosses the page edge (PR #5983, for #5981); the Undo and Redo lists and the History panel in the interface language (PR #5996, for #5994); Selected only and All objects in the Export dialog clear each other (PR #6001, for #5998); the pointer stays a hand over OK in the GitHub stars thank-you and a click there closes it (PR #6044, for #6045) |
 
 ## Other pull requests
 

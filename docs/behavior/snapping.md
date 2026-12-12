@@ -141,6 +141,11 @@ tool) snaps to other objects and also to what stays put of its own
 curve: its other nodes and the segments between two of them, with every
 mode (the nodes being dragged, where they started and the segments they
 bend are left out; with Ctrl the point kept on its axis snaps, #673).
+A curve inside a group, a symmetry being edited or a clip frame is left
+out of that object the same way: the object gives the other objects it
+holds, so the node takes an edge, a guideline or another object's node
+and the mark names it, instead of meeting itself at every step (#5681,
+`a_node_dragged_inside_a_symmetry_snaps_to_what_it_reaches`).
 That geometry is found once a drag, in pieces of at most 16 segments
 each with its bounds, and a move looks only at the pieces near the
 pointer, so a curve of thousands of nodes drags as fast as without it

@@ -157,7 +157,13 @@ the dialog keeps what was read until OK or Cancel.
   (WinAnsi, MacRoman, Standard, Differences with glyph names), then
   Latin-1. Advances use Widths, W/DW for CID fonts, and Helvetica metrics
   for the standard 14. Render modes 3 and 7 (invisible) are skipped.
-  Type 3 glyph procedures are not run.
+  A Type 3 font's glyph procedures (`CharProcs`, by the names its
+  `Encoding` gives the codes) are run with text as curves, each glyph
+  under the text matrix, the font size and the font's `FontMatrix`; as
+  text a Type 3 string stays text, but one that repeats, in the same
+  place, the text another font has just shown is that text's outline or
+  shadow and comes in as the curves its procedures draw (#5685,
+  `pdf_import::tests::a_type3_outline_under_a_text_comes_in_as_curves`).
 - Text as curves (#386, `ImportOptions::text_as_curves`): each string
   (`Tj`, each part of `TJ`) becomes one filled curve of its glyphs'
   outlines, read from the embedded font program: `FontFile2` (TrueType)
@@ -180,9 +186,10 @@ the dialog keeps what was read until OK or Cancel.
   the first came in empty and the second as the wrong letters; Hebrew
   text of such a file was missing (#4645,
   `pdf_import::tests::glyphs_without_characters_come_in_as_curves`).
-  Text whose font is not embedded (or a
-  Type 3 font) stays text, and the app turns it into curves with the
-  installed font that stands in (`remaining_text_to_curves`).
+  Text whose font is not embedded stays text, and the app turns it
+  into curves with the installed font that stands in
+  (`remaining_text_to_curves`); a Type 3 font's glyphs are drawn by
+  their own procedures (#5685).
 - Paragraph text (#2323, `ImportOptions::text_as_paragraphs`, the Join
   lines into paragraph text box under Text in the Import PDF dialog and
   Options > File Formats, `pdf_text_paragraphs`, on at first): a PDF

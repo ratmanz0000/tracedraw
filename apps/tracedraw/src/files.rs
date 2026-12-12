@@ -111,6 +111,74 @@ fn schedule_native_dialog(
     }
 }
 
+/// Whether a file dialog of the system is open (asked for and not yet
+/// answered): a second one is not opened over it (#5539).
+pub fn native_dialog_open() -> bool {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    {
+        NATIVE_DIALOGS.with(|s| !s.borrow().pending.is_empty())
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// The main window, owner of the file dialogs of the system on Windows:
+/// a dialog with no owner went behind the main window at a click on it,
+/// as if it had closed, and the window took more shortcuts meanwhile
+/// (#5539). Owned, the dialog stays in front and the window waits.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct DialogParent(
+    raw_window_handle::RawWindowHandle,
+    raw_window_handle::RawDisplayHandle,
+);
+
+#[cfg(windows)]
+impl raw_window_handle::HasWindowHandle for DialogParent {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        // SAFETY: the main window lives as long as the program, and the
+        // handle is read again from it every frame.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+#[cfg(windows)]
+impl raw_window_handle::HasDisplayHandle for DialogParent {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        // SAFETY: as above.
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(self.1) })
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static DIALOG_PARENT: std::cell::Cell<Option<DialogParent>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Read the main window of `frame` as the owner of the file dialogs
+/// opened from now on (Windows; nothing elsewhere).
+pub fn set_dialog_parent(frame: &eframe::Frame) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+        let parent = frame
+            .window_handle()
+            .ok()
+            .zip(frame.display_handle().ok())
+            .map(|(w, d)| DialogParent(w.as_raw(), d.as_raw()));
+        DIALOG_PARENT.with(|p| p.set(parent));
+    }
+    #[cfg(not(windows))]
+    let _ = frame;
+}
+
 /// True in the browser build: no file system, downloads instead of saves.
 pub const WEB: bool = cfg!(target_arch = "wasm32");
 
@@ -776,11 +844,14 @@ pub enum FolderUse {
     SaveDrawing,
     /// The bitmap pattern picker's folder of pictures (#3323).
     PatternFolder,
+    /// File > Import as Contact Sheet, From a folder: its pictures and
+    /// drawings are read (#5063).
+    ContactSheet,
 }
 
 impl FolderUse {
     #[cfg(test)]
-    pub const ALL: [FolderUse; 10] = [
+    pub const ALL: [FolderUse; 11] = [
         FolderUse::ExportAssets,
         FolderUse::Package,
         FolderUse::FontFolder,
@@ -791,6 +862,7 @@ impl FolderUse {
         FolderUse::AutoBackupFolder,
         FolderUse::SaveDrawing,
         FolderUse::PatternFolder,
+        FolderUse::ContactSheet,
     ];
 
     /// What the folder button does in this build.
@@ -840,7 +912,9 @@ pub fn folder_action(place: FolderUse, platform: Platform) -> FolderAction {
         // File > Package is greyed in a browser (#1416).
         (Platform::Web, Package) => Unavailable("package.desktop_only"),
         (_, ExportAssets | Package) => SaveZip,
-        (_, FontFolder | MergePictures | MosaicLibrary | DictionaryFolder) => OpenFiles,
+        (_, FontFolder | MergePictures | MosaicLibrary | DictionaryFolder | ContactSheet) => {
+            OpenFiles
+        }
         (Platform::Web, BackupFolder | AutoBackupFolder) => Unavailable("folder.backup_web"),
         (Platform::Android, BackupFolder | AutoBackupFolder) => {
             Unavailable("folder.backup_android")
@@ -946,6 +1020,12 @@ pub fn pick_folder_with(
 fn native_folder_dialog(token: FolderToken, start: Option<&Path>) -> rfd::AsyncFileDialog {
     let _ = token;
     let mut dialog = rfd::AsyncFileDialog::new();
+    // The main window owns it, as it owns the Open and Save dialogs
+    // (#5539, #5715): a click on the window does not send it behind.
+    #[cfg(windows)]
+    if let Some(parent) = DIALOG_PARENT.with(|p| p.get()) {
+        dialog = dialog.set_parent(&parent);
+    }
     if let Some(start) = start.filter(|s| s.is_dir()) {
         dialog = dialog.set_directory(start);
     }
@@ -1711,6 +1791,10 @@ pub fn decode_picture_within(bytes: &[u8], limit: u64) -> image::ImageResult<ima
     if is_jxl(bytes) {
         return decode_jxl(bytes, limit);
     }
+    // A PNG with a wrong chunk checksum, which browsers and viewers
+    // draw, is read with the checksum written again; it would not open.
+    let repaired = tracedraw_core::png_repair::with_sound_checksums(bytes);
+    let bytes = repaired.as_deref().unwrap_or(bytes);
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(limit);
@@ -1772,7 +1856,7 @@ pub fn picture_header(bytes: &[u8]) -> Option<(image::metadata::Orientation, u32
     Some((decoder.orientation().ok()?, w, h))
 }
 
-fn picture_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+pub(crate) fn picture_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
     picture_header(bytes).map(|(o, _, _)| o)
 }
 
@@ -2361,6 +2445,10 @@ impl Dialog {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn native_dialog(&self) -> rfd::AsyncFileDialog {
         let mut d = rfd::AsyncFileDialog::new();
+        #[cfg(windows)]
+        if let Some(parent) = DIALOG_PARENT.with(|p| p.get()) {
+            d = d.set_parent(&parent);
+        }
         for (name, exts) in &self.filters {
             d = d.add_filter(name, exts);
         }
@@ -2977,6 +3065,14 @@ mod tests {
         // Not a picture: an error, no panic.
         assert!(decode_picture(b"not a picture").is_err());
         assert!(decode_picture(&png[..png.len() / 2]).is_err());
+        // A wrong checksum on the image data, which browsers pass over:
+        // the picture opens (it would not).
+        let mut bad = png.clone();
+        let idat = bad.windows(4).position(|w| w == b"IDAT").expect("data chunk");
+        let len = u32::from_be_bytes(bad[idat - 4..idat].try_into().unwrap()) as usize;
+        bad[idat + 4 + len] ^= 0xff;
+        let back = decode_picture(&bad).expect("decodes");
+        assert_eq!((back.width(), back.height()), (60, 40));
     }
 
     /// #4524: pictures are widened to RGBA without the image library's
@@ -3219,6 +3315,7 @@ mod tests {
                 Unavailable("folder.backup_web"),
                 Unavailable("folder.save_desktop"),
                 Unavailable("folder.pattern_desktop"),
+                OpenFiles,
             ]
         );
         assert_eq!(
@@ -3234,6 +3331,7 @@ mod tests {
                 Unavailable("folder.backup_android"),
                 Unavailable("folder.save_desktop"),
                 Unavailable("folder.pattern_desktop"),
+                OpenFiles,
             ]
         );
         assert_eq!(

@@ -30,6 +30,18 @@ fn grow(app: &App) -> Vec2 {
     Vec2::new(w.clamp(0.0, MAX_GROW[0]), h.clamp(0.0, MAX_GROW[1]))
 }
 
+/// How tall the list of families is: as dragged by its corner, but
+/// never taller than the screen leaves the popup beside its field, with
+/// the preview and the corner under it (#5479).
+fn list_height(app: &App, st: &ListState) -> f32 {
+    let wanted = LIST_H + grow(app).y;
+    if st.room > 0.0 {
+        wanted.min((st.room - PREVIEW_H - 48.0).max(120.0))
+    } else {
+        wanted
+    }
+}
+
 /// The first words (at most three, and 40 characters) of the selected
 /// text, for the rows and preview of the font list (#4791).
 pub fn selected_sample(app: &App) -> Option<String> {
@@ -252,29 +264,45 @@ pub fn render_text(
     style: (bool, bool),
     em_px: f32,
 ) -> Option<(egui::ColorImage, f32)> {
-    let fonts = tracedraw_text::fonts();
-    if !fonts.has_family(family) || text.is_empty() || !em_px.is_finite() || em_px <= 0.0 {
-        return None;
-    }
     // At 72 pt the em is an inch: 25.4 mm.
     let mut span = TextSpan::new(text, family, 72.0);
     span.bold = style.0;
     span.italic = style.1;
+    render_span(&span, em_px)
+}
+
+/// [`render_text`] for a span of its own (its OpenType features too,
+/// #5525): the span's text in its font with `em_px` pixels to the em,
+/// whatever its size.
+pub fn render_span(span: &TextSpan, em_px: f32) -> Option<(egui::ColorImage, f32)> {
+    let fonts = tracedraw_text::fonts();
+    if !fonts.has_family(&span.font_family)
+        || span.text.is_empty()
+        || !em_px.is_finite()
+        || em_px <= 0.0
+    {
+        return None;
+    }
+    let mut plain = TextSpan::new(span.text.clone(), span.font_family.clone(), 72.0);
+    plain.bold = span.bold;
+    plain.italic = span.italic;
+    plain.features = span.features.clone();
+    let span = plain;
     let layout = fonts.outline(std::slice::from_ref(&span));
     let line = layout.lines.first()?;
     let scale = f64::from(em_px) / 25.4;
-    let ascent = line.ascent.abs().max(layout.bounds.y1.max(0.0));
-    let descent = line.descent.abs().max((-layout.bounds.y0).max(0.0));
-    let advance = line
-        .edges
-        .last()
-        .copied()
-        .unwrap_or(0.0)
-        .max(layout.bounds.x1);
+    // The ink's own box: the layout's bounds are the logical ones (they
+    // start at the pen, x = 0, and stop at the line's ascent), so a mark
+    // drawn left of its origin or far above the letters was cut off
+    // (#5241).
+    let ink = kurbo::Shape::bounding_box(&layout.path).union(layout.bounds);
+    let ascent = line.ascent.abs().max(ink.y1.max(0.0));
+    let descent = line.descent.abs().max((-ink.y0).max(0.0));
+    let advance = line.edges.last().copied().unwrap_or(0.0).max(ink.x1);
     // Ink left of the pen's start (a vowel sign drawn before the letter
     // it follows in a legacy font, #3906) widens the picture to the left
     // instead of being cut off.
-    let left = (-layout.bounds.x0).max(0.0);
+    let left = (-ink.x0).max(0.0);
     let pad = 1.0;
     let w = (((advance.max(0.0) + left) * scale).ceil() + 2.0 * pad).clamp(1.0, 2048.0) as u32;
     let h = (((ascent + descent) * scale).ceil() + 2.0 * pad).clamp(1.0, 1024.0) as u32;
@@ -427,6 +455,10 @@ struct ListState {
     /// choices scroll within it, the popup no taller than the list
     /// (#867).
     list_height: f32,
+    /// The most height the popup has on screen, above or below the field
+    /// (0: not known yet): the list is never taller than that, so its
+    /// resize corner and its last rows stay on screen (#5479).
+    room: f32,
 }
 
 /// A font list showing `current`, `width` points wide. Returns what was
@@ -554,6 +586,10 @@ fn font_list_with(
     });
     let (field, arrow) = row.inner;
     let anchor = field.rect.union(arrow.rect);
+    {
+        let screen = ctx.content_rect();
+        st.room = (screen.bottom() - anchor.bottom()).max(anchor.top() - screen.top()) - 12.0;
+    }
     // A family that came with the drawing (embedded in the file, not
     // installed) says so in the field while it shows that name (#518).
     if !field.has_focus() && st.typed.is_none() && is_embedded(current) {
@@ -737,7 +773,7 @@ fn font_list_with(
             .font_sample_px
             .clamp(*SAMPLE_SIZES.start(), *SAMPLE_SIZES.end());
         let page =
-            (((LIST_H + grow(app).y) / ((sample * 1.35 + 6.0).max(22.0) + 2.0)) as usize).max(1);
+            ((list_height(app, &st) / ((sample * 1.35 + 6.0).max(22.0) + 2.0)) as usize).max(1);
         let to = match (down, up, page_down, page_up, home, end) {
             (true, ..) => Some(st.highlight.map_or(0, |h| (h + 1).min(last))),
             (_, true, ..) => Some(st.highlight.map_or(0, |h| h.saturating_sub(1))),
@@ -841,6 +877,12 @@ fn font_list_with(
     (pick, live)
 }
 
+/// Who owns a font preview: the list `id_salt` in this place of the
+/// window, so two bars showing the same list never end each other's.
+fn list_owner(ui: &Ui, id_salt: &str) -> String {
+    format!("{id_salt}#{:?}", ui.make_persistent_id(("font_list", id_salt)))
+}
+
 /// A font list for the text settings (`app.text_font`, bold and
 /// italic); true when they changed. While it is open, the selected text
 /// shows the family under the pointer (#370).
@@ -851,8 +893,11 @@ pub fn text_font_list(app: &mut App, ui: &mut Ui, id_salt: &str, width: f32) -> 
     let wheel = app.has_text_target() || id_salt == "options_default_font";
     let (pick, live) = font_list_with(app, ui, id_salt, &current, width, wheel);
     // Only the lists that set the text's font preview it; the one that
-    // owns the preview ends it when it closes.
-    let owner = id_salt.to_string();
+    // owns the preview ends it when it closes. The owner is this list
+    // where it stands: the property bar and the Text toolbar both show
+    // "propbar_font", and the closed one ended the open one's preview at
+    // every frame, so the text flickered between the two fonts (#5166).
+    let owner = list_owner(ui, id_salt);
     // The default font in Options is a setting, not the selection's.
     let live = live.filter(|_| id_salt != "options_default_font");
     if pick.is_some() {
@@ -1009,11 +1054,15 @@ fn list_body(
         };
         ui.label(egui::RichText::new(tr(why)).color(Tokens::text_dim()));
     }
-    let list_h = LIST_H + grow(app).y;
+    let list_h = list_height(app, st);
+    // Beside the filter's choices the list keeps its height: a filter
+    // that leaves few fonts shrank it, and the choices beside it with it,
+    // to a sliver (#5479).
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(ui.id().with("families"))
         .max_height(list_h)
-        .auto_shrink([false, true]);
+        .min_scrolled_height(if st.filter_open { list_h } else { 0.0 })
+        .auto_shrink([false, !st.filter_open]);
     if st.scroll {
         if let Some(h) = st.highlight {
             let y =
@@ -1862,6 +1911,22 @@ mod tests {
         assert_eq!(matching(&all, Some("  "), "Arial"), all);
     }
 
+    /// #5479: a list dragged long never runs off the screen, so its
+    /// corner can still be reached.
+    #[test]
+    fn a_long_list_fits_the_screen() {
+        let mut app = App::headless();
+        app.settings.font_list_grow = [0.0, 1200.0];
+        let mut st = ListState::default();
+        assert_eq!(list_height(&app, &st), LIST_H + 1200.0, "room not known");
+        st.room = 700.0;
+        let h = list_height(&app, &st);
+        assert!(h + PREVIEW_H + 48.0 <= 700.0 && h >= 120.0, "{h}");
+        // Room for it all: as dragged.
+        app.settings.font_list_grow = [0.0, 50.0];
+        assert_eq!(list_height(&app, &st), LIST_H + 50.0);
+    }
+
     /// A closed list on a bar clones no family name a frame; open, typed
     /// in, just left with Enter or turned with the wheel it holds them
     /// all (#616, #665).
@@ -1924,6 +1989,28 @@ mod tests {
         // be a lie), and so does no text.
         assert!(render_text("No Such Family 12345", "Abc", (false, false), 24.0).is_none());
         assert!(render_text(&family, "", (false, false), 24.0).is_none());
+    }
+
+    /// A glyph drawn left of its origin (a mark with no advance, as legacy
+    /// script fonts have) or far above the letters shows whole in its
+    /// picture, as much ink as the same glyph drawn where it belongs
+    /// (#5241). The two test fonts are the same but for that: in
+    /// TestLeftMark "B" sits left of its origin and "C" high above.
+    #[test]
+    fn a_glyph_beside_or_above_its_origin_is_drawn_whole() {
+        let _ = tracedraw_text::fonts().add_fonts(vec![
+            include_bytes!("../../../../crates/text/testdata/TestSymbol.ttf").to_vec(),
+            include_bytes!("../../../../crates/text/testdata/TestLeftMark.ttf").to_vec(),
+        ]);
+        let ink = |family: &str, t: &str| -> f32 {
+            let (image, _) = render_text(family, t, (false, false), 40.0).expect("drawn");
+            image.pixels.iter().map(|p| f32::from(p.a())).sum::<f32>()
+        };
+        for t in ["B", "C"] {
+            let (moved, home) = (ink("TestLeftMark", t), ink("TestSymbol", t));
+            assert!(home > 1000.0, "{t}: {home}");
+            assert!((moved - home).abs() / home < 0.05, "{t}: {moved} vs {home}");
+        }
     }
 
     /// The names in the list are drawn in the theme's text colour, light
@@ -2835,5 +2922,61 @@ mod live_tests {
         app.preview_text("propbar_font", Some(LiveText::Font(pick)));
         assert!(app.live_font.is_none());
         assert_eq!(text_of(&app, id).0, font);
+    }
+
+    /// The property bar and the Text toolbar both show the font list: the
+    /// closed one leaves the preview of the open one alone, where it ended
+    /// it at every frame and the text flickered between the fonts (#5166).
+    #[test]
+    fn a_closed_font_list_leaves_the_open_ones_preview() {
+        let mut app = App::headless();
+        app.start_text(Point::new(20.0, 50.0), None);
+        app.text_insert("Preview");
+        app.finish_text();
+        let id = *app.selection.first().expect("text");
+        app.select(vec![id]);
+        let ctx = crate::theme::ui_context();
+        let mut owners = Vec::new();
+        let mut frame = |app: &mut App, bars: &[(&str, f32)], owners: &mut Vec<String>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (bar, y) in bars {
+                        egui::Area::new(egui::Id::new(bar))
+                            .fixed_pos(egui::pos2(10.0, *y))
+                            .show(ui.ctx(), |ui| {
+                                owners.push(list_owner(ui, "propbar_font"));
+                                text_font_list(app, ui, "propbar_font", 180.0);
+                            });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+        let both = [("property_bar", 10.0), ("text_toolbar", 60.0)];
+        frame(&mut app, &both, &mut owners);
+        assert_eq!(owners.len(), 2);
+        assert_ne!(owners[0], owners[1], "each bar's list owns its preview");
+        // The property bar's list points at a family.
+        let pick = FontPick {
+            family: "Preview Family".into(),
+            style: None,
+        };
+        app.preview_text(&owners[0], Some(LiveText::Font(pick)));
+        assert_eq!(text_of(&app, id).0, "Preview Family");
+        // A frame of the Text toolbar, whose list stays closed: the
+        // preview is still there.
+        let mut ignored = Vec::new();
+        frame(&mut app, &both[1..], &mut ignored);
+        assert_eq!(text_of(&app, id).0, "Preview Family");
+        // The property bar's own list, closed, ends it.
+        frame(&mut app, &both[..1], &mut ignored);
+        assert!(app.live_font.is_none());
     }
 }

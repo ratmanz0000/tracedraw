@@ -693,6 +693,64 @@ impl App {
         }
     }
 
+    /// The whole text of the chain of linked frames `any` is in, for the
+    /// Edit Text box (#5497, Options > Text `edit_text_whole_chain`):
+    /// its first frame and every frame's characters in flow order. `None`
+    /// for a frame of no chain.
+    pub fn whole_chain_text(&self, any: ShapeId) -> Option<(ShapeId, Vec<TextSpan>)> {
+        if !self.is_linked_frame(any) {
+            return None;
+        }
+        let chain = self.chain_of(any);
+        Some((chain[0], self.chain_text(&chain)?))
+    }
+
+    /// OK in the Edit Text box opened on a whole chain (#5497): the
+    /// characters `all` flow anew over every frame of the chain, all of
+    /// them with the alignment `align`, in one undo step "Edit Text".
+    pub fn set_chain_text(
+        &mut self,
+        any: ShapeId,
+        all: Vec<TextSpan>,
+        align: tracedraw_core::TextAlign,
+    ) {
+        let chain = self.chain_of(any);
+        let all = tracedraw_core::document::merge_equal_spans(all);
+        if all.is_empty() {
+            return;
+        }
+        let mut kinds = Vec::new();
+        for id in &chain {
+            let Some(mut kind) = self.doc().find_shape(*id).map(|s| s.kind.clone()) else {
+                return;
+            };
+            if let ShapeKind::Text { align: a, .. } = &mut kind {
+                *a = align;
+            }
+            kinds.push(kind);
+        }
+        let mut changed: Vec<(ShapeId, ShapeKind)> = flow_kinds(&chain, kinds.clone(), all);
+        // Frames whose characters stay but whose alignment changed.
+        for (id, kind) in chain.iter().zip(kinds) {
+            if changed.iter().any(|(c, _)| c == id) {
+                continue;
+            }
+            if self.doc().find_shape(*id).map(|s| &s.kind) != Some(&kind) {
+                changed.push((*id, kind));
+            }
+        }
+        let cmds: Vec<Command> = changed
+            .into_iter()
+            .map(|(shape, kind)| Command::SetShapeKind { shape, kind })
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Edit Text", &cmds) {
+            self.status = e.to_string();
+        }
+    }
+
     /// The whole text of the frames `chain`, in that order; `None` when
     /// one of them is missing.
     fn chain_text(&self, chain: &[ShapeId]) -> Option<Vec<TextSpan>> {
@@ -1140,6 +1198,46 @@ mod tests {
     }
 
     #[test]
+    fn typing_past_a_full_frame_goes_on_in_the_next_in_order() {
+        // #5139: once the first frame was full, each letter typed went to
+        // the start of the next frame, so the words came out backwards.
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let a = frame(&mut app, "", 30.0, 8.0);
+        let b = frame(&mut app, "", 60.0, 60.0);
+        app.select(vec![a, b]);
+        app.link_text_frames();
+        assert_eq!(app.next_frame(a), Some(b));
+        app.begin_text_edit(a);
+        let typed = "I am the egg man. I am the walrus. I am a number of other things";
+        for ch in typed.chars() {
+            app.text_insert(&ch.to_string());
+        }
+        let text_of = |app: &App, id: ShapeId| -> String {
+            match &app.doc().find_shape(id).unwrap().kind {
+                ShapeKind::Text { spans, .. } => spans.iter().map(|s| s.text.as_str()).collect(),
+                _ => String::new(),
+            }
+        };
+        let (ta, tb) = (text_of(&app, a), text_of(&app, b));
+        assert!(!tb.is_empty(), "nothing flowed: {ta:?}");
+        assert_eq!(format!("{ta}{tb}"), typed);
+        // The caret went along: it is at the end, in the second frame.
+        let te = app.text_edit.clone().expect("editing");
+        assert_eq!(te.shape, b);
+        assert_eq!(te.caret, tb.chars().count());
+        // Backspace at the start of the second frame takes the last
+        // character of the first.
+        let n = tb.chars().count();
+        for _ in 0..n {
+            app.text_delete_backward();
+        }
+        app.text_delete_backward();
+        let all = format!("{}{}", text_of(&app, a), text_of(&app, b));
+        assert_eq!(all, &typed[..typed.len() - n - 1]);
+    }
+
+    #[test]
     fn linking_flows_overflow_into_the_second_frame() {
         tracedraw_text::install();
         let mut app = App::headless();
@@ -1397,6 +1495,49 @@ mod tests {
             linked,
             "one Undo: the old size and the old flow"
         );
+    }
+
+    /// #5497: with the option on, Edit Text on any frame of a chain
+    /// holds the whole chain's text; OK flows the edited text over every
+    /// frame in one undo step.
+    #[test]
+    fn edit_text_takes_the_whole_chain_when_asked() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let a = frame(&mut app, LONG, 30.0, 8.0);
+        let b = frame(&mut app, "", 60.0, 60.0);
+        assert!(app.link_frames(a, b));
+        let whole = format!("{}{}", text_of(&app, a), text_of(&app, b));
+        // Off: the frame's own part.
+        app.select(vec![b]);
+        app.open_edit_text_dialog();
+        let crate::ui::dialogs::Dialog::EditText { text, .. } = &app.dialog else {
+            panic!("the box");
+        };
+        assert_eq!(*text, text_of(&app, b));
+        // On: all of it, from the second frame too.
+        app.settings.edit_text_whole_chain = true;
+        app.open_edit_text_dialog();
+        let crate::ui::dialogs::Dialog::EditText { shape, text, spans, align, .. } = app.dialog.clone()
+        else {
+            panic!("the box");
+        };
+        assert_eq!(shape, a);
+        assert_eq!(text, whole);
+        let before = app.doc().to_json().unwrap();
+        let mut edited = spans.clone();
+        for sp in &mut edited {
+            sp.bold = true;
+        }
+        app.set_edit_text(shape, edited, align);
+        assert_eq!(format!("{}{}", text_of(&app, a), text_of(&app, b)), whole);
+        for id in [a, b] {
+            let s = app.doc().find_shape(id).unwrap();
+            let ShapeKind::Text { spans, .. } = &s.kind else { panic!() };
+            assert!(spans.iter().filter(|sp| !sp.text.is_empty()).all(|sp| sp.bold), "every frame is bold");
+        }
+        app.undo();
+        assert_eq!(app.doc().to_json().unwrap(), before, "one Undo");
     }
 
     /// Copies made by the Transformations docker of a whole chain are a

@@ -762,6 +762,21 @@ pub fn draw_pic(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
     }
 }
 
+thread_local! {
+    // Set each frame from the settings on the thread that draws.
+    static ALT_NODE_PICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Customization > Appearance > Other Join Nodes and Break Curve
+/// pictures (#4854).
+pub fn set_alt_node_pics(on: bool) {
+    ALT_NODE_PICS.with(|a| a.set(on));
+}
+
+fn alt_node_pics() -> bool {
+    ALT_NODE_PICS.with(std::cell::Cell::get)
+}
+
 /// The Shape tool's pictures: curves with their nodes (small squares),
 /// handles and marks, on the same 16 x 16 grid.
 fn draw_node_pic(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
@@ -831,6 +846,27 @@ fn draw_node_pic(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
             if pic == Pic::AddNode {
                 line((12.75, 0.8), (12.75, 5.2), s);
             }
+        }
+        // The other pictures for Join Nodes and Break Curve, asked in
+        // Customization > Appearance (#4854): two ends pulled into one
+        // node; one node cut in two with the ends apart.
+        Pic::JoinNodes if alt_node_pics() => {
+            line((1.0, 12.0), (5.0, 8.0), s);
+            line((15.0, 12.0), (11.0, 8.0), s);
+            node(5.0, 8.0, false);
+            node(11.0, 8.0, false);
+            arrow((7.2, 8.0), (1.0, 0.0));
+            arrow((8.8, 8.0), (-1.0, 0.0));
+            node(8.0, 13.5, true);
+            line((6.0, 13.5), (10.0, 13.5), thin);
+        }
+        Pic::BreakCurve if alt_node_pics() => {
+            line((1.0, 12.0), (6.0, 8.5), s);
+            line((15.0, 12.0), (10.0, 8.5), s);
+            node(6.0, 8.5, true);
+            node(10.0, 8.5, true);
+            // The cut between them.
+            line((9.0, 2.0), (7.0, 15.0), thin);
         }
         Pic::JoinNodes => {
             arch(1.0, 8.0, 13.0, 7.0, s);
@@ -1277,7 +1313,128 @@ pub fn pic_button(ui: &mut Ui, pic: Pic, tip: &str, enabled: bool, pressed: bool
         pic,
         icon_color(enabled),
     );
-    resp.rich_tip(tip)
+    let mut resp = resp.rich_tip(tip);
+    bar_command_hit(&pic_command(pic), tip, enabled, &mut resp);
+    resp
+}
+
+/// The command id of a bar button showing `pic`, for a shortcut of the
+/// user's (#5040).
+pub fn pic_command(pic: Pic) -> String {
+    format!("{BAR_COMMAND}{pic:?}")
+}
+
+/// The command id of a bar button picking `tool`.
+pub fn tool_command(tool: crate::tools::Tool) -> String {
+    format!("{BAR_COMMAND}tool.{}", tool.id())
+}
+
+/// What the ids of the property bar's buttons start with (#5040).
+pub const BAR_COMMAND: &str = "bar.";
+
+thread_local! {
+    /// The bar button a shortcut of the user's asked for, and how many
+    /// frames it has waited; the one the bar being drawn runs.
+    static BAR_FIRE: std::cell::RefCell<(Option<(String, u8)>, Option<String>)> =
+        const { std::cell::RefCell::new((None, None)) };
+    /// The property bar's buttons drawn this run, by id, with their
+    /// names: the Commands page lists them (#5040).
+    static BAR_SEEN: std::cell::RefCell<std::collections::BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// A shortcut of the user's for the bar button `id`: the property bar
+/// runs it as if clicked, when it shows that button and it can run.
+pub fn fire_bar_command(id: &str) {
+    BAR_FIRE.with(|f| f.borrow_mut().0 = Some((id.to_string(), 0)));
+}
+
+/// Each frame, before the keys are read: a button asked for that no bar
+/// ran within two frames is given up. Its id, to say so.
+pub fn age_bar_command() -> Option<String> {
+    BAR_FIRE.with(|f| {
+        let mut f = f.borrow_mut();
+        match f.0.as_mut() {
+            Some((_, age)) if *age >= 2 => f.0.take().map(|(id, _)| id),
+            Some((_, age)) => {
+                *age += 1;
+                None
+            }
+            None => None,
+        }
+    })
+}
+
+/// The property bar starts: the button asked for is the one it runs.
+pub fn arm_bar_command() {
+    BAR_FIRE.with(|f| {
+        let mut f = f.borrow_mut();
+        f.1 = f.0.take().map(|(id, _)| id);
+    });
+}
+
+/// The property bar ends: the button it was to run, when none ran.
+pub fn disarm_bar_command() -> Option<String> {
+    BAR_FIRE.with(|f| f.borrow_mut().1.take())
+}
+
+/// A bar button drawn: kept for the Commands page, and clicked when a
+/// shortcut asked for it and it can run.
+fn bar_command_hit(id: &str, tip: &str, enabled: bool, resp: &mut Response) {
+    if crate::ui::menus::invoke::active() {
+        return;
+    }
+    let name = tip.lines().next().unwrap_or("").trim().to_string();
+    if !name.is_empty() {
+        BAR_SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.get(id) != Some(&name) {
+                s.insert(id.to_string(), name);
+            }
+        });
+    }
+    if !enabled {
+        return;
+    }
+    let fire = BAR_FIRE.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.1.as_deref() == Some(id) {
+            f.1 = None;
+            true
+        } else {
+            false
+        }
+    });
+    if fire {
+        resp.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+    }
+}
+
+/// The property bar's buttons seen this run: id and name, by id.
+pub fn seen_bar_commands() -> Vec<(String, String)> {
+    BAR_SEEN.with(|s| s.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// The name of the bar button `id`: as its tip has it, else made from
+/// its id ("bar.AddNode" reads "Add Node").
+pub fn bar_command_name(id: &str) -> String {
+    if let Some(n) = BAR_SEEN.with(|s| s.borrow().get(id).cloned()) {
+        return n;
+    }
+    let raw = id.strip_prefix(BAR_COMMAND).unwrap_or(id);
+    if let Some(tool) = raw.strip_prefix("tool.") {
+        if let Some(t) = crate::tools::Tool::ALL.iter().find(|t| t.id() == tool) {
+            return t.name();
+        }
+    }
+    let mut out = String::new();
+    for (i, c) in raw.chars().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The colour of a bar icon: the theme's icon colour, or its colour for
@@ -1322,7 +1479,9 @@ pub fn tool_button(
         tool,
         color,
     );
-    resp.rich_tip(tip)
+    let mut resp = resp.rich_tip(tip);
+    bar_command_hit(&tool_command(tool), tip, enabled, &mut resp);
+    resp
 }
 
 thread_local! {
@@ -1440,6 +1599,48 @@ fn draw_label_pic(ui: &mut Ui, pic: Pic) {
         pic,
         Tokens::icon(),
     );
+}
+
+thread_local! {
+    // Set each frame from the settings on the thread that draws.
+    static NAMES_ABOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Customization > Appearance > "Names above the property bar's fields"
+/// (#4750).
+pub fn set_names_above(on: bool) {
+    NAMES_ABOVE.with(|d| d.set(on));
+}
+
+fn names_above() -> bool {
+    NAMES_ABOVE.with(std::cell::Cell::get)
+}
+
+/// The height of a field's name drawn above it, points.
+const NAME_ABOVE_H: f32 = 12.0;
+
+/// A field the bar names with words, added by `add`: the name beside it,
+/// as the bars have it, or with the option in small letters above it, so
+/// the bar takes less width (#4750). Where the name above does not fit
+/// (two fields stacked in the bar's height), it stays beside.
+pub(crate) fn named<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !names_above() || ui.available_height() < ROW + 4.0 + NAME_ABOVE_H {
+        ui.label(name);
+        return add(ui);
+    }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(name.trim_end_matches(':'))
+                    .size(10.0)
+                    .color(Tokens::text_dim()),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        ui.horizontal(|ui| add(ui)).inner
+    })
+    .inner
 }
 
 /// A text label before a field ("X:", "Units:").
@@ -1591,23 +1792,24 @@ pub fn guide_bar(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     let unit = app.units.world_mm();
     if kind != GuideKind::Horizontal {
-        ui.label(tr("guides.x"));
-        if let Some(v) = distance_in(ui, app, x, 90.0, Some(1.0), unit) {
+        if let Some(v) = named(ui, &tr("guides.x"), |ui| {
+            distance_in(ui, app, x, 90.0, Some(1.0), unit)
+        }) {
             x = v;
             changed = true;
         }
     }
     if kind != GuideKind::Vertical {
-        ui.label(tr("guides.y"));
-        if let Some(v) = distance_in(ui, app, y, 90.0, Some(1.0), unit) {
+        if let Some(v) = named(ui, &tr("guides.y"), |ui| {
+            distance_in(ui, app, y, 90.0, Some(1.0), unit)
+        }) {
             y = v;
             changed = true;
         }
     }
     if kind == GuideKind::Angled {
-        ui.label(tr("guides.angle"));
-        if ui
-            .add_sized(
+        if named(ui, &tr("guides.angle"), |ui| {
+            ui.add_sized(
                 [70.0, ROW],
                 crate::ui::field::NumField::new(&mut angle)
                     .speed(1.0)
@@ -1615,7 +1817,7 @@ pub fn guide_bar(app: &mut App, ui: &mut Ui) {
                     .suffix("°"),
             )
             .changed()
-        {
+        }) {
             changed = true;
         }
     }
@@ -2248,16 +2450,27 @@ fn live_bounds(app: &App, b: GeoRect, t: Affine) -> GeoRect {
 /// transform (and the turn being dragged, #4468).
 fn selection_angle(app: &App) -> f64 {
     let shapes = app.selected_rc();
-    if shapes.len() != 1 {
+    let live = live_drag(app);
+    let angle_of = |t: Affine| {
+        let c = t.as_coeffs();
+        c[1].atan2(c[0]).to_degrees()
+    };
+    let tidy = |a: f64| if a.abs() < 1e-9 { 0.0 } else { a };
+    let Some(first) = shapes.first() else {
         return 0.0;
-    }
-    let t = live_drag(app).unwrap_or(Affine::IDENTITY) * shapes[0].transform;
-    let c = t.as_coeffs();
-    let a = c[1].atan2(c[0]).to_degrees();
-    if a.abs() < 1e-9 {
-        0.0
+    };
+    // Several objects show their angle when they all have the same one,
+    // and while being turned the angle they are turned by when they had
+    // different ones; the field stayed at 0 for several objects (#5504).
+    let lead = angle_of(live.unwrap_or(Affine::IDENTITY) * first.transform);
+    let same = shapes.iter().skip(1).all(|s| {
+        let d = (angle_of(live.unwrap_or(Affine::IDENTITY) * s.transform) - lead).rem_euclid(360.0);
+        d.min(360.0 - d) < 1e-3
+    });
+    if same {
+        tidy(lead)
     } else {
-        a
+        tidy(live.map_or(0.0, angle_of))
     }
 }
 
@@ -2745,6 +2958,22 @@ fn outline_width_rows(
     mixed: bool,
 ) -> Option<Option<f64>> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    // Each row as wide as the list, so the highlight of the row under the
+    // pointer or picked with the keys reaches the list's right edge
+    // (#5434).
+    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+        outline_width_row_items(app, ui, width, mixed)
+    })
+    .inner
+}
+
+/// The rows of [`outline_width_rows`], laid out by it.
+fn outline_width_row_items(
+    app: &App,
+    ui: &mut Ui,
+    width: Option<f64>,
+    mixed: bool,
+) -> Option<Option<f64>> {
     let mut picked = None;
     if ui
         .iselectable(!mixed && width.is_none(), "toolbar.none")
@@ -2967,8 +3196,13 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
         Some(Some(w)) => app.apply_outline_width(w),
         None => {}
     }
-    if let Some(u) = outline_unit_combo(ui, "outline_units_bar", app.outline_units()) {
-        app.set_outline_units(u);
+    // A shorter bar asked in Options (#4868): no unit list here, the
+    // unit stays the one chosen before (Options and the Outline panel).
+    let lean = app.settings.lean_property_bar;
+    if !lean {
+        if let Some(u) = outline_unit_combo(ui, "outline_units_bar", app.outline_units()) {
+            app.set_outline_units(u);
+        }
     }
     // Line style: solid or one of the dash presets.
     let dash = stroke.as_ref().map(|s| s.dash.clone()).unwrap_or_default();
@@ -3024,8 +3258,11 @@ pub fn outline_part(app: &mut App, ui: &mut Ui) {
         })
         .response
         .rich_tip(crate::ui::tips::keyed("toolbar.line_style"));
-    // Arrowheads at the start and the end.
-    for start in [true, false] {
+    // Arrowheads at the start and the end; on the shorter bar only for
+    // lines: the curve tools, or a selection that holds an open curve
+    // (#4868).
+    let heads = !lean || lean_bar_shows_arrowheads(app);
+    for start in [true, false].into_iter().filter(|_| heads) {
         let current = stroke
             .as_ref()
             .map(|s| {
@@ -3160,7 +3397,33 @@ pub(crate) fn dash_label(d: &[f64]) -> String {
     s
 }
 
-fn arrow_label(a: &tracedraw_core::Arrowhead) -> String {
+/// The shorter property bar (#4868) shows the arrowheads only for lines:
+/// with a curve tool, or when a selected object is an open curve.
+pub(crate) fn lean_bar_shows_arrowheads(app: &App) -> bool {
+    use crate::tools::Tool;
+    if matches!(
+        app.tool,
+        Tool::Freehand
+            | Tool::Bezier
+            | Tool::Pen
+            | Tool::Polyline
+            | Tool::TwoPointLine
+            | Tool::BSpline
+            | Tool::CurvaturePen
+            | Tool::ThreePointCurve
+    ) {
+        return true;
+    }
+    app.selected_rc().iter().any(|s| match &s.kind {
+        ShapeKind::Path { path, .. } => !path
+            .elements()
+            .iter()
+            .any(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath)),
+        _ => false,
+    })
+}
+
+pub(crate) fn arrow_label(a: &tracedraw_core::Arrowhead) -> String {
     use tracedraw_core::Arrowhead as A;
     match a {
         A::None => "\u{2015}".into(),
@@ -3405,22 +3668,24 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
             .unwrap_or((app.complex_points, app.complex_sharpness));
         let (n0, k0) = (n, k);
         crate::ui::tips::tip_over(ui, crate::ui::tips::keyed("toolbar.points_tip"), |ui| {
-            ui.label(tr("toolbar.points_sides"));
-            ui.add_sized(
-                [56.0, ROW + 4.0],
-                crate::ui::field::NumField::new(&mut n).range(COMPLEX_STAR_MIN_POINTS..=500),
-            );
+            named(ui, &tr("toolbar.points_sides"), |ui| {
+                ui.add_sized(
+                    [56.0, ROW + 4.0],
+                    crate::ui::field::NumField::new(&mut n).range(COMPLEX_STAR_MIN_POINTS..=500),
+                )
+            });
         });
         let max = complex_star_max_sharpness(n);
         crate::ui::tips::tip_over(
             ui,
             crate::ui::tips::keyed("toolbar.complex_sharpness_tip"),
             |ui| {
-                ui.label(tr("toolbar.sharpness"));
-                ui.add_sized(
-                    [56.0, ROW + 4.0],
-                    crate::ui::field::NumField::new(&mut k).range(1..=max),
-                );
+                named(ui, &tr("toolbar.sharpness"), |ui| {
+                    ui.add_sized(
+                        [56.0, ROW + 4.0],
+                        crate::ui::field::NumField::new(&mut k).range(1..=max),
+                    )
+                });
             },
         );
         let k = k.clamp(1, complex_star_max_sharpness(n));
@@ -3460,23 +3725,23 @@ pub fn polygon_part(app: &mut App, ui: &mut Ui, star: bool) {
             .is_some_and(|s| tracedraw_core::geometry::is_star_sharpness(s.3));
     let (n0, s0) = (n, sharp);
     crate::ui::tips::tip_over(ui, crate::ui::tips::keyed("toolbar.points_tip"), |ui| {
-        ui.label(tr("toolbar.points_sides"));
-        ui.add_sized(
-            [56.0, ROW + 4.0],
-            crate::ui::field::NumField::new(&mut n).range(3..=500),
-        );
+        named(ui, &tr("toolbar.points_sides"), |ui| {
+            ui.add_sized(
+                [56.0, ROW + 4.0],
+                crate::ui::field::NumField::new(&mut n).range(3..=500),
+            )
+        });
     });
     if star {
         crate::ui::tips::tip_over(ui, crate::ui::tips::keyed("toolbar.sharpness_tip"), |ui| {
-            ui.label(tr("toolbar.sharpness"));
             let mut pct = (sharp * 100.0).round();
-            if ui
-                .add_sized(
+            if named(ui, &tr("toolbar.sharpness"), |ui| {
+                ui.add_sized(
                     [56.0, ROW + 4.0],
                     crate::ui::field::NumField::new(&mut pct).range(-99.0..=99.0),
                 )
                 .changed()
-            {
+            }) {
                 sharp = sharpness_from_pct(pct, sharp);
             }
         });
@@ -3549,14 +3814,15 @@ pub fn char_offset_part(app: &mut App, ui: &mut Ui) {
                  range: std::ops::RangeInclusive<f64>,
                  suffix: &str| {
         crate::ui::tips::tip_over(ui, crate::ui::tips::keyed(tip), |ui| {
-            ui.label(label);
-            ui.add_sized(
-                [72.0, ROW + 4.0],
-                crate::ui::field::NumField::new(val)
-                    .range(range)
-                    .max_decimals(1)
-                    .suffix(suffix),
-            );
+            named(ui, label, |ui| {
+                ui.add_sized(
+                    [72.0, ROW + 4.0],
+                    crate::ui::field::NumField::new(val)
+                        .range(range)
+                        .max_decimals(1)
+                        .suffix(suffix),
+                )
+            });
         });
     };
     field(
@@ -3848,9 +4114,8 @@ pub fn rectangle_part(app: &mut App, ui: &mut Ui) {
     }
     sep(ui);
     let mut bulge = ((0..4).map(|i| current.edge_bulge(i)).fold(0.0, f64::max) * 100.0).round();
-    ui.label(egui::RichText::new(tr("toolbar.edge_bulge_short")).size(12.0));
-    if ui
-        .add(
+    if named(ui, &tr("toolbar.edge_bulge_short"), |ui| {
+        ui.add(
             crate::ui::field::NumField::new(&mut bulge)
                 .range(0.0..=100.0)
                 .suffix(" %")
@@ -3858,7 +4123,7 @@ pub fn rectangle_part(app: &mut App, ui: &mut Ui) {
         )
         .rich_tip(crate::ui::tips::keyed("toolbar.edge_bulge"))
         .changed()
-    {
+    }) {
         edit = Some(CornerEdit::Bulge(bulge / 100.0));
     }
     if let Some(e) = edit {
@@ -4227,9 +4492,10 @@ fn wrap_side_key(side: tracedraw_core::WrapSide) -> &'static str {
 /// The text wrap offset field (property bar list and context menu).
 pub fn wrap_offset_field(app: &mut App, ui: &mut Ui, offset: f64) {
     ui.horizontal(|ui| {
-        ui.label(tr("context.wrap_offset"));
         let mut v = offset;
-        if crate::ui::text_docker::length(ui, app, &mut v) {
+        if named(ui, &tr("context.wrap_offset"), |ui| {
+            crate::ui::text_docker::length(ui, app, &mut v)
+        }) {
             app.set_wrap_offset(v);
         }
     });
@@ -4286,6 +4552,20 @@ pub fn order_part(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4868: the shorter bar keeps the arrowheads for the curve tools and
+    /// leaves them out for the tools that draw closed shapes.
+    #[test]
+    fn the_shorter_bar_keeps_arrowheads_for_lines() {
+        use crate::tools::Tool;
+        let mut app = App::headless();
+        app.tool = Tool::Rectangle;
+        assert!(!lean_bar_shows_arrowheads(&app));
+        app.tool = Tool::Bezier;
+        assert!(lean_bar_shows_arrowheads(&app));
+        app.tool = Tool::TwoPointLine;
+        assert!(lean_bar_shows_arrowheads(&app));
+    }
 
     /// The object bar shows the nudge distances and the seven shaping
     /// buttons (0.55.1); "..." can take them off (#4568), which makes the
@@ -4696,6 +4976,33 @@ mod tests {
         );
         let after = corner(&app);
         assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
+    }
+
+    /// #5504: with several objects selected the angle box shows their
+    /// angle when they all have the same one (it stayed at 0), and 0
+    /// when their angles differ.
+    #[test]
+    fn several_objects_show_their_shared_angle() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: R::new(x, 10.0, x + 20.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let a = rect(&mut app, 10.0);
+        let b = rect(&mut app, 50.0);
+        app.select(vec![a, b]);
+        assert_eq!(selection_angle(&app), 0.0);
+        app.transform_selection(Affine::rotate(30f64.to_radians()));
+        assert!((selection_angle(&app) - 30.0).abs() < 1e-6, "{}", selection_angle(&app));
+        // One turned on its own: the angles differ.
+        app.select(vec![b]);
+        app.transform_selection(Affine::rotate(10f64.to_radians()));
+        app.select(vec![a, b]);
+        assert_eq!(selection_angle(&app), 0.0);
     }
 
     /// #1331: the sharpness box takes a negative value, which inverts the
@@ -5328,6 +5635,47 @@ mod tests {
                 assert_eq!(row.map(|r| r.1), Some(1), "{u:?} {label}: {rows:?}");
             }
         }
+    }
+
+    /// #5434: a row of the outline width list is as wide as the list, so
+    /// the pointer near the list's right edge is over a row and its
+    /// highlight reaches that edge.
+    #[test]
+    fn outline_width_rows_reach_the_right_edge() {
+        let ctx = crate::theme::ui_context();
+        App::setup_context(&ctx);
+        let app = App::headless();
+        let mut hovered_right = 0.0f32;
+        for frame in 0..3 {
+            let events = if frame == 0 {
+                vec![]
+            } else {
+                vec![egui::Event::PointerMoved(egui::pos2(150.0, 40.0))]
+            };
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(160.0, 600.0), |ui| {
+                    ui.set_min_width(160.0);
+                    ui.set_max_width(160.0);
+                    outline_width_rows(&app, ui, Some(0.5), false);
+                });
+            });
+            out.textures_delta.clear();
+            hovered_right = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains(egui::pos2(150.0, 40.0)) => {
+                        Some(r.rect.right())
+                    }
+                    _ => None,
+                })
+                .fold(0.0, f32::max);
+        }
+        assert!(hovered_right >= 155.0, "highlight ends at {hovered_right}");
     }
 
     /// The wheel over the property bar's outline width box changes the

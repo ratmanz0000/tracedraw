@@ -91,6 +91,7 @@ fn main() {
             draft: false,
             focus: None,
             paper: false,
+            smooth_bitmaps: true,
         },
     ) else {
         std::process::exit(1);
@@ -154,6 +155,7 @@ fn visible_area(
             draft: true,
             focus: None,
             paper: false,
+            smooth_bitmaps: true,
         },
     )?;
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);

@@ -40,6 +40,9 @@ pub struct PlotterSettings {
     pub destination: Destination,
     /// The port path: `/dev/ttyUSB0`, `COM3`.
     pub port: String,
+    /// The port's speed and handshake, set before each job (#4626); a
+    /// speed of 0 leaves the port as the system has it.
+    pub port_setup: crate::tracecut_send::PortSetup,
     /// The cutter on the network: `host` or `host:port`.
     pub host: String,
     /// The side of the test cut's square (mm).
@@ -54,6 +57,7 @@ impl Default for PlotterSettings {
             inner_first: true,
             destination: Destination::File,
             port: crate::tracecut_send::default_port(),
+            port_setup: Default::default(),
             host: String::new(),
             test_size: 20.0,
         }
@@ -459,7 +463,7 @@ impl App {
                     return;
                 }
                 self.status = trf("tracecut.sending", &[("to", &target)]);
-                crate::tracecut_send::start(dest, target, bytes, ctx);
+                crate::tracecut_send::start_with(dest, target, bytes, s.port_setup, ctx);
             }
         }
     }
@@ -662,8 +666,19 @@ impl App {
 
     /// Weeding lines, boxes and frame around the selection.
     pub fn tracecut_weeding(&self, spec: &WeedSpec) -> Changes {
+        self.tracecut_weeding_with(spec, &[])
+    }
+
+    /// Weeding with the lines put in by clicks in the preview: each the
+    /// page point and whether it runs up and down (#5722).
+    pub fn tracecut_weeding_with(&self, spec: &WeedSpec, clicks: &[(Point, bool)]) -> Changes {
         let outlines = self.tracecut_outlines(&self.tracecut_targets());
-        let paths = weed::weeding(&outlines, spec);
+        let mut paths = weed::weeding(&outlines, spec);
+        paths.extend(
+            clicks
+                .iter()
+                .filter_map(|(at, up)| weed::click_line(&outlines, spec, *at, *up)),
+        );
         let summary = if paths.is_empty() {
             tr("tracecut.nothing_to_cut")
         } else {

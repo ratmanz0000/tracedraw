@@ -33,6 +33,7 @@ mod kept_blends;
 mod kept_data;
 mod kept_document;
 mod kept_effects;
+mod object_data;
 pub mod parse;
 mod shadow_image;
 pub mod spot;
@@ -66,19 +67,33 @@ pub(crate) fn mirror_centred_stops(f: &mut tracedraw_core::Fountain) {
 /// the fill turns with the object (#1257); ours is an angle on the page.
 /// Turn `f` by `sign` times the angle the object's matrix `t` turns its x
 /// axis by (1 reading, -1 writing). The matrix's stretch and skew leave
-/// the angle as it is, as does a mirror (only where the x axis goes
-/// counts). A matrix that does not turn the x axis changes nothing.
+/// the angle as it is. From version 16 (`mirrors`) a mirror (a matrix
+/// turning the y axis the other way round from the x axis) turns the
+/// fill the other way: a fill running up an object flipped upside down
+/// runs down the page, as the program that saved the version 22 file of
+/// #6055 draws it; saved again with the angle on the page it ran the
+/// other way there. In the version 13 file of #1257 a mirror leaves the
+/// angle as it is (only where the x axis goes counts). A matrix that
+/// neither turns nor mirrors changes nothing.
 pub(crate) fn turn_fountain(
     f: &mut tracedraw_core::Fountain,
     t: tracedraw_core::Affine,
     sign: f64,
+    mirrors: bool,
 ) {
-    let [a, b, ..] = t.as_coeffs();
-    let unturned = a > 0.0 && b.abs() <= 1e-12 * a;
+    let [a, b, c, d, ..] = t.as_coeffs();
+    let mirrored = mirrors && a * d - b * c < 0.0;
+    let unturned = a > 0.0 && b.abs() <= 1e-12 * a && !mirrored;
     if !(a.is_finite() && b.is_finite()) || unturned || a.hypot(b) < 1e-12 {
         return;
     }
-    let turned = f.angle + sign * b.atan2(a).to_degrees();
+    let turn = b.atan2(a).to_degrees();
+    // Reading, the page's angle is turn - own; writing, own is turn - page.
+    let turned = if mirrored {
+        turn - f.angle
+    } else {
+        f.angle + sign * turn
+    };
     if !turned.is_finite() {
         return;
     }
@@ -88,6 +103,126 @@ pub(crate) fn turn_fountain(
         angle -= 360.0;
     }
     f.angle = angle;
+}
+
+/// Files give a calligraphic nib's angle as the way its narrow side
+/// (`width * stretch`) points: at 0 degrees a stretched nib draws
+/// horizontal lines at the full width and vertical ones thin (#5427).
+/// TraceDraw's `nib_angle` is the way its full width points, a quarter
+/// turn on. Kept within (-90, 90], as a nib is the same turned half way.
+pub(crate) fn nib_angle_from_file(file_deg: f64) -> f64 {
+    half_turn_angle(file_deg + 90.0)
+}
+
+/// The inverse of [`nib_angle_from_file`], for writing.
+pub(crate) fn nib_angle_to_file(nib_deg: f64) -> f64 {
+    half_turn_angle(nib_deg - 90.0)
+}
+
+/// [`nib_angle_from_file`] for a nib of `stretch` (0 to 1): a round one
+/// keeps the angle the file gives it, as files of round pens hold 0.
+pub(crate) fn nib_angle_read(file_deg: f64, stretch: f64) -> f64 {
+    if stretch >= 0.999 {
+        file_deg
+    } else {
+        nib_angle_from_file(file_deg)
+    }
+}
+
+/// [`nib_angle_to_file`] for a nib of `stretch`, round ones as they are.
+pub(crate) fn nib_angle_write(nib_deg: f64, stretch: f64) -> f64 {
+    if stretch >= 0.999 {
+        nib_deg
+    } else {
+        nib_angle_to_file(nib_deg)
+    }
+}
+
+fn half_turn_angle(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut a = deg.rem_euclid(180.0);
+    if a > 90.0 {
+        a -= 180.0;
+    }
+    a
+}
+
+/// A calligraphic nib (full `width` along `angle_deg`, `width * stretch`
+/// across it) put through the linear part of `m`: the width, stretch and
+/// angle of the ellipse that comes out.
+fn nib_through(width: f64, stretch: f64, angle_deg: f64, m: [f64; 4]) -> (f64, f64, f64) {
+    let (a, b) = (width / 2.0, width / 2.0 * stretch);
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    // E = R(angle) diag(a, b); N = m E (m = [m0 m2; m1 m3]).
+    let e = [c * a, s * a, -s * b, c * b];
+    let n = [
+        m[0] * e[0] + m[2] * e[1],
+        m[1] * e[0] + m[3] * e[1],
+        m[0] * e[2] + m[2] * e[3],
+        m[1] * e[2] + m[3] * e[3],
+    ];
+    // N Nᵀ: its eigenvalues are the squared half axes.
+    let sxx = n[0] * n[0] + n[2] * n[2];
+    let syy = n[1] * n[1] + n[3] * n[3];
+    let sxy = n[0] * n[1] + n[2] * n[3];
+    let mean = (sxx + syy) / 2.0;
+    let r = (((sxx - syy) / 2.0).powi(2) + sxy * sxy).sqrt();
+    let big = (mean + r).max(0.0).sqrt();
+    let small = (mean - r).max(0.0).sqrt();
+    let angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    if !(big.is_finite() && big > 1e-12) {
+        return (width, stretch, angle_deg);
+    }
+    (
+        2.0 * big,
+        (small / big).clamp(0.01, 1.0),
+        half_turn_angle(angle.to_degrees()),
+    )
+}
+
+/// A calligraphic outline that scales with its object: files draw the
+/// nib through the object's matrix, stretch and all (#5427: a 0.6 mm nib
+/// at 35 % on a line stretched 24.8 times along its length is a 0.6 mm
+/// thick line with flat ends, not one with ends 5 mm long), while
+/// TraceDraw scales the nib by the matrix's mean scale only. Read: the
+/// nib as the matrix makes it, over that mean scale.
+pub(crate) fn nib_on_page(s: &mut tracedraw_core::Stroke, t: tracedraw_core::Affine) {
+    let [a, b, c, d, ..] = t.as_coeffs();
+    let k = (a * d - b * c).abs().sqrt();
+    if !s.scale_with_object || s.stretch >= 0.999 || !(k.is_finite() && k > 1e-9) {
+        return;
+    }
+    let (w, st, ang) = nib_through(s.width, s.stretch, s.nib_angle, [a, b, c, d]);
+    s.width = w / k;
+    // A nib the matrix makes round, but for the stretch kept in whole
+    // percents, is a round pen (#5502: squares stretched to 46 % wide
+    // keep a 46 % nib turned across, 2.5 mm round on the page; drawn
+    // as a 99.4 % nib, their mitred and bevelled corners came out round).
+    if st >= 1.0 - 0.005 / s.stretch - 1e-9 {
+        s.stretch = 1.0;
+        s.nib_angle = 0.0;
+        return;
+    }
+    s.stretch = st;
+    s.nib_angle = ang;
+}
+
+/// The inverse of [`nib_on_page`], for writing: the nib that the
+/// object's matrix turns into the one TraceDraw draws.
+pub(crate) fn nib_in_object(s: &mut tracedraw_core::Stroke, t: tracedraw_core::Affine) {
+    let [a, b, c, d, ..] = t.as_coeffs();
+    let det = a * d - b * c;
+    let k = det.abs().sqrt();
+    if !s.scale_with_object || s.stretch >= 0.999 || !(k.is_finite() && k > 1e-9) {
+        return;
+    }
+    let inv = [d / det, -b / det, -c / det, a / det];
+    let (w, st, ang) = nib_through(s.width * k, s.stretch, s.nib_angle, inv);
+    s.width = w;
+    s.stretch = st;
+    s.nib_angle = ang;
 }
 
 /// Read a `.cdr` file into a document. The report lists what was skipped.
@@ -106,6 +241,39 @@ pub fn open(path: impl AsRef<Path>) -> Result<(tracedraw_core::Document, ParseRe
 /// are read as well, by [`cmx::open_bytes`].
 pub fn open_bytes(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Document, ParseReport)> {
     open_bytes_keeping(bytes, title).map(|(doc, report, _)| (doc, report))
+}
+
+/// The small picture of the first page (or of the drawing) a `.cdr` file
+/// carries: width, height and straight RGBA pixels. The package's
+/// `previews/` or `metadata/thumbnails/` member, or the `DISP` picture at
+/// the top of a RIFF file. The drawing itself is not read, so this
+/// answers at once for a file of any size; `None` when the file carries
+/// no picture or it does not read.
+pub fn carried_preview(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let container = container::detect(bytes).ok()?;
+    let p = container::page_preview(bytes, &container).or_else(|| top_level_disp(bytes))?;
+    let (w, h) = (p.width, p.height);
+    (w > 0 && h > 0 && w <= 4096 && h <= 4096 && p.rgba.len() == (w as usize) * (h as usize) * 4)
+        .then_some((w, h, p.rgba))
+}
+
+/// The `DISP` chunk among the first chunks of a RIFF file, decoded.
+fn top_level_disp(bytes: &[u8]) -> Option<spot::Preview> {
+    if !bytes.starts_with(b"RIFF") {
+        return None;
+    }
+    let mut at = 12usize;
+    // It stands right after the version; a few chunks are looked at.
+    for _ in 0..16 {
+        let head = bytes.get(at..at.checked_add(8)?)?;
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+        let data = bytes.get(at + 8..(at + 8).checked_add(size)?)?;
+        if &head[..4] == b"DISP" {
+            return spot::Preview::from_disp(data);
+        }
+        at = (at + 8).checked_add(size)?.checked_add(size & 1)?;
+    }
+    None
 }
 
 /// [`open_bytes`] for a file refused as damaged ([`Error::Damaged`]),
@@ -139,6 +307,13 @@ pub fn set_open_ram(free: u64) {
     riff::set_inflate_total_cap(cap);
 }
 
+/// The CMYK profile (ICC bytes) CMYK pictures show through when the file
+/// carries none; `None`: the built-in press model (#5450). Call this
+/// before [`open_bytes`].
+pub fn set_fallback_cmyk_profile(data: Option<Vec<u8>>) {
+    parse::set_fallback_cmyk_profile(data);
+}
+
 /// [`open_bytes`] that also hands back the records the reader left
 /// uninterpreted (the chunks and `loda` arguments it does not read),
 /// keyed by object, as bytes shared with the file's streams. Empty for
@@ -155,6 +330,13 @@ pub fn open_bytes_keeping(
         return wl::open_bytes(bytes, title).map(|(d, r)| (d, r, RawTable::default()));
     }
     let container = container::detect(bytes)?;
+    // Gigabytes of picture streams with less memory free stop here, with
+    // why, rather than run the machine out of memory (#5865).
+    container::room_for_streams(
+        bytes,
+        &container,
+        parse::FREE_RAM.load(std::sync::atomic::Ordering::Relaxed),
+    )?;
     let riff = Arc::new(container::riff_stream(bytes, &container)?);
     let externals = container::external_streams(bytes, &container);
     let root = riff::parse_with_externals(&riff, externals, container.version.0)?;
@@ -285,4 +467,74 @@ pub fn open_bytes_keeping(
     let kept = raw::collect(&root, riff, version, &parse::known());
     doc_report.1.unknown = kept.summary();
     Ok((doc_report.0, doc_report.1, kept))
+}
+
+#[cfg(test)]
+mod nib_tests {
+    use tracedraw_core::{Affine, Color, Stroke};
+
+    #[test]
+    fn a_files_nib_angle_names_its_narrow_side() {
+        assert_eq!(super::nib_angle_from_file(0.0), 90.0);
+        assert_eq!(super::nib_angle_from_file(-90.0), 0.0);
+        assert_eq!(super::nib_angle_from_file(30.0), -60.0);
+        for a in [-89.0, -45.0, 0.0, 12.5, 90.0] {
+            let back = super::nib_angle_to_file(super::nib_angle_from_file(a));
+            assert!((back - a).abs() < 1e-9 || (back - a).abs() > 179.9, "{a} {back}");
+        }
+    }
+
+    /// The red lines of #5427: a 0.6 mm nib at 35 %, its narrow side
+    /// across, on a line stretched 24.8 times along its length, mirrored.
+    #[test]
+    fn a_nib_that_scales_with_its_object_goes_through_the_whole_matrix() {
+        let mut s = Stroke::new(Color::BLACK, 0.6);
+        s.stretch = 0.35;
+        s.nib_angle = super::nib_angle_from_file(0.0);
+        s.scale_with_object = true;
+        let t = Affine::new([-24.8234405402312, 0.0, 0.0, 1.0, 5.0, 7.0]);
+        let file = s.clone();
+        super::nib_on_page(&mut s, t);
+        let k = 24.8234405402312f64.sqrt();
+        // On the page: 0.21 x 24.8 = 5.2 mm along the line, 0.6 mm across.
+        let (major, minor) = (s.width * k, s.width * k * s.stretch);
+        assert!((major - 0.21 * 24.8234405402312).abs() < 1e-6, "{s:?}");
+        assert!((minor - 0.6).abs() < 1e-6, "{s:?}");
+        assert!(s.nib_angle.abs() < 1e-6, "{s:?}");
+        // Written back, the file's nib again.
+        super::nib_in_object(&mut s, t);
+        assert!((s.width - file.width).abs() < 1e-9, "{s:?}");
+        assert!((s.stretch - file.stretch).abs() < 1e-9, "{s:?}");
+        assert!((s.nib_angle - file.nib_angle).abs() < 1e-6, "{s:?}");
+        // A round pen, or one that keeps its size, is left as it is.
+        let mut round = Stroke::new(Color::BLACK, 0.6);
+        round.scale_with_object = true;
+        super::nib_on_page(&mut round, t);
+        assert_eq!(round.width, 0.6);
+        let mut fixed = file.clone();
+        fixed.scale_with_object = false;
+        let kept = fixed.clone();
+        super::nib_on_page(&mut fixed, t);
+        assert_eq!(fixed, kept);
+        assert_eq!(super::nib_angle_read(30.0, 1.0), 30.0);
+        assert_eq!(super::nib_angle_write(30.0, 1.0), 30.0);
+    }
+
+    /// The squares of #5502: stretched to 46.29 % wide, each keeps a
+    /// 5.4 mm nib at 46 % (whole percents), turned across, which the
+    /// matrix makes a 2.5 mm round pen less 0.6 % of rounding. It is
+    /// read as a round pen, so mitred and bevelled corners stay sharp.
+    #[test]
+    fn a_nib_the_matrix_makes_round_is_a_round_pen() {
+        let mut s = Stroke::new(Color::BLACK, 5.4006);
+        s.stretch = 0.46;
+        s.nib_angle = super::nib_angle_read(-90.0, 0.46);
+        s.scale_with_object = true;
+        let t = Affine::new([0.4629082270103847, 0.0, 0.0, 1.0, 30.0, 279.0]);
+        super::nib_on_page(&mut s, t);
+        assert_eq!(s.stretch, 1.0, "{s:?}");
+        assert_eq!(s.nib_angle, 0.0, "{s:?}");
+        let k = 0.4629082270103847f64.sqrt();
+        assert!((s.width * k - 2.5).abs() < 0.01, "{s:?}");
+    }
 }

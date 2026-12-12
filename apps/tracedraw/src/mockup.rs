@@ -481,6 +481,10 @@ pub struct Area {
     pub blend: Blend,
     /// The print's opacity, 0..1.
     pub opacity: f64,
+    /// The design printed in this one colour (#5377): every colour of its
+    /// objects becomes it, its opacity apart; None keeps the design's own
+    /// colours.
+    pub color: Option<tracedraw_core::Color>,
     pub light: Light,
     /// The background's shading on the print, a factor of the product's (0..2).
     pub shading: f64,
@@ -501,6 +505,7 @@ impl Default for Area {
             angle: 0.0,
             blend: Blend::Auto,
             opacity: 1.0,
+            color: None,
             light: Light::Both,
             shading: 1.0,
             texture: 1.0,
@@ -1426,6 +1431,10 @@ impl App {
             } else {
                 crate::i18n::tr("mockup.design")
             });
+            // The design in one colour (#5377).
+            if let Some(c) = area.color {
+                tracedraw_core::color_convert::map_shape_colors(&mut design, &|_| c);
+            }
             let b = design.local_path().bounding_box();
             if !(b.width() > 0.0 || b.height() > 0.0) {
                 return Err("status.mockup_select_design");

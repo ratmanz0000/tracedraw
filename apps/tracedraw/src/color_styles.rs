@@ -153,20 +153,102 @@ pub fn ungroup(styles: &[ColorStyle], picked: &[usize]) -> Change {
 /// saturation and brightness moved by `sat` and `bright` (-1 to 1, each
 /// colour keeping its place next to the others). The objects follow.
 pub fn adjust(styles: &[ColorStyle], picked: &[usize], hue: f64, sat: f64, bright: f64) -> Change {
+    let origin: Vec<Color> = picked.iter().filter_map(|&i| styles.get(i).map(|s| s.color)).collect();
+    adjust_from(styles, picked, &origin, hue, sat, bright)
+}
+
+/// The picked styles turned and shifted from the colours they had when
+/// the sliders started (`origin`, one per pick) by the whole amounts so
+/// far: worked out from the start each time, never step on step, so a
+/// slider dragged back gives the colours back exactly (#6023), and
+/// colours pushed to the edge of saturation or brightness come back
+/// apart when it is let off. A new colour that would be the same as
+/// another style's is moved by a hair, so the objects of two styles
+/// never fall together into one (#6024).
+pub fn adjust_from(
+    styles: &[ColorStyle],
+    picked: &[usize],
+    origin: &[Color],
+    hue: f64,
+    sat: f64,
+    bright: f64,
+) -> Change {
     let mut st = styles.to_vec();
     let mut pairs = Vec::new();
-    for &i in picked {
-        let Some(s) = st.get_mut(i) else { continue };
-        let old = s.color;
-        let (h, sa, b) = old.to_hsb();
-        let new = Color::from_hsb((h + hue).rem_euclid(360.0), sa + sat, b + bright);
-        let new = in_model_of(old, new);
+    let still = hue.rem_euclid(360.0) == 0.0 && sat == 0.0 && bright == 0.0;
+    for (n, &i) in picked.iter().enumerate() {
+        let Some(&first) = origin.get(n) else { continue };
+        if i >= st.len() {
+            continue;
+        }
+        let mut new = if still {
+            first
+        } else {
+            let (h, sa, b) = first.to_hsb();
+            in_model_of(first, Color::from_hsb((h + hue).rem_euclid(360.0), sa + sat, b + bright))
+        };
+        let mut k = 1;
+        while st.iter().enumerate().any(|(j, s)| j != i && s.color == new) && k < 64 {
+            new = apart(new, k);
+            k += 1;
+        }
+        let old = st[i].color;
         if new != old {
-            s.color = new;
+            st[i].color = new;
             pairs.push((old, new));
         }
     }
     Change { styles: st, pairs }
+}
+
+/// A new harmony named after `name` (a free name) of `colors`, a style
+/// each, every colour its own so no object takes two styles' looks.
+pub fn new_harmony(styles: &[ColorStyle], name: &str, colors: Vec<Color>) -> Change {
+    let taken = harmonies(styles);
+    let name = if taken.iter().any(|t| t == name) {
+        fresh_name(name, &taken)
+    } else {
+        name.to_string()
+    };
+    let mut st = styles.to_vec();
+    for (k, c) in colors.into_iter().enumerate() {
+        let mut c = c;
+        let mut step = 1;
+        while st.iter().any(|s| s.color == c) && step < 64 {
+            c = apart(c, step);
+            step += 1;
+        }
+        st.push(ColorStyle {
+            name: format!("{name} {}", k + 1),
+            color: c,
+            harmony: Some(name.clone()),
+        });
+    }
+    Change { styles: st, pairs: Vec::new() }
+}
+
+/// `c` a shade lighter (`round` odd) or darker (even), more each round.
+fn shade_of(c: Color, round: usize) -> Color {
+    let (h, s, b) = c.to_hsb();
+    let d = 0.18 * round.div_ceil(2) as f64;
+    let b = if round % 2 == 1 { b + (1.0 - b) * d } else { b * (1.0 - d).max(0.1) };
+    in_model_of(c, Color::from_hsb(h, s, b))
+}
+
+/// `c` moved by a hair (`k` steps of 1/4096 on one component, toward
+/// the middle), too little to see.
+fn apart(c: Color, k: u32) -> Color {
+    let d = k as f32 / 4096.0;
+    let step = |v: f32| if v > 0.5 { v - d } else { v + d };
+    match c {
+        Color::Rgb { r, g, b } => Color::Rgb { r, g, b: step(b) },
+        Color::Cmyk { c, m, y, k } => Color::Cmyk { c, m, y: step(y), k },
+        Color::Gray { v } => Color::Gray { v: step(v) },
+        other => {
+            let [r, g, b] = other.to_rgb_f32();
+            Color::Rgb { r, g, b: step(b) }
+        }
+    }
 }
 
 /// `c` in the colour model of `like` (CMYK styles stay CMYK).
@@ -199,10 +281,29 @@ pub fn set_rule(styles: &[ColorStyle], harmony: &str, rule: crate::palette::Harm
     // The base first, then the rule's others in order.
     let mut ordered = vec![base];
     ordered.extend(colors.into_iter().filter(|c| *c != base));
+    // Styles past the rule's count stay in the harmony (#6024): each
+    // takes a slot of the rule in turn, a shade lighter or darker than
+    // the slot's colour, so no two fall together into one.
+    let slots = ordered.len();
+    for k in slots..at.len() {
+        ordered.push(shade_of(ordered[k % slots], k / slots));
+    }
     let mut pairs = Vec::new();
     let mut taken = names(styles);
-    let mut made = Vec::new();
+    let mut made: Vec<ColorStyle> = Vec::new();
+    let others: Vec<Color> = styles
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !at.contains(i))
+        .map(|(_, s)| s.color)
+        .collect();
     for (k, c) in ordered.into_iter().enumerate() {
+        let mut c = c;
+        let mut step = 1;
+        while k > 0 && (others.contains(&c) || made.iter().any(|m| m.color == c)) && step < 64 {
+            c = apart(c, step);
+            step += 1;
+        }
         match at.get(k) {
             Some(&i) => {
                 let mut s = styles[i].clone();
@@ -223,9 +324,6 @@ pub fn set_rule(styles: &[ColorStyle], harmony: &str, rule: crate::palette::Harm
             }
         }
     }
-    // Styles past the rule's count leave the harmony (kept, as styles of
-    // their own, so no object loses its style).
-    let n_rule = made.len();
     let mut st: Vec<ColorStyle> = Vec::new();
     for (i, s) in styles.iter().enumerate() {
         if i == first {
@@ -234,11 +332,6 @@ pub fn set_rule(styles: &[ColorStyle], harmony: &str, rule: crate::palette::Harm
         if !at.contains(&i) {
             st.push(s.clone());
         }
-    }
-    for &i in at.iter().skip(n_rule) {
-        let mut s = styles[i].clone();
-        s.harmony = None;
-        st.push(s);
     }
     Change { styles: st, pairs }
 }
@@ -323,13 +416,15 @@ pub fn convert(styles: &[ColorStyle], picked: &[usize], model: &str) -> Change {
 /// Every colour the drawing's objects use (fills of one colour, the
 /// stops of gradients, outlines), each once, in the order met.
 pub fn document_colors(doc: &tracedraw_core::Document) -> Vec<Color> {
+    shapes_colors(doc.all_layers().flat_map(|l| l.shapes.iter()))
+}
+
+/// Every colour `shapes` use, the objects inside groups and other
+/// objects included (fills of one colour, the stops of gradients,
+/// outlines), each once, in the order met.
+pub fn shapes_colors<'a>(shapes: impl IntoIterator<Item = &'a tracedraw_core::Shape>) -> Vec<Color> {
     let mut out: Vec<Color> = Vec::new();
-    let mut add = |c: Color| {
-        if !matches!(c, Color::Registration) && !out.contains(&c) {
-            out.push(c);
-        }
-    };
-    fn walk(s: &tracedraw_core::Shape, add: &mut dyn FnMut(Color)) {
+    for s in shapes {
         let mut s = s.clone();
         let seen = std::cell::RefCell::new(Vec::new());
         tracedraw_core::color_convert::map_shape_colors(&mut s, &|c| {
@@ -337,12 +432,9 @@ pub fn document_colors(doc: &tracedraw_core::Document) -> Vec<Color> {
             c
         });
         for c in seen.into_inner() {
-            add(c);
-        }
-    }
-    for l in doc.all_layers() {
-        for s in &l.shapes {
-            walk(s, &mut add);
+            if !matches!(c, Color::Registration) && !out.contains(&c) {
+                out.push(c);
+            }
         }
     }
     out
@@ -422,6 +514,16 @@ impl App {
     /// Returns how many.
     pub fn color_styles_from_document(&mut self) -> usize {
         let colors = document_colors(self.doc());
+        self.add_color_styles(&colors, false)
+    }
+
+    /// New styles of every colour the selected objects use (fills and
+    /// outlines, the objects in selected groups too) that has none yet.
+    /// Returns how many (#6020: only the fill of each selected object
+    /// was looked at, so a selected group gave none).
+    pub fn color_styles_from_selection(&mut self) -> usize {
+        let shapes = self.selected_shapes();
+        let colors = shapes_colors(shapes.iter());
         self.add_color_styles(&colors, false)
     }
 
@@ -527,6 +629,56 @@ mod tests {
     }
 
     #[test]
+    fn a_new_harmony_keeps_every_colour_its_own() {
+        let st = vec![style("A", red(), Some("Triad"))];
+        let c = new_harmony(&st, "Triad", Harmony::Triadic.colors(red()));
+        let inside = members(&c.styles, "Triad 1");
+        assert_eq!(inside.len(), 3, "a free name, a style per colour");
+        assert!(inside.iter().all(|&i| c.styles[i].color != red()), "apart from A");
+    }
+
+    #[test]
+    fn sliders_dragged_back_give_the_colours_back_and_never_join_two_styles() {
+        let st = vec![
+            style("A", Color::Rgb { r: 0.9, g: 0.2, b: 0.1 }, None),
+            style("B", Color::Rgb { r: 0.2, g: 0.6, b: 0.9 }, None),
+            style("C", Color::Rgb { r: 0.3, g: 0.8, b: 0.2 }, None),
+        ];
+        let origin: Vec<Color> = st.iter().map(|s| s.color).collect();
+        let sel = [0, 1, 2];
+        // Brightness up to full and saturation down to none, frame by
+        // frame as a drag goes: all three come out white.
+        let mut cur = st.clone();
+        for step in 1..=20 {
+            let v = step as f64 / 20.0;
+            cur = adjust_from(&cur, &sel, &origin, 0.0, -v, v).styles;
+        }
+        // Still three styles of their own colour: no two the same.
+        for i in 0..3 {
+            for j in i + 1..3 {
+                assert_ne!(cur[i].color, cur[j].color, "styles {i} and {j} fell together");
+            }
+        }
+        // Dragged back to nothing: the very colours they had.
+        for step in (0..20).rev() {
+            let v = step as f64 / 20.0;
+            cur = adjust_from(&cur, &sel, &origin, 0.0, -v, v).styles;
+        }
+        for i in 0..3 {
+            assert_eq!(cur[i].color, origin[i]);
+        }
+        // Turned a full round on the wheel in small steps: back exactly.
+        let mut turn = 0.0;
+        for _ in 0..36 {
+            turn += 10.0;
+            cur = adjust_from(&cur, &sel, &origin, turn, 0.0, 0.0).styles;
+        }
+        for i in 0..3 {
+            assert_eq!(cur[i].color, origin[i]);
+        }
+    }
+
+    #[test]
     fn a_new_rule_works_the_harmony_out_again_from_its_base() {
         let st = vec![
             style("X", green(), None),
@@ -543,10 +695,34 @@ mod tests {
         assert_eq!(c.pairs.len(), 1);
         assert_eq!(c.pairs[0].0, blue());
 
-        // A rule of fewer colours leaves the extra styles out of it.
+        // A rule of fewer colours keeps the extra styles in it, each a
+        // shade of a slot of the rule, every colour its own (#6024).
         let c2 = set_rule(&c.styles, "H", Harmony::Complementary);
-        assert_eq!(members(&c2.styles, "H").len(), 2);
+        let inside = members(&c2.styles, "H");
+        assert_eq!(inside.len(), 3);
         assert_eq!(c2.styles.len(), 4);
+        let cols: Vec<Color> = inside.iter().map(|&i| c2.styles[i].color).collect();
+        assert_eq!(cols[0], red());
+        let (h0, _, _) = cols[0].to_hsb();
+        let (h1, _, _) = cols[1].to_hsb();
+        assert!(((h1 - h0).rem_euclid(360.0) - 180.0).abs() < 1.0, "{h0} {h1}");
+        assert!(cols[2] != cols[0] && cols[2] != cols[1]);
+
+        // A grey base has no hue to turn: the rule's colours still come
+        // out apart, so their objects never fall together.
+        let grey = vec![
+            style("G1", Color::Rgb { r: 0.5, g: 0.5, b: 0.5 }, Some("G")),
+            style("G2", blue(), Some("G")),
+            style("G3", green(), Some("G")),
+        ];
+        let g = set_rule(&grey, "G", Harmony::Triadic);
+        let gi = members(&g.styles, "G");
+        assert_eq!(gi.len(), 3);
+        for a in 0..3 {
+            for b in a + 1..3 {
+                assert_ne!(g.styles[gi[a]].color, g.styles[gi[b]].color);
+            }
+        }
     }
 
     #[test]
@@ -613,5 +789,42 @@ mod tests {
         // A gradient harmony.
         let h = app.add_color_gradient(blue(), 4, 0.5);
         assert_eq!(members(&app.doc().color_styles, &h).len(), 4);
+    }
+
+    /// #6020: New from selection makes a style of each fill and outline
+    /// colour of the selected objects, those inside a selected group too,
+    /// and of no object left out of the selection.
+    #[test]
+    fn new_from_selection_takes_fills_and_outlines_inside_groups() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(x, 0.0, x + 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect")
+        };
+        let a = rect(&mut app, 0.0);
+        let b = rect(&mut app, 20.0);
+        let c = rect(&mut app, 40.0);
+        app.select(vec![a]);
+        app.apply_fill(Fill::Solid(red()));
+        app.apply_outline_color(Some(green()));
+        app.select(vec![b]);
+        app.apply_fill(Fill::Solid(blue()));
+        let grey = Color::rgb8(128, 128, 128);
+        app.select(vec![c]);
+        app.apply_fill(Fill::Solid(grey));
+        app.select(vec![a, b]);
+        app.group_selection();
+        assert!(app.selection.len() == 1 && app.selection[0] != a, "the group");
+        let n = app.color_styles_from_selection();
+        let got: Vec<Color> = app.doc().color_styles.iter().map(|s| s.color).collect();
+        assert!(got.contains(&red()) && got.contains(&green()) && got.contains(&blue()), "{got:?}");
+        assert!(!got.contains(&grey), "not selected");
+        assert_eq!(n, got.len());
+        // Again: nothing new.
+        assert_eq!(app.color_styles_from_selection(), 0);
     }
 }

@@ -37,6 +37,10 @@ const THUMB: u32 = 320;
 const MAX_INPUT_SIDE: f64 = 2400.0;
 /// The settings column's width.
 const PANEL_W: f32 = 270.0;
+/// The canvas's zoom range and the step of a zoom button or key.
+const ZOOM_MIN: f32 = 0.2;
+const ZOOM_MAX: f32 = 3.0;
+const ZOOM_STEP: f32 = 1.25;
 
 /// What a drag on the canvas moves.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +64,17 @@ pub struct WorkflowState {
     pub flow: Flow,
     pub selected: Option<NodeId>,
     pub pan: Vec2,
+    /// The canvas's zoom, kept while the window is closed (#5146).
+    pub zoom: Zoom,
+    /// The whole workflow is fitted into the canvas when next drawn.
+    fit: bool,
+    /// A zoom button's factor, carried out about the canvas's centre
+    /// when it is next drawn.
+    zoom_request: Option<f32>,
+    /// The window is open. It is a window of its own beside the main
+    /// window, not a dialog: the drawing, the panels and the selection
+    /// stay usable while it is open (#5144).
+    pub open: bool,
     drag: Option<Drag>,
     pub results: BTreeMap<NodeId, Outcome>,
     thumbs: HashMap<NodeId, egui::TextureHandle>,
@@ -69,6 +84,73 @@ pub struct WorkflowState {
     pub status: String,
     /// The file the workflow was opened from or saved to.
     pub path: Option<PathBuf>,
+}
+
+/// The canvas's zoom: 1 shows a step's box at its size in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom(pub f32);
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Zoom(1.0)
+    }
+}
+
+/// Where the canvas shows the workflow: `origin` is where the workflow's
+/// point (0, 0) is on the screen, `z` the zoom.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    origin: Pos2,
+    z: f32,
+}
+
+impl View {
+    fn to_screen(self, p: Vec2) -> Pos2 {
+        self.origin + p * self.z
+    }
+
+    fn to_flow(self, p: Pos2) -> Vec2 {
+        (p - self.origin) / self.z
+    }
+}
+
+impl WorkflowState {
+    /// Zoom by `factor` keeping the workflow's point under `at` (a point
+    /// of the canvas `rect`, its centre when `None`) where it is.
+    fn zoom_by(&mut self, factor: f32, rect: Rect, at: Option<Pos2>) {
+        let old = self.zoom.0;
+        let new = (old * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        if new == old {
+            return;
+        }
+        let at = at.unwrap_or(rect.center());
+        // The point under `at` before, in the workflow's units.
+        let under = (at - rect.min - self.pan) / old;
+        self.pan = at - rect.min - under * new;
+        self.zoom = Zoom(new);
+    }
+
+    /// Fit every step's box into the canvas `rect`, centred, at 100% at
+    /// most.
+    fn fit_into(&mut self, rect: Rect) {
+        let Some(bounds) = self
+            .flow
+            .nodes
+            .iter()
+            .map(|n| node_rect(n, View { origin: Pos2::ZERO, z: 1.0 }))
+            .reduce(|a, b| a.union(b))
+        else {
+            self.pan = Vec2::ZERO;
+            self.zoom = Zoom::default();
+            return;
+        };
+        let room = (rect.size() - Vec2::splat(40.0)).max(Vec2::splat(20.0));
+        let z = (room.x / bounds.width())
+            .min(room.y / bounds.height())
+            .clamp(ZOOM_MIN, 1.0);
+        self.zoom = Zoom(z);
+        self.pan = rect.size() / 2.0 - bounds.center().to_vec2() * z;
+    }
 }
 
 /// A file dialog or other step the window asks for, carried out once
@@ -86,7 +168,7 @@ enum Ask {
 impl App {
     /// Tools > Workflow.
     pub fn open_workflow(&mut self) {
-        self.dialog = crate::ui::dialogs::Dialog::Workflow;
+        self.workflow.open = true;
     }
 
     /// The pictures of the workflow's Input steps: the selection (a lone
@@ -409,17 +491,22 @@ impl WorkflowState {
     }
 }
 
-/// The step's box on the canvas whose origin is `origin`.
-fn node_rect(n: &flow::Node, origin: Pos2) -> Rect {
+/// The step's box on the screen.
+fn node_rect(n: &flow::Node, view: View) -> Rect {
     Rect::from_min_size(
-        origin + Vec2::new(n.pos[0], n.pos[1]),
-        Vec2::new(NODE_W, NODE_H),
+        view.to_screen(Vec2::new(n.pos[0], n.pos[1])),
+        Vec2::new(NODE_W, NODE_H) * view.z,
     )
 }
 
+/// The height of the title of a box `r` drawn at zoom `r.width() / NODE_W`.
+fn title_h(r: Rect) -> f32 {
+    TITLE_H * r.width() / NODE_W
+}
+
 fn input_port(r: Rect, port: usize, count: usize) -> Pos2 {
-    let top = r.top() + TITLE_H;
-    let room = r.height() - TITLE_H;
+    let top = r.top() + title_h(r);
+    let room = r.height() - title_h(r);
     Pos2::new(
         r.left(),
         top + room * (port as f32 + 0.5) / count.max(1) as f32,
@@ -427,12 +514,12 @@ fn input_port(r: Rect, port: usize, count: usize) -> Pos2 {
 }
 
 fn output_port(r: Rect) -> Pos2 {
-    Pos2::new(r.right(), r.top() + TITLE_H + (r.height() - TITLE_H) / 2.0)
+    Pos2::new(r.right(), r.top() + title_h(r) + (r.height() - title_h(r)) / 2.0)
 }
 
 /// A wire drawn as a curve of short straight pieces.
-fn wire(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
-    let dx = ((b.x - a.x).abs() / 2.0).max(30.0);
+fn wire(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32, z: f32) {
+    let dx = ((b.x - a.x).abs() / 2.0).max(30.0 * z);
     let (c1, c2) = (a + Vec2::new(dx, 0.0), b - Vec2::new(dx, 0.0));
     let pts: Vec<Pos2> = (0..=24)
         .map(|i| {
@@ -445,7 +532,7 @@ fn wire(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
             p.to_pos2()
         })
         .collect();
-    painter.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
+    painter.add(egui::Shape::line(pts, Stroke::new((2.0 * z).max(1.0), color)));
 }
 
 /// What lies under `p` on the canvas: a step's output, one of its inputs,
@@ -456,16 +543,17 @@ enum Hit {
     Node(NodeId),
 }
 
-fn hit(flow: &Flow, origin: Pos2, p: Pos2) -> Option<Hit> {
+fn hit(flow: &Flow, view: View, p: Pos2) -> Option<Hit> {
+    let reach = PORT_R * view.z.max(0.6) + 3.0;
     // The box drawn last (on top) first.
     for n in flow.nodes.iter().rev() {
-        let r = node_rect(n, origin);
-        if n.step.has_output() && output_port(r).distance(p) <= PORT_R + 3.0 {
+        let r = node_rect(n, view);
+        if n.step.has_output() && output_port(r).distance(p) <= reach {
             return Some(Hit::Output(n.id));
         }
         let count = n.step.inputs();
         for port in 0..count {
-            if input_port(r, port, count).distance(p) <= PORT_R + 3.0 {
+            if input_port(r, port, count).distance(p) <= reach {
                 return Some(Hit::Input(n.id, port));
             }
         }
@@ -477,15 +565,65 @@ fn hit(flow: &Flow, origin: Pos2, p: Pos2) -> Option<Hit> {
 }
 
 /// The node canvas: boxes, wires, and the drags that move and join them.
+/// Ctrl+wheel zooms about the pointer, the wheel scrolls, and a drag of
+/// empty space, of the middle button or with Space held moves the view
+/// (#5146). With the canvas clicked, + and - zoom, 0 fits the workflow
+/// and Delete takes the selected step out.
 fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
     let size = ui.available_size().max(Vec2::splat(100.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let resp = resp.rich_tip(keyed("flow.canvas"));
+    if st.fit {
+        st.fit = false;
+        st.fit_into(rect);
+    }
+    if let Some(f) = st.zoom_request.take() {
+        st.zoom_by(f, rect, None);
+    }
+    // Zoom and scroll with the wheel over the canvas.
+    if resp.hovered() {
+        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+        if zoom != 1.0 {
+            st.zoom_by(zoom, rect, resp.hover_pos());
+        } else if scroll != Vec2::ZERO {
+            st.pan += scroll;
+            crate::ui::field::take_wheel(ui);
+        }
+    }
+    // The keys, while the canvas has the keyboard (clicked last).
+    if resp.has_focus() {
+        let (zin, zout, fit) = ui.input_mut(|i| {
+            let zin = i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals);
+            let zout = i.consume_key(egui::Modifiers::NONE, egui::Key::Minus);
+            let fit = i.consume_key(egui::Modifiers::NONE, egui::Key::Num0);
+            (zin, zout, fit)
+        });
+        if zin {
+            st.zoom_by(ZOOM_STEP, rect, None);
+        }
+        if zout {
+            st.zoom_by(1.0 / ZOOM_STEP, rect, None);
+        }
+        if fit {
+            st.fit_into(rect);
+        }
+        // Delete takes the selected step out.
+        let delete = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+        if delete && !st.running() {
+            if let Some(id) = st.selected.take() {
+                st.flow.remove(id);
+                st.results.remove(&id);
+            }
+        }
+    }
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals().clone();
     painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
-    // A light grid that moves with the canvas.
-    let step = 24.0;
+    let z = st.zoom.0;
+    // A light grid that moves and zooms with the canvas.
+    let step = 24.0 * z;
     let grid = visuals.weak_text_color().gamma_multiply(0.15);
     let off = Vec2::new(st.pan.x.rem_euclid(step), st.pan.y.rem_euclid(step));
     let mut x = rect.left() + off.x;
@@ -504,16 +642,28 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
         );
         y += step;
     }
-    let origin = rect.min + st.pan;
+    let view = View {
+        origin: rect.min + st.pan,
+        z,
+    };
     let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
 
     // Drags.
+    if resp.drag_started() || resp.clicked() || resp.secondary_clicked() {
+        resp.request_focus();
+    }
     if resp.drag_started() {
+        // The middle button, or Space held, moves the view wherever the
+        // drag starts.
+        let pan_only = resp.dragged_by(egui::PointerButton::Middle)
+            || ui.input(|i| i.key_down(egui::Key::Space));
         // Where the button went down: a drag starts only once the pointer
         // has moved a little from there.
         let press = ui.input(|i| i.pointer.press_origin());
-        if let Some(p) = press.or(resp.interact_pointer_pos()) {
-            st.drag = match hit(&st.flow, origin, p) {
+        if pan_only {
+            st.drag = Some(Drag::Pan);
+        } else if let Some(p) = press.or(resp.interact_pointer_pos()) {
+            st.drag = match hit(&st.flow, view, p) {
                 Some(Hit::Output(id)) => Some(Drag::Wire { from: id }),
                 Some(Hit::Input(id, port)) => match st.flow.input_of(id, port) {
                     // An input's wire picked up again from its end.
@@ -525,10 +675,9 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
                 },
                 Some(Hit::Node(id)) => {
                     st.selected = Some(id);
-                    let r = st.flow.node(id).map(|n| node_rect(n, origin));
-                    r.map(|r| Drag::Node {
+                    st.flow.node(id).map(|n| Drag::Node {
                         id,
-                        grab: p - r.min,
+                        grab: view.to_flow(p) - Vec2::new(n.pos[0], n.pos[1]),
                     })
                 }
                 None => Some(Drag::Pan),
@@ -539,7 +688,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
         match st.drag {
             Some(Drag::Node { id, grab }) => {
                 if let (Some(p), Some(n)) = (resp.interact_pointer_pos(), st.flow.node_mut(id)) {
-                    let at = p - grab - origin;
+                    let at = view.to_flow(p) - grab;
                     n.pos = [at.x, at.y];
                 }
             }
@@ -549,7 +698,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
     }
     if resp.drag_stopped() {
         if let (Some(Drag::Wire { from }), Some(p)) = (st.drag, pointer) {
-            let target = match hit(&st.flow, origin, p) {
+            let target = match hit(&st.flow, view, p) {
                 Some(Hit::Input(id, port)) => Some((id, port)),
                 // Dropped on a box: its first free input, else its first.
                 Some(Hit::Node(id)) => st.flow.node(id).and_then(|n| {
@@ -572,7 +721,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
     if resp.clicked() {
         st.selected = match resp
             .interact_pointer_pos()
-            .and_then(|p| hit(&st.flow, origin, p))
+            .and_then(|p| hit(&st.flow, view, p))
         {
             Some(Hit::Node(id) | Hit::Output(id) | Hit::Input(id, _)) => Some(id),
             None => None,
@@ -581,7 +730,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
     if resp.secondary_clicked() {
         if let Some(Hit::Input(id, port)) = resp
             .interact_pointer_pos()
-            .and_then(|p| hit(&st.flow, origin, p))
+            .and_then(|p| hit(&st.flow, view, p))
         {
             st.flow.disconnect(id, port);
         }
@@ -597,30 +746,31 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
         let count = b.step.inputs();
         wire(
             &painter,
-            output_port(node_rect(a, origin)),
-            input_port(node_rect(b, origin), w.port, count),
+            output_port(node_rect(a, view)),
+            input_port(node_rect(b, view), w.port, count),
             wire_color,
+            z,
         );
     }
     if let (Some(Drag::Wire { from }), Some(p)) = (st.drag, pointer) {
         if let Some(a) = st.flow.node(from) {
-            wire(&painter, output_port(node_rect(a, origin)), p, accent);
+            wire(&painter, output_port(node_rect(a, view)), p, accent, z);
         }
     }
 
     // Boxes.
     for n in &st.flow.nodes {
-        let r = node_rect(n, origin);
+        let r = node_rect(n, view);
         if !r.intersects(rect) {
             continue;
         }
         let selected = st.selected == Some(n.id);
-        painter.rect_filled(r, 4.0, visuals.window_fill);
-        let title = Rect::from_min_size(r.min, Vec2::new(r.width(), TITLE_H));
-        painter.rect_filled(title, 4.0, visuals.faint_bg_color);
+        painter.rect_filled(r, 4.0 * z, visuals.window_fill);
+        let title = Rect::from_min_size(r.min, Vec2::new(r.width(), title_h(r)));
+        painter.rect_filled(title, 4.0 * z, visuals.faint_bg_color);
         painter.rect_stroke(
             r,
-            4.0,
+            4.0 * z,
             Stroke::new(
                 if selected { 2.0 } else { 1.0 },
                 if selected {
@@ -632,15 +782,15 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
             egui::StrokeKind::Inside,
         );
         painter.text(
-            title.left_center() + Vec2::new(8.0, 0.0),
+            title.left_center() + Vec2::new(8.0 * z, 0.0),
             egui::Align2::LEFT_CENTER,
             tr(&n.step.name_key()),
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(12.0 * z),
             visuals.strong_text_color(),
         );
         let body = Rect::from_min_max(
-            Pos2::new(r.left() + 10.0, title.bottom() + 4.0),
-            Pos2::new(r.right() - 10.0, r.bottom() - 4.0),
+            Pos2::new(r.left() + 10.0 * z, title.bottom() + 4.0 * z),
+            Pos2::new(r.right() - 10.0 * z, r.bottom() - 4.0 * z),
         );
         match (st.results.get(&n.id), st.thumbs.get(&n.id)) {
             (Some(Ok(_)), Some(tex)) => {
@@ -658,7 +808,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
             (Some(Err(m)), _) => {
                 let galley = painter.layout(
                     message(m),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(11.0 * z),
                     visuals.error_fg_color,
                     body.width(),
                 );
@@ -669,7 +819,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
                     body.center(),
                     egui::Align2::CENTER_CENTER,
                     summary(&n.step),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(11.0 * z),
                     visuals.weak_text_color(),
                 );
             }
@@ -681,7 +831,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
             let wired = st.flow.input_of(n.id, port).is_some();
             painter.circle(
                 c,
-                PORT_R,
+                PORT_R * z,
                 if wired {
                     wire_color
                 } else {
@@ -691,7 +841,7 @@ fn canvas(ui: &mut Ui, st: &mut WorkflowState) {
             );
         }
         if n.step.has_output() {
-            painter.circle(output_port(r), PORT_R, accent, Stroke::new(1.5, wire_color));
+            painter.circle(output_port(r), PORT_R * z, accent, Stroke::new(1.5, wire_color));
         }
     }
     if st.flow.nodes.is_empty() {
@@ -896,7 +1046,8 @@ fn settings(ui: &mut Ui, st: &mut WorkflowState, ask: &mut Option<Ask>) {
                 .response
                 .rich_tip(keyed("flow.preset"));
             ui.label(tr("flow.colors"));
-            ui.add(egui::DragValue::new(colors).range(0..=256))
+            // Steps with the wheel as every number field does (#5145).
+            ui.add(crate::ui::field::NumField::new(colors).range(0..=256))
                 .rich_tip(keyed("flow.colors"));
             ui.label(tr("flow.remove"));
             egui::ComboBox::from_id_salt("flow_remove")
@@ -931,8 +1082,7 @@ fn settings(ui: &mut Ui, st: &mut WorkflowState, ask: &mut Option<Ask>) {
                 ("recolor.lightness", &mut recolor.lightness, -100.0..=100.0),
             ] {
                 ui.label(tr(key));
-                ui.spacing_mut().slider_width = PANEL_W - 90.0;
-                ui.add(egui::Slider::new(v, range).step_by(1.0))
+                ui.add(crate::ui::Slider::new(v, range).integer())
                     .rich_tip(keyed(&format!(
                         "flow.{}",
                         key.trim_start_matches("recolor.")
@@ -1043,8 +1193,15 @@ fn settings(ui: &mut Ui, st: &mut WorkflowState, ask: &mut Option<Ask>) {
     }
 }
 
-/// The window.
-pub fn dialog(app: &mut App, ctx: &Context, close: &mut bool) {
+/// The window, while it is open. It blocks nothing: the drawing, the
+/// panels and the selection stay usable, and Preview or Run take the
+/// selection as it is when pressed (#5144). A dialog opened over the
+/// main window blocks it as it blocks the rest.
+pub fn window(app: &mut App, ctx: &Context) {
+    if !app.workflow.open {
+        return;
+    }
+    let mut close = false;
     let mut st = std::mem::take(&mut app.workflow);
     st.poll(app);
     st.refresh_thumbs(ctx);
@@ -1053,7 +1210,10 @@ pub fn dialog(app: &mut App, ctx: &Context, close: &mut bool) {
     }
     let mut ask = None;
     let mut help = false;
-    crate::ui::dialogs::window(ctx, tr("flow.title"))
+    // The close button's request is told apart from a dialog's: one
+    // asked before this window was drawn is put back.
+    let earlier = crate::ui::chrome::take_close_request(ctx);
+    crate::ui::chrome::window(tr("flow.title"))
         .id_salt("workflow")
         .resizable(Vec2::new(1000.0, 640.0), Vec2::new(720.0, 460.0))
         .show(ctx, |ui| {
@@ -1159,6 +1319,22 @@ pub fn dialog(app: &mut App, ctx: &Context, close: &mut bool) {
                         }
                     }
                 }
+                ui.separator();
+                let zooms = [("flow.zoom_out", 1.0 / ZOOM_STEP), ("flow.zoom_in", ZOOM_STEP)];
+                for (key, factor) in zooms {
+                    if ui.ibutton(key).rich_tip(keyed(key)).clicked() {
+                        st.zoom_request = Some(factor);
+                    }
+                }
+                if ui
+                    .ibutton("flow.zoom_fit")
+                    .rich_tip(keyed("flow.zoom_fit"))
+                    .clicked()
+                {
+                    st.fit = true;
+                }
+                ui.label(format!("{:.0}%", st.zoom.0 * 100.0));
+                ui.separator();
                 if ui
                     .button(tr("dialog.help"))
                     .rich_tip(keyed("flow.help"))
@@ -1199,30 +1375,38 @@ pub fn dialog(app: &mut App, ctx: &Context, close: &mut bool) {
                 );
             });
         });
-    // Delete takes the selected step out while no field is being typed in.
-    if !st.running()
-        && st.selected.is_some()
-        && ctx.memory(|m| m.focused().is_none())
-        && ctx.input(|i| i.key_pressed(egui::Key::Delete))
-    {
-        if let Some(id) = st.selected.take() {
-            st.flow.remove(id);
-            st.results.remove(&id);
-        }
+    if crate::ui::chrome::take_close_request(ctx) {
+        close = true;
+    }
+    if earlier {
+        crate::ui::chrome::request_close(ctx);
     }
     app.workflow = st;
     if help {
-        app.open_dialog_help();
+        app.open_help(HELP_TOPIC);
     }
     if let Some(a) = ask {
         app.workflow_ask(a);
     }
     // A run in progress is cancelled when the window closes.
-    if *close {
-        if let Some(j) = &app.workflow.job {
+    if close {
+        app.close_workflow();
+    }
+}
+
+/// The window's page of the Help.
+pub const HELP_TOPIC: &str = "customize/scripts#workflow";
+
+impl App {
+    /// Close the Workflow window; a run in progress is cancelled. The
+    /// workflow stays for the next time it opens.
+    pub fn close_workflow(&mut self) {
+        let st = &mut self.workflow;
+        st.open = false;
+        if let Some(j) = &st.job {
             j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        app.workflow.job = None;
+        st.job = None;
     }
 }
 
@@ -1237,6 +1421,7 @@ impl App {
                 st.thumbs.clear();
                 st.selected = None;
                 st.pan = Vec2::ZERO;
+                st.zoom = Zoom::default();
                 st.path = None;
                 st.status.clear();
             }
@@ -1253,7 +1438,8 @@ impl App {
                             st.results.clear();
                             st.thumbs.clear();
                             st.selected = None;
-                            st.pan = Vec2::ZERO;
+                            // The whole workflow in view.
+                            st.fit = true;
                             st.status = file_name(&path.to_string_lossy());
                             st.path = Some(path);
                         }
@@ -1553,7 +1739,10 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(input, |ui| crate::ui::dialogs::show(app, ui.ctx()));
+            let mut out = ctx.run_ui(input, |ui| {
+                window(app, ui.ctx());
+                crate::ui::dialogs::show(app, ui.ctx());
+            });
             out.textures_delta.clear();
         };
         app.open_workflow();
@@ -1571,12 +1760,155 @@ mod tests {
         frame(&mut app);
         // Every step's result has its picture.
         assert_eq!(app.workflow.thumbs.len(), 4);
-        assert!(matches!(app.dialog, crate::ui::dialogs::Dialog::Workflow));
-        app.dialog = crate::ui::dialogs::Dialog::None;
+        assert!(app.workflow.open);
+        app.close_workflow();
         frame(&mut app);
+        assert!(!app.workflow.open);
         app.open_workflow();
         frame(&mut app);
         assert!(app.workflow.flow.node(id).is_some());
         assert_eq!(app.workflow.flow.nodes.len(), 4);
+    }
+
+    /// One frame of the Workflow window and the dialogs, with `events`.
+    fn frame_with(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            window(app, ui.ctx());
+            crate::ui::dialogs::show(app, ui.ctx());
+        });
+        out.textures_delta.clear();
+    }
+
+    /// #5144: the window is not a dialog, so nothing of the main window
+    /// is blocked; an object selected while it is open is the one
+    /// Preview and Run take.
+    #[test]
+    fn the_window_leaves_the_main_window_free_and_takes_the_new_selection() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_square();
+        app.open_workflow();
+        frame_with(&ctx, &mut app, Vec::new());
+        frame_with(&ctx, &mut app, Vec::new());
+        assert!(app.workflow.open);
+        assert!(
+            matches!(app.dialog, crate::ui::dialogs::Dialog::None),
+            "no dialog, so the drawing and the panels take clicks and keys"
+        );
+        let other = app
+            .new_shape(ShapeKind::Rect {
+                rect: R::new(100.0, 100.0, 160.0, 130.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![other]);
+        frame_with(&ctx, &mut app, Vec::new());
+        let flow = app.workflow.flow.clone();
+        let (given, anchor) = app.workflow_inputs(&flow, None);
+        assert!(!given.is_empty());
+        let b = anchor.expect("the selection's box");
+        assert!(
+            (b.x0 - 100.0).abs() < 2.0 && (b.x1 - 160.0).abs() < 2.0,
+            "the new selection: {b:?}"
+        );
+        // Its close button's request does not close a dialog opened
+        // after it, and the window closes on its own.
+        app.close_workflow();
+        frame_with(&ctx, &mut app, Vec::new());
+        assert!(!app.workflow.open);
+    }
+
+    /// #5146: zooming keeps the point under the pointer still, and Fit
+    /// brings every step's box into the canvas.
+    #[test]
+    fn the_canvas_zooms_about_the_pointer_and_fits_the_workflow() {
+        let mut st = WorkflowState::default();
+        let rect = Rect::from_min_size(Pos2::new(50.0, 80.0), Vec2::new(600.0, 400.0));
+        let at = Pos2::new(300.0, 200.0);
+        let view = |st: &WorkflowState| View {
+            origin: rect.min + st.pan,
+            z: st.zoom.0,
+        };
+        let under = view(&st).to_flow(at);
+        st.zoom_by(ZOOM_STEP, rect, Some(at));
+        assert!((st.zoom.0 - ZOOM_STEP).abs() < 1e-5);
+        let after = view(&st).to_screen(under);
+        assert!(after.distance(at) < 0.01, "{after:?}");
+        // Never past the limits.
+        for _ in 0..40 {
+            st.zoom_by(ZOOM_STEP, rect, None);
+        }
+        assert_eq!(st.zoom.0, ZOOM_MAX);
+        for _ in 0..40 {
+            st.zoom_by(1.0 / ZOOM_STEP, rect, None);
+        }
+        assert_eq!(st.zoom.0, ZOOM_MIN);
+        // Boxes far apart all fit, zoomed out.
+        st.flow.add(Step::Compare, [2000.0, 900.0]);
+        st.flow.add(Step::Compare, [-700.0, -300.0]);
+        st.fit_into(rect);
+        assert!(st.zoom.0 < 1.0);
+        for n in &st.flow.nodes {
+            let r = node_rect(n, view(&st));
+            assert!(rect.contains_rect(r), "{r:?} outside {rect:?}");
+        }
+    }
+
+    /// #5146: Ctrl+wheel over the canvas zooms it, the zoom buttons and
+    /// Fit work, and the zoom stays when the window closes and opens.
+    #[test]
+    fn ctrl_wheel_and_the_buttons_zoom_the_canvas() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_square();
+        app.open_workflow();
+        frame_with(&ctx, &mut app, Vec::new());
+        frame_with(&ctx, &mut app, Vec::new());
+        let canvas = ctx
+            .memory(|m| m.area_rect(egui::Id::new(("chrome_dialog_salt", "workflow"))))
+            .expect("drawn");
+        // A point in the canvas: left of the settings column, under the
+        // tool rows.
+        let at = Pos2::new(canvas.left() + 120.0, canvas.center().y);
+        frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            phase: egui::TouchPhase::Move,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        for _ in 0..4 {
+            frame_with(&ctx, &mut app, vec![wheel.clone()]);
+        }
+        // The zoom of a turn is spread over the next frames: let it end.
+        for _ in 0..200 {
+            let z = app.workflow.zoom.0;
+            frame_with(&ctx, &mut app, Vec::new());
+            if app.workflow.zoom.0 == z {
+                break;
+            }
+        }
+        assert!(app.workflow.zoom.0 > 1.0, "Ctrl+wheel up zooms in: {}", app.workflow.zoom.0);
+        let z = app.workflow.zoom.0;
+        app.workflow.zoom_request = Some(1.0 / ZOOM_STEP);
+        frame_with(&ctx, &mut app, Vec::new());
+        assert!(
+            (app.workflow.zoom.0 - z / ZOOM_STEP).abs() < 1e-4,
+            "{} from {z}",
+            app.workflow.zoom.0
+        );
+        app.workflow.fit = true;
+        frame_with(&ctx, &mut app, Vec::new());
+        assert!(app.workflow.zoom.0 <= 1.0);
+        let z = app.workflow.zoom.0;
+        app.close_workflow();
+        frame_with(&ctx, &mut app, Vec::new());
+        app.open_workflow();
+        frame_with(&ctx, &mut app, Vec::new());
+        assert_eq!(app.workflow.zoom.0, z, "kept");
     }
 }

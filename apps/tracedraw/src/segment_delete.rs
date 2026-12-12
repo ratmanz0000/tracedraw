@@ -591,6 +591,17 @@ pub fn stroke_lines(points: &[Point]) -> Vec<Line> {
     }
 }
 
+/// Whether `piece` encloses an area once closed with a straight line:
+/// more than one segment, or one curve.
+fn closes_round(piece: &BezPath) -> bool {
+    let mut segs = piece.segments();
+    match (segs.next(), segs.next()) {
+        (Some(_), Some(_)) => true,
+        (Some(PathSeg::Line(_)), None) | (None, _) => false,
+        (Some(_), None) => true,
+    }
+}
+
 fn cuttable(s: &Shape) -> bool {
     matches!(
         s.kind,
@@ -665,22 +676,22 @@ impl App {
     /// `scope` when given (the Shape Builder's Alt: the selected objects
     /// alone, #4079).
     fn segment_targets_in(&self, scope: Option<&Vec<ShapeId>>) -> Vec<Shape> {
-        self.doc()
-            .page(self.page)
-            .map(|pg| {
-                pg.layers
+        // The desktop layer first (it lies behind the pages): objects
+        // drawn beside the page go there, and their segments are cut and
+        // picked as those on the page are (#5365).
+        let desktop = self.doc().master.iter().filter(|l| l.desktop);
+        let page = self.doc().page(self.page).map(|pg| pg.layers.iter());
+        desktop
+            .chain(page.into_iter().flatten())
+            .filter(|l| l.visible && !l.locked)
+            .flat_map(|l| {
+                l.shapes
                     .iter()
-                    .filter(|l| l.visible && !l.locked)
-                    .flat_map(|l| {
-                        l.shapes
-                            .iter()
-                            .filter(|s| s.visible && !s.locked)
-                            .filter(|s| scope.is_none_or(|ids| ids.contains(&s.id)))
-                            .cloned()
-                    })
-                    .collect()
+                    .filter(|s| s.visible && !s.locked)
+                    .filter(|s| scope.is_none_or(|ids| ids.contains(&s.id)))
+                    .cloned()
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// The targets with every group opened (not linked groups such as
@@ -804,6 +815,14 @@ impl App {
                     changed = true;
                     for p in pieces {
                         path.extend(p.elements().iter().copied());
+                        // A closed outline that was opened is closed
+                        // again with a straight line between its new
+                        // ends, when the bar says so (#5301); a lone
+                        // straight piece would close on itself.
+                        if self.segment_close && sub.closed && closes_round(&p) {
+                            path.close_path();
+                            any_closed = true;
+                        }
                     }
                 }
             }
@@ -1493,6 +1512,67 @@ mod tests {
             .expect("ellipse");
         assert!(app.delete_virtual_segment_at(Point::new(120.0, 5.0)));
         assert!(app.doc().find_shape(e).is_none());
+    }
+
+    /// #5301: with Close the curve on the bar, a closed outline that
+    /// loses a stretch is closed again by a straight line between its
+    /// new ends; off (the default) it stays open.
+    #[test]
+    fn close_the_curve_closes_what_a_cut_opens() {
+        let mut app = App::headless();
+        assert!(!app.segment_close);
+        app.segment_close = true;
+        let sq = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        line(&mut app, (5.0, -5.0), (5.0, 5.0));
+        line(&mut app, (15.0, -5.0), (15.0, 5.0));
+        assert!(app.delete_virtual_segment_at(Point::new(10.0, 0.0)));
+        let s = app.doc().find_shape(sq).expect("square");
+        let ShapeKind::Path { closed, .. } = &s.kind else {
+            panic!("a curve");
+        };
+        assert!(*closed);
+        let p = s.page_path();
+        let count = |f: fn(&PathEl) -> bool| p.elements().iter().filter(|e| f(e)).count();
+        assert_eq!(count(|e| matches!(e, PathEl::MoveTo(_))), 1);
+        assert_eq!(count(|e| matches!(e, PathEl::ClosePath)), 1);
+        // Closed with the straight line where the side was: the
+        // square's area again.
+        assert!((p.area().abs() - 400.0).abs() < 1e-6);
+        // An open line cut in the middle is not closed.
+        let open = line(&mut app, (100.0, 0.0), (140.0, 0.0));
+        line(&mut app, (110.0, -5.0), (110.0, 5.0));
+        line(&mut app, (130.0, -5.0), (130.0, 5.0));
+        assert!(app.delete_virtual_segment_at(Point::new(120.0, 0.0)));
+        let s = app.doc().find_shape(open).expect("line");
+        assert!(matches!(&s.kind, ShapeKind::Path { closed: false, .. }));
+    }
+
+    /// #5029: Shift+drag of a box joins the end nodes inside it that lie
+    /// near each other; separate curves become one, ends far apart and
+    /// ends outside the box stay as they were; one undo step.
+    #[test]
+    fn a_shift_box_joins_the_near_end_nodes_inside_it() {
+        let mut app = App::headless();
+        let a = line(&mut app, (0.0, 0.0), (10.0, 0.0));
+        let b = line(&mut app, (10.05, 0.0), (20.0, 5.0));
+        let far = line(&mut app, (40.0, 0.0), (50.0, 0.0));
+        let steps = app.engine.history_labels().0.len();
+        let joined = app.join_ends_in(Rect::new(5.0, -3.0, 15.0, 3.0));
+        assert_eq!(joined, 1);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        assert!(app.doc().find_shape(a).is_some());
+        assert!(app.doc().find_shape(b).is_none(), "joined into the first curve");
+        let ends = super::super::join_tool::open_ends(&path_of(&app, a));
+        assert_eq!(ends.len(), 2, "one open curve with two ends: {ends:?}");
+        assert!(app.doc().find_shape(far).is_some());
+        // Nothing near anything inside the box: nothing happens.
+        assert_eq!(app.join_ends_in(Rect::new(35.0, -3.0, 55.0, 3.0)), 0);
     }
 
     fn closed(app: &mut App, pts: &[(f64, f64)]) -> ShapeId {

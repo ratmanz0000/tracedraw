@@ -214,6 +214,29 @@ fn totals(t: &mut Table) {
 impl App {
     /// Give the edited or selected table a ready style, one undo step.
     pub fn table_apply_template(&mut self, tpl: &TableTemplate) {
+        // Several tables selected, the option on (#5558): each gets the
+        // style in full (its own header row and bands), in one step.
+        if let Some(ids) = self.many_tables() {
+            let cmds: Vec<tracedraw_core::Command> = ids
+                .into_iter()
+                .filter_map(|id| match &self.doc().find_shape(id)?.kind {
+                    tracedraw_core::ShapeKind::Table(t) => {
+                        let mut t = t.clone();
+                        (tpl.apply)(&mut t);
+                        t.refit();
+                        Some(tracedraw_core::Command::SetShapeKind {
+                            shape: id,
+                            kind: tracedraw_core::ShapeKind::Table(t),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Err(e) = self.engine.run_batch("Table Style", &cmds) {
+                self.status = e.to_string();
+            }
+            return;
+        }
         let Some((id, _, mut t)) = self.table_target() else {
             return;
         };

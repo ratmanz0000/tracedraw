@@ -58,6 +58,11 @@ pub(crate) struct Strips {
 
 static CACHE: Mutex<Option<HashMap<u64, Arc<Strips>>>> = Mutex::new(None);
 
+/// Forget every kept text strip (when the last drawing closes, #5513).
+pub(crate) fn clear() {
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The colour of `shape` when it is plain text the strips can stand for:
 /// one solid fill, no outline, no effects of any kind, default paragraph
 /// formatting and plain characters.

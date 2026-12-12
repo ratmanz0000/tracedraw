@@ -64,3 +64,13 @@ page.
 - `preflight::tests::bitmap_resolution_is_measured_as_placed`
 - `preflight::tests::every_check_has_a_name_and_a_hint`
 - `ui::preflight_dialog::tests::picking_an_issue_selects_its_object_and_the_dialog_draws`
+
+## Ink coverage (#5584)
+
+**Too much ink** reports objects with a CMYK colour (fill, fountain
+stops, mesh nodes, outline, text spans) whose C + M + Y + K is above the
+limit set in the dialog (*Ink above*, 300 % by default, 100 to 400 %).
+The detail is the highest total. It reads the colours as given; ink
+laid by overlapping objects and transparency is not added up.
+
+Test: `preflight::tests::colours_over_the_ink_limit_are_reported`.

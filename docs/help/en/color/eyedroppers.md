@@ -18,11 +18,16 @@ applies (a pipette again while <kbd>Ctrl</kbd> is held). Pictures give their col
    color of the pixels under the pointer, averaged over the sample size set on
    the property bar (1 by 1, 2 by 2 or 5 by 5 pixels). <kbd>Shift</kbd>+click
    takes the outline color first.
-3. Click objects to fill them with that color; <kbd>Shift</kbd>+click to color
-   their outline (an object without an outline gets a thin one). Clicking
+3. Click objects to fill them with that color; <kbd>Shift</kbd>+click colors
+   their outline from anywhere on the object. With **Options > Edit > Color
+   Eyedropper: a click on an outline colors the outline** turned on, a plain
+   click on an outline colors the outline too (an object without an outline gets a thin one). Clicking
    inside an empty closed shape fills it. <kbd>Ctrl</kbd>+click takes a new
    color without leaving this step (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click:
    the outline color first).
+
+A small square beside the pointer's paint bucket shows that a click will
+color the outline.
 
 The property bar shows the sampled color.
 

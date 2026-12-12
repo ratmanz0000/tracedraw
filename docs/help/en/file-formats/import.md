@@ -27,6 +27,25 @@ at what size. OK asks for the files; each comes in fitted in its cell, its
 proportions kept, in the order chosen, and they end up selected. Use it for
 contact sheets, catalogues and proof pages of pictures or drawings.
 
+**From a folder** brings in every picture and drawing of a folder you
+choose, in the order of their names, and **Subfolders too** adds those of
+the folders inside it. **Rows** sets how many rows each page holds, and
+**Picture size** sets each picture's box; the files a page cannot hold go
+on to new pages of the same size. The **left and right** and **top and
+bottom** margins are set apart. **Frame** draws a frame around each box,
+in a colour and width, with a **fill** behind the picture if you like;
+the names take a font, a colour and a **distance** from their picture.
+**Make bitmaps** turns each file's objects into one bitmap of the
+resolution and colour mode shown.
+
+**File types** limits a folder to the kinds listed (for example
+`*.svg; *.pdf; *.png`), and **Names with their folders** puts each file's
+folders under its name when files come from several folders.
+
+**All pages of the active document** lays every page of the active document out
+as thumbnails on one new page at the end (more pages when they do not fit),
+each under its page name.
+
 ## Notes on some formats {#formats}
 
 - **PDF and AI**: the [[pdf_import.title]] dialog box asks how to read the

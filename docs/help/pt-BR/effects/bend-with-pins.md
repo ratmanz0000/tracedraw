@@ -14,11 +14,20 @@ letras dobram com naturalidade.
 2. Escolha [[menu.effects > menu.effects.bend_pins]] para abrir [[pins.title]].
 3. Clique nos objetos na pré-visualização para espetar alfinetes: um onde uma
    parte deve ficar, um em cada parte a mover.
-4. Arraste um alfinete para o novo lugar. A pré-visualização mostra os
-   objetos como eram a cinzento e dobrados a azul, com uma malha que se
-   dobra com eles (desmarque **Mostrar malha** para escondê-la). Clique com o botão direito
-   num alfinete para o tirar; [[pins.clear]] tira todos.
-5. Clique em OK.
+4. Arraste um alfinete para o novo lugar (arrastar a partir de um ponto
+   vazio espeta ali um alfinete e move-o). A pré-visualização mostra os
+   próprios objetos, imagens também, com os contornos como eram a cinzento
+   e dobrados a azul, e uma malha que se dobra com eles (desmarque
+   **Mostrar malha** para escondê-la). Clique com o botão direito num
+   alfinete para o tirar; [[pins.clear]] tira todos.
+5. Ao soltar um alfinete, o desenho mostra os objetos dobrados, para ver o
+   resultado no tamanho real; desmarque **Pré-visualizar** para vê-los como
+   estão. Cancelar devolve-os como eram.
+6. Clique em OK.
+
+A janela pode ser aumentada pelo canto ou pelo botão de maximizar. Na
+pré-visualização, a roda do mouse aproxima em torno do ponteiro e o botão
+do meio arrasta a vista; [[pins.fit]] mostra de novo a seleção inteira.
 
 Os objetos passam a curvas (com o envelope, a perspetiva e a distorção
 incorporados) e dobram, num só passo de desfazer. Cada lado é cortado em

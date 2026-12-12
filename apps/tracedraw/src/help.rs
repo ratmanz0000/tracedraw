@@ -87,7 +87,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::NameSymbol { .. } => "objects/symbols",
         Dialog::NudgeDistance { .. } => "pages-layout/document-options#rulers",
         Dialog::DocumentProperties(_) => "pages-layout/document-properties",
-        Dialog::ConfirmClose => "get-started/open-and-save#closing",
+        Dialog::ConfirmClose | Dialog::ConfirmRevert => "get-started/open-and-save#closing",
         Dialog::ConfirmResetSettings => "customize/reset-settings",
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ProblemReport(_) => "welcome/about-and-updates#problem-reports",
@@ -129,6 +129,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::Resample(_) => "bitmaps/resample-and-straighten#resample",
         Dialog::InflateBitmap(_) => "bitmaps/resample-and-straighten#inflate",
         Dialog::Trace(_) | Dialog::Tracing => "bitmaps/tracing",
+        Dialog::CurvesToText | Dialog::CurvesToTextResult { .. } => "text/adding-text",
         Dialog::Effect(_) => "effects/bitmap-effects",
         Dialog::TextDefaults { .. } => "text/fonts",
         Dialog::CopyProperties(_) => "effects/copy-and-clone#clone",
@@ -140,6 +141,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::TextStatistics => "text/writing-tools#statistics",
         Dialog::ChangeCase(_) => "text/writing-tools#change-case",
         Dialog::TextHeight { .. } => "text/writing-tools#text-height",
+        Dialog::NumberTexts(_) => "text/writing-tools#number-in-sequence",
         Dialog::WritingTools(_) => "text/writing-tools",
         Dialog::CustomHyphens(_) => "text/writing-tools#custom-hyphens",
         Dialog::Encode(_) => "text/writing-tools#encode",
@@ -154,6 +156,7 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::PictureColors(_) => "color/palettes#using",
         Dialog::ConfirmResetPalette => "color/palettes#document-palette",
         Dialog::NewDocument(_) => "get-started/new-document",
+        Dialog::PixelFiles(_) => "bitmaps/resample-and-straighten#other",
         Dialog::About => "welcome/about-and-updates#about",
         Dialog::GithubOpen(_) => "get-started/github#open",
         Dialog::GithubSave(_) => "get-started/github#save",
@@ -162,7 +165,6 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         Dialog::MacrosDesktopOnly => "get-started/browser-version#differences",
         Dialog::StorageRefused(_) => "get-started/browser-version",
         Dialog::TimeTracker(_) => "customize/time-tracker",
-        Dialog::Workflow => "customize/scripts#workflow",
         Dialog::Preflight(_) => "printing/preflight",
         Dialog::PublishPdf(_) => "file-formats/publish-pdf",
         Dialog::PdfPassword(_) => "file-formats/publish-pdf#password",
@@ -247,6 +249,7 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         DockerTab::Scripts | DockerTab::External => "customize/scripts",
         DockerTab::Macros => "customize/scripts#macros",
         DockerTab::PrintMerge => "printing/print-merge#docker",
+        DockerTab::TraceCut => "objects/tracecut",
         DockerTab::PixelLayers
         | DockerTab::PixelSelection
         | DockerTab::PixelRetouch
@@ -254,7 +257,12 @@ pub fn docker_topic(t: DockerTab) -> &'static str {
         | DockerTab::PixelEffects
         | DockerTab::PixelImage
         | DockerTab::PixelHistogram
-        | DockerTab::PixelHints => "bitmaps/resample-and-straighten#other",
+        | DockerTab::PixelHints
+        | DockerTab::PixelNavigator
+        | DockerTab::PixelHistory
+        | DockerTab::PixelChannels
+        | DockerTab::PixelColor
+        | DockerTab::PixelInfo => "bitmaps/resample-and-straighten#other",
         DockerTab::Palettes => "color/palettes",
         DockerTab::FillGallery => "color/palettes#palettes-docker",
         DockerTab::Lens => "effects/lens",
@@ -509,6 +517,7 @@ mod tests {
                 reason: "content/riffData.cdr: Invalid checksum".into(),
             },
             Dialog::ConfirmResetSettings,
+            Dialog::ConfirmRevert,
             Dialog::Updates,
             Dialog::Benchmark,
             Dialog::SizesAreas(Default::default()),

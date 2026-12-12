@@ -130,6 +130,35 @@ impl App {
         self.set_points_fill(id, f, "Colour Point")
     }
 
+    /// The colour picked in the chosen colour point's bar: the point takes
+    /// it; the changes of one picker drag (`begun`) join one undo step
+    /// "Colour Point" (#5128).
+    pub fn set_color_point_color(&mut self, c: Color, begun: bool) -> bool {
+        let Some((id, i)) = self.selected_color_point() else {
+            return false;
+        };
+        let Some(mut f) = self.doc().find_shape(id).and_then(points_fill).cloned() else {
+            return false;
+        };
+        f.stops[i].color = c;
+        let cmd = Command::SetFill {
+            shapes: vec![id],
+            fill: Fill::Fountain(f),
+        };
+        let r = if begun && self.engine.undo_label() == Some("Colour Point") {
+            self.engine.amend(&cmd)
+        } else {
+            self.engine.run_with_label(&cmd, "Colour Point")
+        };
+        match r {
+            Ok(_) => true,
+            Err(e) => {
+                self.status = e.to_string();
+                false
+            }
+        }
+    }
+
     /// A palette colour dropped at `at` (screen) on a colour point of a
     /// selected object: that point takes it and becomes the chosen one,
     /// with no need to choose it first (#4244). False when no point lies
@@ -279,6 +308,61 @@ impl App {
     }
 }
 
+/// Where the frame keeps the colour chosen on the drawing (a colour point,
+/// or a colour node of a gradient's line), by its stop.
+pub const CHOSEN_STOP: &str = "chosen_fill_stop";
+
+/// The chosen colour point's bar: a swatch under the point that opens the
+/// colour picker, as the colour nodes of a gradient's line have (#5128),
+/// so a point just added or picked is coloured where it is. Hidden while
+/// something is dragged. The edits of one picker drag are one undo step.
+pub fn point_bar(app: &mut App, ui: &mut egui::Ui) {
+    // The colour node or point chosen on the drawing, so the Properties
+    // list of the gradient's colours marks its row (#5128).
+    let chosen = app
+        .selected_color_point()
+        .map(|(_, i)| i)
+        .or_else(|| app.selected_fill_node().map(|(_, i)| i));
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(CHOSEN_STOP), chosen));
+    if !matches!(app.drag, crate::app::Drag::None) {
+        return;
+    }
+    let Some((id, i)) = app.selected_color_point() else {
+        return;
+    };
+    let Some(s) = app.doc().find_shape(id).cloned() else {
+        return;
+    };
+    let Some(f) = points_fill(&s) else {
+        return;
+    };
+    let Some(&(_, at)) = point_nodes(&s).get(i) else {
+        return;
+    };
+    let mut color = f.stops[i].color;
+    let at = app.view.to_screen(at);
+    let bar = egui::Id::new("color_point_bar");
+    let down = ui.input(|inp| inp.pointer.any_down());
+    let begun = down && ui.data(|d| d.get_temp::<bool>(bar).unwrap_or(false));
+    let mut changed = false;
+    egui::Area::new(bar)
+        .order(egui::Order::Foreground)
+        .fixed_pos(at + egui::vec2(-10.0, 12.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    changed = crate::ui::color_picker::color_button(ui, &mut color);
+                });
+        });
+    if changed {
+        app.set_color_point_color(color, begun);
+        ui.data_mut(|d| d.insert_temp(bar, down));
+    } else if !down {
+        ui.data_mut(|d| d.insert_temp(bar, false));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +454,23 @@ mod tests {
         app.selected_effect_node = Some((id, MESH_NODE_BASE));
         assert!(app.delete_color_point());
         assert_eq!(fountain(&app, id).stops.len(), 2, "two stay");
+    }
+
+    /// #5128: the chosen point's own bar colours it; the changes of one
+    /// picker drag are one undo step.
+    #[test]
+    fn the_point_bar_colours_the_chosen_point_in_one_step() {
+        let mut app = App::headless();
+        let id = points_square(&mut app);
+        let b = app.doc().find_shape(id).unwrap().page_path().bounding_box();
+        assert!(app.add_color_point(b.center()));
+        assert_eq!(app.selected_color_point(), Some((id, 2)));
+        let steps = app.engine.undo_len();
+        let red = Color::rgb8(255, 0, 0);
+        assert!(app.set_color_point_color(Color::rgb8(250, 0, 0), false));
+        assert!(app.set_color_point_color(red, true));
+        assert_eq!(app.engine.undo_len(), steps + 1);
+        assert_eq!(fountain(&app, id).stops[2].color.to_rgb8(), [255, 0, 0]);
     }
 
     /// #3947: the chosen point's spread is set from the bar (one undo

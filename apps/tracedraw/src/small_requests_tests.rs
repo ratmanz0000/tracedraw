@@ -159,6 +159,44 @@ fn ctrl_q_converts_a_table_with_a_cell_active() {
     assert!(app.table_edit.is_none());
 }
 
+/// A cell picked with the Shape tool shows the caret, and what is typed
+/// goes into it (#5697): the keys went to the drawing's shortcuts, so a
+/// table pasted from a spreadsheet and double-clicked with the Pick tool
+/// (which chooses the Shape tool) could not be typed in.
+#[test]
+fn a_cell_picked_with_the_shape_tool_takes_what_is_typed() {
+    let mut app = App::headless();
+    app.paste_as_text_or_table("Item\tQty\r\nPen\t3\r\n");
+    let id = app.lone_selected_table().expect("a table");
+    let rect = match &app.doc().find_shape(id).expect("shape").kind {
+        ShapeKind::Table(t) => t.rect,
+        _ => unreachable!(),
+    };
+    app.tool = crate::tools::Tool::Shape;
+    assert!(app.pick_table_cell(
+        Point::new(rect.x0 + 1.0, rect.y1 - 1.0),
+        crate::table_tool::CellPick::One
+    ));
+    let caret = app.table_edit.as_ref().expect("a cell is active").caret;
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Text("Z".into())],
+        ..Default::default()
+    };
+    ctx.begin_pass(input);
+    app.keyboard(&ctx);
+    let mut out = ctx.end_pass();
+    out.textures_delta.clear();
+    let text = match &app.doc().find_shape(id).expect("shape").kind {
+        ShapeKind::Table(t) => t.text_rows()[0][0].clone(),
+        _ => unreachable!(),
+    };
+    let mut want: Vec<char> = "Item".chars().collect();
+    want.insert(caret, 'Z');
+    assert_eq!(text, want.into_iter().collect::<String>());
+    assert_eq!(app.tool, crate::tools::Tool::Shape);
+}
+
 #[test]
 fn replace_color_can_stay_in_the_selection() {
     let mut app = App::headless();
@@ -327,4 +365,25 @@ fn white_objects_without_outline_get_the_transparency_grid() {
     let mut red = s;
     red.fill = Fill::Solid(Color::rgb8(220, 20, 20));
     assert!(!crate::ui::objects_docker::thumb_on_grid(&red));
+}
+
+/// #5005: a nudge tells the next picture which drawing it moved from and
+/// to, as a move with the mouse does, so only the part the object left
+/// and the part it covers now are drawn again (#4556); a nudge that
+/// moves nothing tells nothing.
+#[test]
+fn a_nudge_marks_the_move_for_a_partial_redraw() {
+    let mut app = App::headless();
+    let a = rect(&mut app, 0.0);
+    app.select(vec![a]);
+    app.raster.borrow_mut().move_commit = None;
+    let before = app.engine.revision();
+    app.nudge(tracedraw_core::geometry::Vec2::new(1.0, 0.0));
+    let after = app.engine.revision();
+    assert_ne!(before, after);
+    assert_eq!(app.raster.borrow().move_commit, Some((before, after)));
+    app.raster.borrow_mut().move_commit = None;
+    app.select(vec![]);
+    app.nudge(tracedraw_core::geometry::Vec2::new(1.0, 0.0));
+    assert_eq!(app.raster.borrow().move_commit, None);
 }

@@ -59,6 +59,27 @@ the text and percentage go to the status line), `ColorManager`
 (`DefaultColorContext` profile names, `ColorEngine`), `CorelScript`
 (`RedrawScreen`, no effect), `UILanguage`, `CreateStructCreateOptions`.
 
+`VBE` (#5175) is the running macro's own project, enough for a macro
+that installs its form from code: `VBProjects` (that project only) and
+`ActiveVBProject`, with `Name` and `VBComponents` (`Count`, `Item` by
+number or name, For Each, `Add(1)` a module, `Add(2)` a class, `Add(3)`
+a form, `Remove`). A component has `Name` (settable), `Type`,
+`Properties("Caption")`, `("Width")`, `("Height")`, `CodeModule`
+(`CountOfLines`, `CountOfDeclarationLines`, `Lines`, `AddFromString`,
+`InsertLines`, `DeleteLines`, `ReplaceLine`) and, for a form,
+`Designer`: `Caption`, `Width`, `Height` and `Controls` (`Add(ProgID,
+Name)` with `Forms.Label.1`, `Forms.TextBox.1`, `Forms.CommandButton.1`,
+`Forms.CheckBox.1`, `Forms.OptionButton.1`, `Forms.ToggleButton.1`,
+`Forms.ComboBox.1`, `Forms.ListBox.1`; `Remove`, `Count`, `Item`), each
+control with `Name`, `Left`, `Top`, `Width`, `Height`, `Caption`,
+`Text`/`Value`, `ControlTipText`, `Tag`, `Enabled`, `Visible`,
+`Default`, `Cancel`, `MultiLine`, `WordWrap`, `GroupName`, `Font` and
+`AddItem`. What the macro changes is kept in the project and its copy
+when the run ends (or waits for the user): the new form compiles with
+the project and shows with `Show` from the next run on, in later
+sessions too. A script of the Scripts panel has no project, and
+`VBE` raises an error there.
+
 ### Document
 
 `Unit`, `ReferencePoint`, `Pages`, `PageCount`, `ActivePage`,
@@ -95,7 +116,9 @@ name, the page takes that size in its orientation), `LeftX`, `RightX`, `TopY`, `
 ### Layer
 
 `Shapes`, `Name`, `Visible`, `Printable`, `Editable`, `Master`,
-`IsSpecialLayer`, `Page`, `Index`, `Activate`, `Delete`, and the
+`IsSpecialLayer`, `Page`, `Index`, `Activate`, `Delete`,
+`MoveAbove(Layer)` and `MoveBelow(Layer)` (next to a layer of the same
+page, #5176), and the
 creation methods, which give new objects no fill and the default
 outline:
 
@@ -193,8 +216,17 @@ Shared with ranges and the selection:
     Nodes have `PositionX`, `PositionY`, `SetPosition`, `Move`, `Type`
     (`cdrCuspNode`, `cdrSmoothNode`, `cdrSymmetricalNode`), `IsEnding`,
     `SubPathIndex`, `Index` and `Delete`; subpaths have `Nodes`,
-    `Closed`, `StartNode` and `EndNode`; segments have `StartNode` and
-    `EndNode`.
+    `Closed`, `StartNode`, `EndNode`, `Segments` and `Length`; segments
+    (of the curve or of one subpath, in the order of the nodes, a closed
+    subpath ending with the segment back to its first node) have
+    `StartNode`, `EndNode`, `SubPath`, `Index`, `Type`
+    (`cdrLineSegment`, `cdrCurveSegment`), `Length` (along the curve),
+    `StartingControlPointX/Y`, `EndingControlPointX/Y` (a straight
+    segment's are its ends) and `GetPointPositionAt x, y, Offset,
+    OffsetType`, which puts into x and y the point at `Offset` along the
+    segment: `cdrRelativeSegmentOffset` (the default) a share of its
+    length from 0 to 1, `cdrAbsoluteSegmentOffset` a length from its
+    start, `cdrParamSegmentOffset` the curve's own parameter (#5176).
   - `Text`: `Type`, `Replace(OldText, NewText, CaseSensitive)` and
     `Story`, with `Text`, `Font`, `Size` in points, `Bold`, `Italic`,
     `Underline`, `BackgroundColor` (the colour behind the characters,
@@ -252,7 +284,13 @@ Creatable with `New`.
   `Count`, `For Each`.
 - **`Document.Palette`**: the drawing's own palette.
 - **`Palette`:** `Name`, `ColorCount`, `Color(Index)` (1-based, the
-  colour with its name), `Colors`, `FindColor(Name)`.
+  colour with its name), `Colors`, `FindColor(Name)`. On the document
+  palette also `RemoveColor(Index)` and `AddColor(Color, [Index])`; the
+  Palette Manager's palettes are read only.
+- **`Document.AddColorsToDocPalette([AddBitmapColors], [MaxBitmapColors])`**:
+  every colour the drawing's objects use joins the document palette after
+  the colours already there; with `AddBitmapColors`, also the colours each
+  picture uses most, up to `MaxBitmapColors` a picture (16 when left out).
 - A spot colour a macro applies (`ApplyUniformFill`) whose ink the
   drawing does not have yet joins the drawing's ink list under its
   palette name, so exports print it on a plate of its own.
@@ -393,7 +431,7 @@ The remaining rarer members follow the same rules:
   and `DrawingOriginY` (0: the origin is the page corner).
 - Raise a named error: `GetUserClick`, `GetUserArea`, `DesktopLayer`,
   `UserAssignEx`, `PasteSpecial`, `StartShape`, `Fill.Pattern`,
-  `GetPixelColor`, `Quit`, `VBE`.
+  `GetPixelColor`, `Quit` (`VBE` works since #5175, see Application).
 
 Two more published macro projects (#4315: a booklet set-up and a
 batch maker of ID cards from a list) were checked the same way, without
@@ -483,7 +521,9 @@ clip frame members).
   `Documents` beyond the active drawing.
 - `Undo` and `Redo` inside a run, `Paste` and `PasteSpecial`.
 - Window and interactive members: `GetUserClick`, `GetUserArea`,
-  `FrameWork`, `VBE`, `Quit`, and the colour picker (`UserAssignEx`).
+  `FrameWork`, `Quit`, and the colour picker (`UserAssignEx`). `VBE`
+  reaches only the running macro's own project, and not the code
+  windows, references or other projects.
 - Arrowheads: `StartArrow` and `EndArrow` read as nothing and setting
   them is ignored.
 - The text's own language (`Story.LanguageID`), texture resolutions,

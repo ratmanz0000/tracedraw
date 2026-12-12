@@ -846,6 +846,8 @@ struct DragFonts(Vec<String>);
 enum Action {
     AddFolder,
     AddFont,
+    /// Free Font Gallery (#5454).
+    Gallery,
     Install(Vec<FaceRecord>),
     /// Into the system's font folder, for the user or every user (#4650).
     InstallOs(Vec<FaceRecord>, crate::font_install::Scope),
@@ -910,6 +912,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     let mut actions: Vec<Action> = Vec::new();
     let mut open = true;
     let mut prefs = prefs;
+    let gallery = app.settings.font_gallery && !crate::files::WEB;
     egui::Window::new(tr("font_manager.title"))
         .id(egui::Id::new("font_manager_window"))
         .order(egui::Order::Foreground)
@@ -921,7 +924,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
-            menu_row(ui, st, &selected, &prefs, &mut actions);
+            menu_row(ui, st, &selected, &prefs, gallery, &mut actions);
             toolbar(ui, st, &selected, &mut prefs, &mut actions);
             ui.separator();
             let body = ui.available_size();
@@ -1001,6 +1004,11 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     }
     let changed = prefs != app.settings.font_manager;
     app.settings.font_manager = prefs;
+    if gallery {
+        let mut g = std::mem::take(&mut app.font_gallery);
+        g.window(app, ctx);
+        app.font_gallery = g;
+    }
     for a in actions {
         run(app, st, a);
     }
@@ -1322,6 +1330,7 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             app.save_settings();
         }
         Action::Help => app.open_dialog_help(),
+        Action::Gallery => app.font_gallery.show(),
     }
 }
 
@@ -1331,6 +1340,7 @@ fn menu_row(
     st: &mut FontManagerState,
     selected: &[FaceRecord],
     prefs: &FontManagerPrefs,
+    gallery: bool,
     actions: &mut Vec<Action>,
 ) {
     let keys: Vec<String> = selected.iter().map(|r| r.key()).collect();
@@ -1351,6 +1361,15 @@ fn menu_row(
             }
             if ui.ibutton("font_manager.add_font").clicked() {
                 actions.push(Action::AddFont);
+                ui.close();
+            }
+            if gallery
+                && ui
+                    .ibutton("font_gallery.open")
+                    .rich_tip(crate::ui::tips::pair("font_gallery.open", "font_gallery.open_tip"))
+                    .clicked()
+            {
+                actions.push(Action::Gallery);
                 ui.close();
             }
             ui.separator();

@@ -126,6 +126,15 @@ fn preset_list(app: &mut App, ui: &mut Ui, enabled: bool) {
                         chosen = Some(p);
                     }
                 }
+                // More shapes, when asked for (#5535).
+                if app.settings.more_envelope_presets {
+                    ui.separator();
+                    for p in Preset::MORE {
+                        if ui.selectable_label(false, tr(p.key())).clicked() {
+                            chosen = Some(p);
+                        }
+                    }
+                }
             })
             .response
             .rich_tip(tr("envelope.presets_tip"));

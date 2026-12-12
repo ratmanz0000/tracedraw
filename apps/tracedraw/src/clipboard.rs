@@ -116,14 +116,23 @@ fn read_native_paste_once(seq: Option<u32>, mark: Option<Mark>) -> Result<Prepar
         } else {
             Vec::new()
         };
+        // Cells copied in a spreadsheet: their HTML too, for their look
+        // (#5600).
+        let html = text
+            .as_deref()
+            .filter(|t| crate::table_clipboard::spreadsheet_cells(t))
+            .and_then(|_| cb.get().html().ok())
+            .filter(|h| h.to_ascii_lowercase().contains("<table"));
         Ok::<_, String>(ClipboardContent {
             text,
             files,
+            html,
             ..Default::default()
         })
     })
     .ok_or_else(|| "the system clipboard is unavailable".to_string())??;
     content.vector = read_vector();
+    with_mathml(&mut content);
     prepare_paste_content(content, seq, mark, read_native_image)
 }
 
@@ -143,7 +152,7 @@ fn prepare_paste_content(
     // make a table, not the metafile's drawing (#4633: the desktop paste
     // read here took the metafile, so spreadsheet cells never pasted as
     // a table on Windows).
-    let cells = pasted_cells(&content);
+    let cells = pasted_cells(&content) || pasted_math(&content);
     if content.files.is_empty() && !cells {
         if let Some(bytes) = content.vector.take() {
             if let Some(shapes) = parse_vector_shapes(&bytes) {
@@ -226,6 +235,9 @@ pub struct ClipboardContent {
     /// Vector data another drawing program copied: SVG, PDF or EMF bytes
     /// (#2514). Pasted as objects before the picture the same copy holds.
     pub vector: Option<Vec<u8>>,
+    /// The HTML a spreadsheet copies its cells as too, read only when the
+    /// text is cells: the table pasted keeps their look (#5600).
+    pub html: Option<String>,
 }
 
 impl ClipboardContent {
@@ -384,6 +396,7 @@ fn read_system_text_and_files() -> ClipboardContent {
         image: None,
         files,
         vector: None,
+        html: None,
     }
 }
 
@@ -625,13 +638,41 @@ fn read_text_and_files() -> ClipboardContent {
             image: None,
             files,
             vector: None,
+            html: None,
         }
     })
     .map(|mut content| {
         content.vector = read_vector();
+        with_mathml(&mut content);
         content
     })
     .unwrap_or_default()
+}
+
+/// The MathML an equation editor copied, in the content's text, when
+/// pasted equations become formulas (#5573) and the text is not already
+/// an equation (Windows keeps the MathML in a format of its own).
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn with_mathml(content: &mut ClipboardContent) {
+    if !crate::math_paste::enabled() || pasted_math(content) {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(m) = crate::win_clipboard::read_mathml() {
+        content.text = Some(m);
+    }
+    #[cfg(not(windows))]
+    let _ = content;
+}
+
+/// Whether the clipboard's text is an equation that pastes as a formula
+/// (#5573, with the option on): it wins over the picture beside it.
+fn pasted_math(content: &ClipboardContent) -> bool {
+    crate::math_paste::enabled()
+        && content
+            .text
+            .as_deref()
+            .is_some_and(|t| crate::math_paste::formula_source(t).is_some())
 }
 
 /// Vector data on the clipboard, as another drawing program copies it
@@ -797,6 +838,36 @@ fn copy_picture_dpi(width_mm: f64, height_mm: f64) -> f64 {
         return DPI;
     }
     DPI.min(MOST_PX * 25.4 / side).max(1.0)
+}
+
+/// `img` as a device-independent bitmap (`CF_DIB`): a 40-byte
+/// `BITMAPINFOHEADER`, then its rows bottom up, 32 bits a pixel (blue,
+/// green, red, unused), the see-through parts on white, as programs that
+/// paste such bitmaps draw them opaque (#5552).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dib_on_white(img: &image::RgbaImage) -> Vec<u8> {
+    let (w, h) = img.dimensions();
+    let mut out = Vec::with_capacity(40 + (w as usize) * (h as usize) * 4);
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bits a pixel
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(w * h * 4).to_le_bytes());
+    out.extend_from_slice(&3780i32.to_le_bytes()); // 96 dpi in pixels a metre
+    out.extend_from_slice(&3780i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = img.get_pixel(x, y).0;
+            let a = u32::from(p[3]);
+            let on_white = |c: u8| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8;
+            out.extend_from_slice(&[on_white(p[2]), on_white(p[1]), on_white(p[0]), 255]);
+        }
+    }
+    out
 }
 
 /// Put text on the system clipboard (best effort); whether it went there.
@@ -1028,9 +1099,10 @@ impl App {
     }
 
     /// Windows (#1539): the copy as an enhanced metafile, a PDF and SVG,
-    /// all at once: CorelDRAW and office programs paste the metafile (or
-    /// the PDF) as objects, with their colours, outlines and text. The
-    /// metafile and the PDF are the size of the selection. The SVG text
+    /// then a picture (#5552), all at once: CorelDRAW and office programs
+    /// paste the metafile (or the PDF) as objects, with their colours,
+    /// outlines and text. The metafile and the PDF are the size of the
+    /// selection. The SVG text
     /// goes too only when there is no metafile ([`svg_text_beside`]).
     #[cfg(windows)]
     fn offer_copy(&self, svg: &str) -> bool {
@@ -1056,6 +1128,18 @@ impl App {
                 "Portable Document Format",
                 tracedraw_io::pdf::document_to_pdf(&alone),
             ));
+            // A picture too, PNG and a bitmap, after the vector formats
+            // (programs take the first they read): the programs that
+            // paste pictures only found nothing to paste (#5552).
+            if let Some(page) = alone.pages.first() {
+                let dpi = copy_picture_dpi(page.size.width, page.size.height);
+                if let Some((png, _, _)) = crate::ops2::render_alone_png(&alone, dpi, true, true) {
+                    if let Ok(img) = image::load_from_memory(&png) {
+                        items.push(Item::Dib(dib_on_white(&img.to_rgba8())));
+                    }
+                    items.push(Item::Named("PNG", png));
+                }
+            }
         }
         if svg_text_beside(picture) {
             items.push(Item::Text(svg.to_string()));
@@ -1083,6 +1167,15 @@ impl App {
         }
         let area = self.view.visible_page_rect(r);
         let dpi = r.width() as f64 / area.width().max(1e-9) * 25.4;
+        // Options > Edit > "Copy Visible Area takes only the selection"
+        // (#5411): the selected objects' box, at the window's zoom.
+        let area = match self.settings.copy_area_selection {
+            true => self
+                .selection_bounds()
+                .filter(|b| b.width() > 0.0 && b.height() > 0.0 && b.is_finite())
+                .unwrap_or(area),
+            false => area,
+        };
         let [r, g, b, _] = self.desktop_color().to_array();
         let pm = tracedraw_render::render_area_image_on_desk(self.doc(), self.page, area, dpi, Some([r, g, b]))?;
         let mut img = image::RgbaImage::new(pm.width(), pm.height());
@@ -1440,6 +1533,7 @@ impl App {
                     image: None,
                     files: stored.clone(),
                     vector: None,
+                    html: None,
                 },
                 || image,
             );
@@ -1449,6 +1543,7 @@ impl App {
                 image,
                 files: stored.clone(),
                 vector: None,
+                html: None,
             });
         }
         for path in &stored {
@@ -1749,14 +1844,15 @@ impl App {
         // lines each ended make cells too, in their own characters (#4555:
         // Cyrillic cells came in as the metafile's question marks).
         let cells = pasted_cells(&content);
-        if content.files.is_empty() && !cells {
+        let math = pasted_math(&content);
+        if content.files.is_empty() && !cells && !math {
             if let Some(bytes) = content.vector.take() {
                 if self.paste_vector(&bytes) {
                     return;
                 }
             }
         }
-        if content.image.is_none() && content.files.is_empty() && !content.is_svg() {
+        if content.image.is_none() && content.files.is_empty() && !content.is_svg() && !math {
             content.image = take_image();
         }
         self.paste_from_unmarked(content);
@@ -1770,6 +1866,7 @@ impl App {
             image,
             files,
             vector,
+            html,
         } = content;
         self.paste_with(
             None,
@@ -1778,6 +1875,7 @@ impl App {
                 image: None,
                 files,
                 vector,
+                html,
             },
             || image,
         );
@@ -1814,6 +1912,15 @@ impl App {
             }
             return;
         }
+        // An equation an equation editor copied (MathML or the backslash
+        // syntax): a formula object, with the option on (#5573).
+        if pasted_math(&content) {
+            if let Some(src) = content.text.as_deref().and_then(crate::math_paste::formula_source) {
+                if self.paste_formula(src).is_some() {
+                    return;
+                }
+            }
+        }
         // A drawing a CAD program copied as DXF text (Cadcraft, #3544):
         // its objects, not a text of its codes.
         let dxf = content.text.as_deref().filter(|t| is_dxf_text(t));
@@ -1836,8 +1943,19 @@ impl App {
                 self.paste_as_svg(&t);
             }
         } else if let (true, Some(t)) = (cells, content.text.as_deref()) {
-            let rows = crate::table_clipboard::parse_tsv(t);
-            self.paste_rows_as_table(&rows);
+            // With the cells' look when the copy holds it (#5600).
+            let styled = content
+                .html
+                .as_deref()
+                .and_then(crate::html_table::parse)
+                .filter(|h| h.rows.len() == crate::table_clipboard::parse_tsv(t).len());
+            match styled {
+                Some(h) => self.paste_table(h.to_table()),
+                None => {
+                    let rows = crate::table_clipboard::parse_tsv(t);
+                    self.paste_rows_as_table(&rows);
+                }
+            }
         } else if let Some(img) = content.image {
             self.paste_as_bitmap(img);
         } else if let Some(t) = content.text {
@@ -2384,6 +2502,37 @@ mod tests {
         assert!(img.pixels().any(|p| p.0[3] == 255 && p.0[0] < 20), "the rectangle shows");
         app.canvas_rect = egui::Rect::NOTHING;
         assert!(app.visible_area_image().is_none());
+    }
+
+    /// #5411: with its option on and objects selected, Copy Visible Area
+    /// takes the selection's box only, at the window's zoom.
+    #[test]
+    fn the_visible_area_can_take_only_the_selection() {
+        use tracedraw_core::document::ShapeKind;
+        let mut app = App::headless();
+        app.canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let page = app.page_rect();
+        app.view.fit(page, app.canvas_rect);
+        let small = tracedraw_core::geometry::Rect::new(
+            page.x0,
+            page.y0,
+            page.x0 + page.width() / 4.0,
+            page.y0 + page.height() / 4.0,
+        );
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: small,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a layer");
+        app.select(vec![id]);
+        let whole = app.visible_area_image().expect("a picture").dimensions();
+        app.settings.copy_area_selection = true;
+        let part = app.visible_area_image().expect("a picture").dimensions();
+        assert!(part.0 < whole.0 / 2 && part.1 < whole.1 / 2, "{part:?} {whole:?}");
+        app.select(Vec::new());
+        assert_eq!(app.visible_area_image().expect("a picture").dimensions(), whole);
     }
 
     /// Copy Visible Area keeps the colour round the page (#4027): a dark
@@ -3991,5 +4140,39 @@ mod corel_tests {
             (b.width() - 30.0).abs() < 0.1 && (b.height() - 20.0).abs() < 0.1,
             "{b:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod dib_tests {
+    use super::*;
+
+    /// #5552: the bitmap put beside the vector formats on the Windows
+    /// clipboard reads as the picture: rows the right way up, colours in
+    /// place, the see-through parts white.
+    #[test]
+    fn the_copied_bitmap_reads_as_the_picture() {
+        let mut img = image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 0, 0]));
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(2, 1, image::Rgba([0, 0, 255, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 0, 128]));
+        let dib = dib_on_white(&img);
+        assert_eq!(dib.len(), 40 + 3 * 2 * 4);
+        // As a BMP file: the 14-byte file header, then the DIB.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&(14u32 + 40).to_le_bytes());
+        bmp.extend_from_slice(&dib);
+        let back = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+            .expect("a bitmap")
+            .to_rgb8();
+        assert_eq!(back.dimensions(), (3, 2));
+        assert_eq!(back.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(back.get_pixel(2, 1).0, [0, 0, 255]);
+        assert_eq!(back.get_pixel(2, 0).0, [255, 255, 255]);
+        let half = back.get_pixel(1, 0).0;
+        assert!(half.iter().all(|v| (126..=128).contains(v)), "{half:?}");
     }
 }

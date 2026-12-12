@@ -602,7 +602,7 @@ impl App {
             self.rect_corners_selected.clone(),
         );
         let mut sel = Vec::new();
-        for id in self.selection.clone() {
+        for id in self.node_targets() {
             let Some((path, _, t)) = self.curve_of(id) else {
                 continue;
             };
@@ -663,6 +663,7 @@ impl App {
             system: Default::default(),
             guides: Vec::new(),
             page_center: None,
+            from: None,
         });
         self.mark_system_clipboard(None);
         true

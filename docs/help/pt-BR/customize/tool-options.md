@@ -44,6 +44,7 @@ maioria desses valores também está na barra de propriedades de cada ferramenta
   deslizamento em vez de um salto; quanto mais rápido a roda gira, mais curto.
   Desligado, cada clique aplica o zoom na hora.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] quanto um clique aproxima ou afasta, de 1 a 100 por

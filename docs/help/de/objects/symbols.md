@@ -49,6 +49,13 @@ andere. Klicken Sie im Andockfenster neben [[clip.finish]] auf
 [[docker.cancel_symbol_edit]], um die Änderungen zu verwerfen und das Symbol
 zu lassen, wie es war.
 
+Um ein Symbol dort zu bearbeiten, wo es steht, schalten Sie oben im
+Andockfenster Symbole [[docker.symbols_in_place]] ein. Das Bearbeiten einer
+Instanz behält dann die Ansicht und den Rest der Zeichnung bei, zeichnet einen
+orangefarbenen Rahmen um die bearbeiteten Objekte, und jede andere Instanz des
+Symbols zeigt jede Änderung, während Sie sie vornehmen. Fertig und Abbrechen
+funktionieren wie oben.
+
 Ausgewählte Instanzen und Gruppen, die sie enthalten, werden entlang der
 Objekte umrandet, die sie zeigen, nicht mit einem Quadrat.
 

@@ -647,8 +647,13 @@ impl Body {
         }
         let run = a2.midpoint(b2) - a.midpoint(b);
         // Open subpaths show both sides.
-        if closed && sign * normal.dot(run) <= 0.0 {
-            return None;
+        if sign * normal.dot(run) <= 0.0 {
+            if closed {
+                return None;
+            }
+            // The other side of an open ribbon is what shows: lit as
+            // that side (#5156).
+            normal = -normal;
         }
         let lit =
             (0.55 + 0.45 * k * (normal.dot(light) + 1.0) / 2.0 + 0.45 * (1.0 - k)).clamp(0.2, 1.0);
@@ -886,6 +891,21 @@ impl Body {
                     })
                     .collect();
                 let dir = |i: usize| (pts[(i + 1) % n] - pts[i]).normalize();
+                // Which side of an open subpath's edge shows: where it turns
+                // over (a spiral's rim) the ribbon has an edge of its own,
+                // a silhouette, and the side before and after are surfaces
+                // of their own; one surface round a whole spiral crossed
+                // itself into rings of fill and drew no walls (#5156).
+                let facing = |i: usize| -> bool {
+                    let (a, b) = (pts[i], pts[(i + 1) % n]);
+                    let e = b - a;
+                    let mut normal = Vec2::new(e.y, -e.x);
+                    if !out_right {
+                        normal = -normal;
+                    }
+                    let run = self.copy_of(a).midpoint(self.copy_of(b)) - a.midpoint(b);
+                    sign * normal.dot(run) > 0.0
+                };
                 let starts = |i: usize| -> bool {
                     if shown[i].is_none() {
                         return false;
@@ -897,7 +917,11 @@ impl Body {
                     };
                     match prev {
                         None => true,
-                        Some(p) => shown[p].is_none() || dir(p).dot(dir(i)) < corner,
+                        Some(p) => {
+                            shown[p].is_none()
+                                || dir(p).dot(dir(i)) < corner
+                                || (!closed && facing(p) != facing(i))
+                        }
                     }
                 };
                 let runs: Vec<Vec<usize>> = match (0..edges).find(|&i| starts(i)) {
@@ -1108,6 +1132,53 @@ mod tests {
             bevel: 0.0,
             solid: Default::default(),
         }
+    }
+
+    /// #5156: an open spiral extrudes as a rolled ribbon: a surface for
+    /// each stretch between the rims where the ribbon turns over, each
+    /// with a silhouette line at its ends, none crossing itself. One
+    /// surface ran round the whole spiral, its fill crossed into rings
+    /// and no walls showed.
+    #[test]
+    fn an_open_spiral_extrudes_as_a_ribbon_with_walls() {
+        let mut path = BezPath::new();
+        let turns = 3.0;
+        let steps = 240;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64 * turns * std::f64::consts::TAU;
+            let r = 2.0 + 3.0 * t;
+            let p = Point::new(50.0 + r * t.cos(), 50.0 + r * t.sin());
+            if i == 0 {
+                path.move_to(p);
+            } else {
+                path.line_to(p);
+            }
+        }
+        let mut s = Shape::new(ShapeId(1), ShapeKind::Path { path, closed: false });
+        s.fill = Fill::Solid(Color::rgb8(0, 160, 60));
+        s.stroke = Some(crate::Stroke::hairline(Color::BLACK));
+        let f = body(ExtrudeKind::BackParallel).faces(&s);
+        // The far copy, then the sides: two a turn, give or take one at
+        // the ends.
+        let sides = &f.below[1..];
+        assert!(sides.len() >= 2 * turns as usize - 1, "{}", sides.len());
+        for side in sides {
+            let ShapeKind::Path { path, .. } = &side.kind else {
+                panic!("a path");
+            };
+            // A side's outline does not cross itself: its signed area is
+            // its whole area.
+            let signed = path.area().abs();
+            let whole = crate::shaping::filled_area(path, crate::shaping::FillRule::NonZero);
+            assert!((signed - whole).abs() < 0.05 * whole.max(1.0), "{signed} vs {whole}");
+            assert!(side.fill != Fill::None);
+        }
+        // As a wire frame, the silhouette lines join the front and back.
+        let mut wire = s.clone();
+        wire.fill = Fill::None;
+        let f = body(ExtrudeKind::BackParallel).faces(&wire);
+        assert!(f.below.len() >= 2 * turns as usize, "{}", f.below.len());
+        assert!(f.below.iter().all(|s| s.fill == Fill::None));
     }
 
     #[test]
@@ -1568,5 +1639,181 @@ mod tests {
                 && (b.x1 - 140.0).abs() < 1e-6,
             "{b:?}"
         );
+    }
+    /// Concave shapes (such as a star, square and circle welded together,
+    /// or a long slanted edge behind a protruding tooth) have side surfaces
+    /// that overlap on the page. For every extrusion type, where two filled
+    /// sides overlap, the farther one must be drawn before the nearer one
+    /// so back sides stay hidden behind nearer sides.
+    #[test]
+    fn overlapping_sides_draw_farther_before_nearer() {
+        let depth_at = |b: &Body, poly: &[Point], p: Point| -> Option<f64> {
+            let n = poly.len();
+            let d = b.depth.clamp(0.0, 0.99);
+            for i in 0..n {
+                let (ea, eb) = (poly[i], poly[(i + 1) % n]);
+                let e = eb - ea;
+                if b.kind.parallel() {
+                    let det = e.cross(b.vector);
+                    if det.abs() < 1e-9 {
+                        continue;
+                    }
+                    let r = p - ea;
+                    let u = r.cross(b.vector) / det;
+                    let t = e.cross(r) / det;
+                    if (-1e-6..=1.0 + 1e-6).contains(&u) && (0.01..0.99).contains(&t) {
+                        return Some(t);
+                    }
+                } else {
+                    let dv = p - b.vanishing;
+                    let lp = dv.hypot();
+                    if lp < 1e-9 || d <= 1e-9 {
+                        continue;
+                    }
+                    let dir = dv / lp;
+                    let p0 = ea - b.vanishing;
+                    let det = dir.cross(e);
+                    if det.abs() < 1e-9 {
+                        continue;
+                    }
+                    let s_seg = p0.cross(e) / det;
+                    let u = p0.cross(dir) / det;
+                    if (-1e-6..=1.0 + 1e-6).contains(&u) && s_seg > 1e-9 {
+                        let t = match b.kind {
+                            ExtrudeKind::SmallBack | ExtrudeKind::SmallFront => {
+                                (1.0 - lp / s_seg) / d
+                            }
+                            _ => (lp / s_seg - 1.0) / d,
+                        };
+                        if (0.01..0.99).contains(&t) {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Star + square + circle welded into one outline, as Shape Builder does.
+        let star = crate::geometry::polygon_path(Rect::new(0.0, 10.0, 40.0, 50.0), 5, 0.5);
+        let rect = Rect::new(25.0, 15.0, 60.0, 45.0).to_path(0.01);
+        let circle = crate::geometry::ellipse_path(Rect::new(45.0, 5.0, 85.0, 45.0));
+        let welded = crate::shaping::overlay(
+            &crate::shaping::overlay(&star, &rect, crate::shaping::Op::Weld),
+            &circle,
+            crate::shaping::Op::Weld,
+        );
+        let combo = crate::shaping::onto_sources(&welded, &[&star, &rect, &circle]);
+
+        // Long slanted edge behind a short protruding tooth: the mean depth
+        // key alone misorders this pair even with the right sign.
+        let mut tooth = BezPath::new();
+        for (i, (x, y)) in [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (16.0, 10.0),
+            (16.0, 18.0),
+            (10.0, 18.0),
+            (10.0, 22.0),
+            (35.0, 100.0),
+            (20.0, 100.0),
+            (0.0, 20.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 0 {
+                tooth.move_to((x, y));
+            } else {
+                tooth.line_to((x, y));
+            }
+        }
+        tooth.close_path();
+
+        for (label, path) in [("combo", combo), ("tooth", tooth)] {
+            let mut s = square(Fill::Solid(Color::rgb8(40, 120, 200)));
+            s.stroke = Some(crate::Stroke::hairline(Color::BLACK));
+            s.kind = ShapeKind::Path { path, closed: true };
+            for kind in ExtrudeKind::ALL {
+                let mut b = body(kind);
+                b.vector = Vec2::new(25.0, 15.0);
+                b.vanishing = Point::new(140.0, 95.0);
+                b.depth = 0.45;
+                let f = b.faces(&s);
+                let sides: &[Shape] = if kind.front() {
+                    let keep = f.above.len().saturating_sub(1);
+                    &f.above[..keep]
+                } else {
+                    f.below.get(1..).unwrap_or(&[])
+                };
+                let polys: Vec<(BezPath, Vec<Point>, Rect)> = sides
+                    .iter()
+                    .map(|side| {
+                        let p = side.page_path();
+                        let pts = polylines(&p)
+                            .into_iter()
+                            .next()
+                            .map(|(v, _)| v)
+                            .unwrap_or_default();
+                        let bb = kurbo::Shape::bounding_box(&p);
+                        (p, pts, bb)
+                    })
+                    .collect();
+                let mut overlaps = 0usize;
+                for i in 0..polys.len() {
+                    for j in (i + 1)..polys.len() {
+                        let inter = polys[i].2.intersect(polys[j].2);
+                        if inter.width() <= 1e-6 || inter.height() <= 1e-6 {
+                            continue;
+                        }
+                        let mut diffs = Vec::new();
+                        for gx in 1..10 {
+                            for gy in 1..10 {
+                                let p = Point::new(
+                                    inter.x0 + inter.width() * gx as f64 / 10.0,
+                                    inter.y0 + inter.height() * gy as f64 / 10.0,
+                                );
+                                if !kurbo::Shape::contains(&polys[i].0, p)
+                                    || !kurbo::Shape::contains(&polys[j].0, p)
+                                {
+                                    continue;
+                                }
+                                let (Some(ti), Some(tj)) = (
+                                    depth_at(&b, &polys[i].1, p),
+                                    depth_at(&b, &polys[j].1, p),
+                                ) else {
+                                    continue;
+                                };
+                                let zi = if kind.front() { ti } else { -ti };
+                                let zj = if kind.front() { tj } else { -tj };
+                                diffs.push(zi - zj);
+                            }
+                        }
+                        if !diffs.is_empty() {
+                            overlaps += 1;
+                            let worst = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            assert!(
+                                worst <= 1e-3,
+                                "{label} {kind:?}: side {i} drawn before {j} is nearer by {worst}"
+                            );
+                        }
+                    }
+                }
+                assert!(overlaps >= 1, "{label} {kind:?}: expected overlapping side surfaces");
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_wrapping_piece_does_not_wrap_around_the_outline() {
+        let circle = crate::geometry::ellipse_path(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let (_, sources) = polylines_from(&circle);
+        let source = &sources[0];
+        // Passing wrap = false with b <= a must yield nothing instead of
+        // sweeping all the way around the back of the closed outline.
+        assert!(source.piece(1.5, 1.5, false).is_empty());
+        assert!(source.piece(1.5, 1.4, false).is_empty());
+        assert!(!source.piece(1.5, 1.4, true).is_empty());
     }
 }

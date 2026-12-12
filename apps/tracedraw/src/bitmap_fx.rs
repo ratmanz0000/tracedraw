@@ -393,12 +393,22 @@ pub fn encode_indexed(img: &RgbaImage) -> Option<Vec<u8>> {
 /// Encode `img`, a picture in the Indexed (8-bit) mode, as an indexed
 /// PNG in any case (#3504, #3539). Its palette colours with the many
 /// see-through levels of soft edges made more than 256 entries, and the
-/// picture was stored as RGB: the see-through levels are then made clear
-/// or opaque (at half), as a palette picture keeps one clear entry, and
-/// when more than 255 colours are still left beside it they are taken
-/// to a palette of 255. `None` only when the picture cannot be encoded.
+/// picture was stored as RGB. A palette entry keeps a see-through level
+/// of its own, so with few colours their soft edges keep as many even
+/// levels as the 256 entries hold (a blurred object converted to an
+/// Indexed bitmap lost its blur, cut to a hard edge at half, #5036).
+/// With too many colours for that the levels are made clear or opaque
+/// (at half), and when more than 255 colours are still left beside the
+/// clear entry they are taken to a palette of 255. `None` only when the
+/// picture cannot be encoded.
 pub fn encode_indexed_fitted(img: &RgbaImage) -> Option<Vec<u8>> {
     if let Some(png) = encode_indexed(img) {
+        return Some(png);
+    }
+    if let Some(png) = soft_levels(img)
+        .or_else(|| soft_palette(img))
+        .and_then(|i| encode_indexed(&i))
+    {
         return Some(png);
     }
     let mut snapped = img.clone();
@@ -419,6 +429,70 @@ pub fn encode_indexed_fitted(img: &RgbaImage) -> Option<Vec<u8>> {
     };
     let fewer = crate::bitmap_modes::paletted(&snapped, &settings);
     encode_indexed(&fewer).or_else(|| encode(&fewer))
+}
+
+/// `img` with its see-through levels taken to as many even steps as
+/// fit its colours in 256 palette entries (64 at most, the clear entry
+/// beside them), or `None` with too many colours for 16 steps.
+fn soft_levels(img: &RgbaImage) -> Option<RgbaImage> {
+    let colors: std::collections::HashSet<[u8; 3]> = img
+        .pixels()
+        .filter(|p| p[3] > 0)
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let steps = (255 / colors.len().max(1)).min(64) as u32;
+    if steps < 16 {
+        return None;
+    }
+    let top = steps - 1;
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let q = (u32::from(p[3]) * top + 127) / 255;
+        *p = if q == 0 {
+            Rgba([0, 0, 0, 0])
+        } else {
+            Rgba([p[0], p[1], p[2], ((q * 255 + top / 2) / top) as u8])
+        };
+    }
+    Some(out)
+}
+
+/// `img` taken to 255 colours that each keep a see-through level of
+/// their own, picked from its colours and levels together, beside one
+/// clear entry: the soft edges of a picture with many colours keep their
+/// fade. `None` for a picture without soft edges.
+fn soft_palette(img: &RgbaImage) -> Option<RgbaImage> {
+    if !img.pixels().any(|p| p[3] > 0 && p[3] < 255) {
+        return None;
+    }
+    let raw: Vec<u8> = img.as_raw().clone();
+    let quant = color_quant::NeuQuant::new(10, 255, &raw);
+    let snap = |a: u8| match a {
+        0..=4 => 0,
+        251..=255 => 255,
+        a => a,
+    };
+    let palette: Vec<[u8; 4]> = quant
+        .color_map_rgba()
+        .chunks_exact(4)
+        .map(|c| {
+            let a = snap(c[3]);
+            if a == 0 {
+                [0, 0, 0, 0]
+            } else {
+                [c[0], c[1], c[2], a]
+            }
+        })
+        .collect();
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        *p = if p[3] == 0 {
+            Rgba([0, 0, 0, 0])
+        } else {
+            Rgba(palette[quant.index_of(&p.0)])
+        };
+    }
+    Some(out)
 }
 
 /// Encode `img` as a PNG marked Lab Color (see [`png_is_lab`]).

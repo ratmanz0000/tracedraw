@@ -171,6 +171,9 @@ impl App {
     /// Link the selection to the style at `index` of the list and give it
     /// the style's parts.
     pub fn apply_style(&mut self, index: usize) {
+        if self.apply_style_to_text_range(index) {
+            return;
+        }
         if self.selection.is_empty() {
             return;
         }
@@ -195,6 +198,88 @@ impl App {
         if let Err(e) = self.engine.run_batch("Apply Style", &cmds) {
             self.status = e.to_string();
         }
+    }
+
+    /// With Options > Text > "Styles apply to the characters and
+    /// paragraphs being edited" on (#5050), a style with text parts given
+    /// while a text is being edited works as a character and paragraph
+    /// style: its character part goes to the selected characters (with
+    /// none selected, to the characters typed next at the caret), its
+    /// paragraph part to the paragraphs the caret or the selection is
+    /// in, the rest of the text as it is. The text is not linked to the
+    /// style. With no text being edited, characters picked out with the
+    /// Shape tool take its character part (#5418). One undo step. False
+    /// (nothing done) otherwise.
+    pub fn apply_style_to_text_range(&mut self, index: usize) -> bool {
+        if !self.settings.styles_on_text_ranges {
+            return false;
+        }
+        let Some(style) = self.doc().object_styles.get(index).cloned() else {
+            return false;
+        };
+        let Some(text) = style.text.as_deref() else {
+            return false;
+        };
+        let (character, paragraph) = (style.parts.character, style.parts.paragraph);
+        if !character && !paragraph {
+            return false;
+        }
+        let Some(te) = self.text_edit.clone() else {
+            // Characters picked out with the Shape tool take the style's
+            // character part, the rest of the text as it is (#5418).
+            if character && self.chosen_chars_active() {
+                let text = text.clone();
+                self.set_char_attrs("Apply Style", move |sp| {
+                    text.apply_character(std::slice::from_mut(sp))
+                });
+                return true;
+            }
+            return false;
+        };
+        let Some(shape) = self.doc().find_shape(te.shape).cloned() else {
+            return false;
+        };
+        let ShapeKind::Text { spans, .. } = &shape.kind else {
+            return false;
+        };
+        let mut kind = shape.kind.clone();
+        let (a, b) = te.selection();
+        if character {
+            if a < b {
+                if let ShapeKind::Text { spans, .. } = &mut kind {
+                    tracedraw_core::spans_apply(spans, a, b, |sp| {
+                        text.apply_character(std::slice::from_mut(sp))
+                    });
+                }
+            } else {
+                // The caret alone: the characters typed next take it.
+                if let Some(mut typed) = self
+                    .text_span_at_caret()
+                    .or_else(|| spans.first().cloned())
+                {
+                    text.apply_character(std::slice::from_mut(&mut typed));
+                    if let Some(te) = self.text_edit.as_mut() {
+                        te.typing = Some((te.caret, typed));
+                    }
+                }
+            }
+        }
+        if paragraph {
+            let fmt = tracedraw_core::ParagraphFormat::of(text.align, &text.para);
+            tracedraw_core::paragraphs::edit_paragraph_formats(&mut kind, Some((a, b)), |f| {
+                *f = fmt.clone()
+            });
+        }
+        if kind != shape.kind {
+            let cmd = Command::SetShapeKind {
+                shape: te.shape,
+                kind,
+            };
+            if let Err(e) = self.engine.run_batch("Apply Style", &[cmd]) {
+                self.status = e.to_string();
+            }
+        }
+        true
     }
 
     /// The selected objects that are linked to a style.
@@ -222,6 +307,88 @@ impl App {
 mod tests {
     use super::*;
     use tracedraw_core::{geometry::Rect, Color, Fill};
+
+    /// #5050: with the option on, a style given while a text is being
+    /// edited works as a character style on the selected characters and
+    /// as a paragraph style on the paragraph they are in; the rest of the
+    /// text keeps its look, the text is not linked to the style, and one
+    /// undo takes it back. Off at first, and then the whole object takes it.
+    #[test]
+    fn a_style_goes_to_the_characters_and_paragraph_being_edited() {
+        use tracedraw_core::{geometry::Point, ObjectStyle, TextAlign, TextSpan};
+        let mut app = App::headless();
+        assert!(!app.settings.styles_on_text_ranges);
+        app.settings.autocorrect.enabled = false;
+        let text = |t: &str, font: &str, align| ShapeKind::Text {
+            spans: vec![TextSpan::new(t, font, 24.0)],
+            origin: Point::new(10.0, 100.0),
+            frame: None,
+            align,
+            para: Default::default(),
+            on_path: None,
+        };
+        // The style's model: bold Courier New, centred.
+        let model = app
+            .new_shape(text("x", "Courier New", TextAlign::Center))
+            .expect("model");
+        let mut model = app.doc().find_shape(model).unwrap().clone();
+        if let ShapeKind::Text { spans, .. } = &mut model.kind {
+            spans[0].bold = true;
+        }
+        let mut style = ObjectStyle::from_shape("Heading", &model);
+        style.id = 1;
+        style.parts.fill = false;
+        style.parts.outline = false;
+        app.run(Command::SetObjectStyles {
+            styles: vec![style],
+        });
+        let id = app
+            .new_shape(text("one two\nthree", "Latha", TextAlign::Left))
+            .expect("text");
+        app.settings.styles_on_text_ranges = true;
+        app.begin_text_edit(id);
+        app.text_set_caret_at(4, false);
+        app.text_set_caret_at(7, true);
+        app.apply_style(0);
+        let shape = app.doc().find_shape(id).unwrap().clone();
+        assert_eq!(shape.style, None, "not linked");
+        let ShapeKind::Text { spans, align, para, .. } = &shape.kind else {
+            panic!("a text");
+        };
+        let looks: Vec<(String, String, bool)> = spans
+            .iter()
+            .map(|s| (s.text.clone(), s.font_family.clone(), s.bold))
+            .collect();
+        assert!(looks.contains(&("two".into(), "Courier New".into(), true)), "{looks:?}");
+        assert!(looks.iter().any(|l| l.0.starts_with("one") && l.1 == "Latha" && !l.2));
+        assert!(looks.iter().any(|l| l.0.ends_with("three") && l.1 == "Latha"));
+        let first = tracedraw_core::paragraphs::paragraph_format(spans, *align, para, 0);
+        let second = tracedraw_core::paragraphs::paragraph_format(spans, *align, para, 1);
+        assert_eq!(first.align, TextAlign::Center);
+        assert_eq!(second.align, TextAlign::Left);
+        app.undo();
+        let ShapeKind::Text { spans, .. } = &app.doc().find_shape(id).unwrap().kind else {
+            panic!("a text");
+        };
+        assert!(spans.iter().all(|s| s.font_family == "Latha" && s.paragraph.is_none()));
+        // #5418: characters picked out with the Shape tool take it too.
+        app.finish_text();
+        app.select(vec![id]);
+        app.set_tool(crate::tools::Tool::Shape);
+        app.node_selection = vec![(id, 4), (id, 5), (id, 6)];
+        app.apply_style(0);
+        let shape = app.doc().find_shape(id).unwrap().clone();
+        assert_eq!(shape.style, None, "not linked");
+        let ShapeKind::Text { spans, .. } = &shape.kind else {
+            panic!("a text");
+        };
+        let looks: Vec<(String, String, bool)> = spans
+            .iter()
+            .map(|s| (s.text.clone(), s.font_family.clone(), s.bold))
+            .collect();
+        assert!(looks.contains(&("two".into(), "Courier New".into(), true)), "{looks:?}");
+        assert!(looks.iter().any(|l| l.0.starts_with("one") && l.1 == "Latha" && !l.2));
+    }
 
     #[test]
     fn a_style_kept_for_all_drawings_comes_with_new_ones() {

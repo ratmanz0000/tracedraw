@@ -77,12 +77,20 @@ pub enum DropAction {
     CopyWidth,
     CopyHeight,
     PlaceInside,
+    /// Copies of the contents of the clip frame dragged go inside the
+    /// object under the drop, which becomes a clip frame if it is not
+    /// one (discussion #5219).
+    CopyContents,
+    /// The object under the drop takes the rotation, scale, slant and
+    /// mirroring of the first selected object, about its own centre
+    /// (#5752).
+    CopyTransforms,
     FitTextToPath,
     Cancel,
 }
 
 impl DropAction {
-    pub const ALL: [DropAction; 12] = [
+    pub const ALL: [DropAction; 14] = [
         DropAction::Move,
         DropAction::Copy,
         DropAction::CopyFill,
@@ -93,6 +101,8 @@ impl DropAction {
         DropAction::CopyWidth,
         DropAction::CopyHeight,
         DropAction::PlaceInside,
+        DropAction::CopyContents,
+        DropAction::CopyTransforms,
         DropAction::FitTextToPath,
         DropAction::Cancel,
     ];
@@ -109,6 +119,8 @@ impl DropAction {
             DropAction::CopyWidth => "drop.copy_width_here",
             DropAction::CopyHeight => "drop.copy_height_here",
             DropAction::PlaceInside => "drop.place_inside",
+            DropAction::CopyContents => "drop.copy_contents_here",
+            DropAction::CopyTransforms => "drop.copy_transforms_here",
             DropAction::FitTextToPath => "menu.text.fit_text_to_path",
             DropAction::Cancel => "drop.cancel",
         }
@@ -141,6 +153,8 @@ impl DropAction {
                 | DropAction::CopyWidth
                 | DropAction::CopyHeight
                 | DropAction::PlaceInside
+                | DropAction::CopyContents
+                | DropAction::CopyTransforms
                 | DropAction::FitTextToPath
         )
     }
@@ -350,6 +364,16 @@ impl App {
                     self.select(vec![target]);
                 }
             }
+            DropAction::CopyContents => {
+                if let Some(target) = menu.target {
+                    self.copy_contents_onto(target);
+                }
+            }
+            DropAction::CopyTransforms => {
+                if let Some(target) = menu.target {
+                    self.copy_transforms_onto(target);
+                }
+            }
             DropAction::FitTextToPath => {
                 let (Some(at), Some((source, target))) =
                     (menu.fit_text_at, self.text_drop_pair(|| menu.target))
@@ -392,6 +416,124 @@ impl App {
                 }
             }
             DropAction::Cancel => {}
+        }
+    }
+
+    /// Whether the first selected object is a clip frame holding
+    /// something, so Copy Contents Here is offered (discussion #5219).
+    pub fn selection_has_contents(&self) -> bool {
+        self.selection.first().and_then(|id| self.doc().find_shape(*id)).is_some_and(|s| {
+            matches!(&s.kind, ShapeKind::ClipFrame { contents, .. } if !contents.is_empty())
+        })
+    }
+
+    /// Copy Contents Here (discussion #5219): copies of what the first
+    /// selected clip frame holds go inside `target`, keeping their place
+    /// against the frame (moved by the distance between the two frames'
+    /// centres), as one undo step. An object that is not a clip frame
+    /// becomes one; a clip frame that holds something keeps it and takes
+    /// the copies on top. The dragged frame stays as it was. False when
+    /// nothing was copied.
+    pub fn copy_contents_onto(&mut self, target: ShapeId) -> bool {
+        use tracedraw_core::geometry::Shape as _;
+        let Some(src) = self
+            .selection
+            .first()
+            .and_then(|id| self.doc().find_shape(*id))
+            .cloned()
+        else {
+            return false;
+        };
+        let ShapeKind::ClipFrame { frame, contents } = &src.kind else {
+            return false;
+        };
+        if contents.is_empty() || src.id == target || self.selection.contains(&target) {
+            return false;
+        }
+        let Some(t) = self.doc().find_shape(target).cloned() else {
+            return false;
+        };
+        if t.locked {
+            return false;
+        }
+        let Some(top) = self.doc().top_level_of(target) else {
+            return false;
+        };
+        let Ok((layer, _)) = self.doc().locate(top) else {
+            return false;
+        };
+        // Both frames where they show on the page.
+        let space = self.doc().parent_transform(src.id).unwrap_or(Affine::IDENTITY) * src.transform;
+        let from = (space * frame.page_path()).bounding_box();
+        let target_space = self.doc().parent_transform(target).unwrap_or(Affine::IDENTITY);
+        let to = match &t.kind {
+            ShapeKind::ClipFrame { frame, .. } => {
+                (target_space * t.transform * frame.page_path()).bounding_box()
+            }
+            _ => (target_space * t.page_path()).bounding_box(),
+        };
+        let d = to.center() - from.center();
+        let d = if d.x.is_finite() && d.y.is_finite() { d } else { Vec2::ZERO };
+        let mut cmds = Vec::new();
+        let mut ids = Vec::new();
+        for c in contents {
+            let id = self.engine.new_shape_id();
+            let mut shape = crate::app::reid_pub(c.clone(), id, &mut self.engine);
+            shape.transform_by(Affine::translate(d) * space);
+            ids.push(id);
+            cmds.push(Command::AddShape { layer, shape });
+        }
+        cmds.push(Command::PlaceInside {
+            contents: ids,
+            frame: target,
+        });
+        match self.engine.run_batch("Copy Contents", &cmds) {
+            Ok(_) => true,
+            Err(e) => {
+                self.status = e.to_string();
+                false
+            }
+        }
+    }
+
+    /// Copy All Transformations Here (#5752): object `target` takes the
+    /// rotation, scale, slant and mirroring of the first selected object
+    /// (the linear part of its transform), staying centred where it is,
+    /// one undo step. False when nothing changed.
+    pub fn copy_transforms_onto(&mut self, target: ShapeId) -> bool {
+        if self.selection.contains(&target) {
+            return false;
+        }
+        let Some(src) = self.selection.first().and_then(|id| self.doc().find_shape(*id)).cloned()
+        else {
+            return false;
+        };
+        let Some(t) = self.doc().find_shape(target).cloned() else {
+            return false;
+        };
+        if t.locked {
+            return false;
+        }
+        let linear = |a: Affine| a.with_translation(Vec2::ZERO);
+        let (from, to) = (linear(t.transform), linear(src.transform));
+        if from.determinant().abs() < 1e-12 {
+            return false;
+        }
+        let c = self.own_visual_bounds(&t).center().to_vec2();
+        let change = Affine::translate(c) * to * from.inverse() * Affine::translate(-c);
+        if change == Affine::IDENTITY {
+            return false;
+        }
+        let cmds = [Command::TransformShapes {
+            shapes: vec![target],
+            transform: change,
+        }];
+        match self.engine.run_batch("Copy Transformations", &cmds) {
+            Ok(_) => true,
+            Err(error) => {
+                self.status = error.to_string();
+                false
+            }
         }
     }
 
@@ -552,6 +694,7 @@ pub fn drop_menu_ui(app: &mut App, ui: &mut Ui) {
         egui::Popup::open_id(&ctx, id);
     }
     let mut chosen: Option<DropAction> = None;
+    let has_contents = app.selection_has_contents();
     let shown = egui::Popup::new(
         id,
         ctx.clone(),
@@ -579,6 +722,9 @@ pub fn drop_menu_ui(app: &mut App, ui: &mut Ui) {
                     continue;
                 };
                 if action == DropAction::FitTextToPath && menu.fit_text_at.is_none() {
+                    continue;
+                }
+                if action == DropAction::CopyContents && !has_contents {
                     continue;
                 }
                 if matches!(action, DropAction::CopyFill | DropAction::Cancel) {
@@ -637,6 +783,73 @@ mod tests {
         // Offered in the drop menu with an object under the pointer.
         assert!(DropAction::CopySize.needs_target());
         assert_eq!(DropAction::CopyWidth.key(), "drop.copy_width_here");
+    }
+
+    /// #5752: Copy All Transformations Here turns and scales the object
+    /// under the drop as the dragged one is, about its own centre.
+    #[test]
+    fn copy_all_transformations_here() {
+        let mut app = App::headless();
+        let (a, b) = two_boxes(&mut app);
+        app.select(vec![a]);
+        app.transform_selection(Affine::rotate(0.5) * Affine::scale_non_uniform(2.0, 1.5));
+        let before = app.own_visual_bounds(&app.doc().find_shape(b).unwrap().clone()).center();
+        assert!(app.copy_transforms_onto(b));
+        let (sa, sb) = (
+            app.doc().find_shape(a).unwrap().transform,
+            app.doc().find_shape(b).unwrap().transform,
+        );
+        let (ca, cb) = (sa.as_coeffs(), sb.as_coeffs());
+        for k in 0..4 {
+            assert!((ca[k] - cb[k]).abs() < 1e-9, "{ca:?} {cb:?}");
+        }
+        let after = app.own_visual_bounds(&app.doc().find_shape(b).unwrap().clone()).center();
+        assert!((after - before).hypot() < 1e-6);
+    }
+
+    /// Discussion #5219: Copy Contents Here puts copies of a clip
+    /// frame's contents inside the object under the drop, in the same
+    /// place against it, as one undo step; the dragged frame keeps them.
+    #[test]
+    fn copy_contents_here_fills_the_other_frame() {
+        let mut app = App::headless();
+        let (a, b) = two_boxes(&mut app);
+        let dot = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(2.0, 2.0, 6.0, 6.0),
+                arc: None,
+            })
+            .expect("dot");
+        app.place_inside(vec![dot], a);
+        app.select(vec![a]);
+        assert!(app.selection_has_contents());
+        let menu = DropMenu {
+            screen: egui::Pos2::ZERO,
+            offset: Vec2::new(55.0, 5.0),
+            target: Some(b),
+            fit_text_at: None,
+        };
+        app.drop_action(menu, DropAction::CopyContents);
+        let frame = app.doc().find_shape(b).cloned().expect("frame");
+        let ShapeKind::ClipFrame { contents, .. } = &frame.kind else {
+            panic!("not a clip frame: {:?}", frame.kind);
+        };
+        assert_eq!(contents.len(), 1);
+        // a is 0..10, b is 50..70 x 0..20: the dot moves by the centres'
+        // distance (55, 5) and keeps its size.
+        let b_box = tracedraw_core::geometry::Shape::bounding_box(&(frame.transform * contents[0].page_path()));
+        assert!((b_box.center().x - 59.0).abs() < 1e-6, "{b_box:?}");
+        assert!((b_box.center().y - 9.0).abs() < 1e-6, "{b_box:?}");
+        assert!((b_box.width() - 4.0).abs() < 1e-6);
+        // The dragged frame still holds its own.
+        let src = app.doc().find_shape(a).cloned().expect("a");
+        assert!(matches!(&src.kind, ShapeKind::ClipFrame { contents, .. } if contents.len() == 1));
+        // One undo takes the copies away and leaves b a rectangle again.
+        app.undo();
+        assert!(matches!(
+            app.doc().find_shape(b).map(|s| &s.kind),
+            Some(ShapeKind::Rect { .. })
+        ));
     }
 
     fn two_boxes(app: &mut App) -> (ShapeId, ShapeId) {

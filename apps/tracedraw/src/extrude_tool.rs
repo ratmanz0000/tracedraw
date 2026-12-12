@@ -439,9 +439,9 @@ impl App {
     pub fn add_extrusion(&mut self) {
         let mut cmds = Vec::new();
         for s in self.selected_shapes() {
-            if s.effects.iter().any(is_extrude)
-                || matches!(s.kind, ShapeKind::Bitmap { .. } | ShapeKind::Group { .. })
-            {
+            // A group is extruded object by object, toward one vanishing
+            // point (#5206).
+            if s.effects.iter().any(is_extrude) || matches!(s.kind, ShapeKind::Bitmap { .. }) {
                 continue;
             }
             let Some((local, parent)) = self.extrude_frames(s.id) else {
@@ -645,7 +645,7 @@ impl App {
         if self
             .doc()
             .find_shape(id)
-            .is_none_or(|s| matches!(s.kind, ShapeKind::Bitmap { .. } | ShapeKind::Group { .. }))
+            .is_none_or(|s| matches!(s.kind, ShapeKind::Bitmap { .. }))
         {
             return false;
         }
@@ -955,6 +955,47 @@ mod tests {
         let ev = tracedraw_core::live::evaluate(&s);
         assert_eq!(ev.below.iter().filter(|s| s.fill != Fill::None).count(), 3);
         assert_eq!(ev.below.len(), 3);
+    }
+
+    /// #5206: a group is extruded too: a drag on it puts one extrusion on
+    /// the group, and each object in it gets its own body toward the same
+    /// vanishing point, in its own colour, behind the whole group.
+    #[test]
+    fn a_group_is_extruded_object_by_object() {
+        let mut app = App::headless();
+        app.tool = Tool::Extrude;
+        let a = square(&mut app);
+        let b = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(30.0, 0.0, 50.0, 20.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.run(Command::SetFill {
+            shapes: vec![b],
+            fill: Fill::Solid(Color::rgb8(40, 40, 220)),
+        });
+        app.select(vec![a, b]);
+        app.group_selection();
+        let g = app.selection[0];
+        assert!(matches!(
+            app.doc().find_shape(g).map(|s| &s.kind),
+            Some(ShapeKind::Group { .. })
+        ));
+        assert!(app.begin_extrude(Point::new(10.0, 10.0)));
+        app.drag_extrude(Point::new(80.0, 70.0));
+        app.extrude_drag = None;
+        assert!(extrusion(&app, g).is_some());
+        let s = app.doc().find_shape(g).cloned().expect("group");
+        let ev = tracedraw_core::live::evaluate(&s);
+        let red = Fill::Solid(Color::rgb8(220, 40, 40));
+        assert!(ev.below.len() >= 4, "two bodies: {}", ev.below.len());
+        assert!(ev.below.iter().any(|f| f.fill != red && f.fill != Fill::None));
+        // Apply on a selected group with none, and Clear, work too.
+        app.clear_extrusion();
+        assert!(extrusion(&app, g).is_none());
+        app.add_extrusion();
+        assert!(extrusion(&app, g).is_some());
     }
 
     /// #1280: the depth slider sits where the far face is, on the line

@@ -304,10 +304,14 @@ impl App {
     /// Paste `rows` (cells copied in a spreadsheet app) onto the page as a
     /// new table at the page's centre, selected (#4146).
     pub fn paste_rows_as_table(&mut self, rows: &[Vec<String>]) {
+        self.paste_table(crate::spreadsheet_import::table_of(rows, Point::ZERO, 10.0));
+    }
+
+    /// `t` pasted as a table centred on the page, selected.
+    pub fn paste_table(&mut self, mut t: tracedraw_core::document::Table) {
         let Some(layer) = self.active_layer() else {
             return;
         };
-        let mut t = crate::spreadsheet_import::table_of(rows, Point::ZERO, 10.0);
         let c = self.page_rect().center();
         let (w, h) = (t.rect.width(), t.rect.height());
         let dx = c.x - w / 2.0 - t.rect.x0;
@@ -377,6 +381,46 @@ mod tests {
         assert!(html.contains("<td style=\"font-family:'Arial';font-size:10pt;font-weight:bold;background-color:#ff0000;text-align:left;\">Item &lt;1&gt;</td>"), "{html}");
         assert_eq!(html.matches("<tr>").count(), 2);
         assert_eq!(html.matches("<td").count(), 4);
+    }
+
+    /// #5600: cells copied with their HTML paste with their look; a copy
+    /// whose HTML does not match its cells pastes the plain cells.
+    #[test]
+    fn spreadsheet_cells_paste_with_their_look() {
+        let html = "<style>.h{background:#ffff00;font-weight:bold}</style>\
+            <table><tr><td class=h>Item</td><td class=h>Qty</td></tr>\
+            <tr><td>Pen</td><td style='color:#c00000'>3</td></tr></table>";
+        let mut app = App::headless();
+        app.paste_from(crate::clipboard::ClipboardContent {
+            text: Some("Item\tQty\r\nPen\t3\r\n".into()),
+            image: Some(image::RgbaImage::new(40, 20)),
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let id = app.lone_selected_table().expect("a table");
+        let ShapeKind::Table(t) = &app.doc().find_shape(id).expect("shape").kind else {
+            panic!("a table")
+        };
+        let head = t.cells.iter().find(|c| (c.row, c.col) == (0, 1)).expect("cell");
+        assert_eq!(head.fill, Some(Fill::Solid(tracedraw_core::Color::rgb8(255, 255, 0))));
+        assert!(head.text[0].bold);
+        let three = t.cells.iter().find(|c| (c.row, c.col) == (1, 1)).expect("cell");
+        assert_eq!(three.text[0].fill, Some(Fill::Solid(tracedraw_core::Color::rgb8(0xc0, 0, 0))));
+        // One undo step takes it away.
+        app.undo();
+        assert!(app.doc().find_shape(id).is_none());
+        // HTML of other cells: the plain cells.
+        let mut app = App::headless();
+        app.paste_from(crate::clipboard::ClipboardContent {
+            text: Some("a\tb\nc\td\ne\tf\n".into()),
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let id = app.lone_selected_table().expect("a table");
+        let ShapeKind::Table(t) = &app.doc().find_shape(id).expect("shape").kind else {
+            panic!("a table")
+        };
+        assert_eq!(t.rows(), 3);
     }
 
     /// #4336: cells copied in a spreadsheet come with a picture of them

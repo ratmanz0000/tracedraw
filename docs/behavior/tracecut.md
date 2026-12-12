@@ -97,7 +97,7 @@ damaged file gives no presets and is logged.
 
 ## Cut tools
 
-The Cut group lists, in this order: Plotter Output, CNC Toolpath,
+The Cut group lists, in this order: Plotter Output, Cut Queue, CNC Toolpath,
 Laser Output, Weeding, Bridges, Cut Order, CutContour, Registration Marks, Find
 Duplicates and Find Crossings. A new window opens on Plotter Output.
 
@@ -127,6 +127,14 @@ job's box (bottom left at first) into the job.
 - **Mirror** left to right, **Turn 90°** counter-clockwise.
 - **Weeding frame** with its margin (5 mm): a rectangle round the job,
   cut last.
+- **Stop past the job** (off) with **Space past the job** (10 mm): the
+  end string's move back to the start (`PU0,0;`) gives way to a move to
+  `0, height of the job + space` on the second axis, the one the media
+  feeds along, so the knife is left past the job and the next job or
+  copy starts on fresh media on cutters that start where the knife
+  stands. An end string without that move gets the move first; the rest
+  of the string is sent as typed
+  (`the_knife_stops_past_the_job_when_asked`, #5577).
 - **Plan the cut order** (on): nearest outline next from the job's
   bottom-left corner, with **Inner outlines first**; off, the stacking
   order. The drawing does not change (Cut Order changes it).
@@ -147,6 +155,37 @@ job's box (bottom left at first) into the job.
 Apply shows the outlines and the moves with the knife up (blue), and
 the status line gives the outlines, the length cut and travelled and the
 job's size. OK saves or sends; the drawing does not change.
+
+### Cut Queue
+
+Cut Queue (#5236) lines jobs up for the cutter and sends them one at a
+time or all together. Add selection makes a job of the selected objects,
+planned with the machine, knife offset, passes and destination of
+Plotter Output (its current preset when the queue's own settings were
+never changed). Each job keeps its own name, material and copies (1 to
+100, the plot repeated); the arrows move a job up or down and × takes it
+out. With Send one job at a time on, Send next sends the first job not
+yet sent, so the next material can be loaded first; off, Send all sends
+every job not yet sent, in order. Sent jobs are ticked and Clear sent
+takes them out. The report gives the jobs, how many are left to cut, the
+length and the next job with its material.
+
+The queue's settings shape every job's plot:
+
+- Smooth curves: curves are cut in steps four times finer than
+  `FLATTEN_TOLERANCE`, so arcs come out round instead of in facets.
+- Corner limit (degrees): where the path turns more than this, the knife
+  goes round the corner on an arc (the knife-offset compensation), so the
+  tip turns without dragging the material.
+- Corner speed (cm/s): above 0 and below the machine's speed, the arcs
+  round sharp corners are cut at this speed (`VS`) and the speed goes
+  back up after each of them, so corners stay clean at full speed on the
+  straight runs.
+
+Tests: `tracecut_queue::tests::jobs_wait_in_the_queue_and_go_in_order`,
+`tracecut_queue::tests::the_queue_settings_shape_the_profile`,
+`cut::hpgl::tests::corners_are_cut_slower_when_asked`,
+`cut::hpgl::tests::smooth_curves_cut_curves_in_finer_steps`.
 
 ### CNC Toolpath
 

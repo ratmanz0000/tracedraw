@@ -512,7 +512,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PdfPagesState, close: &mut 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ui::dialogs::Dialog;
     use egui::{vec2, Pos2, Rect};
@@ -538,7 +538,7 @@ mod tests {
 
     /// A PDF of three pages of different sizes, each with as many
     /// rectangles as its number.
-    fn three_page_pdf(dir: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn three_page_pdf(dir: &std::path::Path) -> std::path::PathBuf {
         let src = three_page_document();
         let path = dir.join("three.pdf");
         std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(&src)).expect("written");

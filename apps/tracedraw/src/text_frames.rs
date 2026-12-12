@@ -29,6 +29,92 @@ pub const LIVE_REFLOW_OVER: u32 = 3;
 /// milliseconds of shaping.
 pub const LIVE_SHAPE_BYTES: usize = 4000;
 
+/// The frame of a paragraph text made as tall as its lines (#5339):
+/// laid out in a frame of the same width and room to spare, the bottom
+/// of its last line gives the height, one line at least; the top edge
+/// stays where it was (the origin is the frame's bottom left). None
+/// when the height would not change, or for vertical text.
+pub fn grown_frame(
+    spans: &[TextSpan],
+    origin: Point,
+    frame: Size,
+    align: tracedraw_core::TextAlign,
+    para: &tracedraw_core::ParagraphStyle,
+) -> Option<(Point, Size)> {
+    if !(frame.width > 0.0 && frame.height.is_finite()) || para.vertical {
+        return None;
+    }
+    let tall = Size::new(frame.width, frame.height.max(1.0) * 4.0 + 10_000.0);
+    // Laid from the top, wherever the text sits in its frame.
+    let para = tracedraw_core::ParagraphStyle {
+        vertical_align: tracedraw_core::document::VerticalAlign::Top,
+        ..para.clone()
+    };
+    let req = TextRequest {
+        spans,
+        frame: Some(tall),
+        align,
+        para: &para,
+        on_path: None,
+    };
+    let layout = tracedraw_text::fonts().layout(&req);
+    if layout.vertical {
+        return None;
+    }
+    let size_mm = spans.first().map_or(12.0, |s| s.size_pt) * 25.4 / 72.0;
+    let need = layout
+        .lines
+        .iter()
+        .map(|l| l.descent - l.baseline)
+        .fold(0.0f64, f64::max)
+        .max(size_mm * 1.2);
+    if !need.is_finite() || (need - frame.height).abs() < 1e-3 {
+        return None;
+    }
+    let top = origin.y + frame.height;
+    Some((Point::new(origin.x, top - need), Size::new(frame.width, need)))
+}
+
+impl App {
+    /// Fit the frame of the paragraph text `id` to its text (#5477): as
+    /// tall as its lines, its top edge and width kept, in one undo step.
+    /// False when `id` is no paragraph text, is a linked frame, or its
+    /// frame fits already.
+    pub fn fit_frame_to_text(&mut self, id: ShapeId) -> bool {
+        if self.is_linked_frame(id) {
+            return false;
+        }
+        let Some(s) = self.doc().find_shape(id).cloned() else {
+            return false;
+        };
+        let ShapeKind::Text {
+            spans,
+            origin,
+            frame: Some(frame),
+            align,
+            para,
+            on_path,
+        } = s.kind
+        else {
+            return false;
+        };
+        let Some((origin, frame)) = grown_frame(&spans, origin, frame, align, &para) else {
+            return false;
+        };
+        let kind = ShapeKind::Text {
+            spans,
+            origin,
+            frame: Some(frame),
+            align,
+            para,
+            on_path,
+        };
+        let before = self.engine.revision();
+        self.run(Command::SetShapeKind { shape: id, kind });
+        self.engine.revision() != before
+    }
+}
+
 /// A paragraph text flowed in the frame a drag would give it.
 #[derive(Debug, Clone)]
 pub struct LiveFrame {
@@ -367,6 +453,19 @@ impl App {
             .is_some_and(|(_, s)| resized_kind(s, t).is_some())
     }
 
+    /// Text `id`, fitted to a path, as the scale `t` leaves it when
+    /// [`App::resizes_fitted_text`]: its letters scaled on the path it
+    /// stays on, for the drag outline to show what the release makes
+    /// (#5929: the outline showed the text and its path scaled, away from
+    /// the curve the text stays on).
+    pub fn fitted_text_after(&self, id: ShapeId, t: Affine) -> Option<Shape> {
+        let (_, s) = self.doc().shape(id).ok()?;
+        let kind = resized_fitted_text(s, t)?;
+        let mut out = s.clone();
+        out.kind = kind;
+        Some(out)
+    }
+
     /// `t` (page space) scales the letters of text `id`, fitted to a path,
     /// instead of the text and its path (#2962): `t` an axis-aligned
     /// scale by positive amounts, and no other kind of object among
@@ -654,6 +753,14 @@ impl App {
     /// (resized for a scale, else moved, turned or slanted with the
     /// selection).
     pub fn shown_text_frames(&self, preview: Option<Affine>) -> Vec<ShownFrame> {
+        self.shown_text_frames_in(preview, None)
+    }
+
+    /// [`App::shown_text_frames`] reaching `seen` (page space) when given:
+    /// a frame wholly outside it is left out before its overflow is
+    /// worked out, so a page of many frames zoomed into a few pans
+    /// without laying out the rest (#5466).
+    pub fn shown_text_frames_in(&self, preview: Option<Affine>, seen: Option<Rect>) -> Vec<ShownFrame> {
         let editing = self.text_edit.as_ref().map(|te| te.shape);
         if !self.settings.show_text_frames && editing.is_none() && self.selection.is_empty() {
             return Vec::new();
@@ -684,6 +791,15 @@ impl App {
                 live = self.live_frame(s.id, t);
             } else if let Some(t) = preview.filter(|_| selected) {
                 c = c.map(|p| t * p);
+            }
+            if let Some(seen) = seen {
+                let mut b = Rect::from_points(c[0], c[0]);
+                for p in &c[1..] {
+                    b = b.union_pt(*p);
+                }
+                if !b.overlaps(seen) {
+                    return;
+                }
             }
             let receives = self.prev_frame(s.id).is_some();
             let empty = matches!(&s.kind, ShapeKind::Text { spans, .. }
@@ -718,6 +834,75 @@ mod tests {
         app.finish_text();
         app.select(vec![id]);
         id
+    }
+
+    /// Options > Text > Frames grow with their text (#5339): typing into
+    /// a frame takes it to the height of its lines, its top edge and
+    /// width kept; off, the frame keeps its size.
+    #[test]
+    fn a_frame_grows_and_shrinks_with_its_text_when_asked() {
+        for on in [false, true] {
+            let mut app = App::headless();
+            tracedraw_text::install();
+            app.settings.text_frames_grow = on;
+            app.start_text(Point::new(20.0, 20.0), Some(Size::new(30.0, 8.0)));
+            for c in "Some words to flow in the frame on many lines".chars() {
+                app.text_insert(&c.to_string());
+            }
+            let id = app.selection[0];
+            let (top_left, size) = frame_of(&app, id);
+            let corners = app.doc().find_shape(id).and_then(|s| s.text_frame_corners());
+            let top = corners.map(|c| c[3].y.max(c[0].y)).expect("corners");
+            if on {
+                assert!(size.height > 8.0 + 1.0, "grown: {size:?}");
+                assert!((size.width - 30.0).abs() < 1e-9);
+                assert!(!app.text_overflows(app.doc().find_shape(id).expect("text")));
+                // Deleting the words shrinks it back, the top staying.
+                for _ in 0..40 {
+                    app.text_delete_backward();
+                }
+                let (_, small) = frame_of(&app, id);
+                assert!(small.height < size.height, "{small:?} {size:?}");
+                let c2 = app.doc().find_shape(id).and_then(|s| s.text_frame_corners());
+                let top2 = c2.map(|c| c[3].y.max(c[0].y)).expect("corners");
+                assert!((top2 - top).abs() < 1e-6, "top kept: {top} {top2}");
+            } else {
+                assert!((size.height - 8.0).abs() < 1e-9, "kept: {size:?}");
+            }
+            let _ = top_left;
+        }
+    }
+
+    /// #5477: fitting a frame to its text makes a tall frame as short as
+    /// its lines, top and width kept, in one undo step; a second fit does
+    /// nothing.
+    #[test]
+    fn a_frame_fits_its_text_in_one_step() {
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.start_text(Point::new(20.0, 20.0), Some(Size::new(60.0, 120.0)));
+        for c in "A few words".chars() {
+            app.text_insert(&c.to_string());
+        }
+        let id = app.selection[0];
+        app.finish_text();
+        let (_, before) = frame_of(&app, id);
+        let top = |app: &App| {
+            app.doc()
+                .find_shape(id)
+                .and_then(|s| s.text_frame_corners())
+                .map(|c| c[3].y.max(c[0].y))
+                .expect("corners")
+        };
+        let t0 = top(&app);
+        let undo = app.engine.history_labels().0.len();
+        assert!(app.fit_frame_to_text(id));
+        let (_, after) = frame_of(&app, id);
+        assert!(after.height < before.height / 4.0, "{after:?}");
+        assert!((after.width - before.width).abs() < 1e-9);
+        assert!((top(&app) - t0).abs() < 1e-6);
+        assert_eq!(app.engine.history_labels().0.len(), undo + 1);
+        assert!(!app.fit_frame_to_text(id), "fits already");
     }
 
     #[test]
@@ -921,6 +1106,7 @@ mod tests {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: None,
+            frame: None,
         };
         assert!(glyph_scale_drag(&drag));
         let t = app.preview_transform_of(&drag).expect("a scale");
@@ -1012,6 +1198,62 @@ mod tests {
         app.live_reflow.borrow_mut().budget = 1.0;
         app.transform_selection(narrow(0.9));
         assert!(app.live_frame(id, narrow(0.5)).is_some());
+    }
+
+    /// #5828: a frame dragged while its text cannot flow live (too long
+    /// to lay out at each step) shows the frame following alone, not the
+    /// letters squashed or stretched with it, which the release does not
+    /// make.
+    #[test]
+    fn a_frame_dragged_without_live_reflow_shows_the_frame_not_squashed_letters() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        app.live_reflow.borrow_mut().budget = -1.0;
+        let s = app.doc().find_shape(id).cloned().expect("text");
+        let b = s.text_frame_corners().expect("frame");
+        // The bottom edge dragged up to half the height.
+        let top = b[2].y;
+        let t = Affine::translate((0.0, top))
+            * Affine::scale_non_uniform(1.0, 0.5)
+            * Affine::translate((0.0, -top));
+        assert!(app.live_frame(id, t).is_none());
+        let paths = crate::canvas::transform_outline_paths(&app, &s, t);
+        assert_eq!(paths.len(), 1);
+        let r = tracedraw_core::geometry::Shape::bounding_box(&paths[0]);
+        let want = Rect::from_points(t * b[0], t * b[2]);
+        assert!(
+            (r.x0 - want.x0).abs() < 1e-6
+                && (r.y0 - want.y0).abs() < 1e-6
+                && (r.x1 - want.x1).abs() < 1e-6
+                && (r.y1 - want.y1).abs() < 1e-6,
+            "{r:?} {want:?}"
+        );
+        assert_eq!(paths[0].elements().len(), 5, "the frame's four sides");
+    }
+
+    /// #5828: a short text imported from a file comes in a frame as tall
+    /// as its lines, at the top of the page's text area, not one filling
+    /// the page.
+    #[test]
+    fn a_short_imported_text_comes_in_a_frame_as_tall_as_its_lines() {
+        tracedraw_text::install();
+        let dir = std::env::temp_dir().join(format!("td5828-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("short.txt");
+        std::fs::write(&path, "A few words.\nAnd a second line.").expect("file");
+        let mut app = App::headless();
+        app.import_text_file(&path);
+        let id = app.selection[0];
+        let s = app.doc().find_shape(id).cloned().expect("text");
+        let Some(c) = s.text_frame_corners() else {
+            panic!("a paragraph text");
+        };
+        let page = app.page_rect();
+        let height = c[2].y - c[0].y;
+        assert!(height > 5.0 && height < 30.0, "{height} mm tall");
+        assert!((c[2].y - (page.y1 - 20.0)).abs() < 1e-6, "top at the margin");
+        assert!((c[1].x - c[0].x - (page.width() - 40.0)).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A frame of a linked chain flowed live takes the text of the frames
@@ -1126,6 +1368,23 @@ mod tests {
         app.select(Vec::new());
         assert!(app.shown_text_frames(None).is_empty());
         assert!(app.doc().shape(id).is_ok());
+    }
+
+    /// #5466: only the frames reaching the window are worked out and
+    /// drawn; one wholly outside it is left out, one crossing its edge
+    /// stays.
+    #[test]
+    fn frames_outside_the_window_are_left_out() {
+        let mut app = App::headless();
+        paragraph(&mut app);
+        app.finish_text();
+        app.select(Vec::new());
+        assert_eq!(app.shown_text_frames(None).len(), 1);
+        // The frame is 20..80 x 20..50 mm.
+        let away = Rect::new(200.0, 200.0, 300.0, 300.0);
+        assert!(app.shown_text_frames_in(None, Some(away)).is_empty());
+        let crossing = Rect::new(70.0, 0.0, 150.0, 30.0);
+        assert_eq!(app.shown_text_frames_in(None, Some(crossing)).len(), 1);
     }
 
     /// #4941: past 4,000 frames the overflow answers are all kept, so a

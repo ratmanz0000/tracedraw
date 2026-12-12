@@ -9,7 +9,7 @@
 //! start object's, or the blend whose end object is selected.
 
 use crate::app::App;
-use tracedraw_core::{document::Shape, live::Effect, Command, ShapeId, ShapeKind};
+use tracedraw_core::{document::Shape, geometry::Point, live::Effect, Command, ShapeId, ShapeKind};
 
 /// The end object as the blend keeps it: in page space, its own effects
 /// left out (a blend of a blend does not draw twice), but for envelopes
@@ -43,6 +43,41 @@ fn blend_start_in(s: &Shape) -> Option<ShapeId> {
             blend_start_in(c)
         }
     })
+}
+
+/// A group made of one blend's start and end objects and, for a blend
+/// along a path, the curve giving the path, as assigning a path makes it
+/// (#5039): the start object, the end object and the curve.
+pub(crate) fn blend_group_parts(s: &Shape) -> Option<(ShapeId, ShapeId, Option<ShapeId>)> {
+    let ShapeKind::Group { children } = &s.kind else {
+        return None;
+    };
+    if !(2..=3).contains(&children.len()) {
+        return None;
+    }
+    let (start, end) = children.iter().find_map(|c| {
+        c.effects.iter().find_map(|e| match e {
+            Effect::Blend {
+                end_id: Some(end), ..
+            } if *end != c.id && children.iter().any(|o| o.id == *end) => Some((c.id, *end)),
+            _ => None,
+        })
+    })?;
+    let rest: Vec<&Shape> = children
+        .iter()
+        .filter(|c| c.id != start && c.id != end)
+        .collect();
+    match rest[..] {
+        [] => Some((start, end, None)),
+        [c] if !matches!(
+            c.kind,
+            ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. }
+        ) && !c.effects.iter().any(is_blend) =>
+        {
+            Some((start, end, Some(c.id)))
+        }
+        _ => None,
+    }
 }
 
 /// `effects` with the blend replaced in place by `b` (removed with
@@ -213,18 +248,57 @@ impl App {
         true
     }
 
-    /// The blends of the selection: those of selected start objects and
-    /// those whose end object is selected (start object, blend), each
-    /// once.
+    /// A double click with the Pick tool on a blend's steps, or on a
+    /// group of a blend and its path: the whole blend selected (the group
+    /// in focus) and the Blend tool in hand, so its object and colour
+    /// acceleration guide shows again to be changed, as when the blend
+    /// was made (#5039). A double click on the group's curve picks the
+    /// curve, ready for its nodes. False when `id` (the object hit at
+    /// `p`) is neither.
+    pub fn edit_blend_on_double_click(&mut self, id: ShapeId, p: Point) -> bool {
+        let Some(s) = self.doc().find_shape(id) else {
+            return false;
+        };
+        let whole = if let Some((start, end, curve)) = blend_group_parts(s) {
+            self.focus_on(id);
+            let part = self.hit_test(p);
+            if part.is_some() && part == curve {
+                self.select(vec![part.unwrap_or(id)]);
+                return true;
+            }
+            vec![start, end]
+        } else {
+            let whole = self.whole_blend_at(id, p);
+            if whole.len() != 2 {
+                return false;
+            }
+            whole
+        };
+        self.select(whole);
+        self.set_tool(crate::tools::Tool::Blend);
+        true
+    }
+
+    /// The blends of the selection: those of selected start objects,
+    /// those whose end object is selected and those of selected groups of
+    /// a blend and its path (start object, blend), each once.
     pub fn selected_blends(&self) -> Vec<(ShapeId, Effect)> {
         let mut out: Vec<(ShapeId, Effect)> = Vec::new();
+        // A selected group of a blend and its path: its blend (#5039).
+        let grouped: Vec<ShapeId> = self
+            .selection
+            .iter()
+            .filter_map(|g| self.doc().find_shape(*g).and_then(blend_group_parts))
+            .map(|(start, _, _)| start)
+            .collect();
         for (id, e) in self.all_blends() {
             let end = match &e {
                 Effect::Blend { end_id, .. } => *end_id,
                 _ => None,
             };
             let chosen = self.selection.contains(&id)
-                || end.is_some_and(|end| self.selection.contains(&end));
+                || end.is_some_and(|end| self.selection.contains(&end))
+                || grouped.contains(&id);
             if chosen && !out.iter().any(|(o, _)| *o == id) {
                 out.push((id, e));
             }
@@ -355,6 +429,101 @@ impl App {
         });
     }
 
+    /// A blend grouped with the curve of its path follows the curve
+    /// (#5039): when the curve changes (its nodes edited, it is moved or
+    /// resized alone), the blend takes its new outline as its path and
+    /// the start and end objects go back onto it where they sat along
+    /// it. Joins the step that changed the curve.
+    fn follow_blend_paths(&mut self) {
+        fn walk(s: &Shape, out: &mut Vec<(ShapeId, ShapeId, ShapeId)>) {
+            if let Some((start, end, Some(curve))) = blend_group_parts(s) {
+                out.push((start, end, curve));
+            }
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, out)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    walk(frame, out);
+                    contents.iter().for_each(|c| walk(c, out));
+                }
+                _ => {}
+            }
+        }
+        let mut groups = Vec::new();
+        for l in self.doc().all_layers() {
+            for s in &l.shapes {
+                walk(s, &mut groups);
+            }
+        }
+        let mut cmds = Vec::new();
+        for (start, end, curve) in groups {
+            let (Some(s), Some(c)) = (
+                self.doc().find_shape(start).cloned(),
+                self.doc().find_shape(curve),
+            ) else {
+                continue;
+            };
+            // The curve's outline in the group's space, where the blend's
+            // path lives too.
+            let now = c.page_path();
+            let Some(Effect::Blend {
+                path: Some(old),
+                options,
+                ..
+            }) = s.effects.iter().find(|e| is_blend(e))
+            else {
+                continue;
+            };
+            if *old == now {
+                continue;
+            }
+            let (r0, r1) = options.path_ends();
+            let effects: Vec<Effect> = s
+                .effects
+                .iter()
+                .map(|e| match e {
+                    Effect::Blend { .. } => {
+                        let mut e = e.clone();
+                        if let Effect::Blend { path, .. } = &mut e {
+                            *path = Some(now.clone());
+                        }
+                        e
+                    }
+                    _ => e.clone(),
+                })
+                .collect();
+            cmds.push(Command::SetEffects {
+                shape: start,
+                effects,
+            });
+            let parent = self
+                .doc()
+                .parent_transform(start)
+                .unwrap_or(tracedraw_core::Affine::IDENTITY);
+            let on_page = parent * now;
+            for (obj, share) in [(start, r0), (end, r1)] {
+                let (Some(o), Some((at, _))) = (
+                    self.doc().shape_on_page(obj),
+                    tracedraw_core::live::point_along(&on_page, share),
+                ) else {
+                    continue;
+                };
+                let d = at - o.bounds().center();
+                if d.hypot() > 1e-6 && d.hypot().is_finite() {
+                    cmds.push(Command::TransformShapes {
+                        shapes: vec![obj],
+                        transform: tracedraw_core::Affine::translate(d),
+                    });
+                }
+            }
+        }
+        for cmd in &cmds {
+            if let Err(e) = self.engine.amend(cmd) {
+                self.status = e.to_string();
+                break;
+            }
+        }
+    }
+
     /// Blends follow their end objects (see the module notes). Runs once
     /// per change of the drawing; the changes join the step that made it.
     pub fn refresh_blends(&mut self) {
@@ -362,6 +531,7 @@ impl App {
         if revision == self.blends_checked {
             return;
         }
+        self.follow_blend_paths();
         let mut cmds = Vec::new();
         for (id, e) in self.all_blends() {
             let Effect::Blend {
@@ -1062,8 +1232,9 @@ mod tests {
         assert_eq!(steps_of(&app, a).len(), 5);
         app.engine.undo().expect("undo");
         app.engine.undo().expect("undo");
+        // Back where the new path put it: at the path's start (#5039).
         let back = centre(&app, a);
-        assert!((back.x - 5.0).abs() < 0.01, "{back:?}");
+        assert!((back.x - 0.0).abs() < 0.01 && (back.y - 100.0).abs() < 0.01, "{back:?}");
         app.engine.redo().expect("redo");
         app.engine.redo().expect("redo");
         app.detach_blend_path();
@@ -1073,6 +1244,155 @@ mod tests {
         ));
         let ys: Vec<f64> = steps_of(&app, a).iter().map(|s| s.bounds().center().y).collect();
         assert!(ys.iter().all(|y| (y - 100.0).abs() < 0.5), "{ys:?}");
+    }
+
+    /// A blend and a curve on a layer: the blend's two objects and the
+    /// curve, the path running from (0, 100) to (200, 100).
+    fn blend_and_curve(app: &mut App) -> (ShapeId, ShapeId, ShapeId) {
+        let a = square(app, 0.0, Color::rgb8(255, 0, 0));
+        let b = square(app, 50.0, Color::rgb8(0, 0, 255));
+        app.select(vec![a, b]);
+        app.blend_selection(3, 0.0, 0.0, 0.0);
+        let mut line = tracedraw_core::geometry::BezPath::new();
+        line.move_to((0.0, 100.0));
+        line.line_to((200.0, 100.0));
+        let curve = app
+            .new_shape(ShapeKind::Path {
+                path: line,
+                closed: false,
+            })
+            .expect("curve");
+        (a, b, curve)
+    }
+
+    fn centre_of(app: &App, id: ShapeId) -> tracedraw_core::geometry::Point {
+        app.doc()
+            .shape_on_page(id)
+            .expect("object")
+            .bounds()
+            .center()
+    }
+
+    /// #5039: a new path takes the blend's two objects onto its ends, and
+    /// the blend and the curve become one group, selected, in one undo
+    /// step; the group's blend is still the selection's blend.
+    #[test]
+    fn a_new_path_takes_the_ends_and_groups_the_blend_with_it() {
+        let mut app = App::headless();
+        let (a, b, curve) = blend_and_curve(&mut app);
+        app.select(vec![a]);
+        let depth = app.engine.history_labels().0.len();
+        app.set_blend_path(curve);
+        assert_eq!(app.engine.history_labels().0.len(), depth + 1, "one step");
+        let (ca, cb) = (centre_of(&app, a), centre_of(&app, b));
+        assert!((ca.x - 0.0).abs() < 0.01 && (ca.y - 100.0).abs() < 0.01, "{ca:?}");
+        assert!((cb.x - 200.0).abs() < 0.01 && (cb.y - 100.0).abs() < 0.01, "{cb:?}");
+        let ys: Vec<f64> = steps_of(&app, a).iter().map(|s| s.bounds().center().y).collect();
+        assert_eq!(ys.len(), 3);
+        assert!(ys.iter().all(|y| (y - 100.0).abs() < 0.5), "{ys:?}");
+        // One group of the three, and it is what is selected.
+        let g = app.doc().ancestors(a).first().copied().expect("grouped");
+        assert_eq!(app.doc().ancestors(b).first(), Some(&g));
+        assert_eq!(app.doc().ancestors(curve).first(), Some(&g));
+        assert_eq!(app.selection, vec![g]);
+        assert_eq!(
+            app.selected_blends().first().map(|(id, _)| *id),
+            Some(a),
+            "the group's blend is edited with it selected"
+        );
+        // Undo: as before, three objects apart, the blend straight.
+        app.engine.undo().expect("undo");
+        app.refresh_blends();
+        assert!(app.doc().ancestors(a).is_empty());
+        assert!((centre_of(&app, a).x - 5.0).abs() < 0.01);
+        assert!(matches!(
+            app.doc().find_shape(a).and_then(|s| s.effects.last()),
+            Some(Effect::Blend { path: None, .. })
+        ));
+    }
+
+    /// #5039: the group moves as one, steps and path with it, and the
+    /// blend follows its curve when the curve alone changes.
+    #[test]
+    fn a_blend_grouped_with_its_path_moves_with_it_and_follows_the_curve() {
+        let mut app = App::headless();
+        let (a, b, curve) = blend_and_curve(&mut app);
+        app.select(vec![a]);
+        app.set_blend_path(curve);
+        let g = app.selection[0];
+        app.run(Command::TransformShapes {
+            shapes: vec![g],
+            transform: Affine::translate((30.0, 40.0)),
+        });
+        app.refresh_blends();
+        let (ca, cb) = (centre_of(&app, a), centre_of(&app, b));
+        assert!((ca.x - 30.0).abs() < 0.01 && (ca.y - 140.0).abs() < 0.01, "{ca:?}");
+        assert!((cb.x - 230.0).abs() < 0.01 && (cb.y - 140.0).abs() < 0.01, "{cb:?}");
+        // The steps, in the group's space, drawn through its move.
+        let ys: Vec<f64> = steps_of(&app, a).iter().map(|s| s.bounds().center().y).collect();
+        assert!(ys.iter().all(|y| (y + 40.0 - 140.0).abs() < 0.5), "{ys:?}");
+        // The curve alone moved down: the blend's path and its two
+        // objects go with it, in the same undo step.
+        let depth = app.engine.history_labels().0.len();
+        app.run(Command::TransformShapes {
+            shapes: vec![curve],
+            transform: Affine::translate((0.0, 60.0)),
+        });
+        app.refresh_blends();
+        assert_eq!(app.engine.history_labels().0.len(), depth + 1);
+        let (ca, cb) = (centre_of(&app, a), centre_of(&app, b));
+        assert!((ca.y - 200.0).abs() < 0.01 && (cb.y - 200.0).abs() < 0.01, "{ca:?} {cb:?}");
+        let ys: Vec<f64> = steps_of(&app, a).iter().map(|s| s.bounds().center().y).collect();
+        assert!(ys.iter().all(|y| (y + 40.0 - 200.0).abs() < 0.5), "{ys:?}");
+        // Undo takes the curve, the path and the objects back together.
+        app.engine.undo().expect("undo");
+        app.refresh_blends();
+        assert!((centre_of(&app, a).y - 140.0).abs() < 0.01);
+    }
+
+    /// #5039: a double click on a blend's steps, or on the group of a
+    /// blend and its path, brings the Blend tool with its acceleration
+    /// guide on the whole blend; on the group's curve it picks the curve.
+    #[test]
+    fn a_double_click_on_a_blend_shows_its_acceleration_guide() {
+        let mut app = App::headless();
+        let a = square(&mut app, 0.0, Color::rgb8(255, 0, 0));
+        let b = square(&mut app, 100.0, Color::rgb8(0, 0, 255));
+        app.select(vec![a, b]);
+        app.blend_selection(3, 0.0, 0.0, 0.0);
+        app.set_tool(crate::tools::Tool::Pick);
+        app.select(Vec::new());
+        // On the steps, between the two objects.
+        let on_steps = tracedraw_core::geometry::Point::new(55.0, 5.0);
+        assert!(app.edit_blend_on_double_click(a, on_steps));
+        assert_eq!(app.tool, crate::tools::Tool::Blend);
+        assert_eq!(app.selection, vec![a, b]);
+        let c = app.blend_controls().expect("the acceleration guide");
+        assert_eq!(c.shape, a);
+        // On the start object itself: not the blend (its nodes, as before).
+        app.set_tool(crate::tools::Tool::Pick);
+        let on_start = tracedraw_core::geometry::Point::new(5.0, 5.0);
+        assert!(!app.edit_blend_on_double_click(a, on_start));
+        // The group of a blend and its path.
+        let mut line = tracedraw_core::geometry::BezPath::new();
+        line.move_to((0.0, 100.0));
+        line.line_to((200.0, 100.0));
+        let curve = app
+            .new_shape(ShapeKind::Path {
+                path: line,
+                closed: false,
+            })
+            .expect("curve");
+        app.select(vec![a]);
+        app.set_blend_path(curve);
+        let g = app.selection[0];
+        app.set_tool(crate::tools::Tool::Pick);
+        assert!(app.edit_blend_on_double_click(g, tracedraw_core::geometry::Point::new(100.0, 104.0)));
+        assert_eq!(app.tool, crate::tools::Tool::Blend);
+        assert_eq!(app.selection, vec![a, b]);
+        assert_eq!(app.focus_shape_on_page().map(|s| s.id), Some(g));
+        let c = app.blend_controls().expect("the acceleration guide");
+        assert!((c.end.x - 200.0).abs() < 0.01, "{:?}", c.end);
     }
 
     #[test]

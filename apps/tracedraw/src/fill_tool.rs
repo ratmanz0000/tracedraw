@@ -799,6 +799,33 @@ impl App {
     /// (#2827: the object took the colour as its fill); otherwise it
     /// fills the selection. A drop shadow edited with Drop Shadow or
     /// picked on its own takes the colour instead.
+    /// A swatch clicked with the Area Fill tool chosen and Options >
+    /// Color Palette > the swatches give Area Fill its colours on (#5881):
+    /// the colour (`None` the No Color well) becomes the fill, or with
+    /// `outline` the outline, of the areas the tool makes next, and the
+    /// selection keeps its own. `false` when the click is not the tool's.
+    pub fn area_fill_swatch(&mut self, c: Option<tracedraw_core::Color>, outline: bool) -> bool {
+        if !self.settings.palette.area_fill_colors
+            || self.tool != crate::tools::Tool::AreaFill
+            || self.pixel_edit.is_some()
+        {
+            return false;
+        }
+        let (mode, color) = if outline {
+            (&mut self.area_outline_mode, &mut self.area_outline_color)
+        } else {
+            (&mut self.area_fill_mode, &mut self.area_fill_color)
+        };
+        match c {
+            Some(c) => {
+                *color = c;
+                *mode = 1;
+            }
+            None => *mode = 2,
+        }
+        true
+    }
+
     pub fn palette_fill(&mut self, c: tracedraw_core::Color) {
         // The image editing mode: the colour the brush paints.
         if let Some(pe) = self.pixel_edit.as_mut() {
@@ -875,6 +902,14 @@ impl App {
     }
 }
 
+/// Whether the node bar shows its own transparency slider: always with
+/// the Transparency tool (its bar has no colour button); with a colour
+/// node, unless Options asks for the transparency only in the colour
+/// button's picker, which holds it too (D#5383).
+fn node_bar_own_slider(app: &App, mask: bool) -> bool {
+    mask || !app.settings.node_bar_one_transparency
+}
+
 /// The groove of the node bar's transparency slider, points.
 const NODE_BAR_RAIL: f32 = 70.0;
 
@@ -922,6 +957,7 @@ pub fn node_bar(app: &mut App, ui: &mut egui::Ui) {
     };
     let mut changed_color = false;
     let mut changed_opacity = false;
+    let own_slider = node_bar_own_slider(app, mask);
     let offset_id = id.with("offset");
     let mut offset = ui.data(|d| d.get_temp::<egui::Vec2>(offset_id).unwrap_or_default());
     egui::Area::new(id)
@@ -933,14 +969,25 @@ pub fn node_bar(app: &mut App, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         offset += crate::ui::color_picker::drag_strip(ui, egui::vec2(8.0, 18.0));
+                        // The picker holds the node's transparency too,
+                        // under the colour (D#4098).
                         if !mask {
-                            changed_color = crate::ui::color_picker::color_button(ui, &mut color);
+                            let (c, t) = crate::ui::color_picker::color_button_with_transparency(
+                                ui,
+                                &mut color,
+                                &mut transparency,
+                            );
+                            changed_color = c;
+                            changed_opacity |= t;
+                        }
+                        if !own_slider {
+                            return;
                         }
                         ui.label(
                             egui::RichText::new(crate::i18n::tr("toolbar.node_transparency"))
                                 .size(11.0),
                         );
-                        changed_opacity = ui
+                        changed_opacity |= ui
                             .add(
                                 crate::ui::Slider::new(&mut transparency, 0.0..=100.0)
                                     .suffix(" %")
@@ -988,6 +1035,44 @@ mod tests {
 
     fn near(a: Point, b: Point) -> bool {
         (a - b).hypot() < 1e-6
+    }
+
+    /// D#5383: the node bar's own transparency slider stays at first; with
+    /// the option on it goes for colour nodes (the picker holds it), and
+    /// the Transparency tool's bar keeps it.
+    #[test]
+    fn the_node_bars_own_transparency_slider_goes_only_when_asked() {
+        let mut app = App::headless();
+        assert!(!app.settings.node_bar_one_transparency, "off at first");
+        assert!(node_bar_own_slider(&app, false));
+        app.settings.node_bar_one_transparency = true;
+        assert!(!node_bar_own_slider(&app, false));
+        assert!(node_bar_own_slider(&app, true));
+    }
+
+    /// #5881: with the option on and Area Fill chosen, a swatch sets the
+    /// tool's fill (a right click its outline, No Color none) and leaves
+    /// the selection alone; off, or with another tool, it is not taken.
+    #[test]
+    fn swatches_give_area_fill_its_colours_when_asked() {
+        let mut app = App::headless();
+        let red = Color::rgb8(255, 0, 0);
+        app.set_tool(crate::tools::Tool::AreaFill);
+        assert!(!app.settings.palette.area_fill_colors, "off at first");
+        assert!(!app.area_fill_swatch(Some(red), false));
+        app.settings.palette.area_fill_colors = true;
+        let id = square(&mut app);
+        app.set_tool(crate::tools::Tool::AreaFill);
+        let before = app.doc().find_shape(id).expect("shape").fill.clone();
+        assert!(app.area_fill_swatch(Some(red), false));
+        assert_eq!((app.area_fill_mode, app.area_fill_color), (1, red));
+        assert!(app.area_fill_swatch(Some(Color::BLACK), true));
+        assert_eq!((app.area_outline_mode, app.area_outline_color), (1, Color::BLACK));
+        assert!(app.area_fill_swatch(None, false));
+        assert_eq!(app.area_fill_mode, 2);
+        assert_eq!(app.doc().find_shape(id).expect("shape").fill, before);
+        app.set_tool(crate::tools::Tool::Pick);
+        assert!(!app.area_fill_swatch(Some(red), false));
     }
 
     /// #4465: after a gradient is dragged out its end node is chosen, so a

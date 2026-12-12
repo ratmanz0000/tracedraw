@@ -1,6 +1,7 @@
 //! The view's own motion between input events: the wheel zoom's glide,
-//! whose length follows how fast the wheel turns (#1648), and the pan's
-//! slide after a flick (#831). A few float operations a frame, and a
+//! whose length follows how fast the wheel turns (#1648) and which, with
+//! Eased zoom glide on, eases in and out, carrying its speed into the
+//! next notch (#5178), and the pan's slide after a flick (#831). A few float operations a frame, and a
 //! repaint asked only while the view moves.
 
 use crate::app::App;
@@ -12,12 +13,53 @@ use egui::{Pos2, Vec2};
 pub const GLIDE_SLOW: f32 = 0.10;
 /// The shortest glide, for the fastest wheel turns, seconds.
 pub const GLIDE_FAST: f32 = 0.03;
+/// An eased glide (Options > Tools > Zoom/Pan > Eased zoom glide, #5178)
+/// takes this many times as long: 0.18 s for a slow wheel.
+pub const EASED_LONGER: f32 = 1.8;
+/// For a glide that eases in and out (a critically damped spring), the
+/// spring's rate times the time to 90 %: (1 + x) e^-x = 0.1 at x = 3.89.
+const RATE_TO_90: f32 = 3.89;
 /// Wheel speed, notches a second, up to which the glide is the slow one;
 /// faster turns shorten it in proportion, down to [`GLIDE_FAST`].
 pub const SLOW_NOTCHES_PER_SECOND: f32 = 8.0;
 /// The longest gap between notches still read as one turn of the wheel,
 /// seconds: a notch after a longer pause counts as slow.
 const TURN_GAP: f32 = 0.25;
+
+/// The most a notch zooms, in steps, when the wheel turns fast with
+/// Options > Tools > Zoom/Pan "Zoom more when the wheel turns fast" on
+/// (#1648).
+pub const MAX_WHEEL_BOOST: f32 = 4.0;
+
+/// How many steps a notch zooms for a wheel turning `notches_per_second`
+/// with that option on: one up to [`SLOW_NOTCHES_PER_SECOND`], then in
+/// proportion to the speed, up to [`MAX_WHEEL_BOOST`].
+pub fn wheel_boost(notches_per_second: f32) -> f32 {
+    let s = notches_per_second.abs();
+    if !s.is_finite() {
+        return 1.0;
+    }
+    (s / SLOW_NOTCHES_PER_SECOND).clamp(1.0, MAX_WHEEL_BOOST)
+}
+
+/// The pointer for "Center mouse when zooming with the mouse wheel"
+/// (#5839): a notch pans the point under the pointer to the middle and
+/// sends the pointer there, but the system moves it a frame or more
+/// later. Until then the pointer still reads where it was (`warp` holds
+/// that place and the middle), and is taken as at the middle: read
+/// where it was, the next notch panned the drawing a second time, so a
+/// fast wheel left the point the zoom began on away from the pointer.
+/// A pointer read anywhere else (moved by the system or the hand) ends
+/// the wait.
+pub fn pointer_after_warp(at: Pos2, warp: &mut Option<(Pos2, Pos2)>) -> Pos2 {
+    if let Some((from, to)) = *warp {
+        if (at - from).length() < 0.5 {
+            return to;
+        }
+        *warp = None;
+    }
+    at
+}
 
 /// How long a glide takes to reach 90 % of its zoom for a wheel turning
 /// `notches_per_second`.
@@ -35,6 +77,14 @@ pub fn glide_time(notches_per_second: f32) -> f32 {
 pub struct ZoomGlide {
     /// Natural log of the zoom factor still to apply.
     left: f32,
+    /// How fast an eased glide zooms now, natural log of the zoom a
+    /// second: a notch in the middle of a glide goes on from this speed
+    /// instead of starting over, so a turn of several notches is one
+    /// smooth motion.
+    speed: f32,
+    /// The glide eases in and out as a spring (#5178); otherwise each
+    /// frame takes a share of what is left.
+    eased: bool,
     /// The screen point the zoom goes about.
     anchor: Pos2,
     /// Time to reach 90 % of what is left, seconds.
@@ -48,9 +98,30 @@ pub struct ZoomGlide {
     /// by something else (a pan, a pinch) from one the glide itself
     /// moved.
     applied: Option<View>,
+    /// Input time of the last notch read for the wheel's speed (#1648).
+    last_boost: Option<f64>,
 }
 
 impl ZoomGlide {
+    /// The steps the `notches` of a wheel event at input time `now` zoom
+    /// with "Zoom more when the wheel turns fast" on (#1648): the
+    /// notches times [`wheel_boost`] of the wheel's speed, the notches
+    /// over the time since the last event; a notch after a pause zooms
+    /// one step.
+    pub fn boosted_notches(&mut self, notches: f32, now: f64) -> f32 {
+        if notches == 0.0 || !notches.is_finite() {
+            return notches;
+        }
+        let gap = self
+            .last_boost
+            .map(|t| (now - t) as f32)
+            .filter(|g| g.is_finite() && *g >= 0.0)
+            .unwrap_or(TURN_GAP)
+            .clamp(1.0 / 240.0, TURN_GAP);
+        self.last_boost = Some(now);
+        notches * wheel_boost(notches.abs() / gap)
+    }
+
     /// Wheel `notches` at input time `now`, each zooming `step` times
     /// (above 1), about `anchor`, the view `view` where it is. The glide
     /// gets as long as the wheel's speed asks: the notches of this event
@@ -69,11 +140,23 @@ impl ZoomGlide {
             .unwrap_or(TURN_GAP)
             .clamp(1.0 / 240.0, TURN_GAP);
         self.glide = glide_time(notches.abs() / gap);
+        if self.eased {
+            self.glide *= EASED_LONGER;
+        }
         self.last_notch = Some(now);
         self.left += notches * step.ln();
         self.anchor = anchor;
         self.aim_from(view);
         self.applied = Some(*view);
+    }
+
+    /// Eased zoom glide on or off (Options > Tools > Zoom/Pan, #5178),
+    /// for the notches that come next.
+    pub fn set_eased(&mut self, eased: bool) {
+        if eased != self.eased {
+            self.eased = eased;
+            self.speed = 0.0;
+        }
     }
 
     /// Aim the glide at `view` zoomed by everything still to come at
@@ -123,9 +206,14 @@ impl ZoomGlide {
     }
 
     /// The zoom factor for a frame `dt` seconds long (1 when nothing is
-    /// left); the last bit goes at once, so a glide always ends.
+    /// left). Each frame takes `1 - 0.1^(dt / glide)` of what is left;
+    /// an eased glide moves as a critically damped spring toward the zoom
+    /// still to come instead: it starts gently, eases out without going
+    /// past, and keeps its speed when more notches come (#5178). The last
+    /// bit goes at once, so a glide always ends.
     pub fn advance(&mut self, dt: f32) -> f32 {
         if self.left == 0.0 {
+            self.speed = 0.0;
             return 1.0;
         }
         let glide = if self.glide > 0.0 {
@@ -138,12 +226,37 @@ impl ZoomGlide {
         } else {
             0.0
         };
-        let share = 1.0 - 0.1f32.powf(dt / glide);
-        let mut d = self.left * share;
-        if (self.left - d).abs() < 1e-4 {
+        if !self.eased {
+            let share = 1.0 - 0.1f32.powf(dt / glide);
+            let mut d = self.left * share;
+            if (self.left - d).abs() < 1e-4 {
+                d = self.left;
+            }
+            self.left -= d;
+            return d.exp();
+        }
+        if !self.speed.is_finite() {
+            self.speed = 0.0;
+        }
+        let w = RATE_TO_90 / glide;
+        // The spring's exact step: the error e (zoom still to come) and
+        // its rate of change (minus the speed).
+        let e = self.left;
+        let rate = -self.speed;
+        let decay = (-w * dt).exp();
+        let push = (rate + w * e) * dt;
+        let e_next = (e + push) * decay;
+        let rate_next = (rate - w * push) * decay;
+        let mut d = e - e_next;
+        self.speed = -rate_next;
+        if e_next.abs() < 1e-4 && (self.speed.abs() * glide) < 1e-3 {
             d = self.left;
+            self.speed = 0.0;
         }
         self.left -= d;
+        if self.left == 0.0 {
+            self.speed = 0.0;
+        }
         d.exp()
     }
 
@@ -165,6 +278,7 @@ impl ZoomGlide {
     /// Drop the zoom still to come.
     pub fn stop(&mut self) {
         self.left = 0.0;
+        self.speed = 0.0;
         self.target = None;
         self.applied = None;
     }
@@ -303,6 +417,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1648: with the option on, a slow wheel zooms a step a notch and a
+    /// fast one more, up to four steps; a notch after a pause is one step.
+    #[test]
+    fn a_fast_wheel_zooms_more_a_notch() {
+        assert_eq!(wheel_boost(2.0), 1.0);
+        assert_eq!(wheel_boost(SLOW_NOTCHES_PER_SECOND), 1.0);
+        assert_eq!(wheel_boost(16.0), 2.0);
+        assert_eq!(wheel_boost(200.0), MAX_WHEEL_BOOST);
+        assert_eq!(wheel_boost(f32::NAN), 1.0);
+        let mut g = ZoomGlide::default();
+        assert_eq!(g.boosted_notches(1.0, 10.0), 1.0);
+        // Notches 1/40 s apart: 40 a second, the most.
+        assert_eq!(g.boosted_notches(1.0, 10.025), MAX_WHEEL_BOOST);
+        assert_eq!(g.boosted_notches(-1.0, 10.05), -MAX_WHEEL_BOOST);
+        // After a pause, one step again.
+        assert_eq!(g.boosted_notches(1.0, 12.0), 1.0);
+    }
 
     /// A drag at `speed` points a second for a few frames, let go at once.
     fn flick(p: &mut PanInertia, speed: f32, t: &mut f64) {
@@ -502,5 +634,45 @@ mod tests {
             (landed.x - under.x).abs() < 1e-3 && (landed.y - under.y).abs() < 1e-3,
             "{landed:?} {under:?}"
         );
+    }
+
+    /// The glide eases in, and a notch in the middle of a glide goes on
+    /// from its speed instead of starting over (#5178): a turn of several
+    /// notches is one smooth motion.
+    #[test]
+    fn the_glide_eases_in_and_carries_its_speed() {
+        let view = View::default();
+        let mut g = ZoomGlide::default();
+        // Off at first: the first frame takes a large share at once.
+        let step = 1.15f32;
+        g.add(1.0, step, Pos2::ZERO, 1.0, &view);
+        assert!(g.advance(1.0 / 60.0).ln() > 0.2 * step.ln());
+        g.stop();
+        g.set_eased(true);
+        g.add(1.0, step, Pos2::ZERO, 5.0, &view);
+        assert!((g.glide() - GLIDE_SLOW * EASED_LONGER).abs() < 1e-6);
+        g.stop();
+        g.add(1.0, step, Pos2::ZERO, 10.0, &view);
+        let first = g.advance(1.0 / 60.0).ln();
+        let second = g.advance(1.0 / 60.0).ln();
+        assert!(first > 0.0 && first < 0.1 * step.ln(), "gentle start {first}");
+        assert!(second > first, "speeding up {first} {second}");
+        // Mid-glide, another notch: the next frame is no slower than the
+        // last one (no restart from a standstill).
+        let mut last = second;
+        for _ in 0..3 {
+            last = g.advance(1.0 / 60.0).ln();
+        }
+        g.add(1.0, step, Pos2::ZERO, 10.1, &view);
+        let next = g.advance(1.0 / 60.0).ln();
+        assert!(next >= last, "{last} {next}");
+        // It eases out without going past: every frame zooms in.
+        let mut frames = 0;
+        while g.active() {
+            let f = g.advance(1.0 / 60.0);
+            assert!(f >= 1.0, "no overshoot {f}");
+            frames += 1;
+            assert!(frames < 200, "the glide ends");
+        }
     }
 }

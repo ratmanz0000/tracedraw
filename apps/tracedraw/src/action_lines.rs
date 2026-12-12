@@ -85,6 +85,15 @@ pub struct ActionLines {
     pub anchor: Anchor,
     /// Another number deals other random lengths, widths and spacing.
     pub seed: u32,
+    /// Even lines (D#5195): every line the same length and width, evenly
+    /// spaced, the random variations left out; radial lines all start
+    /// at the empty middle's edge (the middle itself with 0 %), so they
+    /// meet like sun rays.
+    pub even: bool,
+    /// Wide lines never overlap their neighbours (D#5195): a width that
+    /// would make them cross is kept to the room between two lines at
+    /// their widest end.
+    pub keep_apart: bool,
 }
 
 impl Default for ActionLines {
@@ -102,6 +111,8 @@ impl Default for ActionLines {
             oval: false,
             anchor: Anchor::End,
             seed: 0,
+            even: false,
+            keep_apart: false,
         }
     }
 }
@@ -116,9 +127,13 @@ impl ActionLines {
     /// filled strokes (see [`ActionLines::filled`]).
     pub fn path(&self, rect: Rect) -> BezPath {
         let n = self.count.clamp(2, 500) as usize;
-        let lv = (self.length_var / 100.0).clamp(0.0, 1.0);
-        let sv = (self.spacing_var / 100.0).clamp(0.0, 1.0);
-        let wv = (self.width_var / 100.0).clamp(0.0, 1.0);
+        let even = |v: f64| if self.even { 0.0 } else { v };
+        let lv = even((self.length_var / 100.0).clamp(0.0, 1.0));
+        let sv = even((self.spacing_var / 100.0).clamp(0.0, 1.0));
+        let wv = even((self.width_var / 100.0).clamp(0.0, 1.0));
+        // The room between two neighbours at their widest end, which a
+        // kept-apart width may not pass.
+        let room: f64;
         let mut seed: u32 = 0x9E37_79B9 ^ n as u32 ^ self.seed.wrapping_mul(0x85EB_CA6B);
         if seed == 0 {
             seed = 1;
@@ -148,8 +163,12 @@ impl ActionLines {
                 let f0 = (inner + (f1 - inner) * 0.6 * lv * rnd()).min(f1 - 0.02);
                 segs.push((at(f0.max(0.0)), at(f1)));
             }
+            // A chord between two neighbouring directions at the shorter
+            // radius of the oval.
+            room = 2.0 * rx.min(ry) * (std::f64::consts::PI / n as f64).sin();
         } else {
             let step = rect.height() / n as f64;
+            room = step;
             for i in 0..n {
                 let y = rect.y0 + step * (i as f64 + 0.5 + (rnd() - 0.5) * sv);
                 let len = rect.width() * (1.0 - lv * rnd());
@@ -179,7 +198,10 @@ impl ActionLines {
                 path.line_to(b);
                 continue;
             }
-            let w = self.width * (1.0 - wv * rnd());
+            let mut w = self.width * (1.0 - wv * rnd());
+            if self.keep_apart {
+                w = w.min(room);
+            }
             let d = b - a;
             let len = d.hypot();
             if len < 1e-9 {
@@ -304,6 +326,75 @@ mod tests {
             - 1.0)
             .abs()
             < 1e-6));
+    }
+
+    /// Even radial lines all reach from the middle to the edge, the same
+    /// length and evenly turned, so they meet like sun rays (D#5195).
+    #[test]
+    fn even_radial_lines_meet_in_the_middle() {
+        let a = ActionLines {
+            radial: true,
+            inner: 0.0,
+            spacing_var: 100.0,
+            seed: 3,
+            even: true,
+            ..Default::default()
+        };
+        let c = r().center();
+        let segs = segments(&a.path(r()));
+        assert_eq!(segs.len(), 12);
+        for (i, (p, q)) in segs.iter().enumerate() {
+            assert!((*p - c).hypot() < 1e-6, "starts at the middle");
+            assert!(((*q - c).hypot() - 30.0).abs() < 1e-6, "same length");
+            let turn = (q.y - c.y).atan2(q.x - c.x).rem_euclid(std::f64::consts::TAU);
+            let want = (std::f64::consts::TAU * i as f64 / 12.0).rem_euclid(std::f64::consts::TAU);
+            let d = (turn - want).abs();
+            assert!(d < 1e-6 || (d - std::f64::consts::TAU).abs() < 1e-6, "even turns");
+        }
+        // The seed changes nothing then.
+        let b = ActionLines { seed: 9, ..a };
+        assert_eq!(a.path(r()), b.path(r()));
+        // Without Even the same settings stay random.
+        let random = ActionLines { even: false, ..a };
+        assert_ne!(random.path(r()), a.path(r()));
+    }
+
+    /// Kept apart, wide lines are no wider than the room between two of
+    /// them at the wide end, so they never cross (D#5195).
+    #[test]
+    fn kept_apart_wide_lines_do_not_overlap() {
+        let wide = ActionLines {
+            radial: true,
+            inner: 0.0,
+            width: 40.0,
+            width_var: 0.0,
+            even: true,
+            ..Default::default()
+        };
+        let apart = ActionLines {
+            keep_apart: true,
+            ..wide
+        };
+        let room = 2.0 * 30.0 * (std::f64::consts::PI / 12.0).sin();
+        // A tip-tapered line is a triangle: its far side is the width.
+        let far_side = |a: &ActionLines| {
+            let p = a.path(r());
+            let els = p.elements();
+            match (els[1], els[2]) {
+                (PathEl::LineTo(b), PathEl::LineTo(c)) => (b - c).hypot(),
+                _ => panic!("triangle"),
+            }
+        };
+        assert!((far_side(&wide) - 40.0).abs() < 1e-6);
+        assert!((far_side(&apart) - room).abs() < 1e-6);
+        // Parallel lines: the room is one step.
+        let par = ActionLines {
+            width: 40.0,
+            width_var: 0.0,
+            keep_apart: true,
+            ..Default::default()
+        };
+        assert!((far_side(&par) - 60.0 / 12.0).abs() < 1e-6);
     }
 
     #[test]

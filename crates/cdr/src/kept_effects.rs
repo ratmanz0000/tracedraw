@@ -22,7 +22,8 @@
 //! (written as one colour or as the nearest plain fountain), a spot or
 //! registration colour (written as process colour), an outline with a
 //! fill of its own, arrowheads (written as curves beside the line) or
-//! overprint. It opens here as it was saved.
+//! overprint, or text fitted to a path (written as the outline of its
+//! letters). It opens here as it was saved.
 
 use std::collections::HashMap;
 
@@ -157,7 +158,7 @@ pub(crate) fn restore(
         let mut source = k.source.clone();
         source.id = main;
         renumber(&mut source, doc.ids_mut());
-        let Some(list) = find_list_mut(doc, main) else {
+        let Some((list, parent)) = find_list_mut(doc, main) else {
             continue;
         };
         let Some(at) = list.iter().position(|s| s.id == main) else {
@@ -175,10 +176,16 @@ pub(crate) fn restore(
         {
             continue;
         }
-        let drawn = list[at].bounds();
+        // The box on the page: a group keeps its own matrix (#5505), so
+        // what it holds is drawn through it, and the kept object, written
+        // on the page, is put back in the group's frame.
+        let drawn = parent.transform_rect_bbox(list[at].bounds());
         let written = Rect::new(k.bounds[0], k.bounds[1], k.bounds[2], k.bounds[3]);
         if !near(drawn, written) {
             continue;
+        }
+        if parent != tracedraw_core::geometry::Affine::IDENTITY {
+            source.transform = parent.inverse() * source.transform;
         }
         list.splice(first..end, std::iter::once(source));
         n += 1;
@@ -239,6 +246,12 @@ pub(crate) fn not_held(s: &Shape) -> bool {
     ) {
         return false;
     }
+    // Text fitted to a path is written as the outline of its letters;
+    // kept, it opens here as text on its path again, still editable
+    // (#6036: saved and opened again it had turned into curves).
+    if matches!(s.kind, ShapeKind::Text { on_path: Some(_), .. }) {
+        return true;
+    }
     // A painted bitmap has a plain picture as its stand-in. Keep the
     // original alpha and editable fill for TraceDraw.
     if s.bitmap_alpha_fill && matches!(s.kind, ShapeKind::Bitmap { .. }) {
@@ -276,10 +289,10 @@ pub(crate) fn has_arrowheads(st: &tracedraw_core::Stroke) -> bool {
     st.start_arrow != Arrowhead::None || st.end_arrow != Arrowhead::None
 }
 
-/// Text with an italic run: text written upright for a slant TraceDraw
-/// draws (#1733).
+/// Text with an italic or bold run: text written upright for a slant
+/// TraceDraw draws (#1733), or regular for bold it thickens (#5830).
 fn italic_text(s: &Shape) -> bool {
-    matches!(&s.kind, ShapeKind::Text { spans, .. } if spans.iter().any(|sp| sp.italic))
+    matches!(&s.kind, ShapeKind::Text { spans, .. } if spans.iter().any(|sp| sp.italic || sp.bold))
 }
 
 fn near(a: Rect, b: Rect) -> bool {
@@ -321,15 +334,24 @@ fn renumber(s: &mut Shape, ids: &mut tracedraw_core::id::IdSource) {
 }
 
 /// The list (a layer's shapes or a group's children) holding the shape
-/// `id`.
-fn find_list_mut(doc: &mut Document, id: ShapeId) -> Option<&mut Vec<Shape>> {
-    fn walk(shapes: &mut Vec<Shape>, id: ShapeId) -> Option<&mut Vec<Shape>> {
+/// `id`, with the matrix of the groups it lies in (#5505).
+fn find_list_mut(
+    doc: &mut Document,
+    id: ShapeId,
+) -> Option<(&mut Vec<Shape>, tracedraw_core::geometry::Affine)> {
+    use tracedraw_core::geometry::Affine;
+    fn walk(
+        shapes: &mut Vec<Shape>,
+        id: ShapeId,
+        parent: Affine,
+    ) -> Option<(&mut Vec<Shape>, Affine)> {
         if shapes.iter().any(|s| s.id == id) {
-            return Some(shapes);
+            return Some((shapes, parent));
         }
         for s in shapes {
+            let t = parent * s.transform;
             if let ShapeKind::Group { children } = &mut s.kind {
-                if let Some(l) = walk(children, id) {
+                if let Some(l) = walk(children, id, t) {
                     return Some(l);
                 }
             }
@@ -339,5 +361,5 @@ fn find_list_mut(doc: &mut Document, id: ShapeId) -> Option<&mut Vec<Shape>> {
     doc.pages
         .iter_mut()
         .flat_map(|p| &mut p.layers)
-        .find_map(|l| walk(&mut l.shapes, id))
+        .find_map(|l| walk(&mut l.shapes, id, Affine::IDENTITY))
 }

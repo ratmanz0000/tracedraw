@@ -228,15 +228,29 @@ V.wb = function (x, v) { if (x instanceof Ref) x.s(v); };
 
 // ----- Arrays ---------------------------------------------------------------
 
+// How an array's elements take a number, for V.six1 (#5818): 1 any
+// number as it is (Double, Single), 2 a whole number in Long range as it
+// is, 0 through its conversion.
+function numKind(co) {
+  if (co === V.cdbl || co === V.csng) return 1;
+  if (co === V.clng) return 2;
+  return 0;
+}
+
 class VArray {
   constructor(dims, def, co, fixed) {
     this.def = def || (() => undefined);
     this.co = co || null;
+    this.nk = numKind(this.co);
     this.fixed = !!fixed;
     this.setDims(dims);
   }
   setDims(dims) {
     this.dims = dims;
+    // The lower bound of a one-dimensional array, read by the element
+    // access the compiled code does itself (NaN otherwise, which sends it
+    // the general way) (#5818).
+    this.lo = dims && dims.length === 1 ? dims[0][0] : NaN;
     if (!dims) { this.data = null; return; }
     let n = 1;
     for (const d of dims) {
@@ -269,6 +283,7 @@ class VArray {
   clone() {
     const c = new VArray(null, this.def, this.co, this.fixed);
     c.dims = this.dims ? this.dims.map((d) => d.slice()) : null;
+    c.lo = this.lo;
     c.data = this.data ? this.data.map((x) => V.letv(x)) : null;
     return c;
   }
@@ -313,7 +328,7 @@ V.redim = function (arr, dims, preserve, def, co) {
       return arr;
     }
     if (def) arr.def = def;
-    if (co !== undefined && co !== null) arr.co = co;
+    if (co !== undefined && co !== null) { arr.co = co; arr.nk = numKind(co); }
     arr.setDims(dims);
     return arr;
   }
@@ -717,6 +732,51 @@ V.index = function (o, args) {
   V.raise(438, "Item");
 };
 
+// `o(i)` with one index: an element of a one-dimensional array is
+// taken at once, without the list of indexes and the checks of the
+// general way, which tight loops over large arrays spend most of their
+// time in (#5818). Anything else goes the general way.
+V.ix1 = function (o, i) {
+  if (o instanceof VArray && typeof i === "number") {
+    const d = o.dims;
+    if (d !== null && d.length === 1) {
+      const k = i - d[0][0];
+      if (k >= 0 && k < o.data.length && (k | 0) === k) return o.data[k];
+    }
+  }
+  return V.index(o, [i]);
+};
+// The same, as a number (an element of an array of a numeric type).
+V.ixn = function (o, i) {
+  if (o instanceof VArray && typeof i === "number") {
+    const d = o.dims;
+    if (d !== null && d.length === 1) {
+      const k = i - d[0][0];
+      if (k >= 0 && k < o.data.length && (k | 0) === k) {
+        const x = o.data[k];
+        if (typeof x === "number") return x;
+      }
+    }
+  }
+  return V.num(V.index(o, [i]));
+};
+// `o(i) = v` with one index.
+V.six1 = function (o, i, v) {
+  if (o instanceof VArray && typeof i === "number") {
+    const d = o.dims;
+    if (d !== null && d.length === 1) {
+      const k = i - d[0][0];
+      if (k >= 0 && k < o.data.length && (k | 0) === k) {
+        const nk = o.nk;
+        if (nk !== 0 && typeof v === "number" && (nk === 1 || (v | 0) === v)) o.data[k] = v;
+        else o.data[k] = o.co ? o.co(v) : V.letv(v);
+        return;
+      }
+    }
+  }
+  V.setIdx(o, [i], v);
+};
+
 V.setIdx = function (o, args, v) {
   if (o instanceof VArray) { o.set(args, v); return; }
   if (o === null) V.raise(91);
@@ -862,23 +922,28 @@ V.num = function (x) {
   V.raise(13);
 };
 
+// A whole number already in range is taken as it is: the common case in
+// loops, spared the rounding and the conversion (#5818).
 V.cint = function (x) {
+  if (typeof x === "number" && (x | 0) === x && x >= -32768 && x <= 32767) return x;
   const n = bround(V.num(x));
   if (n < -32768 || n > 32767) V.raise(6);
   return n;
 };
 V.clng = function (x) {
+  if (typeof x === "number" && (x | 0) === x) return x;
   const n = bround(V.num(x));
   if (n < -2147483648 || n > 2147483647) V.raise(6);
   return n;
 };
 V.cbyte = function (x) {
+  if (typeof x === "number" && (x & 255) === x) return x;
   const n = bround(V.num(x));
   if (n < 0 || n > 255) V.raise(6);
   return n;
 };
-V.cdbl = function (x) { return V.num(x); };
-V.csng = function (x) { return V.num(x); };
+V.cdbl = function (x) { return typeof x === "number" ? x : V.num(x); };
+V.csng = function (x) { return typeof x === "number" ? x : V.num(x); };
 V.ccur = function (x) { return bround(V.num(x) * 10000) / 10000; };
 V.cbool = function (x) {
   x = dv(x);

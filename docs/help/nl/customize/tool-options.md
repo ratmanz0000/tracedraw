@@ -44,6 +44,7 @@ deze waarden staan ook op de eigenschappenbalk van elk gereedschap.
   glijbeweging in plaats van een sprong; hoe sneller het wiel draait, hoe
   korter. Uit: elke klik zoomt meteen.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
 - [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
 - [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] hoeveel één klik in- of uitzoomt, van 1 tot 100
