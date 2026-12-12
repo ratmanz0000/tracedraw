@@ -790,9 +790,13 @@ impl App {
             }
         }
         let one_group = sel.len() == 1 && matches!(sel[0].kind, ShapeKind::Group { .. });
+        // Grouping and the effect are one step: Undo left the objects
+        // grouped, and took a second Undo to have them as they were.
+        let mark = self.engine.begin_group();
         if sel.len() >= 2 {
             self.group_selection();
         } else if !one_group {
+            self.engine.end_group(mark, "Merge Shapes");
             return;
         }
         // Smoothing from the size of the parts: a quarter of the smallest.
@@ -821,6 +825,7 @@ impl App {
             },
             true,
         );
+        self.engine.end_group(mark, "Merge Shapes");
         self.open_docker(crate::app::DockerTab::Effects);
     }
 
@@ -1625,6 +1630,8 @@ impl App {
     /// Object > Add Perspective: a perspective effect with the corners at
     /// the bounding box (edit them with the Shape tool).
     pub fn add_perspective(&mut self) {
+        // One step for the whole selection: it was a step an object.
+        let mark = self.engine.begin_group();
         for s in self.selected_shapes() {
             let b = s.local_path().bounding_box();
             let corners = [
@@ -1641,6 +1648,7 @@ impl App {
                 effects,
             });
         }
+        self.engine.end_group(mark, "Add Perspective");
         self.set_tool(crate::tools::Tool::Shape);
     }
 
@@ -2867,8 +2875,15 @@ impl App {
             .selected_shapes_target_last()
             .into_iter()
             .filter(|s| matches!(s.kind, ShapeKind::Path { .. }))
+            // Join Curves joins open ends: a closed curve selected along
+            // with the open ones has none and stays the object it is; it
+            // became part of the joined curve before (#5648).
+            .filter(|s| weld || !tracedraw_core::nodes::all_closed(&s.page_path()))
             .collect();
         let Some(last) = shapes.last() else {
+            if !weld {
+                self.status = tr("status.join_gap_too_small");
+            }
             return 0;
         };
         let keep = last.id;

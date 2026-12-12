@@ -1107,7 +1107,8 @@ pub fn background(app: &mut App, ui: &mut Ui, bar: Bar) -> egui::Response {
 
 /// A right click anywhere in `rect`, the part of the window the bar
 /// takes, on its buttons and boxes too, opens the bar's menu, as the
-/// toolbox does (#835). Call after drawing the bar's controls, every
+/// toolbox does (#835); a text box keeps the menu of its text (#5611).
+/// Call after drawing the bar's controls, every
 /// frame: the menu keeps a popup of its own, shown here for as long as it
 /// is open. `opened` says a menu of the bar opened from this click
 /// already (its background got it): showing a second menu then, or one
@@ -1123,7 +1124,11 @@ fn menu_anywhere(app: &mut App, ui: &mut Ui, bar: Bar, rect: Rect, opened: bool)
         && ui.input(|i| {
             i.pointer.secondary_clicked()
                 && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
-        });
+        })
+        // A text box of the bar opens the menu of its text (#5611).
+        && !ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| crate::ui::text_field_menu::field_at(ui.ctx(), p).is_some());
     if !hit && !egui::Popup::is_id_open(ui.ctx(), id) {
         return;
     }

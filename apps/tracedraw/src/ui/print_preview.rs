@@ -900,9 +900,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         }
                     };
                     let st = &mut pv.st;
+                    // The two columns of the marks share one width in both
+                    // grids, so the rows under Crop marks' fields line up
+                    // with those above.
+                    let column = ((ui.available_width() - 16.0) / 2.0).max(0.0);
                     egui::Grid::new("print_preview_marks")
                         .num_columns(2)
                         .spacing([16.0, 4.0])
+                        .min_col_width(column)
                         .show(ui, |ui| {
                             // The bleed limit beside its box, the value the
                             // Print dialog's Bleed limit sets (#1653).
@@ -919,6 +924,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             });
                             ui.checkbox(&mut st.crop_marks, tr("dialog.crop_marks"));
                             ui.end_row();
+                        });
+                    // The crop marks' length, gap and width right under
+                    // their box (#5862): they came after every other mark,
+                    // several rows below it.
+                    crate::ui::dialogs::crop_mark_fields(ui, st);
+                    egui::Grid::new("print_preview_marks_more")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .min_col_width(column)
+                        .show(ui, |ui| {
                             // Objects run past the pages but Bleed is off: the
                             // print cuts them at the page edge, where the crop
                             // marks are, so the marks seem to sit on their
@@ -959,7 +974,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 .rich_tip(tr("print.reverse_order_tip"));
                             ui.end_row();
                         });
-                    crate::ui::dialogs::crop_mark_fields(ui, st);
                     if st.page_info {
                         ui.checkbox(&mut pv.move_info, tr("print.move_info"));
                     }
@@ -3305,7 +3319,7 @@ mod tests {
         let size = crate::splash::DEFAULT_SIZE;
         for code in [
             "en", "es", "pt-BR", "fr", "de", "it", "nl", "pl", "cs", "ru", "tr", "id", "ar", "hi",
-            "bn", "ja", "zh-CN", "zh-TW", "lo", "vi", "eo",
+            "bn", "ja", "ko", "zh-CN", "zh-TW", "lo", "vi", "eo",
         ] {
             crate::i18n::with_thread_language(code, || {
                 let ctx = crate::theme::ui_context();
@@ -3464,6 +3478,42 @@ mod tests {
         assert!(at("dialog.print_bleed").y > at("dialog.fit_to_page").y);
         assert!(at("dialog.mirror").y > at("print.densitometer").y);
         assert!(at("print.grayscale").y > at("dialog.mirror").y);
+    }
+
+    /// #5862: with Crop marks ticked, its length, gap and width come
+    /// right under the box, before Registration marks; they came after
+    /// every other mark, several rows below it. The marks below keep the
+    /// columns of those above.
+    #[test]
+    fn the_crop_mark_fields_come_under_crop_marks() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.print_preview(None);
+        if let Some(pv) = app.print_preview.as_mut() {
+            pv.st.looking_for_printers = false;
+            pv.st.crop_marks = true;
+        }
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = frame_texts(&mut app, &ctx, egui::vec2(1400.0, 900.0));
+        }
+        let at = |key: &str| {
+            let label = tr(key);
+            texts
+                .iter()
+                .find(|(t, _)| *t == label)
+                .map(|(_, r)| r.left_top())
+                .unwrap_or_else(|| panic!("{key} shown"))
+        };
+        let (crop, length) = (at("dialog.crop_marks"), at("print.crop_length"));
+        let registration = at("dialog.registration_marks");
+        assert!(
+            length.y > crop.y && length.y < registration.y,
+            "{length:?} between {crop:?} and {registration:?}"
+        );
+        assert!((registration.x - at("dialog.print_bleed").x).abs() < 2.0);
+        assert!((at("print.color_bars").x - crop.x).abs() < 2.0);
     }
 
     /// The bleed limit is set beside Bleed, before Crop marks, and is the

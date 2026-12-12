@@ -693,6 +693,13 @@ fn fill_row(
     out
 }
 
+/// A background colour given to characters joins the document palette
+/// (and its ink the drawing), in the step that applied it (#6030).
+fn remember_background(app: &mut App, c: Color) {
+    app.add_ink_for(c);
+    app.remember_color(c);
+}
+
 /// The style list: the faces the family has (Regular, SemiBold, Bold
 /// ...), else regular, italic, bold and bold italic. A face of a weight
 /// between is the family named with its weight, so the list shows
@@ -800,6 +807,9 @@ pub(crate) fn char_width_icon(ui: &mut Ui) -> egui::Response {
 /// The character widths a field takes (#2190), percent.
 pub(crate) const CHAR_WIDTH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=1000.0;
 
+/// The underline and strikethrough style lists' usual width.
+const LINE_STYLE_LIST_W: f32 = 150.0;
+
 pub(crate) fn character_panel(
     app: &mut App,
     ui: &mut Ui,
@@ -864,9 +874,25 @@ pub(crate) fn character_panel(
                 "toolbar.underline",
                 "toolbar.underline_desc",
             ));
-        if let Some(picked) =
-            line_style_list(ui, &format!("{salt}_underline"), style, "toolbar.underline")
-        {
+        // The list takes what the row leaves after Strikethrough (and
+        // its tick), up to its usual width, so the row keeps to a docker
+        // that leaves its scroll bar a strip (#5995).
+        let after = 26.0
+            + ui.spacing().item_spacing.x
+            + if show_checks && app.settings.text_docker_checks {
+                CHECK_W + 6.0
+            } else {
+                0.0
+            };
+        let list_w = (ui.available_width() - after - ui.spacing().item_spacing.x)
+            .clamp(110.0, LINE_STYLE_LIST_W);
+        if let Some(picked) = line_style_list(
+            ui,
+            &format!("{salt}_underline"),
+            style,
+            "toolbar.underline",
+            list_w,
+        ) {
             app.text_underline = picked.is_on();
             if span.is_some() {
                 edit_spans(app, move |sp| sp.underline = picked);
@@ -955,6 +981,14 @@ pub(crate) fn character_panel(
     });
     let mut more_bg = false;
     let bg = span.as_ref().and_then(|s| s.background.clone());
+    // The characters' background colour joins the document palette like
+    // the other colours applied (#6030), once the picker is let go.
+    let bg_pending = egui::Id::new("text_background_palette_pending");
+    if !ui.input(|i| i.pointer.any_down()) {
+        if let Some(c) = ui.data_mut(|d| d.remove_temp::<Option<Color>>(bg_pending)).flatten() {
+            remember_background(app, c);
+        }
+    }
     ui.horizontal(|ui| {
         if let Some(f) = fill_row(
             ui,
@@ -964,7 +998,22 @@ pub(crate) fn character_panel(
             bg.as_ref(),
             &mut more_bg,
         ) {
+            // The colour Text > Highlight puts behind characters (#5619).
+            let solid = match &f {
+                Some(tracedraw_core::Fill::Solid(c)) => Some(*c),
+                _ => None,
+            };
+            if let Some(c) = solid {
+                app.settings.highlight_color = c;
+            }
             edit_spans(app, move |sp| sp.background = f.clone());
+            if let Some(c) = solid {
+                if ui.input(|i| i.pointer.any_down()) {
+                    ui.data_mut(|d| d.insert_temp(bg_pending, Some(c)));
+                } else {
+                    remember_background(app, c);
+                }
+            }
         }
         row_check_when(app, ui, "background", show_checks);
     });
@@ -1029,7 +1078,14 @@ pub(crate) fn character_panel(
         }
         let mut c = stroke.as_ref().map_or(app.current_colors.1, |s| s.color);
         if crate::ui::color_picker::color_button(ui, &mut c) {
-            app.apply_outline_color(Some(c));
+            // Dragging in the picker: one step, and the colour joins the
+            // document palette on release, not every shade passed over
+            // (#6030).
+            if app.live_stroke.is_some() || ui.input(|i| i.pointer.any_down()) {
+                app.apply_outline_color_live(c);
+            } else {
+                app.apply_outline_color(Some(c));
+            }
         }
         if ui
             .small_button("\u{2022}\u{2022}\u{2022}")
@@ -1365,10 +1421,16 @@ pub(crate) fn line_style_name(s: LineStyle) -> String {
 
 /// A list of the line styles (#1209) showing `current`, with the tip of
 /// `tip_key`; the style picked, if one was.
-fn line_style_list(ui: &mut Ui, id: &str, current: LineStyle, tip_key: &str) -> Option<LineStyle> {
+fn line_style_list(
+    ui: &mut Ui,
+    id: &str,
+    current: LineStyle,
+    tip_key: &str,
+    width: f32,
+) -> Option<LineStyle> {
     let mut picked = None;
     egui::ComboBox::from_id_salt(id)
-        .width(150.0)
+        .width(width)
         .selected_text(line_style_name(current))
         .show_ui(ui, |ui| {
             for s in LineStyle::ALL {
@@ -1419,6 +1481,7 @@ fn character_styles(app: &mut App, ui: &mut Ui, sp: &TextSpan, first: Option<&Sh
             &format!("{salt}_strikethrough"),
             sp.strikethrough,
             "docker.strikethrough",
+            LINE_STYLE_LIST_W,
         ) {
             edit_spans(app, move |s| s.strikethrough = picked);
         }
@@ -2392,6 +2455,47 @@ mod tests {
         assert_eq!(app.doc().palette.len(), before + 1);
         assert_eq!(app.doc().palette.last(), Some(&tracedraw_core::Color::rgb8(200, 190, 40)));
         assert_eq!(app.doc().find_shape(id).unwrap().fill, Fill::Solid(tracedraw_core::Color::rgb8(200, 190, 40)));
+    }
+
+    /// #6030: dragging in the text outline picker adds only the colour let
+    /// go on to the document palette, not one swatch per shade passed
+    /// over; a background given to the characters joins it too.
+    #[test]
+    fn a_drag_in_the_text_outline_picker_adds_one_palette_colour() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::TextSpan::new("Hi", "Sans", 24.0)],
+                origin: tracedraw_core::geometry::Point::new(10.0, 10.0),
+                frame: None,
+                align: TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .unwrap();
+        app.select(vec![id]);
+        app.apply_outline_width(0.2);
+        let before = app.doc().palette.len();
+        for g in 0..20u8 {
+            app.apply_outline_color_live(Color::rgb8(30, g * 10, 200));
+        }
+        assert_eq!(app.doc().palette.len(), before);
+        app.end_live_stroke();
+        assert_eq!(app.doc().palette.len(), before + 1);
+        let last = Color::rgb8(30, 190, 200);
+        assert_eq!(app.doc().palette.last(), Some(&last));
+        let stroke = app.doc().find_shape(id).unwrap().stroke.clone().unwrap();
+        assert_eq!(stroke.color, last);
+        // One undo step takes the whole drag back.
+        app.undo();
+        let back = app.doc().find_shape(id).unwrap().stroke.clone().unwrap();
+        assert_ne!(back.color, last);
+        app.redo();
+        // The characters' background colour joins the palette.
+        let bg = Color::rgb8(180, 220, 170);
+        edit_spans(&mut app, move |sp| sp.background = Some(Fill::Solid(bg)));
+        remember_background(&mut app, bg);
+        assert!(app.doc().palette.contains(&bg));
     }
 
     /// Every text icon of the panel is in the fonts the app bundles, so

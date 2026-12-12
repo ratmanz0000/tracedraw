@@ -1588,20 +1588,32 @@ fn guide_list(app: &mut App, ui: &mut Ui, kind: Option<GuideKind>, height: f32) 
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let shown: Vec<usize> = guides
+                // Options > Display > "Guidelines listed by type" (#5838):
+                // every guideline, under a heading for its type, instead
+                // of those of the type chosen alone.
+                let grouped = kind.is_some() && app.settings.guides_grouped;
+                let kind = if grouped { None } else { kind };
+                let mut order: Vec<usize> = (0..guides.len()).collect();
+                if grouped {
+                    order.sort_by_key(|&i| GuideKind::ALL.iter().position(|k| *k == GuideKind::of(&guides[i].line)));
+                }
+                let shown: Vec<usize> = order
                     .iter()
-                    .enumerate()
-                    .filter(|(_, g)| kind.is_none_or(|k| k == GuideKind::of(&g.line)))
-                    .map(|(i, _)| i)
+                    .copied()
+                    .filter(|&i| kind.is_none_or(|k| k == GuideKind::of(&guides[i].line)))
                     .collect();
-                for (i, g) in guides.iter().enumerate() {
-                    if kind.is_some_and(|k| k != GuideKind::of(&g.line)) {
-                        continue;
+                let mut heading: Option<GuideKind> = None;
+                for &i in &shown {
+                    let g = &guides[i];
+                    let gk = GuideKind::of(&g.line);
+                    if grouped && heading != Some(gk) {
+                        heading = Some(gk);
+                        ui.label(egui::RichText::new(tr(gk.key())).strong().color(Tokens::ACCENT));
                     }
                     let selected = app.selected_guides.contains(&i);
                     let mut text = guide_text(app, g);
-                    if kind.is_none() {
-                        text = format!("{}  {}", tr(GuideKind::of(&g.line).key()), text);
+                    if kind.is_none() && !grouped {
+                        text = format!("{}  {}", tr(gk.key()), text);
                     }
                     if g.locked {
                         text.push_str(&format!("  ({})", tr("guides.locked")));
@@ -1711,6 +1723,14 @@ pub fn guidelines_docker(app: &mut App, ui: &mut Ui) {
     let mut moved = false;
     ui.horizontal(|ui| {
         ui.label(tr("guides.type"));
+        // Listed by type (#5838): the types side by side, not in a list.
+        if app.settings.guides_grouped {
+            for k in GuideKind::ALL {
+                ui.selectable_value(&mut form.kind, k, tr(k.key()))
+                    .rich_tip(crate::ui::tips::pair("guides.type", "guides.type_desc"));
+            }
+            return;
+        }
         crate::ui::keynav::ComboBox::from_id_salt("guide_type")
             .selected_text(tr(form.kind.key()))
             .width(140.0)

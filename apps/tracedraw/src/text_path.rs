@@ -1413,6 +1413,44 @@ mod tests {
         }
     }
 
+    /// #5929: while a text fitted to a path is scaled with the handles,
+    /// the drag outline shows its letters scaled on the path it stays on,
+    /// as the release leaves them; it showed the text and its path scaled
+    /// together, away from the curve.
+    #[test]
+    fn the_drag_outline_of_a_scaled_fitted_text_stays_on_its_path() {
+        use tracedraw_core::geometry::Shape as _;
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let t = fitted_on_line(&mut app);
+        app.select(vec![t]);
+        // About a point away from the line: the text and its path scaled
+        // together leave the line.
+        let corner = Affine::scale(2.0);
+        assert!(app.resizes_fitted_text(t, corner, &[t]));
+        let before = app.doc().shape(t).expect("text").1.clone();
+        let shown = crate::canvas::transform_outline_paths(&app, &before, corner);
+        let shown = shown
+            .iter()
+            .map(|p| p.bounding_box())
+            .reduce(|a, b| a.union(b))
+            .expect("an outline");
+        app.transform_selection(corner);
+        let after = app.doc().shape(t).expect("text").1.clone();
+        let made = after.page_path().bounding_box();
+        for (a, b) in [
+            (shown.x0, made.x0),
+            (shown.y0, made.y0),
+            (shown.x1, made.x1),
+            (shown.y1, made.y1),
+        ] {
+            assert!((a - b).abs() < 1e-6, "{shown:?} {made:?}");
+        }
+        // Not the text and its path scaled together.
+        let scaled = before.page_path_after(corner).bounding_box();
+        assert!((scaled.y0 - made.y0).abs() > 1.0, "{scaled:?} {made:?}");
+    }
+
     /// #2962: scaling a text fitted to a path with the handles scales its
     /// letters, and the text stays on the path; the path was scaled with
     /// it, so the letters left the curve they were fitted to. With the

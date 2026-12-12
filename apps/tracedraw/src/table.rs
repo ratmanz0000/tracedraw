@@ -349,6 +349,65 @@ impl App {
             .map(|cell| cell.text.clone())
     }
 
+    /// The bar's text fields (font, size, bold, italic, underline,
+    /// strikethrough, alignment) take those of the active cell's text at
+    /// the caret: of the character before it, or of the first one chosen
+    /// (#5744). Read once for each place of the caret and state of the
+    /// drawing; an empty cell leaves the fields as they are. Without this
+    /// the fields kept what the last text object showed, and the next
+    /// change made in the bar put that stale font and size in the cell.
+    pub fn sync_text_bar_from_cell(&mut self) {
+        let Some(e) = self.table_edit.as_ref() else {
+            self.cell_bar_read = None;
+            return;
+        };
+        // A font or size only being tried on is not the cell's own.
+        if self.live_font.is_some() {
+            return;
+        }
+        let Some(rc) = e.cells.first().copied() else {
+            return;
+        };
+        let key = (e.shape, rc, e.caret, e.anchor, self.engine.revision());
+        if self.cell_bar_read == Some(key) {
+            return;
+        }
+        self.cell_bar_read = Some(key);
+        let at = if e.has_selection() {
+            e.selection().0
+        } else {
+            e.caret.saturating_sub(1)
+        };
+        let Some(spans) = self.cell_spans() else {
+            return;
+        };
+        let mut seen = 0usize;
+        let found = spans
+            .iter()
+            .filter(|sp| sp.char_count() > 0)
+            .find(|sp| {
+                seen += sp.char_count();
+                at < seen
+            })
+            .or_else(|| spans.iter().rfind(|sp| sp.char_count() > 0));
+        if let Some(sp) = found {
+            self.text_font = sp.font_family.clone();
+            self.text_size_pt = (sp.size_pt * 100.0).round() / 100.0;
+            self.text_bold = sp.bold;
+            self.text_italic = sp.italic;
+            self.text_underline = sp.underline.is_on();
+            self.text_strikethrough = sp.strikethrough.is_on();
+        }
+        let align = self.table_of(key.0).and_then(|t| {
+            t.cell_index(rc.0, rc.1)
+                .and_then(|i| t.cells.get(i))
+                .map(|c| c.align)
+        });
+        if let Some(a) = align {
+            self.text_align = a;
+        }
+    }
+
     /// Text of the active cell.
     pub fn cell_text(&self) -> String {
         self.cell_spans()

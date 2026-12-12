@@ -114,6 +114,9 @@ pub type PickKey = (u64, usize, bool, (u32, u32));
 /// the turning handle stands over the box, in screen points.
 pub const BOX_GRAB: f32 = 7.0;
 pub const BOX_KNOB: f32 = 22.0;
+/// How much of what the Move tool drags stays on the canvas, in points
+/// of the screen (#5872).
+pub const KEEP_ON_CANVAS: f32 = 32.0;
 
 /// A picture being edited in place.
 pub struct PixelEdit {
@@ -196,6 +199,9 @@ pub struct PixelEdit {
     /// The picture as it was when the editing began (Restore paints it
     /// back).
     pub original: std::rc::Rc<image::RgbaImage>,
+    /// The History, Navigator, Channels, Color and Info panels, the
+    /// snapshots, the rulers and the guides.
+    pub panels: crate::pixel_panels::PanelState,
     /// The Liquify stroke under way.
     pub liquify: Option<crate::pixel_liquify::Liquify>,
     /// The sprayer's drag under way.
@@ -273,6 +279,11 @@ pub struct PixelEdit {
     /// A layer style setting is being dragged (its undo step is already
     /// remembered).
     pub style_drag: bool,
+    /// The Colour Range box, while it is open.
+    pub color_range: Option<crate::pixel_brush::ColorRange>,
+    /// The Transform or Crop box being set, and the two tools' settings.
+    pub quad: Option<crate::pixel_quad::QuadEdit>,
+    pub quad_opts: crate::pixel_quad::QuadOpts,
 }
 
 /// The text layer the Text tool types into.
@@ -316,15 +327,22 @@ impl PixelEdit {
             )
     }
 
-    fn mark(&self, b: Option<Dirty>) {
+    pub(crate) fn mark(&mut self, b: Option<Dirty>) {
         if let Some(b) = b {
+            // The channels protected in the Channels panel stay as they
+            // were before the change.
+            if self.panels.protects() {
+                if let Some(before) = self.history.top() {
+                    crate::pixel_panels::keep_channels(self.panels.protect, before, &mut self.pi, Some(b));
+                }
+            }
             let mut v = self.view.borrow_mut();
             v.dirty = Some(pixel_edit::union(v.dirty, b));
             self.bump();
         }
     }
 
-    fn mark_all(&self) {
+    pub(crate) fn mark_all(&self) {
         let mut v = self.view.borrow_mut();
         v.full = true;
         v.sel_changed = true;
@@ -605,7 +623,8 @@ impl PixelEdit {
     /// Remember the picture before a change.
     fn step(&mut self) {
         self.lights.bake();
-        self.history.push(&self.pi);
+        let label = self.step_label();
+        self.history.push_named(&self.pi, label);
         self.changed = true;
         self.preview = None;
         self.placed_for = None;
@@ -632,6 +651,17 @@ impl PixelEdit {
         }
     }
 
+    /// Put `pi` in place of the picture (a snapshot), after
+    /// [`Self::remember`].
+    pub fn set_picture(&mut self, pi: PixelImage) {
+        self.pi = pi;
+        self.changed = true;
+        self.mark_all();
+        self.preview = None;
+        self.placed_for = None;
+        self.placement = Default::default();
+    }
+
     pub fn redo(&mut self) {
         self.lights.bake();
         if self.history.redo(&mut self.pi) {
@@ -655,6 +685,7 @@ impl PixelEdit {
             let b = f(pi)?;
             if let Some(l) = pi.layers.get_mut(i) {
                 l.text = None;
+                l.fill = None;
             }
             Some(b)
         })
@@ -807,7 +838,11 @@ impl PixelEdit {
         let dims = self.pi.img.dimensions();
         match f(&mut self.pi) {
             Some(b) => {
-                self.history.push(&before);
+                if self.panels.protects() {
+                    crate::pixel_panels::keep_channels(self.panels.protect, &before, &mut self.pi, None);
+                }
+                let label = self.step_label();
+                self.history.push_named(&before, label);
                 self.changed = true;
                 self.preview = None;
                 self.placed_for = None;
@@ -1087,6 +1122,16 @@ impl PixelEdit {
         h
     }
 
+    /// Whether the picture is shown with the Effects panel's effect that
+    /// Apply has not put in it yet.
+    pub fn shows_effect(&self) -> bool {
+        self.effect.is_some()
+            && self.preview_on
+            && !self.effect_applied
+            && self.warp.is_none()
+            && (self.preview.is_some() || self.fx_due)
+    }
+
     fn make_preview(&mut self) {
         self.preview = None;
         self.preview_rev = self.rev.get();
@@ -1144,6 +1189,23 @@ impl App {
         if !pe.paste_pixels(name) {
             self.status = tr("pixel.status.nothing_to_paste");
         }
+    }
+
+    /// Bitmaps > Perspective Crop (#5439): the picture `id` opened in
+    /// place with the Crop tool, its box's corners free to go anywhere;
+    /// set them on the slanted part (a sign, a page photographed at an
+    /// angle) and Enter makes that part a straight picture. False when
+    /// the picture cannot be opened.
+    pub fn perspective_crop(&mut self, id: ShapeId) -> bool {
+        if !self.edit_bitmap_inside(id) {
+            return false;
+        }
+        if let Some(pe) = self.pixel_edit.as_mut() {
+            pe.quad_opts.crop_perspective = true;
+            crate::ui::pixel_mode::choose_tool(pe, PixelTool::Crop);
+        }
+        self.status = tr("status.perspective_crop");
+        true
     }
 
     /// Open the picture `id` for editing in place (Bitmaps > Edit Inside,
@@ -1213,6 +1275,7 @@ impl App {
             rect: *rect,
             size_px,
             original: std::rc::Rc::new(img),
+            panels: Default::default(),
             liquify: None,
             spray: None,
             placement: Default::default(),
@@ -1284,9 +1347,12 @@ impl App {
             },
             text_undo_open: false,
             px_ask: None,
+            quad: None,
+            quad_opts: Default::default(),
             ask_px: Default::default(),
             stroke_at: Default::default(),
             style_drag: false,
+            color_range: None,
         }));
         // No selection handles over the pixels being edited.
         self.selection.clear();
@@ -1303,6 +1369,11 @@ impl App {
         // A text layer being typed into is done (an empty one goes).
         if let Some(pe) = self.pixel_edit.as_mut() {
             pe.end_text();
+            // An effect shown on the picture and not yet applied is
+            // applied: what was seen goes back in the picture (#5736).
+            if pe.shows_effect() {
+                crate::ui::pixel_bar::apply_panel_effect(pe);
+            }
         }
         let Some(pe) = self.pixel_edit.as_ref() else {
             return;
@@ -1484,6 +1555,9 @@ impl App {
         if pe.tool != PixelTool::Move {
             pe.sync_place_preview();
         }
+        // The Transform box goes into the layer, a Crop box is left off,
+        // once another tool is taken.
+        pe.leave_quad_for_other_tool();
         let busy = response.is_pointer_button_down_on();
         pe.keep_preview_current(busy);
         // A run of changes to a text layer's settings ends once nothing
@@ -1497,6 +1571,7 @@ impl App {
         }
         let Some((x, y)) = px else {
             if response.drag_stopped() {
+                end_stroke(pe);
                 pe.lights.end_stroke();
                 if let Some(d) = pe.move_drag.take() {
                     pe.apply_placement(Some(d.b));
@@ -1511,8 +1586,27 @@ impl App {
         let clicked = response.clicked_by(PointerButton::Primary);
         let (w, h) = pe.pi.img.dimensions();
         let inside = x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32;
+        // The pen's pressure (none with the mouse).
+        let pressure = crate::pen::pressure(&response.ctx);
+        // While the Colour Range box is open a click picks a colour from
+        // what is seen: Shift adds it, Alt takes it away.
+        if pe.color_range.is_some() {
+            if clicked && inside {
+                let c = pe.pi.seen_at(x as u32, y as u32).map(|p| p.0);
+                if let (Some(c), Some(cr)) = (c, pe.color_range.as_mut()) {
+                    cr.pick(c, mods.shift, mods.alt);
+                }
+            }
+            return;
+        }
         let mode = select_mode(pe.opts.sel_mode, mods);
         let tool = pe.tool;
+        if matches!(tool, PixelTool::Transform | PixelTool::Crop) {
+            if let Some(key) = pe.quad_input(response, x, y, mods, screen_per_px) {
+                self.status = tr(key);
+            }
+            return;
+        }
         // The Text tool: a click on a text layer types into it, a drag
         // of one moves it, a click elsewhere starts a new one (#4370).
         if tool == PixelTool::Text {
@@ -1656,6 +1750,16 @@ impl App {
                 l.text = None;
             }
             self.status = tr("pixel.status.text_to_pixels");
+        }
+        // A fill layer painted on keeps the pixels painted.
+        if paints && (started || clicked) && !pe.pi.active_locked() {
+            let i = pe.pi.active;
+            if pe.pi.layers.get(i).is_some_and(|l| l.fill.is_some()) {
+                pe.remember();
+                if let Some(l) = pe.pi.layers.get_mut(i) {
+                    l.fill = None;
+                }
+            }
         }
         if paints && pe.pi.active_locked() {
             if started || clicked {
@@ -1883,12 +1987,21 @@ impl App {
                     s = s.with_clone(xform, sample);
                 }
                 if tool == PixelTool::Restore {
-                    s = s.with_original(pe.original.clone());
+                    // A snapshot chosen in the History panel, else the
+                    // picture as opened.
+                    s = match pe.panels.brush_image(&pe.pi) {
+                        Some((img, at)) => s.with_original_at(img, at),
+                        None => s.with_original(pe.original.clone()),
+                    };
                 }
                 if pe.opts.surface && matches!(tool, PixelTool::Brush | PixelTool::Clone) {
                     s = s.with_surface(std::rc::Rc::new(pe.surface_map()));
                 }
-                let b = s.to(&mut pe.pi, x, y);
+                if !clicked {
+                    // The stabilizer's string, screen points to pixels.
+                    s = s.with_stabilizer((x, y), pe.opts.stabilize / screen_per_px.max(1e-6));
+                }
+                let b = s.to_with(&mut pe.pi, x, y, pressure);
                 pe.mark(b);
                 pe.stroke = Some(s);
                 if clicked {
@@ -1897,13 +2010,17 @@ impl App {
             } else if dragged {
                 let pe = &mut **pe;
                 let b = match pe.stroke.as_mut() {
-                    Some(s) => s.to(&mut pe.pi, x, y),
+                    Some(s) => s.to_with(&mut pe.pi, x, y, pressure),
                     None => None,
                 };
                 pe.mark(b);
+                // The airbrush keeps spraying while the pointer rests.
+                if pe.opts.tip == crate::pixel_brush::BrushTip::Airbrush && pe.stroke.is_some() {
+                    response.ctx.request_repaint();
+                }
             }
             if stopped {
-                pe.stroke = None;
+                end_stroke(pe);
             }
             return;
         }
@@ -2052,8 +2169,13 @@ impl App {
                 });
             }
             PixelTool::Eyedropper if clicked && inside => {
+                // Alt picks the second colour.
                 if let Some(q) = pe.pi.seen_at(x as u32, y as u32) {
-                    pe.opts.color = [q[0], q[1], q[2], 255];
+                    if mods.alt {
+                        pe.opts.color2 = [q[0], q[1], q[2], 255];
+                    } else {
+                        pe.opts.color = [q[0], q[1], q[2], 255];
+                    }
                 }
             }
             _ => {}
@@ -2078,6 +2200,7 @@ impl App {
                     close_pen(pe, mode);
                 }
                 Some(pe) if pe.warp.is_some() => pe.apply_warp(),
+                Some(pe) if pe.quad.is_some() => pe.apply_quad(),
                 Some(pe) if pe.tool == PixelTool::Move && !pe.placement.is_identity() => {
                     pe.apply_placement(None)
                 }
@@ -2150,6 +2273,8 @@ impl App {
                 pe.sync_place_preview();
             } else if pe.warp.is_some() {
                 pe.cancel_warp();
+            } else if pe.quad.is_some() {
+                pe.cancel_quad();
             } else if pe.pi.sel.is_some() {
                 pe.set_selection(None);
             } else {
@@ -2293,6 +2418,13 @@ fn move_input(
                 lock != mods.shift,
                 mods.shift,
             );
+            // A strip a finger wide stays on the canvas to grab again:
+            // what goes past its edges is not kept (#5872).
+            if d.handle == BoxHandle::Move {
+                let (w, h) = pe.pi.img.dimensions();
+                pe.placement =
+                    pixel_ops::kept_on_canvas(d.b, &pe.placement, w, h, KEEP_ON_CANVAS / spp);
+            }
             if pe.live_move.is_none() && pe.placement != d.start && pe.live_move_ok() {
                 pe.start_live_move();
             }
@@ -2372,6 +2504,15 @@ pub fn close_pen(pe: &mut PixelEdit, mode: SelectMode) {
 }
 
 /// The end of a drag of a selection tool or the gradient.
+/// A brush stroke let go: the stabilizer's brush is drawn the rest of
+/// the way to the pointer first.
+fn end_stroke(pe: &mut PixelEdit) {
+    if let Some(mut s) = pe.stroke.take() {
+        let b = s.finish(&mut pe.pi);
+        pe.mark(b);
+    }
+}
+
 fn pixel_release(pe: &mut PixelEdit, mods: Modifiers) {
     let mode = select_mode(pe.opts.sel_mode, mods);
     let (w, h) = pe.pi.img.dimensions();
@@ -2782,6 +2923,7 @@ pub fn draw_mapped(
             }
         }
     }
+    crate::pixel_quad::draw_quad(pe, painter, map);
     if pe.tool == PixelTool::Move && pe.warp.is_none() {
         draw_move_box(pe, painter, map);
     }
@@ -2844,6 +2986,23 @@ pub fn draw_mapped(
     // ring stands in for the pointer (none is shown over the picture),
     // with a dot at its centre; a brush too small to see on the screen
     // gets a small cross instead, so the place it paints shows.
+    if pe.tool.is_brush() && pe.tool != PixelTool::Smudge {
+        // The lines the symmetry mirrors across, dashed.
+        let (fw, fh) = (pe.pi.img.width() as f32, pe.pi.img.height() as f32);
+        let c = (pe.opts.sym_center.0 * fw, pe.opts.sym_center.1 * fh);
+        let guides =
+            crate::pixel_brush::symmetry_guides(pe.opts.symmetry, pe.opts.sym_count, c, fw, fh);
+        let st = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1E, 0x7C, 0xE8));
+        for [a, b] in guides {
+            painter.extend(egui::Shape::dashed_line(&[to_screen(a), to_screen(b)], st, 6.0, 4.0));
+        }
+        // The stabilizer's string from the brush to the pointer.
+        if let Some((a, b)) = pe.stroke.as_ref().and_then(|s| s.rope()) {
+            let st = egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE8, 0x3A, 0x1E));
+            painter.line_segment([to_screen(a), to_screen(b)], st);
+            painter.circle_filled(to_screen(a), 2.5, st.color);
+        }
+    }
     if pe.tool.shows_brush_ring() {
         if let Some((x, y)) = pointer {
             let r = pe.opts.size / 2.0;
@@ -3181,6 +3340,35 @@ mod tests {
         pe.effect_applied = false;
         crate::ui::pixel_bar::apply_panel_effect(pe);
         assert_eq!(pe.pi.img, before, "inverted back");
+    }
+
+    /// #5736: an effect shown on the picture and not applied when the
+    /// editing is finished stays in the picture; with the preview off the
+    /// picture is left as it was seen.
+    #[test]
+    fn finish_keeps_the_effect_the_picture_shows() {
+        let (mut app, id) = app_with_picture();
+        let before = pixels(&app, id);
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        pe.effect = Some(crate::fx::new_effect("invert_colors"));
+        pe.refresh_preview();
+        let shown = pe.preview.clone().expect("the effect is shown");
+        app.finish_pixel_edit();
+        assert!(app.pixel_edit.is_none());
+        assert_eq!(pixels(&app, id), shown, "what was seen is kept");
+        assert_ne!(pixels(&app, id), before);
+        app.undo();
+        assert_eq!(pixels(&app, id), before, "one undo step");
+
+        app.edit_bitmap_inside(id);
+        let pe = app.pixel_edit.as_mut().unwrap();
+        pe.effect = Some(crate::fx::new_effect("invert_colors"));
+        pe.preview_on = false;
+        pe.refresh_preview();
+        assert!(pe.preview.is_none());
+        app.finish_pixel_edit();
+        assert_eq!(pixels(&app, id), before, "nothing was shown");
     }
 
     /// #4374: a layer moved partly past the picture's edge and moved back

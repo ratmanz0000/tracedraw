@@ -269,9 +269,16 @@ fn set_title_and_icon_mac(title: &str, icon_data: Option<&IconData>) -> AppIconS
             log::trace!("NSImage::addRepresentation");
             app_icon.addRepresentation(&image_rep);
 
-            profiling::scope!("setApplicationIconImage_");
-            log::trace!("setApplicationIconImage…");
-            app.setApplicationIconImage(Some(&app_icon));
+            // TraceDraw: inside an app bundle the Dock shows the bundle's
+            // own icon; an icon set here replaced it while the program ran,
+            // and an image drawn edge to edge looked bigger in the Dock
+            // than the bundle's icon shown when the program is closed
+            // (#5985). Set only when the program runs on its own.
+            if !super::app_bundle::runs_from_app_bundle(std::env::current_exe().ok().as_deref()) {
+                profiling::scope!("setApplicationIconImage_");
+                log::trace!("setApplicationIconImage…");
+                app.setApplicationIconImage(Some(&app_icon));
+            }
         }
 
         // Change the title in the top bar - for python processes this would be again "python" otherwise.

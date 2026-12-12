@@ -799,6 +799,33 @@ impl App {
     /// (#2827: the object took the colour as its fill); otherwise it
     /// fills the selection. A drop shadow edited with Drop Shadow or
     /// picked on its own takes the colour instead.
+    /// A swatch clicked with the Area Fill tool chosen and Options >
+    /// Color Palette > the swatches give Area Fill its colours on (#5881):
+    /// the colour (`None` the No Color well) becomes the fill, or with
+    /// `outline` the outline, of the areas the tool makes next, and the
+    /// selection keeps its own. `false` when the click is not the tool's.
+    pub fn area_fill_swatch(&mut self, c: Option<tracedraw_core::Color>, outline: bool) -> bool {
+        if !self.settings.palette.area_fill_colors
+            || self.tool != crate::tools::Tool::AreaFill
+            || self.pixel_edit.is_some()
+        {
+            return false;
+        }
+        let (mode, color) = if outline {
+            (&mut self.area_outline_mode, &mut self.area_outline_color)
+        } else {
+            (&mut self.area_fill_mode, &mut self.area_fill_color)
+        };
+        match c {
+            Some(c) => {
+                *color = c;
+                *mode = 1;
+            }
+            None => *mode = 2,
+        }
+        true
+    }
+
     pub fn palette_fill(&mut self, c: tracedraw_core::Color) {
         // The image editing mode: the colour the brush paints.
         if let Some(pe) = self.pixel_edit.as_mut() {
@@ -1021,6 +1048,31 @@ mod tests {
         app.settings.node_bar_one_transparency = true;
         assert!(!node_bar_own_slider(&app, false));
         assert!(node_bar_own_slider(&app, true));
+    }
+
+    /// #5881: with the option on and Area Fill chosen, a swatch sets the
+    /// tool's fill (a right click its outline, No Color none) and leaves
+    /// the selection alone; off, or with another tool, it is not taken.
+    #[test]
+    fn swatches_give_area_fill_its_colours_when_asked() {
+        let mut app = App::headless();
+        let red = Color::rgb8(255, 0, 0);
+        app.set_tool(crate::tools::Tool::AreaFill);
+        assert!(!app.settings.palette.area_fill_colors, "off at first");
+        assert!(!app.area_fill_swatch(Some(red), false));
+        app.settings.palette.area_fill_colors = true;
+        let id = square(&mut app);
+        app.set_tool(crate::tools::Tool::AreaFill);
+        let before = app.doc().find_shape(id).expect("shape").fill.clone();
+        assert!(app.area_fill_swatch(Some(red), false));
+        assert_eq!((app.area_fill_mode, app.area_fill_color), (1, red));
+        assert!(app.area_fill_swatch(Some(Color::BLACK), true));
+        assert_eq!((app.area_outline_mode, app.area_outline_color), (1, Color::BLACK));
+        assert!(app.area_fill_swatch(None, false));
+        assert_eq!(app.area_fill_mode, 2);
+        assert_eq!(app.doc().find_shape(id).expect("shape").fill, before);
+        app.set_tool(crate::tools::Tool::Pick);
+        assert!(!app.area_fill_swatch(Some(red), false));
     }
 
     /// #4465: after a gradient is dragged out its end node is chosen, so a

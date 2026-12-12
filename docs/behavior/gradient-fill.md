@@ -533,3 +533,13 @@ its placement rebuilds the default nodes; W 50, H 120, rotate 30, skew 20,
 X 25, Y -10 round trip through the nodes, the axis is half the default's
 at 30 degrees and the fill's angle follows (tests in
 `ui/fountain_place.rs`).
+
+## Diamond fountain
+
+Diamond runs from the start colour at the centre to the end colour along
+diamonds (|u| + |v|), with the same nodes and angle as Square. Formats
+that do not know it get a square fountain (.cdr) or a linear gradient
+(SVG). Edit Fill > Duplicate copies the picked node; between the ends the
+copy lands half way to the next node.
+
+Test: `style::arrowhead_tests::a_diamond_fill_runs_out_in_diamonds`.

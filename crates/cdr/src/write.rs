@@ -152,7 +152,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     w.shadow_pictures = previews.shadows.iter().map(|p| (p.shape, p)).collect();
     w.painted_bitmaps = Some(&previews.painted_bitmaps);
     w.faces = &previews.fonts;
-    w.tech = fonts::face_tech(&previews.fonts);
+    w.tech = fonts::face_tech(&previews.fonts, previews.embed_fonts);
     w.embed_fonts = previews.embed_fonts;
     w.paragraph_frames = previews.paragraph_frames;
     let mut tree = w.document(doc);
@@ -1793,10 +1793,14 @@ fn page_background_args(v: Ver, c: Color) -> Vec<(u32, Vec<u8>)> {
     ]
 }
 
-/// A colour as style strings write it.
+/// A colour as style strings write it. A spot ink goes out as its
+/// process tint, as the colour records write it, and the registration
+/// colour as 100% of each process ink: both used to fall through to RGB,
+/// so a spot colour opened as an RGB colour (#5893).
 fn colour_spec(c: Color) -> String {
     const NO_ID: &str = "00000000-0000-0000-0000-000000000000";
-    match c {
+    match c.process() {
+        Color::Registration => format!("CMYK,USER,100,100,100,100,100,{NO_ID}"),
         Color::Cmyk { c, m, y, k } => {
             let pct = |x: f32| (x.clamp(0.0, 1.0) * 100.0).round() as u8;
             format!(
@@ -1921,7 +1925,7 @@ fn fountain_type(kind: FountainKind) -> u8 {
         FountainKind::Radial | FountainKind::Points => 2,
         FountainKind::Conical => 3,
         // A shaped gradient is written as a square one (`Fountain::to_plain`).
-        FountainKind::Square | FountainKind::Shaped => 4,
+        FountainKind::Square | FountainKind::Shaped | FountainKind::Diamond => 4,
     }
 }
 
@@ -1975,6 +1979,45 @@ fn dashed_outline_on_object(s: &Shape) -> Option<Shape> {
     (out != *s).then_some(out)
 }
 
+/// Text whose letters all have one width other than their own (#2190),
+/// with that width on the object instead: the records hold no character
+/// width, so the text came back as wide as its font draws it and ended
+/// somewhere else. Stretched about its origin, the object shows the same
+/// letters in the same places. Text in a frame keeps its frame and its
+/// own widths are left out, as before. `None` when nothing changes.
+fn letter_width_on_object(s: &Shape) -> Option<Shape> {
+    let ShapeKind::Text {
+        spans,
+        origin,
+        frame: None,
+        on_path: None,
+        ..
+    } = &s.kind
+    else {
+        return None;
+    };
+    let mut filled = spans.iter().filter(|sp| sp.char_count() > 0);
+    let w = filled.next()?.width_pct;
+    if !(w.is_finite() && w > 0.0)
+        || (w - 100.0).abs() < 1e-6
+        || filled.any(|sp| (sp.width_pct - w).abs() > 1e-6)
+    {
+        return None;
+    }
+    let origin = *origin;
+    let mut out = s.clone();
+    out.transform = s.transform
+        * Affine::translate(origin.to_vec2())
+        * Affine::scale_non_uniform(w / 100.0, 1.0)
+        * Affine::translate(-origin.to_vec2());
+    if let ShapeKind::Text { spans, .. } = &mut out.kind {
+        for sp in spans.iter_mut() {
+            sp.width_pct = 100.0;
+        }
+    }
+    Some(out)
+}
+
 /// A linear fountain placed by its nodes as the fill records can hold
 /// it (#5125): its angle and an edge pad for a run shorter than the
 /// object's box along that angle (`page_box`), the nodes dropped. The
@@ -2008,6 +2051,13 @@ fn linear_handles_as_pad(f: &mut tracedraw_core::Fountain, page_box: Rect) {
 
 /// `fild`: a fill record. See `docs/cdr-format.md` for both layouts.
 fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
+    fild_framed(v, id, fill, None)
+}
+
+/// [`fild`]; `frame` (version 16+, a linear fountain with colours that are
+/// not all opaque) is the fill's run in the object's box as the block
+/// after its colours holds it (see [`fountain_alpha_block`]).
+fn fild_framed(v: Ver, id: u32, fill: &Fill, frame: Option<[f64; 8]>) -> Vec<u8> {
     let fill = match fill {
         Fill::Fountain(f) => {
             // Repeats, mirror, inversion and the shaped kind have no field
@@ -2094,17 +2144,25 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
                     .zeros(5)
                     .u16((s.pos.clamp(0.0, 1.0) * 100.0).round() as u16);
             }
-            inner.zeros(8);
-            if late {
-                // The fill's place and size relative to the object.
-                inner.f64(0.0).f64(0.0).f64(1.0).f64(1.0);
+            // A fountain with clear colours (#5852): the colours end the
+            // body's first part, the block of their alphas follows it.
+            let alpha_frame = frame.filter(|_| late && has_clear_stops(f));
+            if alpha_frame.is_none() {
+                inner.zeros(8);
+                if late {
+                    // The fill's place and size relative to the object.
+                    inner.f64(0.0).f64(0.0).f64(1.0).f64(1.0);
+                }
             }
             let inner = inner.done();
             body.u16(2)
                 .u32(SINCE_13)
                 .u32(inner.len() as u32)
-                .bytes(&inner)
-                .zeros(8);
+                .bytes(&inner);
+            if let Some(frame) = alpha_frame {
+                body.bytes(&fountain_alpha_block(f, frame));
+            }
+            body.zeros(8);
         }
         _ => {
             body.u16(0);
@@ -2119,6 +2177,86 @@ fn fild(v: Ver, id: u32, fill: &Fill) -> Vec<u8> {
         b.zeros(8);
     }
     b.done()
+}
+
+/// Whether any of the colours a fountain's record holds is not opaque.
+fn has_clear_stops(f: &tracedraw_core::Fountain) -> bool {
+    f.stops.iter().take(64).any(|s| s.opacity < 0.999)
+}
+
+/// The block (tag 1700) after a version 16+ fountain's colours that
+/// holds its run and each colour's transparency, as the version 23 file
+/// attached to #5852 has it after its fountain: `frame` (eight doubles:
+/// the run's centre, x and y, then a matrix a, c, e, b, d, f in the
+/// object box's units, as `parse::linear_frame` reads it), a 1, twelve
+/// zero bytes, then five bytes per colour (its alpha, 255 opaque to 0
+/// clear, two zero bytes, its midpoint in percent, a zero). With the
+/// style string's alphas alone the program that saved that file showed
+/// the clear colour opaque until it was clicked there.
+fn fountain_alpha_block(f: &tracedraw_core::Fountain, frame: [f64; 8]) -> Vec<u8> {
+    let mut data = Buf::default();
+    for x in frame {
+        data.f64(x);
+    }
+    data.u32(1).zeros(12);
+    for s in f.stops.iter().take(64) {
+        let alpha = (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mid = (s.mid.clamp(0.0, 1.0) * 100.0).round() as u8;
+        data.u8(alpha).zeros(2).u8(mid).u8(0);
+    }
+    let data = data.done();
+    let mut b = Buf::default();
+    b.u32(1700).u32(data.len() as u32).bytes(&data);
+    b.done()
+}
+
+/// The run of the linear fountain `f` (on the page, its nodes or its
+/// angle and edge pad placing it on `page_box`) in the box `local_box`
+/// of the object's own outline, `to_local` taking the page into the
+/// object's space: as `parse::linear_frame` reads it, the inverse of it.
+fn linear_frame_of(
+    f: &tracedraw_core::Fountain,
+    page_box: Rect,
+    to_local: Affine,
+    local_box: Rect,
+) -> Option<[f64; 8]> {
+    use tracedraw_core::Fountain as F;
+    if f.kind != tracedraw_core::FountainKind::Linear
+        || local_box.width() < 1e-9
+        || local_box.height() < 1e-9
+    {
+        return None;
+    }
+    let h = match f.handles {
+        Some(h) => h,
+        None => {
+            // The angle's run over the box, shortened by the edge pad.
+            let mut h = f.default_handles(page_box);
+            let (s, e) = (F::rel_to_page(page_box, h.start), F::rel_to_page(page_box, h.end));
+            let k = F::rel_to_page(page_box, h.skew);
+            let pad = f.edge_pad.clamp(0.0, 0.49);
+            let d = e - s;
+            let (s2, e2) = (s + d * pad, e - d * pad);
+            let rel = |p: Point| F::page_to_rel(page_box, p);
+            h.start = rel(s2);
+            h.end = rel(e2);
+            h.skew = rel(s2 + (k - s));
+            h
+        }
+    };
+    let local = |r: Point| F::page_to_rel(local_box, to_local * F::rel_to_page(page_box, r));
+    let (start, end, skew) = (local(h.start), local(h.end), local(h.skew));
+    let a = (end - start) / 2.0;
+    if !(a.hypot() > 1e-9 && a.x.is_finite() && a.y.is_finite()) {
+        return None;
+    }
+    let o = (start.to_vec2() + end.to_vec2()) / 4.0;
+    // The bands' axis as long as the run's half, as the files hold it.
+    let mut y = skew - start;
+    if y.hypot() > 1e-12 {
+        y = y * (a.hypot() / y.hypot());
+    }
+    Some([o.x, o.y, a.x, y.x, 0.0, a.y, y.y, 0.0])
 }
 
 /// Bytes of the identity matrix as six doubles.
@@ -3812,7 +3950,7 @@ fn fountain_geometry_json(f: &tracedraw_core::Fountain) -> String {
     let kind = match f.kind {
         FountainKind::Radial => 2,
         FountainKind::Conical => 3,
-        FountainKind::Square => 4,
+        FountainKind::Square | FountainKind::Diamond => 4,
         _ => 1,
     };
     let scale = 1.0 - 2.0 * f.edge_pad.clamp(0.0, 0.49);
@@ -3895,6 +4033,63 @@ pub(crate) const NO_OUTLINE_JSON: &str = concat!(
     r#""width":"0"}"#
 );
 
+/// The `outline` of an object's style string for the outline `s`: all
+/// the members the program's own files of versions 16 to 27 give an
+/// outlined object (#1226: 25 members, `type` 0), in their order, with
+/// the outline's width (hairline 0), colour, nib (`aspect` the stretch in
+/// percent, `angle` in millionths of a degree as the outline record
+/// holds it), place on the line (`justification`), mitre limit in
+/// degrees (#384), dashes, ends, corners and its own flags (#5608,
+/// #5944). Arrowheads go out as curves beside the line, so none here.
+fn outline_style_json(s: &Stroke) -> String {
+    let width = if s.width <= Stroke::HAIRLINE + 1e-9 {
+        0
+    } else {
+        units(s.width)
+    };
+    let caps = match s.cap {
+        tracedraw_core::LineCap::Butt => 0,
+        tracedraw_core::LineCap::Round => 1,
+        tracedraw_core::LineCap::Square => 2,
+    };
+    let join = match s.join {
+        tracedraw_core::LineJoin::Miter => 0,
+        tracedraw_core::LineJoin::Round => 1,
+        tracedraw_core::LineJoin::Bevel => 2,
+    };
+    let justification = match s.position {
+        tracedraw_core::OutlinePosition::Center => 0,
+        tracedraw_core::OutlinePosition::Inside => 1,
+        tracedraw_core::OutlinePosition::Outside => 2,
+    };
+    let aspect = (s.stretch.clamp(0.01, 1.0) * 100.0).round() as u16;
+    let angle = (crate::nib_angle_write(s.nib_angle, s.stretch) * 1_000_000.0).round() as i32;
+    format!(
+        concat!(
+            r#"{{"angle":"{angle}","aspect":"{aspect}","behindFill":"{behind}","color":"{color}","#,
+            r#""dashAdjust":"0","dashDotSpec":"{dash}","dotLength":"0","endCaps":"{caps}","#,
+            r#""joinType":"{join}","justification":"{just}","leftArrow":"|0","#,
+            r#""leftArrowAttributes":"0|0|0|0|0|0|0","matrix":"1,0,0,0,1,0","#,
+            r#""miterLimit":"{miter}","overlapArrow":"0","overprint":"0","#,
+            r#""projectMatrix":"1,0,0,0,1,0","rightArrow":"|0","#,
+            r#""rightArrowAttributes":"0|0|0|0|0|0|0","scaleWithObject":"{scale}","#,
+            r#""screenSpec":"0,0,45000000,60,0","shareArrow":"0","type":"0","#,
+            r#""variableAttributes":"0|0","width":"{width}"}}"#
+        ),
+        angle = angle,
+        aspect = aspect,
+        behind = u8::from(s.behind_fill),
+        color = colour_spec(s.color),
+        dash = dash_dot_spec(Some(s)),
+        caps = caps,
+        join = join,
+        just = justification,
+        miter = Stroke::miter_angle_from_ratio(s.miter_ratio()),
+        scale = u8::from(s.scale_with_object),
+        width = width,
+    )
+}
+
 /// The style string of an object (versions 16+): its fill, outline and
 /// transparency.
 fn object_style_json(
@@ -3924,16 +4119,16 @@ fn object_style_json(
     };
     let outline_part = match stroke {
         // The mitre limit in degrees, where the reader takes it (#384).
-        Some(s) => format!(
-            r#"{{"width":"{}","color":"{}","miterLimit":"{}"}}"#,
-            if s.width <= Stroke::HAIRLINE + 1e-9 {
-                0
-            } else {
-                units(s.width)
-            },
-            colour_spec(s.color),
-            Stroke::miter_angle_from_ratio(s.miter_ratio())
-        ),
+        // The dash pattern, ends and corners too (#5608): the program
+        // that reads the files draws the outline from here, and a dashed
+        // border with none of them came out solid, its corners rounded.
+        //
+        // Every member, in the order the program's own files of versions
+        // 16 to 27 give an outlined object's outline, with `type` 0
+        // (#5944): with width, colour, mitre limit, dashes, ends and
+        // corners alone, a dashed border saved by 0.60 still opened solid
+        // with rounded corners there.
+        Some(s) => outline_style_json(s),
         // As the files of versions 16 to 27 hold an object without an
         // outline: every member with width 0 and no `type`. TraceDraw
         // wrote `{"type":"1","width":"0"}`, a type no file holds; the
@@ -4036,6 +4231,34 @@ fn run_style_json(v: Ver, sp: &TextSpan, fill: Option<&Fill>, tech: &fonts::Face
 /// CMYK black, the colour of text and outlines that set none.
 const BLACK_SPEC: &str = "CMYK,USER,0,0,0,100,100,00000000-0000-0000-0000-000000000000";
 
+/// The `dashDotSpec` member of a style string's outline (#5608): "0" for
+/// a solid line, else the count of the dash pattern's lengths and the
+/// lengths, in widths of the line as the outline record holds them
+/// ("2,1,1": dashes and gaps one width long, as the guides' style of a
+/// version 27 file holds its dotted line). The program that reads the
+/// files draws an object's outline from its style string: a dashed
+/// border written with "0" there came out solid in it.
+fn dash_dot_spec(outline: Option<&Stroke>) -> String {
+    let dash: Vec<u16> = outline
+        .map(|s| {
+            s.dash
+                .iter()
+                .take(10)
+                .map(|d| d.round().clamp(0.0, 65535.0) as u16)
+                .collect()
+        })
+        .unwrap_or_default();
+    if dash.is_empty() || dash.iter().all(|d| *d == 0) {
+        return "0".to_string();
+    }
+    let mut out = dash.len().to_string();
+    for d in dash {
+        out.push(',');
+        out.push_str(&d.to_string());
+    }
+    out
+}
+
 /// The `outline` member of a character style: none (width 0), with the
 /// members files give it; from version 19 `variableAttributes` too, as
 /// every text of the files of versions 19 and 22 to 27 the program's
@@ -4078,8 +4301,9 @@ fn character_outline_json(v: Ver, outline: Option<&Stroke>) -> String {
         ),
         None => (BLACK_SPEC.to_string(), 0, "0", "0", 0, 0, "5".to_string()),
     };
+    let dashes = dash_dot_spec(own);
     format!(
-        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"0","behindFill":"{behind}","miterLimit":"{mitre}","justification":"{place}","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{variable}"width":"{width}"}}"#
+        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"{dashes}","behindFill":"{behind}","miterLimit":"{mitre}","justification":"{place}","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{variable}"width":"{width}"}}"#
     )
 }
 
@@ -4823,7 +5047,7 @@ impl<'a> Writer<'a> {
                                     && f.bold == sp.bold
                                     && f.italic == sp.italic
                             })
-                            .and_then(fonts::drawn_style);
+                            .and_then(|f| fonts::written_style(f, self.embed_fonts));
                         self.drawn_styles.insert(key, d);
                         d
                     }
@@ -4833,7 +5057,9 @@ impl<'a> Writer<'a> {
                         file_sp.italic = italic;
                         match weight {
                             700 => file_sp.bold = true,
-                            400 => {}
+                            // Bold thickened from the regular face goes
+                            // out regular beside it (#5830).
+                            400 => file_sp.bold = false,
                             w => file_sp.set_variation("wght", Some(f64::from(w))),
                         }
                     }
@@ -4897,13 +5123,22 @@ impl<'a> Writer<'a> {
                 .push((png.clone(), key.0, key.1, key.2, id));
             return id;
         }
-        let key = format!("{fill:?}");
+        self.fill_id_framed(fill, None)
+    }
+
+    /// [`Self::fill_id`] for a fill whose record holds its run in the
+    /// object's box (`frame`, see [`fild_framed`]): one record per run.
+    fn fill_id_framed(&mut self, fill: &Fill, frame: Option<[f64; 8]>) -> u32 {
+        let key = match frame {
+            Some(fr) => format!("{fill:?} {fr:?}"),
+            None => format!("{fill:?}"),
+        };
         if let Some(id) = self.fill_ids.get(&key) {
             return *id;
         }
         let id = self.next_fill;
         self.next_fill += 1;
-        self.fills.push(fild(self.v, id, fill));
+        self.fills.push(fild_framed(self.v, id, fill, frame));
         self.fill_ids.insert(key, id);
         id
     }
@@ -6203,12 +6438,26 @@ impl<'a> Writer<'a> {
             Fill::Fountain(f) => {
                 let mut f = f.clone();
                 linear_handles_as_pad(&mut f, s.page_path().bounding_box());
-                crate::turn_fountain(&mut f, transform, -1.0);
+                crate::turn_fountain(&mut f, transform, -1.0, v.0 >= 16);
                 Fill::Fountain(f)
             }
             _ => fill.clone(),
         };
-        let fill_id = self.fill_id(&record_fill);
+        // A linear fountain with clear colours holds its run and their
+        // alphas in its record (#5852), in the box of the object's own
+        // outline.
+        let frame = match fill {
+            Fill::Fountain(f) if v.0 >= 16 && has_clear_stops(f) => {
+                let local = s.local_path().bounding_box();
+                let page = (transform * s.local_path()).bounding_box();
+                let mut plain = f.to_plain(64);
+                crate::mirror_centred_stops(&mut plain);
+                plain.handles = f.handles;
+                linear_frame_of(&plain, page, transform.inverse(), local)
+            }
+            _ => None,
+        };
+        let fill_id = self.fill_id_framed(&record_fill, frame);
         // A calligraphic nib that scales with the object as the file holds
         // it: before the object's matrix (#5427).
         let record_stroke = s.stroke.clone().map(|mut st| {
@@ -6263,7 +6512,7 @@ impl<'a> Writer<'a> {
             // program that reads them hold every one there (#5125): a
             // graded transparency in the style string alone opened
             // opaque in it.
-            if let Some(record) = self.transparency_record(s, transform, fill_id, centre) {
+            if let Some(record) = self.transparency_record(s, transform, fill_id) {
                 args.push((ARG_OPACITY, record));
                 ttil = true;
             }
@@ -6281,6 +6530,14 @@ impl<'a> Writer<'a> {
                 .as_ref()
                 .map_or(GRAPHIC_STYLE_ID, |(_, _, style)| *style);
             args.push((ARG_STYLE, style.to_le_bytes().to_vec()));
+            // Versions 13 to 15 keep a transparency in argument 8000 as
+            // the 117-byte record of the files of those versions (#5725:
+            // saved as them, every transparency went out opaque).
+            if v.tagged() {
+                if let Some(record) = self.transparency_record(s, transform, fill_id) {
+                    args.push((ARG_OPACITY, record));
+                }
+            }
         }
         // A zero 12000 in every version and, in 7 to 12, the zero
         // rotation angle (12030), as every object of the files of those
@@ -6314,11 +6571,9 @@ impl<'a> Writer<'a> {
         if let Some(n) = &s.name {
             args.push((ARG_NAME, name_bytes(v, n)));
         }
-        // From version 13 the argument holds a tagged record (lenses and
-        // transparencies) whose transparency layout is not known yet; the
-        // older bare value made a version 15 file "contain an invalid
-        // object" in the program that wrote the samples. Style strings
-        // carry the transparency from 16.
+        // From version 13 the argument holds the tagged record written
+        // above; the older bare value made a version 15 file "contain an
+        // invalid object" in the program that wrote the samples.
         if s.opacity < 0.999 && !v.tagged() {
             args.push((ARG_OPACITY, opacity_arg(v, s.opacity)));
         }
@@ -6398,7 +6653,6 @@ impl<'a> Writer<'a> {
         s: &Shape,
         transform: Affine,
         fill_id: u32,
-        centre: Point,
     ) -> Option<Vec<u8>> {
         use tracedraw_core::FountainKind;
         let graded = self.graded.get(&s.id).cloned();
@@ -6428,7 +6682,7 @@ impl<'a> Writer<'a> {
                 let kind: u16 = match mask.kind {
                     FountainKind::Radial => 2,
                     FountainKind::Conical => 3,
-                    FountainKind::Square => 4,
+                    FountainKind::Square | FountainKind::Diamond => 4,
                     _ => 1,
                 };
                 // The run's ends on the page, then in the object's space.
@@ -6445,18 +6699,33 @@ impl<'a> Writer<'a> {
                 let page_start = tracedraw_core::Fountain::rel_to_page(page_box, h.start);
                 let page_end = tracedraw_core::Fountain::rel_to_page(page_box, h.end);
                 let (start, end) = (inverse * page_start, inverse * page_end);
-                // The box is on the page as the object's `bbox` (#5399: the
-                // version 22 file of #1544 holds the object's page box
-                // grown to its run there). A box in the object's own space
-                // lay away from the object on the page, and the program
-                // that reads the files showed the run's handles but drew
-                // the object opaque.
-                let run_box = page_box
-                    .union_pt(page_start)
-                    .union_pt(page_end)
-                    - centre.to_vec2();
-                for x in [run_box.x0, run_box.y1, run_box.x1, run_box.y0] {
-                    rec.i32(units(x));
+                // Version 16+: no box, the object's own fill at 33 and -1
+                // at 57, as the version 23 file of #5852 the program that
+                // reads the files saved holds them (fills 1, the object's,
+                // and 2, the greys, at 33 and 105). The grey fill's number
+                // was written at 33 too, with the object's page box
+                // (#5399), and that program still opened the object
+                // opaque. Versions 13 to 15 keep the box on the page.
+                if self.v.style_strings() {
+                    rec.zeros(16);
+                } else {
+                    // The box in the object's own space, as the two
+                    // points: it was the page box, the same only for an
+                    // object drawn at its size, and on an object scaled
+                    // down the points of a linear run fell outside it, so
+                    // the reading program opened it opaque (#5873).
+                    let corners = [
+                        Point::new(page_box.x0, page_box.y0),
+                        Point::new(page_box.x1, page_box.y0),
+                        Point::new(page_box.x1, page_box.y1),
+                        Point::new(page_box.x0, page_box.y1),
+                    ];
+                    let own_box = corners.iter().fold(Rect::from_points(start, end), |r, &c| {
+                        r.union_pt(inverse * c)
+                    });
+                    for x in [own_box.x0, own_box.y1, own_box.x1, own_box.y0] {
+                        rec.i32(units(x));
+                    }
                 }
                 // The mask as a fountain of greys, its angle on the
                 // object's axis as fills are written.
@@ -6467,24 +6736,39 @@ impl<'a> Writer<'a> {
                     };
                     st.opacity = 1.0;
                 }
-                crate::turn_fountain(&mut grey, transform, -1.0);
+                crate::turn_fountain(&mut grey, transform, -1.0, self.v.0 >= 16);
                 let grey_id = self.fill_id(&Fill::Fountain(grey));
-                // A fountain's number at 33 (5, a fountain fill, in the
-                // file of #1544) and 0 at 57, as there.
-                rec.u32(1).u32(grey_id).u16(kind).u16(0);
+                let at_33 = if self.v.style_strings() { fill_id } else { grey_id };
+                rec.u32(1).u32(at_33).u16(kind).u16(0);
                 for x in [start.x, start.y, end.x, end.y] {
                     rec.i32(units(x));
                 }
-                rec.u32(0).f64(0.0).f64(100.0).u32(merge).u32(2).zeros(20);
+                // 125 at 57 in the version 13 and 15 files of #1257.
+                let at_57 = if self.v.style_strings() { u32::MAX } else { 125 };
+                rec.u32(at_57).f64(0.0).f64(100.0).u32(merge).u32(2).zeros(20);
                 rec.u32(grey_id).zeros(8);
             }
             None => {
                 let percent = ((1.0 - s.opacity.clamp(0.0, 1.0)) * 100_000.0).round() / 1000.0;
-                // No box, as in the version 24 file of #1706.
-                rec.zeros(16).u32(1).u32(u32::MAX);
+                // No box, as in the version 24 file of #1706. Versions 13
+                // to 15 mark a uniform transparency with 0 at byte 29 (the
+                // version 15 file of #3222), later ones with 1.
+                let uniform_mark = u32::from(self.v.style_strings());
+                rec.zeros(16).u32(uniform_mark).u32(u32::MAX);
                 rec.u16(0).u16(0).zeros(16);
-                rec.u32(u32::MAX).f64(percent).f64(0.0).u32(merge).u32(2).zeros(20);
-                rec.u32(fill_id).zeros(8);
+                // Version 16+: 0 before the percent and, at 105, a black
+                // uniform fill of its own, as every uniform transparency
+                // of the version 27 file of #6053 holds them. The object's
+                // own fill was written there, and the program that reads
+                // the files saved showed the object opaque (#6053).
+                // Versions 13 to 15 keep -1 and the object's fill.
+                let (at_65, at_105) = if self.v.style_strings() {
+                    (0, self.fill_id(&Fill::Solid(Color::BLACK)))
+                } else {
+                    (u32::MAX, fill_id)
+                };
+                rec.u32(at_65).f64(percent).f64(0.0).u32(merge).u32(2).zeros(20);
+                rec.u32(at_105).zeros(8);
             }
         }
         Some(rec.done())
@@ -6670,6 +6954,15 @@ impl<'a> Writer<'a> {
     }
 
     fn object(&mut self, s: &Shape, centre: Point, depth: usize) -> Placed {
+        // One letter width for the whole text goes out as the object's.
+        let widened;
+        let s = match letter_width_on_object(s) {
+            Some(w) => {
+                widened = w;
+                &widened
+            }
+            None => s,
+        };
         // Dashed characters' outlines go out as the object's (#5138).
         let dashed;
         let s = match dashed_outline_on_object(s) {
@@ -6790,9 +7083,10 @@ impl<'a> Writer<'a> {
             let ev = tracedraw_core::live::evaluate(s);
             let mut all: Vec<Shape> = ev.below.clone();
             let mut main = ev.main.clone();
-            // A graded transparency is written as a uniform one: the mean
-            // opacity of its mask (as files read before masks were).
-            // Version 16+ style strings keep the gradient itself.
+            // Before version 13 a graded transparency is written as a
+            // uniform one: the mean opacity of its mask (as files read
+            // before masks were). From 13 the transparency record keeps
+            // the gradient itself (#5725).
             let graded = s.effects.iter().find_map(|e| match e {
                 tracedraw_core::live::Effect::Transparency {
                     mask: Fill::Fountain(f),
@@ -6811,7 +7105,7 @@ impl<'a> Writer<'a> {
                 }
                 _ => None,
             });
-            if let Some(m) = merge.filter(|_| self.v.style_strings()) {
+            if let Some(m) = merge.filter(|_| self.v.tagged()) {
                 fn ids(s: &Shape, out: &mut Vec<tracedraw_core::ShapeId>) {
                     out.push(s.id);
                     if let ShapeKind::Group { children, .. } = &s.kind {
@@ -6826,7 +7120,7 @@ impl<'a> Writer<'a> {
             }
             match graded {
                 Some((mask, target))
-                    if self.v.style_strings() && matches!(main.kind, ShapeKind::Group { .. }) =>
+                    if self.v.tagged() && matches!(main.kind, ShapeKind::Group { .. }) =>
                 {
                     // A group carries no transparency in the file: each
                     // object it holds takes the group's, its run kept where
@@ -6836,7 +7130,7 @@ impl<'a> Writer<'a> {
                         self.graded.insert(id, (mask, target));
                     }
                 }
-                Some(g) if self.v.style_strings() => {
+                Some(g) if self.v.tagged() => {
                     self.graded.insert(main.id, g);
                 }
                 _ => {
@@ -7090,6 +7384,38 @@ impl<'a> Writer<'a> {
                 // paragraph's.
                 let own_align = *align;
                 let file_spans = self.file_spans(spans);
+                // Bold TraceDraw thickens from a regular face goes out
+                // regular beside the embedded face (#5830); text all of it
+                // so, of one size and colour and with no outline of its
+                // own, takes an outline of its colour as wide as the
+                // thickening, so other programs show it as heavy as here.
+                let kept_source = s;
+                let thickened = file_spans
+                    .as_ref()
+                    .filter(|f| {
+                        s.stroke.is_none()
+                            && !f.is_empty()
+                            && spans.iter().zip(f.iter()).all(|(a, b)| a.bold && !b.bold)
+                            && spans.iter().all(|sp| {
+                                (sp.size_pt - spans[0].size_pt).abs() < 1e-9
+                                    && sp.fill.as_ref().is_none_or(|f| *f == s.fill)
+                            })
+                    })
+                    .and_then(|_| match &s.fill {
+                        Fill::Solid(c) => {
+                            let mut o = s.clone();
+                            let mut st = tracedraw_core::Stroke::new(
+                                *c,
+                                spans[0].size_pt * 25.4 / 72.0 * 0.02,
+                            );
+                            st.join = tracedraw_core::LineJoin::Round;
+                            st.cap = tracedraw_core::LineCap::Round;
+                            o.stroke = Some(st);
+                            Some(o)
+                        }
+                        _ => None,
+                    });
+                let s = thickened.as_ref().unwrap_or(s);
                 // Italic TraceDraw slants from an upright file goes out
                 // upright (#1733); the package's own member keeps the
                 // text, so TraceDraw opens it italic again. The box is the
@@ -7100,7 +7426,7 @@ impl<'a> Writer<'a> {
                         spans
                             .iter()
                             .zip(f.iter())
-                            .any(|(a, b)| a.italic && !b.italic)
+                            .any(|(a, b)| a.italic && !b.italic || a.bold && !b.bold)
                     })
                     .filter(|_| self.v.zip() && self.drawing_effects == 0)
                     .map(|f| {
@@ -7202,7 +7528,7 @@ impl<'a> Writer<'a> {
                         Some((record, character, style_for(*align))),
                         centre,
                     );
-                    self.keep_slanted(s, slant_kept, usdn_before);
+                    self.keep_slanted(kept_source, slant_kept, usdn_before);
                     return placed;
                 }
                 // The character settings of the first run, the width of
@@ -7243,7 +7569,7 @@ impl<'a> Writer<'a> {
                     Some((record, character, style_for(*align))),
                     centre,
                 );
-                self.keep_slanted(s, slant_kept, usdn_before);
+                self.keep_slanted(kept_source, slant_kept, usdn_before);
                 placed
             }
             _ => {

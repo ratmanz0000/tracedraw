@@ -726,7 +726,7 @@ impl App {
             })
             .collect();
         if !cmds.is_empty() {
-            let _ = self.run_batch_keeping_lines("Space Rows and Columns", &cmds);
+            let _ = self.run_batch_keeping_lines(crate::quick_cmds::ROWS_COLUMNS_LABEL, &cmds);
         }
     }
 
@@ -1142,10 +1142,19 @@ impl App {
             return;
         }
         // Make everything a curve first so Combine has paths to merge.
+        // One step with the Combine: a rectangle combined with an
+        // ellipse took two Undos, the first leaving them as curves.
+        // The curve takes the look of the object picked last (picked
+        // with a marquee, the bottom one), as Weld does (#5826: it took
+        // the top one's).
+        let style = self.combine_style();
+        let mark = self.engine.begin_group();
         self.convert_to_curves();
         self.run(Command::Combine {
             shapes: shapes.clone(),
+            style,
         });
+        self.engine.end_group(mark, "Combine");
         // The result keeps the id of the part on top, which is not the
         // last one picked when they were picked from the top down: select
         // the one that is left. The selection named a part combined away,
@@ -1294,10 +1303,19 @@ impl App {
         true
     }
 
+    /// The object whose look Combine gives the curve: the target of the
+    /// shaping commands, the one picked last or, picked with a marquee,
+    /// the bottom one (#5826).
+    fn combine_style(&self) -> Option<tracedraw_core::ShapeId> {
+        self.selected_shapes_target_last().last().map(|s| s.id)
+    }
+
     /// [`Self::combine`] on objects of one group: made curves, then one
-    /// curve of them all with the top one's fill and outline, in the
-    /// group where the bottom one was; one undo step.
+    /// curve of them all with the look of the object picked last (see
+    /// [`Self::combine_style`]), in the group where the bottom one was;
+    /// one undo step.
     fn combine_in_group(&mut self, ids: Vec<tracedraw_core::ShapeId>) {
+        let style = self.combine_style();
         let mark = self.engine.begin_group();
         self.convert_to_curves();
         let Some(group) = self.shared_group(&ids) else {
@@ -1331,9 +1349,12 @@ impl App {
                 closed: !any_open,
             },
         );
-        combined.fill = top.fill.for_result(top.transform, &combined.page_path());
-        combined.stroke = top.stroke.clone();
-        combined.opacity = top.opacity;
+        let look = style
+            .and_then(|id| parts.iter().find(|s| s.id == id))
+            .unwrap_or(&top);
+        combined.fill = look.fill.for_result(look.transform, &combined.page_path());
+        combined.stroke = look.stroke.clone();
+        combined.opacity = look.opacity;
         let gone: Vec<_> = parts.iter().map(|s| s.id).collect();
         if let Some(cmd) = self.regroup_command(group, &gone, bottom.id, vec![combined]) {
             if let Err(e) = self.engine.run(&cmd) {
@@ -1862,7 +1883,17 @@ impl App {
     }
 
     /// Import a raster image as a bitmap object at the page centre (96 dpi).
+    /// One undo step, named Import: the picture, its inks, its link to the
+    /// file and the pages of a TIFF's other pictures come and go together
+    /// (#5882: the link was a step of its own, so the first Ctrl+Z seemed
+    /// to do nothing and Ctrl+Shift+Z had two steps to bring back).
     pub fn import_bitmap(&mut self, path: &std::path::Path) {
+        let mark = self.engine.begin_group();
+        self.import_bitmap_steps(path);
+        self.engine.end_group(mark, "Import");
+    }
+
+    fn import_bitmap_steps(&mut self, path: &std::path::Path) {
         let bytes = match crate::files::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -3707,6 +3738,61 @@ mod smoke_tests {
         let result = app.selected_shapes().first().cloned().expect("result");
         assert_eq!(result.fill, Fill::Solid(purple));
         assert_eq!(colour_at(&app, 145.0, 110.0), (128, 0, 128));
+    }
+
+    /// #5826: Combine gives the curve the look of the object picked last,
+    /// as Weld does, wherever it lies; picked with a marquee, the bottom
+    /// one's. Inside a group too.
+    #[test]
+    fn combine_takes_the_look_of_the_object_picked_last() {
+        use tracedraw_core::{Color, Fill};
+        let red = Fill::Solid(Color::rgb8(255, 0, 0));
+        let blue = Fill::Solid(Color::rgb8(0, 0, 255));
+        let two = |app: &mut App| {
+            let mut ids = Vec::new();
+            for (x, f) in [(10.0, &red), (40.0, &blue)] {
+                let id = app
+                    .new_shape(ShapeKind::Rect {
+                        rect: Rect::new(x, 10.0, x + 20.0, 30.0),
+                        radius: 0.0,
+                        corners: None,
+                    })
+                    .expect("rectangle");
+                app.select(vec![id]);
+                app.apply_fill(f.clone());
+                ids.push(id);
+            }
+            (ids[0], ids[1])
+        };
+        let fill_after = |app: &App| app.selected_shapes().first().map(|s| s.fill.clone());
+        // The bottom (red) one picked last: red, though blue is on top.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![top, bottom]);
+        app.combine();
+        assert_eq!(app.selection.len(), 1);
+        assert_eq!(fill_after(&app), Some(red.clone()));
+        // The top one picked last: blue.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![bottom, top]);
+        app.combine();
+        assert_eq!(fill_after(&app), Some(blue.clone()));
+        // A marquee: the bottom one's look, as Weld takes.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![bottom, top]);
+        app.marquee_selection = Some(app.selection.clone());
+        app.combine();
+        assert_eq!(fill_after(&app), Some(red.clone()));
+        // Objects of one group, picked inside it.
+        let mut app = App::headless();
+        let (bottom, top) = two(&mut app);
+        app.select(vec![bottom, top]);
+        app.group_selection();
+        app.select(vec![top, bottom]);
+        app.combine();
+        assert_eq!(fill_after(&app), Some(red));
     }
 
     /// The sequence a user runs through: draw one of everything, then

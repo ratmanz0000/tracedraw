@@ -648,6 +648,35 @@ pub fn placed_corners(b: Dirty, p: &Placement) -> [(f32, f32); 4] {
     [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)].map(|(u, v)| to_picture(b, p, u, v))
 }
 
+/// Placement `p` of box `b` moved back, by whole pixels, so at least
+/// `keep` pixels of the placed box (all of it when smaller) stay on a
+/// canvas `w` by `h`: the Move tool puts what it moves into the canvas,
+/// so a box dragged off it all left nothing to grab and its pixels out
+/// of reach (#5872).
+pub fn kept_on_canvas(b: Dirty, p: &Placement, w: u32, h: u32, keep: f32) -> Placement {
+    let corners = placed_corners(b, p);
+    let span = |f: fn(&(f32, f32)) -> f32| {
+        corners
+            .iter()
+            .map(f)
+            .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
+    };
+    let back = |(lo, hi): (f32, f32), side: f32| {
+        let k = keep.min(hi - lo).min(side).max(0.0);
+        if hi < k {
+            (k - hi).ceil()
+        } else if lo > side - k {
+            -(lo - (side - k)).ceil()
+        } else {
+            0.0
+        }
+    };
+    let mut out = *p;
+    out.dx += back(span(|c| c.0), w as f32);
+    out.dy += back(span(|c| c.1), h as f32);
+    out
+}
+
 /// The scale handles: the corners and the middles of the sides.
 pub fn scale_handles(b: Dirty, p: &Placement) -> Vec<(BoxHandle, (f32, f32))> {
     let (hx, hy) = half(b, p);
@@ -768,6 +797,43 @@ pub fn drag_box(
 
 #[cfg(test)]
 mod tests {
+    /// A box dragged off the canvas comes back to keep a strip of it on
+    /// the canvas, on every side and turned; one left on it stays (#5872).
+    #[test]
+    fn a_box_dragged_off_the_canvas_keeps_a_strip_on_it() {
+        use super::{kept_on_canvas, placed_corners, Placement};
+        let b = [10, 10, 60, 40];
+        let at = |dx: f32, dy: f32| Placement {
+            dx,
+            dy,
+            ..Placement::default()
+        };
+        let kept = kept_on_canvas(b, &at(-500.0, 0.0), 100, 80, 16.0);
+        assert_eq!((kept.dx, kept.dy), (-44.0, 0.0), "right edge at 16");
+        let kept = kept_on_canvas(b, &at(500.0, 900.0), 100, 80, 16.0);
+        assert_eq!(
+            (kept.dx, kept.dy),
+            (74.0, 54.0),
+            "left and top edges at 84 and 64"
+        );
+        let inside = at(20.0, -5.0);
+        assert_eq!(kept_on_canvas(b, &inside, 100, 80, 16.0), inside);
+        // Turned: the corners decide.
+        let turned = Placement {
+            angle: 45.0,
+            ..at(-400.0, 0.0)
+        };
+        let kept = kept_on_canvas(b, &turned, 100, 80, 16.0);
+        let right = placed_corners(b, &kept)
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::MIN, f32::max);
+        assert!((16.0..17.0).contains(&right), "{right}");
+        // A box smaller than the strip stays whole on the canvas.
+        let small = kept_on_canvas([0, 0, 4, 4], &at(-50.0, 0.0), 100, 80, 16.0);
+        assert_eq!(small.dx, 0.0);
+    }
+
     use super::*;
 
     fn pic(w: u32, h: u32, c: [u8; 4]) -> PixelImage {

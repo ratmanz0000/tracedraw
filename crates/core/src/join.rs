@@ -112,9 +112,10 @@ fn meet(a: Point, da: Vec2, b: Point, db: Vec2) -> Option<Point> {
 /// Append to `a` the joint to `b`'s start and `b` itself; returns the
 /// joined subpath and the element index (in its own elements, move-to
 /// counted) of a corner made by extending, for a fillet.
-fn joint(a: &Open, b: &Open, mode: JoinMode) -> (Open, Option<usize>) {
-    let mut out = a.clone();
+fn joint(a: Open, b: &Open, mode: JoinMode) -> (Open, Option<usize>) {
     let (pa, pb) = (a.end(), b.start);
+    let (da, db) = (a.end_dir(), b.start_dir());
+    let mut out = a;
     let mut corner = None;
     let gap = (pb - pa).hypot();
     let straight = |out: &mut Open| {
@@ -124,7 +125,7 @@ fn joint(a: &Open, b: &Open, mode: JoinMode) -> (Open, Option<usize>) {
     };
     match mode {
         JoinMode::Chamfer => straight(&mut out),
-        JoinMode::Bezier => match (a.end_dir(), b.start_dir()) {
+        JoinMode::Bezier => match (da, db) {
             (Some(da), Some(db)) if gap > 1e-12 => {
                 let h = gap / 3.0;
                 out.els.push(PathEl::CurveTo(pa + da * h, pb - db * h, pb));
@@ -132,7 +133,7 @@ fn joint(a: &Open, b: &Open, mode: JoinMode) -> (Open, Option<usize>) {
             _ => straight(&mut out),
         },
         JoinMode::Extend | JoinMode::Fillet(_) => {
-            let x = match (a.end_dir(), b.start_dir()) {
+            let x = match (da, db) {
                 (Some(da), Some(db)) if gap > 1e-12 => meet(pa, da, pb, db),
                 _ => None,
             };
@@ -243,6 +244,49 @@ fn to_path(subs: &[(Open, bool)]) -> BezPath {
     p
 }
 
+/// The pairs of `ends` (a number and a place each) no further apart than
+/// `gap`, with their distance, the lower number first. The ends are
+/// sorted into squares as wide as the gap, so only neighbours are
+/// measured.
+fn near_pairs(ends: &[(usize, Point)], gap: f64) -> Vec<(f64, usize, usize)> {
+    let cell = gap.max(1e-9);
+    let key = |p: Point| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (n, (_, p)) in ends.iter().enumerate() {
+        if p.x.is_finite() && p.y.is_finite() {
+            grid.entry(key(*p)).or_default().push(n);
+        }
+    }
+    let mut out = Vec::new();
+    for (n, (e, p)) in ends.iter().enumerate() {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            continue;
+        }
+        let (cx, cy) = key(*p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(there) = grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &m in there {
+                    if m <= n {
+                        continue;
+                    }
+                    let (f, q) = ends[m];
+                    // The two ends of one subpath close it; an end is
+                    // never joined to itself.
+                    let d = (*p - q).hypot();
+                    if d <= gap {
+                        out.push((d, (*e).min(f), (*e).max(f)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Join the open subpaths of `paths` (all in one space) whose ends lie
 /// within `gap` of each other; returns the joined outline and the number
 /// of joints made.
@@ -278,62 +322,95 @@ pub fn join_curves(paths: &[BezPath], mode: JoinMode, gap: f64) -> (BezPath, usi
         }
     }
     let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
-    let mut joints = 0;
-    loop {
-        // The nearest pair of free ends within the gap.
-        let mut best: Option<(f64, usize, bool, usize, bool)> = None;
-        for i in 0..subs.len() {
-            if subs[i].1 || subs[i].0.els.is_empty() {
-                continue;
-            }
-            for j in i..subs.len() {
-                if subs[j].1 || subs[j].0.els.is_empty() {
-                    continue;
-                }
-                for (ei, pi) in [(false, subs[i].0.start), (true, subs[i].0.end())] {
-                    for (ej, pj) in [(false, subs[j].0.start), (true, subs[j].0.end())] {
-                        // One subpath: its end against its start only.
-                        if i == j && (ei == ej || ei) {
-                            continue;
-                        }
-                        let d = (pi - pj).hypot();
-                        if d <= gap && best.is_none_or(|b| d < b.0) {
-                            best = Some((d, i, ei, j, ej));
-                        }
-                    }
-                }
-            }
+    // The free ends: two for each open subpath with a segment, numbered
+    // 2k (its start) and 2k + 1 (its end). A joint uses up two ends and
+    // moves no other, so the pairs of ends within the gap are found once
+    // and taken nearest first; looking for the nearest pair again after
+    // every joint took minutes with a few thousand curves (#5647).
+    let free: Vec<usize> = (0..subs.len())
+        .filter(|k| !subs[*k].1 && !subs[*k].0.els.is_empty())
+        .collect();
+    let at = |subs: &[(Open, bool)], e: usize| {
+        if e.is_multiple_of(2) {
+            subs[e / 2].0.start
+        } else {
+            subs[e / 2].0.end()
         }
-        let Some((_, i, ei, j, ej)) = best else {
-            break;
+    };
+    let mut pairs: Vec<(f64, usize, usize)> = near_pairs(
+        &free
+            .iter()
+            .flat_map(|k| [2 * k, 2 * k + 1])
+            .map(|e| (e, at(&subs, e)))
+            .collect::<Vec<_>>(),
+        gap,
+    );
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    // The chain each end is a free end of now, and whether it is that
+    // chain's end (not its start); `None` once the end is joined.
+    let mut place: Vec<Option<(usize, bool)>> = vec![None; subs.len() * 2];
+    // Each chain's subpath and the ends it starts and ends with; a
+    // chain joined into another one is gone.
+    let mut chains: Vec<Option<(Open, bool)>> = Vec::with_capacity(subs.len());
+    let mut chain_ends: Vec<(usize, usize)> = Vec::with_capacity(subs.len());
+    for (k, sub) in subs.into_iter().enumerate() {
+        if !sub.1 && !sub.0.els.is_empty() {
+            place[2 * k] = Some((k, false));
+            place[2 * k + 1] = Some((k, true));
+        }
+        chains.push(Some(sub));
+        chain_ends.push((2 * k, 2 * k + 1));
+    }
+    let mut joints = 0;
+    for (_, e1, e2) in pairs {
+        let (Some(p1), Some(p2)) = (place[e1], place[e2]) else {
+            continue;
+        };
+        // The chain earlier in the outline takes the other one in.
+        let ((i, ei, e1), (j, ej, e2)) = if p1.0 <= p2.0 {
+            ((p1.0, p1.1, e1), (p2.0, p2.1, e2))
+        } else {
+            ((p2.0, p2.1, e2), (p1.0, p1.1, e1))
         };
         joints += 1;
+        place[e1] = None;
+        place[e2] = None;
         if i == j {
-            let (mut o, corner) = close(&subs[i].0, mode);
+            let Some((sub, _)) = chains[i].take() else {
+                continue;
+            };
+            let (mut o, corner) = close(&sub, mode);
             if let (JoinMode::Fillet(r), Some(c)) = (mode, corner) {
                 o = fillet_at(o, true, c, r);
             }
-            subs[i] = (o, true);
+            chains[i] = Some((o, true));
             continue;
         }
+        let (Some((a, _)), Some((b, _))) = (chains[i].take(), chains[j].take()) else {
+            continue;
+        };
         // A ends at its chosen end, B starts at its chosen end.
-        let a = if ei {
-            subs[i].0.clone()
-        } else {
-            subs[i].0.reversed()
-        };
-        let b = if ej {
-            subs[j].0.reversed()
-        } else {
-            subs[j].0.clone()
-        };
-        let (mut o, corner) = joint(&a, &b, mode);
+        let a = if ei { a } else { a.reversed() };
+        let b = if ej { b.reversed() } else { b };
+        let (mut o, corner) = joint(a, &b, mode);
         if let (JoinMode::Fillet(r), Some(c)) = (mode, corner) {
             o = fillet_at(o, false, c, r);
         }
-        subs[i] = (o, false);
-        subs.remove(j);
+        chains[i] = Some((o, false));
+        // The joined chain runs from A's other end to B's other end.
+        let other = |ends: (usize, usize), used: usize| {
+            if ends.0 == used {
+                ends.1
+            } else {
+                ends.0
+            }
+        };
+        let (start, end) = (other(chain_ends[i], e1), other(chain_ends[j], e2));
+        chain_ends[i] = (start, end);
+        place[start] = Some((i, false));
+        place[end] = Some((i, true));
     }
+    let subs: Vec<(Open, bool)> = chains.into_iter().flatten().collect();
     (to_path(&subs), joints)
 }
 
@@ -351,6 +428,76 @@ mod tests {
 
     fn nodes(p: &BezPath) -> Vec<Point> {
         crate::nodes::nodes(p).into_iter().map(|n| n.pos).collect()
+    }
+
+    /// Thousands of short curves end to end, in any order and direction,
+    /// are one curve at once (#5647): the nearest ends were looked for
+    /// anew after every joint, which took minutes.
+    #[test]
+    fn thousands_of_pieces_join_at_once() {
+        let n = 6000usize;
+        let at = |k: usize| {
+            let t = k as f64 * 0.01;
+            Point::new(t.cos() * (50.0 + t), t.sin() * (50.0 + t))
+        };
+        // The pieces in a mixed order, every third one backwards.
+        let mut pieces: Vec<BezPath> = (0..n)
+            .map(|k| {
+                let k = (k * 3571) % n;
+                let (a, b) = (at(k), at(k + 1));
+                if k % 3 == 0 {
+                    line((b.x, b.y), (a.x, a.y))
+                } else {
+                    line((a.x, a.y), (b.x, b.y))
+                }
+            })
+            .collect();
+        // A closed square among them stays as it is.
+        let mut square = BezPath::new();
+        square.move_to((500.0, 500.0));
+        square.line_to((510.0, 500.0));
+        square.line_to((510.0, 510.0));
+        square.close_path();
+        pieces.insert(7, square);
+        let started = std::time::Instant::now();
+        let (p, joints) = join_curves(&pieces, JoinMode::Chamfer, 0.001);
+        assert!(started.elapsed().as_secs() < 20);
+        assert_eq!(joints, n - 1);
+        let els = p.elements();
+        assert_eq!(els.iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), 2);
+        assert_eq!(els.iter().filter(|e| matches!(e, PathEl::ClosePath)).count(), 1);
+        // One curve from the first point to the last, every node kept.
+        let ns = nodes(&p);
+        assert_eq!(ns.len(), n + 1 + 3);
+        let ends = [at(0), at(n)];
+        let open: Vec<Point> = ns
+            .iter()
+            .copied()
+            .filter(|q| ends.iter().any(|e| (*e - *q).hypot() < 1e-9))
+            .collect();
+        assert_eq!(open.len(), 2);
+    }
+
+    /// The nearest ends join first, whatever the order of the curves.
+    #[test]
+    fn the_nearest_ends_join_first() {
+        // B's start is 1 from A's end, C's start 0.5 from it.
+        let a = line((0.0, 0.0), (10.0, 0.0));
+        let b = line((11.0, 0.0), (20.0, 0.0));
+        let c = line((10.0, 0.5), (10.0, 9.0));
+        let (p, n) = join_curves(&[a, b, c], JoinMode::Chamfer, 2.0);
+        // A joins C; B's start then has no free end within the gap.
+        assert_eq!(n, 1);
+        let ns = nodes(&p);
+        assert_eq!(
+            ns[..4],
+            [
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 0.5),
+                Point::new(10.0, 9.0)
+            ]
+        );
     }
 
     #[test]

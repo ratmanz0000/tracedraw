@@ -67,6 +67,24 @@ fn shows_other_than_its_fill(s: &tracedraw_core::Shape) -> bool {
     (several && !matches!(s.kind, ShapeKind::Bitmap { .. })) || s.opacity < 1.0 || effects
 }
 
+/// Whether a transparency is all that makes `s` show other than its own
+/// colour: one plain fill (or a picture) seen through, no gradient and
+/// no other effect. Its own colour is then known, and is what the
+/// eyedropper reads with "Pick the real colour of see-through objects"
+/// on (#5661).
+fn only_see_through(s: &tracedraw_core::Shape) -> bool {
+    use tracedraw_core::live::Effect;
+    let plain = matches!(s.fill, Fill::Solid(_) | Fill::None)
+        || matches!(s.kind, ShapeKind::Bitmap { .. });
+    let veiled = s.opacity < 1.0
+        || s.effects.iter().any(|e| matches!(e, Effect::Transparency { .. }));
+    plain
+        && veiled
+        && s.effects
+            .iter()
+            .all(|e| matches!(e, Effect::Transparency { .. } | Effect::Lens(_)))
+}
+
 /// Whether the outline of `s` lets what lies beneath show through: the
 /// object's opacity below 1, or a transparency on its outline (or on
 /// fill and outline) that is not wholly opaque. A merge mode alone at
@@ -427,6 +445,47 @@ pub fn reading_of(
     }
 }
 
+/// How far (mm) the drop shadow, blurs, glows and feathers of `s` and
+/// of the objects in it spread past their outlines.
+fn spread_of(s: &tracedraw_core::Shape, depth: u32) -> f64 {
+    use tracedraw_core::live::Effect;
+    let mut r: f64 = 0.0;
+    if let Some(sh) = &s.shadow {
+        r = r.max(sh.blur.abs() + sh.offset.x.abs().max(sh.offset.y.abs()));
+    }
+    for e in &s.effects {
+        r = r.max(match e {
+            Effect::OuterShadow { offset, blur, .. } => blur.abs() + offset.hypot(),
+            Effect::Glow { blur, .. } => blur.abs(),
+            Effect::GaussianBlur { radius, pins } => {
+                tracedraw_core::live::blur_reach(*radius, pins)
+            }
+            Effect::Feather { radius } => radius.abs(),
+            _ => 0.0,
+        });
+    }
+    if depth < 16 {
+        match &s.kind {
+            ShapeKind::Group { children } => {
+                for c in children {
+                    r = r.max(spread_of(c, depth + 1));
+                }
+            }
+            ShapeKind::ClipFrame { contents, .. } => {
+                for c in contents {
+                    r = r.max(spread_of(c, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    if r.is_finite() {
+        r.min(1000.0)
+    } else {
+        0.0
+    }
+}
+
 impl App {
     /// The colour eyedropper's readout, while a colour eyedropper waits
     /// to sample: the Colour Eyedropper in Select mode, or a colour
@@ -671,20 +730,49 @@ impl App {
         } else {
             96.0 / 25.4
         };
-        let n = f64::from(self.eyedropper_sample.max(1));
-        let half = n / px_per_mm / 2.0;
-        let area = tracedraw_core::geometry::Rect::new(p.x - half, p.y - half, p.x + half, p.y + half);
-        let pm = tracedraw_render::render_area_image(self.doc(), self.page, area, px_per_mm * 25.4)?;
+        let n = self.eyedropper_sample.max(1);
+        let half = f64::from(n) / px_per_mm / 2.0;
+        // Drawn with a margin of what blurs, glows and shadows spread
+        // over around `p`: drawn alone, the few pixels read had nothing
+        // round them to blur, so a blurred object's soft edge read as
+        // the paper and its middle as the sharp fill (#5849).
+        let margin = ((self.effect_reach_at(p) * px_per_mm).ceil()).clamp(0.0, 256.0) as u32;
+        let grow = half + f64::from(margin) / px_per_mm;
+        let area =
+            tracedraw_core::geometry::Rect::new(p.x - grow, p.y - grow, p.x + grow, p.y + grow);
+        let pm =
+            tracedraw_render::render_area_image(self.doc(), self.page, area, px_per_mm * 25.4)?;
         let (mut r, mut g, mut b, mut cnt) = (0u64, 0u64, 0u64, 0u64);
-        for px in pm.pixels() {
-            let c = px.demultiply();
-            r += u64::from(c.red());
-            g += u64::from(c.green());
-            b += u64::from(c.blue());
-            cnt += 1;
+        for y in margin..(margin + n).min(pm.height()) {
+            for x in margin..(margin + n).min(pm.width()) {
+                let Some(px) = pm.pixel(x, y) else { continue };
+                let c = px.demultiply();
+                r += u64::from(c.red());
+                g += u64::from(c.green());
+                b += u64::from(c.blue());
+                cnt += 1;
+            }
         }
         let ch = |v: u64| v.checked_div(cnt).map(|v| v.min(255) as u8);
         Some(Color::rgb8(ch(r)?, ch(g)?, ch(b)?))
+    }
+
+    /// How far (mm) the blurs, glows, feathers and drop shadows of the
+    /// objects reaching `p` spread past their own outline: what must be
+    /// drawn round `p` for the colour shown there to be right.
+    fn effect_reach_at(&self, p: Point) -> f64 {
+        let mut reach: f64 = 0.0;
+        for l in self.page_layers().into_iter().filter(|l| l.visible) {
+            for s in l.shapes.iter().filter(|s| s.visible) {
+                // A blur of three box passes spreads three times its
+                // radius.
+                let r = 3.0 * spread_of(s, 0);
+                if r > 0.0 && self.visual_bounds(s).inflate(r, r).contains(p) {
+                    reach = reach.max(r);
+                }
+            }
+        }
+        reach.clamp(0.0, 100.0)
     }
 
     /// [`App::sample_color_at`] with the pictures decoded by `decode`
@@ -810,7 +898,7 @@ impl App {
                 walk(s, p, &mut out);
                 if let Some(sh) = s.shadow.as_ref().filter(|_| s.visible) {
                     if self.shadow_reaches(s, sh, p) {
-                        out.push(sh.color);
+                        out.push(self.shadow_color(sh));
                     }
                 }
             }
@@ -862,9 +950,39 @@ impl App {
                     .union(b)
                     .inflate(reach, reach)
                     .contains(p)
-                    .then(|| shared_model([sh.color]))
+                    .then(|| shared_model([self.shadow_color(sh)]))
             })
             .flatten()
+    }
+
+    /// The colour a drop shadow is read in: its own, but the plain RGB
+    /// black every new shadow starts with is the document's black, 100 %
+    /// K in a CMYK document, so the shadow reads in CMYK there (#5849).
+    fn shadow_color(&self, sh: &tracedraw_core::Shadow) -> Color {
+        if sh.color == Color::BLACK {
+            self.doc().metadata.primary_color_mode.black()
+        } else {
+            sh.color
+        }
+    }
+
+    /// The colour model of the fill of the topmost object with an effect
+    /// (a blur, a glow, a feather…) whose drawing reaches `p` beyond its
+    /// outline, when not RGB: a blurred CMYK object's soft edge reads in
+    /// CMYK, not in the screen's RGB (#5849).
+    fn effect_model_at(&self, p: Point) -> Option<&'static str> {
+        self.page_layers()
+            .into_iter()
+            .rev()
+            .filter(|l| l.visible)
+            .flat_map(|l| l.shapes.iter().rev())
+            .filter(|s| s.visible)
+            .find(|s| {
+                let r = 3.0 * spread_of(s, 0);
+                (shows_other_than_its_fill(s) || s.raster_fx.is_some())
+                    && self.visual_bounds(s).inflate(r, r).contains(p)
+            })
+            .and_then(|s| shared_model(fill_colors(&s.fill)))
     }
 
     /// [`App::sample_color_with`] reading `leaf` (page space) when given,
@@ -889,8 +1007,10 @@ impl App {
                 // shown (#4051).
                 None => {
                     let c = self.shown_color_at(p).filter(|c| *c != Color::WHITE)?;
-                    // A drop shadow reads in its colour's model (#4438).
-                    return Some(match self.shadow_model_at(p) {
+                    // A drop shadow reads in its colour's model (#4438),
+                    // a blur's or a glow's edge in its object's (#5849).
+                    let model = self.shadow_model_at(p).or_else(|| self.effect_model_at(p));
+                    return Some(match model {
                         Some(m) => self.shown_in_model(c, m, p),
                         None => c,
                     });
@@ -898,6 +1018,11 @@ impl App {
             }
         };
         let s = &s;
+        // With the option on, an object that is only see-through gives
+        // its own colour, not the mix shown with what lies beneath: the
+        // picture traced from at half transparency gives its pixel, a
+        // veiled shape its fill (#5661).
+        let own = self.settings.eyedropper_through_transparency && only_see_through(s);
         if outline {
             if let Some(st) = &s.stroke {
                 return Some(st.color);
@@ -919,7 +1044,7 @@ impl App {
         // own model. What shows there was read and given back in the
         // fill's inks, so a black outline round a yellow CMYK fill gave a
         // colour of yellow ink, or one no object had (#5185).
-        if !outline && !beneath && shows_other_than_its_fill(s) {
+        if !outline && !beneath && !own && shows_other_than_its_fill(s) {
             if let Some(st) = s.stroke.as_ref().filter(|_| !matches!(s.fill, Fill::None)) {
                 // Within the outline as drawn: a hairline does not take
                 // the gradient's edge from it.
@@ -937,7 +1062,7 @@ impl App {
                 }
             }
         }
-        if !outline && !beneath && shows_other_than_its_fill(s) {
+        if !outline && !beneath && !own && shows_other_than_its_fill(s) {
             // A gradient, a transparency, a merge mode or an effect: the
             // colour is read as the drawing shows it there, with what
             // shows through, not as the object's first colour (#4051).
@@ -1060,7 +1185,12 @@ impl App {
                     let py = (fx.rect.y1 - lp.y) / fx.rect.height() * fx.height_px as f64;
                     painted_average(&img, px, py, self.eyedropper_sample)
                 }) {
-                    return Some(c);
+                    // In the model its fill was made in: a CMYK object
+                    // blurred reads in CMYK (#5849).
+                    return Some(match shared_model(fill_colors(&s.fill)) {
+                        Some(m) => self.shown_in_model(c, m, p),
+                        None => c,
+                    });
                 }
             }
         }
@@ -1409,6 +1539,100 @@ impl App {
         }
     }
 
+    /// A click of the Color Eyedropper with Options > Edit > "Eyedropper
+    /// colours the selection" on and objects selected (#5666): a plain
+    /// click gives them the fill and outline of the object clicked, one
+    /// undo step; Shift+click gives them the colour clicked on as their
+    /// fill or outline, whichever X chose, Alt the other one. False when
+    /// the click is left to the eyedropper as usual: the option off,
+    /// nothing selected, a click on the selection itself or on nothing.
+    pub fn eyedropper_to_selection_click(&mut self, p: Point, shift: bool, alt: bool) -> bool {
+        if !self.settings.eyedropper_to_selection || self.selection.is_empty() || self.mask.picking
+        {
+            return false;
+        }
+        let Some(id) = self.hit_test_to_read(p) else {
+            return false;
+        };
+        if self.selection.contains(&id) {
+            return false;
+        }
+        let targets: Vec<tracedraw_core::Shape> =
+            self.selected_rc().as_ref().clone();
+        if targets.is_empty() {
+            return false;
+        }
+        if shift || alt {
+            let Some(c) = self.sample_color_at(p, false) else {
+                return false;
+            };
+            self.keep_sampled_color(c);
+            if self.color_target_outline != alt {
+                self.apply_outline_color(Some(c));
+            } else {
+                self.apply_fill(Fill::Solid(c));
+            }
+            return true;
+        }
+        let Some(a) = self.sample_attrs_at(p) else {
+            return false;
+        };
+        let src = a.fill_source.as_deref().cloned().unwrap_or_else(|| targets[0].clone());
+        let mut cmds = crate::copy_props::fill_commands(&a.fill, &src, &targets);
+        cmds.extend(crate::copy_props::clear_character_outlines(&targets));
+        cmds.push(Command::SetStroke {
+            shapes: targets.iter().map(|t| t.id).collect(),
+            stroke: a.stroke.clone(),
+        });
+        if let Err(e) = self.engine.run_batch("Copy Attributes", &cmds) {
+            self.status = e.to_string();
+            return false;
+        }
+        if let Fill::Solid(c) = a.fill {
+            self.keep_sampled_color(c);
+        }
+        self.eyedropper_apply = false;
+        true
+    }
+
+    /// X with Options > Edit > "X, Shift+X and D for fill and outline"
+    /// on (#5666): the Color Eyedropper's Shift+click colours the outline
+    /// instead of the fill, or the fill again.
+    pub fn toggle_color_target(&mut self) {
+        self.color_target_outline = !self.color_target_outline;
+        self.status = crate::i18n::tr(if self.color_target_outline {
+            "status.color_target_outline"
+        } else {
+            "status.color_target_fill"
+        });
+    }
+
+    /// D with the same option on (#5666): the selected objects take the
+    /// fill and outline new objects of their kind get (Default
+    /// Properties), one undo step.
+    pub fn default_fill_outline(&mut self) {
+        let targets: Vec<tracedraw_core::Shape> =
+            self.selected_rc().as_ref().clone();
+        let mut cmds = Vec::new();
+        for t in &targets {
+            let mut d = t.clone();
+            self.doc().defaults.apply_to(&mut d);
+            let one = std::slice::from_ref(t);
+            cmds.extend(crate::copy_props::fill_commands(&d.fill, &d, one));
+            cmds.extend(crate::copy_props::clear_character_outlines(one));
+            cmds.push(Command::SetStroke {
+                shapes: vec![t.id],
+                stroke: d.stroke.clone(),
+            });
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Copy Attributes", &cmds) {
+            self.status = e.to_string();
+        }
+    }
+
     /// The Color Eyedropper's sampled colour kept for Apply and shown in
     /// the Color docker, without going onto the selection.
     fn keep_sampled_color(&mut self, c: Color) {
@@ -1606,6 +1830,75 @@ mod tests {
             Some(Color::Cmyk { c, y, .. }) => assert!(c > 0.6 && y < 0.4, "{c} {y}"),
             other => panic!("not CMYK: {other:?}"),
         }
+    }
+
+    /// #5661: with the option on, a see-through shape or picture gives
+    /// its own colour, not the mix with what shows through; off (the
+    /// default) it reads as shown, and a gradient always does.
+    #[test]
+    fn see_through_objects_give_their_own_colour_when_asked() {
+        let mut app = App::headless();
+        assert!(!app.settings.eyedropper_through_transparency);
+        let red = rect(&mut app, Rect::new(0.0, 0.0, 40.0, 30.0));
+        app.run(Command::SetFill {
+            shapes: vec![red],
+            fill: Fill::Solid(Color::rgb8(255, 0, 0)),
+        });
+        let blue = rect(&mut app, Rect::new(20.0, 0.0, 60.0, 30.0));
+        app.run(Command::SetFill {
+            shapes: vec![blue],
+            fill: Fill::Solid(Color::rgb8(0, 0, 255)),
+        });
+        app.run(Command::SetOpacity {
+            shapes: vec![blue],
+            opacity: 0.5,
+        });
+        // A picture of one orange, half see-through, beside them.
+        let mut img = image::RgbaImage::new(8, 8);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([240, 120, 40, 255]);
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let pic = app.engine.new_shape_id();
+        let mut shape = tracedraw_core::Shape::new(
+            pic,
+            ShapeKind::Bitmap {
+                rect: Rect::new(70.0, 0.0, 100.0, 30.0),
+                width_px: 8,
+                height_px: 8,
+                png: png.into(),
+                fx: None,
+            },
+        );
+        shape.fill = Fill::None;
+        shape.stroke = None;
+        let layer = app.active_layer().expect("a layer");
+        app.run(Command::AddShape { layer, shape });
+        app.run(Command::SetOpacity {
+            shapes: vec![pic],
+            opacity: 0.5,
+        });
+        app.select(Vec::new());
+        let over_red = Point::new(30.0, 15.0);
+        let on_picture = Point::new(85.0, 15.0);
+        let [r, _, b] = app.sample_color_at(over_red, false).expect("mix").to_rgb8();
+        assert!(r > 90 && b < 170, "off: read as shown, {r} {b}");
+        let [r, g, _] = app.sample_color_at(on_picture, false).expect("pale").to_rgb8();
+        assert!(r > 240 && g > 170, "off: the picture's pale mix with the paper, {r} {g}");
+        app.settings.eyedropper_through_transparency = true;
+        assert_eq!(
+            app.sample_color_at(over_red, false),
+            Some(Color::rgb8(0, 0, 255)),
+            "the see-through shape's own fill"
+        );
+        assert_eq!(
+            app.sample_color_at(on_picture, false),
+            Some(Color::rgb8(240, 120, 40)),
+            "the see-through picture's own pixel"
+        );
     }
 
     /// #4672: a colour shown on screen reads back as the inks of the
@@ -1810,6 +2103,78 @@ mod tests {
         app.eyedropper_click(Point::new(45.0, 5.0), false, false, false);
         let sb = app.doc().find_shape(b).expect("b");
         assert_eq!(sb.fill, Fill::Solid(Color::rgb8(r, g, b8)));
+    }
+
+    /// #5849: in a CMYK document, a CMYK object with a Gaussian Blur, a
+    /// drop shadow of the black every shadow starts with and an object
+    /// with a bitmap blur read in CMYK, inside and on the soft edge
+    /// beyond the outline; they read in RGB.
+    #[test]
+    fn effects_read_in_cmyk_in_a_cmyk_document() {
+        use tracedraw_core::document::PrimaryColorMode;
+        let mut app = App::headless();
+        let mode = |app: &mut App, m: PrimaryColorMode| {
+            let mut md = app.doc().metadata.clone();
+            md.primary_color_mode = m;
+            app.run(Command::SetMetadata { metadata: md });
+        };
+        mode(&mut app, PrimaryColorMode::Cmyk);
+        let magenta = Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 };
+        let blurred = rect(&mut app, Rect::new(0.0, 0.0, 40.0, 40.0));
+        app.run(Command::SetFill {
+            shapes: vec![blurred],
+            fill: Fill::Solid(magenta),
+        });
+        app.run(Command::SetEffects {
+            shape: blurred,
+            effects: vec![tracedraw_core::live::Effect::GaussianBlur {
+                radius: 4.0,
+                pins: Vec::new(),
+            }],
+        });
+        let shadowed = rect(&mut app, Rect::new(100.0, 0.0, 120.0, 20.0));
+        app.run(Command::SetFill {
+            shapes: vec![shadowed],
+            fill: Fill::Solid(Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 }),
+        });
+        app.run(Command::SetShadow {
+            shapes: vec![shadowed],
+            shadow: Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::geometry::Vec2::new(6.0, -6.0),
+                opacity: 1.0,
+                blur: 0.0,
+                ..Default::default()
+            }),
+        });
+        let fx = rect(&mut app, Rect::new(0.0, 100.0, 20.0, 120.0));
+        app.run(Command::SetFill {
+            shapes: vec![fx],
+            fill: Fill::Solid(Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 }),
+        });
+        let mut blur = crate::fx::new_effect("gaussian_blur");
+        blur.params.insert("radius".into(), 3.0);
+        app.select(vec![fx]);
+        app.add_bitmap_effect(blur);
+        assert!(app.doc().find_shape(fx).expect("fx").raster_fx.is_some(), "{}", app.status);
+        app.select(Vec::new());
+        let model = |app: &App, p: Point| app.sample_color_at(p, false).map(|c| c.model_name());
+        assert_eq!(model(&app, Point::new(20.0, 20.0)), Some("CMYK"), "blur inside");
+        assert_eq!(model(&app, Point::new(41.5, 20.0)), Some("CMYK"), "blur edge");
+        // Just inside the outline the blur fades the magenta: it read
+        // the sharp fill, drawn with nothing round it to blur.
+        assert_ne!(app.sample_color_at(Point::new(39.0, 20.0), false), Some(magenta));
+        assert_eq!(model(&app, Point::new(123.0, -3.0)), Some("CMYK"), "shadow");
+        assert_eq!(model(&app, Point::new(10.0, 110.0)), Some("CMYK"), "bitmap blur");
+        // The shadow alone reads its black ink.
+        match app.sample_color_at(Point::new(123.0, -3.0), false) {
+            Some(Color::Cmyk { c, m, y, k }) => {
+                assert!(c < 0.05 && m < 0.05 && y < 0.05 && k > 0.9, "{c} {m} {y} {k}")
+            }
+            other => panic!("not CMYK: {other:?}"),
+        }
+        // In an RGB document the starting black stays RGB.
+        mode(&mut app, PrimaryColorMode::Rgb);
+        assert_eq!(model(&app, Point::new(123.0, -3.0)), Some("RGB"), "rgb document");
     }
 
     /// A colour the Color Eyedropper samples shows in the Colour panel
@@ -3105,5 +3470,95 @@ mod tests {
         assert_eq!(app.doc().find_shape(b).expect("b").fill, Fill::Solid(red));
         assert_eq!(app.tool, crate::tools::Tool::Pick);
         assert_eq!(app.selection, vec![b]);
+    }
+
+    /// #5666: with Options > Edit > "Color Eyedropper: click gives the
+    /// selection the clicked object's colors" on, a plain click gives the
+    /// selection the fill and outline of the object clicked in one undo
+    /// step; Shift+click the colour as the fill, or the outline once X
+    /// chose it, and Alt the other one. Off, the outline stays as it was.
+    #[test]
+    fn the_eyedropper_option_colours_the_selection_from_the_object_clicked() {
+        let red = Color::rgb8(200, 0, 0);
+        let blue = Color::rgb8(0, 0, 200);
+        let setup = |on: bool| {
+            let mut app = App::headless();
+            app.settings.eyedropper_to_selection = on;
+            let a = rect(&mut app, Rect::new(0.0, 0.0, 20.0, 20.0));
+            let b = rect(&mut app, Rect::new(40.0, 0.0, 60.0, 20.0));
+            app.run(Command::SetFill {
+                shapes: vec![b],
+                fill: Fill::Solid(red),
+            });
+            app.run(Command::SetStroke {
+                shapes: vec![b],
+                stroke: Some(tracedraw_core::Stroke {
+                    color: blue,
+                    width: 2.0,
+                    ..Default::default()
+                }),
+            });
+            app.select(vec![a]);
+            (app, a)
+        };
+        let inside_b = Point::new(50.0, 10.0);
+        let (mut app, a) = setup(true);
+        let before = app.doc().find_shape(a).expect("a").clone();
+        assert!(app.eyedropper_to_selection_click(inside_b, false, false));
+        let sa = app.doc().find_shape(a).expect("a").clone();
+        assert_eq!(sa.fill, Fill::Solid(red));
+        let st = sa.stroke.clone().expect("outline");
+        assert_eq!((st.color, st.width), (blue, 2.0));
+        assert_eq!(app.selection, vec![a], "the selection stays");
+        app.undo();
+        let back = app.doc().find_shape(a).expect("a");
+        assert_eq!((&back.fill, &back.stroke), (&before.fill, &before.stroke), "one step");
+        // Shift: the colour clicked on, as the fill.
+        assert!(app.eyedropper_to_selection_click(inside_b, true, false));
+        let sa = app.doc().find_shape(a).expect("a").clone();
+        assert_eq!(sa.fill, Fill::Solid(red));
+        assert_eq!(sa.stroke, before.stroke);
+        // X chose the outline: Shift colours the outline, Alt the fill.
+        app.undo();
+        app.toggle_color_target();
+        assert!(app.color_target_outline);
+        assert!(app.eyedropper_to_selection_click(inside_b, true, false));
+        let sa = app.doc().find_shape(a).expect("a").clone();
+        assert_eq!(sa.stroke.as_ref().map(|s| s.color), Some(red));
+        assert_eq!(sa.fill, before.fill);
+        app.undo();
+        assert!(app.eyedropper_to_selection_click(inside_b, false, true));
+        assert_eq!(app.doc().find_shape(a).expect("a").fill, Fill::Solid(red));
+        // A click on the selection itself or on nothing is left as usual.
+        assert!(!app.eyedropper_to_selection_click(Point::new(10.0, 10.0), false, false));
+        assert!(!app.eyedropper_to_selection_click(Point::new(200.0, 200.0), false, false));
+        // Off: the eyedropper as it was; the outline is never taken.
+        let (mut app, a) = setup(false);
+        assert!(!app.eyedropper_to_selection_click(inside_b, false, false));
+        app.eyedropper_click(inside_b, false, false, false);
+        assert_eq!(app.doc().find_shape(a).expect("a").stroke, before.stroke);
+    }
+
+    /// #5666: D gives the selection the default fill and outline of its
+    /// kind, in one undo step.
+    #[test]
+    fn d_gives_the_selection_the_default_fill_and_outline() {
+        let mut app = App::headless();
+        let a = rect(&mut app, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let first = app.doc().find_shape(a).expect("a").clone();
+        app.run(Command::SetFill {
+            shapes: vec![a],
+            fill: Fill::Solid(Color::rgb8(0, 150, 0)),
+        });
+        app.run(Command::SetStroke {
+            shapes: vec![a],
+            stroke: None,
+        });
+        app.select(vec![a]);
+        app.default_fill_outline();
+        let sa = app.doc().find_shape(a).expect("a");
+        assert_eq!((&sa.fill, &sa.stroke), (&first.fill, &first.stroke));
+        app.undo();
+        assert_eq!(app.doc().find_shape(a).expect("a").stroke, None);
     }
 }

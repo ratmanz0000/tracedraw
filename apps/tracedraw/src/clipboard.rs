@@ -116,9 +116,17 @@ fn read_native_paste_once(seq: Option<u32>, mark: Option<Mark>) -> Result<Prepar
         } else {
             Vec::new()
         };
+        // Cells copied in a spreadsheet: their HTML too, for their look
+        // (#5600).
+        let html = text
+            .as_deref()
+            .filter(|t| crate::table_clipboard::spreadsheet_cells(t))
+            .and_then(|_| cb.get().html().ok())
+            .filter(|h| h.to_ascii_lowercase().contains("<table"));
         Ok::<_, String>(ClipboardContent {
             text,
             files,
+            html,
             ..Default::default()
         })
     })
@@ -227,6 +235,9 @@ pub struct ClipboardContent {
     /// Vector data another drawing program copied: SVG, PDF or EMF bytes
     /// (#2514). Pasted as objects before the picture the same copy holds.
     pub vector: Option<Vec<u8>>,
+    /// The HTML a spreadsheet copies its cells as too, read only when the
+    /// text is cells: the table pasted keeps their look (#5600).
+    pub html: Option<String>,
 }
 
 impl ClipboardContent {
@@ -385,6 +396,7 @@ fn read_system_text_and_files() -> ClipboardContent {
         image: None,
         files,
         vector: None,
+        html: None,
     }
 }
 
@@ -626,6 +638,7 @@ fn read_text_and_files() -> ClipboardContent {
             image: None,
             files,
             vector: None,
+            html: None,
         }
     })
     .map(|mut content| {
@@ -1520,6 +1533,7 @@ impl App {
                     image: None,
                     files: stored.clone(),
                     vector: None,
+                    html: None,
                 },
                 || image,
             );
@@ -1529,6 +1543,7 @@ impl App {
                 image,
                 files: stored.clone(),
                 vector: None,
+                html: None,
             });
         }
         for path in &stored {
@@ -1851,6 +1866,7 @@ impl App {
             image,
             files,
             vector,
+            html,
         } = content;
         self.paste_with(
             None,
@@ -1859,6 +1875,7 @@ impl App {
                 image: None,
                 files,
                 vector,
+                html,
             },
             || image,
         );
@@ -1926,8 +1943,19 @@ impl App {
                 self.paste_as_svg(&t);
             }
         } else if let (true, Some(t)) = (cells, content.text.as_deref()) {
-            let rows = crate::table_clipboard::parse_tsv(t);
-            self.paste_rows_as_table(&rows);
+            // With the cells' look when the copy holds it (#5600).
+            let styled = content
+                .html
+                .as_deref()
+                .and_then(crate::html_table::parse)
+                .filter(|h| h.rows.len() == crate::table_clipboard::parse_tsv(t).len());
+            match styled {
+                Some(h) => self.paste_table(h.to_table()),
+                None => {
+                    let rows = crate::table_clipboard::parse_tsv(t);
+                    self.paste_rows_as_table(&rows);
+                }
+            }
         } else if let Some(img) = content.image {
             self.paste_as_bitmap(img);
         } else if let Some(t) = content.text {

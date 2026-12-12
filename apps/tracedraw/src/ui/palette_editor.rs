@@ -1026,6 +1026,34 @@ fn selected_row(ui: &mut egui::Ui, st: &mut PaletteEditorState, read_only: bool,
                         .map_or(c, |(_, c)| *c),
                 ));
             });
+            // Every model's values at once, with decimals, a large
+            // viewer and the colour before beside it (#5601).
+            let value_editable = !read_only && !(document && matches!(c, Color::Spot { .. }));
+            if value_editable {
+                egui::CollapsingHeader::new(tr("dialog.color_precise"))
+                    .id_salt("palette_editor_precise")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let before_id = egui::Id::new(("palette_editor_before", i));
+                        let before: Color = ui.data(|d| d.get_temp(before_id)).unwrap_or(c);
+                        ui.data_mut(|d| d.insert_temp(before_id, before));
+                        let mut edited = c;
+                        if crate::ui::color_picker::precise_editor(
+                            ui,
+                            egui::Id::new("palette_editor_precise_editor"),
+                            &mut edited,
+                            before,
+                        ) && edited != c
+                        {
+                            st.remember(Some(Edit::ColorValue(i)));
+                            let spot = matches!(c, Color::Spot { .. });
+                            let value = crate::ui::dialogs::palette_entry_color(&name, edited, spot);
+                            if let Some(e) = st.draft.as_mut().and_then(|d| d.colors.get_mut(i)) {
+                                e.1 = value;
+                            }
+                        }
+                    });
+            }
         }
         many => {
             ui.label(trf(

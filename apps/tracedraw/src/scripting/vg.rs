@@ -79,6 +79,45 @@ fn palette_json(name: &str, colors: &[(String, Color)]) -> Value {
     })
 }
 
+/// The colours pictures among `shapes` (in groups and frames too) use
+/// most, up to `max` a picture, joined to `out` when not there yet.
+/// Pixels are counted in steps of 8 a channel, so noise does not split
+/// one colour into many; fully transparent pixels are left out.
+fn bitmap_colors(shapes: &[Shape], max: usize, out: &mut Vec<Color>) {
+    for s in shapes {
+        match &s.kind {
+            ShapeKind::Bitmap { png, .. } => {
+                let Ok(img) = crate::files::decode_picture(png) else {
+                    continue;
+                };
+                let img = img.to_rgba8();
+                let mut counts = std::collections::HashMap::<[u8; 3], u64>::new();
+                for p in img.pixels() {
+                    if p[3] == 0 {
+                        continue;
+                    }
+                    let q = |v: u8| (v & 0xF8) | 0x04;
+                    *counts.entry([q(p[0]), q(p[1]), q(p[2])]).or_default() += 1;
+                }
+                let mut ranked: Vec<_> = counts.into_iter().collect();
+                ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                for ([r, g, b], _) in ranked.into_iter().take(max) {
+                    let c = Color::rgb8(r, g, b);
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+            ShapeKind::Group { children } => bitmap_colors(children, max, out),
+            ShapeKind::ClipFrame { frame, contents } => {
+                bitmap_colors(std::slice::from_ref(frame), max, out);
+                bitmap_colors(contents, max, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn ids(a: &Value, key: &str) -> Vec<ShapeId> {
     a.get(key)
         .and_then(|v| v.as_array())
@@ -577,6 +616,7 @@ impl HostInner {
                 let keep = list[0];
                 self.run(Command::Combine {
                     shapes: list.clone(),
+                    style: None,
                 })?;
                 let id = if self.doc.find_shape(keep).is_some() {
                     keep
@@ -1018,6 +1058,60 @@ impl HostInner {
                     .map(|c| (self.ink_name(*c).unwrap_or_default(), *c))
                     .collect();
                 palette_json(&self.doc.title, &colors)
+            }
+            // Document.AddColorsToDocPalette (#5835): every colour the
+            // drawing uses joins the document palette after the ones
+            // already there; with AddBitmapColors, also the colours
+            // pictures use most, up to MaxBitmapColors a picture.
+            "vg_add_doc_colors" => {
+                let mut colors = self.doc.palette.clone();
+                let all: Vec<Shape> = self
+                    .doc
+                    .all_layers()
+                    .flat_map(|l| l.shapes.iter().cloned())
+                    .collect();
+                crate::app::App::colors_of(&all, &mut colors);
+                if a.get("bitmaps").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let max = a.get("max").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let max = if max >= 1.0 {
+                        max.min(256.0) as usize
+                    } else {
+                        16
+                    };
+                    bitmap_colors(&all, max, &mut colors);
+                }
+                if colors != self.doc.palette {
+                    self.run(Command::SetDocumentPalette { colors })?;
+                }
+                json!({})
+            }
+            // Palette.RemoveColor / AddColor on the document palette (#5835).
+            "vg_doc_palette_remove" => {
+                let i = num(a, "index", 0.0);
+                let mut colors = self.doc.palette.clone();
+                if !(i >= 1.0 && (i as usize) <= colors.len()) {
+                    return Err(format!("The index is out of range: {i}"));
+                }
+                colors.remove(i as usize - 1);
+                self.run(Command::SetDocumentPalette { colors })?;
+                json!({})
+            }
+            "vg_doc_palette_add" => {
+                let c: Color = a
+                    .get("color")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .ok_or("missing colour")?;
+                let mut colors = self.doc.palette.clone();
+                let i = num(a, "index", 0.0);
+                let at = if i >= 1.0 {
+                    (i as usize - 1).min(colors.len())
+                } else {
+                    colors.len()
+                };
+                colors.insert(at, c);
+                self.run(Command::SetDocumentPalette { colors })?;
+                json!({})
             }
             "vg_ink_name" => {
                 let ink = a.get("ink").and_then(|v| v.as_u64()).unwrap_or(0) as u32;

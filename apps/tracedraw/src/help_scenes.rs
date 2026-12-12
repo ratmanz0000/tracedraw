@@ -141,6 +141,8 @@ struct Driver {
     tex: Textures,
     time: f64,
     h: usize,
+    /// The text boxes' own menu runs after the window, as in the program.
+    text_menu: bool,
 }
 
 impl Driver {
@@ -153,6 +155,7 @@ impl Driver {
             tex: Textures::default(),
             time: 0.0,
             h,
+            text_menu: false,
         }
     }
 
@@ -179,6 +182,9 @@ impl Driver {
             crate::ui::apply_theme(&ctx, &crate::settings::effective_theme(&app.settings));
             crate::ui::apply_shadows(&ctx, app.settings.ui_shadows);
             crate::ui::root(app, ui);
+            if self.text_menu {
+                crate::ui::text_field_menu::show(&ctx);
+            }
         });
         self.tex.apply(&out.textures_delta);
         let c = paint.then(|| {
@@ -330,6 +336,54 @@ fn scene_names_are_unique_and_their_pictures_exist() {
             sc.name
         );
     }
+}
+
+/// #5611: a right click on a number box of the property bar opens the
+/// box's own menu (Undo, Cut, Copy, Paste...), not the bar's menu over
+/// it; a right click on the bar beside the box still opens the bar's.
+#[test]
+fn a_right_click_on_a_property_bar_box_opens_the_text_menu() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut d = Driver::new(H);
+    d.text_menu = true;
+    let mut app = scene_app();
+    let id = app
+        .new_shape(rect(40.0, 40.0, 120.0, 90.0))
+        .expect("rectangle");
+    app.select(vec![id]);
+    d.settle(&mut app);
+    let ctx = d.ctx.clone();
+    let boxes: Vec<egui::Rect> = ctx.viewport(|v| {
+        v.this_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, w)| w.iter())
+            .map(|w| (w.id, w.interact_rect))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .filter(|(id, r)| {
+        r.max.y < app.canvas_rect.min.y && egui::TextEdit::load_state(&ctx, *id).is_some()
+    })
+    .map(|(_, r)| r)
+    .collect();
+    let field = *boxes.first().expect("a text box on the bars over the page");
+    let right = |p: egui::Pos2| {
+        let b = |pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        vec![Event::PointerMoved(p), b(true), b(false)]
+    };
+    d.frame(&mut app, right(field.center()));
+    d.frame(&mut app, Vec::new());
+    assert!(
+        crate::ui::text_field_menu::is_open(),
+        "the box's own menu opens"
+    );
+    assert!(!egui::Popup::is_any_open(&ctx), "and not the bar's menu");
 }
 
 /// #5353: an envelope drag with a pen whose tip lifts for an instant now

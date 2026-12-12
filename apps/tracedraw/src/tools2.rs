@@ -221,6 +221,17 @@ pub fn fit_freehand(
     path
 }
 
+/// Where the Knife's straight cut from `start` ends with the pointer at
+/// `p`: there, or with the constrain key held on the nearest line in
+/// steps of the constrain angle.
+pub(crate) fn knife_end(start: Point, p: Point, held: bool, step_deg: f64) -> Point {
+    if held {
+        crate::interaction::constrain_from(start, p, step_deg)
+    } else {
+        p
+    }
+}
+
 /// A grid of `rows` x `cols` cells covering `rect`: the outer frame and
 /// the inner lines (previews of Graph Paper and Table).
 pub fn grid_path(rect: Rect, rows: u32, cols: u32) -> BezPath {
@@ -311,8 +322,12 @@ impl App {
                     };
                 }
                 if response.dragged_by(PointerButton::Primary) {
-                    if let Drag::Box { current, .. } = &mut self.drag {
-                        *current = p;
+                    // The constrain key, or Shift, keeps the cut to steps
+                    // of the constrain angle: level, upright (#5748).
+                    let held = self.constrain_held(&mods) || mods.shift;
+                    let step = self.settings.constrain_angle;
+                    if let Drag::Box { start, current, .. } = &mut self.drag {
+                        *current = knife_end(*start, p, held, step);
                     }
                 }
             }
@@ -2107,6 +2122,20 @@ mod tests {
         // Crop and zoom boxes are not objects.
         app.tool = Tool::Crop;
         assert!(app.creation_preview(a, b, false).is_none());
+    }
+
+    /// #5748: with the constrain key or Shift held the cut keeps to steps
+    /// of the constrain angle from where it began; without, it ends at
+    /// the pointer.
+    #[test]
+    fn a_held_key_keeps_the_knife_line_level_or_upright() {
+        let a = Point::new(10.0, 10.0);
+        let p = Point::new(60.0, 13.0);
+        assert_eq!(knife_end(a, p, false, 15.0), p);
+        let q = knife_end(a, p, true, 15.0);
+        assert!((q.y - a.y).abs() < 1e-9 && q.x > 50.0, "{q:?}");
+        let q = knife_end(a, Point::new(12.0, 70.0), true, 15.0);
+        assert!((q.x - a.x).abs() < 1e-9 && q.y > 60.0, "{q:?}");
     }
 
     #[test]

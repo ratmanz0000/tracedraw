@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 /// Languages shipped with the app, in display order.
-pub const LANGUAGES: [(&str, &str); 22] = [
+pub const LANGUAGES: [(&str, &str); 23] = [
     ("en", "English"),
     ("zh-CN", "中文（简体）"),
     ("hi", "हिन्दी"),
@@ -34,12 +34,13 @@ pub const LANGUAGES: [(&str, &str); 22] = [
     ("vi", "Tiếng Việt"),
     ("eo", "Esperanto"),
     ("uk", "Українська"),
+    ("ko", "한국어"),
 ];
 
 /// The language files built into the program: all of them on the
 /// desktop.
 #[cfg(not(target_arch = "wasm32"))]
-const FILES: [(&str, &str); 22] = [
+const FILES: [(&str, &str); 23] = [
     ("en", include_str!("../lang/en.toml")),
     ("zh-CN", include_str!("../lang/zh-CN.toml")),
     ("hi", include_str!("../lang/hi.toml")),
@@ -62,6 +63,7 @@ const FILES: [(&str, &str); 22] = [
     ("vi", include_str!("../lang/vi.toml")),
     ("eo", include_str!("../lang/eo.toml")),
     ("uk", include_str!("../lang/uk.toml")),
+    ("ko", include_str!("../lang/ko.toml")),
 ];
 
 /// The browser build embeds English only; the other languages are
@@ -444,6 +446,121 @@ pub fn tr(key: &str) -> String {
     key.rsplit('.').next().unwrap_or(key).to_string()
 }
 
+/// Translate a built-in drawing history label at display time. The
+/// engine keeps the same labels for undo, redo and its other callers.
+pub(crate) fn history_label(label: &str) -> String {
+    let key = match label {
+        "Add to Group" => "menu.object.add_to_group",
+        "Align" => "docker.align",
+        "Behind" => "menu.object.behind",
+        "Break Apart" => "menu.object.break_apart",
+        "Break Apart Keeping Holes" => "menu.object.break_apart_keep_holes",
+        "Break Link to Style" => "docker.break_style_link",
+        "Clear Effect" => "menu.object.clear_effect",
+        "Close Curve" => "context.node_close",
+        "Color Management" => "menu.tools.color_management",
+        "Color Styles" => "docker.color_styles",
+        "Combine" => "menu.object.combine",
+        "Comments" => "docker.comments",
+        "Convert Colors" => "convert_colors.title",
+        "Convert To Bitmap" | "Convert to Bitmap" => "dialog.convert_to_bitmap",
+        "Convert To Curves" | "Convert to Curves" => "menu.object.convert_to_curves",
+        "Copy Effect" => "menu.object.copy_effect",
+        "Create Object" => "coords.create",
+        "Crop Bitmap" => "menu.bitmaps.crop_bitmap",
+        "Cut" => "menu.edit.cut",
+        "Default Properties" => "defaults.title",
+        "Delete" => "menu.edit.delete",
+        "Delete Layer" => "docker.delete_layer",
+        "Delete Master Page" => "pages.master_delete",
+        "Delete Page" => "dialog.delete_page",
+        "Distribute" => "menu.object.distribute",
+        "Document Palette" => "palette.section_document",
+        "Drop Shadow" => "tool.drop_shadow",
+        "Duplicate" => "menu.edit.duplicate",
+        "Duplicate Page" => "dialog.duplicate_page",
+        "Edit Effect" => "docker.edit_effect",
+        "Edit Symbol" => "menu.object.symbol_edit",
+        "Edit Text" => "menu.text.edit_text",
+        "Effect" => "fx_panel.effect",
+        "Effects" => "docker.effects",
+        "Extract Contents" => "clip.extract",
+        "Extract Selected Contents" => "menu.object.clip_frame_extract_selected",
+        "Fill" => "docker.fill",
+        "Fill Winding" => "docker.fill_winding",
+        "Fills and Outlines" => "replace_color.in_all",
+        "Fit Objects to Path" => "menu.object.fit_objects_to_path",
+        "Fit Text to Path" => "menu.text.fit_text_to_path",
+        "Group" => "menu.object.group",
+        "Guidelines" => "docker.guidelines",
+        "Hide Object" => "menu.object.hide_object",
+        "Hyperlink" => "docker.hyperlink",
+        "Import" => "menu.file.import",
+        "In Front Of" => "menu.object.in_front_of",
+        "Insert Page" => "dialog.insert_page",
+        "Join Nodes" => "context.node_join",
+        "Link Text Content" => "menu.text.link_content",
+        "Lock Layer" => "docker.lock_layer",
+        "Lock Object" => "menu.object.lock_object",
+        "Mirror" => "dialog.mirror",
+        "Move" => "pixel.tool.move",
+        "Move to Layer" => "docker.move_to_layer",
+        "Move to Page" => "docker.move_to_page",
+        "New Desktop Layer" => "docker.new_desktop_layer",
+        "New Layer" => "docker.new_layer",
+        "New Master Layer" => "docker.new_master_layer_short",
+        "New Master Page" => "pages.master_new",
+        "New Range Layer" => "docker.new_range_layer",
+        "New Symbol" => "docker.new_symbol",
+        "Object Data" => "docker.object_data",
+        "Object Styles" => "docker.object_styles",
+        "Opacity Mask" => "menu.object.clip_frame_opacity_mask",
+        "Order" => "menu.object.order",
+        "Outline" => "docker.outline",
+        "Overprint" => "menu.object.overprint",
+        "Page Background" => "menu.layout.page_background",
+        "Paste" => "menu.edit.paste",
+        "Paste in View" => "menu.edit.paste_in_view",
+        "Paste Special" => "dialog.paste_special",
+        "Place Inside Frame" => "menu.object.clip_frame_place_inside",
+        "QR Code" => "qr.section",
+        "Recolor" => "recolor.title",
+        "Rename Layer" => "dialog.rename_layer",
+        "Rename Object" => "dialog.rename_object",
+        "Rename Page" => "dialog.rename_page",
+        "Replace Symbol" => "dialog.symbol_merge_title",
+        "Reverse Order" => "menu.object.reverse_order",
+        "Rotate" => "menu.object.tf_rotate",
+        "Scale" => "toolbar.scale",
+        "Select Same" => "docker.select_same",
+        "Show Guidelines" => "options.show_guidelines",
+        "Skew" => "menu.object.tf_skew",
+        "Spot Inks" => "docker.spot_inks",
+        "Stretch Zones" => "stretch_zones.title",
+        "Swap Colors" => "docker.swap_colors",
+        "Time Tracker" => "tracker.title",
+        "Trace Bitmap" => "toolbar.trace_bitmap",
+        "Transform" => "menu.effects.transform",
+        "Transparency" => "docker.transparency",
+        "Trim" => "menu.object.trim",
+        "Ungroup" => "menu.object.group_ungroup",
+        "Unlink Text Content" => "menu.text.unlink_content",
+        "Unlock Object" => "menu.object.unlock_object",
+        "Weld" => "menu.object.weld",
+        "Wrap Paragraph Text" => "context.wrap_paragraph_text",
+        "Wrap Style" => "context.wrap_style",
+        _ => return label.to_owned(),
+    };
+    let mut translated = tr(key);
+    let end = translated
+        .trim_end_matches("...")
+        .trim_end_matches('…')
+        .trim_end()
+        .len();
+    translated.truncate(end);
+    translated
+}
+
 /// The English text of `key`, whatever the interface language (Find
 /// Functions finds a command by its English name too, #4574).
 pub fn english(key: &str) -> Option<String> {
@@ -556,6 +673,7 @@ pub fn language_for_langid(id: u16) -> Option<&'static str> {
         0x54 => "lo",
         0x2a => "vi",
         0x22 => "uk",
+        0x12 => "ko",
         _ => return None,
     })
 }
@@ -617,6 +735,71 @@ pub fn system_language() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_labels_use_the_active_interface_language() {
+        with_thread_language("pt-BR", || {
+            for (label, expected) in [
+                ("Transform", "Transformar"),
+                ("Order", "Ordem"),
+                ("Fill", "Preenchimento"),
+                ("Paste", "Colar"),
+                ("Delete", "Excluir"),
+                ("Ungroup", "Desagrupar"),
+                ("Trace Bitmap", "Vetorizar bitmap"),
+                ("Object Data", "Dados do objeto"),
+                ("Create Object", "Criar objeto"),
+                ("Import", "Importar"),
+            ] {
+                assert_eq!(history_label(label), expected);
+            }
+            assert_eq!(
+                history_label("Custom history action"),
+                "Custom history action"
+            );
+        });
+        with_thread_language("en", || {
+            assert_eq!(history_label("Transform"), "Transform");
+        });
+    }
+
+    #[test]
+    fn the_same_history_step_is_translated_on_both_stacks() {
+        use tracedraw_core::geometry::{Rect, Size};
+        use tracedraw_core::{Command, Document, Engine, Shape, ShapeKind};
+
+        let document = Document::new("History", Size::new(100.0, 100.0));
+        let layer = document.pages[0].layers[0].id;
+        let mut engine = Engine::new(document);
+        let shape = Shape::new(
+            engine.new_shape_id(),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        engine
+            .run(&Command::AddShape { layer, shape })
+            .expect("add shape");
+        with_thread_language("pt-BR", || {
+            let (undo, redo) = engine.history_labels();
+            assert_eq!(undo, ["Create Object"]);
+            assert!(redo.is_empty());
+            assert_eq!(
+                undo.into_iter().map(history_label).collect::<Vec<_>>(),
+                ["Criar objeto"]
+            );
+            engine.undo().expect("undo creation");
+            let (undo, redo) = engine.history_labels();
+            assert!(undo.is_empty());
+            assert_eq!(redo, ["Create Object"]);
+            assert_eq!(
+                redo.into_iter().map(history_label).collect::<Vec<_>>(),
+                ["Criar objeto"]
+            );
+        });
+    }
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter()
@@ -732,6 +915,10 @@ mod tests {
     #[test]
     fn locales_choose_the_interface_language() {
         assert_eq!(language_for_locale("zh_TW.UTF-8"), "zh-TW");
+        // Korean (#5895): the POSIX and BCP 47 forms.
+        assert_eq!(language_for_locale("ko_KR.UTF-8"), "ko");
+        assert_eq!(match_locale("ko-KR"), Some("ko"));
+        assert_eq!(match_locale("ko"), Some("ko"));
         assert_eq!(language_for_locale("zh_HK.UTF-8"), "zh-TW");
         assert_eq!(language_for_locale("zh_CN.UTF-8"), "zh-CN");
         assert_eq!(language_for_locale("zh_SG"), "zh-CN");
@@ -802,6 +989,7 @@ mod tests {
         assert_eq!(language_for_langid(0x041d), None); // Swedish
         assert_eq!(language_for_langid(0x0454), Some("lo"));
         assert_eq!(language_for_langid(0x042a), Some("vi"));
+        assert_eq!(language_for_langid(0x0412), Some("ko"));
         // Every shipped language has an id, but Esperanto, which Windows
         // has none for (it is picked in Options instead).
         for (code, _) in LANGUAGES.iter().filter(|(c, _)| *c != "eo") {

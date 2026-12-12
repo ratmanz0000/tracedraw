@@ -202,7 +202,7 @@ impl App {
         }
     }
 
-    fn table_of(&self, id: ShapeId) -> Option<Table> {
+    pub(crate) fn table_of(&self, id: ShapeId) -> Option<Table> {
         let s = self.table_shape(id)?;
         match &s.kind {
             ShapeKind::Table(t) => Some(t.clone()),
@@ -1706,6 +1706,43 @@ mod tests {
             .cells
             .iter()
             .all(|c| c.fill.is_none() && c.borders.is_default()));
+    }
+
+    /// #5744: with the caret in a cell the bar's text fields show the
+    /// font and size of the text there, each cell its own, and follow
+    /// the caret into a part of the cell set in another size; an empty
+    /// cell leaves them.
+    #[test]
+    fn the_text_fields_show_the_text_at_the_caret_of_a_cell() {
+        let (mut app, id) = app_with_table();
+        app.table_click(id, at(0, 0), false);
+        app.cell_insert("one");
+        app.text_size_pt = 30.0;
+        app.text_bold = true;
+        app.apply_text_style();
+        app.table_next_cell(false);
+        app.cell_insert("two");
+        app.text_size_pt = 9.0;
+        app.text_bold = false;
+        app.apply_text_style();
+        // Back in the first cell the fields are still those of the second.
+        app.table_click(id, at(0, 0), false);
+        assert!((app.text_size_pt - 9.0).abs() < 1e-9);
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 30.0).abs() < 1e-9, "{}", app.text_size_pt);
+        assert!(app.text_bold);
+        app.table_click(id, at(0, 1), false);
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 9.0).abs() < 1e-9 && !app.text_bold);
+        // A size set in the bar is not read back over until the cell,
+        // the caret or the drawing changes.
+        app.text_size_pt = 14.0;
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 14.0).abs() < 1e-9);
+        // An empty cell leaves the fields.
+        app.table_click(id, at(1, 0), false);
+        app.sync_text_bar_from_cell();
+        assert!((app.text_size_pt - 14.0).abs() < 1e-9);
     }
 
     #[test]

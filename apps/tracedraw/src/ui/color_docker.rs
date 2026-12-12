@@ -64,6 +64,14 @@ pub struct ColorDockerState {
     /// HEX chosen in the Model list: the colour is kept in RGB and shown
     /// by its hexadecimal code, without sliders (#2606).
     pub hex: bool,
+    /// The viewer as a hue wheel round a saturation and brightness
+    /// triangle, in place of the square and strip (gear menu, #5664).
+    /// Off at first.
+    pub wheel: bool,
+    /// A row of colours in harmony with the new one under the viewer,
+    /// by the rule chosen (gear menu, #5664). Off at first.
+    pub harmonies: bool,
+    pub harmony_rule: crate::palette_gen::Rule,
 }
 
 impl Default for ColorDockerState {
@@ -80,6 +88,9 @@ impl Default for ColorDockerState {
             // On unless turned off (#5182).
             live: true,
             hex: false,
+            wheel: false,
+            harmonies: false,
+            harmony_rule: crate::palette_gen::Rule::Complementary,
         }
     }
 }
@@ -399,6 +410,200 @@ pub(crate) fn viewer(ui: &mut Ui, hue: f32, color: Color) -> Option<(f32, f32, f
                 // Saturation 0 has no hue: show it at full saturation.
                 let (ns, nb) = if s < 1e-3 { (1.0, b.max(0.5)) } else { (s, b) };
                 out = Some((t * 360.0, ns, nb));
+            }
+        }
+    });
+    out
+}
+
+/// The wheel viewer's triangle corners for `hue` round `c` at radius
+/// `r`: the pure hue, white, black. Hue 0 points up, the hues going
+/// clockwise.
+fn wheel_corners(c: Pos2, r: f32, hue: f32) -> [Pos2; 3] {
+    let at = |deg: f32| {
+        let t = deg.to_radians();
+        c + Vec2::new(t.sin(), -t.cos()) * r
+    };
+    [at(hue), at(hue + 120.0), at(hue + 240.0)]
+}
+
+/// The point of the triangle `t` (hue, white, black) that shows
+/// saturation `s` and brightness `b`.
+fn triangle_point(t: [Pos2; 3], s: f32, b: f32) -> Pos2 {
+    let (wh, ww, wk) = (s * b, (1.0 - s) * b, 1.0 - b);
+    Pos2::new(
+        t[0].x * wh + t[1].x * ww + t[2].x * wk,
+        t[0].y * wh + t[1].y * ww + t[2].y * wk,
+    )
+}
+
+/// The saturation and brightness at `p` in the triangle `t`, a point
+/// outside it taken to the nearest of the triangle.
+fn triangle_sb(t: [Pos2; 3], p: Pos2) -> (f32, f32) {
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let det = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+    if det.abs() < 1e-6 {
+        return (0.0, 0.0);
+    }
+    let wh = ((b.y - c.y) * (p.x - c.x) + (c.x - b.x) * (p.y - c.y)) / det;
+    let ww = ((c.y - a.y) * (p.x - c.x) + (a.x - c.x) * (p.y - c.y)) / det;
+    let wk = 1.0 - wh - ww;
+    let (wh, ww, wk) = (wh.max(0.0), ww.max(0.0), wk.max(0.0));
+    let sum = wh + ww + wk;
+    let (wh, ww) = if sum > 1e-6 { (wh / sum, ww / sum) } else { (0.0, 0.0) };
+    let bright = (wh + ww).clamp(0.0, 1.0);
+    let sat = if bright > 1e-6 { (wh / bright).clamp(0.0, 1.0) } else { 0.0 };
+    (sat, bright)
+}
+
+/// The screen look of hue `h`, saturation `s`, brightness `b` in
+/// `model`: in CMYK the look of the inks the point gives.
+fn viewer_look(h: f32, s: f32, b: f32, model: &str) -> Color32 {
+    to32(if model == "CMYK" {
+        crate::ui::color_picker::from_viewer(h, s, b, model).to_rgb_f32()
+    } else {
+        tracedraw_core::color::hsb_to_rgb(h, s, b)
+    })
+}
+
+/// The wheel viewer (gear menu > Color wheel, #5664): drag round the
+/// ring for the hue, in the triangle for saturation and brightness.
+/// Some((h, s, b)) when changed, as [`viewer`].
+pub(crate) fn wheel_viewer(ui: &mut Ui, hue: f32, color: Color) -> Option<(f32, f32, f32)> {
+    let side = (ui.available_width() - 8.0).clamp(80.0, 246.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
+    let picked_id = resp.id.with("picked");
+    let (s, b) = shown_point(ui.data(|d| d.get_temp(picked_id)), color);
+    let model = crate::ui::color_picker::edit_model(color);
+    let centre = rect.center();
+    let outer = side / 2.0 - 1.0;
+    let ring = (outer * 0.16).max(8.0);
+    let inner = outer - ring;
+    let tri = wheel_corners(centre, inner - 3.0, hue);
+    let p = ui.painter();
+    // The ring of hues.
+    let mut mesh = Mesh::default();
+    let n = 72u32;
+    for k in 0..=n {
+        let deg = k as f32 * 360.0 / n as f32;
+        let t = deg.to_radians();
+        let dir = Vec2::new(t.sin(), -t.cos());
+        let c = viewer_look(deg, 1.0, 1.0, model);
+        mesh.colored_vertex(centre + dir * inner, c);
+        mesh.colored_vertex(centre + dir * outer, c);
+    }
+    for k in 0..n {
+        let a = k * 2;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    p.add(Shape::mesh(mesh));
+    // The triangle, as a lattice of small triangles: row i has the
+    // brightness i / rows, the points along it the saturations.
+    let rows = 16u32;
+    let mut mesh = Mesh::default();
+    for i in 0..=rows {
+        let bi = i as f32 / rows as f32;
+        for j in 0..=i {
+            let si = if i == 0 { 0.0 } else { j as f32 / i as f32 };
+            mesh.colored_vertex(triangle_point(tri, si, bi), viewer_look(hue, si, bi, model));
+        }
+    }
+    let idx = |i: u32, j: u32| i * (i + 1) / 2 + j;
+    for i in 0..rows {
+        for j in 0..=i {
+            mesh.add_triangle(idx(i, j), idx(i + 1, j), idx(i + 1, j + 1));
+            if j < i {
+                mesh.add_triangle(idx(i, j), idx(i + 1, j + 1), idx(i, j + 1));
+            }
+        }
+    }
+    p.add(Shape::mesh(mesh));
+    // Markers: a bar across the ring, a ring in the triangle.
+    let t = hue.to_radians();
+    let dir = Vec2::new(t.sin(), -t.cos());
+    p.line_segment(
+        [centre + dir * (inner - 1.0), centre + dir * (outer + 1.0)],
+        Stroke::new(3.0, Tokens::icon()),
+    );
+    let at = triangle_point(tri, s, b);
+    let mark = if b > 0.55 && s < 0.45 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    p.circle_stroke(at, 4.5, Stroke::new(1.5, mark));
+    // Which part a drag began in holds for the whole drag.
+    let part_id = resp.id.with("part");
+    let pos = resp.interact_pointer_pos();
+    let on_ring = |q: Pos2| (q - centre).length() >= inner - 1.0;
+    let ring_part = if resp.drag_started() || resp.clicked() {
+        let r = pos.is_some_and(on_ring);
+        ui.data_mut(|d| d.insert_temp(part_id, r));
+        r
+    } else {
+        ui.data(|d| d.get_temp::<bool>(part_id))
+            .unwrap_or_else(|| pos.is_some_and(on_ring))
+    };
+    let mut out = None;
+    if resp.dragged() || resp.clicked() {
+        if let Some(q) = pos {
+            if ring_part {
+                let d = q - centre;
+                let h = d.x.atan2(-d.y).to_degrees().rem_euclid(360.0);
+                // Saturation 0 has no hue: show it at full saturation.
+                let (ns, nb) = if s < 1e-3 { (1.0, b.max(0.5)) } else { (s, b) };
+                out = Some((h, ns, nb));
+            } else {
+                let (ns, nb) = triangle_sb(tri, q);
+                out = Some((hue, ns, nb));
+                let c = crate::ui::color_picker::from_viewer(hue, ns, nb, model);
+                ui.data_mut(|d| d.insert_temp(picked_id, (ns, nb, c)));
+            }
+        }
+    }
+    out
+}
+
+/// The harmonies row (gear menu > Color harmonies, #5664): the rule's
+/// list, then the colours it makes from `c`, the first `c` itself; a
+/// click on one makes it the new colour; "+" adds them all to the
+/// document palette.
+fn harmonies_row(app: &mut App, ui: &mut Ui, c: Color) -> Option<Color> {
+    use crate::palette_gen::Rule;
+    let mut out = None;
+    let colors = crate::palette_gen::generate(c, app.color_docker.harmony_rule, 5);
+    let model = crate::ui::color_picker::edit_model(c);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let rule = app.color_docker.harmony_rule;
+        crate::ui::keynav::ComboBox::from_id_salt("col_harmony_rule")
+            .selected_text(tr(rule.key()))
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                for r in Rule::ALL {
+                    if ui.selectable_label(r == rule, tr(r.key())).clicked() {
+                        app.color_docker.harmony_rule = r;
+                    }
+                }
+            })
+            .response
+            .rich_tip(tr("docker.color_harmonies_desc"));
+        for (i, hc) in colors.iter().enumerate() {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+            swatch(ui.painter(), r, Some(*hc), false);
+            let resp = resp.rich_tip_with(|| hc.to_hex());
+            if resp.clicked() && i > 0 {
+                out = Some(hc.convert_to(model));
+            }
+        }
+        if ui
+            .small_button("+")
+            .rich_tip(tr("docker.harmonies_to_palette"))
+            .clicked()
+        {
+            for hc in &colors {
+                app.add_to_document_palette(*hc);
             }
         }
     });
@@ -878,6 +1083,9 @@ pub(crate) fn reset(app: &mut App) {
     app.color_docker.live = d.live;
     app.color_docker.hue = d.hue;
     app.color_docker.hex = d.hex;
+    app.color_docker.wheel = d.wheel;
+    app.color_docker.harmonies = d.harmonies;
+    app.color_docker.harmony_rule = d.harmony_rule;
     let model = MODELS.iter().position(|m| *m == "CMYK").unwrap_or(1);
     if app.color_model != model {
         app.color_model = model;
@@ -909,6 +1117,23 @@ fn options_menu(app: &mut App, ui: &mut Ui) {
         .changed()
     {
         app.color_docker.live = live;
+    }
+    // A wheel viewer and colour harmonies, off at first (#5664).
+    let mut wheel = app.color_docker.wheel;
+    if ui
+        .checkbox(&mut wheel, tr("docker.color_wheel"))
+        .rich_tip(tr("docker.color_wheel_desc"))
+        .changed()
+    {
+        app.color_docker.wheel = wheel;
+    }
+    let mut harmonies = app.color_docker.harmonies;
+    if ui
+        .checkbox(&mut harmonies, tr("docker.color_harmonies"))
+        .rich_tip(tr("docker.color_harmonies_desc"))
+        .changed()
+    {
+        app.color_docker.harmonies = harmonies;
     }
     ui.separator();
     if ui.ibutton("docker.reset_panel").clicked() {
@@ -1010,7 +1235,12 @@ pub fn color(app: &mut App, ui: &mut Ui) {
     let mut c = app.mixer_color;
     let mut changed = false;
     if app.color_docker.shown[0] {
-        if let Some((h, s, b)) = viewer(ui, app.color_docker.hue, c) {
+        let picked = if app.color_docker.wheel {
+            wheel_viewer(ui, app.color_docker.hue, c)
+        } else {
+            viewer(ui, app.color_docker.hue, c)
+        };
+        if let Some((h, s, b)) = picked {
             app.color_docker.hue = h;
             c = crate::ui::color_picker::from_viewer(
                 h,
@@ -1030,6 +1260,13 @@ pub fn color(app: &mut App, ui: &mut Ui) {
             changed = true;
         }
         ui.add_space(2.0);
+    }
+    if app.color_docker.harmonies {
+        if let Some(hc) = harmonies_row(app, ui, c) {
+            c = hc;
+            changed = true;
+        }
+        ui.add_space(4.0);
     }
     changed |= hex_row(ui, &mut c);
     ui.add_space(4.0);
@@ -2307,4 +2544,47 @@ pub(crate) mod tests {
         app.run(Command::SetObjectDefaults { defaults });
         assert_eq!(selected_outline(&app), None);
     }
+
+    /// #5664: the wheel viewer's triangle gives back the saturation and
+    /// brightness of a point drawn there, its corners the pure hue, white
+    /// and black, and a point outside goes to the nearest edge.
+    #[test]
+    fn the_wheel_triangle_reads_back_what_it_shows() {
+        let tri = wheel_corners(Pos2::new(100.0, 100.0), 80.0, 30.0);
+        for (s, b) in [(1.0, 1.0), (0.0, 1.0), (0.3, 0.6), (0.8, 0.25), (0.5, 0.0)] {
+            let (rs, rb) = triangle_sb(tri, triangle_point(tri, s, b));
+            assert!((rb - b).abs() < 1e-4, "{s} {b}: {rs} {rb}");
+            if b > 0.0 {
+                assert!((rs - s).abs() < 1e-4, "{s} {b}: {rs} {rb}");
+            }
+        }
+        // Hue 0 points up.
+        let up = wheel_corners(Pos2::new(0.0, 0.0), 10.0, 0.0)[0];
+        assert!(up.x.abs() < 1e-4 && (up.y + 10.0).abs() < 1e-4);
+        let (s, b) = triangle_sb(tri, Pos2::new(1000.0, -1000.0));
+        assert!((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&b));
+    }
+
+    /// #5664: the wheel and the harmonies are off at first, kept between
+    /// sessions with their rule, and the panel's reset turns them off.
+    #[test]
+    fn the_wheel_and_harmonies_are_kept_and_reset() {
+        let mut app = App::headless();
+        assert!(!app.color_docker.wheel && !app.color_docker.harmonies);
+        app.color_docker.wheel = true;
+        app.color_docker.harmonies = true;
+        app.color_docker.harmony_rule = crate::palette_gen::Rule::Triadic;
+        let prefs = app.panel_prefs();
+        let mut other = App::headless();
+        other.apply_panel_prefs(&prefs);
+        assert!(other.color_docker.wheel && other.color_docker.harmonies);
+        assert_eq!(other.color_docker.harmony_rule, crate::palette_gen::Rule::Triadic);
+        reset(&mut other);
+        assert!(!other.color_docker.wheel && !other.color_docker.harmonies);
+        // The docker draws with both on.
+        let ctx = crate::theme::ui_context();
+        let mut out = ctx.run_ui(Default::default(), |ui| color(&mut app, ui));
+        out.textures_delta.clear();
+    }
+
 }

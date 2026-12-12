@@ -93,6 +93,11 @@ pub struct Profile {
     pub smooth_curves: bool,
     /// Speed (`VS`) for compensated corners, 0: no change (#5236).
     pub corner_velocity: f64,
+    /// The knife stops past the job instead of going back to where it
+    /// started, so the next job starts on fresh media (#5577).
+    pub advance_after: bool,
+    /// The space left past the job then (mm).
+    pub advance_gap: f64,
 }
 
 impl Default for Profile {
@@ -117,7 +122,29 @@ impl Default for Profile {
             line_breaks: false,
             smooth_curves: false,
             corner_velocity: 0.0,
+            advance_after: false,
+            advance_gap: 10.0,
         }
+    }
+}
+
+/// The end string with the knife left `along` (plotter units) up the
+/// second axis, the one the media feeds along, instead of at the job's
+/// start (#5577): the string's own move back to the start gives way to
+/// the move past the job, and a string without one gets the move first.
+fn end_past_the_job(profile: &Profile, along: i64) -> String {
+    let back = format!("{}0,0;", profile.pen_up);
+    let past = format!("{}0,{along};", profile.pen_up);
+    if profile.pen_up.is_empty() {
+        return profile.end.clone();
+    }
+    match profile.end.find(&back) {
+        Some(at) => format!(
+            "{}{past}{}",
+            &profile.end[..at],
+            &profile.end[at + back.len()..]
+        ),
+        None => format!("{past}{}", profile.end),
     }
 }
 
@@ -466,7 +493,13 @@ pub fn plot_layout(job: &Layout, profile: &Profile) -> Plot {
         }
     }
     plot.outlines /= passes;
-    text.push_str(&profile.end);
+    if profile.advance_after {
+        let gap = fin(profile.advance_gap, 0.0).clamp(0.0, 10_000.0);
+        let (_, along) = unit(Point::new(0.0, bbox.height() + gap));
+        text.push_str(&end_past_the_job(profile, along));
+    } else {
+        text.push_str(&profile.end);
+    }
     text.push_str(nl);
     plot.text = text;
     plot
@@ -887,5 +920,39 @@ mod tests {
             knife_path(&[Point::new(1.0, 1.0); 3], true, 1.0, 15.0, 1.0).len(),
             1
         );
+    }
+
+    /// #5577: with "Stop past the job" the knife ends above the job by
+    /// the gap instead of back at its start, whatever the end string
+    /// holds besides; off, the end string goes as typed.
+    #[test]
+    fn the_knife_stops_past_the_job_when_asked() {
+        let square = crate::cut::rect_path(Rect::new(10.0, 10.0, 20.0, 30.0));
+        let plain = Profile {
+            knife_offset: 0.0,
+            overcut: 0.0,
+            ..Default::default()
+        };
+        assert!(plot(&[square.clone()], &plain).text.ends_with("PU0,0;"));
+        let past = Profile {
+            advance_after: true,
+            advance_gap: 5.0,
+            ..plain.clone()
+        };
+        // 20 mm of job and 5 mm of gap, 40 units a millimetre.
+        let text = plot(&[square.clone()], &past).text;
+        assert!(text.ends_with("PU0,1000;"), "{text}");
+        assert_eq!(text.matches("PU0,0;").count(), 1, "{text}");
+        let pen = Profile {
+            end: "PU0,0;SP0;".into(),
+            ..past.clone()
+        };
+        assert!(plot(&[square.clone()], &pen).text.ends_with("PU0,1000;SP0;"));
+        let own = Profile {
+            end: "SP0;".into(),
+            advance_gap: f64::NAN,
+            ..past
+        };
+        assert!(plot(&[square], &own).text.ends_with("PU0,800;SP0;"));
     }
 }

@@ -126,6 +126,27 @@ pub fn more_arrowheads() -> Vec<Arrowhead> {
 mod tests {
     use super::*;
 
+    /// #5625: every head of the library has a picture for the lists that
+    /// draw the heads: its outline inside the row, the line ending in it;
+    /// a preset has none (it keeps its sign).
+    #[test]
+    fn the_library_heads_draw_in_a_list_row() {
+        let row = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(120.0, 20.0));
+        for h in more_arrowheads() {
+            let (pieces, end) =
+                crate::ui::dockers::drawn_head(&h, row).unwrap_or_else(|| panic!("{}", h.name()));
+            assert!(!pieces.is_empty(), "{}", h.name());
+            for q in pieces.iter().flatten() {
+                assert!(row.expand(0.5).contains(*q), "{}: {q:?} outside the row", h.name());
+            }
+            assert!(row.contains(end) && end.x > row.left() + 7.0, "{}", h.name());
+            let wide = pieces.iter().flatten().map(|q| q.x).fold(f32::MIN, f32::max)
+                - pieces.iter().flatten().map(|q| q.x).fold(f32::MAX, f32::min);
+            assert!(wide > 3.0, "{}: too small to see ({wide})", h.name());
+        }
+        assert!(crate::ui::dockers::drawn_head(&Arrowhead::Arrow, row).is_none());
+    }
+
     /// #5444: every head of the library is a head with its own outline
     /// and name, one unit tall with its tip at the end point.
     #[test]

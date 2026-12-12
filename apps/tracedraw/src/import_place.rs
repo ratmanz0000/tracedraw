@@ -73,6 +73,9 @@ pub struct WaitingPlacement {
     pub before: Vec<ShapeId>,
     /// The contact sheet's Rasterize, for what the file brings (#5063).
     pub rasterize: Option<crate::bitmap_modes::ConvertOptions>,
+    /// A dropped file to make one group of and line up with the files
+    /// dropped with it once it comes, at this drop point (#5883).
+    pub group_at: Option<tracedraw_core::geometry::Point>,
 }
 
 /// What else a contact sheet's cell asks of the file placed in it
@@ -318,6 +321,7 @@ impl App {
                 placement,
                 before,
                 rasterize,
+                group_at: None,
             });
         }
     }
@@ -338,7 +342,7 @@ impl App {
     }
 
     /// The import that waits for an answer before adding any objects.
-    fn import_question_path(&self) -> Option<&Path> {
+    pub(crate) fn import_question_path(&self) -> Option<&Path> {
         use crate::ui::dialogs::Dialog;
         match &self.dialog {
             Dialog::PdfText(st) if st.import => Some(&st.path),
@@ -362,6 +366,9 @@ impl App {
             self.apply_import_placement(w.placement);
             if let Some(o) = w.rasterize {
                 self.convert_to_bitmap_with(&o);
+            }
+            if let Some(at) = w.group_at {
+                self.group_and_line_up_drop(at);
             }
         }
     }

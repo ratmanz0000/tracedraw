@@ -5,6 +5,21 @@ are read by `crates/io/src/svg_import.rs`. Shapes, groups, clip paths
 (as clip frames), gradients and pictures are converted from the tree the
 SVG library builds (CSS, `use`, units and nested transforms resolved).
 
+## Pictures
+
+`<image>` elements with their data in the file come in as bitmaps, in
+their place, size and turn: PNG as stored, JPEG, GIF (the first frame)
+and WebP decoded and kept as PNG (#5651; they were left out). A picture
+that does not decode, one of more than 120 million pixels, and a nested
+SVG drawing are left out; the rest of the file is read.
+
+A group whose luminance mask is one picture laid exactly over the one
+picture the group holds (the way a picture with see-through parts is
+written when colours and transparency are kept apart) comes in as that
+picture with the mask as its transparency: white keeps, black clears.
+Checks: `svg_import::tests::jpeg_gif_and_webp_pictures_are_read`,
+`svg_import::tests::a_picture_mask_becomes_the_pictures_transparency`.
+
 ## Text
 
 Text comes in as editable text objects (#1820). The SVG library is built

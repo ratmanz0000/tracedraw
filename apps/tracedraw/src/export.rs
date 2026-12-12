@@ -762,7 +762,7 @@ fn page_file(
                             p.size.height,
                             st.render_dpi() / 25.4,
                         );
-                        let clear = tracedraw_render::render_page(
+                        let clear = tracedraw_render::render_page_ss(
                             doc,
                             pid,
                             &tracedraw_render::RenderOptions {
@@ -772,16 +772,18 @@ fn page_file(
                                 anti_alias: st.anti_alias,
                                 ..tracedraw_render::RenderOptions::default()
                             },
+                            tracedraw_render::export_supersample(),
                         )
                         .ok_or("render failed")?;
                         let bytes = encode_gray_alpha(&clear, st.tiff())?;
                         return Ok(record_dpi(bytes, ext, st.dpi));
                     }
-                    let pm = tracedraw_render::render_page_export_image_aa(
+                    let pm = tracedraw_render::render_page_export_image_ss(
                         doc,
                         pid,
                         st.render_dpi(),
                         st.anti_alias,
+                        tracedraw_render::export_supersample(),
                     )
                     .ok_or("render failed")?;
                     let bytes =
@@ -820,11 +822,14 @@ fn page_file(
             if fit.0.max(fit.1) > max_side(ext) || pixels > tracedraw_render::MAX_PIXELS {
                 return Err(too_large(fit.0, fit.1));
             }
-            let mut pm = tracedraw_render::render_page_export_image_aa(
+            // Supersampled when Options ask (#5925).
+            let k = tracedraw_render::export_supersample();
+            let mut pm = tracedraw_render::render_page_export_image_ss(
                 doc,
                 pid,
                 st.render_dpi(),
                 st.anti_alias,
+                k,
             )
             .ok_or("render failed")?;
             if st.transparent && keeps_alpha(ext) {
@@ -835,7 +840,7 @@ fn page_file(
                     p.size.height,
                     st.render_dpi() / 25.4,
                 );
-                pm = tracedraw_render::render_page(
+                pm = tracedraw_render::render_page_ss(
                     doc,
                     pid,
                     &tracedraw_render::RenderOptions {
@@ -847,6 +852,7 @@ fn page_file(
                         anti_alias: st.anti_alias,
                         ..tracedraw_render::RenderOptions::default()
                     },
+                    k,
                 )
                 .ok_or("render failed")?;
             }
@@ -2089,7 +2095,7 @@ pub fn encode_jxl(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
 /// (`lossless`, colours rounded below quality 100) or lossy at the
 /// quality (#592); TIFF with the compression and resolution of `tiff`
 /// (#4802), RGB when every pixel is opaque.
-fn encode_raster_with(
+pub(crate) fn encode_raster_with(
     pm: &tiny_skia::Pixmap,
     ext: &str,
     quality: u8,
@@ -4795,6 +4801,7 @@ impl PropertyFind {
             font: (self.set_font && !font.is_empty()).then(|| font.to_string()),
             font_chars: self.font_chars,
             western_digits: self.western_digits,
+            font_size: self.set_size.then_some(self.new_size),
         }
     }
 

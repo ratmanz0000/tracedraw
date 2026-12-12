@@ -199,6 +199,10 @@ pub struct Booklet {
     /// spread one above the other, the fold across the sheet, as a
     /// landscape booklet or a wall calendar folds.
     pub top_bound: bool,
+    /// Read right to left (Arabic, Hebrew, Urdu): the spine on the right
+    /// of the cover, so each spread's pages swap sides (8 pages: 1 8,
+    /// 7 2 on the outer sheet, #5592).
+    pub right_to_left: bool,
 }
 
 impl Default for Booklet {
@@ -210,6 +214,7 @@ impl Default for Booklet {
             gap: 0.0,
             up: 2,
             top_bound: false,
+            right_to_left: false,
         }
     }
 }
@@ -830,6 +835,18 @@ pub fn plan(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
         .collect()
 }
 
+/// `cells` (rows of `cols`, across first) with each row read the other
+/// way: a right-to-left booklet's pages, the places staying (#5592).
+fn mirrored_rows(cells: &[Option<usize>], cols: usize) -> Vec<Option<usize>> {
+    if cols < 2 {
+        return cells.to_vec();
+    }
+    cells
+        .chunks(cols)
+        .flat_map(|row| row.iter().rev().copied())
+        .collect()
+}
+
 /// The box round `r` mapped by `m`.
 fn turned_rect(m: Affine, r: Rect) -> Rect {
     let pts = [
@@ -910,8 +927,16 @@ fn plan_side_bound(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
         }
         Layout::Booklet if !folded.is_empty() => folded
             .iter()
-            .map(|side| side.iter().map(|(p, _)| *p).collect())
+            .map(|side| {
+                let pages: Vec<Option<usize>> = side.iter().map(|(p, _)| *p).collect();
+                if o.booklet.right_to_left {
+                    mirrored_rows(&pages, cols as usize)
+                } else {
+                    pages
+                }
+            })
             .collect(),
+        Layout::Booklet if o.booklet.right_to_left => sides.iter().map(|s| vec![s.right, s.left]).collect(),
         Layout::Booklet => sides.iter().map(|s| vec![s.left, s.right]).collect(),
         Layout::Repeat { .. } => (0..sizes.len())
             .map(|i| vec![Some(i); (cols * rows) as usize])
@@ -1023,13 +1048,20 @@ fn plan_side_bound(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
                     // inside the marks.
                     let avail_w = (sheet.width - ml - mr - 2.0 * margin).max(1.0);
                     let avail_h = (sheet.height - mt - mb - 2.0 * margin).max(1.0);
-                    let s = if o.keep_size {
-                        (1.0, 1.0)
-                    } else if o.stretch_fit {
-                        (avail_w / grid_w, avail_h / grid_h)
-                    } else if o.fit {
+                    // Fit to page, a scale asked for and Stretch to fill win over Keep page
+                    // size: the pages of a sheet with several on it grow
+                    // to fill the printable room, or take the size typed
+                    // (#5486: both did nothing on a fixed sheet).
+                    let scale = o.scale.is_finite() && o.scale > 0.0 && (o.scale - 1.0).abs() > 1e-9;
+                    let s = if o.fit {
                         let s = (avail_w / grid_w).min(avail_h / grid_h);
                         (s, s)
+                    } else if scale {
+                        (o.scale, o.scale)
+                    } else if o.stretch_fit {
+                        (avail_w / grid_w, avail_h / grid_h)
+                    } else if o.keep_size {
+                        (1.0, 1.0)
                     } else {
                         // Shrunk only for the pages and the marks: the
                         // bleed runs out past the pages' edges (to the
@@ -2268,6 +2300,71 @@ mod tests {
         );
     }
 
+    /// #5486: four flyers on an A4 with Keep page size ticked still grow
+    /// to fill the printable room with Fit to page, keeping their shape,
+    /// and take the scale typed.
+    #[test]
+    fn several_pages_a_sheet_fill_the_room_or_take_the_scale() {
+        let a4 = Size::new(210.0, 297.0);
+        let flyer = Size::new(90.0, 120.0);
+        let o = |fit: bool, scale: f64| {
+            plan(
+                &[flyer; 4],
+                &Options {
+                    layout: Layout::NUp { cols: 2, rows: 2 },
+                    sheet: Some(a4),
+                    keep_size: true,
+                    fit,
+                    scale,
+                    ..Default::default()
+                },
+            )[0]
+            .cells[0]
+                .trim
+        };
+        let kept = o(false, 1.0);
+        assert!((kept.width() - 90.0).abs() < 1e-9, "{kept:?}");
+        let filled = o(true, 1.0);
+        assert!(filled.width() > 100.0, "{filled:?}");
+        assert!((filled.width() / filled.height() - 0.75).abs() < 1e-9);
+        assert!(filled.height() * 2.0 <= 297.0 + 1e-9);
+        let scaled = o(false, 1.1);
+        assert!((scaled.width() - 99.0).abs() < 1e-9, "{scaled:?}");
+    }
+
+    /// #5592: a right-to-left booklet swaps each spread's pages: the
+    /// cover on the right of the outer sheet's front, 1 8 instead of 8 1.
+    #[test]
+    fn a_right_to_left_booklet_swaps_each_spread() {
+        let pages = |rtl: bool, up: u32| -> Vec<Vec<Option<usize>>> {
+            plan(
+                &[A5; 8],
+                &Options {
+                    layout: Layout::Booklet,
+                    booklet: Booklet {
+                        right_to_left: rtl,
+                        up,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|p| {
+                let mut cells = p.cells;
+                cells.sort_by(|a, b| a.trim.x0.total_cmp(&b.trim.x0));
+                cells.into_iter().map(|c| c.page).collect()
+            })
+            .collect()
+        };
+        let ltr = pages(false, 2);
+        let rtl = pages(true, 2);
+        assert_eq!(ltr[0], vec![Some(7), Some(0)]);
+        assert_eq!(rtl[0], vec![Some(0), Some(7)]);
+        assert_eq!(rtl[1], vec![Some(6), Some(1)]);
+        assert_eq!(mirrored_rows(&[Some(1), Some(2), Some(3), Some(4)], 2), vec![Some(2), Some(1), Some(4), Some(3)]);
+    }
+
     const A5: Size = Size {
         width: 148.0,
         height: 210.0,
@@ -2461,6 +2558,7 @@ mod tests {
                 binding: Binding::PerfectBound,
                 up: 3,
                 top_bound: false,
+                right_to_left: false,
             },
             ..o
         };

@@ -22,7 +22,8 @@
 //! (written as one colour or as the nearest plain fountain), a spot or
 //! registration colour (written as process colour), an outline with a
 //! fill of its own, arrowheads (written as curves beside the line) or
-//! overprint. It opens here as it was saved.
+//! overprint, or text fitted to a path (written as the outline of its
+//! letters). It opens here as it was saved.
 
 use std::collections::HashMap;
 
@@ -245,6 +246,12 @@ pub(crate) fn not_held(s: &Shape) -> bool {
     ) {
         return false;
     }
+    // Text fitted to a path is written as the outline of its letters;
+    // kept, it opens here as text on its path again, still editable
+    // (#6036: saved and opened again it had turned into curves).
+    if matches!(s.kind, ShapeKind::Text { on_path: Some(_), .. }) {
+        return true;
+    }
     // A painted bitmap has a plain picture as its stand-in. Keep the
     // original alpha and editable fill for TraceDraw.
     if s.bitmap_alpha_fill && matches!(s.kind, ShapeKind::Bitmap { .. }) {
@@ -282,10 +289,10 @@ pub(crate) fn has_arrowheads(st: &tracedraw_core::Stroke) -> bool {
     st.start_arrow != Arrowhead::None || st.end_arrow != Arrowhead::None
 }
 
-/// Text with an italic run: text written upright for a slant TraceDraw
-/// draws (#1733).
+/// Text with an italic or bold run: text written upright for a slant
+/// TraceDraw draws (#1733), or regular for bold it thickens (#5830).
 fn italic_text(s: &Shape) -> bool {
-    matches!(&s.kind, ShapeKind::Text { spans, .. } if spans.iter().any(|sp| sp.italic))
+    matches!(&s.kind, ShapeKind::Text { spans, .. } if spans.iter().any(|sp| sp.italic || sp.bold))
 }
 
 fn near(a: Rect, b: Rect) -> bool {

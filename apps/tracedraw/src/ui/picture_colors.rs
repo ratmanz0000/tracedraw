@@ -705,8 +705,11 @@ mod tests {
         ));
         moving(&mut app, egui::pos2(100.0, 100.0));
         assert!(!app.color_styles_drop_target());
+        assert!(!app.over_drop_bar(egui::pos2(100.0, 100.0)));
         moving(&mut app, egui::pos2(1100.0, 200.0));
         assert!(app.color_styles_drop_target());
+        // Over the docker the view stays put (#6022).
+        assert!(app.over_drop_bar(egui::pos2(1100.0, 200.0)));
         app.end_drag();
         let crate::ui::dialogs::Dialog::PictureColors(st) = &mut app.dialog else {
             panic!("no window: {:?}", app.dialog);

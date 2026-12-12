@@ -235,6 +235,14 @@ scale is the whole drawing's (#3450,
   guideline only follows up and down, a vertical one only sideways, and a
   press that moves none of them adds no step (#781,
   `pick_drag_tests::arrow_keys_nudge_the_selected_guidelines`).
+- With guidelines selected and no object, the align keys put the ones
+  that are not locked on the middle of the page, as they do for objects:
+  <kbd>C</kbd> moves vertical and slanted guidelines to the page's
+  vertical middle line, <kbd>E</kbd> moves horizontal and slanted ones to
+  its horizontal middle line, <kbd>P</kbd> centres each on the page. One
+  undo step "Centre Guidelines" per press; a press that moves none adds no
+  step (#5594,
+  `pick_drag_tests::align_keys_centre_the_selected_guidelines_on_the_page`).
 - Right-click on a guideline: Undo, Delete, Lock or Unlock, Properties
   (opens the Guidelines panel with the guideline's values). A double
   click on a guideline (where no object is) does the same: the panel

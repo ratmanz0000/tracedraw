@@ -8074,6 +8074,10 @@ pub struct Document {
     /// (`ActiveDocument.Data`, #4137), like an object's own data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<(String, String)>,
+    /// The colours given to layers, which Wireframe can draw each layer's
+    /// objects in (Options > Display, #5799).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_colors: Vec<(LayerId, crate::Color)>,
     /// Where the object found last by its id lay, so looking up the
     /// objects of a selection one after the other does not walk the
     /// whole drawing for each (never saved, never compared).
@@ -8486,6 +8490,7 @@ impl Document {
             inks: Vec::new(),
             comments: Vec::new(),
             data: Vec::new(),
+            layer_colors: Vec::new(),
             find_hint: FindHint::default(),
         }
     }
@@ -8876,6 +8881,11 @@ impl Document {
             .iter()
             .position(|p| p.id == page)
             .ok_or(Error::PageNotFound(page))
+    }
+
+    /// The colour given to layer `id` (#5799), if any.
+    pub fn layer_color(&self, id: LayerId) -> Option<crate::Color> {
+        self.layer_colors.iter().find(|(l, _)| *l == id).map(|(_, c)| *c)
     }
 
     pub fn layer(&self, id: LayerId) -> Result<&Layer> {

@@ -1012,10 +1012,22 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
                         .max_rect(r)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                let panel = before_after::panel_spare_id("fx_params_scroll");
+                ctx.data_mut(|d| d.remove::<f32>(panel));
                 effect_settings(&mut col, app, st, spec, None);
+                // The room under the settings: below them in the column,
+                // and inside their panel, which takes the room it is given.
+                let inside = ctx.data(|d| d.get_temp::<f32>(panel)).unwrap_or(0.0);
+                let used = col.min_rect().height() - inside;
                 ui.allocate_rect(r, Sense::hover());
                 ok = super::dialogs::ok_cancel(ui, close);
+                if !compact {
+                    fit_settings_only(ctx, spec.id, r.height() - used);
+                }
             });
+        if ok || *close {
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new(FITTED)));
+        }
         finish(app, ctx, st, ok, *close);
         return;
     }
@@ -1079,7 +1091,35 @@ pub fn effect_dialog(app: &mut App, ctx: &Context, st: &mut EffectState, close: 
 
 /// The settings-only window's first size and its smallest.
 pub const SETTINGS_ONLY_SIZE: Vec2 = Vec2::new(380.0, 600.0);
-pub const SETTINGS_ONLY_MIN: Vec2 = Vec2::new(320.0, 380.0);
+pub const SETTINGS_ONLY_MIN: Vec2 = Vec2::new(320.0, 220.0);
+
+/// The effect whose settings-only window was fitted to its settings.
+const FITTED: &str = "fx_settings_only_fitted";
+
+/// Values only: the window is fitted once to the settings of the effect
+/// `id` when it opens (or Values only is ticked), `spare` being the room
+/// under them this frame (#5859). It kept the size made for the largest
+/// effects, a tall empty space under the few values of most, where
+/// Gaussian Blur's own small window fitted. The user sizes it after.
+fn fit_settings_only(ctx: &Context, id: &str, spare: f32) {
+    let key = egui::Id::new(FITTED);
+    if ctx.data(|d| d.get_temp::<String>(key)).as_deref() == Some(id) {
+        return;
+    }
+    let Some(rect) = crate::ui::chrome::Window::salted_rect(ctx, "fx_settings_only") else {
+        return;
+    };
+    ctx.data_mut(|d| d.insert_temp(key, id.to_string()));
+    let room = ctx.content_rect().height() - 8.0;
+    let height = (rect.height() - spare + 8.0)
+        .max(SETTINGS_ONLY_MIN.y)
+        .min(room.max(SETTINGS_ONLY_MIN.y));
+    if spare.is_finite() && (height - rect.height()).abs() > 4.0 {
+        let fitted = Rect::from_min_size(rect.min, Vec2::new(rect.width(), height));
+        crate::ui::chrome::Window::set_salted_rect(ctx, "fx_settings_only", fitted);
+        ctx.request_repaint();
+    }
+}
 
 /// The compact window of an effect with a single value (#4091): its first
 /// size and its smallest.

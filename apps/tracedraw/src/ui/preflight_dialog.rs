@@ -621,6 +621,13 @@ fn settings(app: &mut App, ui: &mut Ui) {
         0.0..=5.0,
         "mm",
     );
+    number(
+        ui,
+        "preflight.max_ink",
+        &mut prefs.max_ink_percent,
+        100.0..=400.0,
+        "%",
+    );
     if ui.ibutton("preflight.defaults").clicked() {
         *prefs = PreflightPrefs::default();
     }

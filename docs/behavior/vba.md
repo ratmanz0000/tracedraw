@@ -284,7 +284,13 @@ Creatable with `New`.
   `Count`, `For Each`.
 - **`Document.Palette`**: the drawing's own palette.
 - **`Palette`:** `Name`, `ColorCount`, `Color(Index)` (1-based, the
-  colour with its name), `Colors`, `FindColor(Name)`.
+  colour with its name), `Colors`, `FindColor(Name)`. On the document
+  palette also `RemoveColor(Index)` and `AddColor(Color, [Index])`; the
+  Palette Manager's palettes are read only.
+- **`Document.AddColorsToDocPalette([AddBitmapColors], [MaxBitmapColors])`**:
+  every colour the drawing's objects use joins the document palette after
+  the colours already there; with `AddBitmapColors`, also the colours each
+  picture uses most, up to `MaxBitmapColors` a picture (16 when left out).
 - A spot colour a macro applies (`ApplyUniformFill`) whose ink the
   drawing does not have yet joins the drawing's ink list under its
   palette name, so exports print it on a plate of its own.

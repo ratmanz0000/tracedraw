@@ -42,6 +42,25 @@ pub fn wheel_boost(notches_per_second: f32) -> f32 {
     (s / SLOW_NOTCHES_PER_SECOND).clamp(1.0, MAX_WHEEL_BOOST)
 }
 
+/// The pointer for "Center mouse when zooming with the mouse wheel"
+/// (#5839): a notch pans the point under the pointer to the middle and
+/// sends the pointer there, but the system moves it a frame or more
+/// later. Until then the pointer still reads where it was (`warp` holds
+/// that place and the middle), and is taken as at the middle: read
+/// where it was, the next notch panned the drawing a second time, so a
+/// fast wheel left the point the zoom began on away from the pointer.
+/// A pointer read anywhere else (moved by the system or the hand) ends
+/// the wait.
+pub fn pointer_after_warp(at: Pos2, warp: &mut Option<(Pos2, Pos2)>) -> Pos2 {
+    if let Some((from, to)) = *warp {
+        if (at - from).length() < 0.5 {
+            return to;
+        }
+        *warp = None;
+    }
+    at
+}
+
 /// How long a glide takes to reach 90 % of its zoom for a wheel turning
 /// `notches_per_second`.
 pub fn glide_time(notches_per_second: f32) -> f32 {

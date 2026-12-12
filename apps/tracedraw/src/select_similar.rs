@@ -547,7 +547,7 @@ impl App {
     pub fn undo_label(&self) -> Option<String> {
         match self.undoable_selection_step() {
             Some(s) => Some(s.label()),
-            None => self.engine.undo_label().map(str::to_string),
+            None => self.engine.undo_label().map(crate::i18n::history_label),
         }
     }
 
@@ -555,7 +555,7 @@ impl App {
     pub fn redo_label(&self) -> Option<String> {
         match self.redoable_selection_step() {
             Some(s) => Some(s.label()),
-            None => self.engine.redo_label().map(str::to_string),
+            None => self.engine.redo_label().map(crate::i18n::history_label),
         }
     }
 }

@@ -483,6 +483,30 @@ impl App {
     }
 
     fn snap_axis(&self, v: f64, candidates: &[f64], horizontal: bool) -> Option<f64> {
+        self.snap_axis_to(v, candidates, horizontal, true)
+    }
+
+    /// The nearest of `candidates` (guidelines, baselines, edges) within
+    /// the snapping radius of `v`; neither the grid nor whole pixels.
+    fn snap_line(&self, v: f64, candidates: &[f64]) -> Option<f64> {
+        let tol = self.snap_tolerance();
+        candidates
+            .iter()
+            .map(|c| (*c, (c - v).abs()))
+            .filter(|(_, d)| *d <= tol)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(c, _)| c)
+    }
+
+    /// [`Self::snap_axis`], with whole pixels as the last stop only when
+    /// `pixels` (and Pixels is ticked).
+    fn snap_axis_to(
+        &self,
+        v: f64,
+        candidates: &[f64],
+        horizontal: bool,
+        pixels: bool,
+    ) -> Option<f64> {
         let tol = self.snap_tolerance();
         let mut best: Option<(f64, f64)> = None;
         for c in candidates {
@@ -499,7 +523,7 @@ impl App {
                 return Some(g);
             }
         }
-        if best.is_none() && self.snap.pixels {
+        if best.is_none() && pixels && self.snap.pixels {
             // Whole pixels of the document resolution from the page corner.
             let step = 25.4 / self.document_dpi().max(1.0);
             let g = (v / step).round() * step;
@@ -820,6 +844,22 @@ impl App {
                 None => exclude.contains(id),
             };
             let clean_sheet = self.symbol_edit_index().is_some();
+            // The groups, symmetries and clip frames that hold an excluded
+            // object: they give what else they hold. Left whole, the node
+            // dragged of a curve inside one was its own nearest point at
+            // every step, so it took no edge and no guideline and the mark
+            // always said "node" (#5681).
+            let holders: Vec<ShapeId> = if exclude.len() <= 64 {
+                let doc = self.doc();
+                let mut tops: Vec<ShapeId> = exclude
+                    .iter()
+                    .filter_map(|id| doc.top_level_of(*id).filter(|top| top != id))
+                    .collect();
+                tops.dedup();
+                tops
+            } else {
+                Vec::new()
+            };
             for sh in self
                 .page_layers()
                 .into_iter()
@@ -831,6 +871,15 @@ impl App {
                     continue;
                 }
                 if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
+                    continue;
+                }
+                if holders.contains(&sh.id) {
+                    snap_points::object_geometry_but(
+                        &self.snap_shape(sh),
+                        &|id| excluded(&id),
+                        &text_baselines,
+                        &mut g,
+                    );
                     continue;
                 }
                 // A long curve: only its pieces near the pointer (#4905).
@@ -959,6 +1008,11 @@ impl App {
     /// carried by, only the middle of that box by its lower left corner.
     /// Every other object is read as it is.
     pub(crate) fn snap_shape<'a>(&self, s: &'a Shape) -> std::borrow::Cow<'a, Shape> {
+        if self.settings.snap.symmetry_copies {
+            if let Some(all) = with_symmetry_copies(s) {
+                return std::borrow::Cow::Owned(all);
+            }
+        }
         if !matches!(s.kind, ShapeKind::SymbolInstance { .. }) {
             return std::borrow::Cow::Borrowed(s);
         }
@@ -979,6 +1033,11 @@ impl App {
     /// every pointer move, so the box is measured once per change of the
     /// drawing and kept with the other measured boxes (#3559).
     fn snap_bounds(&self, s: &Shape) -> Rect {
+        // The copies of a symmetry snapped to (#5901): the box of all it
+        // draws, also while the symmetry is edited.
+        if self.settings.snap.symmetry_copies && symmetry_of(s).is_some() {
+            return s.visual_bounds();
+        }
         if let Some(b) = self.plain_bounds_cached(s) {
             return b;
         }
@@ -1179,20 +1238,36 @@ impl App {
             return q;
         }
         let (xs, ys) = self.snap_candidates(exclude, true, false);
+        // Whole pixels last: the lattice is always within the radius, so
+        // ahead of the objects' edges it left them out of reach (#5653).
         let axis = Point::new(
-            self.snap_axis(p.x, &xs, true).unwrap_or(p.x),
-            self.snap_axis(p.y, &ys, false).unwrap_or(p.y),
+            self.snap_axis_to(p.x, &xs, true, false).unwrap_or(p.x),
+            self.snap_axis_to(p.y, &ys, false, false).unwrap_or(p.y),
         );
         if axis != p {
             self.mark_axis_snap(p, axis);
             return axis;
         }
+        let edge_or_pixel = || {
+            let q = edge();
+            if q != p || !self.snap.pixels {
+                return q;
+            }
+            let px = Point::new(
+                self.snap_axis(p.x, &[], true).unwrap_or(p.x),
+                self.snap_axis(p.y, &[], false).unwrap_or(p.y),
+            );
+            if px != p {
+                self.mark_axis_snap(p, px);
+            }
+            px
+        };
         // An angled grid (#4395): its crossings first, then its lines.
         if let Some(q) = self.angled_grid_snap(p) {
             return q;
         }
         if !self.snap.guides {
-            return edge();
+            return edge_or_pixel();
         }
         // Angled guides: project onto the nearest one within tolerance.
         let tol = self.snap_tolerance();
@@ -1217,7 +1292,7 @@ impl App {
                 return q;
             }
         }
-        edge()
+        edge_or_pixel()
     }
 
     /// `p` snapped to an angled document grid (#4395): onto the crossing
@@ -1531,24 +1606,36 @@ impl App {
                 return q - src;
             }
         }
-        let (mut snapped, mut caught) = if enabled {
-            self.snap_move_caught(bounds, d)
+        let (mut snapped, caught_x, caught_y) = if enabled {
+            self.snap_move_axes(bounds, d)
         } else {
-            (d, false)
+            (d, false, false)
         };
+        let mut caught = caught_x || caught_y;
         // The grabbed point (a node under the pointer) lands on a
         // guideline, a baseline or a grid line it comes near, on each
         // axis, ahead of the box's edges and centre: a curve moved by one
-        // of its nodes puts that node on the guideline (#1645).
+        // of its nodes puts that node on the guideline (#1645). On an
+        // axis where the box has caught an edge already, only a line
+        // does: the grid and the whole pixels, always near, took a
+        // rectangle grabbed by its corner off the edge of the one beside
+        // it (#5940).
         if let (true, Some(src)) = (enabled, source) {
             let (xs, ys) = self.snap_candidates(&self.selection, true, false);
             let q = src + d;
             let mut hit = false;
-            if let Some(x) = self.snap_axis(q.x, &xs, true) {
+            let on_axis = |v: f64, c: &[f64], horizontal: bool, caught: bool| {
+                if caught {
+                    self.snap_line(v, c)
+                } else {
+                    self.snap_axis(v, c, horizontal)
+                }
+            };
+            if let Some(x) = on_axis(q.x, &xs, true, caught_x) {
                 snapped.x = x - src.x;
                 hit = true;
             }
-            if let Some(y) = self.snap_axis(q.y, &ys, false) {
+            if let Some(y) = on_axis(q.y, &ys, false, caught_y) {
                 snapped.y = y - src.y;
                 hit = true;
             }
@@ -1922,6 +2009,14 @@ impl App {
     /// candidate on either axis (also when the pointer put it exactly
     /// there).
     fn snap_move_caught(&self, bounds: Rect, d: Vec2) -> (Vec2, bool) {
+        let (v, x, y) = self.snap_move_axes(bounds, d);
+        (v, x || y)
+    }
+
+    /// [`App::snap_move_caught`], with the catch told for each axis
+    /// (x, then y). A catch by a point (a guideline crossing, a slanted
+    /// guideline or line, an angled grid's node) counts on both.
+    fn snap_move_axes(&self, bounds: Rect, d: Vec2) -> (Vec2, bool, bool) {
         let moved = bounds + d;
         // A corner or the centre of the moved box onto where a slanted
         // guideline crosses another guideline: a point, before either
@@ -1943,27 +2038,31 @@ impl App {
         }
         if let Some((_, off)) = crossing {
             self.mark_guide_crossing(moved.center() + off);
-            return (d + off, true);
+            return (d + off, true, true);
         }
         let (xs, ys) = self.snap_candidates_near(&self.selection, true, true, Some(moved));
-        let mut best_dx: Option<f64> = None;
-        for edge in [moved.x0, moved.x1, moved.center().x] {
-            if let Some(t) = self.snap_axis(edge, &xs, true) {
-                let dx = t - edge;
-                if best_dx.map(|b| dx.abs() < b.abs()).unwrap_or(true) {
-                    best_dx = Some(dx);
+        // Whole pixels only where no edge, centre, guideline or grid line
+        // is caught on the axis: the nearer pixel of another side of the
+        // box took the move off the objects it was lined up with (#5653).
+        let catch = |sides: [f64; 3], candidates: &[f64], horizontal: bool| {
+            for pixels in [false, true] {
+                let mut best: Option<f64> = None;
+                for side in sides {
+                    if let Some(t) = self.snap_axis_to(side, candidates, horizontal, pixels) {
+                        let off = t - side;
+                        if best.map(|b| off.abs() < b.abs()).unwrap_or(true) {
+                            best = Some(off);
+                        }
+                    }
+                }
+                if best.is_some() || !self.snap.pixels {
+                    return best;
                 }
             }
-        }
-        let mut best_dy: Option<f64> = None;
-        for edge in [moved.y0, moved.y1, moved.center().y] {
-            if let Some(t) = self.snap_axis(edge, &ys, false) {
-                let dy = t - edge;
-                if best_dy.map(|b| dy.abs() < b.abs()).unwrap_or(true) {
-                    best_dy = Some(dy);
-                }
-            }
-        }
+            None
+        };
+        let best_dx = catch([moved.x0, moved.x1, moved.center().x], &xs, true);
+        let best_dy = catch([moved.y0, moved.y1, moved.center().y], &ys, false);
         // A slanted guideline the selection's outline comes near: the
         // move takes it onto the guideline, across it, when that is a
         // nearer catch than the straight lines' (#4383).
@@ -1974,7 +2073,7 @@ impl App {
                 best_dx.unwrap_or(0.0).hypot(best_dy.unwrap_or(0.0))
             };
             if n.hypot() < axis {
-                return (d + n, true);
+                return (d + n, true, true);
             }
         }
         if best_dx.is_none() && best_dy.is_none() && self.snap.grid {
@@ -1999,13 +2098,14 @@ impl App {
                     }
                 }
                 if let Some((_, off)) = best {
-                    return (d + off, true);
+                    return (d + off, true, true);
                 }
             }
         }
         (
             Vec2::new(d.x + best_dx.unwrap_or(0.0), d.y + best_dy.unwrap_or(0.0)),
-            best_dx.is_some() || best_dy.is_some(),
+            best_dx.is_some(),
+            best_dy.is_some(),
         )
     }
 
@@ -3767,5 +3867,130 @@ mod tests {
         })
         .expect("text");
         assert!((app.snap_guide_near(301.2, false, 330.0) - 300.0).abs() < 1e-6);
+    }
+
+    /// #5653: with Pixels ticked beside Objects (all modes), a drawing
+    /// tool still finds the crossing of two turned lines, the centre of
+    /// a picture and the edge of an object: the pixel lattice, always
+    /// within the radius, took the pointer before the edges.
+    #[test]
+    fn pixel_snapping_leaves_object_points_and_edges_in_reach() {
+        use kurbo::BezPath;
+        let mut app = app();
+        app.snap.pixels = true;
+        app.snap.guides = true;
+        app.snap.page = true;
+        app.settings.snap.threshold_px = 3.0;
+        let line = |app: &mut App, a: Point, b: Point| {
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.line_to(b);
+            app.new_shape(ShapeKind::Path { path, closed: false })
+                .expect("a line")
+        };
+        line(&mut app, Point::new(40.0, 40.0), Point::new(80.0, 80.0));
+        line(&mut app, Point::new(40.0, 80.0), Point::new(80.0, 40.0));
+        let q = app.snap_point(Point::new(61.3, 59.2));
+        assert_eq!(q, Point::new(60.0, 60.0), "crossing");
+        assert_eq!(
+            app.snap_mark.get().map(|m| m.mode),
+            Some(SnapMode::Intersection)
+        );
+        let png = crate::bitmap_fx::encode(&image::RgbaImage::new(8, 8)).expect("png");
+        app.new_shape(ShapeKind::Bitmap {
+            rect: Rect::new(120.0, 20.0, 180.0, 80.0),
+            width_px: 8,
+            height_px: 8,
+            png: png.into(),
+            fx: None,
+        })
+        .expect("picture");
+        let q = app.snap_point(Point::new(151.2, 48.9));
+        assert_eq!(q, Point::new(150.0, 50.0), "picture centre");
+        rect(&mut app, 100.0, 100.0, 160.0, 140.0);
+        app.snap_mark.set(None);
+        let q = app.snap_point(Point::new(161.1, 110.37));
+        assert_eq!(app.snap_mark.get().map(|m| m.mode), Some(SnapMode::Edge));
+        assert!((q.x - 160.0).abs() < 1e-9, "on the edge: {q:?}");
+        // A box moved beside the rectangle lines its left side up with
+        // the rectangle's right one, not its right side with a pixel.
+        let b = Rect::new(170.0, 121.0, 190.3, 131.0);
+        let d = app.snap_move(b, Vec2::new(-8.8, 0.0));
+        assert!((b.x0 + d.x - 160.0).abs() < 1e-9, "lined up: {d:?}");
+    }
+
+    /// #5940: a rectangle dragged by a point of its own (a corner, the
+    /// middle of a side) beside another, with Pixels and the document
+    /// grid ticked as well, still lines up with the other's edge: the
+    /// grabbed point went onto the nearest whole pixel or grid line
+    /// after the box had caught the edge, and took it off.
+    #[test]
+    fn a_rectangle_dragged_by_its_corner_lines_up_with_pixels_and_grid_on() {
+        let mut app = app();
+        app.snap.pixels = true;
+        app.snap.grid = true;
+        app.snap.page = true;
+        app.snap.guides = true;
+        app.settings.snap.threshold_px = 3.0;
+        rect(&mut app, 100.0, 100.0, 160.0, 140.0);
+        let moving = rect(&mut app, 170.0, 103.3, 194.6, 113.3);
+        app.selection = vec![moving];
+        let b = Rect::new(170.0, 103.3, 194.6, 113.3);
+        // Grabbed by its top right corner, well away from the other
+        // rectangle's points and from the grid lines; the left side
+        // comes near the right edge.
+        let grab = Point::new(194.6, 113.3);
+        let d = app.snap_move_from(Some(grab), b, Vec2::new(-8.7, 0.0), None);
+        assert!((b.x0 + d.x - 160.0).abs() < 1e-9, "lined up: {d:?}");
+    }
+}
+
+/// The first symmetry of `s`: its centre, angle, lines and whether it
+/// turns instead of mirroring.
+fn symmetry_of(s: &Shape) -> Option<(tracedraw_core::Point, f64, u8, bool)> {
+    s.effects.iter().find_map(|e| match e {
+        tracedraw_core::live::Effect::Symmetry {
+            center,
+            angle,
+            lines,
+            rotate,
+        } => Some((*center, *angle, *lines, *rotate)),
+        _ => None,
+    })
+}
+
+/// For Options > Snapping "Snap to the copies of a symmetry" (#5901): a
+/// symmetry `s` (an object of the page) as a group of itself and the
+/// copies it draws, placed as the drawing places them. The copies and
+/// what they hold take an id no object has, so a node dragged inside the
+/// symmetry snaps to its own mirror image while its own curve is left
+/// out. `None` for an object without a symmetry.
+fn with_symmetry_copies(s: &Shape) -> Option<Shape> {
+    let (center, angle, lines, rotate) = symmetry_of(s)?;
+    let mut own = s.clone();
+    own.effects
+        .retain(|e| !matches!(e, tracedraw_core::live::Effect::Symmetry { .. }));
+    let mut children = vec![own.clone()];
+    for m in tracedraw_core::live::symmetry_mirrors(center, angle, lines, rotate) {
+        let mut copy = own.clone();
+        copy.transform = m * copy.transform;
+        no_id(&mut copy);
+        children.push(copy);
+    }
+    let mut all = Shape::new(s.id, ShapeKind::Group { children });
+    all.visible = s.visible;
+    Some(all)
+}
+
+/// `s` and everything in it given an id no object has.
+fn no_id(s: &mut Shape) {
+    s.id = ShapeId(u64::MAX);
+    match &mut s.kind {
+        ShapeKind::Group { children } => children.iter_mut().for_each(no_id),
+        ShapeKind::ClipFrame { frame, contents } => {
+            no_id(frame);
+            contents.iter_mut().for_each(no_id);
+        }
+        _ => {}
     }
 }

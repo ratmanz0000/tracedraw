@@ -606,6 +606,86 @@ pub fn keep_going_on_card_errors(device: &eframe::wgpu::Device) {
     device.on_uncaptured_error(Arc::new(note_card_error));
 }
 
+/// The card the window is drawn on can be lost while the program runs:
+/// its driver restarted or stopped answering, the system took it away
+/// (#5610). Nothing more can be drawn with it, and the window's painter
+/// stopped the program at the next frame ("Failed to create staging
+/// buffer for index data"), losing what was not saved. The loss is noted
+/// instead; the painter draws no more frames (the patched eframe,
+/// vendor/README.md) and the next frame's logic backs the open drawings
+/// up and starts TraceDraw again ([`start_again_after_card_lost`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn watch_for_card_lost(device: &eframe::wgpu::Device) {
+    device.set_device_lost_callback(|reason, message| {
+        if card_lost_by(reason) {
+            log::error!("the graphics card of the window was lost: {message}");
+            eframe::note_card_lost();
+        }
+    });
+}
+
+/// A device lost for `reason` is the card failing, not the program
+/// closing its own device at the end.
+#[cfg(not(target_arch = "wasm32"))]
+fn card_lost_by(reason: eframe::wgpu::DeviceLostReason) -> bool {
+    reason != eframe::wgpu::DeviceLostReason::Destroyed
+}
+
+/// Whether the window's card was lost (see [`watch_for_card_lost`]).
+pub fn card_lost() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        eframe::card_is_lost()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// Set for a start that takes the place of one whose card was lost: a
+/// card lost again in that start is not tried a third time.
+#[cfg(not(target_arch = "wasm32"))]
+const CARD_LOST_ENV: &str = "TRACEDRAW_CARD_LOST";
+
+/// The renderer a start takes after its card was lost: the same one the
+/// first time (a new device on a card that came back is the usual cure);
+/// the software renderer when the start before this one lost its card
+/// too (`again`), and with it already in use, none.
+#[cfg(not(target_arch = "wasm32"))]
+fn mode_after_card_lost(now: Mode, again: bool) -> Option<Mode> {
+    match (again, now) {
+        (false, m) => Some(m),
+        (true, Mode::Software) => None,
+        (true, _) => Some(Mode::Software),
+    }
+}
+
+/// Start TraceDraw again in place of this run, whose card was lost; the
+/// caller has backed the open drawings up, and the new start offers
+/// them. False when no new start was made.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn start_again_after_card_lost() -> bool {
+    let again = std::env::var_os(CARD_LOST_ENV).is_some();
+    let Some(next) = mode_after_card_lost(mode_in_use().unwrap_or(Mode::Hardware), again) else {
+        log::error!("the card was lost again with the software renderer; not starting again");
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = crate::instance::with_files_opened_by_system(&args);
+    log::warn!("starting TraceDraw again with {next:?} after the card was lost");
+    hand_over();
+    std::process::Command::new(exe)
+        .args(args_with(next, &args))
+        .env(CARD_LOST_ENV, "1")
+        .env_remove(crate::native_splash::RETRY_ENV)
+        .spawn()
+        .is_ok()
+}
+
 /// Write one card error to the log; see [`keep_going_on_card_errors`].
 fn note_card_error(e: eframe::wgpu::Error) {
     let n = CARD_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -630,6 +710,8 @@ pub fn note_renderer(cc: &eframe::CreationContext<'_>, mode: Mode) {
     let what = match cc.wgpu_render_state.as_ref() {
         Some(rs) => {
             keep_going_on_card_errors(&rs.device);
+            #[cfg(not(target_arch = "wasm32"))]
+            watch_for_card_lost(&rs.device);
             // Shadows may be blurred on the card (Options > General), not
             // on the software adapter, which is the CPU itself.
             if mode == Mode::Hardware {
@@ -1053,6 +1135,12 @@ fn spawn_with(next: Mode, args: &[String]) -> bool {
 #[path = "../../../vendor/eframe/src/native/first_context.rs"]
 mod eframe_context_fallback;
 
+/// The patched eframe's guard for a lost graphics card with its tests,
+/// run here for the same reason (#5610).
+#[cfg(test)]
+#[path = "../../../vendor/eframe/src/native/card_lost.rs"]
+mod eframe_card_lost;
+
 /// The arithmetic of the patched eframe's fixed-function painter with its
 /// tests, run here for the same reason (#616).
 #[cfg(test)]
@@ -1062,6 +1150,67 @@ mod eframe_fixed_function_geometry;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5610: a card lost while the program runs starts it again with
+    /// the same renderer; lost again in that start, with the software
+    /// renderer; and not a third time. The program closing its own
+    /// device is no loss.
+    #[test]
+    fn a_lost_card_starts_again_once_then_in_software() {
+        assert_eq!(mode_after_card_lost(Mode::Hardware, false), Some(Mode::Hardware));
+        assert_eq!(mode_after_card_lost(Mode::Software, false), Some(Mode::Software));
+        assert_eq!(mode_after_card_lost(Mode::Hardware, true), Some(Mode::Software));
+        assert_eq!(mode_after_card_lost(Mode::Gl, true), Some(Mode::Software));
+        assert_eq!(mode_after_card_lost(Mode::Software, true), None);
+        use eframe::wgpu::DeviceLostReason;
+        assert!(card_lost_by(DeviceLostReason::Unknown));
+        assert!(!card_lost_by(DeviceLostReason::Destroyed));
+    }
+
+    /// #5610: a device that is gone gives the painter no buffer to write
+    /// to, the answer egui-wgpu stops the program on, and reports no
+    /// error for it; the loss is what the callback hears of.
+    #[test]
+    fn a_device_that_is_gone_gives_no_buffer_and_says_so_in_its_callback() {
+        use eframe::wgpu;
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })) else {
+            eprintln!("no wgpu adapter; skipped");
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                ..Default::default()
+            }))
+        else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        keep_going_on_card_errors(&device);
+        let heard = Arc::new(AtomicBool::new(false));
+        let h = heard.clone();
+        device.set_device_lost_callback(move |_, _| h.store(true, Ordering::SeqCst));
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indices"),
+            size: 64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let size = std::num::NonZeroU64::new(64).expect("64");
+        assert!(queue.write_buffer_with(&buffer, 0, size).is_some());
+        let before = card_errors();
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::Poll);
+        assert!(queue.write_buffer_with(&buffer, 0, size).is_none());
+        assert_eq!(card_errors(), before, "no error is reported for it");
+        assert!(heard.load(Ordering::SeqCst), "the callback is");
+    }
 
     /// A validation error of the window's card is written to the log and
     /// counted; the program goes on (#5429). wgpu's own handler stopped
