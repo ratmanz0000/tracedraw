@@ -32,6 +32,12 @@ pub enum Command {
     SetDocumentData {
         data: Vec<(String, String)>,
     },
+    /// A layer's own colour, which Wireframe can draw its objects in
+    /// (#5799); `None` takes it away.
+    SetLayerColor {
+        layer: LayerId,
+        color: Option<crate::Color>,
+    },
 
     // Pages
     AddPage {
@@ -545,6 +551,11 @@ pub enum Command {
     /// Merge several shapes into one curve (even-odd fill), like Ctrl+L.
     Combine {
         shapes: Vec<ShapeId>,
+        /// The part whose fill, outline and transparency the curve takes
+        /// (the one picked last, as Weld does, #5826); `None` for the
+        /// part on top.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<ShapeId>,
     },
     /// Split a curve into one object per subpath, like Ctrl+K.
     BreakApart {
@@ -568,6 +579,14 @@ pub enum Command {
     /// Take the contents out of a clip frame, leaving the frame as a plain object.
     ExtractContents {
         clip: ShapeId,
+    },
+    /// Take only `shapes` (objects of its contents, at any depth) out of
+    /// the clip frame `clip`, onto the page just above the object holding
+    /// the frame, where they show; the frame keeps its other contents
+    /// (#5617).
+    ExtractFromClip {
+        clip: ShapeId,
+        shapes: Vec<ShapeId>,
     },
     RenamePage {
         page: PageId,
@@ -719,6 +738,7 @@ impl Command {
             self,
             Command::SetTitle { .. }
                 | Command::SetDocumentData { .. }
+                | Command::SetLayerColor { .. }
                 | Command::MovePage { .. }
                 | Command::RenamePage { .. }
                 | Command::RenameLayer { .. }
@@ -773,6 +793,7 @@ impl Command {
             Command::SelectSame { .. } => "Select Same",
             Command::SetTitle { .. } => "Rename Document",
             Command::SetDocumentData { .. } => "Document Data",
+            Command::SetLayerColor { .. } => "Layer Color",
             Command::AddPage { .. } | Command::InsertPage { .. } => "Insert Page",
             Command::DeletePage { .. } => "Delete Page",
             Command::ResizePage { .. } => "Resize Page",
@@ -867,6 +888,7 @@ impl Command {
             Command::BreakApart { .. } | Command::BreakApartKeepHoles { .. } => "Break Apart",
             Command::PlaceInside { .. } => "Place Inside Frame",
             Command::ExtractContents { .. } => "Extract Contents",
+            Command::ExtractFromClip { .. } => "Extract Selected Contents",
             Command::RenamePage { .. } => "Rename Page",
             Command::DuplicatePage { .. } => "Duplicate Page",
             Command::RenameLayer { .. } => "Rename Layer",
@@ -901,6 +923,13 @@ impl Command {
             }
             Command::SetTitle { title } => doc.title = title.clone(),
             Command::SetDocumentData { data } => doc.data = data.clone(),
+            Command::SetLayerColor { layer, color } => {
+                doc.layer(*layer)?;
+                doc.layer_colors.retain(|(id, _)| id != layer);
+                if let Some(c) = color {
+                    doc.layer_colors.push((*layer, *c));
+                }
+            }
 
             Command::AddPage { name, size, layer } => {
                 let n = doc.pages.len() + 1;
@@ -2002,7 +2031,7 @@ impl Command {
                     }
                 }
             }
-            Command::Combine { shapes } => {
+            Command::Combine { shapes, style } => {
                 if shapes.len() < 2 {
                     return Ok(());
                 }
@@ -2011,12 +2040,17 @@ impl Command {
                     .map(|id| doc.locate(*id).map(|(l, i)| (*id, l, i)))
                     .collect::<Result<_>>()?;
                 located.sort_by_key(|(_, _, i)| *i);
-                // Result takes the attributes of the topmost shape.
+                // The result keeps the id of the topmost shape and takes the
+                // attributes of `style` when it is one of the parts (the
+                // last picked, #5826), else of the topmost.
                 let top_id = located
                     .last()
                     .map(|(id, _, _)| *id)
                     .ok_or(Error::ShapeNotFound(shapes[0]))?;
-                let top = doc.shape(top_id)?.1.clone();
+                let look_id = style
+                    .filter(|id| located.iter().any(|(l, _, _)| l == id))
+                    .unwrap_or(top_id);
+                let top = doc.shape(look_id)?.1.clone();
                 let layer_id = located[0].1;
                 let insert_at = located[0].2;
                 // Open curves stay open (#1934): the result is an open
@@ -2279,6 +2313,9 @@ impl Command {
                 clip.opacity = frame_shape.opacity;
                 let target = &mut doc.layer_mut(flid)?.shapes;
                 target.insert(fi.min(target.len()), clip);
+            }
+            Command::ExtractFromClip { clip, shapes } => {
+                extract_from_clip(doc, *clip, shapes)?;
             }
             Command::ExtractContents { clip } => {
                 // A clip frame inside a group (a template's): its contents
@@ -2777,6 +2814,65 @@ fn drop_empty_groups(shapes: &mut Vec<Shape>) {
 
 /// [`Command::PlaceBeside`] (`in_front` given) and
 /// [`Command::PlaceInGroup`] (`None`: into the group `target`, on top).
+/// Take `id` out of `shapes` or the groups and clip frame contents in
+/// them (not out of a frame's own outline).
+fn take_nested(shapes: &mut Vec<Shape>, id: ShapeId) -> Option<Shape> {
+    if let Some(i) = shapes.iter().position(|s| s.id == id) {
+        return Some(shapes.remove(i));
+    }
+    shapes.iter_mut().find_map(|s| match &mut s.kind {
+        ShapeKind::Group { children } => take_nested(children, id),
+        ShapeKind::ClipFrame { contents, .. } => take_nested(contents, id),
+        _ => None,
+    })
+}
+
+/// [`Command::ExtractFromClip`]: each of `shapes` inside the contents of
+/// `clip` comes out with its place on the page, in drawing order, just
+/// above the top object holding the frame.
+fn extract_from_clip(doc: &mut Document, clip: ShapeId, shapes: &[ShapeId]) -> Result<()> {
+    if !matches!(
+        doc.find_shape(clip).ok_or(Error::ShapeNotFound(clip))?.kind,
+        ShapeKind::ClipFrame { .. }
+    ) {
+        return Err(Error::ShapeNotFound(clip));
+    }
+    let top = doc.top_level_of(clip).ok_or(Error::ShapeNotFound(clip))?;
+    let mut moving: Vec<Shape> = Vec::new();
+    for id in shapes {
+        let inside = doc.ancestors(*id);
+        // Only the contents of this frame, each once, and not one whose
+        // holder also comes out.
+        if !inside.contains(&clip) || inside.iter().any(|a| shapes.contains(a)) {
+            continue;
+        }
+        if moving.iter().any(|m| m.id == *id) {
+            continue;
+        }
+        let space = doc.parent_transform(*id).unwrap_or(Affine::IDENTITY);
+        let taken = match doc.find_shape_mut(clip).map(|f| &mut f.kind) {
+            Some(ShapeKind::ClipFrame { contents, .. }) => take_nested(contents, *id),
+            _ => None,
+        };
+        if let Some(mut s) = taken {
+            s.transform_by(space);
+            moving.push(s);
+        }
+    }
+    if moving.is_empty() {
+        return Ok(());
+    }
+    if let Some(ShapeKind::ClipFrame { contents, .. }) = doc.find_shape_mut(clip).map(|f| &mut f.kind) {
+        drop_empty_groups(contents);
+    }
+    let (lid, i) = doc.locate(top)?;
+    let layer = doc.layer_mut(lid)?;
+    for (k, s) in moving.into_iter().enumerate() {
+        layer.shapes.insert(i + 1 + k, s);
+    }
+    Ok(())
+}
+
 fn place_nested(
     doc: &mut Document,
     shapes: &[ShapeId],
@@ -4467,7 +4563,12 @@ mod tests {
         // Combine of the loose ones, named back to front.
         let mut loose = want_rest.clone();
         loose.reverse();
-        Command::Combine { shapes: loose }.apply(&mut doc).unwrap();
+        Command::Combine {
+            shapes: loose,
+            style: None,
+        }
+        .apply(&mut doc)
+        .unwrap();
         let shapes = &doc.pages[0].layers[0].shapes;
         assert_eq!(shapes.len(), 3, "front, group and the combined curve");
         assert_eq!(shapes[0].id, fid);
@@ -5181,6 +5282,7 @@ mod tests {
             .unwrap();
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5223,7 +5325,12 @@ mod tests {
             for shape in [under, top] {
                 Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
             }
-            Command::Combine { shapes: ids }.apply(&mut doc).unwrap();
+            Command::Combine {
+                shapes: ids,
+                style: None,
+            }
+            .apply(&mut doc)
+            .unwrap();
             doc.layer(layer).unwrap().shapes[0].fill.clone()
         };
         // A part inside the mesh's square: the mesh, on the page.
@@ -5390,6 +5497,7 @@ mod tests {
         }
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5407,6 +5515,7 @@ mod tests {
         assert!(!path.elements().contains(&PathEl::ClosePath));
         Command::Combine {
             shapes: vec![ib, ic],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5667,6 +5776,63 @@ mod tests {
         assert!(doc.shape(ia).is_ok());
     }
 
+    /// #5617: only the chosen contents come out of a clip frame, where
+    /// they showed; the frame keeps the rest.
+    #[test]
+    fn extract_from_clip_takes_only_the_chosen_contents() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let a = rect(&mut doc, 0.0);
+        let c = rect(&mut doc, 2.0);
+        let b = rect(&mut doc, 5.0);
+        let (ia, ic, ib) = (a.id, c.id, b.id);
+        for shape in [a, c, b] {
+            Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
+        }
+        Command::PlaceInside {
+            contents: vec![ia, ic],
+            frame: ib,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        // The clip frame moved after the contents went in.
+        Command::TransformShapes {
+            shapes: vec![ib],
+            transform: Affine::translate((10.0, 0.0)),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let before = doc.shape_on_page(ia).unwrap().bounds();
+        Command::ExtractFromClip {
+            clip: ib,
+            shapes: vec![ia],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let shapes = &doc.layer(layer).unwrap().shapes;
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[1].id, ia, "just above the frame");
+        assert!(doc.shape(ia).is_ok());
+        match &doc.shape(ib).unwrap().1.kind {
+            ShapeKind::ClipFrame { contents, .. } => {
+                assert_eq!(contents.len(), 1);
+                assert_eq!(contents[0].id, ic);
+            }
+            _ => panic!("still a clip frame"),
+        }
+        let after = doc.shape_on_page(ia).unwrap().bounds();
+        assert!((before.x0 - after.x0).abs() < 1e-9 && (before.y1 - after.y1).abs() < 1e-9);
+        // An object that is not in the frame is left alone.
+        let mut d = doc.clone();
+        Command::ExtractFromClip {
+            clip: ib,
+            shapes: vec![ia],
+        }
+        .apply(&mut d)
+        .unwrap();
+        assert_eq!(d.layer(layer).unwrap().shapes.len(), 2);
+    }
+
     /// Objects placed inside a frame keep their stacking order, the
     /// lowest first, whatever order they were picked in (#2310).
     #[test]
@@ -5829,6 +5995,7 @@ mod tests {
         }
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();

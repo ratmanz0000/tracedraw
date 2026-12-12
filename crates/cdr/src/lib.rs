@@ -67,19 +67,33 @@ pub(crate) fn mirror_centred_stops(f: &mut tracedraw_core::Fountain) {
 /// the fill turns with the object (#1257); ours is an angle on the page.
 /// Turn `f` by `sign` times the angle the object's matrix `t` turns its x
 /// axis by (1 reading, -1 writing). The matrix's stretch and skew leave
-/// the angle as it is, as does a mirror (only where the x axis goes
-/// counts). A matrix that does not turn the x axis changes nothing.
+/// the angle as it is. From version 16 (`mirrors`) a mirror (a matrix
+/// turning the y axis the other way round from the x axis) turns the
+/// fill the other way: a fill running up an object flipped upside down
+/// runs down the page, as the program that saved the version 22 file of
+/// #6055 draws it; saved again with the angle on the page it ran the
+/// other way there. In the version 13 file of #1257 a mirror leaves the
+/// angle as it is (only where the x axis goes counts). A matrix that
+/// neither turns nor mirrors changes nothing.
 pub(crate) fn turn_fountain(
     f: &mut tracedraw_core::Fountain,
     t: tracedraw_core::Affine,
     sign: f64,
+    mirrors: bool,
 ) {
-    let [a, b, ..] = t.as_coeffs();
-    let unturned = a > 0.0 && b.abs() <= 1e-12 * a;
+    let [a, b, c, d, ..] = t.as_coeffs();
+    let mirrored = mirrors && a * d - b * c < 0.0;
+    let unturned = a > 0.0 && b.abs() <= 1e-12 * a && !mirrored;
     if !(a.is_finite() && b.is_finite()) || unturned || a.hypot(b) < 1e-12 {
         return;
     }
-    let turned = f.angle + sign * b.atan2(a).to_degrees();
+    let turn = b.atan2(a).to_degrees();
+    // Reading, the page's angle is turn - own; writing, own is turn - page.
+    let turned = if mirrored {
+        turn - f.angle
+    } else {
+        f.angle + sign * turn
+    };
     if !turned.is_finite() {
         return;
     }
@@ -229,6 +243,39 @@ pub fn open_bytes(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Document
     open_bytes_keeping(bytes, title).map(|(doc, report, _)| (doc, report))
 }
 
+/// The small picture of the first page (or of the drawing) a `.cdr` file
+/// carries: width, height and straight RGBA pixels. The package's
+/// `previews/` or `metadata/thumbnails/` member, or the `DISP` picture at
+/// the top of a RIFF file. The drawing itself is not read, so this
+/// answers at once for a file of any size; `None` when the file carries
+/// no picture or it does not read.
+pub fn carried_preview(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let container = container::detect(bytes).ok()?;
+    let p = container::page_preview(bytes, &container).or_else(|| top_level_disp(bytes))?;
+    let (w, h) = (p.width, p.height);
+    (w > 0 && h > 0 && w <= 4096 && h <= 4096 && p.rgba.len() == (w as usize) * (h as usize) * 4)
+        .then_some((w, h, p.rgba))
+}
+
+/// The `DISP` chunk among the first chunks of a RIFF file, decoded.
+fn top_level_disp(bytes: &[u8]) -> Option<spot::Preview> {
+    if !bytes.starts_with(b"RIFF") {
+        return None;
+    }
+    let mut at = 12usize;
+    // It stands right after the version; a few chunks are looked at.
+    for _ in 0..16 {
+        let head = bytes.get(at..at.checked_add(8)?)?;
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+        let data = bytes.get(at + 8..(at + 8).checked_add(size)?)?;
+        if &head[..4] == b"DISP" {
+            return spot::Preview::from_disp(data);
+        }
+        at = (at + 8).checked_add(size)?.checked_add(size & 1)?;
+    }
+    None
+}
+
 /// [`open_bytes`] for a file refused as damaged ([`Error::Damaged`]),
 /// opened anyway at the user's word (#4332): the damaged streams give
 /// what could be read, the report's warnings name them and the objects
@@ -283,6 +330,13 @@ pub fn open_bytes_keeping(
         return wl::open_bytes(bytes, title).map(|(d, r)| (d, r, RawTable::default()));
     }
     let container = container::detect(bytes)?;
+    // Gigabytes of picture streams with less memory free stop here, with
+    // why, rather than run the machine out of memory (#5865).
+    container::room_for_streams(
+        bytes,
+        &container,
+        parse::FREE_RAM.load(std::sync::atomic::Ordering::Relaxed),
+    )?;
     let riff = Arc::new(container::riff_stream(bytes, &container)?);
     let externals = container::external_streams(bytes, &container);
     let root = riff::parse_with_externals(&riff, externals, container.version.0)?;

@@ -87,7 +87,7 @@ fn changed_stack(s: &Shape, change: Change) -> Option<Vec<(Effect, bool)>> {
 
 pub fn effects_docker(app: &mut App, ui: &mut Ui) {
     // A bitmap effect being set here rather than in its dialog (#4253).
-    if app.fx_panel.is_some() {
+    if app.fx_panel.is_some() && !app.settings.fx_window {
         crate::ui::fx_panel::panel(app, ui);
         ui.add_space(4.0);
     }

@@ -193,6 +193,12 @@ pub struct TransformForm {
     pub scale_proportional: bool,
     pub size: [f64; 2],
     pub size_proportional: bool,
+    /// Size page, Scale by a measure on (#5880, `Settings::size_by_measure`):
+    /// a length of the selection (`measure`, mm) becomes `measure_to`, the
+    /// whole selection scaled in proportion about the reference point.
+    pub by_measure: bool,
+    pub measure: f64,
+    pub measure_to: f64,
     pub skew: [f64; 2],
     /// Skew about the reference point instead of the centre.
     pub use_anchor: bool,
@@ -226,6 +232,9 @@ impl Default for TransformForm {
             scale_proportional: true,
             size: [0.0; 2],
             size_proportional: true,
+            by_measure: false,
+            measure: 0.0,
+            measure_to: 0.0,
             skew: [0.0; 2],
             use_anchor: false,
             anchor: (1, 1),
@@ -327,6 +336,17 @@ impl TransformForm {
 
     /// The transformation of the current page for a selection with bounds
     /// `b`, the ruler origin at `origin` (page space, millimetres).
+    /// Scale by a measure (#5880): the factor that makes `measure` into
+    /// `measure_to`, when it is on and both are lengths.
+    pub fn measure_factor(&self) -> Option<f64> {
+        (self.by_measure
+            && self.measure > 1e-9
+            && self.measure_to > 1e-9
+            && self.measure.is_finite()
+            && self.measure_to.is_finite())
+        .then(|| self.measure_to / self.measure)
+    }
+
     pub fn affine(&self, b: PageRect, origin: Point) -> Affine {
         let a = origin_point(b, self.anchor);
         match self.tab {
@@ -360,6 +380,9 @@ impl TransformForm {
                         1.0
                     }
                 };
+                if let Some(k) = self.measure_factor() {
+                    return about(a, Affine::scale(k));
+                }
                 about(
                     a,
                     Affine::scale_non_uniform(
@@ -745,6 +768,7 @@ pub fn transformations(app: &mut App, ui: &mut Ui) {
     }
     let units = app.units;
     let decimals = app.settings.precision.min(6) as usize;
+    app.transform.by_measure = app.settings.size_by_measure;
     let form = &mut app.transform;
     let mut resync = false;
     // A reference point picked on the Rotate page: the centre of rotation
@@ -819,6 +843,38 @@ pub fn transformations(app: &mut App, ui: &mut Ui) {
                             }
                         }
                         ui.end_row();
+                        // Scale by a measure (#5880): the length of a part
+                        // (typed, or the width or height of what is
+                        // selected now, such as one object picked inside a
+                        // group) and the length it is to become.
+                        if form.by_measure {
+                            label(ui, "docker.measure");
+                            ui.horizontal(|ui| {
+                                length(ui, "tf_measure", units, decimals, &mut form.measure);
+                                for (key, side) in [("docker.w", 0), ("docker.h", 1)] {
+                                    let Some(b) = bounds else { continue };
+                                    let tip = crate::ui::tips::pair(
+                                        "docker.measure_take",
+                                        "docker.measure_take_tip",
+                                    );
+                                    if ui.small_button(tr(key).trim_end_matches([':', '：', ' '])).rich_tip(&tip).clicked() {
+                                        form.measure = if side == 0 { b.width() } else { b.height() };
+                                        if form.measure_to <= 0.0 {
+                                            form.measure_to = form.measure;
+                                        }
+                                    }
+                                }
+                            })
+                            .response
+                            .rich_tip(crate::ui::tips::pair(
+                                "docker.measure",
+                                "docker.measure_tip",
+                            ));
+                            ui.end_row();
+                            label(ui, "docker.measure_to");
+                            length(ui, "tf_measure_to", units, decimals, &mut form.measure_to);
+                            ui.end_row();
+                        }
                     }
                     TransformTab::Skew => {
                         label(ui, "docker.x");
@@ -879,6 +935,12 @@ pub fn transformations(app: &mut App, ui: &mut Ui) {
                         .rich_tip(crate::ui::tips::pair(
                             "docker.proportional",
                             "docker.size_proportional_desc",
+                        ));
+                    // Off at first (#5880).
+                    ui.checkbox(&mut form.by_measure, tr("docker.size_by_measure"))
+                        .rich_tip(crate::ui::tips::pair(
+                            "docker.size_by_measure",
+                            "docker.size_by_measure_tip",
                         ));
                 }
                 TransformTab::Skew => {
@@ -951,6 +1013,7 @@ pub fn transformations(app: &mut App, ui: &mut Ui) {
                 .clicked()
         })
         .inner;
+    app.settings.size_by_measure = app.transform.by_measure;
     if reset_pivot {
         app.reset_pivot();
         app.transform.pivot = None;
@@ -1091,6 +1154,32 @@ mod tests {
         apply(&mut app);
         let b = bounds(&app);
         assert!((b.y0 - 10.0).abs() < 1e-6 && (b.width() - 30.0).abs() < 1e-6);
+    }
+
+    /// #5880: Scale by a measure makes a length of 5 into 10, so the
+    /// whole selection doubles in proportion about the reference point;
+    /// off, or with no measure, the Size fields apply as before.
+    #[test]
+    fn size_by_a_measure_scales_in_proportion() {
+        let mut app = App::headless();
+        square(&mut app);
+        app.transform.tab = TransformTab::Size;
+        app.transform.anchor = (1, 1);
+        app.transform.size = [20.0, 10.0];
+        app.transform.measure = 5.0;
+        app.transform.measure_to = 10.0;
+        // Off: the Size fields, the same size, nothing changes.
+        apply(&mut app);
+        close(bounds(&app), (10.0, 10.0, 30.0, 20.0));
+        app.transform.by_measure = true;
+        apply(&mut app);
+        close(bounds(&app), (0.0, 5.0, 40.0, 25.0));
+        app.undo();
+        // No measure given: the Size fields again.
+        app.transform.measure = 0.0;
+        assert_eq!(app.transform.measure_factor(), None);
+        apply(&mut app);
+        close(bounds(&app), (10.0, 10.0, 30.0, 20.0));
     }
 
     /// What the docker does every frame before it draws: take the moved

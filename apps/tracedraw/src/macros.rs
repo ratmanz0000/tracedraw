@@ -2237,6 +2237,45 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_refreshes_the_document_palette_from_the_drawing() {
+        // #5835: empty the document palette swatch by swatch, then fill it
+        // with the colours the drawing uses.
+        let code = "Sub Go()\r\n\
+            Dim s As Shape, documentPalette As Palette, drawing As Document\r\n\
+            Dim swatchIndex As Long\r\n\
+            Set drawing = ActiveDocument\r\n\
+            Set s = ActiveLayer.CreateRectangle2(10, 10, 40, 20)\r\n\
+            s.Fill.UniformColor.RGBAssign 255, 0, 0\r\n\
+            Set documentPalette = drawing.Palette\r\n\
+            Debug.Print \"before \" & documentPalette.Colors.count\r\n\
+            For swatchIndex = documentPalette.Colors.count To 1 Step -1\r\n\
+            documentPalette.RemoveColor swatchIndex\r\n\
+            Next swatchIndex\r\n\
+            Debug.Print \"empty \" & drawing.Palette.ColorCount\r\n\
+            drawing.AddColorsToDocPalette True, 8\r\n\
+            Debug.Print \"after \" & drawing.Palette.ColorCount\r\n\
+            End Sub\r\n";
+        let mut app = app_with(project("Pal", code, Vec::new()));
+        let green = tracedraw_core::Color::rgb8(0, 200, 0);
+        let blue = tracedraw_core::Color::rgb8(0, 0, 200);
+        app.run(tracedraw_core::Command::SetDocumentPalette {
+            colors: vec![green, blue],
+        });
+        app.run_macro(0, "Main", "Go");
+        drive(&mut app, |_| {});
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let out = &app.scripts_output;
+        assert!(out.iter().any(|l| l == "before 2"), "{out:?}");
+        assert!(out.iter().any(|l| l == "empty 0"), "{out:?}");
+        // The rectangle's red fill and its outline's colour.
+        assert!(out.iter().any(|l| l == "after 2"), "{out:?}");
+        let pal = &app.doc().palette;
+        assert_eq!(pal.len(), 2);
+        assert!(pal.contains(&tracedraw_core::Color::rgb8(255, 0, 0)));
+        assert!(!pal.contains(&green) && !pal.contains(&blue));
+    }
+
+    #[test]
     fn an_underlay_macro_builds_offset_spot_underlays_that_overprint() {
         // The steps of a print underlay macro: inks found by name in the
         // open palettes, a silhouette of the selection, then for each ink

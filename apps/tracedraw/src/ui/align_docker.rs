@@ -625,6 +625,41 @@ fn rows_columns_row(app: &mut App, ui: &mut Ui) {
                 .rich_tip(crate::ui::tips::pair(label, tip));
             if resp.changed() && v.is_finite() {
                 app.rows_columns_gap[i] = v * unit_mm;
+                // Live preview: the objects follow the gap typed (#5437).
+                if app.settings.rows_columns_live && can {
+                    app.preview_rows_and_columns();
+                }
+            }
+        }
+    });
+    // Live preview with Apply, OK and Cancel (#5437): Apply shows the
+    // spacing and keeps the controls, OK keeps it as one Undo step,
+    // Cancel puts the objects back, Apply included.
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut app.settings.rows_columns_live, tr("docker.rows_columns_live"))
+            .rich_tip(crate::ui::tips::pair("docker.rows_columns_live", "docker.rows_columns_live_tip"));
+        if app.settings.rows_columns_live {
+            if ui
+                .add_enabled(can, crate::ui::btn_icons::Ib::new("docker.apply"))
+                .rich_tip(crate::ui::tips::pair("docker.apply", "docker.rows_columns_apply_tip"))
+                .clicked()
+            {
+                app.preview_rows_and_columns();
+            }
+            let previewing = app.rows_columns_preview.is_some();
+            if ui
+                .add_enabled(can || previewing, crate::ui::btn_icons::Ib::new("docker.rows_columns_ok"))
+                .rich_tip(crate::ui::tips::pair("docker.rows_columns_ok", "docker.rows_columns_ok_tip"))
+                .clicked()
+            {
+                app.keep_rows_and_columns();
+            }
+            if ui
+                .add_enabled(previewing, crate::ui::btn_icons::Ib::new("docker.rows_columns_cancel"))
+                .rich_tip(crate::ui::tips::pair("docker.rows_columns_cancel", "docker.rows_columns_cancel_tip"))
+                .clicked()
+            {
+                app.cancel_rows_and_columns();
             }
         }
     });

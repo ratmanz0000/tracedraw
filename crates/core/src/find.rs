@@ -365,6 +365,10 @@ pub struct Replacement {
     /// Devanagari, Bengali, Thai, full-width and the others), the rest of
     /// the text staying as it is (#2585).
     pub western_digits: bool,
+    /// The size in points the replaced text takes: the characters given
+    /// the new font, or with no new font every character in the queried
+    /// font (#5597).
+    pub font_size: Option<f64>,
 }
 
 impl Replacement {
@@ -374,6 +378,12 @@ impl Replacement {
             && self.outline_width.is_none()
             && self.font.is_none()
             && !self.western_digits
+            && self.size().is_none()
+    }
+
+    /// The new size, when it is one a text can take.
+    fn size(&self) -> Option<f64> {
+        self.font_size.filter(|v| v.is_finite() && *v > 0.0)
     }
 }
 
@@ -411,6 +421,7 @@ fn replace_in_spans(
     to: Option<&str>,
     chars: CharClass,
     western: bool,
+    size: Option<f64>,
 ) -> Vec<crate::TextSpan> {
     let mut out = Vec::with_capacity(spans.len());
     for sp in spans {
@@ -427,13 +438,18 @@ fn replace_in_spans(
             sp.text.clone()
         };
         let Some(to) = to else {
-            out.push(crate::TextSpan { text, ..sp.clone() });
+            out.push(crate::TextSpan {
+                text,
+                size_pt: size.unwrap_or(sp.size_pt),
+                ..sp.clone()
+            });
             continue;
         };
         if chars == CharClass::All || text.is_empty() {
             out.push(crate::TextSpan {
                 text,
                 font_family: to.to_string(),
+                size_pt: size.unwrap_or(sp.size_pt),
                 ..sp.clone()
             });
             continue;
@@ -459,6 +475,7 @@ fn replace_in_spans(
             };
             if take {
                 n.font_family = to.to_string();
+                n.size_pt = size.unwrap_or(n.size_pt);
             }
             out.push(n);
         }
@@ -610,10 +627,16 @@ pub fn replace_commands(
             }
             let to = r.font.as_deref().filter(|f| !f.is_empty());
             if let (true, ShapeKind::Text { spans, .. }) =
-                (to.is_some() || r.western_digits, &s.kind)
+                (to.is_some() || r.western_digits || r.size().is_some(), &s.kind)
             {
-                let ns =
-                    replace_in_spans(spans, q.font.as_deref(), to, r.font_chars, r.western_digits);
+                let ns = replace_in_spans(
+                    spans,
+                    q.font.as_deref(),
+                    to,
+                    r.font_chars,
+                    r.western_digits,
+                    r.size(),
+                );
                 if &ns != spans {
                     let mut kind = s.kind.clone();
                     if let ShapeKind::Text { spans: own, .. } = &mut kind {
@@ -987,6 +1010,7 @@ mod tests {
             Some("Mono"),
             CharClass::Numbers,
             false,
+            None,
         );
         assert_eq!(
             fonts(&n),
@@ -998,7 +1022,7 @@ mod tests {
                 pair("x9", "Sans"),
             ]
         );
-        let l = replace_in_spans(&spans, None, Some("Mono"), CharClass::Letters, false);
+        let l = replace_in_spans(&spans, None, Some("Mono"), CharClass::Letters, false, None);
         assert_eq!(
             fonts(&l),
             [
@@ -1010,18 +1034,18 @@ mod tests {
                 pair("9", "Sans"),
             ]
         );
-        let all = replace_in_spans(&spans, None, Some("Mono"), CharClass::All, false);
+        let all = replace_in_spans(&spans, None, Some("Mono"), CharClass::All, false, None);
         assert_eq!(fonts(&all), [pair("Room 12, floor 3x9", "Mono")]);
         // A vowel sign stays with its letter.
         let hi = vec![sp("\u{915}\u{93F}1", "A")];
-        let n = replace_in_spans(&hi, None, Some("B"), CharClass::Numbers, false);
+        let n = replace_in_spans(&hi, None, Some("B"), CharClass::Numbers, false, None);
         assert_eq!(fonts(&n), [pair("\u{915}\u{93F}", "A"), pair("1", "B")]);
         // Digits of other scripts written as 0 to 9, letters kept.
         let ar = vec![sp(
             "\u{628} \u{661}\u{662}\u{663} \u{6F4} \u{967} \u{FF15}",
             "A",
         )];
-        let w = replace_in_spans(&ar, None, None, CharClass::All, true);
+        let w = replace_in_spans(&ar, None, None, CharClass::All, true, None);
         assert_eq!(fonts(&w), [pair("\u{628} 123 4 1 5", "A")]);
         assert_eq!(western_digit('7'), None);
         assert_eq!(western_digit('a'), None);
@@ -1031,6 +1055,58 @@ mod tests {
 
     /// Replace All with the numbers-only option and digit conversion runs
     /// as one batch on the objects found.
+    #[test]
+    fn replacing_a_font_can_change_its_size_too() {
+        let mut e = Engine::new(Document::default());
+        let id = e.new_shape_id();
+        let t = Shape::new(
+            id,
+            ShapeKind::Text {
+                spans: vec![
+                    TextSpan::new("Big ", "Arial", 12.0),
+                    TextSpan::new("other", "Serif", 12.0),
+                ],
+                origin: crate::Point::new(0.0, 0.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            },
+        );
+        add(&mut e, 0, t);
+        let q = ObjectQuery {
+            font: Some("Arial".into()),
+            ..Default::default()
+        };
+        let hits = find(e.document(), &q, Scope::Page, 0);
+        // A new font and a new size together.
+        let r = Replacement {
+            font: Some("Mono".into()),
+            font_size: Some(20.0),
+            ..Default::default()
+        };
+        e.run_batch("Replace", &replace_commands(e.document(), &hits, &q, &r))
+            .unwrap();
+        let ShapeKind::Text { spans, .. } = &e.document().find_shape(id).unwrap().kind else {
+            panic!("text");
+        };
+        assert_eq!(spans[0].font_family, "Mono");
+        assert_eq!(spans[0].size_pt, 20.0);
+        // The text in another font keeps its size.
+        assert_eq!(spans[1].size_pt, 12.0);
+        // The size alone is a replacement too.
+        let only_size = Replacement {
+            font_size: Some(9.0),
+            ..Default::default()
+        };
+        assert!(!only_size.is_empty());
+        let bad = Replacement {
+            font_size: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(bad.is_empty());
+    }
+
     #[test]
     fn replace_all_changes_only_the_numbers() {
         let mut e = Engine::new(Document::default());

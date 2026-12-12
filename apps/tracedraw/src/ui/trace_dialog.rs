@@ -43,6 +43,9 @@ pub struct TraceState {
     pub cursor: usize,
     /// The colours ticked in the Colors tab.
     pub selected_colors: Vec<[u8; 3]>,
+    /// When the trace being made now was started (the context's time,
+    /// seconds), for the time shown while it runs (#5588).
+    pub busy_since: Option<f64>,
 }
 
 impl TraceState {
@@ -63,6 +66,7 @@ impl TraceState {
             picking: false,
             cursor: 0,
             selected_colors: Vec::new(),
+            busy_since: None,
         }
     }
 
@@ -558,6 +562,31 @@ fn preview_column(app: &mut App, ui: &mut Ui, st: &mut TraceState, dragging: boo
         sharp: sharp_result(&ctx, &st.view, area, size, shown.as_ref()),
     };
     let out = before_after::view(ui, id, &mut st.view, area, &pics, st.picking);
+    // While a trace is made the preview dims and says so in its middle,
+    // with the time it has taken: the small turning wheel alone was easy
+    // to miss (#5588).
+    let busy = app.trace_live.busy();
+    let now = ctx.input(|i| i.time);
+    let elapsed = if busy {
+        Some(now - *st.busy_since.get_or_insert(now))
+    } else {
+        st.busy_since = None;
+        None
+    };
+    if let Some(secs) = elapsed {
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, 0.0, egui::Color32::from_black_alpha(90));
+        let wheel = Rect::from_center_size(area.center() - Vec2::new(0.0, 16.0), Vec2::splat(28.0));
+        egui::Spinner::new().size(28.0).color(egui::Color32::WHITE).paint_at(ui, wheel);
+        painter.text(
+            area.center() + Vec2::new(0.0, 16.0),
+            egui::Align2::CENTER_CENTER,
+            busy_label(secs),
+            egui::FontId::proportional(16.0),
+            egui::Color32::WHITE,
+        );
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     if let Some(at) = out.picked {
         let (w, h) = copy.img.dimensions();
         let x = ((at.x * w as f32) as u32).min(w.saturating_sub(1));
@@ -572,6 +601,11 @@ fn preview_column(app: &mut App, ui: &mut Ui, st: &mut TraceState, dragging: boo
     // The counts, of the whole picture's trace; the quick look's while it
     // is being made.
     ui.horizontal(|ui| match &shown {
+        Some(s) if elapsed.is_some() => {
+            ui.spinner();
+            ui.label(egui::RichText::new(busy_label(elapsed.unwrap_or(0.0))).strong());
+            let _ = s;
+        }
         Some(s) => {
             let text = trf(
                 "dialog.trace_stats",
@@ -610,6 +644,12 @@ fn preview_column(app: &mut App, ui: &mut Ui, st: &mut TraceState, dragging: boo
             ui.label(tr("dialog.trace_tracing"));
         }
     });
+}
+
+/// "Tracing... 3 s": what the preview says while a trace is made.
+fn busy_label(secs: f64) -> String {
+    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    format!("{} {:.0} s", tr("dialog.trace_tracing"), secs.floor())
 }
 
 /// The Settings and Colors tabs, and Reset with the undo and redo arrows.
@@ -1121,6 +1161,15 @@ fn colors_tab(app: &mut App, ui: &mut Ui, st: &mut TraceState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5588: the time shown while tracing, in whole seconds.
+    #[test]
+    fn the_busy_label_counts_whole_seconds() {
+        crate::i18n::set_language("en");
+        assert_eq!(busy_label(3.7), "Tracing... 3 s");
+        assert_eq!(busy_label(-1.0), "Tracing... 0 s");
+        assert_eq!(busy_label(f64::NAN), "Tracing... 0 s");
+    }
 
     /// A black triangle on a 10 x 10 trace: its slanted edge crosses
     /// every row.

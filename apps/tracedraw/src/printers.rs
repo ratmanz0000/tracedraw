@@ -254,6 +254,7 @@ pub fn starting_printer(remembered: Option<&str>, printers: &[Printer]) -> Optio
 /// driver or desktop (see [`DesktopTool`]) when one is installed, else
 /// the printer's page of the CUPS web interface in the browser.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn properties_command(printer: &str) -> (String, Vec<String>) {
     let mut driver = std::fs::read(format!("/etc/cups/ppd/{printer}.ppd")).unwrap_or_default();
     // The PPD files are readable by the print system only on many
@@ -275,12 +276,14 @@ pub fn properties_command(printer: &str) -> (String, Vec<String>) {
 
 /// The desktop's printer settings tool, which opens one printer's
 /// properties with the options of its driver.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const SETTINGS_TOOL: &str = "system-config-printer";
 
 /// A settings window for printers on Linux, tried in this order: the
 /// printer driver's own (TurboPrint printers, #4969), the printer
 /// settings tool, the KDE one and the GNOME one. The browser with the
 /// CUPS page is the last resort: the user wanted the driver's window.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 struct DesktopTool {
     program: &'static str,
     /// Words one of which the printer's PPD file or its CUPS attributes
@@ -292,6 +295,7 @@ struct DesktopTool {
     args: &'static [&'static str],
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const DESKTOP_TOOLS: [DesktopTool; 4] = [
     DesktopTool {
         program: "turboprint",
@@ -311,6 +315,7 @@ const DESKTOP_TOOLS: [DesktopTool; 4] = [
 
 /// Whether `program` is on the PATH (never looked for on Windows or
 /// macOS).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn on_path(program: &str) -> bool {
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         return false;
@@ -322,6 +327,7 @@ fn on_path(program: &str) -> bool {
 
 /// [`properties_command`], given the printer's PPD file `driver` (empty
 /// when none) and told which programs are installed.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn properties_command_with(
     printer: &str,
     driver: &[u8],
@@ -374,15 +380,36 @@ fn properties_command_with(
 /// Open `printer`'s settings ([`properties_command`]); Err says why not.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_properties(printer: &str) -> Result<(), String> {
+    // On Windows the driver's settings for this drawing's prints, over
+    // TraceDraw's window: the printer's preferences (`properties_command`)
+    // are the defaults of every program, and a change made there for one
+    // print stayed for good (#5892).
+    // The driver's window waits for its answer: on a thread of its own,
+    // as the file dialogs, so the drawing's window keeps painting.
+    #[cfg(target_os = "windows")]
+    {
+        let owner = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let printer = printer.to_string();
+        std::thread::Builder::new()
+            .name("printer-settings".into())
+            .spawn(move || {
+                if let Err(e) = crate::win_print::edit_job_settings(&printer, owner) {
+                    log::warn!("printer settings of {printer}: {e}");
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    open_settings_tool(printer)
+}
+
+/// Start the printer's settings program ([`properties_command`]).
+#[cfg(not(any(target_arch = "wasm32", target_os = "windows")))]
+fn open_settings_tool(printer: &str) -> Result<(), String> {
     let (program, args) = properties_command(printer);
     let mut c = std::process::Command::new(&program);
     c.args(&args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
     // The desktop's settings tool that fails or gives up at once (a
     // printer it does not know by that name, a tool that cannot start on

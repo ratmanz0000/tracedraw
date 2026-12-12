@@ -58,12 +58,25 @@ enum Button {
 
 /// Draw the TraceCut window.
 pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut bool) {
-    let title = tr("tracecut.title");
+    let title = if st.focused {
+        format!("{} - {}", tr("tracecut.title"), tr(st.tool.key()))
+    } else {
+        tr("tracecut.title")
+    };
     let mut pressed = None;
     crate::ui::chrome::window(title)
         .resizable(DEFAULT_SIZE, MIN_SIZE)
         .show(ctx, |ui| {
             let body = ui.available_size();
+            if st.focused {
+                // One tool, opened from the TraceCut panel (#5823).
+                let w = ui.available_width().max(300.0);
+                pressed = tool_pane(app, ui, st, w, true);
+                if pressed.is_none() && crate::ui::dialogs::enter_pressed(ui) {
+                    pressed = Some(Button::Ok);
+                }
+                return;
+            }
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(LIST_W, body.y),
@@ -88,7 +101,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut 
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(right_w);
-                        pressed = tool_pane(app, ui, st, right_w);
+                        pressed = tool_pane(app, ui, st, right_w, false);
                     },
                 );
             });
@@ -160,8 +173,50 @@ fn tool_list(app: &mut App, ui: &mut Ui, st: &mut TraceCutState) {
     }
 }
 
-/// The chosen tool: presets, settings, preview, status and buttons.
-fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> Option<Button> {
+/// The chosen tool: presets, settings, preview, status and buttons; with
+/// `side`, the settings on the left and the preview on the right (#5823).
+fn tool_pane(
+    app: &mut App,
+    ui: &mut Ui,
+    st: &mut TraceCutState,
+    width: f32,
+    side: bool,
+) -> Option<Button> {
+    if !side {
+        let max_h = (ui.available_height() * 0.5).max(120.0);
+        settings_part(app, ui, st, max_h);
+        return preview_part(app, ui, st, width);
+    }
+    let h = ui.available_height();
+    let left_w = (width * 0.42).clamp(260.0, 440.0);
+    let mut out = None;
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(left_w);
+                let max_h = (ui.available_height() - 60.0).max(120.0);
+                settings_part(app, ui, st, max_h);
+            },
+        );
+        ui.separator();
+        let right_w = ui.available_width().max(200.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right_w);
+                out = preview_part(app, ui, st, right_w);
+            },
+        );
+    });
+    out
+}
+
+/// The tool's name, presets and settings, the settings scrolling past
+/// `max_h`.
+fn settings_part(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, max_h: f32) {
     ui.label(egui::RichText::new(tr(st.tool.key())).size(15.0).strong());
     ui.label(egui::RichText::new(tr(&format!("{}_desc", st.tool.key()))).color(Tokens::text_dim()));
     ui.add_space(4.0);
@@ -183,7 +238,6 @@ fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> 
     }
     let before = st.settings.clone();
     // A long list of settings scrolls; the preview keeps its room.
-    let max_h = (ui.available_height() * 0.5).max(120.0);
     let action = egui::ScrollArea::vertical()
         .id_salt(("tracecut_settings", st.tool.id()))
         .max_height(max_h)
@@ -237,6 +291,11 @@ fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> 
         // Folded Tray starts from its last settings next time.
         app.settings.tracecut.tray = st.settings.tray.clone();
     }
+}
+
+/// The preview with what the tool finds, the status line and the
+/// buttons.
+fn preview_part(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> Option<Button> {
     let targets = app.tracecut_targets();
     st.track_targets(&targets);
     // The Measure tools and Folded Tray show their results live, worked
@@ -261,6 +320,9 @@ fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> 
         scene: &scene,
         actual: f64::from(crate::settings::screen_points_per_inch(&app.settings)) / 25.4,
         hint: (!has_targets).then(|| tr("tracecut.empty_hint")),
+        clicks: st.tool == ToolId::Weeding
+            && st.settings.weed_click != crate::tracecut::WeedClick::Off,
+        click: std::cell::Cell::new(None),
     };
     let h = (ui.available_height() - BELOW_PREVIEW).max(120.0);
     let view = st.view();
@@ -287,6 +349,12 @@ fn tool_pane(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, width: f32) -> 
         (None, None) => tr("tracecut.press_apply"),
     };
     st.set_view(view);
+    if let Some(at) = input.click.get() {
+        // A weeding line through the click, shown at once (#5722).
+        let up = st.settings.weed_click == crate::tracecut::WeedClick::UpDown;
+        st.settings.weed_clicks.push((at, up));
+        st.worked = Some(app.tracecut_work_out(st.tool, &st.settings));
+    }
     status_strip(ui, width - 4.0, &line);
     ui.add_space(8.0);
     buttons(ui, has_targets, app.settings.tracecut.send_button)
@@ -557,6 +625,10 @@ struct PreviewInput<'a> {
     actual: f64,
     /// The hint shown in place of an empty box.
     hint: Option<String>,
+    /// A click (not a drag) in the box is kept in `click`, in page
+    /// space: Weeding's lines put in by clicks (#5722).
+    clicks: bool,
+    click: std::cell::Cell<Option<Point>>,
 }
 
 /// The whole result: the objects, what was found and the moves.
@@ -724,6 +796,10 @@ fn preview(
         view = None;
         changed = false;
         v = fitted;
+    } else if corner.is_none() && input.clicks && resp.clicked() {
+        if let Some(at) = resp.interact_pointer_pos() {
+            input.click.set(Some(to_page(&v, at)));
+        }
     } else if resp.dragged_by(egui::PointerButton::Primary)
         || resp.dragged_by(egui::PointerButton::Middle)
     {
@@ -1102,6 +1178,29 @@ fn buttons(ui: &mut Ui, enabled: bool, send: bool) -> Option<Button> {
         }
     });
     pressed
+}
+
+/// The TraceCut panel (Window > Panels, #5823): the tools in their
+/// groups, each opening the TraceCut window on that tool alone, its
+/// settings beside the preview.
+pub fn docker(app: &mut App, ui: &mut Ui) {
+    let w = (ui.available_width() - 8.0).max(120.0);
+    for g in Group::ALL {
+        let tools = g.tools();
+        if tools.is_empty() {
+            continue;
+        }
+        crate::ui::chrome::section(ui, &tr(g.key()));
+        for t in tools {
+            if ui
+                .add_sized([w, 24.0], crate::ui::btn_icons::Ib::selectable(false, t.key()))
+                .rich_tip(crate::ui::tips::keyed(t.key()))
+                .clicked()
+            {
+                app.open_tracecut_tool(t);
+            }
+        }
+    }
 }
 
 /// Whether TraceCut is listed in Launch and in the Tools menu.

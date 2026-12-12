@@ -666,8 +666,19 @@ impl App {
 
     /// Weeding lines, boxes and frame around the selection.
     pub fn tracecut_weeding(&self, spec: &WeedSpec) -> Changes {
+        self.tracecut_weeding_with(spec, &[])
+    }
+
+    /// Weeding with the lines put in by clicks in the preview: each the
+    /// page point and whether it runs up and down (#5722).
+    pub fn tracecut_weeding_with(&self, spec: &WeedSpec, clicks: &[(Point, bool)]) -> Changes {
         let outlines = self.tracecut_outlines(&self.tracecut_targets());
-        let paths = weed::weeding(&outlines, spec);
+        let mut paths = weed::weeding(&outlines, spec);
+        paths.extend(
+            clicks
+                .iter()
+                .filter_map(|(at, up)| weed::click_line(&outlines, spec, *at, *up)),
+        );
         let summary = if paths.is_empty() {
             tr("tracecut.nothing_to_cut")
         } else {

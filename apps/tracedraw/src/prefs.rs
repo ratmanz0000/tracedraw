@@ -452,6 +452,9 @@ pub struct LayoutPreset {
     /// The booklet bound at the top (#4515).
     #[serde(default)]
     pub booklet_top: bool,
+    /// The booklet read right to left (#5592).
+    #[serde(default)]
+    pub booklet_rtl: bool,
     pub bleed: bool,
     pub bleed_limit: f64,
     pub crop_marks: bool,
@@ -688,6 +691,7 @@ impl LayoutPreset {
             creep: st.creep,
             booklet_gap: st.booklet_gap,
             booklet_top: st.booklet_top,
+            booklet_rtl: st.booklet_rtl,
             bleed: st.bleed,
             bleed_limit: st.bleed_limit,
             crop_marks: st.crop_marks,
@@ -754,6 +758,7 @@ impl LayoutPreset {
         st.creep = num(self.creep, 0.0, 20.0, 0.0);
         st.booklet_gap = num(self.booklet_gap, 0.0, 100.0, 0.0);
         st.booklet_top = self.booklet_top;
+        st.booklet_rtl = self.booklet_rtl;
         st.bleed = self.bleed;
         st.bleed_limit = num(self.bleed_limit, 0.0, 50.0, d.bleed_limit);
         st.crop_marks = self.crop_marks;
@@ -911,6 +916,12 @@ impl ExportPreset {
     /// Put the preset's choices into the dialog (values out of range
     /// leave the dialog's own).
     pub fn apply(&self, st: &mut ExportState) {
+        self.apply_format_options(st);
+        st.set_selection_only(self.selection_only);
+        st.preset = self.name.clone();
+    }
+
+    fn apply_format_options(&self, st: &mut ExportState) {
         if self.format < EXPORT_FORMATS.len() {
             st.format = self.format;
             st.script = None;
@@ -923,7 +934,6 @@ impl ExportPreset {
         }
         st.quality = self.quality.clamp(1, 100);
         st.transparent = self.transparent;
-        st.selection_only = self.selection_only;
         st.all_pages = self.all_pages;
         if self.pdf_standard < PDF_STANDARDS.len() {
             st.pdf_standard = self.pdf_standard;
@@ -952,7 +962,6 @@ impl ExportPreset {
         st.anti_alias = self.anti_alias;
         self.apply_plt(st);
         self.apply_size(st);
-        st.preset = self.name.clone();
     }
 
     /// PLT's choices into the dialog, each brought into its range.
@@ -984,12 +993,9 @@ impl ExportPreset {
 
     /// The last export's choices of this format back into the dialog,
     /// which has just been switched to it (#617): like [`Self::apply`],
-    /// but Selected only and the preset stay as the dialog has them.
+    /// but the object scope and the preset stay as the dialog has them.
     pub fn recall(&self, st: &mut ExportState) {
-        let (selection_only, preset) = (st.selection_only, std::mem::take(&mut st.preset));
-        self.apply(st);
-        st.selection_only = selection_only;
-        st.preset = preset;
+        self.apply_format_options(st);
     }
 }
 
@@ -1331,6 +1337,13 @@ pub struct CurvePrefs {
     /// steps of the constrain angle while a curve is drawn.
     #[serde(default)]
     pub constrain_key: ConstrainKey,
+    /// Shift keeps the next segment straight (level, upright or at 45
+    /// degrees from the last node), and the constrain key steps the angle
+    /// only once a base line exists: the curve has a segment already, or
+    /// a 3-point tool has its base (#5774). Off at first: the constrain
+    /// key alone holds the segment, from the first one on.
+    #[serde(default)]
+    pub shift_straight: bool,
     /// A graphics tablet's pen: its pressure along a Freehand or Brush
     /// Strokes drag sets the stroke's width (#850). The mouse, and a pen
     /// whose platform gives no pressure, draw an even width either way.
@@ -1420,8 +1433,8 @@ impl ParallelLines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConstrainKey {
-    #[default]
     Ctrl,
+    #[default]
     Shift,
     Alt,
 }
@@ -1456,7 +1469,8 @@ impl Default for CurvePrefs {
             pen_auto_add_delete: true,
             three_point_join_any_end: false,
             three_point_round: false,
-            constrain_key: ConstrainKey::Ctrl,
+            constrain_key: ConstrainKey::Shift,
+            shift_straight: false,
             pen_pressure: true,
             pen_ignores_hand: true,
             corner_threshold: 0,
@@ -1854,6 +1868,27 @@ mod tests {
         };
         bad.apply(&mut fresh);
         assert_eq!(fresh.ai_version, 0);
+    }
+
+    #[test]
+    fn applying_a_preset_can_change_the_export_scope() {
+        let preset = ExportPreset {
+            name: "Selection".into(),
+            selection_only: true,
+            ..ExportPreset::default()
+        };
+        let mut st = ExportState {
+            all_objects: true,
+            ..ExportState::default()
+        };
+
+        preset.recall(&mut st);
+        assert!(!st.selection_only && st.all_objects);
+        assert!(st.preset.is_empty());
+
+        preset.apply(&mut st);
+        assert!(st.selection_only && !st.all_objects);
+        assert_eq!(st.preset, "Selection");
     }
 
     /// Choosing a format in the Export dialog brings back how that format

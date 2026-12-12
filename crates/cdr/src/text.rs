@@ -3225,7 +3225,33 @@ fn inline_outline(outline: &Json) -> Option<Option<tracedraw_core::Stroke>> {
             *Stroke::MITER_LIMIT_RANGE.end(),
         );
     }
+    if let Some(Json::Str(spec)) = get("dashDotSpec") {
+        st.dash = dash_dot_spec(spec);
+    }
     Some(Some(st))
+}
+
+/// The dash pattern of a style string outline's `dashDotSpec` (#5608):
+/// the count of lengths, then the lengths in widths of the line ("2,1,1",
+/// the dotted line of the guides' style of a version 27 file); "0" or
+/// anything else that does not add up is a solid line.
+pub(crate) fn dash_dot_spec(spec: &str) -> Vec<f64> {
+    let nums: Vec<f64> = spec
+        .split(',')
+        .map(|t| t.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    match nums.split_first() {
+        Some((n, rest))
+            if *n >= 1.0
+                && *n as usize == rest.len()
+                && rest.iter().all(|d| d.is_finite() && *d >= 0.0)
+                && rest.iter().any(|d| *d > 0.0) =>
+        {
+            rest.to_vec()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The place of a character outline from its style string's

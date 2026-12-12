@@ -217,8 +217,10 @@ struct Named {
 }
 
 /// The characters the font's own `cmap` gives its glyphs, for the
-/// Devanagari letters and signs.
-fn named_glyphs(face: &Face) -> Vec<(u16, Named)> {
+/// Devanagari letters and signs, and those `more` gives (a font cut
+/// down to a file's glyphs may keep no `cmap`; the file's own map then
+/// names the glyphs of single characters, #5603).
+fn named_glyphs(face: &Face, more: &HashMap<u16, char>) -> Vec<(u16, Named)> {
     let mut chars: HashMap<u16, char> = HashMap::new();
     if let Some(cmap) = face.tables().cmap {
         for st in cmap.subtables {
@@ -232,6 +234,11 @@ fn named_glyphs(face: &Face) -> Vec<(u16, Named)> {
                     }
                 }
             });
+        }
+    }
+    for (g, c) in more {
+        if *g != 0 && part(*c) {
+            chars.entry(*g).or_insert(*c);
         }
     }
     let mut out: Vec<(u16, Named)> = chars
@@ -255,8 +262,18 @@ fn named_glyphs(face: &Face) -> Vec<(u16, Named)> {
 
 /// The texts of the glyphs `used` of the font `face` that its `cmap`
 /// does not name, as far as their outlines tell (see the module notes).
+#[cfg(test)]
 pub(crate) fn glyph_texts(face: &Face, used: &[u16]) -> HashMap<u16, String> {
-    let named = named_glyphs(face);
+    glyph_texts_named(face, used, &HashMap::new())
+}
+
+/// [`glyph_texts`] with `more` glyphs named besides those of the `cmap`.
+pub(crate) fn glyph_texts_named(
+    face: &Face,
+    used: &[u16],
+    more: &HashMap<u16, char>,
+) -> HashMap<u16, String> {
+    let named = named_glyphs(face, more);
     let known: HashSet<u16> = named.iter().map(|(g, _)| *g).collect();
     let mut by_shape: ByShape = HashMap::new();
     for (n, (_, named)) in named.iter().enumerate() {
@@ -852,6 +869,29 @@ pub(crate) mod tests {
                 contours: vec![box_at(0, 0, 470, 516)],
             },
         ]
+    }
+
+
+    /// A font cut down to a file's glyphs may keep no `cmap` (#5603):
+    /// the file's own map then names the glyphs of single characters,
+    /// and the others are read off their outlines all the same.
+    #[test]
+    fn glyphs_the_file_names_stand_in_for_a_missing_cmap() {
+        let mut glyphs = deva_glyphs();
+        let mut more = HashMap::new();
+        for (i, g) in glyphs.iter_mut().enumerate() {
+            if let Some(c) = g.ch.take() {
+                more.insert(i as u16, c);
+            }
+        }
+        let data = tiny_font(&glyphs);
+        let face = Face::parse(&data, 0).expect("font");
+        let used = [6, 7, 8];
+        assert!(glyph_texts(&face, &used).is_empty());
+        let texts = glyph_texts_named(&face, &used, &more);
+        assert_eq!(texts.get(&6).map(String::as_str), Some("कू"));
+        assert_eq!(texts.get(&7).map(String::as_str), Some("श्"));
+        assert_eq!(texts.get(&8).map(String::as_str), Some("ि"));
     }
 
     /// A rectangle with a notch, so that no two are alike.

@@ -44,6 +44,7 @@ pub mod parallel;
 pub mod patch;
 pub mod path_pattern;
 pub mod picture_inks;
+pub mod png_repair;
 mod press;
 pub mod procedural;
 pub mod rough;

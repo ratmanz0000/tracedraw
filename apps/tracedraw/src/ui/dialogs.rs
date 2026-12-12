@@ -43,7 +43,9 @@ pub(crate) fn ico_size_combo(ui: &mut Ui, size: &mut u32, width: f32) -> egui::R
 /// The pixel size a raster export of `w_mm` by `h_mm` has at `dpi` (the
 /// renderer rounds up).
 pub fn export_pixels(w_mm: f64, h_mm: f64, dpi: f64) -> (u32, u32) {
-    let px = |mm: f64| (mm / 25.4 * dpi).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let px = |mm: f64| {
+        tracedraw_render::whole_pixels(mm / 25.4 * dpi).clamp(1.0, f64::from(u32::MAX)) as u32
+    };
     (px(w_mm), px(h_mm))
 }
 
@@ -243,6 +245,45 @@ impl Default for ExportState {
             dxf_curves: 0,
             wmf_solid_dashes: false,
         }
+    }
+}
+
+impl ExportState {
+    pub(crate) fn set_selection_only(&mut self, selected: bool) {
+        self.selection_only = selected;
+        if selected {
+            self.all_objects = false;
+        }
+    }
+
+    fn set_all_objects(&mut self, all: bool) {
+        self.all_objects = all;
+        if all {
+            self.selection_only = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_scope_tests {
+    use super::ExportState;
+
+    #[test]
+    fn changing_the_export_scope_clears_the_other_choice() {
+        let mut st = ExportState::default();
+        st.set_selection_only(true);
+        st.set_all_objects(true);
+        assert!(!st.selection_only && st.all_objects);
+
+        st.set_selection_only(true);
+        assert!(st.selection_only && !st.all_objects);
+
+        st.set_selection_only(false);
+        assert!(!st.selection_only && !st.all_objects);
+
+        st.set_all_objects(true);
+        st.set_all_objects(false);
+        assert!(!st.selection_only && !st.all_objects);
     }
 }
 
@@ -527,6 +568,17 @@ impl ExportState {
             ..Default::default()
         }
     }
+    /// Export for Web for a drawing in `units` whose pixels are `dpi`
+    /// dots per inch: a drawing measured in pixels comes out at its own
+    /// resolution, so a 1280 by 720 px page is 1280 by 720 pixels; at
+    /// 96 dpi a page of 72 dpi pixels came out a third larger (#5766).
+    pub fn web_for(units: crate::app::Units, dpi: f64) -> Self {
+        let mut st = Self::web();
+        if units == crate::app::Units::Pixels && dpi.is_finite() && dpi > 0.0 {
+            st.dpi = dpi.clamp(MIN_EXPORT_DPI, 2400.0);
+        }
+        st
+    }
     pub fn office() -> Self {
         ExportState {
             format: 2,
@@ -760,6 +812,8 @@ pub struct PrintState {
     /// The booklet bound at the top, a spread's pages one above the
     /// other (#4515).
     pub booklet_top: bool,
+    /// The booklet read right to left (#5592).
+    pub booklet_rtl: bool,
     /// What the preflight found when the dialog opened.
     pub preflight: Option<Vec<crate::preflight::Issue>>,
     /// The dialog's tab: 0 General, 1 Color, 2 Composite, 3 Layout,
@@ -973,6 +1027,7 @@ impl PrintState {
                 _ => 2,
             },
             top_bound: self.booklet_top,
+            right_to_left: self.booklet_rtl,
         }
     }
 
@@ -1152,6 +1207,7 @@ impl Default for PrintState {
             creep: 0.0,
             booklet_gap: 0.0,
             booklet_top: false,
+            booklet_rtl: false,
             preflight: None,
             tab: 0,
             destination: 0,
@@ -1329,6 +1385,10 @@ pub struct PropertyFind {
     pub new_width: f64,
     pub set_font: bool,
     pub new_font: String,
+    /// The replaced text takes a new size too (#5597).
+    pub set_size: bool,
+    /// Points.
+    pub new_size: f64,
     /// The characters the new font goes to: all, numbers or letters
     /// (#2585).
     pub font_chars: tracedraw_core::find::CharClass,
@@ -1363,6 +1423,8 @@ impl Default for PropertyFind {
             new_width: 0.2,
             set_font: false,
             new_font: String::new(),
+            set_size: false,
+            new_size: 12.0,
             font_chars: Default::default(),
             western_digits: false,
             hits: Vec::new(),
@@ -1833,6 +1895,8 @@ pub enum Dialog {
     /// drawing uses?
     ConfirmResetPalette,
     NewDocument(crate::new_document::NewDocState),
+    /// The image editing mode's New Bitmap, Export Image and Batch boxes.
+    PixelFiles(Box<crate::ui::pixel_lotc::FilesDialog>),
     About,
     /// File > GitHub.
     GithubOpen(crate::github::GithubForm),
@@ -2478,6 +2542,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     // And for a bitmap effect's dialog: the effect leaves the drawing,
     // unless the Effects docker holds its settings now (#4253).
     crate::ui::fx_panel::watch(app);
+    crate::ui::fx_panel::window(app, ctx);
     if (app.fx_preview.shown.is_some() || app.fx_preview.busy())
         && !matches!(app.dialog, Dialog::Effect(_))
         && app.fx_panel.is_none()
@@ -4544,6 +4609,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::NewDocument(st) => {
             crate::new_document::new_document_dialog(app, ctx, st, &mut close)
         }
+        Dialog::PixelFiles(st) => crate::ui::pixel_lotc::dialog(app, ctx, st, &mut close),
         Dialog::PageNumberSettings => {
             window(ctx, tr("dialog.page_number_settings")).show(ctx, |ui| {
                 let pn = &mut app.page_numbers;
@@ -6647,11 +6713,18 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         .rich_tip(crate::ui::tips::keyed("dialog.wmf_solid_dashes"));
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut st.selection_only, tr("dialog.selected_only"))
+                    let mut selected = st.selection_only;
+                    if ui
+                        .checkbox(&mut selected, tr("dialog.selected_only"))
                         .rich_tip(crate::ui::tips::pair(
                             "dialog.selected_only",
                             "dialog.export_selected_desc",
-                        ));
+                        ))
+                        .changed()
+                    {
+                        st.set_selection_only(selected);
+                        ui.ctx().request_repaint();
+                    }
                     // Selected only from the start of every export with
                     // objects selected (#3208).
                     let mut always = app.settings.formats.export_selected_only;
@@ -6665,19 +6738,27 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                     {
                         app.settings.formats.export_selected_only = always;
                         if always {
-                            st.selection_only = true;
+                            st.set_selection_only(true);
+                            ui.ctx().request_repaint();
                         }
                         app.settings.save();
                     }
                 });
                 if app.settings.export_all_objects_choice {
-                    ui.checkbox(&mut st.all_objects, tr("dialog.export_all_objects"))
+                    let mut all = st.all_objects;
+                    if ui
+                        .checkbox(&mut all, tr("dialog.export_all_objects"))
                         .rich_tip(crate::ui::tips::pair(
                             "dialog.export_all_objects",
                             "dialog.export_all_objects_tip",
-                        ));
+                        ))
+                        .changed()
+                    {
+                        st.set_all_objects(all);
+                        ui.ctx().request_repaint();
+                    }
                 } else {
-                    st.all_objects = false;
+                    st.set_all_objects(false);
                 }
                 if !st.selection_only && !st.all_objects {
                     export_range_fields(app, ui, st);
@@ -7720,6 +7801,19 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
         let doc_pages = printed_page_sizes(app, st);
         let options = crate::export::print_layout(app, st, app.doc());
         let plan = crate::imposition::plan(&doc_pages, &options);
+        // Tiled, each sheet prints as tiles of the paper (#5746: the
+        // sketch showed one sheet and "Sheets: 1" whatever the tiles).
+        let tiling = st.tile.then(|| st.tiling());
+        let sheet_count: usize = match &tiling {
+            Some(t) => plan
+                .iter()
+                .map(|s| {
+                    let (nx, ny) = t.count(s.size);
+                    nx * ny
+                })
+                .sum(),
+            None => plan.len(),
+        };
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(220.0, 180.0), egui::Sense::hover());
             if let Some(sheet) = plan.first() {
@@ -7768,9 +7862,41 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                         );
                     }
                 }
+                // The tiles over the sheet, each with its name, as they
+                // print (overlapping by the overlap).
+                if let Some(t) = &tiling {
+                    let parts = crate::imposition::tile_parts(t, sheet.size);
+                    if parts.len() > 1 {
+                        for (part, name) in parts {
+                            let tile = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    o.x + part.x0 as f32 * k,
+                                    o.y + h - part.y1 as f32 * k,
+                                ),
+                                egui::pos2(
+                                    o.x + part.x1 as f32 * k,
+                                    o.y + h - part.y0 as f32 * k,
+                                ),
+                            );
+                            p.rect_stroke(
+                                tile,
+                                0.0,
+                                egui::Stroke::new(1.0, Tokens::text_dim()),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                tile.left_top() + egui::vec2(3.0, 2.0),
+                                egui::Align2::LEFT_TOP,
+                                name,
+                                egui::FontId::proportional(9.0),
+                                Tokens::text_dim(),
+                            );
+                        }
+                    }
+                }
             }
             ui.label(
-                egui::RichText::new(trf("print.sheets", &[("n", &plan.len().to_string())]))
+                egui::RichText::new(trf("print.sheets", &[("n", &sheet_count.to_string())]))
                     .color(Tokens::text_dim()),
             );
             if st.layout_kind == 2 {
@@ -7882,6 +8008,17 @@ fn booklet_rows(ui: &mut Ui, st: &mut PrintState) {
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
         ui.radio_value(&mut st.booklet_top, true, tr("print.booklet_bound_top"))
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+    });
+    ui.end_row();
+    // Which way the pages turn: left to right, or right to left for
+    // Arabic, Hebrew and Urdu (#5592).
+    ui.label(tr("print.booklet_direction"))
+        .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut st.booklet_rtl, false, tr("print.booklet_ltr"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+        ui.radio_value(&mut st.booklet_rtl, true, tr("print.booklet_rtl"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
     });
     ui.end_row();
     if st.booklet_binding == 1 && st.booklet_up == 0 {
@@ -11151,6 +11288,38 @@ pub(crate) mod tests {
         assert_eq!(dpi_for_pixels(f64::NAN, 32), None);
         assert_eq!(dpi_for_pixels(1.0, 1_000_000), Some(2400.0));
     }
+
+    /// #5766: a page of 1280 by 720 pixels of 72 dpi, kept in millimetres,
+    /// comes out 1280 by 720 at 72 dpi, not 1281 by 721; a size really a
+    /// little over a pixel still rounds up.
+    #[test]
+    fn a_page_measured_in_pixels_exports_at_its_pixel_size() {
+        let mm = |px: f64, dpi: f64| px * 25.4 / dpi;
+        for dpi in [72.0, 96.0, 150.0, 300.0] {
+            for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (1707.0, 961.0), (3.0, 7.0)] {
+                assert_eq!(
+                    export_pixels(mm(w, dpi), mm(h, dpi), dpi),
+                    (w as u32, h as u32),
+                    "{w}x{h} at {dpi}"
+                );
+                let (pw, ph, _) = tracedraw_render::ViewTransform::whole_page(
+                    mm(w, dpi),
+                    mm(h, dpi),
+                    dpi / 25.4,
+                );
+                assert_eq!((pw, ph), (w as u32, h as u32), "{w}x{h} at {dpi}");
+            }
+        }
+        assert_eq!(export_pixels(mm(1280.01, 72.0), 10.0, 72.0).0, 1281);
+        // Export for Web takes the drawing's own pixels when it is
+        // measured in them, 96 dpi otherwise.
+        use crate::app::Units;
+        assert_eq!(ExportState::web_for(Units::Pixels, 72.0).dpi, 72.0);
+        assert_eq!(ExportState::web_for(Units::Millimeters, 300.0).dpi, 96.0);
+        assert_eq!(ExportState::web_for(Units::Pixels, f64::NAN).dpi, 96.0);
+        let st = ExportState::web_for(Units::Pixels, 72.0);
+        assert_eq!(export_pixels(mm(1280.0, 72.0), mm(720.0, 72.0), st.render_dpi()), (1280, 720));
+    }
     use super::*;
 
     #[test]
@@ -11275,6 +11444,7 @@ pub(crate) mod tests {
                 use_page_range: false,
                 page_range: "1".into(),
                 in_front: false,
+                color: None,
             }),
             Dialog::DocumentProperties(Box::default()),
             Dialog::OldCdrVersion { version: 9 },
@@ -12450,6 +12620,43 @@ mod booklet_fields_tests {
             let o = crate::export::print_layout(&app, &st, app.doc());
             assert_eq!(o.booklet.up, up);
         }
+    }
+
+    /// #5746: tiled, the sketch counts the tiles that print, as many as
+    /// the print makes (it said "Sheets: 1" whatever the tiles), and
+    /// draws them with their names.
+    #[test]
+    fn the_sketch_counts_the_tiles_of_a_poster() {
+        let ctx = crate::theme::ui_context();
+        let app = App::headless();
+        let mut st = PrintState::default();
+        st.tile = true;
+        st.fit_to_page = false;
+        st.scale = 300.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| print_layout_fields(&app, ui, &mut st));
+        out.textures_delta.clear();
+        let shown: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let printed = crate::export::print_sheets(&app, &st).pages.len();
+        assert!(printed > 1, "{printed}");
+        assert!(
+            shown.contains(&trf("print.sheets", &[("n", &printed.to_string())])),
+            "{printed}: {shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "A1") && shown.iter().any(|t| t == "B2"), "{shown:?}");
     }
 
     /// The summary under the sketch counts the pages that print, not the

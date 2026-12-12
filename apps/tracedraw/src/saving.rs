@@ -157,8 +157,15 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
         return;
     };
     let waited = job.started.elapsed();
-    if waited < WINDOW_AFTER {
-        ctx.request_repaint_after(WINDOW_AFTER - waited);
+    // Options > General > "Progress bar for every save and open" (#5781):
+    // the window shows at once, for a small file too.
+    let after = if app.settings.progress_every_file {
+        std::time::Duration::ZERO
+    } else {
+        WINDOW_AFTER
+    };
+    if waited < after {
+        ctx.request_repaint_after(after - waited);
         return;
     }
     let name = job

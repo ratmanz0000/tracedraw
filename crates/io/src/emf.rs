@@ -121,6 +121,22 @@ fn u16_at(b: &[u8], o: usize) -> u16 {
 fn i16_at(b: &[u8], o: usize) -> i16 {
     u16_at(b, o) as i16
 }
+/// The end cap and the join a pen style's bits ask for (PS_ENDCAP_*,
+/// PS_JOIN_*), round when none.
+fn pen_ends(style: u32) -> (LineCap, LineJoin) {
+    let cap = match style & 0xf00 {
+        0x100 => LineCap::Square,
+        0x200 => LineCap::Butt,
+        _ => LineCap::Round,
+    };
+    let join = match style & 0xf000 {
+        0x1000 => LineJoin::Bevel,
+        0x2000 => LineJoin::Miter,
+        _ => LineJoin::Round,
+    };
+    (cap, join)
+}
+
 fn u32_at(b: &[u8], o: usize) -> u32 {
     match b.get(o..o + 4) {
         Some(s) => u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
@@ -155,6 +171,9 @@ struct Pen {
     /// Geometric pens (EXTCREATEPEN) carry caps and joins.
     cap: LineCap,
     join: LineJoin,
+    /// The dash and gap lengths of a user-styled pen (PS_USERSTYLE), in
+    /// logical units.
+    dashes: Vec<f64>,
 }
 
 impl Default for Pen {
@@ -166,6 +185,7 @@ impl Default for Pen {
             color: Color::BLACK,
             cap: LineCap::Round,
             join: LineJoin::Round,
+            dashes: Vec::new(),
         }
     }
 }
@@ -299,6 +319,9 @@ struct Dc {
     bk_mode: u32,
     bk_color: Color,
     polyfill_even_odd: bool,
+    /// The mitre limit as a ratio of mitre length to width (10 unless
+    /// set).
+    miter: f64,
     /// Current position, logical.
     cur: (f64, f64),
     /// Clip path in page millimetres.
@@ -324,6 +347,7 @@ impl Default for Dc {
             bk_mode: 2,
             bk_color: Color::WHITE,
             polyfill_even_odd: true,
+            miter: 10.0,
             cur: (0.0, 0.0),
             clip: None,
         }
@@ -467,11 +491,18 @@ impl<'a> Player<'a> {
         };
         s.cap = pen.cap;
         s.join = pen.join;
+        s.miter_limit = Stroke::miter_angle_from_ratio(self.dc.miter);
         s.dash = match pen.style & 0xf {
             1 => vec![4.0, 2.0],
             2 => vec![1.0, 1.0],
             3 => vec![4.0, 2.0, 1.0, 2.0],
             4 => vec![4.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+            // User-styled dashes are logical lengths; the stroke keeps them
+            // in widths of its line.
+            7 if w > 0.0 && pen.dashes.iter().any(|d| *d > 0.0) => {
+                let k = self.scale() / s.width;
+                pen.dashes.iter().map(|d| d * k).collect()
+            }
             _ => Vec::new(),
         };
         // Dashes on a hairline make no sense in device terms; keep solid.
@@ -1203,8 +1234,18 @@ fn parse_emf(b: &[u8], ids: &mut IdSource) -> Result<Imported, String> {
     let span = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo)).max(0) as f64;
     let bw = (span(bounds[0], bounds[2]) + 1.0).max(1.0);
     let bh = (span(bounds[1], bounds[3]) + 1.0).max(1.0);
-    let fw = span(frame[0], frame[2]).max(1.0) / 100.0;
-    let fh = span(frame[1], frame[3]).max(1.0) / 100.0;
+    let mut fw = span(frame[0], frame[2]).max(1.0) / 100.0;
+    let mut fh = span(frame[1], frame[3]).max(1.0) / 100.0;
+    // The frame is in hundredths of a millimetre: a page 1280 px wide
+    // (338.667 mm) came back 338.67 mm, a pixel wider once exported.
+    // A header that also gives the size in micrometres (the second
+    // extension) gives it closer, taken when it agrees with the frame.
+    if hsize >= 108 {
+        let (uw, uh) = (i32_at(b, 100) as f64 / 1000.0, i32_at(b, 104) as f64 / 1000.0);
+        if uw > 0.0 && uh > 0.0 && (uw - fw).abs() <= 0.02 && (uh - fh).abs() <= 0.02 {
+            (fw, fh) = (uw, uh);
+        }
+    }
     let (page_w, page_h) = if fw > 0.0 && fh > 0.0 {
         (fw, fh)
     } else {
@@ -1348,6 +1389,19 @@ impl Player<'_> {
             17 => self.dc.map_mode = u32_at(r, 8),
             18 => self.dc.bk_mode = u32_at(r, 8),
             19 => self.dc.polyfill_even_odd = u32_at(r, 8) != 2,
+            // SETMITERLIMIT: a float as the system writes it, or a whole
+            // number as the format's notes give it. It was passed over, so
+            // corners sharper than the program's own limit came in
+            // bevelled.
+            58 => {
+                let f = f32_at(r, 8) as f64;
+                let n = u32_at(r, 8) as f64;
+                if f.is_finite() && (1.0..=1e4).contains(&f) {
+                    self.dc.miter = f;
+                } else if (1.0..=1e4).contains(&n) {
+                    self.dc.miter = n;
+                }
+            }
             24 => self.dc.text_color = colorref(u32_at(r, 8)),
             25 => self.dc.bk_color = colorref(u32_at(r, 8)),
             22 => self.dc.text_align = u32_at(r, 8),
@@ -1418,15 +1472,14 @@ impl Player<'_> {
                 let width = u32_at(r, 32) as f64;
                 let brush_style = u32_at(r, 36);
                 let color = colorref(u32_at(r, 40));
-                let cap = match style & 0xf00 {
-                    0x100 => LineCap::Square,
-                    0x200 => LineCap::Butt,
-                    _ => LineCap::Round,
-                };
-                let join = match style & 0xf000 {
-                    0x1000 => LineJoin::Bevel,
-                    0x2000 => LineJoin::Miter,
-                    _ => LineJoin::Round,
+                let (cap, join) = pen_ends(style);
+                // A user-styled pen lists its dashes and gaps after the
+                // hatch (at most a few dozen; a wild count reads none).
+                let count = u32_at(r, 48) as usize;
+                let dashes = if style & 0xf == 7 && count <= 64 && r.len() >= 52 + count * 4 {
+                    (0..count).map(|i| u32_at(r, 52 + i * 4) as f64).collect()
+                } else {
+                    Vec::new()
                 };
                 let pen = Pen {
                     null: style & 0xf == 5 || brush_style == 1,
@@ -1435,6 +1488,7 @@ impl Player<'_> {
                     color,
                     cap,
                     join,
+                    dashes,
                 };
                 self.objects.insert(h, Obj::Pen(pen));
             }
@@ -1670,9 +1724,9 @@ impl Player<'_> {
             }
             // Records with no effect on the geometry.
             1 | 13 | 15 | 16 | 20 | 21 | 23 | 26 | 28 | 29 | 31 | 32 | 41 | 48 | 49 | 50 | 51
-            | 52 | 53 | 57 | 58 | 65 | 66 | 69 | 70 | 71 | 72 | 73 | 74 | 78 | 79 | 80 | 93
-            | 94 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 103 | 104 | 105 | 106 | 107 | 108
-            | 109 | 110 | 111 | 112 | 113 | 115 | 116 | 117 | 119 | 120 | 121 | 122 => {}
+            | 52 | 53 | 57 | 65 | 66 | 69 | 70 | 71 | 72 | 73 | 74 | 78 | 79 | 80 | 93 | 94
+            | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 103 | 104 | 105 | 106 | 107 | 108 | 109
+            | 110 | 111 | 112 | 113 | 115 | 116 | 117 | 119 | 120 | 121 | 122 => {}
             118 => self.gradient_fill(r),
             56 | 92 => self.warn("PolyDraw record not supported"),
             other => self.warn(format!("EMF record {other} skipped")),
@@ -1978,11 +2032,16 @@ impl Player<'_> {
             0x02FA => {
                 // CREATEPENINDIRECT: style, width (x, y), colour.
                 let style = u16_at(r, p) as u32;
+                // The style's end cap and join bits hold as in an EMF pen;
+                // every line came back with round ends and corners.
+                let (cap, join) = pen_ends(style);
                 let pen = Pen {
                     null: style & 0xf == 5,
                     style,
                     width: w(1),
                     color: colorref(u32_at(r, p + 6)),
+                    cap,
+                    join,
                     ..Pen::default()
                 };
                 self.wmf_add_object(objs, Obj::Pen(pen));
@@ -2788,6 +2847,30 @@ fn text_as_records(shape: &Shape, transform: Affine) -> bool {
         })
 }
 
+/// Whether a text can go out as text records under the clip frames
+/// around it (`clip`, their common area on the page): with none, or when
+/// its box lies wholly inside them, as a drawing whose page-sized clip
+/// holds every text, nothing of it is cut away. A text that would be cut
+/// goes in as the curves the clip leaves (#5930: every text inside a
+/// clip frame went in as curves).
+fn text_within(shape: &Shape, transform: Affine, clip: Option<&BezPath>) -> bool {
+    use tracedraw_core::geometry::Shape as _;
+    let Some(clip) = clip else {
+        return true;
+    };
+    let b = shape.local_bounds();
+    if !(b.width().is_finite() && b.height().is_finite()) {
+        return false;
+    }
+    let boxed = transform * b.to_path(0.01);
+    let area = boxed.area().abs();
+    if area.is_nan() || area <= 0.0 {
+        return false;
+    }
+    intersect_shapes(&boxed, clip, tracedraw_core::shaping::FillRule::EvenOdd)
+        .is_some_and(|cut| (cut.area().abs() - area).abs() <= 1e-6 * area)
+}
+
 /// The font a text names in the file: its own family when installed,
 /// else the installed one that draws it here, so that a program reading
 /// the file shows the text in the font the export showed rather than its
@@ -2805,6 +2888,11 @@ fn drawn_family(family: &str) -> String {
 /// clip frames as clip paths. Live effects are expanded first.
 pub fn page_to_emf(doc: &tracedraw_core::Document, page_index: usize) -> Vec<u8> {
     let doc = &*crate::for_export(doc, Some(page_index));
+    // Shadows, glows and blur as pictures (they were left out).
+    let doc = &*crate::on_white::effects_as_pictures(doc);
+    // The format holds no transparency: see-through objects as they
+    // show on white (they went out solid).
+    let doc = &*crate::on_white::opaque_on_white(doc);
     let Some(page) = doc.pages.get(page_index) else {
         return Vec::new();
     };
@@ -2976,6 +3064,13 @@ impl EmfWriter<'_> {
             LineJoin::Bevel => 0x1000,
             LineJoin::Miter => 0x2000,
         };
+        if s.join == LineJoin::Miter {
+            // The outline's mitre limit (a float, as the system writes
+            // it): left out, a reader takes its own (10) and mitres
+            // corners the drawing window bevels.
+            let ratio = s.miter_ratio() as f32;
+            self.record(58, &[ratio.to_bits() as i32]);
+        }
         let dashed = !s.dash.is_empty();
         let style = 0x10000 | cap | join | if dashed { 7 } else { 0 };
         let wl = (w * 100.0).round().max(1.0) as i32;
@@ -3121,7 +3216,7 @@ impl EmfWriter<'_> {
                 self.record(62, &r);
                 self.delete(b);
             }
-            Fill::Fountain(f) => self.fountain(path, f),
+            Fill::Fountain(f) => self.fountain(path, f, even_odd),
             other => {
                 let c = other.preview_color().unwrap_or(Color::Gray { v: 0.5 });
                 let b = self.brush(c);
@@ -3142,90 +3237,17 @@ impl EmfWriter<'_> {
         }
     }
 
-    /// Linear and radial fountains as 64 clipped bands; the others as
-    /// their average colour.
-    fn fountain(&mut self, path: &BezPath, f: &tracedraw_core::Fountain) {
-        // A shaped gradient as the closest square one (from the centre out).
-        let f = &f.to_plain(256);
-        let b = path.bounding_box();
-        if b.width() <= 0.0 || b.height() <= 0.0 {
-            return;
-        }
-        // Each band is cut to the path as its shape, not drawn through a
-        // clip path, which some programs read as device pixels and draw
-        // as steps (#4309).
-        let area = path.clone();
-        let band_fill = |wr: &mut Self, band: &BezPath, color: Color| {
-            let Some(piece) =
-                intersect_shapes(band, &area, tracedraw_core::shaping::FillRule::EvenOdd)
-            else {
-                return;
-            };
-            if piece.elements().is_empty() {
-                return;
-            }
-            wr.record(19, &[1]);
-            let br = wr.brush(color);
-            wr.select(br);
-            wr.path(&piece);
-            let r = wr.bounds(&piece);
-            wr.record(62, &r);
-            wr.delete(br);
-        };
-        let n = 64;
-        match f.kind {
-            tracedraw_core::style::FountainKind::Linear => {
-                let a = f.angle.to_radians();
-                let (ca, sa) = (a.cos(), a.sin());
-                let c = b.center();
-                let half = (b.width() * ca.abs() + b.height() * sa.abs()) / 2.0;
-                let along = Vec2::new(ca, sa);
-                let across = Vec2::new(-sa, ca);
-                let diag = b.width().hypot(b.height());
-                for i in 0..n {
-                    let t0 = i as f64 / n as f64;
-                    let t1 = (i + 1) as f64 / n as f64;
-                    let color = f.color_at((t0 + t1) / 2.0);
-                    let s0 = -half + 2.0 * half * t0;
-                    let s1 = -half + 2.0 * half * t1;
-                    let (s0, s1) = if i == 0 {
-                        (s0 - diag, s1)
-                    } else if i == n - 1 {
-                        (s0, s1 + diag)
-                    } else {
-                        (s0, s1)
-                    };
-                    let quad: Vec<Point> = [
-                        c + along * s0 - across * diag,
-                        c + along * s1 - across * diag,
-                        c + along * s1 + across * diag,
-                        c + along * s0 + across * diag,
-                    ]
-                    .to_vec();
-                    let mut band = BezPath::new();
-                    band.move_to(quad[0]);
-                    for p in &quad[1..] {
-                        band.line_to(*p);
-                    }
-                    band.close_path();
-                    band_fill(self, &band, color);
-                }
-            }
-            _ => {
-                // Radial, conical, square: concentric ellipses from the outside in.
-                let c = Point::new(
-                    b.center().x + f.offset.x * b.width() / 2.0,
-                    b.center().y + f.offset.y * b.height() / 2.0,
-                );
-                let r = (b.width().max(b.height()) / 2.0) * std::f64::consts::SQRT_2;
-                for i in (0..n).rev() {
-                    let t = (i as f64 + 0.5) / n as f64;
-                    let rr = r * (i + 1) as f64 / n as f64;
-                    let color = f.color_at(t);
-                    let disc = kurbo::Shape::to_path(&kurbo::Circle::new(c, rr), 1e-3);
-                    band_fill(self, &disc, color);
-                }
-            }
+    /// Linear and radial fountains as 64 clipped bands (see
+    /// [`fountain_bands`]).
+    fn fountain(&mut self, path: &BezPath, f: &tracedraw_core::Fountain, even_odd: bool) {
+        for (piece, color) in fountain_bands(path, f, even_odd) {
+            self.record(19, &[1]);
+            let br = self.brush(color);
+            self.select(br);
+            self.path(&piece);
+            let r = self.bounds(&piece);
+            self.record(62, &r);
+            self.delete(br);
         }
     }
 
@@ -3461,7 +3483,9 @@ impl EmfWriter<'_> {
                 origin,
                 align,
                 ..
-            } if self.clip.is_none() && text_as_records(shape, transform) => {
+            } if text_within(shape, transform, self.clip.as_ref())
+                && text_as_records(shape, transform) =>
+            {
                 self.text(shape, transform, spans, *origin, *align)
             }
             ShapeKind::Bitmap { rect, png, .. } => {
@@ -3659,6 +3683,63 @@ mod export_tests {
         assert!(!imp.shapes.is_empty());
     }
 
+    /// #5930: a text wholly inside a clip frame (an SVG whose page-sized
+    /// clip path holds every text) goes in as text; one the frame cuts
+    /// goes in as the curves the frame leaves.
+    #[test]
+    fn a_text_inside_a_clip_frame_stays_text() {
+        let clipped = |frame: Rect| {
+            let mut doc = Document::new("t", Size::new(100.0, 50.0));
+            let mut ids = doc.ids().clone();
+            let mut t = Shape::new(
+                ids.shape(),
+                ShapeKind::Text {
+                    spans: vec![TextSpan::new("Hello", "Arial", 24.0)],
+                    origin: Point::new(10.0, 30.0),
+                    frame: None,
+                    align: TextAlign::Left,
+                    para: ParagraphStyle::default(),
+                    on_path: None,
+                },
+            );
+            t.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+            t.stroke = None;
+            let mut f = Shape::new(
+                ids.shape(),
+                ShapeKind::Path {
+                    path: tracedraw_core::geometry::rect_path(frame, 0.0),
+                    closed: true,
+                },
+            );
+            f.fill = Fill::None;
+            f.stroke = None;
+            let clip = Shape::new(
+                ids.shape(),
+                ShapeKind::ClipFrame {
+                    frame: Box::new(f),
+                    contents: vec![t],
+                },
+            );
+            doc.pages[0].layers[0].shapes.push(clip);
+            doc.set_ids(ids);
+            let mut ids2 = IdSource::default();
+            let emf = parse(&page_to_emf(&doc, 0), &mut ids2).expect("emf");
+            let wmf = parse(&page_to_wmf(&doc, 0), &mut ids2).expect("wmf");
+            [emf, wmf].map(|imp| {
+                fn has_text(s: &[Shape]) -> bool {
+                    s.iter().any(|s| match &s.kind {
+                        ShapeKind::Text { .. } => true,
+                        ShapeKind::Group { children } => has_text(children),
+                        _ => false,
+                    })
+                }
+                has_text(&imp.shapes)
+            })
+        };
+        assert_eq!(clipped(Rect::new(0.0, 0.0, 100.0, 50.0)), [true, true], "inside");
+        assert_eq!(clipped(Rect::new(0.0, 0.0, 20.0, 50.0)), [false, false], "cut");
+    }
+
     /// Only text a font record can show goes in as text: a paragraph in
     /// its frame went in as one long line, mirrored text upside down,
     /// and an outlined, unfilled or gradient-filled text lost its look.
@@ -3843,6 +3924,130 @@ mod export_tests {
         }
     }
 
+    /// A page of whole pixels (1280 px at 96 dpi is 338.666... mm) comes
+    /// back to the micrometre the header keeps, not rounded to the
+    /// frame's hundredth of a millimetre, which made it a pixel wider
+    /// once exported.
+    #[test]
+    fn the_page_size_comes_back_to_the_micrometre() {
+        let w = 1280.0 * 25.4 / 96.0;
+        let doc = Document::new("t", Size::new(w, 190.5));
+        let mut ids = IdSource::default();
+        let imp = parse(&page_to_emf(&doc, 0), &mut ids).expect("emf");
+        assert!((imp.size.width - w).abs() < 6e-4, "{}", imp.size.width);
+        assert!((imp.size.height - 190.5).abs() < 1e-9, "{}", imp.size.height);
+    }
+
+    /// A fountain whose nodes were placed freely (a gradient read from a
+    /// file that stretches with its object) is laid out in its own frame:
+    /// the bands went out square to the fill's angle, so on a wide box
+    /// the colours ran the wrong way.
+    #[test]
+    fn free_fountain_nodes_lay_out_the_bands() {
+        use tracedraw_core::style::{FountainHandles, FountainKind};
+        let b = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let path = kurbo::Shape::to_path(&b, 1e-3);
+        for kind in [FountainKind::Linear, FountainKind::Radial] {
+            let mut f = tracedraw_core::Fountain::two(kind, Color::BLACK, Color::WHITE, 0.0);
+            f.handles = Some(FountainHandles {
+                start: Point::new(-1.0, -1.0),
+                end: Point::new(1.0, 1.0),
+                skew: Point::new(-1.0, 1.0),
+            });
+            let bands = fountain_bands(&path, &f, true);
+            assert!(bands.len() >= 32, "{kind:?}: {}", bands.len());
+            // The colour drawn last over each point is the fill's own there.
+            let mut checked = 0;
+            for i in 1..20 {
+                for j in 1..8 {
+                    let c = Point::new(i as f64 * 5.0, j as f64 * 5.0);
+                    let Some((_, color)) = bands
+                        .iter()
+                        .rev()
+                        .find(|(piece, _)| kurbo::Shape::winding(piece, c) != 0)
+                    else {
+                        panic!("{kind:?}: nothing over {c:?}");
+                    };
+                    let t = f.param_at(b, c).expect("free nodes").clamp(0.0, 1.0);
+                    let want = f.color_at(t).to_rgb8()[0] as i32;
+                    let got = color.to_rgb8()[0] as i32;
+                    assert!(
+                        (want - got).abs() <= 12,
+                        "{kind:?} at {c:?}: {want} vs {got}"
+                    );
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, 19 * 7);
+        }
+    }
+
+    /// The outline's mitre limit goes out and comes back: the export
+    /// wrote none and the reader took none, so sharp corners the drawing
+    /// window mitres came back bevelled.
+    #[test]
+    fn the_mitre_limit_comes_back() {
+        let mut doc = Document::new("t", Size::new(120.0, 50.0));
+        let mut ids = doc.ids().clone();
+        let mut path = tracedraw_core::geometry::BezPath::new();
+        path.move_to((10.0, 10.0));
+        path.line_to((60.0, 40.0));
+        path.line_to((110.0, 10.0));
+        let mut line = Shape::new(
+            ids.shape(),
+            ShapeKind::Path {
+                path,
+                closed: false,
+            },
+        );
+        let mut st = Stroke::new(Color::BLACK, 2.0);
+        st.miter_limit = Stroke::miter_angle_from_ratio(7.0);
+        line.stroke = Some(st);
+        line.fill = Fill::None;
+        doc.pages[0].layers[0].shapes.push(line);
+        doc.set_ids(ids);
+        let mut ids = IdSource::default();
+        let imp = parse(&page_to_emf(&doc, 0), &mut ids).expect("emf");
+        let st = imp.shapes[0].stroke.as_ref().expect("outline");
+        assert!(
+            (st.miter_ratio() - 7.0).abs() < 1e-3,
+            "{}",
+            st.miter_ratio()
+        );
+    }
+
+    /// A dashed outline goes out as a user-styled pen; the reader took
+    /// only the stock pen styles, so it came back as a solid line.
+    #[test]
+    fn a_dashed_outline_comes_back_dashed() {
+        let mut doc = Document::new("t", Size::new(120.0, 50.0));
+        let mut ids = doc.ids().clone();
+        let mut path = tracedraw_core::geometry::BezPath::new();
+        path.move_to((10.0, 25.0));
+        path.line_to((110.0, 25.0));
+        let mut line = Shape::new(
+            ids.shape(),
+            ShapeKind::Path {
+                path,
+                closed: false,
+            },
+        );
+        let mut st = Stroke::new(Color::BLACK, 2.0);
+        st.dash = vec![4.0, 2.0];
+        line.stroke = Some(st);
+        line.fill = Fill::None;
+        doc.pages[0].layers[0].shapes.push(line);
+        doc.set_ids(ids);
+        let mut ids = IdSource::default();
+        let imp = parse(&page_to_emf(&doc, 0), &mut ids).expect("emf");
+        assert_eq!(imp.shapes.len(), 1);
+        let st = imp.shapes[0].stroke.as_ref().expect("outline");
+        assert!((st.width - 2.0).abs() < 0.02, "{}", st.width);
+        assert_eq!(st.dash.len(), 2, "{:?}", st.dash);
+        assert!((st.dash[0] - 4.0).abs() < 0.02, "{:?}", st.dash);
+        assert!((st.dash[1] - 2.0).abs() < 0.02, "{:?}", st.dash);
+    }
+
     #[test]
     fn export_round_trips_through_the_reader() {
         let mut doc = Document::new("t", Size::new(100.0, 50.0));
@@ -3938,6 +4143,166 @@ mod export_tests {
     }
 }
 
+/// A linear or radial fountain over `path` as 64 bands of one colour each,
+/// cut to the path (the others as the closest square one), in the order to
+/// draw them: for metafiles, which know no gradients.
+fn fountain_bands(
+    path: &BezPath,
+    f: &tracedraw_core::Fountain,
+    even_odd: bool,
+) -> Vec<(BezPath, Color)> {
+    let rule = if even_odd {
+        tracedraw_core::shaping::FillRule::EvenOdd
+    } else {
+        tracedraw_core::shaping::FillRule::NonZero
+    };
+    // A shaped gradient as the closest square one (from the centre out).
+    let f = &f.to_plain(256);
+    let b = path.bounding_box();
+    let mut out = Vec::new();
+    if b.width() <= 0.0 || b.height() <= 0.0 {
+        return out;
+    }
+    // Each band is cut to the path as its shape, not drawn through a
+    // clip path, which some programs read as device pixels and draw
+    // as steps (#4309).
+    let area = path.clone();
+    let band_fill = |out: &mut Vec<(BezPath, Color)>, band: &BezPath, color: Color| {
+        let Some(piece) = intersect_shapes(band, &area, rule) else {
+            return;
+        };
+        if piece.elements().is_empty() {
+            return;
+        }
+        out.push((piece, color));
+    };
+    let n = 64;
+    // Nodes placed freely (Interactive Fill, or a gradient read from a
+    // file that stretches with its object): the bands and rings are
+    // laid in the fill's own frame, as the screen draws them. They went
+    // out by the angle alone, square to the box.
+    if let Some(frame) = f.frame(b) {
+        let inv = frame.inverse();
+        let corners = [
+            Point::new(b.x0, b.y0),
+            Point::new(b.x1, b.y0),
+            Point::new(b.x1, b.y1),
+            Point::new(b.x0, b.y1),
+        ]
+        .map(|p| inv * p);
+        let lo = |k: fn(&Point) -> f64| corners.iter().map(k).fold(f64::INFINITY, f64::min);
+        let hi = |k: fn(&Point) -> f64| corners.iter().map(k).fold(f64::NEG_INFINITY, f64::max);
+        let poly = |pts: [Point; 4]| {
+            let mut band = BezPath::new();
+            band.move_to(frame * pts[0]);
+            for p in &pts[1..] {
+                band.line_to(frame * *p);
+            }
+            band.close_path();
+            band
+        };
+        match f.kind {
+            tracedraw_core::style::FountainKind::Linear => {
+                let (u0, u1) = (lo(|p| p.x).min(0.0) - 1.0, hi(|p| p.x).max(1.0) + 1.0);
+                let (v0, v1) = (lo(|p| p.y) - 1.0, hi(|p| p.y) + 1.0);
+                let over = 0.5 / n as f64;
+                for i in 0..n {
+                    let t0 = i as f64 / n as f64;
+                    let t1 = (i + 1) as f64 / n as f64;
+                    let color = f.color_at((t0 + t1) / 2.0);
+                    let a = if i == 0 { u0 } else { t0 };
+                    let z = if i == n - 1 { u1 } else { t1 + over };
+                    let band = poly([
+                        Point::new(a, v0),
+                        Point::new(z, v0),
+                        Point::new(z, v1),
+                        Point::new(a, v1),
+                    ]);
+                    band_fill(&mut out, &band, color);
+                }
+                return out;
+            }
+            tracedraw_core::style::FountainKind::Radial => {
+                let reach = corners
+                    .iter()
+                    .map(|p| p.to_vec2().hypot())
+                    .fold(1.0, f64::max);
+                let ring = |r: f64| {
+                    frame * kurbo::Shape::to_path(&kurbo::Circle::new(Point::ZERO, r), 1e-4)
+                };
+                if reach > 1.0 {
+                    band_fill(&mut out, &ring(reach * 1.01), f.color_at(1.0));
+                }
+                for i in (0..n).rev() {
+                    let t = (i as f64 + 0.5) / n as f64;
+                    band_fill(&mut out, &ring((i + 1) as f64 / n as f64), f.color_at(t));
+                }
+                return out;
+            }
+            _ => {}
+        }
+    }
+    match f.kind {
+        tracedraw_core::style::FountainKind::Linear => {
+            let a = f.angle.to_radians();
+            let (ca, sa) = (a.cos(), a.sin());
+            let c = b.center();
+            let half = (b.width() * ca.abs() + b.height() * sa.abs()) / 2.0;
+            let along = Vec2::new(ca, sa);
+            let across = Vec2::new(-sa, ca);
+            let diag = b.width().hypot(b.height());
+            for i in 0..n {
+                let t0 = i as f64 / n as f64;
+                let t1 = (i + 1) as f64 / n as f64;
+                let color = f.color_at((t0 + t1) / 2.0);
+                let s0 = -half + 2.0 * half * t0;
+                let s1 = -half + 2.0 * half * t1;
+                // Each band reaches half a band under the next, drawn
+                // after it: bands that only touched left a light
+                // seam between them once smoothed.
+                let over = half / n as f64;
+                let (s0, s1) = if i == 0 {
+                    (s0 - diag, s1 + over)
+                } else if i == n - 1 {
+                    (s0, s1 + diag)
+                } else {
+                    (s0, s1 + over)
+                };
+                let quad: Vec<Point> = [
+                    c + along * s0 - across * diag,
+                    c + along * s1 - across * diag,
+                    c + along * s1 + across * diag,
+                    c + along * s0 + across * diag,
+                ]
+                .to_vec();
+                let mut band = BezPath::new();
+                band.move_to(quad[0]);
+                for p in &quad[1..] {
+                    band.line_to(*p);
+                }
+                band.close_path();
+                band_fill(&mut out, &band, color);
+            }
+        }
+        _ => {
+            // Radial, conical, square: concentric ellipses from the outside in.
+            let c = Point::new(
+                b.center().x + f.offset.x * b.width() / 2.0,
+                b.center().y + f.offset.y * b.height() / 2.0,
+            );
+            let r = (b.width().max(b.height()) / 2.0) * std::f64::consts::SQRT_2;
+            for i in (0..n).rev() {
+                let t = (i as f64 + 0.5) / n as f64;
+                let rr = r * (i + 1) as f64 / n as f64;
+                let color = f.color_at(t);
+                let disc = kurbo::Shape::to_path(&kurbo::Circle::new(c, rr), 1e-3);
+                band_fill(&mut out, &disc, color);
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- WMF export
 
 /// Write one page as a placeable Windows metafile. Logical units are
@@ -3945,7 +4310,8 @@ mod export_tests {
 /// Curves are flattened (0.05 mm); fills and outlines become POLYPOLYGON
 /// and POLYLINE records with pens and brushes; text is EXTTEXTOUT with a
 /// LOGFONT; bitmaps are 32-bit DIBs through STRETCHDIB. Live effects are
-/// expanded, clip frames are drawn unclipped (contents then frame).
+/// expanded; the contents of a clip frame are cut to it as shapes (a
+/// picture inside one goes out whole, the format having no clip path).
 pub fn page_to_wmf(doc: &tracedraw_core::Document, page_index: usize) -> Vec<u8> {
     page_to_wmf_with(doc, page_index, &WmfOptions::default())
 }
@@ -3957,6 +4323,11 @@ pub fn page_to_wmf_with(
     opts: &WmfOptions,
 ) -> Vec<u8> {
     let doc = &*crate::for_export(doc, Some(page_index));
+    // Shadows, glows and blur as pictures (they were left out).
+    let doc = &*crate::on_white::effects_as_pictures(doc);
+    // The format holds no transparency: see-through objects as they
+    // show on white (they went out solid).
+    let doc = &*crate::on_white::opaque_on_white(doc);
     let Some(page) = doc.pages.get(page_index) else {
         return Vec::new();
     };
@@ -3970,6 +4341,7 @@ pub fn page_to_wmf_with(
         page_h: h,
         symbols: &doc.symbols,
         solid_dashes: opts.solid_dashes,
+        clip: None,
     };
     // MM_ANISOTROPIC: the window below maps onto the frame of the
     // placeable header. In MM_TEXT programs such as Word took the twips
@@ -4074,6 +4446,9 @@ struct WmfWriter<'a> {
     symbols: &'a [tracedraw_core::document::Symbol],
     /// Dashed outlines go out as solid lines (#3819).
     solid_dashes: bool,
+    /// The area clip frames leave visible (page space), cut out of each
+    /// path as its shape, as the EMF export does.
+    clip: Option<BezPath>,
 }
 
 /// Choices of the WMF export.
@@ -4161,16 +4536,20 @@ impl WmfWriter<'_> {
                 // of its own with a solid pen (see `wmf_dashes`): a dashed
                 // pen style is drawn solid once the pen is wider than a
                 // pixel, and has no lengths of its own (#3741). The pen
-                // takes the outline's caps so each dash ends as drawn.
-                let style: i16 = if s.dash.is_empty() {
-                    0
-                } else {
-                    match s.cap {
-                        LineCap::Butt => 0x200,
-                        LineCap::Square => 0x100,
-                        LineCap::Round => 0,
-                    }
+                // takes the outline's caps so each dash ends as drawn, and
+                // every pen its caps and corners (solid lines all came out
+                // with round ends and corners).
+                let cap: i16 = match s.cap {
+                    LineCap::Butt => 0x200,
+                    LineCap::Square => 0x100,
+                    LineCap::Round => 0,
                 };
+                let join: i16 = match s.join {
+                    LineJoin::Bevel => 0x1000,
+                    LineJoin::Miter => 0x2000,
+                    LineJoin::Round => 0,
+                };
+                let style = cap | join;
                 let [c0, c1] = Self::color_words(s.color);
                 self.rec(0x02FA, &[style, wt, wt, c0, c1]);
             }
@@ -4234,6 +4613,31 @@ impl WmfWriter<'_> {
         scale: f64,
         even_odd: bool,
     ) {
+        // Inside a clip frame: the part of the path inside it, its
+        // outline cut where it leaves it.
+        if let Some(clip) = self.clip.clone() {
+            let rule = if even_odd {
+                tracedraw_core::shaping::FillRule::EvenOdd
+            } else {
+                tracedraw_core::shaping::FillRule::NonZero
+            };
+            let saved = self.clip.take();
+            if fill.is_some() {
+                if let Some(inside) = intersect_shapes(path, &clip, rule) {
+                    self.fill_and_stroke(&inside, fill, None, scale, true);
+                }
+            }
+            if stroke.is_some() && measurable(path) && measurable(&clip) {
+                let cut = tracedraw_core::shaping::cut_open(
+                    path,
+                    std::slice::from_ref(&clip),
+                    tracedraw_core::shaping::Keep::Inside,
+                );
+                self.fill_and_stroke(&cut, None, stroke, scale, even_odd);
+            }
+            self.clip = saved;
+            return;
+        }
         let polys = Self::polylines(path);
         if polys.is_empty() {
             return;
@@ -4392,7 +4796,10 @@ impl WmfWriter<'_> {
         let mut body = Vec::new();
         body.extend_from_slice(&0x00CC0020u32.to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
-        for v in [h as i16, w as i16, 0, 0, y1 - y0, x1 - x0, y0, x0] {
+        // A picture placed out of the 16-bit sheet has its far corners at
+        // the two ends of it.
+        let (high, wide) = (y1.saturating_sub(y0), x1.saturating_sub(x0));
+        for v in [h as i16, w as i16, 0, 0, high, wide, y0, x0] {
             body.extend_from_slice(&v.to_le_bytes());
         }
         let mut bmi = Vec::new();
@@ -4460,9 +4867,20 @@ impl WmfWriter<'_> {
                     fill_only.stroke = None;
                     self.shape(&fill_only, transform);
                 }
+                // The contents cut to the frame as shapes, inside any frame
+                // around it too: they went out whole, spilling past it.
+                let frame_path = transform * frame.local_path();
+                let even_odd = tracedraw_core::shaping::FillRule::EvenOdd;
+                let clip = match &self.clip {
+                    Some(outer) => intersect_shapes(&frame_path, outer, even_odd),
+                    None => intersect_shapes(&frame_path, &frame_path, even_odd),
+                }
+                .unwrap_or_default();
+                let outer = self.clip.replace(clip);
                 for ch in contents {
                     self.shape(ch, transform);
                 }
+                self.clip = outer;
                 let mut f = (**frame).clone();
                 f.fill = Fill::None;
                 self.shape(&f, transform);
@@ -4472,7 +4890,10 @@ impl WmfWriter<'_> {
                 origin,
                 align,
                 ..
-            } if text_as_records(shape, transform) && pick_wmf_charset(spans).is_some() => {
+            } if text_within(shape, transform, self.clip.as_ref())
+                && text_as_records(shape, transform)
+                && pick_wmf_charset(spans).is_some() =>
+            {
                 self.text(shape, transform, spans, *origin, *align)
             }
             ShapeKind::Bitmap { rect, png, .. } => {
@@ -4512,7 +4933,16 @@ impl WmfWriter<'_> {
                     .and_then(|s| tracedraw_core::arrowhead_stroke_path(&shape.page_path(), s))
                     .map(|cut| parent * cut)
                     .unwrap_or(path);
-                self.fill_and_stroke(&path, fill, shape.stroke.as_ref(), scale, even_odd);
+                if let Fill::Fountain(f) = &shape.fill {
+                    // A fountain as bands of its colours, as in the EMF;
+                    // it went out as one flat colour.
+                    for (piece, color) in fountain_bands(&path, f, even_odd) {
+                        self.fill_and_stroke(&piece, Some(color), None, 1.0, true);
+                    }
+                    self.fill_and_stroke(&path, None, shape.stroke.as_ref(), scale, even_odd);
+                } else {
+                    self.fill_and_stroke(&path, fill, shape.stroke.as_ref(), scale, even_odd);
+                }
                 if let Some(st) = &shape.stroke {
                     for head in tracedraw_core::style::arrowhead_paths(&shape.page_path(), st) {
                         self.fill_and_stroke(&(parent * head), Some(st.color), None, 1.0, false);
@@ -4580,8 +5010,8 @@ mod wmf_export_tests {
             .map(|(_, p)| p)
             .collect();
         assert_eq!(pens.len(), 1, "{pens:?}");
-        // Solid, flat ends, 1 mm wide (57 twips).
-        assert_eq!(pens[0][0], 0x200);
+        // Solid, flat ends, mitred corners, 1 mm wide (57 twips).
+        assert_eq!(pens[0][0], 0x2200);
         assert_eq!(pens[0][1], 57);
         let mut lines: Vec<&Vec<i16>> = recs
             .iter()
@@ -4626,7 +5056,91 @@ mod wmf_export_tests {
         let lines = recs.iter().filter(|(f, _)| *f == 0x0325).count();
         assert_eq!(lines, 1);
         let pen = recs.iter().find(|(f, _)| *f == 0x02FA).map(|(_, p)| p[0]);
-        assert_eq!(pen, Some(0), "a solid pen");
+        // A solid pen (with the line's flat ends and mitred corners).
+        assert_eq!(pen, Some(0x2200), "a solid pen");
+    }
+
+    /// The contents of a clip frame are cut to it: they went out whole,
+    /// spilling past the frame.
+    #[test]
+    fn clip_frame_contents_are_cut_to_the_frame() {
+        let mut doc = Document::new("t", Size::new(120.0, 80.0));
+        let mut ids = doc.ids().clone();
+        let mut frame = Shape::new(
+            ids.shape(),
+            ShapeKind::Ellipse {
+                rect: Rect::new(40.0, 20.0, 80.0, 60.0),
+                arc: None,
+            },
+        );
+        frame.fill = Fill::None;
+        frame.stroke = None;
+        let mut big = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 120.0, 80.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        big.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+        big.stroke = None;
+        let clip = Shape::new(
+            ids.shape(),
+            ShapeKind::ClipFrame {
+                frame: Box::new(frame),
+                contents: vec![big],
+            },
+        );
+        doc.pages[0].layers[0].shapes.push(clip);
+        doc.set_ids(ids);
+        let mut ids = IdSource::default();
+        let imp = parse(&page_to_wmf(&doc, 0), &mut ids).expect("wmf");
+        assert!(!imp.shapes.is_empty());
+        for s in &imp.shapes {
+            let b = s.bounds();
+            assert!(
+                b.x0 > 39.0 && b.y0 > 19.0 && b.x1 < 81.0 && b.y1 < 61.0,
+                "{b:?}"
+            );
+        }
+    }
+
+    /// Solid lines keep their ends and corners through a WMF: the pen
+    /// style carried them only for dashes and the reader took none.
+    #[test]
+    fn line_ends_and_corners_come_back() {
+        for (cap, join) in [
+            (LineCap::Butt, LineJoin::Miter),
+            (LineCap::Square, LineJoin::Bevel),
+            (LineCap::Round, LineJoin::Round),
+        ] {
+            let mut doc = Document::new("t", Size::new(120.0, 50.0));
+            let mut ids = doc.ids().clone();
+            let mut path = tracedraw_core::geometry::BezPath::new();
+            path.move_to((10.0, 10.0));
+            path.line_to((60.0, 40.0));
+            path.line_to((110.0, 10.0));
+            let mut line = Shape::new(
+                ids.shape(),
+                ShapeKind::Path {
+                    path,
+                    closed: false,
+                },
+            );
+            let mut st = Stroke::new(Color::BLACK, 3.0);
+            st.cap = cap;
+            st.join = join;
+            line.stroke = Some(st);
+            line.fill = Fill::None;
+            doc.pages[0].layers[0].shapes.push(line);
+            doc.set_ids(ids);
+            let mut ids = IdSource::default();
+            let imp = parse(&page_to_wmf(&doc, 0), &mut ids).expect("wmf");
+            assert_eq!(imp.shapes.len(), 1);
+            let st = imp.shapes[0].stroke.as_ref().expect("outline");
+            assert_eq!((st.cap, st.join), (cap, join));
+        }
     }
 
     /// A solid outline stays one line with a solid pen.
@@ -4651,7 +5165,8 @@ mod wmf_export_tests {
         let recs = wmf_records(&page_to_wmf(&doc, 0));
         assert_eq!(recs.iter().filter(|(f, _)| *f == 0x0325).count(), 1);
         let pen = recs.iter().find(|(f, _)| *f == 0x02FA).map(|(_, p)| p[0]);
-        assert_eq!(pen, Some(0));
+        // Solid (style 0), with the line's flat ends and mitred corners.
+        assert_eq!(pen, Some(0x2200));
     }
 
     /// The export maps its twips onto the frame (MM_ANISOTROPIC), so
@@ -4876,6 +5391,31 @@ mod wmf_export_tests {
             }
             k => panic!("{k:?}"),
         }
+    }
+
+    /// A picture reaching far past both sides of the sheet (a damaged
+    /// file) is still written: its size went past what 16 bits hold.
+    #[test]
+    fn a_picture_wider_than_the_sheet_is_written_to_wmf() {
+        let mut doc = Document::new("t", Size::new(100.0, 50.0));
+        let mut ids = doc.ids().clone();
+        let png = crate::svg::encode_png(1, 1, &[255, 0, 0, 255]);
+        let mut b = Shape::new(
+            ids.shape(),
+            ShapeKind::Bitmap {
+                rect: Rect::new(-1e9, -1e9, 1e9, 1e9),
+                width_px: 1,
+                height_px: 1,
+                png: png.into(),
+                fx: None,
+            },
+        );
+        b.fill = Fill::None;
+        b.stroke = None;
+        doc.pages[0].layers[0].shapes.push(b);
+        doc.set_ids(ids);
+        let bytes = page_to_wmf(&doc, 0);
+        assert!(bytes.len() > 22);
     }
 
     #[test]

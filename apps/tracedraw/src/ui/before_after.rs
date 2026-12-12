@@ -1013,6 +1013,12 @@ pub const BOTTOM_H: f32 = 46.0;
 /// The height of the Reset, undo and redo row under the settings panel.
 pub const STEPS_H: f32 = 34.0;
 
+/// Where [`panel`] keeps the room its settings left last time it was
+/// drawn under `id`.
+pub fn panel_spare_id(id: &str) -> egui::Id {
+    egui::Id::new(("panel_spare", id))
+}
+
 /// The settings panel every dialog with the shared preview draws at the
 /// right: a framed panel in the field colour (white in the light theme),
 /// `below` points of room left under it for the dialog's own rows, its
@@ -1031,7 +1037,7 @@ pub fn panel(ui: &mut Ui, id: &str, below: f32, body: impl FnOnce(&mut Ui)) {
         .show(ui, |ui| {
             ui.set_min_size(Vec2::new(w - m, body_h - m));
             ui.set_max_height(body_h - m);
-            egui::ScrollArea::vertical()
+            let out = egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(body_h - m)
                 .show(ui, |ui| {
@@ -1042,6 +1048,11 @@ pub fn panel(ui: &mut Ui, id: &str, below: f32, body: impl FnOnce(&mut Ui)) {
                     ui.set_width(ui.available_width().min(w - m));
                     body(ui);
                 });
+            // The room the settings leave in the panel (less than 0 when
+            // they scroll), for a window that fits them (#5859).
+            let spare = out.inner_rect.height() - out.content_size.y;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(panel_spare_id(id), spare));
         });
     mark(
         ui,

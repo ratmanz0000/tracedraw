@@ -339,11 +339,18 @@ pub fn folder_pictures_shown(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let clicked = if names {
+                // The picture takes the click as its name does (#5966:
+                // a click on the thumbnail did nothing, only the name
+                // chose the picture).
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(THUMB), egui::Sense::hover());
+                    let (rect, thumb) =
+                        ui.allocate_exact_size(Vec2::splat(THUMB), egui::Sense::click());
+                    let label = ui.selectable_label(false, name);
+                    if thumb.hovered() || label.hovered() {
+                        ui.painter().rect_filled(rect, 3.0, Tokens::tool_hover());
+                    }
                     draw(ui, rect, thumbs.1.get(f));
-                    ui.selectable_label(false, name).clicked()
+                    thumb.clicked() || label.clicked()
                 })
                 .inner
             } else {

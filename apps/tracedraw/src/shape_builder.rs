@@ -245,22 +245,100 @@ pub fn part_at(areas: &[BezPath], p: Point) -> Option<BezPath> {
 /// enough that a part reaches the curve, wide enough to cut.
 const OPEN_CUT: f64 = 0.002;
 
-/// The piece of `area` around `p` left once the open curves `open`,
-/// thickened to thin areas, are cut out of it one by one.
+/// The piece of `area` around `p` left once it is split along the open
+/// curves `open`.
 fn cut_by_open(area: BezPath, open: &[BezPath], p: Point) -> Option<BezPath> {
-    let style = kurbo::Stroke::new(OPEN_CUT);
+    // The area is split along the curves all at once. Cut out one after
+    // another as thin strips, the first left a slit in the area that the
+    // next one crossed, and two curves crossing twice made their room or
+    // not by the order they were picked in (#6047).
+    let runs: Vec<BezPath> = open_runs_chained(open)
+        .into_iter()
+        .filter(|o| {
+            let reach = o.bounding_box().inflate(OPEN_CUT, OPEN_CUT);
+            reach.intersect(area.bounding_box()).area() > 0.0
+        })
+        .collect();
+    // A chain that came back to its start is a ring: the place inside it
+    // or outside it, as `p` lies.
+    let (rings, runs): (Vec<BezPath>, Vec<BezPath>) = runs
+        .into_iter()
+        .partition(|r| r.elements().last() == Some(&kurbo::PathEl::ClosePath));
     let mut piece = area;
-    for o in open {
-        let reach = o.bounding_box().inflate(OPEN_CUT, OPEN_CUT);
-        if reach.intersect(piece.bounding_box()).area() <= 0.0 {
-            continue;
-        }
-        let cut = kurbo::stroke(o.iter(), &style, &kurbo::StrokeOpts::default(), 1e-4);
-        piece = overlay_parts(&piece, &cut, Op::Trim)
+    for ring in &rings {
+        let op = if inside(ring, p) { Op::Intersect } else { Op::Trim };
+        piece = overlay_parts(&piece, ring, op)
             .into_iter()
             .find(|q| inside(q, p))?;
     }
-    Some(piece)
+    if runs.is_empty() {
+        return Some(piece);
+    }
+    tracedraw_core::shaping::slice_open(&piece, &runs)
+        .into_iter()
+        .find(|q| inside(q, p))
+}
+
+/// The runs of the open curves `open`, those that meet end to end joined
+/// into one, closed where a chain comes back to its start. Two curves
+/// that only touch at their ends (the halves of a curve drawn with
+/// Symmetry, meeting on its line) thickened apart had their round ends
+/// lying exactly on each other, and the overlay read the ring they make
+/// as open: the room inside them was no part (#6002).
+fn open_runs_chained(open: &[BezPath]) -> Vec<BezPath> {
+    let mut runs = Vec::new();
+    for o in open {
+        let mut run = BezPath::new();
+        for el in o.elements() {
+            if matches!(el, kurbo::PathEl::MoveTo(_)) && run.elements().len() > 1 {
+                runs.push(std::mem::take(&mut run));
+            } else if matches!(el, kurbo::PathEl::MoveTo(_)) {
+                run = BezPath::new();
+            }
+            if !matches!(el, kurbo::PathEl::ClosePath) {
+                run.push(*el);
+            }
+        }
+        if run.elements().len() > 1 {
+            runs.push(run);
+        }
+    }
+    if runs.len() < 2 {
+        return runs;
+    }
+    let near = |p: Point, q: Point| (p - q).hypot() < 1e-6;
+    let mut left = runs;
+    let mut out = Vec::new();
+    while !left.is_empty() {
+        let mut path = left.remove(0);
+        while let Some((s0, s1)) = line_ends(&path) {
+            if near(s0, s1) {
+                break;
+            }
+            let found = left.iter().position(|b| {
+                line_ends(b).is_some_and(|(b0, b1)| {
+                    near(s1, b0) || near(s1, b1) || near(s0, b0) || near(s0, b1)
+                })
+            });
+            let Some(i) = found else { break };
+            let b = left.remove(i);
+            let (b0, b1) = line_ends(&b).expect("ends");
+            if near(s1, b0) {
+                append_line(&mut path, &b);
+            } else if near(s1, b1) {
+                append_line(&mut path, &reversed_line(&b));
+            } else {
+                let mut front = if near(s0, b1) { b } else { reversed_line(&b) };
+                append_line(&mut front, &path);
+                path = front;
+            }
+        }
+        if line_ends(&path).is_some_and(|(s0, s1)| near(s0, s1)) && path.segments().count() > 1 {
+            path.close_path();
+        }
+        out.push(path);
+    }
+    out
 }
 
 /// `part` grown by `d` on every side, its corners kept sharp.
@@ -1105,7 +1183,15 @@ impl App {
         let union = if lines.is_empty() {
             merged(&parts, &[])
         } else {
-            let grown: Vec<BezPath> = parts.iter().map(|q| grown(q, OPEN_CUT * 0.6)).collect();
+            // Grown as straight lines: a part that came with a stretch
+            // of curve laid back on (where it lies inside one object)
+            // grew with curves, the tidy step then left the weld as it
+            // was, and its hair-width notches at every node came out as
+            // dozens of tiny curves going back and forth (#6003).
+            let grown: Vec<BezPath> = parts
+                .iter()
+                .map(|q| grown(&polygon(q), OPEN_CUT * 0.6))
+                .collect();
             tidy_polygon(&without_slivers(&merged(&grown, &[])))
         };
         // The open curves are sources too: an edge a curve cut is laid
@@ -1795,14 +1881,35 @@ fn tidy_polygon(path: &BezPath) -> BezPath {
     }
     let mut out = BezPath::new();
     for ring in rings {
-        let mut pts: Vec<Point> = Vec::new();
-        for p in ring {
-            if pts.last().is_none_or(|q| (*q - p).hypot() >= 0.01) {
-                pts.push(p);
-            }
-        }
-        while pts.len() > 1 && (pts[0] - pts[pts.len() - 1]).hypot() < 0.01 {
+        let mut pts: Vec<Point> = ring;
+        while pts.len() > 1 && (pts[0] - pts[pts.len() - 1]).hypot() < 1e-9 {
             pts.pop();
+        }
+        // Of two nodes closer than 0.01, the one that turns the outline
+        // less goes: dropping the later one always lost a corner where a
+        // grown part's node sat a hair before it (a curve meeting a
+        // straight side, #6003).
+        let off = |a: Point, b: Point, c: Point| Line::new(a, c).nearest(b, 1e-9).distance_sq.sqrt();
+        let mut changed = true;
+        while changed && pts.len() > 3 {
+            changed = false;
+            let n = pts.len();
+            for i in 0..n {
+                let j = (i + 1) % n;
+                if (pts[i] - pts[j]).hypot() >= 0.01 {
+                    continue;
+                }
+                let before = pts[(i + n - 1) % n];
+                let after = pts[(j + 1) % n];
+                let drop = if off(before, pts[i], pts[j]) <= off(pts[i], pts[j], after) {
+                    i
+                } else {
+                    j
+                };
+                pts.remove(drop);
+                changed = true;
+                break;
+            }
         }
         let mut changed = true;
         while changed && pts.len() > 3 {
@@ -2047,6 +2154,50 @@ mod tests {
         area(&s.page_path())
     }
 
+    /// #6003: a part cut by a circle, a square, an open curve and the
+    /// grid comes out with a node where each of them cuts it, not with
+    /// dozens of tiny curves going back and forth along the arc.
+    #[test]
+    fn a_part_cut_by_lines_and_curves_keeps_few_nodes() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let circle = app.engine.new_shape_id();
+        app.run(Command::AddShape {
+            layer,
+            shape: Shape::new(
+                circle,
+                ShapeKind::Ellipse {
+                    rect: Rect::new(30.0, 30.0, 70.0, 70.0),
+                    arc: None,
+                },
+            ),
+        });
+        let sq = square(&mut app, 55.0, 55.0, 90.0, 90.0);
+        let mut path = BezPath::new();
+        path.move_to((20.0, 60.0));
+        path.curve_to((40.0, 20.0), (60.0, 90.0), (95.0, 40.0));
+        let line = app.engine.new_shape_id();
+        app.run(Command::AddShape {
+            layer,
+            shape: Shape::new(line, ShapeKind::Path { path, closed: false }),
+        });
+        app.show_grid = true;
+        app.builder.use_grid = true;
+        let sel = vec![circle, sq, line];
+        app.select(sel.clone());
+        app.set_tool(Tool::ShapeBuilder);
+        let p = Point::new(66.0, 66.0);
+        let part = app.builder_part_at(p).expect("a part");
+        app.builder_take(p);
+        app.builder_finish(false);
+        let made = *app.selection.iter().find(|id| !sel.contains(id)).expect("made");
+        let got = app.doc().find_shape(made).unwrap().page_path();
+        // Grid line, square's edge, the circle's arc, the open curve:
+        // four sides.
+        assert!(got.elements().len() <= 6, "{:?}", got.elements());
+        assert!((area(&got) - area(&part)).abs() < 0.1, "{} vs {}", area(&got), area(&part));
+    }
+
     /// A drag across the left part and the middle of two squares merges
     /// them into a new object; the left square is used up and goes, the
     /// right one keeps its own part; one undo brings both back.
@@ -2185,6 +2336,91 @@ mod tests {
         assert!((page_area(&app, b) - 200.0).abs() < 1e-6);
         let made = *app.selection.iter().find(|id| **id != g).unwrap();
         assert!((page_area(&app, made) - 200.0).abs() < 1e-6);
+    }
+
+    /// #6002: an open curve drawn with Symmetry, its link broken: the
+    /// curve and its mirror image touch only at their ends, on the mirror
+    /// line, and the room they close in is a part; so are the rooms of
+    /// three lines meeting at one point.
+    #[test]
+    fn open_curves_meeting_end_to_end_close_in_a_part() {
+        use tracedraw_core::live::Effect;
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let mut half = BezPath::new();
+        half.move_to((100.0, 0.0));
+        half.curve_to((80.0, 5.0), (80.0, 15.0), (100.0, 20.0));
+        let id = app.engine.new_shape_id();
+        let shape = Shape::new(id, ShapeKind::Path { path: half, closed: false });
+        app.run(Command::AddShape { layer, shape });
+        app.select(vec![id]);
+        app.run(Command::SetEffects {
+            shape: id,
+            effects: vec![Effect::Symmetry {
+                center: Point::new(100.0, 0.0),
+                angle: 90.0,
+                lines: 1,
+                rotate: false,
+            }],
+        });
+        app.break_symmetry_link();
+        assert_eq!(app.selection.len(), 2, "the curve and its mirror image");
+        app.tool = Tool::ShapeBuilder;
+        let part = app.builder_part_at(Point::new(95.0, 10.0)).expect("the room inside");
+        // Each half holds 3/4 of 20 x 15 = 150 mm² less its bulge's
+        // inner side: the two together close to 2 x 210.
+        assert!((area(&part) - 420.0).abs() < 2.0, "{}", area(&part));
+        let same = app.builder_part_at(Point::new(105.0, 10.0)).expect("either side");
+        assert!((area(&same) - area(&part)).abs() < 1e-6);
+        assert!(app.builder_part_at(Point::new(70.0, 10.0)).is_none(), "outside");
+
+        // A triangle of lines with three spokes from a point inside.
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            let mut x = BezPath::new();
+            x.move_to(a);
+            x.line_to(b);
+            x
+        };
+        let o = (200.0, 0.0);
+        let (a, b, c) = ((200.0, 20.0), (180.0, -12.0), (220.0, -12.0));
+        let open = vec![line(o, a), line(o, b), line(o, c), line(b, a), line(c, a), line(b, c)];
+        let left = closed_in(&[], &open, &[], Point::new(195.0, 0.0)).expect("left room");
+        let low = closed_in(&[], &open, &[], Point::new(200.0, -8.0)).expect("low room");
+        assert!((area(&left) - 200.0).abs() < 0.5, "{}", area(&left));
+        assert!((area(&low) - 240.0).abs() < 0.5, "{}", area(&low));
+    }
+
+    /// #6047: two one-segment curves crossing twice, as drawn with the
+    /// 3-point curve tool. The room between them was a part only when
+    /// they were picked in one order (from the Objects panel), not in the
+    /// other (on the canvas).
+    #[test]
+    fn two_open_curves_crossing_twice_make_their_room_picked_either_way() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let mut ids = Vec::new();
+        for pts in [
+            [(20.0, -66.0), (5.0, 5.0), (35.0, -5.0), (69.3, -31.8)],
+            [(6.8, -58.3), (60.0, -75.0), (70.0, -40.0), (58.0, -7.5)],
+        ] {
+            let mut path = BezPath::new();
+            path.move_to(pts[0]);
+            path.curve_to(pts[1], pts[2], pts[3]);
+            let id = app.engine.new_shape_id();
+            let shape = Shape::new(id, ShapeKind::Path { path, closed: false });
+            app.run(Command::AddShape { layer, shape });
+            ids.push(id);
+        }
+        app.tool = Tool::ShapeBuilder;
+        let p = Point::new(38.0, -37.0);
+        let mut areas = Vec::new();
+        for order in [vec![ids[0], ids[1]], vec![ids[1], ids[0]]] {
+            app.select(order);
+            let room = app.builder_part_at(p).expect("the room between the curves");
+            areas.push(area(&room));
+        }
+        assert!(areas[0] > 1000.0, "{areas:?}");
+        assert!((areas[0] - areas[1]).abs() < 1e-6, "{areas:?}");
     }
 
     /// #3814: a grid of 6 straight lines each way (open curves) makes

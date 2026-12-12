@@ -204,20 +204,31 @@ pub type BaselinesOf<'a> = &'a dyn Fn(&Shape, Affine) -> Vec<(Point, Point)>;
 
 /// Collect the snapping geometry of `s` under `parent`.
 pub fn geometry(s: &Shape, parent: Affine, baselines: BaselinesOf, out: &mut Vec<Geo>) {
-    if !s.visible {
+    geometry_but(s, parent, &|_| false, baselines, out);
+}
+
+/// [`geometry`] without the objects inside `s` that `skip` names.
+fn geometry_but(
+    s: &Shape,
+    parent: Affine,
+    skip: &dyn Fn(tracedraw_core::ShapeId) -> bool,
+    baselines: BaselinesOf,
+    out: &mut Vec<Geo>,
+) {
+    if !s.visible || skip(s.id) {
         return;
     }
     let t = parent * s.transform;
     match &s.kind {
         ShapeKind::Group { children } => {
             for c in children {
-                geometry(c, t, baselines, out);
+                geometry_but(c, t, skip, baselines, out);
             }
         }
         ShapeKind::ClipFrame { frame, contents } => {
-            geometry(frame, t, baselines, out);
+            geometry_but(frame, t, skip, baselines, out);
             for c in contents {
-                geometry(c, t, baselines, out);
+                geometry_but(c, t, skip, baselines, out);
             }
         }
         ShapeKind::Text { .. } => {
@@ -620,11 +631,24 @@ fn turning_params(seg: &PathSeg, x_axis: bool) -> Vec<f64> {
 /// texts, open curves, symbols, clip frames): the Pick tool and every
 /// snapping drag can take any object by its middle (#2004).
 pub fn object_geometry(s: &Shape, baselines: BaselinesOf, out: &mut Vec<Geo>) {
+    object_geometry_but(s, &|_| false, baselines, out);
+}
+
+/// [`object_geometry`] without the objects inside `s` that `skip` names:
+/// a group or a symmetry that holds the curve whose node is being
+/// dragged gives its other objects only, not the dragged node itself
+/// (#5681).
+pub fn object_geometry_but(
+    s: &Shape,
+    skip: &dyn Fn(tracedraw_core::ShapeId) -> bool,
+    baselines: BaselinesOf,
+    out: &mut Vec<Geo>,
+) {
     if !s.visible {
         return;
     }
     let start = out.len();
-    geometry(s, Affine::IDENTITY, baselines, out);
+    geometry_but(s, Affine::IDENTITY, skip, baselines, out);
     let composite = matches!(
         s.kind,
         ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. }

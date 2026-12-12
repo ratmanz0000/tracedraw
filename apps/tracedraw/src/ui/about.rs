@@ -93,6 +93,32 @@ fn banner(ui: &mut Ui, icon: Option<&TextureHandle>) {
     painter.galley(badge.min + Vec2::new(8.0, 3.0), alpha, Color32::WHITE);
     ui.interact(badge, ui.id().with("about_alpha"), Sense::hover())
         .rich_tip(tr("dialog.alpha_tip"));
+    if crate::ui::stars_show::REACHED {
+        sky_star(ui, &painter, rect);
+    }
+}
+
+/// A small star in the banner's sky, above the curve and its node: the
+/// stars on GitHub. A click plays the thank-you again, once.
+fn sky_star(ui: &mut Ui, painter: &egui::Painter, rect: Rect) {
+    let c = Pos2::new(
+        rect.left() + rect.width() * 0.885,
+        rect.top() + rect.height() * 0.24,
+    );
+    let hit = Rect::from_center_size(c, Vec2::splat(22.0));
+    let resp = ui
+        .interact(hit, ui.id().with("about_sky_star"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .rich_tip(tr("stars.about_tip"));
+    let gold = Color32::from_rgb(0xE3, 0xB3, 0x41);
+    let r = if resp.hovered() { 8.5 } else { 6.5 };
+    let mut mesh = egui::epaint::Mesh::default();
+    crate::ui::stars_show::star(&mut mesh, c, r * 2.0, 0.0, gold.gamma_multiply(0.14));
+    crate::ui::stars_show::star(&mut mesh, c, r, 0.0, gold);
+    painter.add(mesh);
+    if resp.clicked() {
+        crate::ui::stars_show::replay(ui.ctx());
+    }
 }
 
 /// One row of the facts list: a dim label and its value.

@@ -447,6 +447,21 @@ impl Window {
         self
     }
 
+    /// The place and size the resizable window of `salt` (see
+    /// [`Window::id_salt`]) had last frame, when it has been shown.
+    pub fn salted_rect(ctx: &Context, salt: &'static str) -> Option<Rect> {
+        let id = egui::Id::new(("chrome_dialog_salt", salt));
+        ctx.memory(|m| m.area_rect(id)).filter(|r| r.is_finite())
+    }
+
+    /// Puts the resizable window of `salt` at `rect` next frame, after
+    /// which the user sizes it again as before: a window that fits its
+    /// body once it has been laid out.
+    pub fn set_salted_rect(ctx: &Context, salt: &'static str, rect: Rect) {
+        let id = egui::Id::new(("chrome_dialog_salt", salt));
+        ctx.data_mut(|d| d.insert_temp(id.with("chrome_restore"), rect));
+    }
+
     /// Draw the window with `add` as its body. Returns what `add` returned.
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         if self.resize.is_some() {

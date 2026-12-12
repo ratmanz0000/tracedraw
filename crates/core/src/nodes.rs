@@ -1371,6 +1371,38 @@ pub fn close_subpath(path: &BezPath, index: usize) -> BezPath {
     BezPath::from_vec(els)
 }
 
+/// Close the open subpaths of `path`: all of them, or with `indices`
+/// those that hold one of these elements. A curve combined of several
+/// open curves closes each of them (#5649). A subpath with no segment
+/// stays as it is.
+pub fn close_subpaths(path: &BezPath, indices: Option<&[usize]>) -> BezPath {
+    let els: Vec<PathEl> = normalize(path).elements().to_vec();
+    let mut out = Vec::with_capacity(els.len() + 4);
+    let mut i = 0;
+    while i < els.len() {
+        let mut j = i + 1;
+        while j < els.len() && !matches!(els[j], PathEl::MoveTo(_)) {
+            j += 1;
+        }
+        out.extend_from_slice(&els[i..j]);
+        let open = !matches!(els[j - 1], PathEl::ClosePath);
+        let chosen = indices.is_none_or(|idx| idx.iter().any(|k| (i..j).contains(k)));
+        if open && chosen && j - i > 1 {
+            out.push(PathEl::ClosePath);
+        }
+        i = j;
+    }
+    BezPath::from_vec(out)
+}
+
+/// Whether every subpath of `path` is closed.
+pub fn all_closed(path: &BezPath) -> bool {
+    let els = path.elements();
+    let moves = els.iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let closes = els.iter().filter(|e| matches!(e, PathEl::ClosePath)).count();
+    moves > 0 && moves == closes
+}
+
 /// Break the path at a node: the node becomes the end of one subpath and
 /// the start of another. At the start of a closed subpath (or at its
 /// closing segment, `index` the `ClosePath` a click on the closing line
@@ -4252,5 +4284,40 @@ mod segment_tests {
         twin.line_to((0.0, 0.0));
         twin.close_path();
         assert_eq!(segment_into(&twin, 0), Some(3), "the last segment");
+    }
+
+    /// Close Curve on a curve combined of several open curves closes
+    /// each of them (#5649), or with elements named only the subpaths
+    /// that hold them; closed and empty subpaths stay as they are.
+    #[test]
+    fn every_open_subpath_closes() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((10.0, 0.0));
+        p.line_to((10.0, 10.0));
+        p.move_to((20.0, 0.0));
+        p.line_to((30.0, 0.0));
+        p.line_to((30.0, 10.0));
+        p.close_path();
+        p.move_to((40.0, 0.0));
+        p.line_to((50.0, 0.0));
+        p.line_to((50.0, 10.0));
+        let closes = |p: &BezPath| {
+            p.elements()
+                .iter()
+                .filter(|e| matches!(e, PathEl::ClosePath))
+                .count()
+        };
+        assert!(!all_closed(&p));
+        let all = close_subpaths(&p, None);
+        assert_eq!(closes(&all), 3);
+        assert!(all_closed(&all));
+        // Closing again changes nothing.
+        assert_eq!(close_subpaths(&all, None).elements(), all.elements());
+        // Only the last subpath (its second node is element 8).
+        let last = close_subpaths(&p, Some(&[8]));
+        assert_eq!(closes(&last), 2);
+        assert!(matches!(last.elements().last(), Some(PathEl::ClosePath)));
+        assert!(!all_closed(&last));
     }
 }

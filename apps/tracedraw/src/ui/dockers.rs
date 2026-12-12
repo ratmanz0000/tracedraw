@@ -1315,6 +1315,7 @@ pub(crate) fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
         DockerTab::Effects => Some(|p, r| letters(p, r, "fx", 12.0)),
         DockerTab::Macros => Some(|p, r| glyph_pic(p, r, Glyph::Record)),
         DockerTab::PrintMerge => Some(|p, r| action_pic(p, r, crate::ui::icons::Action::Print)),
+        DockerTab::TraceCut => Some(|p, r| glyph_pic(p, r, Glyph::TraceCut)),
         DockerTab::PixelLayers
         | DockerTab::PixelSelection
         | DockerTab::PixelRetouch
@@ -1322,7 +1323,12 @@ pub(crate) fn tab_icon(tab: DockerTab) -> Option<TabIcon> {
         | DockerTab::PixelEffects
         | DockerTab::PixelImage
         | DockerTab::PixelHistogram
-        | DockerTab::PixelHints => crate::ui::pixel_mode::docker_icon(tab),
+        | DockerTab::PixelHints
+        | DockerTab::PixelNavigator
+        | DockerTab::PixelHistory
+        | DockerTab::PixelChannels
+        | DockerTab::PixelColor
+        | DockerTab::PixelInfo => crate::ui::pixel_mode::docker_icon(tab),
         DockerTab::External => None,
     }
 }
@@ -1670,17 +1676,42 @@ fn docker_page(app: &mut App, ui: &mut Ui, tab: DockerTab) {
         crate::ui::objects_docker::objects_docker(app, ui);
         return;
     }
-    egui::ScrollArea::vertical()
-        .id_salt(("docker_scroll", tab.key()))
-        .show(ui, |ui| {
-            // The page is as wide as the panel: sizes taken from the room
-            // left (previews, fields) fit it, rather than the widest row
-            // widening the page past the panel's edge (#4323).
-            ui.set_max_width(ui.available_width());
-            crate::ui::docker_form::begin_page(ui);
-            docker_page_body(app, ui, tab);
-            crate::ui::docker_form::end_page(ui);
-        });
+    docker_scroll(ui, ("docker_scroll", tab.key()), |ui| {
+        // The page is as wide as the panel: sizes taken from the room
+        // left (previews, fields) fit it, rather than the widest row
+        // widening the page past the panel's edge (#4323).
+        ui.set_max_width(ui.available_width());
+        crate::ui::docker_form::begin_page(ui);
+        docker_page_body(app, ui, tab);
+        crate::ui::docker_form::end_page(ui);
+    });
+}
+
+/// A docker page's scroll area. The bar floats over the page, as
+/// everywhere else, but the page leaves it a strip of its own: the
+/// right-hand ends of the rows (the font list's arrow, the spin buttons)
+/// stay clear of it (#5995).
+fn docker_scroll(ui: &mut Ui, salt: impl egui::AsIdSalt, page: impl FnOnce(&mut Ui)) {
+    let scroll = ui.spacing().scroll;
+    ui.spacing_mut().scroll.floating_allocated_width = docker_bar_room(&scroll);
+    egui::ScrollArea::vertical().id_salt(salt).show(ui, |ui| {
+        // Scroll areas inside the page keep the usual style.
+        ui.spacing_mut().scroll = scroll;
+        page(ui);
+    });
+    ui.spacing_mut().scroll = scroll;
+}
+
+/// The strip a docker page leaves on its right for the scroll bar that
+/// floats there: the bar at its widest.
+fn docker_bar_room(scroll: &egui::style::ScrollStyle) -> f32 {
+    if scroll.floating {
+        scroll
+            .floating_allocated_width
+            .max(scroll.bar_width + scroll.bar_outer_margin)
+    } else {
+        scroll.floating_allocated_width
+    }
 }
 
 /// The page of `tab` inside its scroll area.
@@ -4180,6 +4211,7 @@ pub fn fountain_kind_key(k: FountainKind) -> &'static str {
         FountainKind::Radial => "fill.radial",
         FountainKind::Conical => "fill.conical",
         FountainKind::Square => "fill.square",
+        FountainKind::Diamond => "fill.diamond",
         FountainKind::Shaped => "fill.shaped",
         FountainKind::Points => "fill.points",
     }
@@ -4379,7 +4411,7 @@ fn fountain_editor(ui: &mut Ui, f: &mut Fountain) -> bool {
     }
     if matches!(
         f.kind,
-        FountainKind::Linear | FountainKind::Conical | FountainKind::Square
+        FountainKind::Linear | FountainKind::Conical | FountainKind::Square | FountainKind::Diamond
     ) {
         changed |= ui
             .add(
@@ -5226,6 +5258,93 @@ pub fn set_arrows_drawn(on: bool) {
     ARROWS_DRAWN.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The outline of a head of its own kind (a user-made one, or one of
+/// "More arrowheads") fitted in `rect`, the tip to the right at the end
+/// of a line from the left: the closed pieces, and where the line ends
+/// (#5625). `None` for a preset or an empty head.
+pub(crate) fn drawn_head(
+    head: &Arrowhead,
+    rect: egui::Rect,
+) -> Option<(Vec<Vec<egui::Pos2>>, egui::Pos2)> {
+    use tracedraw_core::geometry::{PathEl, Shape as _};
+    let Arrowhead::Custom { path, .. } = head else {
+        return None;
+    };
+    let b = path.bounding_box();
+    if !(b.width().is_finite() && b.height().is_finite()) || path.elements().is_empty() {
+        return None;
+    }
+    let room_w = f64::from(rect.width()) * 0.55;
+    let room_h = f64::from(rect.height()) - 6.0;
+    let scale = (room_w / b.width().max(0.25)).min(room_h / b.height().max(0.25));
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    // The head's far side 5 px from the right; the line's end (the
+    // head's origin) where that puts it.
+    let ox = f64::from(rect.right()) - 5.0 - b.x1 * scale;
+    let oy = f64::from(rect.center().y) + (b.y0 + b.y1) / 2.0 * scale;
+    let at = |q: tracedraw_core::geometry::Point| {
+        egui::pos2((ox + q.x * scale) as f32, (oy - q.y * scale) as f32)
+    };
+    let mut pieces: Vec<Vec<egui::Pos2>> = Vec::new();
+    tracedraw_core::geometry::flatten(path, 0.02, &mut |el| match el {
+        PathEl::MoveTo(q) => pieces.push(vec![at(q)]),
+        PathEl::LineTo(q) => {
+            if let Some(piece) = pieces.last_mut() {
+                piece.push(at(q));
+            }
+        }
+        _ => {}
+    });
+    pieces.retain(|piece| piece.len() >= 3);
+    if pieces.is_empty() {
+        return None;
+    }
+    let end = egui::pos2((ox as f32).clamp(rect.left() + 8.0, rect.right()), rect.center().y);
+    Some((pieces, end))
+}
+
+/// A row of an arrowhead list with the head drawn on a line, as wide as
+/// the list; its name is the tip (#5625).
+fn drawn_head_row(ui: &mut Ui, selected: bool, head: &Arrowhead, name: &str) -> egui::Response {
+    let size = egui::vec2(ui.available_width().max(72.0), ui.spacing().interact_size.y);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&r, selected);
+        if selected || r.hovered() {
+            ui.painter().rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+        }
+        let ink = visuals.text_color();
+        if let Some((pieces, end)) = drawn_head(head, rect) {
+            ui.painter().line_segment(
+                [egui::pos2(rect.left() + 5.0, rect.center().y), end],
+                egui::Stroke::new(1.5, ink),
+            );
+            for piece in pieces {
+                let mut mesh = egui::Mesh::default();
+                for q in &piece {
+                    mesh.colored_vertex(*q, ink);
+                }
+                for [i, j, k] in crate::ui::icon_paint::triangulate(&piece) {
+                    mesh.add_triangle(i as u32, j as u32, k as u32);
+                }
+                ui.painter().add(egui::Shape::mesh(mesh));
+            }
+        } else {
+            ui.painter().text(
+                rect.left_center() + egui::vec2(5.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                name,
+                egui::TextStyle::Button.resolve(ui.style()),
+                ink,
+            );
+        }
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    r.on_hover_text(name)
+}
+
 pub(crate) fn arrow_combo(
     ui: &mut Ui,
     id: &str,
@@ -5282,13 +5401,22 @@ pub(crate) fn arrow_combo(
                 } else {
                     k.name().to_string()
                 };
-                let r = ui.selectable_label(!mixed && a == k, name);
+                // Drawn, a head of its own shows its real outline, not
+                // its name (#5625).
+                let r = if drawn {
+                    drawn_head_row(ui, !mixed && a == k, k, &name)
+                } else {
+                    ui.selectable_label(!mixed && a == k, name)
+                };
                 if r.hovered() {
                     hovered = Some(k.clone());
                 }
                 if r.clicked() {
                     *a = k.clone();
                     changed = true;
+                    if drawn {
+                        ui.close();
+                    }
                 }
             }
             pointed = Some(hovered);
@@ -6064,6 +6192,7 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
     let n = undo.len();
     let mut goto: Option<usize> = None;
     for (i, l) in undo.iter().enumerate() {
+        let label = crate::i18n::history_label(l);
         let is_last = i + 1 == n;
         let desc = if is_last {
             "docker.undo_row_last_desc"
@@ -6071,8 +6200,8 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
             "docker.undo_row_desc"
         };
         if ui
-            .selectable_label(is_last, l.to_string())
-            .rich_tip_with(|| format!("{l}\n{}", tr(desc)))
+            .selectable_label(is_last, label.as_str())
+            .rich_tip_with(|| format!("{label}\n{}", tr(desc)))
             .clicked()
             && !is_last
         {
@@ -6085,12 +6214,13 @@ fn undo_docker(app: &mut App, ui: &mut Ui) {
         }
     }
     for l in redo.iter().rev() {
+        let label = crate::i18n::history_label(l);
         let _ = ui
             .selectable_label(
                 false,
-                egui::RichText::new(l.to_string()).color(Tokens::text_dim()),
+                egui::RichText::new(label.as_str()).color(Tokens::text_dim()),
             )
-            .rich_tip_with(|| format!("{l}\n{}", tr("docker.redo_row_desc")));
+            .rich_tip_with(|| format!("{label}\n{}", tr("docker.redo_row_desc")));
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -8922,6 +9052,49 @@ pub(crate) mod tests {
         );
         // 100 px of finger: egui's drag-to-scroll has no tap distance.
         assert!(offset() > 50.0, "the contents scrolled up: {}", offset());
+    }
+
+    /// #5995: a page longer than its docker leaves the floating scroll
+    /// bar a strip on its right, so the ends of its rows (the font list's
+    /// arrow) are not under the bar; a page that fits keeps the whole
+    /// width.
+    #[test]
+    fn a_long_docker_page_leaves_the_scroll_bar_its_strip() {
+        let ctx = crate::theme::ui_context();
+        let page_gap = |rows: usize| {
+            let right = std::cell::Cell::new(0.0f32);
+            let outer = std::cell::Cell::new(0.0f32);
+            let style = std::cell::Cell::new(egui::style::ScrollStyle::default());
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(240.0, 160.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    outer.set(ui.max_rect().right());
+                    style.set(ui.spacing().scroll);
+                    docker_scroll(ui, ("docker_scroll_test", rows), |ui| {
+                        for k in 0..rows {
+                            ui.label(format!("row {k}"));
+                        }
+                        right.set(ui.max_rect().right());
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            (outer.get() - right.get(), style.get())
+        };
+        let (gap, scroll) = page_gap(100);
+        assert!(scroll.floating, "the bar floats over the page");
+        assert!(
+            gap >= scroll.bar_width + scroll.bar_outer_margin - 0.5,
+            "the page stops {gap} short of the edge"
+        );
+        let (gap, _) = page_gap(1);
+        assert!(gap < 1.0, "a page that fits keeps its width: {gap}");
     }
 
     /// #2599: the area of one closed object, holes out; none for an open

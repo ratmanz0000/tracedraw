@@ -307,8 +307,8 @@ pub fn page_curl(img: &RgbaImage, p: &P) -> RgbaImage {
         }
         let fold = 1.0 - s;
         if s < 1.0 - 2.0 * fold.min(0.5) && s < 0.5 {
-            // Uncovered: the background.
-            return Rgba([bg[0], bg[1], bg[2], 255]);
+            // Uncovered: the background, where the picture was.
+            return Rgba([bg[0], bg[1], bg[2], q[3]]);
         }
         // On the curl: shaded by its roundness.
         let t = ((1.0 - s) * 2.0).min(1.0);
@@ -323,11 +323,15 @@ pub fn page_curl(img: &RgbaImage, p: &P) -> RgbaImage {
         } else {
             curl.map(|v| v as f32)
         };
+        // The curl is the picture's own paper: where its pixels are
+        // clear (round a turned or cut out picture, or a layer smaller
+        // than the image) nothing curls, as on the rest of it (#5980).
+        // It was opaque over the whole corner of the box.
         Rgba([
             clamp8(base[0] * (shade + grain)),
             clamp8(base[1] * (shade + grain)),
             clamp8(base[2] * (shade + grain)),
-            255,
+            q[3],
         ])
     })
 }
@@ -691,6 +695,27 @@ mod tests {
         assert!(lit > 40, "highlight {lit}");
         // The middle of the plate keeps its colour.
         assert!((out.get_pixel(40, 40)[1] as i32 - 130).abs() <= 3);
+    }
+
+    /// Page curl curls the picture's own pixels (#5980): on a picture
+    /// turned inside its box, the corner's clear pixels stay clear, while
+    /// the picture's pixels in the corner curl, opaque.
+    #[test]
+    fn page_curl_leaves_clear_pixels_clear() {
+        // Clear right of the slanted line x + y / 4 = 70.
+        let img = RgbaImage::from_fn(80, 80, |x, y| {
+            let inside = (x as f32) + (y as f32) / 4.0 < 70.0;
+            Rgba([200, 120, 40, if inside { 255 } else { 0 }])
+        });
+        let out = run("page_curl", &img);
+        // The default curl is at the bottom right corner.
+        assert_eq!(out.get_pixel(79, 79)[3], 0, "a clear corner stays clear");
+        assert_eq!(out.get_pixel(76, 60)[3], 0);
+        let curled = out.get_pixel(48, 76);
+        assert_eq!(curled[3], 255);
+        assert_ne!(*curled, *img.get_pixel(48, 76), "the picture curls there");
+        // Away from the corner nothing changes.
+        assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
     }
 }
 

@@ -189,7 +189,15 @@ fn exact(key: &str) -> Option<Src> {
         "docker.mockup_zoom_fit" => Src::Pic(Pic::ZoomAll),
         "docker.mockup_enlarge" => Src::Pic(Pic::ZoomPage),
         "guides.unlock" => Src::Pic(Pic::Lock(false)),
-        "pixel.cancel" => Src::B(B::Cross),
+        "pixel.cancel" | "docker.rows_columns_cancel" => Src::B(B::Cross),
+        "docker.rows_columns_ok" => Src::B(B::Check),
+        "pixel.xf.cancel" | "pixel.batch.clear" => Src::B(B::Cross),
+        "pixel.batch.add" => Src::B(B::Plus),
+        "pixel.batch.choose" => Src::B(B::Folder),
+        "pixel.batch.run" => Src::B(B::Play),
+        "pixel.actions.record" => Src::B(B::Target),
+        "pixel.actions.delete" => Src::B(B::Minus),
+        "pixel.fill.new" => Src::B(B::Layer),
         "harmony.analogous" => Src::B(B::Harmony(1)),
         "harmony.complementary" => Src::B(B::Harmony(2)),
         "harmony.split_complementary" => Src::B(B::Harmony(3)),
@@ -198,9 +206,16 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
         "palgen.generate" => Src::B(B::Dice),
         "path_pattern.unlink" => Src::B(B::Plug),
-        "palgen.to_document" | "palgen.as_styles" => Src::B(B::Palette),
+        "palgen.to_document" | "palgen.as_styles" | "palgen.insert_swatches" => Src::B(B::Palette),
         "palgen.add_palette" => Src::B(B::PaletteAdd),
+        "palgen.base_from_selection" => Src::Tool(Tool::ColorEyedropper),
+        "palgen.apply_fill" => Src::B(B::Check),
+        "palgen.apply_outline" => Src::B(B::Border),
+        "palgen.set_base" => Src::B(B::Target),
+        "palgen.back" => Src::B(B::FindPrev),
+        "palgen.forward" => Src::B(B::FindNext),
         "palgen.lock" => Src::Pic(Pic::Lock(true)),
+        "palgen.unlock" => Src::Pic(Pic::Lock(false)),
         "pixel.sel.shadows" => Src::B(B::Tone(0)),
         "pixel.sel.midtones" => Src::B(B::Tone(1)),
         "pixel.sel.highlights" => Src::B(B::Tone(2)),
@@ -244,6 +259,14 @@ fn exact(key: &str) -> Option<Src> {
         "recolor.pick_none" => Src::B(B::SelectNone),
         "recolor.pick_similar" => Src::Tool(Tool::ColorEyedropper),
         "recolor.replace_picked" => Src::B(B::Swap),
+        "recolor.apply_harmony" => Src::B(B::Harmony(2)),
+        "recolor.reduce" => Src::B(B::Minus),
+        "recolor.by_use" => Src::Glyph(Glyph::ReverseOrder),
+        "recolor.replace_family" => Src::B(B::Swap),
+        "recolor.map_palette" => Src::B(B::Palette),
+        "recolor.shuffle" => Src::B(B::Shuffle),
+        "recolor.invert" => Src::B(B::Invert),
+        "recolor.keep_neutrals" => Src::B(B::Pin),
         "shelf.new_folder" => Src::B(B::FolderPlus),
         "shelf.rename_folder" => Src::B(B::Rename),
         "shelf.delete_folder" => Src::Action(Action::Delete),
@@ -346,6 +369,8 @@ fn exact(key: &str) -> Option<Src> {
         "toolbar.clockwise" => Src::B(B::Clockwise),
         "toolbar.counterclockwise" => Src::B(B::CounterClockwise),
         "toolbar.line_arc" => Src::Pic(Pic::Arc),
+        "toolbar.freehand_click_ends" => Src::Pic(Pic::ToLine),
+        "toolbar.clip_contents_outline" => Src::B(B::Border),
         "toolbar.line_arc_flip" => Src::B(B::FlipArc),
         "toolbar.parallel" | "toolbar.parallel_lines" | "toolbar.parallel_both" => Src::B(B::Parallel),
         "toolbar.radial" | "toolbar.graph_radial" => Src::B(B::Radial),
@@ -419,7 +444,8 @@ fn exact(key: &str) -> Option<Src> {
         "docker.delete_layer"
         | "docker.collapse_layers"
         | "docker.expand_layers"
-        | "docker.layers_start_collapsed" => Src::B(B::Layer),
+        | "docker.layers_start_collapsed"
+        | "docker.layers_only" => Src::B(B::Layer),
         "docker.layer_to_master" | "docker.master_to_page" | "docker.move_to_page" => Src::B(B::MoveTo),
         "docker.go_to_page" => Src::Glyph(Glyph::PageGoto),
         "docker.show_on" | "command_search.hide_field" => Src::B(B::Eye),
@@ -448,7 +474,9 @@ fn exact(key: &str) -> Option<Src> {
         "guides.move_to" => Src::B(B::MoveTo),
         "guides.modify" => Src::B(B::Pencil),
         "guides.duplicate" => Src::Glyph(Glyph::Duplicate),
-        "guides.clear" | "docker.data_clear_all" => Src::B(B::Clear),
+        "guides.clear" | "docker.data_clear_all" | "tracecut.weed_click_clear" => {
+            Src::B(B::Clear)
+        }
         "docker.data_format" => Src::B(B::Field),
         "fill_gallery.add" => Src::B(B::Plus),
         "qr.logo_pick" => Src::B(B::Picture),
@@ -530,7 +558,12 @@ fn exact(key: &str) -> Option<Src> {
         "pixel.light.add" | "pixel.light.remove" | "pixel.light.clear" | "pixel.light.fill" => {
             Src::B(B::Light)
         }
-        "pixel.opt.tip" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.tip" | "pixel.opt.brushes" => Src::Tool(Tool::BrushStrokes),
+        "pixel.opt.pen" => Src::Tool(Tool::OutlinePen),
+        "pixel.opt.symmetry" => Src::Pic(Pic::MirrorH),
+        "pixel.preset.delete" => Src::Action(Action::Delete),
+        "pixel.preset.save" => Src::Action(Action::Save),
+        "pixel.sym.recenter" => Src::B(B::Target),
         "pixel.opt.surface" => Src::Fill(4),
         "pixel.warp.start" => Src::B(B::Play),
         "dialog.lab_auto_adjust" | "dialog.auto_balance_tone" => Src::B(B::Wand),
@@ -625,6 +658,8 @@ fn exact(key: &str) -> Option<Src> {
         "coords.create" => Src::B(B::Plus),
         "coords.auto_close" => Src::Pic(Pic::CloseCurve),
         "edit_fill.reverse" => Src::B(B::Swap),
+        "edit_fill.distribute" => Src::Glyph(Glyph::DistSpaceH),
+        "edit_fill.duplicate" => Src::Glyph(Glyph::Duplicate),
         "edit_fill.reset_nodes" => Src::B(B::Reset),
         "effects.preset_apply" => Src::B(B::Check),
         "shapegen.warp_clear" => Src::B(B::Pin),
@@ -786,7 +821,7 @@ pub fn draw(painter: &Painter, r: Rect, key: &str, color: Color32) -> bool {
 
 /// The side of a button's picture: the text's height, so a button
 /// with a picture is no taller than one without.
-fn icon_side(ui: &Ui) -> f32 {
+pub fn icon_side(ui: &Ui) -> f32 {
     ui.text_style_height(&egui::TextStyle::Button).clamp(12.0, 16.0)
 }
 

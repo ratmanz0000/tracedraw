@@ -822,6 +822,13 @@ pub fn remember_window(ctx: &egui::Context, settings: &mut Settings) {
 #[path = "../../../vendor/eframe/src/native/window_start.rs"]
 mod eframe_window_start;
 
+/// The patched eframe's check for a program run from a macOS app bundle,
+/// which leaves the Dock the bundle's icon, with its tests, run here: the
+/// copy in vendor/ is outside the workspace (vendor/README.md, #5985).
+#[cfg(test)]
+#[path = "../../../vendor/eframe/src/native/app_bundle.rs"]
+mod eframe_app_bundle;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -161,16 +161,27 @@ impl App {
             }
             return;
         }
-        match self.dropped_kind(path, on) {
+        let kind = self.dropped_kind(path, on);
+        // A file dropped with one that is still asking how to read it
+        // waits for the answer, in its turn (#5883: two PDFs dropped
+        // together each asked, the second question took the first's
+        // place, and only one came in).
+        if kind == Dropped::Import && (self.import_busy() || !self.drop_queue.is_empty()) {
+            self.drop_queue.push_back((path.to_path_buf(), on, at));
+            return;
+        }
+        match kind {
             Dropped::Import => {
                 if let Some(at) = at {
                     let before = self.selection.clone();
                     self.import_at_placement(path, Placement::Center(at));
-                    if self.settings.formats.drop_files_grouped
-                        && self.selection != before
-                        && !self.selection.is_empty()
-                    {
-                        self.group_and_line_up_drop(at);
+                    if self.settings.formats.drop_files_grouped {
+                        if let Some(w) = self.import_place_waiting.as_mut() {
+                            // Grouped once the question is answered.
+                            w.group_at = Some(at);
+                        } else if self.selection != before && !self.selection.is_empty() {
+                            self.group_and_line_up_drop(at);
+                        }
                     }
                 } else {
                     self.import_path_placed(path, Some(self.view_center()));
@@ -193,11 +204,28 @@ impl App {
         }
     }
 
+    /// An import is asking a question (or waits for its place after one):
+    /// another file dropped now waits its turn.
+    fn import_busy(&self) -> bool {
+        self.import_question_path().is_some() || self.import_place_waiting.is_some()
+    }
+
+    /// Each frame: the next file dropped while an import was asking comes
+    /// in once nothing asks any more (#5883).
+    pub fn advance_drop_queue(&mut self) {
+        while !self.import_busy() && matches!(self.dialog, crate::ui::dialogs::Dialog::None) {
+            let Some((path, on, at)) = self.drop_queue.pop_front() else {
+                return;
+            };
+            self.drop_file(&path, on, at);
+        }
+    }
+
     /// A file just dropped at `at` and imported, when Options asks
     /// (#5261): its objects become one group, and a file dropped with
     /// others goes right of the one before, level with the pointer. Part
     /// of the import's own undo step.
-    fn group_and_line_up_drop(&mut self, at: Point) {
+    pub(crate) fn group_and_line_up_drop(&mut self, at: Point) {
         if self.selection.len() > 1 {
             let shapes = self.selection.clone();
             if self.engine.amend(&tracedraw_core::Command::Group { shapes: shapes.clone() }).is_ok() {
@@ -763,6 +791,61 @@ mod tests {
         // One undo takes the second file away whole.
         app.undo();
         assert_eq!(shape_count(&app), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PDFs dropped together each ask how to read their text: the second
+    /// waits for the first answer and asks in its turn, and with Options
+    /// grouping dropped files both come in as groups side by side (#5883:
+    /// the second question took the first's place, only one file came in,
+    /// and it was not grouped).
+    #[test]
+    fn pdfs_dropped_together_each_ask_in_turn_and_come_in_grouped() {
+        use crate::ui::dialogs::Dialog;
+        let dir = dir("grouped-pdf");
+        let pdf = |name: &str, w: f64| {
+            let svg = dir.join(format!("{name}.svg"));
+            std::fs::write(
+                &svg,
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm" viewBox="0 0 200 200"><rect x="10" y="10" width="{w}" height="10" fill="red"/><rect x="10" y="30" width="10" height="10" fill="blue"/></svg>"#
+                ),
+            )
+            .expect("svg");
+            let mut source = App::headless();
+            source.import_path(&svg);
+            let path = dir.join(format!("{name}.pdf"));
+            std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(source.doc())).expect("pdf");
+            path
+        };
+        let (a, b) = (pdf("one", 30.0), pdf("two", 50.0));
+        let at = tracedraw_core::geometry::Point::new(60.0, 80.0);
+        let mut app = App::headless();
+        app.settings.formats.drop_files_grouped = true;
+        app.settings.formats.pdf_ask_text = true;
+        app.drop_file(&a, DropOn::Drawing, Some(at));
+        app.drop_file(&b, DropOn::Drawing, Some(at));
+        let answer = |app: &mut App, path: &Path| {
+            let Dialog::PdfText(st) = &app.dialog else {
+                panic!("asks: {:?}", app.dialog);
+            };
+            assert_eq!(st.path, path);
+            app.pdf_text_chosen = true;
+            app.dialog = Dialog::None;
+            app.import_pdf(path);
+            app.finish_waiting_import_placement();
+            app.advance_drop_queue();
+        };
+        answer(&mut app, &a);
+        answer(&mut app, &b);
+        assert!(app.drop_queue.is_empty());
+        let shapes: Vec<tracedraw_core::Shape> =
+            app.doc().all_layers().flat_map(|l| l.shapes.clone()).collect();
+        assert_eq!(shapes.len(), 2, "one group per file");
+        assert!(shapes.iter().all(|s| matches!(s.kind, tracedraw_core::ShapeKind::Group { .. })));
+        let (ba, bb) = (shapes[0].bounds(), shapes[1].bounds());
+        assert!(close(ba.center(), at), "{ba:?}");
+        assert!((bb.x0 - (ba.x1 + DROP_ROW_GAP)).abs() < 0.01, "{ba:?} {bb:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

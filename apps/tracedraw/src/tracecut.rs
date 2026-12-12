@@ -299,6 +299,23 @@ pub struct ToolSettings {
     pub boxes: BoxSpec,
     pub tray: TraySpec,
     pub grid: crate::tracecut_make::GridSpec,
+    /// Weeding: what a click in the preview puts in (#5722).
+    pub weed_click: WeedClick,
+    /// Weeding: the lines put in by clicks in the preview, each the page
+    /// point clicked and whether it runs up and down (#5722).
+    pub weed_clicks: Vec<(Point, bool)>,
+}
+
+/// What a click in the Weeding preview puts in (#5722).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeedClick {
+    /// Nothing: the preview only zooms and pans.
+    #[default]
+    Off,
+    /// A line across through the click.
+    Across,
+    /// A line up and down through the click.
+    UpDown,
 }
 
 /// Perimeter and Area has nothing to set; its presets are empty.
@@ -623,6 +640,9 @@ pub struct TraceCutState {
     /// and the drawing revision, settings and targets they were found on.
     pub laser_keys: Vec<(String, [u8; 3])>,
     pub laser_keys_of: Option<(u64, tracedraw_tracecut::laser::GroupBy, Vec<ShapeId>)>,
+    /// Opened from the TraceCut panel on one tool: no tool list, the
+    /// settings beside the preview (#5823).
+    pub focused: bool,
 }
 
 /// A zoomed or panned preview: interface points per millimetre and the
@@ -723,6 +743,16 @@ impl App {
         self.dialog = crate::ui::dialogs::Dialog::TraceCut(Box::new(st));
     }
 
+    /// The TraceCut window on `tool` alone, from the TraceCut panel: no
+    /// tool list, the settings beside the preview (#5823).
+    pub fn open_tracecut_tool(&mut self, tool: ToolId) {
+        self.settings.tracecut.tool = tool;
+        self.open_tracecut();
+        if let crate::ui::dialogs::Dialog::TraceCut(st) = &mut self.dialog {
+            st.focused = true;
+        }
+    }
+
     /// The objects the tools work on: the selection, in stacking order
     /// (bottom first); objects picked inside groups come after, in the
     /// order picked.
@@ -792,7 +822,9 @@ impl App {
                     summary,
                 }
             }
-            ToolId::Weeding => Outcome::Changes(Box::new(self.tracecut_weeding(&settings.weeding))),
+            ToolId::Weeding => Outcome::Changes(Box::new(
+                self.tracecut_weeding_with(&settings.weeding, &settings.weed_clicks),
+            )),
             ToolId::Bridges => Outcome::Changes(Box::new(self.tracecut_bridges(&settings.bridges))),
             ToolId::CutOrder => {
                 Outcome::Changes(Box::new(self.tracecut_cut_order(&settings.order)))

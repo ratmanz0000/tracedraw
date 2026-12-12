@@ -997,6 +997,9 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.object.group_group" => Pic::Group,
         "menu.object.group_ungroup" => Pic::Ungroup,
         "menu.object.group_ungroup_all" => Pic::UngroupAll,
+        "menu.object.add_to_group" => Pic::Group,
+        "menu.object.extract_from_group" => Pic::Ungroup,
+        "menu.text.highlight" | "menu.text.remove_highlight" => Pic::ChangeCase,
         "menu.object.combine" => Pic::Combine,
         "menu.object.break_apart"
         | "menu.object.break_apart_keep_holes"
@@ -1012,6 +1015,7 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.object.front_minus_back" => Pic::FrontMinusBack,
         "menu.object.back_minus_front" => Pic::BackMinusFront,
         "menu.object.boundary" => Pic::Boundary,
+        "menu.object.white_underbase" => Pic::Boundary,
         "menu.object.to_front_of_page" => Pic::ToFront,
         "menu.object.to_front_of_layer" => Pic::ToFront,
         "menu.object.to_back_of_page" => Pic::ToBack,
@@ -1056,7 +1060,9 @@ fn menu_pic(key: &str) -> Option<crate::ui::propbar::Pic> {
         "menu.text.encode" => Pic::Encode,
         "menu.bitmaps.convert_to_bitmap" => Pic::ConvertToBitmap,
         "menu.bitmaps.straighten_image" => Pic::StraightenImage,
-        "menu.bitmaps.edit_bitmap" | "menu.bitmaps.edit_bitmap_with" => Pic::EditBitmap,
+        "menu.bitmaps.edit_bitmap" | "menu.bitmaps.edit_bitmap_with" | "menu.tools.image_editor" => {
+            Pic::EditBitmap
+        }
         "menu.bitmaps.crop_bitmap" => Pic::CropBitmap,
         "menu.bitmaps.crop_to_frame" => Pic::CropBitmap,
         "menu.bitmaps.resample" => Pic::Resample,
@@ -3783,6 +3789,15 @@ fn file_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.file.open", "Ctrl+O", true) {
         app.open_dialog();
     }
+    // A picture of its own, in the image editor.
+    sub(ui, "menu.file.image_editor", |ui| {
+        if item(ui, "menu.file.new_bitmap", "", true) {
+            crate::ui::pixel_lotc::open_new_bitmap(app);
+        }
+        if item(ui, "menu.file.open_image_editor", "", true) {
+            app.open_image_in_editor_dialog();
+        }
+    });
     let recent = app.settings.recent_files.clone();
     sub(ui, "menu.file.open_recent", |ui| {
         if recent.is_empty() {
@@ -3889,7 +3904,8 @@ fn file_menu(app: &mut App, ui: &mut Ui) {
         }
         sub(ui, "menu.file.export_for", |ui| {
             if item(ui, "menu.file.export_for_web", "", doc) {
-                app.dialog = Dialog::Export(crate::ui::dialogs::ExportState::web());
+                let st = crate::ui::dialogs::ExportState::web_for(app.units, app.document_dpi());
+                app.dialog = Dialog::Export(st);
             }
             if item(ui, "menu.file.export_for_office", "", doc) {
                 app.dialog = Dialog::Export(crate::ui::dialogs::ExportState::office());
@@ -4796,6 +4812,15 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.clip_frame_extract", "", is_clip) {
             app.extract_clip_contents();
         }
+        // Only the selected objects of the contents (#5617).
+        if item(
+            ui,
+            "menu.object.clip_frame_extract_selected",
+            "",
+            app.can_extract_selected_from_clip(),
+        ) {
+            app.extract_selected_from_clip();
+        }
         // The contents of another clip frame copied into the selected
         // objects (D#4221).
         if item(ui, "menu.object.clip_frame_copy_from", "", has) {
@@ -5233,6 +5258,13 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         if item(ui, "menu.object.group_ungroup_all", "", has) {
             app.ungroup_all();
         }
+        // Objects into a group, or out of one, without ungrouping (#5718).
+        if item(ui, "menu.object.add_to_group", "", app.can_add_to_group()) {
+            app.add_to_group();
+        }
+        if item(ui, "menu.object.extract_from_group", "", app.can_extract_from_group()) {
+            app.extract_from_group();
+        }
         // How the selected groups put their members together.
         let looks: Vec<_> = app
             .selected_shapes()
@@ -5294,6 +5326,11 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
             if item(ui, key, "", on) {
                 app.shaping(op);
             }
+        }
+        // A white ink object under the selection, for dark garments
+        // and film (#5584).
+        if item(ui, "menu.object.white_underbase", "", has) && app.white_underbase(crate::underbase::CHOKE_MM) {
+            app.status = crate::i18n::tr("menu.object.white_underbase_done");
         }
         sep(ui);
         // Pieces of overlapping objects, and the live combine.
@@ -5666,6 +5703,18 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
             app.edit_bitmap_inside(id);
         }
     }
+    // A crop in perspective (#5439): the picture opens in place with the
+    // Crop tool, its corners free to go anywhere.
+    if item(
+        ui,
+        "menu.bitmaps.perspective_crop",
+        "",
+        app.selected_bitmap().is_some() && app.pixel_edit.is_none(),
+    ) {
+        if let Some(id) = app.selected_bitmap() {
+            app.perspective_crop(id);
+        }
+    }
     // Another picture in its place (#2598).
     if item(
         ui,
@@ -5959,6 +6008,14 @@ fn text_menu(app: &mut App, ui: &mut Ui) {
     if item(ui, "menu.text.font_sampler", "", true) {
         app.show_dockers = true;
         app.docker_tab = DockerTab::FontSampler;
+    }
+    // A colour behind the characters, and off again (#5619).
+    let lit = app.can_highlight();
+    if item(ui, "menu.text.highlight", "", lit) {
+        app.highlight_text();
+    }
+    if item(ui, "menu.text.remove_highlight", "", lit) {
+        app.remove_highlight();
     }
     sep(ui);
     // Vertical text, offered with a CJK interface language or for text
@@ -6494,6 +6551,13 @@ fn tools_menu(app: &mut App, ui: &mut Ui) {
     if crate::ui::tracecut::shown(app) && item(ui, "menu.tools.tracecut", "", true) {
         app.open_tracecut();
     }
+    // The image editor on the selected picture (as a double click on it).
+    let picture = app.selected_bitmap();
+    if item(ui, "menu.tools.image_editor", "", picture.is_some()) {
+        if let Some(id) = picture {
+            app.edit_bitmap_inside(id);
+        }
+    }
     if item(ui, "menu.tools.border_and_grommet", "", true) {
         app.dialog = Dialog::BorderGrommet(Default::default());
     }
@@ -6714,6 +6778,14 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
     });
     sep(ui);
     sub(ui, "menu.window.dockers", |ui| panels_menu(app, ui));
+    // The Objects panel folded to the selection's layers, or to its
+    // layers alone, with keys of one's own (#5800).
+    if item(ui, "menu.window.collapse_layer", "", !app.selection.is_empty()) {
+        app.collapse_selection_layers();
+    }
+    if check(ui, "menu.window.layers_only", "", app.settings.objects_layers_only) {
+        app.settings.objects_layers_only = !app.settings.objects_layers_only;
+    }
     if check(ui, "menu.effects.picker", "", app.effect_picker.open) {
         app.effect_picker.open = !app.effect_picker.open;
     }

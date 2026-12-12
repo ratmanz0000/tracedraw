@@ -122,11 +122,42 @@ mod tests {
             ));
             std::fs::create_dir(&dir).expect("fixture directory");
             let program = dir.join("lpstat");
-            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("fixture script");
+            // The second line lets `wait_until_runnable` run the script
+            // without doing its work.
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\n[ -n \"$TRACEDRAW_FIXTURE_PROBE\" ] && exit 0\n{script}\n"),
+            )
+            .expect("fixture script");
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
                 .expect("fixture permissions");
+            wait_until_runnable(&program);
             Self { dir, program }
         }
+    }
+
+    /// Wait until `program` can be run. A thread of another test that
+    /// forks while the script is being written keeps the file open for
+    /// writing until its child runs its own program, and running a file
+    /// that is open for writing fails with "Text file busy" (ETXTBSY).
+    /// That made the tests that run the script fail now and then.
+    fn wait_until_runnable(program: &std::path::Path) {
+        const ETXTBSY: i32 = 26;
+        for _ in 0..500 {
+            let probe = Command::new(program)
+                .env("TRACEDRAW_FIXTURE_PROBE", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match probe {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return,
+            }
+        }
+        panic!("the fixture script stayed busy for 5 seconds");
     }
 
     impl Drop for Fixture {

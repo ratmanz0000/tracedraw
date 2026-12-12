@@ -20,15 +20,18 @@ pub enum FountainKind {
     /// [`Fountain::points`]): each spot takes the colours of the points
     /// near it, the nearest the most.
     Points,
+    /// A diamond round the centre: `t = |u| + |v|` (#5584).
+    Diamond,
 }
 
 impl FountainKind {
     /// Every kind, in the order the fill editor lists them.
-    pub const ALL: [FountainKind; 6] = [
+    pub const ALL: [FountainKind; 7] = [
         FountainKind::Linear,
         FountainKind::Radial,
         FountainKind::Conical,
         FountainKind::Square,
+        FountainKind::Diamond,
         FountainKind::Shaped,
         FountainKind::Points,
     ];
@@ -232,7 +235,8 @@ pub struct Fountain {
 /// (the end and the skew handle on the ellipse's two half axes). Conical:
 /// the angle of `(u, v)` from the end, mirrored as the conical fill is.
 /// Square: `t = max(|u|, |v|)` (the end and the skew handle on the
-/// parallelogram's half axes).
+/// parallelogram's half axes). Diamond: `t = |u| + |v|`, the same
+/// handles at its corners.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FountainHandles {
     pub start: Point,
@@ -524,6 +528,7 @@ impl Fountain {
                 }
             }
             FountainKind::Square => u.abs().max(v.abs()),
+            FountainKind::Diamond => u.abs() + v.abs(),
             FountainKind::Shaped | FountainKind::Points => return None,
         })
     }
@@ -571,7 +576,7 @@ impl Fountain {
                     skew: Point::new(o.x - sa, o.y + ca),
                 }
             }
-            FountainKind::Square => {
+            FountainKind::Square | FountainKind::Diamond => {
                 let o = self.offset;
                 FountainHandles {
                     start: o,
@@ -937,6 +942,7 @@ impl Fountain {
     pub fn to_plain(&self, max_stops: usize) -> Fountain {
         if self.runs_once()
             && self.kind != FountainKind::Shaped
+            && self.kind != FountainKind::Diamond
             && !self.has_midpoints()
             && !self.has_blend_options()
         {
@@ -965,7 +971,7 @@ impl Fountain {
         }
         Fountain {
             kind: match self.kind {
-                FountainKind::Shaped => FountainKind::Square,
+                FountainKind::Shaped | FountainKind::Diamond => FountainKind::Square,
                 FountainKind::Points => FountainKind::Radial,
                 k => k,
             },
@@ -4767,7 +4773,9 @@ fn subpaths(path: &crate::geometry::BezPath) -> Vec<crate::geometry::BezPath> {
     use crate::geometry::{BezPath, PathEl};
     let mut out: Vec<BezPath> = Vec::new();
     for el in path.elements() {
-        if matches!(el, PathEl::MoveTo(_)) || out.is_empty() {
+        // What comes before the first MoveTo (a damaged file) has no
+        // start to be drawn from.
+        if matches!(el, PathEl::MoveTo(_)) {
             out.push(BezPath::new());
         }
         if let Some(last) = out.last_mut() {
@@ -4861,6 +4869,12 @@ pub fn arrowhead_paths(
 ) -> Vec<crate::geometry::BezPath> {
     use crate::geometry::{BezPath, PathEl, Shape as _, Vec2};
     let (size, w) = head_size_for_width(stroke.width);
+    // A damaged file can hold a point as far as a number goes: a curve to
+    // it has more pieces than memory holds, and such a line has no end to
+    // put a head on.
+    if !crate::geometry::within_reach(path) {
+        return Vec::new();
+    }
     let mut pts: Vec<Point> = Vec::new();
     let mut closed = false;
     kurbo::flatten(path.elements().iter().copied(), 0.05, &mut |el| match el {
@@ -5556,6 +5570,43 @@ mod arrowhead_tests {
         assert_eq!(arrowhead_paths(&line(), &stroke).len(), 2);
     }
 
+    /// A curve to a point as far as a number goes (a damaged file) gets no
+    /// head: working out its pieces ran out of memory and ended the program.
+    #[test]
+    fn a_line_to_a_far_off_point_gets_no_head() {
+        let stroke = Stroke {
+            end_arrow: Arrowhead::Diamond,
+            ..Stroke::new(Color::BLACK, 1.0)
+        };
+        for far in [-1e300, 1e300, f64::NAN, f64::INFINITY] {
+            let mut p = crate::geometry::BezPath::new();
+            p.move_to((0.0, 0.0));
+            p.curve_to((10.0, 0.0), (20.0, 5.0), (30.0, far));
+            assert!(arrowhead_paths(&p, &stroke).is_empty(), "{far}");
+        }
+    }
+
+    /// A path whose first piece is not a MoveTo (a damaged file) is read
+    /// from its first MoveTo on.
+    #[test]
+    fn pieces_before_the_first_move_are_left_out() {
+        use crate::geometry::{BezPath, PathEl};
+        // As a file gives it: the path's own makers refuse such a start.
+        let p: BezPath = serde_json::from_str(
+            r#"[{"LineTo":{"x":5.0,"y":5.0}},{"MoveTo":{"x":0.0,"y":0.0}},{"LineTo":{"x":50.0,"y":0.0}}]"#,
+        )
+        .expect("a path");
+        assert!(matches!(p.elements()[0], PathEl::LineTo(_)));
+        let subs = subpaths(&p);
+        assert_eq!(subs.len(), 1);
+        assert!(matches!(subs[0].elements()[0], PathEl::MoveTo(_)));
+        let stroke = Stroke {
+            end_arrow: Arrowhead::Diamond,
+            ..Stroke::new(Color::BLACK, 1.0)
+        };
+        assert_eq!(arrowhead_paths(&p, &stroke).len(), 1);
+    }
+
     /// Placements and Share attributes round trip through JSON; untouched
     /// ones are not written, so files stay as they were, and files
     /// without them load with the defaults.
@@ -5591,5 +5642,22 @@ mod arrowhead_tests {
         assert!(old.start_head.is_default() && old.end_head.is_default());
         assert!(!old.share_arrowheads);
         assert_eq!(ArrowheadPlacement::default().scale(), 1.0);
+    }
+
+    /// #5584: a diamond fill is 0 at its centre and 1 on the diamond
+    /// through its handles, and is written as a square one where a format
+    /// knows only the four plain kinds.
+    #[test]
+    fn a_diamond_fill_runs_out_in_diamonds() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let f = Fountain::two(FountainKind::Diamond, Color::BLACK, Color::WHITE, 0.0);
+        let mut f = f;
+        f.handles = Some(f.default_handles(b));
+        let at = |x: f64, y: f64| f.param_at(b, Point::new(x, y)).unwrap();
+        assert!(at(50.0, 50.0).abs() < 1e-9);
+        assert!((at(100.0, 50.0) - 1.0).abs() < 1e-9);
+        assert!((at(75.0, 75.0) - 1.0).abs() < 1e-9, "the diamond's side");
+        assert!(at(75.0, 50.0) < at(75.0, 75.0));
+        assert_eq!(f.to_plain(64).kind, FountainKind::Square);
     }
 }
