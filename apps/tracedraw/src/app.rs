@@ -1728,7 +1728,7 @@ pub struct App {
     /// Where the page's paragraph text frames and empty clip frames
     /// are, for the frames and marks drawn over the canvas, kept while
     /// the drawing and page stay the same.
-    pub(crate) canvas_markers: std::cell::RefCell<crate::canvas::CanvasMarkers>,
+    pub(crate) canvas_markers: Box<std::cell::RefCell<crate::canvas::CanvasMarkers>>,
     /// Mesh guides flattened at the current zoom, reused while panning
     /// and between frames; only changed edges need new subdivision.
     pub mesh_grid_cache: std::cell::RefCell<crate::canvas::MeshGridCache>,
@@ -2108,7 +2108,7 @@ pub struct App {
     /// Small transparent overlay texture of the text shape currently being
     /// typed into, so the page beneath stays cached without re-rendering
     /// on each keystroke (#3904).
-    pub text_edit_overlay: std::cell::RefCell<crate::text_editing::TextEditOverlay>,
+    pub text_edit_overlay: Box<std::cell::RefCell<crate::text_editing::TextEditOverlay>>,
     /// What the backdrop covers (see [`Self::backdrop_area`]), with the
     /// revision, page and page box it was worked out for.
     backdrop_area: std::cell::Cell<Option<(u64, PageId, Rect, Rect)>>,
