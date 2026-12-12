@@ -63,7 +63,7 @@ pub struct FontSystem {
     /// The texts laid out last, by [`FontSystem::cache_key`], newest
     /// last: the caret, the marks of non-printing characters and the
     /// outline of a text being typed share one layout (#4172).
-    laid: Mutex<std::collections::VecDeque<(TextKey, Arc<TextLayout>)>>,
+    laid: Mutex<std::collections::VecDeque<(TextKey, LayoutSlot)>>,
     /// Texts shaped lately, by [`FontSystem::shaping_key`].
     shaped: Mutex<ShapedCache>,
     /// Glyph outlines as the font gives them, in font units (#4946).
@@ -150,6 +150,7 @@ type Measure = (Option<Rect>, bool);
 /// depends on (see [`FontSystem::cache_key`]), two 64-bit hashes side by
 /// side.
 type TextKey = u128;
+type LayoutSlot = Arc<OnceLock<Arc<TextLayout>>>;
 
 /// How many shards the outline cache has.
 const OUTLINE_SHARDS: usize = 16;
@@ -312,7 +313,13 @@ impl KeyWriter {
 
 impl std::fmt::Write for KeyWriter {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let mut bytes = s.as_bytes();
+        self.bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl KeyWriter {
+    fn bytes(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             if self.len == self.buf.len() {
                 self.flush();
@@ -322,7 +329,6 @@ impl std::fmt::Write for KeyWriter {
             self.len += n;
             bytes = &bytes[n..];
         }
-        Ok(())
     }
 }
 
@@ -4387,15 +4393,13 @@ impl FontSystem {
     fn key_of(req: &TextRequest, paint: bool) -> TextKey {
         use std::fmt::Write as _;
         let mut w = KeyWriter::new();
-        let _ = write!(
-            w,
-            "{:?}|{:?}|{:?}|{}|",
-            req.frame,
-            req.align,
-            req.para,
-            // The default tab spacing (Options) moves text after tabs.
-            tracedraw_core::default_tab_step().to_bits(),
-        );
+        w.bytes(&[u8::from(req.frame.is_some())]);
+        if let Some(frame) = req.frame {
+            w.bytes(&frame.width.to_le_bytes());
+            w.bytes(&frame.height.to_le_bytes());
+        }
+        w.bytes(&tracedraw_core::default_tab_step().to_le_bytes());
+        let _ = write!(w, "{:?}|{:?}|", req.align, req.para);
         if let Some(p) = req.on_path {
             // The whole path, not just its size: two ellipses have the
             // same number of elements.
@@ -4439,19 +4443,18 @@ impl FontSystem {
             if k > 0 {
                 let _ = w.write_str("\u{1}");
             }
+            w.bytes(&[u8::from(s.layout_only && paint), u8::from(s.bold), u8::from(s.italic)]);
+            w.bytes(&s.font_family.len().to_le_bytes());
+            w.bytes(s.font_family.as_bytes());
+            for value in [s.size_pt, s.tracking_pct, s.baseline_shift_pt, s.offset_x_pct,
+                s.width_pct, s.angle_deg] {
+                w.bytes(&value.to_le_bytes());
+            }
+            w.bytes(&s.text.len().to_le_bytes());
+            w.bytes(s.text.as_bytes());
             let _ = write!(
                 w,
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
-                s.layout_only && paint,
-                s.font_family,
-                s.size_pt,
-                s.bold,
-                s.italic,
-                s.tracking_pct,
-                s.baseline_shift_pt,
-                s.offset_x_pct,
-                s.width_pct,
-                s.angle_deg,
+                "{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}",
                 s.underline,
                 s.strikethrough,
                 s.all_caps,
@@ -4459,8 +4462,7 @@ impl FontSystem {
                 s.features,
                 s.position,
                 s.variations,
-                s.paragraph,
-                s.text
+                s.paragraph
             );
         }
         w.finish()
@@ -5292,7 +5294,7 @@ impl FontSystem {
                 };
                 self.glyph_outline(&face, (id, axes, g.0), &mut sink);
                 Arc::new(HyphenGlyph {
-                    path: widen.map_or_else(|| sink.path.clone(), |w| w * sink.path.clone()),
+                    path: match widen { Some(w) => w * sink.path, None => sink.path },
                     advance: face.glyph_hor_advance(g).unwrap_or(0) as f64 * scale * width,
                 })
             })
@@ -5539,21 +5541,24 @@ impl FontSystem {
     fn layout_keyed(&self, req: &TextRequest, key: TextKey) -> Arc<TextLayout> {
         /// Texts kept: those edited and drawn around the same time.
         const KEPT: usize = 16;
-        if let Ok(c) = self.laid.lock() {
-            if let Some((_, hit)) = c.iter().rev().find(|(k, _)| *k == key) {
-                return hit.clone();
+        // Publish a slot before shaping. Never wait for another worker
+        // under the cache lock. An invalidation drops the slot as usual.
+        let slot = {
+            let Ok(mut cache) = self.laid.lock() else {
+                return Arc::new(self.layout(req));
+            };
+            if let Some((_, hit)) = cache.iter().rev().find(|(k, _)| *k == key) {
+                hit.clone()
+            } else {
+                let slot = LayoutSlot::default();
+                cache.push_back((key, slot.clone()));
+                if cache.len() > KEPT {
+                    cache.pop_front();
+                }
+                slot
             }
-        }
-        let laid = Arc::new(self.layout(req));
-        if let Ok(mut c) = self.laid.lock() {
-            if !c.iter().any(|(k, _)| *k == key) {
-                c.push_back((key, laid.clone()));
-            }
-            while c.len() > KEPT {
-                c.pop_front();
-            }
-        }
-        laid
+        };
+        slot.get_or_init(|| Arc::new(self.layout(req))).clone()
     }
 
     /// True when [`FontSystem::layout_shared`] keeps `req` laid out.
@@ -6807,7 +6812,7 @@ impl FontSystem {
                     let a = orient(a, c, m.ascent * scale);
                     if span_drawn(c.span) {
                         place_glyph(collect, a, c, &mut line_glyphs);
-                        let gp = a * c.path.as_ref().clone();
+                        let gp = a * c.path.as_ref();
                         line_path.extend(gp.elements().iter().copied());
                     }
                     pen_x += c.advance;
@@ -6842,7 +6847,7 @@ impl FontSystem {
                             m.ascent,
                         );
                         place_glyph(collect, a, g, &mut line_glyphs);
-                        let gp = a * g.path.as_ref().clone();
+                        let gp = a * g.path.as_ref();
                         line_path.extend(gp.elements().iter().copied());
                         bpen += g.advance;
                     }
@@ -7062,7 +7067,7 @@ impl FontSystem {
                                     let a = Affine::translate((mx + d.x_offset, y + d.y_offset));
                                     let a = orient(a, d, metrics[g.span].ascent);
                                     place_glyph(collect, a, d, &mut line_glyphs);
-                                    let gp = a * d.path.as_ref().clone();
+                                    let gp = a * d.path.as_ref();
                                     line_path.extend(gp.elements().iter().copied());
                                     mx += d.advance;
                                 }
@@ -7113,7 +7118,7 @@ impl FontSystem {
                                 metrics[g.span].ascent,
                             ) * Affine::scale_non_uniform(w / t.advance, 1.0);
                             place_glyph(collect, a, &stretched, &mut line_glyphs);
-                            let gp = a * t.path.as_ref().clone();
+                            let gp = a * t.path.as_ref();
                             line_path.extend(gp.elements().iter().copied());
                         }
                         pen += w;
@@ -7125,7 +7130,7 @@ impl FontSystem {
                     let a = Affine::translate((pen + g.x_offset, y + g.y_offset));
                     let a = orient(a, g, metrics[g.span].ascent);
                     place_glyph(collect, a, g, &mut line_glyphs);
-                    let gp = a * g.path.as_ref().clone();
+                    let gp = a * g.path.as_ref();
                     line_path.extend(gp.elements().iter().copied());
                 }
                 let adv = g.advance - g.grow + extras.get(gi).copied().unwrap_or(0.0);
@@ -7502,7 +7507,7 @@ fn drop_cap_outline(glyphs: &[Glyph]) -> (BezPath, f64) {
     let mut path = BezPath::new();
     let mut pen = 0.0;
     for g in glyphs.iter().take(n) {
-        let gp = Affine::translate((pen + g.x_offset, g.y_offset)) * g.path.as_ref().clone();
+        let gp = Affine::translate((pen + g.x_offset, g.y_offset)) * g.path.as_ref();
         path.extend(gp.elements().iter().copied());
         pen += g.advance;
     }
@@ -8186,7 +8191,7 @@ fn place_on_path(
             continue;
         }
         place_glyph(collect, place, g, glyphs);
-        let gp = place * g.path.as_ref().clone();
+        let gp = place * g.path.as_ref();
         out.extend(gp.elements().iter().copied());
     }
     let placement = PathPlacement {
@@ -8209,7 +8214,7 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
     if !collect {
         return;
     }
-    let path = a * g.path.as_ref().clone();
+    let path = a * g.path.as_ref();
     match &g.src {
         Some(src) => out.glyphs.push(PlacedGlyph {
             font: src.font.clone(),
@@ -10963,6 +10968,59 @@ mod tests {
             part.path.elements().len() + none.path.elements().len(),
             whole.path.elements().len()
         );
+    }
+
+    #[test]
+    fn concurrent_cold_text_requests_share_the_result() {
+        let fonts = FontSystem::empty();
+        let barrier = std::sync::Barrier::new(4);
+        let spans = [span("one cold paragraph")];
+        let para = ParagraphStyle::default();
+        let req = TextRequest {
+            spans: &spans, frame: None, align: TextAlign::Left, para: &para, on_path: None,
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                barrier.wait();
+                fonts.layout_shared(&req)
+            })).collect();
+            let layouts: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert!(layouts.windows(2).all(|p| Arc::ptr_eq(&p[0], &p[1])));
+        });
+    }
+
+    #[test]
+    fn text_key_distinguishes_width_and_span_metrics() {
+        let para = ParagraphStyle::default();
+        let key = |spans: &[TextSpan], width| FontSystem::cache_key(&TextRequest {
+            spans, frame: Some(tracedraw_core::Size::new(width, 12.0)),
+            align: TextAlign::Left, para: &para, on_path: None,
+        });
+        let mut spans = [span("a|b")];
+        let base = key(&spans, 30.0);
+        assert_ne!(base, key(&spans, 30.000001));
+        spans[0].tracking_pct += 0.001;
+        assert_ne!(base, key(&spans, 30.0));
+    }
+
+    #[test]
+    fn backgrounds_follow_separate_lines_and_unpainted_spans() {
+        if !has_fonts() { return; }
+        install();
+        let mut a = span("first");
+        let mut b = span("last");
+        let red = tracedraw_core::Fill::Solid(tracedraw_core::Color::rgb8(255, 0, 0));
+        a.background = Some(red.clone());
+        b.background = Some(red);
+        let kind = tracedraw_core::ShapeKind::Text {
+            spans: vec![a, span("\nmiddle\n"), b],
+            origin: Point::new(3.25, 17.75),
+            frame: None, align: TextAlign::Left,
+            para: ParagraphStyle::default(), on_path: None,
+        };
+        let rects = tracedraw_core::document::text_backgrounds(&kind);
+        assert_eq!(rects.len(), 2);
+        assert!(rects[0].0.y0 > rects[1].0.y1);
     }
 
     #[test]

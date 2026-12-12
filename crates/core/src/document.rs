@@ -372,6 +372,12 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
             Affine::IDENTITY
         };
     let mut out: Vec<(Rect, Fill)> = frame_bg.into_iter().collect();
+    // Character ranges usually follow story order, even for RTL runs.
+    // Keep the general scan for providers returning visual-order lines.
+    let ordered = lines.windows(2).all(|pair| {
+        pair[0].start_char <= pair[1].start_char && pair[0].end_char <= pair[1].end_char
+    });
+    let mut first = 0;
     let mut stretches = Vec::new();
     let mut span_start = 0usize;
     for sp in spans {
@@ -381,7 +387,15 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
         let Some(fill) = &sp.background else {
             continue;
         };
-        for line in &lines {
+        if ordered {
+            while lines.get(first).is_some_and(|line| line.end_char <= from) {
+                first += 1;
+            }
+        }
+        for line in lines.iter().skip(first) {
+            if ordered && line.start_char >= to {
+                break;
+            }
             let a = from.max(line.start_char);
             let b = to.min(line.end_char);
             if b <= a {
@@ -397,7 +411,7 @@ pub fn text_backgrounds(kind: &ShapeKind) -> Vec<(Rect, Fill)> {
                     x1,
                     line.baseline + line.ascent,
                 );
-                out.push(((to_local * r.to_path(0.01)).bounding_box(), fill.clone()));
+                out.push((to_local.transform_rect_bbox(r), fill.clone()));
             }
         }
     }
