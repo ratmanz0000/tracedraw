@@ -2,7 +2,7 @@
 
 TraceCut holds the tools for cutting plotters: preparing cut files,
 nesting and measuring. Tools > TraceCut (and Launch > TraceCut on the
-standard toolbar) opens it in a window of its own, resizable (880 x 600
+standard toolbar) opens it in a window of its own, resizable (1150 x 600
 at first, 660 x 460 at least). Like the other dialogs it keeps the rest
 of the application waiting until it closes, and it works on the objects
 selected when it opened.
@@ -31,9 +31,11 @@ shadow) is not part of its outline.
 - **Tool list** (left, 210 wide), grouped: Cut, Nesting, Measure, Make. A
   group with no tools yet is not shown. The tool picked last is picked
   again the next time the window opens (kept in the settings).
-- **Right side**, top to bottom: the tool's name and what it does; the
-  **Preset** row; the tool's settings; the **preview**; the status line;
-  **Apply**, **OK** and **Cancel**.
+- **Settings** appear between the tool list and the **preview**. The
+  status line and action buttons sit below the preview. Opening a single
+  tool from Window > Panels > TraceCut uses the same layout without the
+  list (880 x 600 initially). When the tool area is narrower than 810
+  points, the settings move above the preview.
 - **Preview**: the outlines of the selected objects fitted in a white
   box, y up, in dark grey; what the tool found in red (outlines drawn
   thicker, places as rings 6 px wide). With nothing selected the box

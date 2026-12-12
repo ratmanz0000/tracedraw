@@ -21,8 +21,12 @@ use tracedraw_core::geometry::{PathEl, Point, Shape as _};
 
 /// Width of the tool list.
 const LIST_W: f32 = 210.0;
-/// The window's first and smallest size.
-const DEFAULT_SIZE: Vec2 = Vec2::new(880.0, 600.0);
+/// The full window also has a scrolling list to the left of the tool.
+const DEFAULT_SIZE: Vec2 = Vec2::new(1150.0, 600.0);
+const FOCUSED_SIZE: Vec2 = Vec2::new(880.0, 600.0);
+/// Width available after the tool list, including space for the preview
+/// controls and the optional measurement report.
+const SIDE_BY_SIDE_WIDTH: f32 = 810.0;
 const MIN_SIZE: Vec2 = Vec2::new(660.0, 460.0);
 /// Width of the labels of the settings rows.
 const LABEL_W: f32 = 170.0;
@@ -64,14 +68,15 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut 
         tr("tracecut.title")
     };
     let mut pressed = None;
+    let size = if st.focused { FOCUSED_SIZE } else { DEFAULT_SIZE };
     crate::ui::chrome::window(title)
-        .resizable(DEFAULT_SIZE, MIN_SIZE)
+        .resizable(size, MIN_SIZE)
         .show(ctx, |ui| {
             let body = ui.available_size();
             if st.focused {
                 // One tool, opened from the TraceCut panel (#5823).
                 let w = ui.available_width().max(300.0);
-                pressed = tool_pane(app, ui, st, w, true);
+                pressed = tool_pane(app, ui, st, w);
                 if pressed.is_none() && crate::ui::dialogs::enter_pressed(ui) {
                     pressed = Some(Button::Ok);
                 }
@@ -90,6 +95,8 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut 
                             .max_height(body.y)
                             .auto_shrink([false, false])
                             .show(ui, |ui| tool_list(app, ui, st));
+                        #[cfg(test)]
+                        crate::ui::before_after::mark(ui, "tracecut_list", out.inner_rect);
                         let seen = (out.content_size.y, out.inner_rect.height());
                         ui.ctx().data_mut(|d| d.insert_temp(tool_list_id(), seen));
                     },
@@ -101,7 +108,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut TraceCutState, close: &mut 
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(right_w);
-                        pressed = tool_pane(app, ui, st, right_w, false);
+                        pressed = tool_pane(app, ui, st, right_w);
                     },
                 );
             });
@@ -173,16 +180,15 @@ fn tool_list(app: &mut App, ui: &mut Ui, st: &mut TraceCutState) {
     }
 }
 
-/// The chosen tool: presets, settings, preview, status and buttons; with
-/// `side`, the settings on the left and the preview on the right (#5823).
+/// Both entry points put settings beside the preview (#5823, #6125).
+/// Stack them when the remaining width cannot fit both columns.
 fn tool_pane(
     app: &mut App,
     ui: &mut Ui,
     st: &mut TraceCutState,
     width: f32,
-    side: bool,
 ) -> Option<Button> {
-    if !side {
+    if width < SIDE_BY_SIDE_WIDTH {
         let max_h = (ui.available_height() * 0.5).max(120.0);
         settings_part(app, ui, st, max_h);
         return preview_part(app, ui, st, width);
@@ -217,7 +223,8 @@ fn tool_pane(
 /// The tool's name, presets and settings, the settings scrolling past
 /// `max_h`.
 fn settings_part(app: &mut App, ui: &mut Ui, st: &mut TraceCutState, max_h: f32) {
-    ui.label(egui::RichText::new(tr(st.tool.key())).size(15.0).strong());
+    let heading = ui.label(egui::RichText::new(tr(st.tool.key())).size(15.0).strong());
+    crate::ui::before_after::mark(ui, "tracecut_heading", heading.rect);
     ui.label(egui::RichText::new(tr(&format!("{}_desc", st.tool.key()))).color(Tokens::text_dim()));
     ui.add_space(4.0);
     preset_row(ui, st);
@@ -382,7 +389,7 @@ fn preset_row(ui: &mut Ui, st: &mut TraceCutState) {
             .unwrap_or_else(|| tr("tracecut.preset_none"));
         crate::ui::keynav::ComboBox::from_id_salt(("tracecut_presets", tool.id()))
             .selected_text(shown)
-            .width(200.0)
+            .width((ui.available_width() - 40.0).clamp(80.0, 200.0))
             .show_ui(ui, |ui| {
                 for n in &names {
                     if ui
@@ -414,8 +421,7 @@ fn preset_row(ui: &mut Ui, st: &mut TraceCutState) {
     if !st.preset_edit {
         return;
     }
-    ui.horizontal(|ui| {
-        ui.add_space(LABEL_W + ui.spacing().item_spacing.x);
+    ui.horizontal_wrapped(|ui| {
         ui.add_sized(
             [160.0, 22.0],
             egui::TextEdit::singleline(&mut st.preset_name).hint_text(tr("tracecut.preset_name")),
@@ -1275,6 +1281,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tools_and_panel_share_the_side_by_side_layout() {
+        for focused in [false, true] {
+            let ctx = crate::theme::ui_context();
+            let mut app = App::headless();
+            let mut st = TraceCutState::new(ToolId::PlotterOutput);
+            st.focused = focused;
+            app.dialog = Dialog::TraceCut(Box::new(st));
+            for _ in 0..3 {
+                frame(&ctx, &mut app, false);
+            }
+            let heading = mark(&ctx, "tracecut_heading").expect("settings");
+            let preview = mark(&ctx, "tracecut_preview").expect("preview");
+            assert!(heading.right() < preview.left());
+            assert!(preview.top() <= heading.center().y && heading.center().y < preview.bottom());
+            let list = mark(&ctx, "tracecut_list");
+            if focused {
+                assert!(list.is_none());
+            } else {
+                assert!(list.expect("tool list").right() < heading.left());
+            }
+        }
+    }
+
     /// #4609: in a window shorter than the tool list, the list scrolls,
     /// so the tools at its end can be reached.
     #[test]
@@ -1294,6 +1324,9 @@ mod tests {
                 ctx.run_ui(input, |ui| crate::ui::dialogs::show(&mut app, &ui.ctx().clone()));
             out.textures_delta.clear();
         }
+        let heading = mark(&ctx, "tracecut_heading").expect("settings");
+        let preview = mark(&ctx, "tracecut_preview").expect("preview");
+        assert!(heading.bottom() < preview.top(), "narrow window stacks the panes");
         let (content, shown) = ctx
             .data(|d| d.get_temp::<(f32, f32)>(tool_list_id()))
             .expect("the tool list was drawn");
