@@ -3807,6 +3807,46 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    #[test]
+    fn growing_an_independent_text_frame_keeps_its_overlay_background() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.text_font = "Selawik".into();
+        let ctx = crate::theme::ui_context();
+        app.zoom_to_page();
+        overlay_frame(&ctx, &mut app);
+        let origin = Point::new(30.0, 100.0);
+        app.settings.text_frames_grow = true;
+        app.start_text(origin, Some(tracedraw_core::Size::new(50.0, 10.0)));
+        app.text_insert("First line");
+        overlay_frame(&ctx, &mut app);
+        let id = app.text_edit.as_ref().expect("edited frame").shape;
+        let session = |app: &App| {
+            let ov = app.text_edit_overlay.borrow();
+            let s = ov.session.as_ref().expect("overlay session");
+            (s.initial_rev, s.bg_revision, s.hidden_doc.clone())
+        };
+        let before = session(&app);
+        let height = |app: &App| match &app.doc().find_shape(id).expect("shape").kind {
+            ShapeKind::Text { frame: Some(frame), .. } => frame.height,
+            _ => panic!("expected a paragraph text frame"),
+        };
+        for line in ["\nSecond line", "\nThird line", "\nFourth line"] {
+            let old = height(&app);
+            app.text_insert(line);
+            overlay_frame(&ctx, &mut app);
+            assert!(height(&app) > old);
+            let after = session(&app);
+            assert_eq!((before.0, before.1), (after.0, after.1));
+            if let (Some(first), Some(current)) = (&before.2, &after.2) {
+                assert!(std::sync::Arc::ptr_eq(first, current));
+            }
+        }
+    }
+
     /// A text typed on the page and finished, over a coloured backdrop.
     fn finished_text_over_backdrop(app: &mut App, ctx: &egui::Context) -> (ShapeId, ShapeId) {
         app.settings.autocorrect.enabled = false;

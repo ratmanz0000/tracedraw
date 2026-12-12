@@ -119,8 +119,8 @@ fn fresh_seed() -> u64 {
 
 /// When `cmd` only replaces the characters or span styles of an existing
 /// text shape that carries no content link and does not push paragraph text
-/// out of its way, keeping its origin, frame, path, baseline grid setting
-/// and computed flow, return that shape's id (#3902).
+/// out of its way, return that shape's id when it keeps its layout
+/// geometry or resizes an independent paragraph frame (#3902, #6066).
 fn isolated_text_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
     let Command::SetShapeKind {
         shape,
@@ -150,12 +150,66 @@ fn isolated_text_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
     else {
         return None;
     };
-    (o1 == o2
-        && f1 == f2
-        && op1 == op2
-        && p1.baseline_grid_mm == p2.baseline_grid_mm
-        && p1.flow == p2.flow)
-        .then_some(*shape)
+    if op1 != op2 || p1.baseline_grid_mm != p2.baseline_grid_mm || p1.flow != p2.flow {
+        return None;
+    }
+    if o1 == o2 && f1 == f2 {
+        return Some(*shape);
+    }
+    // Auto-sizing keeps the top edge and width. Preserve the single-shape
+    // revision only when the changed bottom cannot affect document text flow.
+    let (Some(old), Some(new)) = (f1, f2) else {
+        return None;
+    };
+    let top = o1.y + old.height;
+    (op1.is_none()
+        && p1.inside.is_none()
+        && p2.inside.is_none()
+        && p1.baseline_grid_mm == 0.0
+        && p1.flow.is_empty()
+        && o1.x == o2.x
+        && old.width.is_finite()
+        && old.width > 0.0
+        && old.width == new.width
+        && old.height.is_finite()
+        && new.height.is_finite()
+        && old.height > 0.0
+        && new.height > 0.0
+        && (top - (o2.y + new.height)).abs() < 1e-9
+        && doc.top_level_of(*shape) == Some(*shape)
+        && !doc
+            .all_layers()
+            .flat_map(|layer| &layer.shapes)
+            .any(|other| frame_resize_depends_on(other, *shape, s.uid)))
+    .then_some(*shape)
+}
+
+/// A wrap obstacle can enter the enlarged frame. Other text may also use
+/// the edited outline as its container or as the source of its baseline.
+fn frame_resize_depends_on(
+    other: &crate::Shape,
+    id: ShapeId,
+    uid: Option<crate::document::Uid>,
+) -> bool {
+    use crate::document::ShapeKind;
+    other.wrap_text
+        || match &other.kind {
+            ShapeKind::Text { para, on_path, .. } => {
+                para.inside == Some(id)
+                    || on_path
+                        .as_ref()
+                        .and_then(|path| path.source)
+                        .is_some_and(|source| source.shape == id || Some(source.uid) == uid)
+            }
+            ShapeKind::Group { children } => children
+                .iter()
+                .any(|s| frame_resize_depends_on(s, id, uid)),
+            ShapeKind::ClipFrame { frame, contents } => {
+                frame_resize_depends_on(frame, id, uid)
+                    || contents.iter().any(|s| frame_resize_depends_on(s, id, uid))
+            }
+            _ => false,
+        }
 }
 
 /// When `cmd` only replaces the outline of an existing curve with another
@@ -2121,6 +2175,52 @@ mod tests {
         add(&mut e);
         e.keep_preview();
         assert!(e.redo_label().is_none());
+    }
+
+    #[test]
+    fn growing_a_frame_into_a_wrap_obstacle_refreshes_its_flow() {
+        use crate::document::{ParagraphStyle, TextAlign, TextSpan};
+        use crate::geometry::{Point, Size};
+
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let text = e.new_shape_id();
+        let kind = |height: f64, content: &str| ShapeKind::Text {
+            spans: vec![TextSpan::new(content, "Sans", 12.0)],
+            origin: Point::new(5.0, 50.0 - height),
+            frame: Some(Size::new(35.0, height)),
+            align: TextAlign::Left,
+            para: ParagraphStyle::default(),
+            on_path: None,
+        };
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(text, kind(10.0, "Before")),
+        })
+        .unwrap();
+        let mut obstacle = Shape::new(
+            e.new_shape_id(),
+            ShapeKind::Rect {
+                rect: Rect::new(10.0, 22.0, 15.0, 28.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        obstacle.wrap_text = true;
+        e.run(&Command::AddShape { layer, shape: obstacle }).unwrap();
+        let wraps = |e: &Engine| match &e.document().find_shape(text).unwrap().kind {
+            ShapeKind::Text { para, .. } => !para.flow.wrap.is_empty(),
+            _ => false,
+        };
+        assert!(!wraps(&e));
+        let rev = e.revision();
+        e.run(&Command::SetShapeKind {
+            shape: text,
+            kind: kind(32.0, "After"),
+        })
+        .unwrap();
+        assert!(wraps(&e));
+        assert!(!e.unchanged_except(text, rev));
     }
 
     /// #3902, #3904: amending an isolated text object mutates in place
