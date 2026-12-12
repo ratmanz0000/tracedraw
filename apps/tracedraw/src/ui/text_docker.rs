@@ -1809,7 +1809,7 @@ pub(crate) fn paragraph_panel(
     show_checks: bool,
     force_expanded: bool,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (a, pic, key) in [
             (TextAlign::None, Pic::TextNone, "docker.align_none"),
@@ -1848,7 +1848,7 @@ pub(crate) fn paragraph_panel(
         return;
     };
     // The direction the paragraph runs in (#2670).
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         use tracedraw_core::TextDirection as D;
         let tip = crate::ui::tips::pair("docker.text_direction", "docker.text_direction_desc");
         ui.label(tr("docker.text_direction")).rich_tip(&tip);
@@ -1873,7 +1873,7 @@ pub(crate) fn paragraph_panel(
         if spans.iter().any(|sp| sp.text.chars().any(arabic_script)));
     if p.direction.is_right_to_left() || arabic {
         use tracedraw_core::Kashida as K;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let tip = crate::ui::tips::pair("docker.kashida", "docker.kashida_desc");
             ui.label(tr("docker.kashida")).rich_tip(&tip);
             let name = |k: K| {
@@ -1900,7 +1900,7 @@ pub(crate) fn paragraph_panel(
         });
         // The digits numbers are drawn with (#5249): as typed at first.
         use tracedraw_core::Digits as D;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let tip = crate::ui::tips::pair("docker.digits", "docker.digits_desc");
             ui.label(tr("docker.digits")).rich_tip(&tip);
             let name = |d: D| {
@@ -1933,7 +1933,7 @@ pub(crate) fn paragraph_panel(
         }
         resp.rich_tip(tr(key));
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         line_icon(ui, ParaIcon::Leading, "docker.leading");
         let (range, suffix) = match p.leading_unit {
             LeadingUnit::Points => (0.0..=2000.0, " pt"),
@@ -1997,7 +1997,7 @@ pub(crate) fn paragraph_panel(
         });
     // The paragraph's tab stops at a glance, and the Tabs dialog box that
     // sets them (#2003).
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let tip = crate::ui::tips::pair("dialog.tab_stops", "docker.tabs_tip");
         ui.label(tr("dialog.tab_stops")).rich_tip(&tip);
         if ui.ibutton("menu.text.tabs").rich_tip(&tip).clicked() {

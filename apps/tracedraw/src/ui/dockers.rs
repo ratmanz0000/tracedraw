@@ -2691,7 +2691,7 @@ fn properties(app: &mut App, ui: &mut Ui) {
                             );
                             crate::ui::text_docker::set_everyday(ui.ctx(), false);
                             ui.add_space(4.0);
-                            properties_paragraph_header(framed).show(ui, |ui| {
+                            properties_paragraph_header(framed).show_unindented(ui, |ui| {
                                 crate::ui::text_docker::paragraph_panel(
                                     app, ui, Some(&target), "prop_para", false, true,
                                 );
@@ -6257,7 +6257,7 @@ pub(crate) mod tests {
         let ctx = crate::theme::ui_context();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for framed in [false, true] {
-                let response = properties_paragraph_header(framed).show(ui, |_| ());
+                let response = properties_paragraph_header(framed).show_unindented(ui, |_| ());
                 assert_eq!(response.body_returned.is_some(), framed);
             }
         });
