@@ -113,7 +113,11 @@ the right.
   selects the object.
 - A layer's context menu: Rename; New Layer (on its page) or New Master
   Layer (on the same pages); Select the Layer's Objects (the ones shown
-  and not locked); ticks for Show/hide, Print and export the layer and
+  and not locked, on visible and unlocked layers only). The same rule
+  applies to Cut and object-only Copy. With no eligible objects these
+  commands are disabled and leave guidelines and the clipboard alone.
+  Copying whole layers keeps their visibility, locks and contents.
+  The menu also has ticks for Show/hide, Print and export the layer and
   Lock layer; Move Up, Move Down; a page's layer has Move to Master Page
   (all pages): the layer becomes a master layer with its name, look and
   objects (a page keeps its last layer, emptied); a master layer has
