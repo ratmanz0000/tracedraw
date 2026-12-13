@@ -221,6 +221,17 @@ pub fn fit_freehand(
     path
 }
 
+/// Where the Knife's straight cut from `start` ends with the pointer at
+/// `p`: there, or with the constrain key held on the nearest line in
+/// steps of the constrain angle.
+pub(crate) fn knife_end(start: Point, p: Point, held: bool, step_deg: f64) -> Point {
+    if held {
+        crate::interaction::constrain_from(start, p, step_deg)
+    } else {
+        p
+    }
+}
+
 /// A grid of `rows` x `cols` cells covering `rect`: the outer frame and
 /// the inner lines (previews of Graph Paper and Table).
 pub fn grid_path(rect: Rect, rows: u32, cols: u32) -> BezPath {
@@ -311,8 +322,12 @@ impl App {
                     };
                 }
                 if response.dragged_by(PointerButton::Primary) {
-                    if let Drag::Box { current, .. } = &mut self.drag {
-                        *current = p;
+                    // The constrain key, or Shift, keeps the cut to steps
+                    // of the constrain angle: level, upright (#5748).
+                    let held = self.constrain_held(&mods) || mods.shift;
+                    let step = self.settings.constrain_angle;
+                    if let Drag::Box { start, current, .. } = &mut self.drag {
+                        *current = knife_end(*start, p, held, step);
                     }
                 }
             }
@@ -567,7 +582,9 @@ impl App {
                 // near the press goes as a click would take it.
                 let zoom = self.view.zoom.max(1e-6) as f64;
                 let small = rect.width() * zoom < 8.0 && rect.height() * zoom < 8.0;
-                if !self.delete_virtual_segments_in(rect) && small {
+                if std::mem::take(&mut self.segment_join_box) {
+                    self.join_ends_in(rect);
+                } else if !self.delete_virtual_segments_in(rect) && small {
                     self.delete_virtual_segment_at(start);
                 }
                 true
@@ -1161,24 +1178,10 @@ impl App {
     }
 }
 
-/// Even-odd point-in-polygon on a flattened path.
+/// Even-odd containment of the filled path.
+#[cfg(test)]
 pub fn point_in_path(path: &BezPath, p: Point) -> bool {
-    let pts = tracedraw_core::effects::resample(path, 256);
-    let mut inside = false;
-    let n = pts.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let (a, b) = (pts[i], pts[j]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y + 1e-12) + a.x
-        {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
+    crate::interaction::fill_contains(path, p, tracedraw_core::shaping::FillRule::EvenOdd, true)
 }
 
 #[cfg(test)]
@@ -1934,6 +1937,7 @@ mod tests {
         let page = app.page_rect();
         app.view.fit(page, app.canvas_rect);
         app.set_tool(Tool::Shape);
+        app.settings.nodes.corner_widgets = true;
         assert_eq!(app.corner_widgets().len(), 4, "the butt corners");
         // A right angle, and a node where the line turns half a degree.
         let mut line = BezPath::new();
@@ -2105,6 +2109,20 @@ mod tests {
         // Crop and zoom boxes are not objects.
         app.tool = Tool::Crop;
         assert!(app.creation_preview(a, b, false).is_none());
+    }
+
+    /// #5748: with the constrain key or Shift held the cut keeps to steps
+    /// of the constrain angle from where it began; without, it ends at
+    /// the pointer.
+    #[test]
+    fn a_held_key_keeps_the_knife_line_level_or_upright() {
+        let a = Point::new(10.0, 10.0);
+        let p = Point::new(60.0, 13.0);
+        assert_eq!(knife_end(a, p, false, 15.0), p);
+        let q = knife_end(a, p, true, 15.0);
+        assert!((q.y - a.y).abs() < 1e-9 && q.x > 50.0, "{q:?}");
+        let q = knife_end(a, Point::new(12.0, 70.0), true, 15.0);
+        assert!((q.x - a.x).abs() < 1e-9 && q.y > 60.0, "{q:?}");
     }
 
     #[test]
@@ -2344,8 +2362,14 @@ fn outline_band_path(s: &Shape, st: &Stroke) -> Option<BezPath> {
     let band = if st.widths.is_empty() {
         tracedraw_core::shaping::outline_band(&pp, st, 1.0)
     } else {
-        Some(tracedraw_core::shaping::variable_band_within(
-            &pp, st.width, &st.widths, 0.005, st.cap,
+        Some(tracedraw_core::shaping::variable_band_joined(
+            &pp,
+            st.width,
+            &st.widths,
+            0.005,
+            st.cap,
+            st.join,
+            st.miter_ratio(),
         ))
     };
     if let Some(band) = band {

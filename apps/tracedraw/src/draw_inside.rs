@@ -131,6 +131,12 @@ pub fn draw_inside_toggle(app: &mut App, ui: &mut Ui) {
     if !draws_shapes(app.tool) {
         return;
     }
+    // The shorter property bar leaves both buttons out (#4868): Place
+    // Inside and the order commands do the same after drawing. An
+    // inside drawing already going on keeps its button, to end it.
+    if app.settings.lean_property_bar && !app.editing_clip_contents() && !app.draw_behind {
+        return;
+    }
     let on = app.editing_clip_contents();
     let usable = on || (app.clip_frame_edit.is_none() && app.draw_inside_target().is_some());
     ui.separator();

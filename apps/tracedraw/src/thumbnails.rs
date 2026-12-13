@@ -103,6 +103,61 @@ fn page_png(doc: &tracedraw_core::Document) -> Option<Vec<u8>> {
     crate::bitmap_fx::encode(&img)
 }
 
+/// The long side of the picture a saved drawing carries, pixels: the
+/// largest thumbnail file managers usually ask for.
+const FILE_PICTURE_SIZE: f64 = 256.0;
+
+/// The small picture a saved `.tdraw` file carries at its start for file
+/// managers (#1740): the first page as [`page_png`] draws it, as a PNG
+/// file when that fits the room a file has for it
+/// (`MAX_PREVIEW_BYTES`), else as a JPEG file. `None` when nothing can
+/// be drawn, and in the browser, which has no file manager.
+pub fn file_picture(doc: &tracedraw_core::Document) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    use tracedraw_core::document::MAX_PREVIEW_BYTES;
+    if crate::files::WEB {
+        return None;
+    }
+    let page = doc.pages.first()?;
+    let pm = tracedraw_render::render_whole_page_image(doc, page.id, FILE_PICTURE_SIZE)?;
+    // The background is opaque white, so premultiplied data is plain RGBA.
+    let img = image::RgbaImage::from_raw(pm.width(), pm.height(), pm.data().to_vec())?;
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Adaptive)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    if png.len() <= MAX_PREVIEW_BYTES {
+        return Some(png);
+    }
+    // A photograph: JPEG, as good as fits.
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    [90u8, 75, 55].into_iter().find_map(|quality| {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(&rgb)
+            .ok()?;
+        (jpeg.len() <= MAX_PREVIEW_BYTES).then_some(jpeg)
+    })
+}
+
+/// Write `doc` to `w` as Save writes a `.tdraw` file of format `version`:
+/// the drawing with its small picture ([`file_picture`]).
+pub fn write_saved<W: std::io::Write>(
+    doc: &tracedraw_core::Document,
+    w: W,
+    version: u32,
+) -> std::io::Result<()> {
+    let picture = file_picture(doc);
+    doc.write_tdraw_version_with_preview(w, version, picture.as_deref())
+        .map_err(std::io::Error::other)
+}
+
 impl App {
     /// Keep a thumbnail of the active drawing for the recent list entry
     /// `path`; the picture shown for it is drawn again.
@@ -181,6 +236,55 @@ impl App {
 mod tests {
     use super::*;
     use tracedraw_core::{geometry::Rect, ShapeKind};
+
+    /// #1740: a saved drawing carries a picture of its first page, 256
+    /// pixels on its long side, that the file managers' thumbnail reads
+    /// from the start of the file; a photograph too large as PNG goes in
+    /// as JPEG. The drawing opens as it was saved.
+    #[test]
+    fn a_saved_drawing_carries_its_small_picture() {
+        use tracedraw_core::document::{tdraw_preview, MAX_PREVIEW_BYTES, TDRAW_FORMAT_VERSION};
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(20.0, 20.0, 150.0, 200.0),
+            radius: 0.0,
+            corners: None,
+        });
+        let mut file = Vec::new();
+        write_saved(app.doc(), &mut file, TDRAW_FORMAT_VERSION).expect("written");
+        let picture = tracedraw_core::file_preview::stored_picture(&file).expect("picture");
+        assert_eq!(picture.0.max(picture.1), 256);
+        assert!(tdraw_preview(&file).is_some_and(|p| p.starts_with(b"\x89PNG")));
+        let back = tracedraw_core::Document::from_tdraw_bytes(&file).expect("reads");
+        assert_eq!(
+            back.to_json().expect("json"),
+            app.doc().to_json().expect("json")
+        );
+        // A page of noise, which no PNG of this size holds in the room.
+        let mut seed = 12345u32;
+        let mut noise = image::RgbaImage::new(600, 600);
+        for px in noise.pixels_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *px = image::Rgba([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255]);
+        }
+        let png = crate::bitmap_fx::encode(&noise).expect("png");
+        let page = app.doc().pages[0].size;
+        app.new_shape(ShapeKind::Bitmap {
+            rect: Rect::new(0.0, 0.0, page.width, page.height),
+            width_px: 600,
+            height_px: 600,
+            png: png.into(),
+            fx: None,
+        })
+        .expect("bitmap");
+        let picture = file_picture(app.doc()).expect("picture");
+        assert!(picture.len() <= MAX_PREVIEW_BYTES);
+        assert!(tracedraw_core::jpeg_source::is_jpeg(&picture));
+        let mut file = Vec::new();
+        write_saved(app.doc(), &mut file, TDRAW_FORMAT_VERSION).expect("written");
+        let stored = tracedraw_core::file_preview::stored_picture(&file).expect("picture");
+        assert_eq!(stored.0.max(stored.1), 256);
+    }
 
     #[test]
     fn opened_and_saved_drawings_get_a_thumbnail() {

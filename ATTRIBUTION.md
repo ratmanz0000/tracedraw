@@ -63,3 +63,5 @@ Not bundled on purpose: licensed spot colour libraries, third-party
 clipart, templates, fonts other than the ones above, and colour profiles
 other than the ones a user loads. Test files that belong to someone else
 are never committed.
+
+Vendored kurbo 0.13.1, by the Kurbo Authors, is licensed under MIT or Apache-2.0. See vendor/kurbo/LICENSE-MIT and vendor/kurbo/LICENSE-APACHE.

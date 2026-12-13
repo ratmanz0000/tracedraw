@@ -23,6 +23,7 @@ pub struct XConnection {
     // TODO(notgull): I'd like to remove this, but apparently Xlib and Xinput2 are tied together
     // for some reason.
     pub xinput2: ffi::XInput2,
+    pub supports_pinch: bool,
 
     pub display: *mut ffi::Display,
 
@@ -85,6 +86,11 @@ impl XConnection {
             display
         };
 
+        // Negotiate XI 2.4 through libXi so it also decodes gesture event cookies.
+        let (mut xi_major, mut xi_minor) = (2, 4);
+        let xi_status = unsafe { (xinput2.XIQueryVersion)(display, &mut xi_major, &mut xi_minor) };
+        let supports_pinch = xi_status == 0 && (xi_major, xi_minor) >= (2, 4);
+
         // Open the x11rb XCB connection.
         let xcb = {
             // Get a pointer to the underlying XCB connection
@@ -128,6 +134,7 @@ impl XConnection {
             xlib,
             xcursor,
             xinput2,
+            supports_pinch,
             display,
             xcb: Some(xcb),
             atoms: Box::new(atoms),

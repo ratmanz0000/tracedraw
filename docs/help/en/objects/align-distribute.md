@@ -82,6 +82,16 @@ every object will go, as outlined boxes, before you click OK; Fill With
 Copies shows its copies the same way and counts them as you change the
 gaps.
 
+**Object > Align and Distribute > Fill With Copies**
+takes two selected objects and copies the smaller all over the inside of
+the larger, only where a whole copy fits: a copy fits by its own outline,
+so round objects go right up to a curved edge, and none sits over a hole
+or a notch of the larger object. Set the gaps between the copies and an
+**edge margin** to keep clear along the edge. **Honeycomb rows** move every
+other row half a step along and close the rows up, so round objects such as
+rhinestones or punched holes pack tighter, the gap apart in every
+direction. The window counts the copies as you change the settings.
+
 ## Fit objects to a path {#fit-to-path}
 
 The [[docker.fit_to_path]] panel places objects along a line, a curve or the

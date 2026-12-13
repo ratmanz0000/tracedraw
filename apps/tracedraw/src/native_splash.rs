@@ -187,6 +187,10 @@ pub fn compose(w: usize, h: usize, phase: f32, icon: Option<&image::RgbaImage>) 
             px[y * w + x] = rgb(mix(top, brand::BOTTOM, ty));
         }
     }
+    // The faint curves on the right with their nodes, as the splash
+    // drawn by the renderer has them: without them the second splash
+    // looked like another one drawn over the first (#6137).
+    curve_art(&mut px, w, h, l.s);
     // The darker strip with a faint line along its top.
     let strip = l.strip_y.max(0.0) as usize;
     for y in strip.min(h)..h {
@@ -251,6 +255,79 @@ pub fn compose(w: usize, h: usize, phase: f32, icon: Option<&image::RgbaImage>) 
     px
 }
 
+/// Draw the brand curves of the splash (`brand::curves`: two faint
+/// echoes and the main curve with a node at 0.24 and 0.62) over `px`,
+/// `w` by `h` pixels at `s` pixels per point.
+fn curve_art(px: &mut [u32], w: usize, h: usize, s: f32) {
+    use crate::ui::brand;
+    use tiny_skia::{Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+    let Some(mut pm) = Pixmap::new(w as u32, h as u32) else {
+        return;
+    };
+    let scale = 1.35 * s;
+    let (wf, hf) = (w as f32, h as f32);
+    let paint = |c: Color32, alpha: u8| {
+        let mut p = Paint::default();
+        p.set_color_rgba8(c.r(), c.g(), c.b(), alpha);
+        p.anti_alias = true;
+        p
+    };
+    let stroke = |width: f32| Stroke {
+        width,
+        ..Stroke::default()
+    };
+    let cubic = |pts: &[egui::Pos2; 4]| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].x, pts[0].y);
+        pb.cubic_to(pts[1].x, pts[1].y, pts[2].x, pts[2].y, pts[3].x, pts[3].y);
+        pb.finish()
+    };
+    let full = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(wf, hf));
+    let echoes = brand::echo_curves(full);
+    for (pts, alpha) in echoes {
+        if let Some(path) = cubic(&pts) {
+            pm.stroke_path(&path, &paint(brand::CURVE, alpha), &stroke(1.2 * scale), Transform::identity(), None);
+        }
+    }
+    let main = brand::main_curve(full);
+    if let Some(path) = cubic(&main) {
+        pm.stroke_path(&path, &paint(brand::CURVE, 190), &stroke(2.0 * scale), Transform::identity(), None);
+    }
+    for t in [0.24, 0.62] {
+        let c = brand::cubic_point(&main, t);
+        let d = brand::cubic_tangent(&main, t).normalized() * 30.0 * scale;
+        for end in [c - d, c + d] {
+            let mut pb = PathBuilder::new();
+            pb.move_to(c.x, c.y);
+            pb.line_to(end.x, end.y);
+            if let Some(path) = pb.finish() {
+                pm.stroke_path(&path, &paint(Color32::WHITE, 110), &stroke(1.0), Transform::identity(), None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(end.x, end.y, 3.0 * scale) {
+                pm.fill_path(&dot, &paint(brand::CURVE, 255), tiny_skia::FillRule::Winding, Transform::identity(), None);
+                pm.stroke_path(&dot, &paint(Color32::WHITE, 255), &stroke(1.0), Transform::identity(), None);
+            }
+        }
+        let half = 4.0 * scale;
+        if let Some(r) = Rect::from_xywh(c.x - half, c.y - half, 2.0 * half, 2.0 * half) {
+            pm.fill_rect(r, &paint(brand::TOP_RIGHT, 255), Transform::identity(), None);
+            let inner = 0.65;
+            if let Some(r) = Rect::from_xywh(c.x - half + inner, c.y - half + inner, 2.0 * (half - inner), 2.0 * (half - inner)) {
+                let path = PathBuilder::from_rect(r);
+                pm.stroke_path(&path, &paint(Color32::WHITE, 255), &stroke(1.3), Transform::identity(), None);
+            }
+        }
+    }
+    for (p, q) in px.iter_mut().zip(pm.pixels()) {
+        let a = q.alpha();
+        if a == 0 {
+            continue;
+        }
+        let d = q.demultiply();
+        *p = over(*p, Color32::from_rgb(d.red(), d.green(), d.blue()), a);
+    }
+}
+
 /// The 128 px application icon, decoded for the system splash.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn icon_image() -> Option<image::RgbaImage> {
@@ -296,6 +373,7 @@ mod imp {
         started: web_time::Instant,
         name: String,
         tagline: String,
+        copyright: String,
         version: String,
     }
 
@@ -331,6 +409,10 @@ mod imp {
                     started: web_time::Instant::now(),
                     name: "TraceDraw".into(),
                     tagline: crate::i18n::tr("dialog.about_tagline"),
+                    copyright: crate::i18n::trf(
+                        "dialog.about_copyright",
+                        &[("name", env!("CARGO_PKG_AUTHORS"))],
+                    ),
                     version: format!("v{}", env!("CARGO_PKG_VERSION")),
                 });
             }
@@ -551,6 +633,9 @@ mod imp {
             &status,
             brand::TAGLINE,
         );
+        // The copyright at the left end of the footer, as the splash
+        // drawn by the renderer has it (#6137).
+        text(small_font, l.pad, l.foot_y, &p.copyright, brand::FOOTNOTE);
         // The version at the right end of the footer.
         let vw = {
             let old = SelectObject(mem, small_font);
@@ -607,6 +692,39 @@ mod tests {
         // And moves with the phase.
         let later = compose(w, h, 0.9, None);
         assert_ne!(plain[row..row + w], later[row..row + w]);
+    }
+
+    /// #6137: the picture has the faint curves and the nodes of the
+    /// splash drawn by the renderer, so the swap from one to the other
+    /// does not look like a second splash drawn over the first.
+    #[test]
+    fn the_picture_has_the_brand_curves_and_nodes() {
+        let (w, h) = (800, 475);
+        let px = compose(w, h, 0.5, None);
+        let full = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
+        let main = crate::ui::brand::main_curve(full);
+        let l = layout(w, h);
+        // The node's square at 0.24 is drawn in the brand's dark blue.
+        let c = crate::ui::brand::cubic_point(&main, 0.24);
+        let at = |p: egui::Pos2| px[p.y.round() as usize * w + p.x.round() as usize];
+        assert_eq!(at(c), rgb(crate::ui::brand::TOP_RIGHT), "the node");
+        // The main curve shows above the strip, lighter than the plain
+        // gradient beside it.
+        let lum = |p: u32| ((p >> 16) & 0xff) + ((p >> 8) & 0xff) + (p & 0xff);
+        let on = (0..=100)
+            .map(|i| crate::ui::brand::cubic_point(&main, i as f32 / 100.0))
+            .find(|p| p.y > 20.0 && p.y < l.strip_y - 20.0 && p.x < w as f32 - 2.0)
+            .expect("a point of the curve over the gradient");
+        let mut plain = vec![0u32; w * h];
+        let (wf, hf) = ((w - 1) as f32, (h - 1) as f32);
+        for y in 0..h {
+            for x in 0..w {
+                let top = mix(crate::ui::brand::TOP_LEFT, crate::ui::brand::TOP_RIGHT, x as f32 / wf);
+                plain[y * w + x] = rgb(mix(top, crate::ui::brand::BOTTOM, y as f32 / hf));
+            }
+        }
+        let i = on.y.round() as usize * w + on.x.round() as usize;
+        assert!(lum(px[i]) > lum(plain[i]) + 30, "{:06x} {:06x}", px[i], plain[i]);
     }
 
     /// The system splash shows unless `--no-splash`; with the splash off

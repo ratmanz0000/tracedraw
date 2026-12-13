@@ -157,7 +157,7 @@ fn range_layers_keep_their_pages_and_stacking_in_every_cdr_version() {
                 .filter_map(|s| match &s.kind {
                     ShapeKind::Rect { .. } | ShapeKind::Path { closed: true, .. } => {
                         assert!(
-                            if version < 15 {
+                            if version < 15 || version >= 21 {
                                 matches!(s.kind, ShapeKind::Rect { .. })
                             } else {
                                 matches!(s.kind, ShapeKind::Path { closed: true, .. })
@@ -322,13 +322,7 @@ fn range_output_keeps_blend_steps_when_the_endpoint_is_outside_the_page_range() 
                             actual_color,
                             expected_color
                         );
-                        // Tagged records in versions 13 to 15 do not yet
-                        // write transparency, as for ordinary page objects.
-                        let opacity = if (13..=15).contains(&version) {
-                            1.0
-                        } else {
-                            expected.opacity
-                        };
+                        let opacity = expected.opacity;
                         assert!(
                             (actual.opacity - opacity).abs() < 0.01,
                             "{version}, below {below}: opacity {} != {}",

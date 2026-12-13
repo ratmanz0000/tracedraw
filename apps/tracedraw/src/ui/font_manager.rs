@@ -653,8 +653,124 @@ impl Catalog {
 fn keep(all: Vec<FaceRecord>, keys: &[String]) -> Vec<FaceRecord> {
     let mut seen = BTreeSet::new();
     all.into_iter()
-        .filter(|r| keys.contains(&r.key()) && seen.insert(r.key()))
+        .filter(|r| {
+            (keys.contains(&r.key()) || keys.contains(&alias_key(r))) && seen.insert(r.key())
+        })
         .collect()
+}
+
+/// A face by its family and style, as collections read from a file keep
+/// it (#4959): such a file names faces that way, not by PostScript name.
+fn alias_key(r: &FaceRecord) -> String {
+    format!("{}|{}", r.family, r.style)
+}
+
+/// The collections of a font-collection file (#4959): `group` elements
+/// named by their `name`, each listing `font` elements whose `DBFamily`
+/// and `DBSubFamily` name a face (the layout of the file the user sent).
+/// Faces are kept as "family|style". `None`: not such a file.
+pub(crate) fn parse_collections_xml(text: &str) -> Option<Vec<FontCollection>> {
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let mut out: Vec<FontCollection> = Vec::new();
+    for g in doc.descendants().filter(|n| n.has_tag_name("group")) {
+        let name = clean_name(g.attribute("name").unwrap_or_default());
+        let mut fonts = Vec::new();
+        for f in g.children().filter(|n| n.has_tag_name("font")) {
+            let family = clean_name(f.attribute("DBFamily").unwrap_or_default());
+            if family.is_empty() {
+                continue;
+            }
+            let style = clean_name(f.attribute("DBSubFamily").unwrap_or_default());
+            let style = if style.is_empty() { "Regular".to_string() } else { style };
+            let key = format!("{family}|{style}");
+            if !fonts.contains(&key) {
+                fonts.push(key);
+            }
+        }
+        if name.is_empty() && fonts.is_empty() {
+            continue;
+        }
+        let name = if name.is_empty() { format!("{}", out.len() + 1) } else { name };
+        out.push(FontCollection { name, fonts });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A name of the file without the marks around it (U+2402, U+2403).
+fn clean_name(s: &str) -> String {
+    s.trim_matches(|c: char| c == '\u{2402}' || c == '\u{2403}' || c.is_whitespace())
+        .to_string()
+}
+
+/// `collections` written in the layout [`parse_collections_xml`] reads;
+/// each key is named by the family and style of its face in `faces`.
+pub(crate) fn collections_xml(collections: &[FontCollection], faces: &[FaceRecord]) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    let mut out = String::from("<?xml version=\"1.0\"?>\r\n<Export><UserGroups>");
+    for c in collections {
+        out.push_str(&format!("<group name=\"{}\">", esc(&c.name)));
+        let mut seen = BTreeSet::new();
+        for k in &c.fonts {
+            let (family, style) = match faces.iter().find(|r| &r.key() == k || &alias_key(r) == k) {
+                Some(r) => (r.family.clone(), r.style.clone()),
+                None => match k.split_once('|') {
+                    Some((f, s)) => (f.to_string(), s.to_string()),
+                    None => (k.clone(), String::new()),
+                },
+            };
+            if !seen.insert((family.clone(), style.clone())) {
+                continue;
+            }
+            out.push_str(&format!(
+                "<font DBFamily=\"\u{2402}{}\u{2403}\" DBSubFamily=\"\u{2402}{}\u{2403}\"/>",
+                esc(&family),
+                esc(&style)
+            ));
+        }
+        out.push_str("</group>");
+    }
+    out.push_str("</UserGroups></Export>\r\n");
+    out
+}
+
+/// Add the collections of `text` to `into`: one of the same name takes the
+/// faces it lacks. The count of collections read (0: not such a file).
+pub(crate) fn merge_collections(into: &mut Vec<FontCollection>, text: &str) -> usize {
+    let Some(read) = parse_collections_xml(text) else {
+        return 0;
+    };
+    let n = read.len();
+    for c in read {
+        match into.iter_mut().find(|o| o.name == c.name) {
+            Some(o) => {
+                for k in c.fonts {
+                    if !o.fonts.contains(&k) {
+                        o.fonts.push(k);
+                    }
+                }
+            }
+            None => into.push(c),
+        }
+    }
+    n
+}
+
+fn import_collections(app: &mut App, path: &std::path::Path) {
+    let text = crate::files::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let n = merge_collections(&mut app.settings.font_manager.collections, &text);
+    app.status = if n == 0 {
+        tr("font_manager.collections_none")
+    } else {
+        app.save_settings();
+        trf("font_manager.collections_imported", &[("n", &n.to_string())])
+    };
 }
 
 /// A sample outline (em 1.0, y up) drawn dark on transparent at `em_px`
@@ -730,6 +846,8 @@ struct DragFonts(Vec<String>);
 enum Action {
     AddFolder,
     AddFont,
+    /// Free Font Gallery (#5454).
+    Gallery,
     Install(Vec<FaceRecord>),
     /// Into the system's font folder, for the user or every user (#4650).
     InstallOs(Vec<FaceRecord>, crate::font_install::Scope),
@@ -742,6 +860,8 @@ enum Action {
     FromCollection(usize, Vec<String>),
     NewCollection,
     DeleteCollection(usize),
+    ImportCollections,
+    ExportCollections,
     Help,
 }
 
@@ -792,6 +912,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     let mut actions: Vec<Action> = Vec::new();
     let mut open = true;
     let mut prefs = prefs;
+    let gallery = app.settings.font_gallery && !crate::files::WEB;
     egui::Window::new(tr("font_manager.title"))
         .id(egui::Id::new("font_manager_window"))
         .order(egui::Order::Foreground)
@@ -803,7 +924,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
-            menu_row(ui, st, &selected, &prefs, &mut actions);
+            menu_row(ui, st, &selected, &prefs, gallery, &mut actions);
             toolbar(ui, st, &selected, &mut prefs, &mut actions);
             ui.separator();
             let body = ui.available_size();
@@ -883,6 +1004,11 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     }
     let changed = prefs != app.settings.font_manager;
     app.settings.font_manager = prefs;
+    if gallery {
+        let mut g = std::mem::take(&mut app.font_gallery);
+        g.window(app, ctx);
+        app.font_gallery = g;
+    }
     for a in actions {
         run(app, st, a);
     }
@@ -1159,10 +1285,31 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             app.save_settings();
         }
         Action::FromCollection(i, keys) => {
+            // A face kept by family and style (an imported collection) goes too.
+            let aliases: Vec<String> = app
+                .font_catalog
+                .all()
+                .iter()
+                .filter(|r| keys.contains(&r.key()))
+                .map(alias_key)
+                .collect();
+            let prefs = &mut app.settings.font_manager;
             if let Some(c) = prefs.collections.get_mut(i) {
-                c.fonts.retain(|k| !keys.contains(k));
+                c.fonts.retain(|k| !keys.contains(k) && !aliases.contains(k));
             }
             app.save_settings();
+        }
+        Action::ImportCollections => {
+            crate::files::Dialog::new()
+                .add_filter(tr("font_manager.collection_files"), &["xml"])
+                .pick_file(app, |app, path| import_collections(app, &path));
+        }
+        Action::ExportCollections => {
+            let xml = collections_xml(&prefs.collections, &app.font_catalog.all());
+            crate::files::Dialog::new()
+                .add_filter(tr("font_manager.collection_files"), &["xml"])
+                .set_file_name("font_collections.xml")
+                .save_bytes(app, xml.into_bytes());
         }
         Action::NewCollection => {
             let n = prefs.collections.len() + 1;
@@ -1183,6 +1330,7 @@ fn run(app: &mut App, st: &mut FontManagerState, a: Action) {
             app.save_settings();
         }
         Action::Help => app.open_dialog_help(),
+        Action::Gallery => app.font_gallery.show(),
     }
 }
 
@@ -1192,6 +1340,7 @@ fn menu_row(
     st: &mut FontManagerState,
     selected: &[FaceRecord],
     prefs: &FontManagerPrefs,
+    gallery: bool,
     actions: &mut Vec<Action>,
 ) {
     let keys: Vec<String> = selected.iter().map(|r| r.key()).collect();
@@ -1212,6 +1361,35 @@ fn menu_row(
             }
             if ui.ibutton("font_manager.add_font").clicked() {
                 actions.push(Action::AddFont);
+                ui.close();
+            }
+            if gallery
+                && ui
+                    .ibutton("font_gallery.open")
+                    .rich_tip(crate::ui::tips::pair("font_gallery.open", "font_gallery.open_tip"))
+                    .clicked()
+            {
+                actions.push(Action::Gallery);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .ibutton("font_manager.import_collections")
+                .rich_tip(crate::ui::tips::keyed("font_manager.import_collections"))
+                .clicked()
+            {
+                actions.push(Action::ImportCollections);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    !prefs.collections.is_empty(),
+                    crate::ui::btn_icons::Ib::new("font_manager.export_collections"),
+                )
+                .rich_tip(crate::ui::tips::keyed("font_manager.export_collections"))
+                .clicked()
+            {
+                actions.push(Action::ExportCollections);
                 ui.close();
             }
         })
@@ -2791,6 +2969,45 @@ mod tests {
         assert_eq!(weight_class(350), 400);
         assert_eq!(weight_class(949), 900);
         assert_eq!((width_class(3), width_class(5), width_class(7)), (0, 1, 2));
+    }
+
+    #[test]
+    fn collection_files_are_read_and_written_4959() {
+        // The layout of the file attached to #4959.
+        let xml = "<?xml version=\"1.0\"?>\r\n<Export><MonitoredFolders><folder path=\"C:\\Fonts\\\" enabled=\"true\"/></MonitoredFolders><UserGroups>\
+            <group name=\"Antigas e \u{c9}poca\"><font DBFamily=\"\u{2402}Candlebright\u{2403}\" DBSubFamily=\"\u{2402}Regular\u{2403}\" DBWeight=\"400\"/>\
+            <font DBFamily=\"\u{2402}Young Heart\u{2403}\" DBSubFamily=\"\u{2402}Regular\u{2403}\"/><font DBFamily=\"\u{2402}Young Heart\u{2403}\" DBSubFamily=\"\u{2402}Regular\u{2403}\"/></group>\
+            <group name=\"Giz &amp; Kids\"><font DBFamily=\"\u{2402}Video Star\u{2403}\" DBSubFamily=\"\u{2402}Bold\u{2403}\"/></group></UserGroups></Export>";
+        let read = parse_collections_xml(xml).expect("collections");
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].name, "Antigas e \u{c9}poca");
+        assert_eq!(read[0].fonts, vec!["Candlebright|Regular", "Young Heart|Regular"]);
+        assert_eq!(read[1].name, "Giz & Kids");
+        assert_eq!(read[1].fonts, vec!["Video Star|Bold"]);
+        assert!(parse_collections_xml("<svg/>").is_none());
+        assert!(parse_collections_xml("not xml").is_none());
+
+        // A face kept by family and style is listed by the collection.
+        let mut r = face("Video Star", "Bold", 700, false);
+        r.postscript = "VideoStar-Bold".into();
+        assert_eq!(keep(vec![r.clone()], &read[1].fonts).len(), 1);
+
+        // Merging: a collection of the same name takes what it lacks.
+        let mut mine = vec![FontCollection {
+            name: "Giz & Kids".into(),
+            fonts: vec!["VideoStar-Bold".into()],
+        }];
+        assert_eq!(merge_collections(&mut mine, xml), 2);
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine[0].fonts, vec!["VideoStar-Bold", "Video Star|Bold"]);
+        assert_eq!(merge_collections(&mut mine, "<a/>"), 0);
+
+        // Written and read back, by family and style.
+        let out = collections_xml(&mine, &[r]);
+        assert!(out.contains("<group name=\"Giz &amp; Kids\">"));
+        let back = parse_collections_xml(&out).unwrap();
+        assert_eq!(back[0].fonts, vec!["Video Star|Bold"]);
+        assert_eq!(back[1].fonts, read[0].fonts);
     }
 
     #[test]

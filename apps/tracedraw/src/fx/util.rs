@@ -18,6 +18,81 @@ pub fn rgb(c: u32) -> [u8; 3] {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8]
 }
 
+/// The picture with every fully transparent pixel given the colour of
+/// the nearest pixel that shows (its alpha stays 0), or `None` when no
+/// pixel is fully transparent or none shows. The colour kept under a
+/// fully transparent pixel is whatever the picture's maker left there,
+/// often black or white: an effect that looks at a pixel's neighbours
+/// without weighing them by their alpha drew that colour into the edge
+/// of a cut-out as a dark or light fringe. With the nearest colour that
+/// shows there instead, the edge goes on as the picture does.
+pub fn shown_colour_under_clear(img: &RgbaImage) -> Option<RgbaImage> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let raw = img.as_raw();
+    let n = w * h;
+    let clear = raw.chunks_exact(4).filter(|p| p[3] == 0).count();
+    if clear == 0 || clear == n || n > u32::MAX as usize - 1 {
+        return None;
+    }
+    // For each pixel the nearest one that shows, found in two sweeps
+    // that hand the answer on from neighbour to neighbour.
+    const NONE: u32 = u32::MAX;
+    let mut near: Vec<u32> = raw
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, p)| if p[3] == 0 { NONE } else { i as u32 })
+        .collect();
+    let far = |x: usize, y: usize, s: u32| -> u64 {
+        let (sx, sy) = (s as usize % w, s as usize / w);
+        let (dx, dy) = (x.abs_diff(sx) as u64, y.abs_diff(sy) as u64);
+        dx * dx + dy * dy
+    };
+    let take = |near: &mut Vec<u32>, x: usize, y: usize, nx: isize, ny: isize| {
+        if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+            return;
+        }
+        let s = near[ny as usize * w + nx as usize];
+        if s == NONE {
+            return;
+        }
+        let at = y * w + x;
+        if near[at] == NONE || far(x, y, s) < far(x, y, near[at]) {
+            near[at] = s;
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            if raw[(y * w + x) * 4 + 3] != 0 {
+                continue;
+            }
+            let (xi, yi) = (x as isize, y as isize);
+            for (nx, ny) in [(xi - 1, yi), (xi - 1, yi - 1), (xi, yi - 1), (xi + 1, yi - 1)] {
+                take(&mut near, x, y, nx, ny);
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            if raw[(y * w + x) * 4 + 3] != 0 {
+                continue;
+            }
+            let (xi, yi) = (x as isize, y as isize);
+            for (nx, ny) in [(xi + 1, yi), (xi + 1, yi + 1), (xi, yi + 1), (xi - 1, yi + 1)] {
+                take(&mut near, x, y, nx, ny);
+            }
+        }
+    }
+    let mut out = img.clone();
+    for (i, p) in out.chunks_exact_mut(4).enumerate() {
+        let s = near[i];
+        if p[3] == 0 && s != NONE {
+            let s = s as usize * 4;
+            p[..3].copy_from_slice(&raw[s..s + 3]);
+        }
+    }
+    Some(out)
+}
+
 /// A new image from `f(x, y, pixel)`.
 pub fn map_px(img: &RgbaImage, f: impl Fn(u32, u32, &Rgba<u8>) -> Rgba<u8>) -> RgbaImage {
     let mut out = ImageBuffer::new(img.width(), img.height());
@@ -194,39 +269,90 @@ fn box_pass(buf: &[[f32; 4]], w: u32, h: u32, r: i64, horizontal: bool) -> Vec<[
     out
 }
 
-/// Radii of three box blurs whose result is close to a Gaussian of
-/// `sigma` (their variances add up to sigma squared).
-fn box_radii(sigma: f32) -> [i64; 3] {
-    let n = 3.0;
-    let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
-    let mut wl = ideal.floor() as i64;
-    if wl % 2 == 0 {
-        wl -= 1;
+/// A box average along rows or columns whose radius may have a
+/// fraction: `n` whole pixels each side at full weight and the next one
+/// each side at the fraction (#4666: whole-pixel boxes made blurs of
+/// nearby radii come out the same, and the radius jump in steps).
+fn ext_box_pass(buf: &[[f32; 4]], w: u32, h: u32, n: i64, frac: f32, horizontal: bool) -> Vec<[f32; 4]> {
+    if frac <= 1e-4 {
+        return box_pass(buf, w, h, n, horizontal);
     }
-    let wu = wl + 2;
-    let wlf = wl as f32;
-    let m = ((12.0 * sigma * sigma - n * wlf * wlf - 4.0 * n * wlf - 3.0 * n) / (-4.0 * wlf - 4.0))
-        .round() as i64;
-    std::array::from_fn(|i| {
-        if (i as i64) < m {
-            (wl - 1) / 2
+    let (len, lines) = if horizontal {
+        (w as i64, h as i64)
+    } else {
+        (h as i64, w as i64)
+    };
+    let at = |line: i64, i: i64| -> usize {
+        let i = i.clamp(0, len - 1);
+        if horizontal {
+            (line * w as i64 + i) as usize
         } else {
-            (wu - 1) / 2
+            (i * w as i64 + line) as usize
         }
-    })
+    };
+    let norm = 1.0 / ((2 * n + 1) as f32 + 2.0 * frac);
+    let mut out = vec![[0f32; 4]; buf.len()];
+    for line in 0..lines {
+        // The full-weight sum over i - n ..= i + n, kept running.
+        let mut acc = [0f32; 4];
+        for i in -n..=n {
+            let p = buf[at(line, i)];
+            for c in 0..4 {
+                acc[c] += p[c];
+            }
+        }
+        for i in 0..len {
+            let (l, r) = (buf[at(line, i - n - 1)], buf[at(line, i + n + 1)]);
+            let mut o = [0f32; 4];
+            for c in 0..4 {
+                o[c] = (acc[c] + frac * (l[c] + r[c])) * norm;
+            }
+            out[at(line, i)] = o;
+            let sub = buf[at(line, i - n)];
+            for c in 0..4 {
+                acc[c] += r[c] - sub[c];
+            }
+        }
+    }
+    out
 }
 
+/// How many box passes [`gaussian`] makes for a large blur: four come
+/// closer to the bell shape than three, with softer shoulders.
+const BOX_PASSES: usize = 4;
+
+/// The whole radius and the fraction of a box with a fractional edge
+/// whose variance is `v` (pixels squared).
+fn ext_box_for(v: f32) -> (i64, f32) {
+    let v = v.max(0.0) as f64;
+    let n = (((1.0 + 12.0 * v).sqrt() - 1.0) / 2.0).floor().max(0.0);
+    let base = n * (n + 1.0) / 3.0;
+    let denom = 2.0 * ((n + 1.0) * (n + 1.0) - v);
+    let frac = if denom > 0.0 {
+        ((2.0 * n + 1.0) * (v - base) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (n as i64, frac as f32)
+}
+
+/// Blurs up to this sigma use the exact bell-shaped kernel.
+const EXACT_SIGMA: f32 = 6.0;
+
 /// Gaussian blur of every channel with premultiplied alpha, so colours
-/// do not darken toward transparent edges. Small blurs use the exact
-/// kernel, larger ones three box blurs (the same spread, in time that
-/// does not grow with the radius).
+/// do not darken toward transparent edges. Blurs up to [`EXACT_SIGMA`]
+/// use the exact kernel; larger ones [`BOX_PASSES`] box blurs with
+/// fractional edges, whose variances add up to sigma squared (the same
+/// spread for any radius, in time that does not grow with it). The
+/// result is rounded to 8 bits with a fraction of a level of fixed
+/// noise, so soft gradients show no steps (#4666).
 pub fn gaussian(img: &RgbaImage, sigma: f32) -> RgbaImage {
     let (w, h) = img.dimensions();
     if sigma <= 0.05 || !sigma.is_finite() || w == 0 || h == 0 {
         return img.clone();
     }
     let mut buf = premultiplied(img);
-    if sigma < 2.0 {
+    if sigma < EXACT_SIGMA {
         let r = (sigma * 3.0).ceil() as i64;
         let mut k: Vec<f32> = (-r..=r)
             .map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp())
@@ -238,14 +364,35 @@ pub fn gaussian(img: &RgbaImage, sigma: f32) -> RgbaImage {
         buf = convolve(&buf, w, h, &k, true);
         buf = convolve(&buf, w, h, &k, false);
     } else {
-        for r in box_radii(sigma.min(4096.0)) {
-            if r > 0 {
-                buf = box_pass(&buf, w, h, r, true);
-                buf = box_pass(&buf, w, h, r, false);
-            }
+        let sigma = sigma.min(4096.0);
+        let (n, frac) = ext_box_for(sigma * sigma / BOX_PASSES as f32);
+        for _ in 0..BOX_PASSES {
+            buf = ext_box_pass(&buf, w, h, n, frac, true);
+            buf = ext_box_pass(&buf, w, h, n, frac, false);
         }
     }
-    straight(&buf, w, h)
+    straight_dithered(&buf, w, h)
+}
+
+/// [`straight`] with fixed noise of under half a level added before
+/// rounding, so a gradient spread over many pixels rounds into a fine
+/// grain instead of bands; a flat area stays exactly as it was.
+fn straight_dithered(buf: &[[f32; 4]], w: u32, h: u32) -> RgbaImage {
+    ImageBuffer::from_fn(w, h, |x, y| {
+        let p = buf[(y * w + x) as usize];
+        let d = (hash01(x, y, 4666) - 0.5) * 0.9;
+        let a = p[3] + d;
+        if a <= 0.5 {
+            return Rgba([0, 0, 0, 0]);
+        }
+        let k = 255.0 / p[3].max(1e-6);
+        Rgba([
+            clamp8(p[0] * k + d),
+            clamp8(p[1] * k + d),
+            clamp8(p[2] * k + d),
+            clamp8(a),
+        ])
+    })
 }
 
 /// Add a pixel to a premultiplied sum (colour times alpha, and alpha).
@@ -512,6 +659,38 @@ pub fn shade(h: &[f32], w: u32, hgt: u32, angle: f32, depth: f32) -> Vec<f32> {
     out
 }
 
+/// Shade a height field as [`shade`] does, with the slopes measured
+/// against the picture's own: at `depth` 1 the steepest tenth of its
+/// slopes are fully lit or fully shadowed, whatever the picture's size,
+/// blur or contrast (D#4341: a photo's slopes span a few hundredths per
+/// pixel, so a fixed scale left the relief all but invisible). A flat
+/// picture stays flat (0.5).
+pub fn shade_relative(h: &[f32], w: u32, hgt: u32, angle: f32, depth: f32) -> Vec<f32> {
+    let at = |x: i64, y: i64| -> f32 {
+        let x = x.clamp(0, w as i64 - 1) as u32;
+        let y = y.clamp(0, hgt as i64 - 1) as u32;
+        h[(y * w + x) as usize]
+    };
+    let mut slopes: Vec<f32> = Vec::with_capacity(h.len());
+    for y in 0..hgt as i64 {
+        for x in 0..w as i64 {
+            let dx = at(x + 1, y) - at(x - 1, y);
+            let dy = at(x, y + 1) - at(x, y - 1);
+            let m = dx.hypot(dy);
+            if m > 1e-4 {
+                slopes.push(m);
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return vec![0.5; h.len()];
+    }
+    let k = (slopes.len() * 9 / 10).min(slopes.len() - 1);
+    let (_, steep, _) = slopes.select_nth_unstable_by(k, f32::total_cmp);
+    let scale = 0.5 / steep.max(1e-4);
+    shade(h, w, hgt, angle, depth * scale)
+}
+
 pub fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
@@ -599,6 +778,54 @@ mod tests {
             assert!(p[0] > 245, "{p:?}");
         }
         assert!(b.get_pixel(12, 20)[3] > 0 && b.get_pixel(20, 20)[3] < 255);
+    }
+
+    /// #4666: a large blur follows the radius smoothly (no whole-pixel
+    /// steps), stays close to the exact bell curve, and a soft edge
+    /// rounds into grain rather than bands.
+    #[test]
+    fn large_blurs_follow_fractional_radii_without_steps() {
+        // A hard black-to-white edge across a wide strip.
+        let edge: RgbaImage =
+            ImageBuffer::from_fn(240, 4, |x, _| if x < 120 { Rgba([0, 0, 0, 255]) } else { Rgba([255, 255, 255, 255]) });
+        let profile = |sigma: f32| -> Vec<f32> {
+            let b = gaussian(&edge, sigma);
+            (0..240).map(|x| (0..4).map(|y| b.get_pixel(x, y)[0] as f32).sum::<f32>() / 4.0).collect()
+        };
+        // The exact blurred edge: the normal distribution's integral.
+        let erf_edge = |x: f32, sigma: f32| -> f32 {
+            let t = (x + 0.5 - 120.0) / (sigma * std::f32::consts::SQRT_2);
+            // Abramowitz and Stegun 7.1.26.
+            let s = t.signum();
+            let t = t.abs();
+            let k = 1.0 / (1.0 + 0.327_591_1 * t);
+            let y = 1.0
+                - (((((1.061_405_4 * k - 1.453_152_1) * k) + 1.421_413_8) * k - 0.284_496_74) * k + 0.254_829_6)
+                    * k
+                    * (-t * t).exp();
+            127.5 * (1.0 + s * y)
+        };
+        let mut last: Option<Vec<f32>> = None;
+        for sigma in [10.0f32, 10.25, 10.5, 10.75, 11.0] {
+            let p = profile(sigma);
+            let worst = (60..180).map(|x| (p[x as usize] - erf_edge(x as f32, sigma)).abs()).fold(0.0, f32::max);
+            assert!(worst < 2.5, "sigma {sigma}: {worst}");
+            if let Some(prev) = &last {
+                // A quarter of a pixel more radius changes the result.
+                assert!(prev.iter().zip(&p).any(|(a, b)| (a - b).abs() >= 0.5), "sigma {sigma}");
+            }
+            last = Some(p);
+        }
+        // Rounded with grain: along the slope, neighbouring columns of
+        // one row are not all equal in runs as long as the plain rounding
+        // makes them.
+        let b = gaussian(&edge, 40.0);
+        let rows_differ = (60..180).filter(|&x| b.get_pixel(x, 0)[0] != b.get_pixel(x, 1)[0]).count();
+        assert!(rows_differ > 10, "{rows_differ}");
+        // A flat colour stays exactly flat.
+        let flat: RgbaImage = ImageBuffer::from_pixel(50, 30, Rgba([10, 200, 77, 255]));
+        assert!(gaussian(&flat, 25.0).pixels().all(|p| *p == Rgba([10, 200, 77, 255])));
+        assert!(gaussian(&flat, 3.0).pixels().all(|p| *p == Rgba([10, 200, 77, 255])));
     }
 
     #[test]

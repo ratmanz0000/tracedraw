@@ -1287,6 +1287,8 @@ mod tests {
     #[test]
     fn custom_hyphens_turn_hyphenation_on_and_break_words() {
         let mut app = App::headless();
+        app.settings.hyphens_when_typing = true;
+        app.settings.hyphens_when_pasting = true;
         app.settings.custom_hyphens = vec![("en".into(), "TraceDraw".into(), "Trace-Draw".into())];
         install_custom_hyphens(&app);
         assert_eq!(tracedraw_text::hyphen::break_points("tracedraw"), vec![5]);

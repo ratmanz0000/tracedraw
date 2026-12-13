@@ -20,15 +20,18 @@ pub enum FountainKind {
     /// [`Fountain::points`]): each spot takes the colours of the points
     /// near it, the nearest the most.
     Points,
+    /// A diamond round the centre: `t = |u| + |v|` (#5584).
+    Diamond,
 }
 
 impl FountainKind {
     /// Every kind, in the order the fill editor lists them.
-    pub const ALL: [FountainKind; 6] = [
+    pub const ALL: [FountainKind; 7] = [
         FountainKind::Linear,
         FountainKind::Radial,
         FountainKind::Conical,
         FountainKind::Square,
+        FountainKind::Diamond,
         FountainKind::Shaped,
         FountainKind::Points,
     ];
@@ -188,6 +191,11 @@ pub struct Fountain {
     /// out ([`smoothstep`]) instead of running straight.
     #[serde(default, skip_serializing_if = "is_default")]
     pub smooth: bool,
+    /// Sharp: no blend at all; each stop's colour holds up to the edge
+    /// with the next stop's, a hard edge at the blend's midpoint (moved
+    /// by the stop's midpoint and the acceleration) (#5192).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sharp: bool,
     /// Acceleration, -100 to 100: skews the midpoint of every blend, on
     /// top of each stop's own `mid`. Positive pulls the midpoints toward
     /// the start (the colours change fast at first), negative toward the
@@ -227,7 +235,8 @@ pub struct Fountain {
 /// (the end and the skew handle on the ellipse's two half axes). Conical:
 /// the angle of `(u, v)` from the end, mirrored as the conical fill is.
 /// Square: `t = max(|u|, |v|)` (the end and the skew handle on the
-/// parallelogram's half axes).
+/// parallelogram's half axes). Diamond: `t = |u| + |v|`, the same
+/// handles at its corners.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FountainHandles {
     pub start: Point,
@@ -297,6 +306,7 @@ impl Fountain {
             blend_direction: ColorBlend::Direct,
             steps: Self::SMOOTH_STEPS,
             smooth: false,
+            sharp: false,
             acceleration: 0,
             handles: None,
             dither: false,
@@ -316,12 +326,20 @@ impl Fountain {
         self.band_count() < Self::SMOOTH_STEPS
     }
 
+    /// Drawn with hard edges only: colour bands, or sharp colours that
+    /// change at the nodes (#5192). Exports keep such a fill's stops as
+    /// they are rather than sampling them.
+    pub fn hard_edged(&self) -> bool {
+        self.stepped() || self.sharp
+    }
+
     /// Any of the blend settings is off its default: a hue direction,
     /// steps, the smooth transition or an acceleration.
     pub fn has_blend_options(&self) -> bool {
         self.blend_direction != ColorBlend::Direct
             || self.stepped()
             || self.smooth
+            || self.sharp
             || self.acceleration != 0
     }
 
@@ -510,6 +528,7 @@ impl Fountain {
                 }
             }
             FountainKind::Square => u.abs().max(v.abs()),
+            FountainKind::Diamond => u.abs() + v.abs(),
             FountainKind::Shaped | FountainKind::Points => return None,
         })
     }
@@ -557,7 +576,7 @@ impl Fountain {
                     skew: Point::new(o.x - sa, o.y + ca),
                 }
             }
-            FountainKind::Square => {
+            FountainKind::Square | FountainKind::Diamond => {
                 let o = self.offset;
                 FountainHandles {
                     start: o,
@@ -714,6 +733,9 @@ impl Fountain {
     /// [`Self::band_param`] and [`Self::sample_blended`].
     pub fn blended_stops(&self) -> Vec<Stop> {
         let base = self.sorted_stops();
+        if self.sharp {
+            return sharp_stops(&base, |st| self.blend_mid(st));
+        }
         let mut out: Vec<Stop> = Vec::with_capacity(base.len());
         for (i, s) in base.iter().enumerate() {
             out.push(Stop { mid: 0.5, ..*s });
@@ -920,6 +942,7 @@ impl Fountain {
     pub fn to_plain(&self, max_stops: usize) -> Fountain {
         if self.runs_once()
             && self.kind != FountainKind::Shaped
+            && self.kind != FountainKind::Diamond
             && !self.has_midpoints()
             && !self.has_blend_options()
         {
@@ -948,7 +971,7 @@ impl Fountain {
         }
         Fountain {
             kind: match self.kind {
-                FountainKind::Shaped => FountainKind::Square,
+                FountainKind::Shaped | FountainKind::Diamond => FountainKind::Square,
                 FountainKind::Points => FountainKind::Radial,
                 k => k,
             },
@@ -963,6 +986,7 @@ impl Fountain {
             blend_direction: ColorBlend::Direct,
             steps: Self::SMOOTH_STEPS,
             smooth: false,
+            sharp: false,
             acceleration: 0,
             handles: None,
             dither: self.dither,
@@ -970,6 +994,41 @@ impl Fountain {
             spreads: Vec::new(),
         }
     }
+}
+
+/// `stops` (sorted, at least two) with no blends (#5192): each stop's
+/// colour and opacity held flat until the edge to the next one, where a
+/// second stop at the same place starts the next colour (equal positions
+/// are a hard edge to every reader of the stops). `mid` gives each
+/// edge's place between its two stops (0..1 of the way; the midpoint,
+/// so the first and last colours get a share as wide as the others).
+pub fn sharp_stops(stops: &[Stop], mid: impl Fn(&Stop) -> f64) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::with_capacity(stops.len() * 2);
+    for (i, s) in stops.iter().enumerate() {
+        if i == 0 {
+            out.push(Stop { mid: 0.5, ..*s });
+        }
+        let Some(next) = stops.get(i + 1) else {
+            continue;
+        };
+        let m = mid(s);
+        let m = if m.is_finite() { m.clamp(0.0, 1.0) } else { 0.5 };
+        let edge = s.pos + (next.pos - s.pos) * m;
+        out.push(Stop {
+            pos: edge,
+            mid: 0.5,
+            ..*s
+        });
+        out.push(Stop {
+            pos: edge,
+            mid: 0.5,
+            ..*next
+        });
+        if i + 2 == stops.len() {
+            out.push(Stop { mid: 0.5, ..*next });
+        }
+    }
+    out
 }
 
 /// Colour at `t` along `stops` (sorted by position): the two around it
@@ -1221,6 +1280,17 @@ impl PatternPlacement {
     /// Today's tiling: nothing set.
     pub fn is_default(&self) -> bool {
         *self == PatternPlacement::default()
+    }
+
+    /// The placement of a pattern given to an object in the program: as
+    /// [`PatternPlacement::default`], with the tiles following the
+    /// object (they move, scale and turn with it). The plain default stays
+    /// as it is for drawings saved without the field.
+    pub fn with_object() -> PatternPlacement {
+        PatternPlacement {
+            transform_with_object: true,
+            ..PatternPlacement::default()
+        }
     }
 
     /// A placement with every value usable: nothing infinite, the shift
@@ -3351,6 +3421,18 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn patterns_made_in_the_program_follow_their_object() {
+        let p = PatternPlacement::with_object();
+        assert!(p.transform_with_object);
+        assert_eq!(
+            PatternPlacement { transform_with_object: false, ..p },
+            PatternPlacement::default()
+        );
+        // Drawings saved without the field keep the page-anchored tiles.
+        assert!(!PatternPlacement::default().transform_with_object);
+    }
+
     /// A run of width nodes, each wider than the last, widens in one
     /// smooth sweep: the reach keeps climbing through every node instead
     /// of levelling off at each, which made a staircase of bumps along
@@ -3999,6 +4081,71 @@ mod tests {
         assert_eq!(back, g);
     }
 
+    /// A sharp fill has no blends (#5192): each node's colour holds up to
+    /// the edge half way to the next node, where it changes at once; the
+    /// midpoint and the acceleration move the edges; the resolved stops
+    /// keep them (two stops at each edge) and it survives a save.
+    #[test]
+    fn sharp_fountains_change_colour_at_hard_edges() {
+        let mut f = black_white();
+        f.stops.insert(1, Stop::new(0.4, Color::rgb8(255, 0, 0)));
+        f.sharp = true;
+        f.smooth = true;
+        assert!(f.hard_edged() && f.has_blend_options());
+        let (black, red, white) = ([0, 0, 0], [255, 0, 0], [255, 255, 255]);
+        let at = |f: &Fountain, t: f64| f.color_at(t).to_rgb8();
+        // Edges half way: at 0.2 and at 0.7.
+        for (t, c) in [
+            (0.0, black),
+            (0.19, black),
+            (0.21, red),
+            (0.69, red),
+            (0.71, white),
+            (1.0, white),
+        ] {
+            assert_eq!(at(&f, t), c, "at {t}");
+        }
+        let r = f.resolved_stops();
+        assert!(
+            r.windows(2).any(|w| (w[0].pos - 0.2).abs() < 1e-9
+                && (w[1].pos - 0.2).abs() < 1e-9
+                && w[0].color.to_rgb8() == black
+                && w[1].color.to_rgb8() == red),
+            "{r:?}"
+        );
+        for k in 0..=200 {
+            let t = (k as f64 + 0.37) / 201.0;
+            assert_eq!(at(&f, t), sample_stops(&r, t).to_rgb8(), "at {t}");
+        }
+        // The midpoint moves an edge: the first at a quarter of the way.
+        f.stops[0].mid = 0.25;
+        assert_eq!(at(&f, 0.11), red);
+        // The acceleration pulls every edge toward its start.
+        f.stops[0].mid = 0.5;
+        f.acceleration = 50;
+        assert_eq!(at(&f, 0.11), red);
+        assert_eq!(at(&f, 0.56), white);
+        f.acceleration = 0;
+        // Mirrored, the colours step out and back.
+        f.bilinear = true;
+        assert_eq!(at(&f, 0.05), black);
+        assert_eq!(at(&f, 0.25), red);
+        assert_eq!(at(&f, 0.5), white);
+        assert_eq!(at(&f, 0.75), red);
+        let json = serde_json::to_string(&f).expect("json");
+        assert!(json.contains("\"sharp\":true"), "{json}");
+        let back: Fountain = serde_json::from_str(&json).expect("reads");
+        assert_eq!(back, f);
+        // Off by default, and not written then.
+        let plain = black_white();
+        assert!(!plain.sharp && !plain.hard_edged());
+        assert!(!serde_json::to_string(&plain).expect("json").contains("sharp"));
+        // Two colours: half each.
+        let mut two = black_white();
+        two.sharp = true;
+        assert_eq!((at(&two, 0.49), at(&two, 0.51)), (black, white));
+    }
+
     /// A 4-step black to white fill is four greys with hard edges between
     /// them, the end colours first and last; the resolved stops carry the
     /// bands as a pair of stops each (#1208).
@@ -4603,11 +4750,15 @@ pub fn head_size_for_width(width: f64) -> (f64, f64) {
 /// there so neither its end nor its cap shows past or beside the head
 /// (#2981). An arrow hides it well inside its triangle, round, square and diamond
 /// heads up to their middle, a bar up to its middle, an open arrow up to
-/// the inside of its point. Custom heads keep the whole line.
+/// the inside of its point. A custom head hides it from the first place
+/// back from its tip where it spans the whole line width (#5502: a line
+/// as wide as a slim head's middle showed its end beside the tip); none
+/// such, it keeps the whole line.
 fn head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
     let t = w.max(0.2);
     match kind {
-        Arrowhead::None | Arrowhead::Custom { .. } => 0.0,
+        Arrowhead::None => 0.0,
+        Arrowhead::Custom { .. } => custom_head_cover(kind, size, w),
         Arrowhead::Arrow => size * 0.7,
         Arrowhead::OpenArrow => t * std::f64::consts::SQRT_2,
         Arrowhead::Circle | Arrowhead::Square => size * 0.35,
@@ -4616,12 +4767,38 @@ fn head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
     }
 }
 
+/// See [`head_cover`]: how far back from the tip (the origin) a custom
+/// head first holds the line's middle and both its edges, scanned in
+/// steps of a fiftieth of the head's length; 0 when it never does.
+fn custom_head_cover(kind: &Arrowhead, size: f64, w: f64) -> f64 {
+    use crate::geometry::Shape as _;
+    let Some(p) = head_outline(kind, size, w) else {
+        return 0.0;
+    };
+    let b = p.bounding_box();
+    let back = -b.x0;
+    if !(back.is_finite() && back > 1e-9 && b.x1 <= back) {
+        return 0.0;
+    }
+    let half = w.max(0.05) * 0.5;
+    let inside = |x: f64, y: f64| p.winding(Point::new(x, y)) != 0;
+    let step = back / 50.0;
+    (1..=50)
+        .map(|k| k as f64 * step)
+        .find(|&d| inside(-d, 0.0) && inside(-d, half) && inside(-d, -half))
+        // A little further in, so the line's cut end is surely covered.
+        .map(|d| (d + step).min(back))
+        .unwrap_or(0.0)
+}
+
 /// The subpaths of `path`, each starting with its MoveTo.
 fn subpaths(path: &crate::geometry::BezPath) -> Vec<crate::geometry::BezPath> {
     use crate::geometry::{BezPath, PathEl};
     let mut out: Vec<BezPath> = Vec::new();
     for el in path.elements() {
-        if matches!(el, PathEl::MoveTo(_)) || out.is_empty() {
+        // What comes before the first MoveTo (a damaged file) has no
+        // start to be drawn from.
+        if matches!(el, PathEl::MoveTo(_)) {
             out.push(BezPath::new());
         }
         if let Some(last) = out.last_mut() {
@@ -4682,6 +4859,27 @@ fn point_back(sub: &crate::geometry::BezPath, len: f64, from_end: bool) -> Optio
     })
 }
 
+/// The outward direction of `sub` at its end (or its start), as its last
+/// (first) segment leaves it: the direction of the end node's control
+/// handle, or of a straight segment. `None` when the segment gives none
+/// there (a handle drawn into its node).
+fn end_direction(sub: &crate::geometry::BezPath, from_end: bool) -> Option<Vec2> {
+    use kurbo::{ParamCurve, ParamCurveDeriv, PathSeg};
+    let segs: Vec<PathSeg> = sub.segments().collect();
+    let seg = if from_end { *segs.last()? } else { *segs.first()? };
+    let len = (seg.end() - seg.start()).hypot().max(1e-9);
+    let d = match seg {
+        PathSeg::Line(l) => l.p1 - l.p0,
+        PathSeg::Quad(q) => q.deriv().eval(if from_end { 1.0 } else { 0.0 }).to_vec2(),
+        PathSeg::Cubic(c) => c.deriv().eval(if from_end { 1.0 } else { 0.0 }).to_vec2(),
+    };
+    if d.hypot() <= len * 1e-6 {
+        return None;
+    }
+    let d = d.normalize();
+    Some(if from_end { d } else { -d })
+}
+
 /// Arrowhead outlines (page space) for an open path's ends, sized by the
 /// outline width (hairlines use 0.25 mm) and each end's placement (size,
 /// offset, mirror, rotation; the end takes the start's head and
@@ -4694,6 +4892,12 @@ pub fn arrowhead_paths(
 ) -> Vec<crate::geometry::BezPath> {
     use crate::geometry::{BezPath, PathEl, Shape as _, Vec2};
     let (size, w) = head_size_for_width(stroke.width);
+    // A damaged file can hold a point as far as a number goes: a curve to
+    // it has more pieces than memory holds, and such a line has no end to
+    // put a head on.
+    if !crate::geometry::within_reach(path) {
+        return Vec::new();
+    }
     let mut pts: Vec<Point> = Vec::new();
     let mut closed = false;
     kurbo::flatten(path.elements().iter().copied(), 0.05, &mut |el| match el {
@@ -4723,11 +4927,18 @@ pub fn arrowhead_paths(
      -> Option<BezPath> {
         let outline = head_outline(kind, size, w)?;
         let reach = (-outline.bounding_box().x0).max(0.0) * at.scale();
+        // Along the line's direction at its very end: the way the end
+        // node's control handle points, so the head turns with the handle
+        // as it is dragged (#5094). A handle drawn into its node gives no
+        // direction there: then from the point the head's length reaches
+        // back to on the line (#2981).
+        let along = sub.and_then(|s| end_direction(s, from_end));
         let back = sub
-            .filter(|_| reach > 1e-6 && !at.mirror_h)
+            .filter(|_| along.is_none() && reach > 1e-6 && !at.mirror_h)
             .and_then(|s| point_back(s, reach, from_end));
-        let dir = match back {
-            Some(b) if (tip - b).hypot() > 1e-9 => (tip - b).normalize(),
+        let dir = match (along, back) {
+            (Some(d), _) => d,
+            (None, Some(b)) if (tip - b).hypot() > 1e-9 => (tip - b).normalize(),
             _ => last.normalize(),
         };
         if !dir.x.is_finite() {
@@ -4931,12 +5142,19 @@ mod arrowhead_tests {
             cut.elements()[1],
             crate::geometry::PathEl::CurveTo(..)
         ));
+        // A custom head hides the line from where it first spans its
+        // whole width (#5502): the line stops inside the head, short of
+        // its tip, so its end shows neither past nor beside a slim tip.
+        let custom = Stroke {
+            start_arrow: Arrowhead::None,
+            end_arrow: Arrowhead::from_shape_path(&triangle(), "Tri"),
+            ..stroke.clone()
+        };
+        let b = arrowhead_stroke_path(&line, &custom)
+            .expect("cut under the custom head")
+            .bounding_box();
+        assert!(b.x1 < 50.0 - 0.1 && b.x1 > 50.0 - size, "{b:?}");
         for kept in [
-            Stroke {
-                start_arrow: Arrowhead::None,
-                end_arrow: Arrowhead::from_shape_path(&triangle(), "Tri"),
-                ..stroke.clone()
-            },
             Stroke {
                 start_arrow: Arrowhead::None,
                 end_head: ArrowheadPlacement {
@@ -4960,54 +5178,49 @@ mod arrowhead_tests {
         assert!(arrowhead_stroke_path(&triangle(), &stroke).is_none());
     }
 
-    /// #2981: on a curve a head points from where its length reaches back
-    /// to on the curve, so its back sits on the line; along the tangent
-    /// at the very end it stood off a tight curve.
+    /// #5094: a head on a curve lies along the line's direction at its
+    /// end, the way the end node's control handle points, so it turns
+    /// with the handle as that is dragged; with the handle drawn into its
+    /// node it points from where its length reaches back to on the curve
+    /// (#2981). The tip stays at the curve's end.
     #[test]
-    fn a_head_on_a_curve_sits_on_the_curve() {
-        use crate::geometry::{Circle, Shape as _};
-        // A quarter circle of radius 8 mm, ending going up.
-        let arc = Circle::new((0.0, 0.0), 8.0).to_path(1e-4);
-        let mut quarter = BezPath::new();
-        let mut started = false;
-        for seg in arc.segments() {
-            use kurbo::ParamCurve as _;
-            let (a, b) = (seg.start(), seg.end());
-            if a.y >= -1e-9 && b.y >= -1e-9 && a.x >= -1e-9 && b.x >= -1e-9 {
-                if !started {
-                    quarter.move_to(a);
-                    started = true;
-                }
-                quarter.push(seg.as_path_el());
-            }
-        }
+    fn a_head_on_a_curve_follows_the_end_handle() {
         let stroke = Stroke {
             end_arrow: Arrowhead::Arrow,
             ..Stroke::new(Color::BLACK, 1.0)
         };
-        let heads = arrowhead_paths(&quarter, &stroke);
-        assert_eq!(heads.len(), 1);
-        // The middle of the arrow's two back corners lies on the circle.
-        let pts: Vec<Point> = heads[0]
-            .elements()
-            .iter()
-            .filter_map(|e| match e {
-                crate::geometry::PathEl::MoveTo(p) | crate::geometry::PathEl::LineTo(p) => Some(*p),
-                _ => None,
-            })
-            .collect();
-        let back = pts[1].midpoint(pts[2]);
-        let r = back.to_vec2().hypot();
-        // (A chord as long as the head, not its arc: a hundredth of a
-        // millimetre out; along the tangent it was most of a millimetre.)
-        assert!((r - 8.0).abs() < 0.05, "{back:?} at {r}");
-        // The tip stays at the curve's end.
-        let end = quarter
-            .elements()
-            .last()
-            .and_then(|e| e.end_point())
-            .unwrap();
-        assert!((pts[0] - end).hypot() < 1e-6);
+        let axis = |curve: &BezPath| {
+            let heads = arrowhead_paths(curve, &stroke);
+            assert_eq!(heads.len(), 1);
+            let pts: Vec<Point> = heads[0]
+                .elements()
+                .iter()
+                .filter_map(|e| match e {
+                    crate::geometry::PathEl::MoveTo(p) | crate::geometry::PathEl::LineTo(p) => {
+                        Some(*p)
+                    }
+                    _ => None,
+                })
+                .collect();
+            (pts[0], (pts[0] - pts[1].midpoint(pts[2])).normalize())
+        };
+        let end = Point::new(40.0, 0.0);
+        for handle in [Point::new(40.0, 20.0), Point::new(20.0, -15.0), Point::new(55.0, 10.0)] {
+            let mut c = BezPath::new();
+            c.move_to((0.0, 0.0));
+            c.curve_to(Point::new(10.0, 20.0), handle, end);
+            let (tip, dir) = axis(&c);
+            assert!((tip - end).hypot() < 1e-6);
+            let want = (end - handle).normalize();
+            assert!((dir - want).hypot() < 1e-6, "{handle:?}: {dir:?} vs {want:?}");
+        }
+        // The handle drawn into the node: along the chord the head's
+        // length reaches back over, which turns towards the curve.
+        let mut c = BezPath::new();
+        c.move_to((0.0, 0.0));
+        c.curve_to(Point::new(10.0, 20.0), end, end);
+        let (_, dir) = axis(&c);
+        assert!(dir.x.is_finite() && dir.y < 0.0, "{dir:?}");
     }
 
     /// A triangle pointing right: tip at (30, 15), base from (10, 5) to (10, 25).
@@ -5380,6 +5593,43 @@ mod arrowhead_tests {
         assert_eq!(arrowhead_paths(&line(), &stroke).len(), 2);
     }
 
+    /// A curve to a point as far as a number goes (a damaged file) gets no
+    /// head: working out its pieces ran out of memory and ended the program.
+    #[test]
+    fn a_line_to_a_far_off_point_gets_no_head() {
+        let stroke = Stroke {
+            end_arrow: Arrowhead::Diamond,
+            ..Stroke::new(Color::BLACK, 1.0)
+        };
+        for far in [-1e300, 1e300, f64::NAN, f64::INFINITY] {
+            let mut p = crate::geometry::BezPath::new();
+            p.move_to((0.0, 0.0));
+            p.curve_to((10.0, 0.0), (20.0, 5.0), (30.0, far));
+            assert!(arrowhead_paths(&p, &stroke).is_empty(), "{far}");
+        }
+    }
+
+    /// A path whose first piece is not a MoveTo (a damaged file) is read
+    /// from its first MoveTo on.
+    #[test]
+    fn pieces_before_the_first_move_are_left_out() {
+        use crate::geometry::{BezPath, PathEl};
+        // As a file gives it: the path's own makers refuse such a start.
+        let p: BezPath = serde_json::from_str(
+            r#"[{"LineTo":{"x":5.0,"y":5.0}},{"MoveTo":{"x":0.0,"y":0.0}},{"LineTo":{"x":50.0,"y":0.0}}]"#,
+        )
+        .expect("a path");
+        assert!(matches!(p.elements()[0], PathEl::LineTo(_)));
+        let subs = subpaths(&p);
+        assert_eq!(subs.len(), 1);
+        assert!(matches!(subs[0].elements()[0], PathEl::MoveTo(_)));
+        let stroke = Stroke {
+            end_arrow: Arrowhead::Diamond,
+            ..Stroke::new(Color::BLACK, 1.0)
+        };
+        assert_eq!(arrowhead_paths(&p, &stroke).len(), 1);
+    }
+
     /// Placements and Share attributes round trip through JSON; untouched
     /// ones are not written, so files stay as they were, and files
     /// without them load with the defaults.
@@ -5415,5 +5665,22 @@ mod arrowhead_tests {
         assert!(old.start_head.is_default() && old.end_head.is_default());
         assert!(!old.share_arrowheads);
         assert_eq!(ArrowheadPlacement::default().scale(), 1.0);
+    }
+
+    /// #5584: a diamond fill is 0 at its centre and 1 on the diamond
+    /// through its handles, and is written as a square one where a format
+    /// knows only the four plain kinds.
+    #[test]
+    fn a_diamond_fill_runs_out_in_diamonds() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let f = Fountain::two(FountainKind::Diamond, Color::BLACK, Color::WHITE, 0.0);
+        let mut f = f;
+        f.handles = Some(f.default_handles(b));
+        let at = |x: f64, y: f64| f.param_at(b, Point::new(x, y)).unwrap();
+        assert!(at(50.0, 50.0).abs() < 1e-9);
+        assert!((at(100.0, 50.0) - 1.0).abs() < 1e-9);
+        assert!((at(75.0, 75.0) - 1.0).abs() < 1e-9, "the diamond's side");
+        assert!(at(75.0, 50.0) < at(75.0, 75.0));
+        assert_eq!(f.to_plain(64).kind, FountainKind::Square);
     }
 }

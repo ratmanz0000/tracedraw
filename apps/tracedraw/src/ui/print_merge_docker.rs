@@ -2269,6 +2269,13 @@ mod tests {
         assert_eq!(app.docs.len(), docs + 1, "still there under the preview");
         click_on(&mut app, &tr("dialog.close"));
         assert!(app.print_preview.is_none(), "the preview closed");
+        // Back to the Print dialog it came from (#4531): still there.
+        assert!(matches!(app.dialog, crate::ui::dialogs::Dialog::Print(_)));
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        assert_eq!(app.docs.len(), docs + 1, "still there under Print");
+        app.dialog = crate::ui::dialogs::Dialog::None;
         for _ in 0..6 {
             run(&mut app, Vec::new());
         }

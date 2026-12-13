@@ -6,6 +6,18 @@ interface's look. Window > Workspace picks a built-in one (Standard, Minimal,
 Compact, Drawing, Publishing, Touch); the user's own setup can be
 kept in a file and brought back.
 
+## Custom
+
+Window > Workspace > Custom (also in Options > Workspace) is the user's
+own layout: the bars, where they sit and which show, the toolbox and the
+panels (the bars part of a workspace file, kept in
+`settings.custom_workspace`). Save Layout as Custom keeps the layout in
+use and ticks Custom; choosing Custom when none was kept yet keeps the one
+in use. While Custom is ticked, choosing a built-in workspace first keeps
+the layout as it was left, so Custom brings back the changes made in it;
+choosing Custom again puts it back. A workspace file does not carry it
+(`workspace_file::tests::the_custom_workspace_keeps_its_layout`).
+
 ## Standard, Minimal and Compact
 
 Standard shows every bar, the panels and the rulers. Minimal keeps the

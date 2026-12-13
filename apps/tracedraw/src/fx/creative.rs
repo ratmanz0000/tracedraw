@@ -257,11 +257,17 @@ pub fn frame(img: &RgbaImage, p: &P) -> RgbaImage {
             }
             _ => (hw - u.abs()).min(hh - v.abs()),
         };
+        // The uneven edges are the frame's own: flipped with it (the
+        // flips changed nothing on any frame).
+        let (nx, ny) = (
+            if fh { w - x as f32 } else { x as f32 },
+            if fv { h - y as f32 } else { y as f32 },
+        );
         if style == 2 {
-            d += (fractal(x as f32, y as f32, border * 0.5, 321) - 0.5) * border * 1.2;
+            d += (fractal(nx, ny, border * 0.5, 321) - 0.5) * border * 1.2;
         }
         if style == 4 {
-            d += (value_noise(x as f32 * 0.3, y as f32 * 3.0, 4.0, 322) - 0.5) * border;
+            d += (value_noise(nx * 0.3, ny * 3.0, 4.0, 322) - 0.5) * border;
         }
         let soft = if style == 3 {
             border

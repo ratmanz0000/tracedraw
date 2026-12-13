@@ -38,6 +38,42 @@ use crate::platform_impl::x11::{
     ScrollOrientation, UnownedWindow, WindowId,
 };
 
+const XI_GESTURE_PINCH_BEGIN: c_int = xinput::GESTURE_PINCH_BEGIN_EVENT as c_int;
+const XI_GESTURE_PINCH_UPDATE: c_int = xinput::GESTURE_PINCH_UPDATE_EVENT as c_int;
+const XI_GESTURE_PINCH_END: c_int = xinput::GESTURE_PINCH_END_EVENT as c_int;
+
+// libXi's XIGesturePinchEvent from XInput2.h. The x11-dl bindings do not
+// expose this XI 2.4 cookie type.
+#[repr(C)]
+struct XIGesturePinchEvent {
+    _type: c_int,
+    _serial: c_ulong,
+    _send_event: xlib::Bool,
+    _display: *mut XDisplay,
+    _extension: c_int,
+    _evtype: c_int,
+    _time: xlib::Time,
+    _device_id: c_int,
+    source_id: c_int,
+    _detail: c_int,
+    _root: XWindow,
+    event: XWindow,
+    _child: XWindow,
+    _root_x: f64,
+    _root_y: f64,
+    _event_x: f64,
+    _event_y: f64,
+    _delta_x: f64,
+    _delta_y: f64,
+    _delta_unaccel_x: f64,
+    _delta_unaccel_y: f64,
+    scale: f64,
+    _delta_angle: f64,
+    _flags: c_int,
+    _mods: XIModifierState,
+    _group: xinput2::XIGroupState,
+}
+
 /// The maximum amount of X modifiers to replay.
 pub const MAX_MOD_REPLAY_LEN: usize = 32;
 
@@ -262,6 +298,13 @@ impl EventProcessor {
                     xinput2::XI_FocusOut => {
                         let xev: &XIFocusOutEvent = unsafe { xev.as_event() };
                         self.xinput2_unfocused(xev, &mut callback);
+                    },
+                    XI_GESTURE_PINCH_BEGIN | XI_GESTURE_PINCH_UPDATE | XI_GESTURE_PINCH_END => {
+                        // SAFETY: libXi returns XIGesturePinchEvent for these three XI 2.4 cookies.
+                        let pinch: &XIGesturePinchEvent = unsafe { xev.as_event() };
+                        if let Some(event) = self.xinput2_pinch(pinch, evtype) {
+                            callback(&self.target, event);
+                        }
                     },
                     xinput2::XI_TouchBegin | xinput2::XI_TouchUpdate | xinput2::XI_TouchEnd => {
                         let phase = match evtype {
@@ -1125,6 +1168,35 @@ impl EventProcessor {
 
         let event = Event::WindowEvent { window_id, event };
         callback(&self.target, event);
+    }
+
+    fn xinput2_pinch<T>(
+        &self,
+        pinch: &XIGesturePinchEvent,
+        event_type: c_int,
+    ) -> Option<Event<T>> {
+        let source = pinch.source_id as xinput::DeviceId;
+        let mut devices = self.devices.borrow_mut();
+        let scale = &mut devices.get_mut(&DeviceId(source))?.pinch_scale;
+        let delta = match event_type {
+            XI_GESTURE_PINCH_BEGIN => {
+                scale.begin();
+                return None;
+            },
+            XI_GESTURE_PINCH_END => {
+                scale.end();
+                return None;
+            },
+            _ => scale.update(pinch.scale)?,
+        };
+        Some(Event::WindowEvent {
+            window_id: mkwid(pinch.event as xproto::Window),
+            event: WindowEvent::PinchGesture {
+                device_id: mkdid(source),
+                delta,
+                phase: TouchPhase::Moved,
+            },
+        })
     }
 
     fn xinput2_mouse_motion<T: 'static, F>(&self, event: &XIDeviceEvent, mut callback: F)

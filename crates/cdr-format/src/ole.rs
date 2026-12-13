@@ -6,6 +6,7 @@
 //! files.
 
 use std::collections::HashMap;
+use std::io::{Cursor, Read};
 
 const SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
@@ -262,6 +263,139 @@ pub fn embedded_package_files(buf: &[u8], keep: impl Fn(&str) -> bool) -> HashMa
         .collect()
 }
 
+/// Spreadsheet files in a compound object, by storage name, with a file
+/// name ending in `.xlsx`. A native `Package` can hold an OOXML file
+/// directly. An Object Packager stream also gives us the file's name.
+pub fn embedded_spreadsheets(buf: &[u8]) -> HashMap<String, (String, Vec<u8>)> {
+    let Some(c) = Compound::parse(buf) else {
+        return HashMap::new();
+    };
+    let mut books = HashMap::new();
+    for (storage, data) in c.streams_named("\u{1}Ole10Native") {
+        let Some(name) = package_label(&data) else {
+            continue;
+        };
+        if let Some(file) = package_file(&data)
+            .filter(|file| name.to_ascii_lowercase().ends_with(".xlsx") && is_xlsx(file))
+        {
+            books.insert(storage, (name, file.to_vec()));
+        }
+    }
+    for (storage, data) in c.streams_named("Package") {
+        if !books.contains_key(&storage) && is_xlsx(&data) {
+            books.insert(storage, ("Embedded.xlsx".into(), data));
+        }
+    }
+    books
+}
+
+/// Recognize a regular OOXML workbook, not a ZIP or a generic Office
+/// document. We only need the part names and the workbook's content type:
+/// the worksheet is not opened or interpreted during CDR import.
+fn is_xlsx(data: &[u8]) -> bool {
+    const MAX_TYPES_BYTES: u64 = 1024 * 1024;
+    if !data.starts_with(b"PK\x03\x04") {
+        return false;
+    }
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return false;
+    };
+    if !zip.file_names().flatten().any(|name| {
+        name.strip_prefix("xl/worksheets/")
+            .and_then(|name| name.strip_suffix(".xml"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'))
+    }) {
+        return false;
+    }
+    for name in [
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+    ] {
+        if !zip
+            .by_name(name)
+            .is_ok_and(|part| part.is_file() && part.size() != 0)
+        {
+            return false;
+        }
+    }
+    let Ok(part) = zip.by_name("[Content_Types].xml") else {
+        return false;
+    };
+    if part.size() > MAX_TYPES_BYTES {
+        return false;
+    }
+    let mut xml = String::new();
+    part.take(MAX_TYPES_BYTES + 1)
+        .read_to_string(&mut xml)
+        .is_ok()
+        && (xml.len() as u64) <= MAX_TYPES_BYTES
+        && has_xlsx_workbook_type(&xml)
+}
+
+fn has_xlsx_workbook_type(mut xml: &str) -> bool {
+    const CONTENT_TYPE: &str =
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+    let mut types_open = false;
+    while let Some((_, rest)) = xml.split_once('<') {
+        let end = if rest.starts_with("!--") {
+            "-->"
+        } else if rest.starts_with('?') {
+            "?>"
+        } else if rest.starts_with('!') {
+            return false;
+        } else {
+            ">"
+        };
+        let Some((tag, rest)) = rest.split_once(end) else {
+            return false;
+        };
+        xml = rest;
+        if end != ">" {
+            continue;
+        }
+        let Some(name) = tag
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|n| n.rsplit(':').next())
+        else {
+            return false;
+        };
+        if !types_open {
+            if name != "Types" {
+                return false;
+            }
+            types_open = true;
+        } else if tag.starts_with('/') {
+            if matches!(name, "Types" | "/Types") {
+                return false;
+            }
+        } else if name == "Override" && xml_attribute(tag, "PartName") == Some("/xl/workbook.xml") {
+            return xml_attribute(tag, "ContentType") == Some(CONTENT_TYPE);
+        }
+    }
+    false
+}
+
+/// Read an attribute from a small package part tag. These identifiers and
+/// content types are literal ASCII; other XML values are not interpreted.
+fn xml_attribute<'a>(mut tag: &'a str, name: &str) -> Option<&'a str> {
+    tag = tag.get(tag.find(char::is_whitespace)?..)?;
+    loop {
+        tag = tag.trim_start();
+        let end = tag.find(|c: char| c.is_whitespace() || c == '=')?;
+        let attribute = tag.get(..end)?;
+        let value = tag.get(end..)?.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let value = value.get(1..)?;
+        let (value, rest) = value.split_once(quote)?;
+        if attribute == name {
+            return Some(value);
+        }
+        tag = rest;
+    }
+}
+
 /// The file an `\x01Ole10Native` package stream wraps. Seen (#3600):
 /// after the label and the path, two u16 (0, 3), a u32 length and that
 /// many bytes of a temporary path (NUL included), then the file's u32
@@ -299,9 +433,18 @@ pub fn package_label(data: &[u8]) -> Option<String> {
     }
     // Single-byte ANSI label: decode CP1251 when high bytes sit in the
     // Cyrillic block without mixed ASCII letters, else Latin-1.
-    let cyr = label.iter().filter(|&&b| b >= 0xC0 || b == 0xA8 || b == 0xB8).count();
-    let stem_end = label.iter().rposition(|&b| b == b'.').unwrap_or(label.len());
-    let asc = label[..stem_end].iter().filter(|&&b| b.is_ascii_alphabetic()).count();
+    let cyr = label
+        .iter()
+        .filter(|&&b| b >= 0xC0 || b == 0xA8 || b == 0xB8)
+        .count();
+    let stem_end = label
+        .iter()
+        .rposition(|&b| b == b'.')
+        .unwrap_or(label.len());
+    let asc = label[..stem_end]
+        .iter()
+        .filter(|&&b| b.is_ascii_alphabetic())
+        .count();
     if cyr >= 2 && asc == 0 {
         Some(label.iter().map(|&b| cp1251_char(b)).collect())
     } else {
@@ -330,6 +473,177 @@ pub fn embedded_metafiles(buf: &[u8]) -> HashMap<String, Vec<u8>> {
         .into_iter()
         .filter_map(|(name, data)| presentation_metafile(&data).map(|m| (name, m)))
         .collect()
+}
+
+/// The cell values of the workbooks kept whole beside the embedded
+/// objects' pictures in the compound file `buf` (a spreadsheet's
+/// `Package` stream, an `.xlsx`), by storage name. The picture can show
+/// question marks where its program could not draw a character; the
+/// workbook still has the cell as typed (#5375).
+pub fn embedded_workbook_cells(buf: &[u8]) -> HashMap<String, Vec<String>> {
+    let Some(c) = Compound::parse(buf) else {
+        return HashMap::new();
+    };
+    c.streams_named("Package")
+        .into_iter()
+        .filter_map(|(name, data)| workbook_cells(&data).map(|cells| (name, cells)))
+        .filter(|(_, cells)| !cells.is_empty())
+        .collect()
+}
+
+/// The workbooks themselves (`.xlsx` bytes) kept beside the embedded
+/// objects' pictures in the compound file `buf`, by storage name: what
+/// an editable table is made of when the user asks (#5375).
+pub fn embedded_workbooks(buf: &[u8]) -> HashMap<String, Vec<u8>> {
+    let Some(c) = Compound::parse(buf) else {
+        return HashMap::new();
+    };
+    c.streams_named("Package")
+        .into_iter()
+        .filter(|(_, data)| workbook_cells(data).is_some_and(|cells| !cells.is_empty()))
+        .collect()
+}
+
+/// The values of every cell of the `.xlsx` workbook `zip`: shared and
+/// inline strings and the cells' own values (numbers as written). `None`
+/// when it is not such a workbook.
+pub fn workbook_cells(zip: &[u8]) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).ok()?;
+    let names: Vec<String> = archive
+        .file_names()
+        .filter_map(|n| n.ok().map(|n| n.to_string()))
+        .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut read = |name: &str| -> Option<String> {
+        let f = archive.by_name(name).ok()?;
+        let mut s = String::new();
+        f.take(64 << 20).read_to_string(&mut s).ok()?;
+        Some(s)
+    };
+    let shared: Vec<String> = read("xl/sharedStrings.xml")
+        .map(|x| elements(&x, "si").iter().map(|si| text_runs(si)).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for n in names {
+        let Some(sheet) = read(&n) else { continue };
+        for (attrs, body) in elements_with_attrs(&sheet, "c") {
+            let value = match attr(&attrs, "t").as_deref() {
+                Some("s") => elements(&body, "v")
+                    .first()
+                    .and_then(|v| unescape(v).trim().parse::<usize>().ok())
+                    .and_then(|i| shared.get(i).cloned()),
+                Some("inlineStr") => elements(&body, "is").first().map(|is| text_runs(is)),
+                _ => elements(&body, "v").first().map(|v| unescape(v)),
+            };
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                out.push(v);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The text of the `<t>` runs inside `xml`, joined.
+fn text_runs(xml: &str) -> String {
+    elements(xml, "t").iter().map(|t| unescape(t)).collect()
+}
+
+/// The bodies of the `<tag ...>body</tag>` elements in `xml`, in order
+/// (an empty `<tag/>` gives an empty body). Not nested in themselves.
+fn elements(xml: &str, tag: &str) -> Vec<String> {
+    elements_with_attrs(xml, tag).into_iter().map(|(_, b)| b).collect()
+}
+
+/// [`elements`] with each element's attribute text.
+fn elements_with_attrs(xml: &str, tag: &str) -> Vec<(String, String)> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = xml[at..].find(&open) {
+        let start = at + i + open.len();
+        // Only this tag, not a longer one sharing its start (<c>, <cols>).
+        match xml[start..].chars().next() {
+            Some(c) if c == '>' || c == '/' || c.is_whitespace() => {}
+            _ => {
+                at = start;
+                continue;
+            }
+        }
+        let Some(end_head) = xml[start..].find('>') else {
+            break;
+        };
+        let head = &xml[start..start + end_head];
+        let body_start = start + end_head + 1;
+        if head.ends_with('/') {
+            out.push((head.trim_end_matches('/').to_string(), String::new()));
+            at = body_start;
+            continue;
+        }
+        let Some(j) = xml[body_start..].find(&close) else {
+            break;
+        };
+        out.push((head.to_string(), xml[body_start..body_start + j].to_string()));
+        at = body_start + j + close.len();
+    }
+    out
+}
+
+/// The value of attribute `name` in an element's attribute text.
+fn attr(attrs: &str, name: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        let key = format!(" {name}={q}");
+        if let Some(i) = attrs.find(&key) {
+            let rest = &attrs[i + key.len()..];
+            return rest.find(q).map(|j| unescape(&rest[..j]));
+        }
+    }
+    None
+}
+
+/// `s` with the XML character references and the five named entities
+/// read.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let c = rest.find(';').filter(|j| *j <= 10).and_then(|j| {
+            let name = &rest[1..j];
+            let c = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+                    None => name
+                        .strip_prefix('#')
+                        .and_then(|d| d.parse().ok())
+                        .and_then(char::from_u32),
+                },
+            };
+            c.map(|c| (c, j))
+        });
+        match c {
+            Some((c, j)) => {
+                out.push(c);
+                rest = &rest[j + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Clipboard formats of a presentation stream: a Windows metafile, an
@@ -437,6 +751,58 @@ pub fn decode_bmp_file(b: &[u8]) -> Option<Picture> {
 pub mod tests {
     use super::*;
 
+    /// An `.xlsx` whose second sheet has `cell` as a shared string, a
+    /// shared string of two runs, an inline string, a number kept as
+    /// written and an empty cell.
+    pub fn workbook(cell: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("xl/sharedStrings.xml", o).unwrap();
+            write!(
+                w,
+                "<?xml version=\"1.0\"?><sst><si><t>{cell}</t></si><si><r><t>A &amp; </t></r><r><t>B</t></r></si></sst>"
+            )
+            .unwrap();
+            w.start_file("xl/worksheets/sheet2.xml", o).unwrap();
+            write!(
+                w,
+                "<worksheet><cols><col min=\"1\"/></cols><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>&#1071;x</t></is></c><c r=\"D1\"><v>00042</v></c><c r=\"E1\"/></row></sheetData></worksheet>"
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        buf
+    }
+
+    /// #5375: the cells of an embedded workbook are read as typed.
+    #[test]
+    fn workbook_cells_are_read_as_typed() {
+        let cells = workbook_cells(&workbook("\u{42f} 7 10")).expect("a workbook");
+        assert_eq!(cells, vec!["\u{42f} 7 10", "A & B", "\u{42f}x", "00042"]);
+        assert!(workbook_cells(b"not a zip").is_none());
+        let z = workbook("x");
+        for cut in (0..z.len()).step_by(7) {
+            let _ = workbook_cells(&z[..cut]);
+        }
+    }
+
+    /// #5375: the workbook kept beside an embedded spreadsheet's picture
+    /// is handed back whole, for an editable table; other streams are not.
+    #[test]
+    fn embedded_workbooks_are_kept_whole() {
+        let mut book = workbook("x");
+        book.resize(4096, 0);
+        let books = embedded_workbooks(&compound_named("Package", &book));
+        assert_eq!(books.len(), 1);
+        let kept = books.values().next().expect("a workbook");
+        assert_eq!(workbook_cells(kept).expect("cells")[0], "x");
+        assert!(embedded_workbooks(&compound_named("Package", &[7; 4096])).is_empty());
+        assert!(embedded_workbooks(b"not a compound file").is_empty());
+    }
+
     /// A 2 by 2 bottom-up 24-bit `.bmp`: red, green / blue, white.
     fn bmp() -> Vec<u8> {
         let mut b = Vec::new();
@@ -487,7 +853,13 @@ pub mod tests {
 
     /// [`compound`] with the stream under another name.
     pub fn compound_named(name: &str, stream: &[u8]) -> Vec<u8> {
-        assert_eq!(stream.len(), 4096);
+        compound_streams(&[(name, stream)])
+    }
+
+    /// One compound storage with one or two regular-sector streams.
+    pub fn compound_streams(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        assert!((1..=2).contains(&streams.len()));
+        assert!(streams.iter().all(|(_, stream)| stream.len() == 4096));
         let mut h = vec![0u8; 512];
         h[..8].copy_from_slice(&SIGNATURE);
         h[0x1A..0x1C].copy_from_slice(&0x3Eu16.to_le_bytes());
@@ -503,16 +875,19 @@ pub mod tests {
             h[0x4C + i * 4..0x50 + i * 4].copy_from_slice(&FREE.to_le_bytes());
         }
         h[0x4C..0x50].copy_from_slice(&0u32.to_le_bytes()); // FAT at sector 0
-                                                            // FAT: 0 = FAT itself, 1 = directory, 2..10 = the stream.
+                                                            // FAT: 0 = FAT itself, 1 = directory, then 8 sectors per stream.
         let mut fat = vec![FREE; 128];
         fat[0] = 0xFFFF_FFFD;
         fat[1] = END_OF_CHAIN;
-        for (s, next) in fat.iter_mut().enumerate().take(9).skip(2) {
-            *next = s as u32 + 1;
+        for i in 0..streams.len() {
+            let start = 2 + i * 8;
+            for (s, next) in fat.iter_mut().enumerate().skip(start).take(7) {
+                *next = s as u32 + 1;
+            }
+            fat[start + 7] = END_OF_CHAIN;
         }
-        fat[9] = END_OF_CHAIN;
         let fat: Vec<u8> = fat.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let entry = |name: &str, kind: u8, child: u32, start: u32, size: u64| {
+        let entry = |name: &str, kind: u8, child: u32, start: u32, size: u64, sibling: u32| {
             let mut e = vec![0u8; 128];
             let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
             for (i, u) in units.iter().enumerate() {
@@ -521,22 +896,88 @@ pub mod tests {
             e[64..66].copy_from_slice(&((units.len() * 2) as u16).to_le_bytes());
             e[66] = kind;
             e[68..72].copy_from_slice(&NO_STREAM.to_le_bytes());
-            e[72..76].copy_from_slice(&NO_STREAM.to_le_bytes());
+            e[72..76].copy_from_slice(&sibling.to_le_bytes());
             e[76..80].copy_from_slice(&child.to_le_bytes());
             e[116..120].copy_from_slice(&start.to_le_bytes());
             e[120..128].copy_from_slice(&size.to_le_bytes());
             e
         };
         let mut dir = Vec::new();
-        dir.extend(entry("Root Entry", 5, 1, END_OF_CHAIN, 0));
-        dir.extend(entry("Embedding 3", 1, 2, 0, 0));
-        dir.extend(entry(name, 2, NO_STREAM, 2, 4096));
-        dir.extend(vec![0u8; 128]);
+        dir.extend(entry("Root Entry", 5, 1, END_OF_CHAIN, 0, NO_STREAM));
+        dir.extend(entry("Embedding 3", 1, 2, 0, 0, NO_STREAM));
+        for (i, (name, _)) in streams.iter().enumerate() {
+            let sibling = if i + 1 < streams.len() {
+                (3 + i) as u32
+            } else {
+                NO_STREAM
+            };
+            dir.extend(entry(name, 2, NO_STREAM, (2 + i * 8) as u32, 4096, sibling));
+        }
+        dir.resize(512, 0);
         let mut out = h;
         out.extend(fat);
         out.extend(dir);
-        out.extend_from_slice(stream);
+        for (_, stream) in streams {
+            out.extend_from_slice(stream);
+        }
         out
+    }
+
+    /// An OOXML workbook with a single worksheet, as bytes for an OLE test.
+    pub fn spreadsheet() -> Vec<u8> {
+        spreadsheet_with_type(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        )
+    }
+
+    fn spreadsheet_with_type(content_type: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let types = format!(
+            "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'><Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/><Override ContentType = '{content_type}' PartName='/xl/workbook.xml'/><Override PartName='/xl/worksheets/sheet1.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml'/></Types>"
+        );
+        let parts = [
+            ("[Content_Types].xml", types.as_str()),
+            ("_rels/.rels", "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='xl/workbook.xml'/></Relationships>"),
+            ("xl/workbook.xml", "<workbook xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><sheets><sheet name='Sheet1' sheetId='1' r:id='rId1'/></sheets></workbook>"),
+            ("xl/_rels/workbook.xml.rels", "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='worksheets/sheet1.xml'/></Relationships>"),
+            ("xl/worksheets/sheet1.xml", "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Тест 42</t></is></c></row></sheetData></worksheet>"),
+        ];
+        for (path, xml) in parts {
+            zip.start_file(path, opts).expect("test part");
+            zip.write_all(xml.as_bytes()).expect("test XML");
+        }
+        zip.finish().expect("test workbook").into_inner()
+    }
+
+    #[test]
+    fn only_xlsx_payloads_are_spreadsheets() {
+        let book = spreadsheet();
+        let wrapped = compound(&package_with("Scores.XLSX", &book));
+        let found = embedded_spreadsheets(&wrapped);
+        assert_eq!(
+            found.get("Embedding 3"),
+            Some(&("Scores.XLSX".into(), book.clone()))
+        );
+
+        let mut native = book;
+        native.resize(4096, 0);
+        let found = embedded_spreadsheets(&compound_named("Package", &native));
+        assert_eq!(
+            found.get("Embedding 3"),
+            Some(&("Embedded.xlsx".into(), native))
+        );
+
+        let word_type =
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+        let mut other = spreadsheet_with_type(word_type);
+        assert!(embedded_spreadsheets(&compound(&package_with("Wrong.xlsx", &other))).is_empty());
+        other.resize(4096, 0);
+        assert!(embedded_spreadsheets(&compound_named("Package", &other)).is_empty());
+        assert!(!is_xlsx(b"PK\x03\x04 malformed ZIP"));
+        assert!(!has_xlsx_workbook_type("<Types><!-- <Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/> --></Types>"));
     }
 
     /// A package stream: the size, 2, the label and path, then the file.

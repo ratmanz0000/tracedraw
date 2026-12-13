@@ -194,7 +194,10 @@ tool, the pointer over a node of a selected curve takes the Shape tool's
 arrow with the node mark, and a drag there moves that node (snapping
 like the Shape tool's node drags; Ctrl keeps it horizontal or vertical;
 one undo step). The object can then no longer be moved by dragging it at
-one of its nodes. Not in rotate mode.
+one of its nodes. Not in rotate mode. Only with one object selected:
+with several selected a drag moves them all wherever it begins, also on
+one of their node marks (#5687,
+`pick_drag_tests::node_tracking_leaves_a_selection_of_several_objects_whole`).
 
 ## Dragging the selection
 
@@ -224,6 +227,23 @@ the moving objects and the upper artwork in paint order, so a filter
 above a moved object continues to act on it. The cache belongs to one
 move and does not depend on layer locks. It does not speed up the first
 bitmap decode or redraws after the view changes (#4482).
+
+A move (no scale, turn or slant) of plain objects (no effects, shadow,
+transparency mask, overprint or text wrap) with nothing drawn over them
+in the window is shown from two pictures drawn once at its start, on a
+thread: the page without them, and they alone; each frame lays the
+second over the first, moved by whole screen pixels, and nothing is
+drawn again, so a move close up, where the objects fill the window,
+keeps up with the pointer. The picture drawn on release puts them at
+the exact spot. With Show objects while transforming off (only the
+outline follows the pointer), the same two pictures are drawn while the
+move lasts, and the frame it is let go shows the objects at their new
+place at once, while the page is drawn anew (the objects stayed where
+they were for as long as the window took to draw). Any other drag draws
+its frames as before (#5757,
+`raster::tests::a_move_let_go_shows_the_objects_at_their_new_place_at_once`,
+`raster::tests::frames_of_a_large_move_draw_nothing_once_the_layers_are_in`,
+`raster::tests::moved_objects_laid_over_the_page_match_the_page_drawn_so`).
 
 A move grabbed on a mark (see below) carries that point: a node,
 midpoint, centre or the point of an edge lands on other objects' points

@@ -32,6 +32,33 @@ The whole sheet as one table, 10 pt, at the top left margin of the
 page (or centred in the view, as Options > File Formats sets for every
 import), selected, one undo step.
 
+## Recover a table from an embedded workbook
+
+When a `.cdr` object contains a recognised `.xlsx` workbook, TraceDraw
+keeps the original workbook with the object's saved preview. A workbook
+without a readable preview is shown as a box. In a metafile preview,
+question marks can be restored when an unambiguous workbook value
+matches the rest of the text.
+
+Options > File Formats can open embedded XLSX files in `.cdr` drawings
+as editable tables. This option is off by default. When enabled it uses
+the first worksheet, places the resulting table at the attachment's
+preview, and keeps the original workbook with the table. An unreadable
+workbook keeps its original preview.
+
+Select the object, then choose **Object > Insert Object > Recover
+Editable Table...**. Choose the sheet when there is more than one and
+enter an explicit cell range, such as `A1:D7`. TraceDraw replaces the
+preview with a table of the stored cell values, including empty cells
+within the range. It does not import the preview's formatting. The
+workbook stays attached in the TraceDraw document (`.tdraw`), and Undo
+restores the preview in one step.
+Cancelling or entering an invalid range leaves the preview untouched.
+General numbers and integer zero padding are supported. A selected cell
+whose number format cannot be recovered leaves the preview unchanged.
+This is an import feature. Saving a `.cdr` does not write a spreadsheet
+OLE object.
+
 ## Checks
 
 `spreadsheet_import::tests`: CSV and TSV rows with their first row,
@@ -40,3 +67,12 @@ right; a 150-row sheet over several portrait pages with the first row on
 each and every row once; a 30-column sheet on landscape pages with
 smaller text; opening a CSV leaves the drawing untied to it, and
 importing it adds one selected 3 x 2 table.
+
+`spreadsheet_import::tests::embedded_workbooks_keep_their_attachment_and_placement_when_opened_as_tables`:
+automatic conversion keeps the workbook, shape ID and transform. A broken
+workbook keeps its preview.
+
+`embedded_spreadsheet::tests`: an explicit range replaces the preview
+and keeps the attached workbook, including empty cells at the edge of
+the range. An invalid range leaves the preview in place. Undo restores
+the preview.

@@ -191,6 +191,13 @@ Preferences saved before are brought back to off once (upgrade 7,
   that draws the same curve in PDF, AI, EPS, PostScript and EMF, and
   stay quadratic in SVG; only DXF, WMF and PLT, which have no curves of
   that kind, approximate them with short lines.
+- Transparency in EPS and PostScript: the format has none. A fully
+  transparent object is left out, a partly transparent one is written in
+  the colour it shows on white, and a picture's transparent parts stay
+  clear (a masked picture; soft edges become hard ones, on white).
+- A fountain fill placed by its Interactive Fill nodes keeps its place in
+  SVG, PDF, EPS and PostScript, and comes back there when the file is
+  opened (`crates/io/tests/placed_fills_round_trip.rs`).
 - The preview and estimate are worked out again only when the drawing,
   the page, the selection or a setting changes.
 - OK asks where to save; the file name is the drawing's with the format's
@@ -302,6 +309,18 @@ lossless, and below 100 the colours are first rounded to fewer levels
 A picture larger than WebP allows (16383 pixels a side) is written the
 lossless way in the browser.
 
+## TIFF
+
+TIFF (`.tif`) has a Compression list: None, LZW (at first) and ZIP
+(Deflate). The file records the export resolution in dots per inch, so
+another program opens it at the same size. Transparent background is
+offered for TIFF too: on, the picture is written RGBA with the empty
+parts see-through; off, or when every pixel is opaque, it is RGB.
+Grayscale is written with one channel and CMYK with four, the colour
+profile kept; the choice is remembered with the other export settings
+and in presets (#4802,
+`export::tests::tiff_exports_compress_record_dpi_and_keep_transparency`).
+
 ## Starting choices
 
 File > Export > Export starts with the choices of the last export of the session
@@ -319,6 +338,10 @@ with Remember the settings of the last export on, from earlier ones
 (`formats.export_by_format`). A format not exported yet keeps the
 dialog's choices, and Export for Web and Office keep their own (#617,
 `prefs::tests::each_export_format_comes_back_as_it_was_last_exported`).
+
+The PDF compression (Compress pictures, Target file size and their page
+size) is for one file: it is never kept, so each export starts with it
+off until it is ticked again (#4617).
 
 ## Checks
 

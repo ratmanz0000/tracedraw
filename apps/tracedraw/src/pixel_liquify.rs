@@ -148,80 +148,157 @@ impl Liquify {
 // Smart Resize
 // ---------------------------------------------------------------------
 
-/// How much each pixel stands out from its neighbours (the size of the
-/// colour change across it), raised where `protect` is set.
-fn energy(img: &RgbaImage, protect: Option<&GrayImage>) -> Vec<f32> {
-    let (w, h) = img.dimensions();
-    let (wi, hi) = (w as i64, h as i64);
-    let lum = |x: i64, y: i64| {
-        let q = img.get_pixel(x.clamp(0, wi - 1) as u32, y.clamp(0, hi - 1) as u32);
-        let a = q[3] as f32 / 255.0;
-        [
-            q[0] as f32 * a,
-            q[1] as f32 * a,
-            q[2] as f32 * a,
-            q[3] as f32,
-        ]
-    };
-    let mut e = vec![0.0; (w * h) as usize];
-    for y in 0..hi {
-        for x in 0..wi {
-            let here = lum(x, y);
-            let mut v = 0.0;
-            // The change to each of the four neighbours, so a line one
-            // pixel wide stands out too.
-            for n in [lum(x - 1, y), lum(x + 1, y), lum(x, y - 1), lum(x, y + 1)] {
-                for c in 0..4 {
-                    v += (here[c] - n[c]).abs();
-                }
-            }
-            if let Some(m) = protect {
-                v += m.get_pixel(x as u32, y as u32)[0] as f32 * 100.0;
-            }
-            e[(y * wi + x) as usize] = v;
-        }
-    }
-    e
+/// A picture narrowed one seam at a time, to find the seams Smart Resize
+/// takes away or doubles: each pixel's premultiplied colour, the energy
+/// the protect mask adds, the column it came from and how much it stands
+/// out (the colour change to its four neighbours), in rows of a fixed
+/// stride that get shorter as seams go. Taking a seam away moves the rest
+/// of each row over and works out again only the energy beside the seam,
+/// where the neighbours changed; the whole picture was measured again and
+/// copied for every seam before, minutes on a tablet for a photo (#5864).
+struct Carver {
+    stride: usize,
+    w: usize,
+    h: usize,
+    px: Vec<[f32; 4]>,
+    extra: Vec<f32>,
+    from: Vec<u32>,
+    energy: Vec<f32>,
+    cost: Vec<f32>,
 }
 
-/// The top-to-bottom seam (one x for each row, neighbours at most one
-/// apart) crossing the least energy.
-fn vertical_seam(e: &[f32], w: usize, h: usize) -> Vec<usize> {
-    let mut cost = e.to_vec();
-    for y in 1..h {
-        for x in 0..w {
-            let up = |dx: isize| {
-                let xx = x as isize + dx;
-                if xx < 0 || xx >= w as isize {
-                    f32::MAX
-                } else {
-                    cost[(y - 1) * w + xx as usize]
-                }
-            };
-            let best = up(-1).min(up(0)).min(up(1));
-            cost[y * w + x] += best;
-        }
-    }
-    let mut seam = vec![0; h];
-    let last = &cost[(h - 1) * w..h * w];
-    seam[h - 1] = last
-        .iter()
-        .enumerate()
-        .min_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    for y in (0..h - 1).rev() {
-        let x = seam[y + 1];
-        let mut bx = x;
-        for dx in [-1isize, 1] {
-            let xx = x as isize + dx;
-            if xx >= 0 && (xx as usize) < w && cost[y * w + xx as usize] < cost[y * w + bx] {
-                bx = xx as usize;
+impl Carver {
+    fn new(img: &RgbaImage, protect: Option<&GrayImage>) -> Self {
+        let (w, h) = img.dimensions();
+        let (w, h) = (w as usize, h as usize);
+        let px = img
+            .pixels()
+            .map(|q| {
+                let a = q[3] as f32 / 255.0;
+                [
+                    q[0] as f32 * a,
+                    q[1] as f32 * a,
+                    q[2] as f32 * a,
+                    q[3] as f32,
+                ]
+            })
+            .collect();
+        let extra = match protect {
+            Some(m) => m.pixels().map(|q| q[0] as f32 * 100.0).collect(),
+            None => vec![0.0; w * h],
+        };
+        let from = (0..h).flat_map(|_| 0..w as u32).collect();
+        let mut c = Carver {
+            stride: w,
+            w,
+            h,
+            px,
+            extra,
+            from,
+            energy: vec![0.0; w * h],
+            cost: vec![0.0; w * h],
+        };
+        for y in 0..h {
+            for x in 0..w {
+                c.energy[y * w + x] = c.energy_at(x, y);
             }
         }
-        seam[y] = bx;
+        c
     }
-    seam
+
+    /// How much the pixel at `x`, `y` stands out from its neighbours (the
+    /// edge ones counted as themselves), raised where it is protected.
+    fn energy_at(&self, x: usize, y: usize) -> f32 {
+        let s = self.stride;
+        let at = |xx: usize, yy: usize| &self.px[yy * s + xx];
+        let here = at(x, y);
+        let (xl, xr) = (x.saturating_sub(1), (x + 1).min(self.w - 1));
+        let (yu, yd) = (y.saturating_sub(1), (y + 1).min(self.h - 1));
+        let mut v = 0.0;
+        // The change to each of the four neighbours, so a line one pixel
+        // wide stands out too.
+        for n in [at(xl, y), at(xr, y), at(x, yu), at(x, yd)] {
+            for c in 0..4 {
+                v += (here[c] - n[c]).abs();
+            }
+        }
+        v + self.extra[y * s + x]
+    }
+
+    /// The top-to-bottom seam (one x for each row, neighbours at most one
+    /// apart) crossing the least energy.
+    fn seam(&mut self) -> Vec<usize> {
+        let (w, h, s) = (self.w, self.h, self.stride);
+        self.cost[..w].copy_from_slice(&self.energy[..w]);
+        for y in 1..h {
+            let (above, row) = self.cost.split_at_mut(y * s);
+            let above = &above[(y - 1) * s..(y - 1) * s + w];
+            let energy = &self.energy[y * s..y * s + w];
+            for x in 0..w {
+                let left = if x > 0 { above[x - 1] } else { f32::MAX };
+                let right = if x + 1 < w { above[x + 1] } else { f32::MAX };
+                row[x] = energy[x] + left.min(above[x]).min(right);
+            }
+        }
+        let mut seam = vec![0; h];
+        let last = &self.cost[(h - 1) * s..(h - 1) * s + w];
+        seam[h - 1] = last
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        for y in (0..h - 1).rev() {
+            let x = seam[y + 1];
+            let row = &self.cost[y * s..y * s + w];
+            let mut bx = x;
+            for dx in [-1isize, 1] {
+                let xx = x as isize + dx;
+                if xx >= 0 && (xx as usize) < w && row[xx as usize] < row[bx] {
+                    bx = xx as usize;
+                }
+            }
+            seam[y] = bx;
+        }
+        seam
+    }
+
+    /// Take the seam of least energy away; gives the column each of its
+    /// pixels came from, row by row.
+    fn take_seam(&mut self) -> Vec<u32> {
+        let seam = self.seam();
+        let (w, s) = (self.w, self.stride);
+        let mut columns = Vec::with_capacity(self.h);
+        for (y, &x) in seam.iter().enumerate() {
+            let row = y * s;
+            columns.push(self.from[row + x]);
+            let gone = row + x + 1..row + w;
+            self.px.copy_within(gone.clone(), row + x);
+            self.extra.copy_within(gone.clone(), row + x);
+            self.from.copy_within(gone.clone(), row + x);
+            self.energy.copy_within(gone, row + x);
+        }
+        self.w -= 1;
+        if self.w > 0 {
+            // Only the pixels beside the seam have other neighbours now.
+            for (y, &x) in seam.iter().enumerate() {
+                for xx in x.saturating_sub(2)..=(x + 1).min(self.w - 1) {
+                    self.energy[y * s + xx] = self.energy_at(xx, y);
+                }
+            }
+        }
+        columns
+    }
+}
+
+/// The `n` seams of least energy in `guide` (the `protect` mask raising
+/// the energy where it is set), each found once the ones before are taken
+/// away, as the column of the picture each of their pixels is in.
+fn least_seams(guide: &RgbaImage, protect: Option<&GrayImage>, n: usize) -> Vec<Vec<u32>> {
+    let mut carver = Carver::new(guide, protect);
+    (0..n.min(carver.w.saturating_sub(1)))
+        .map(|_| carver.take_seam())
+        .collect()
 }
 
 fn transpose(img: &RgbaImage) -> RgbaImage {
@@ -232,6 +309,18 @@ fn transpose(img: &RgbaImage) -> RgbaImage {
 fn transpose_gray(m: &GrayImage) -> GrayImage {
     let (w, h) = m.dimensions();
     GrayImage::from_fn(h, w, |x, y| *m.get_pixel(y, x))
+}
+
+/// The picture `img` with each row made of the columns `columns` names
+/// for it, in order.
+fn pick_columns<P: image::Pixel>(
+    img: &image::ImageBuffer<P, Vec<P::Subpixel>>,
+    columns: &[Vec<u32>],
+    new_w: u32,
+) -> image::ImageBuffer<P, Vec<P::Subpixel>> {
+    image::ImageBuffer::from_fn(new_w, img.height(), |x, y| {
+        *img.get_pixel(columns[y as usize][x as usize], y)
+    })
 }
 
 /// The images (all the same size) made `new_w` wide by taking away (or
@@ -250,86 +339,29 @@ fn carve_width(
     if new_w == w || new_w == 0 || h == 0 {
         return;
     }
-    let mut prot = protect.cloned();
-    if new_w < w {
-        for _ in 0..(w - new_w) {
-            let Some(guide) = imgs.first() else {
-                return;
-            };
-            let cw = guide.width() as usize;
-            let e = energy(guide, prot.as_ref());
-            let seam = vertical_seam(&e, cw, h as usize);
-            let drop_rgba = |img: &RgbaImage| {
-                RgbaImage::from_fn(cw as u32 - 1, h, |x, y| {
-                    let sx = if (x as usize) < seam[y as usize] {
-                        x
-                    } else {
-                        x + 1
-                    };
-                    *img.get_pixel(sx, y)
-                })
-            };
-            let drop_gray = |m: &GrayImage| {
-                GrayImage::from_fn(cw as u32 - 1, h, |x, y| {
-                    let sx = if (x as usize) < seam[y as usize] {
-                        x
-                    } else {
-                        x + 1
-                    };
-                    *m.get_pixel(sx, y)
-                })
-            };
-            for img in imgs.iter_mut() {
-                *img = drop_rgba(img);
-            }
-            for m in masks.iter_mut() {
-                *m = drop_gray(m);
-            }
-            if let Some(p) = prot.as_mut() {
-                *p = drop_gray(p);
+    let cw = w as usize;
+    // The columns of the picture each row of the result is made of.
+    let columns: Vec<Vec<u32>> = if new_w < w {
+        let seams = least_seams(first, protect, (w - new_w) as usize);
+        let mut gone = vec![vec![false; cw]; h as usize];
+        for s in &seams {
+            for (y, &x) in s.iter().enumerate() {
+                gone[y][x as usize] = true;
             }
         }
+        gone.iter()
+            .map(|row| (0..w).filter(|&x| !row[x as usize]).collect())
+            .collect()
     } else {
         // Wider: the cheapest seams found on a shrinking copy, each
-        // doubled (with the average of it and its right neighbour).
+        // doubled.
         let add = (new_w - w) as usize;
-        let cw = w as usize;
-        let mut index: Vec<Vec<usize>> = (0..h).map(|_| (0..cw).collect()).collect();
-        let mut work = imgs[0].clone();
-        let mut wprot = prot.clone();
-        let mut chosen: Vec<Vec<usize>> = Vec::new();
-        for _ in 0..add.min(cw.saturating_sub(1)) {
-            let ww = work.width() as usize;
-            let e = energy(&work, wprot.as_ref());
-            let seam = vertical_seam(&e, ww, h as usize);
-            chosen.push(seam.iter().enumerate().map(|(y, &x)| index[y][x]).collect());
-            for (y, row) in index.iter_mut().enumerate() {
-                row.remove(seam[y]);
-            }
-            work = RgbaImage::from_fn(ww as u32 - 1, h, |x, y| {
-                let sx = if (x as usize) < seam[y as usize] {
-                    x
-                } else {
-                    x + 1
-                };
-                *work.get_pixel(sx, y)
-            });
-            if let Some(p) = wprot.as_mut() {
-                *p = GrayImage::from_fn(ww as u32 - 1, h, |x, y| {
-                    let sx = if (x as usize) < seam[y as usize] {
-                        x
-                    } else {
-                        x + 1
-                    };
-                    *p.get_pixel(sx, y)
-                });
-            }
-        }
+        let chosen = least_seams(first, protect, add);
         // How many copies each original pixel gets in each row.
         let mut times = vec![vec![1usize; cw]; h as usize];
         for s in chosen.iter().take(add) {
             for (y, &x) in s.iter().enumerate() {
-                times[y][x] += 1;
+                times[y][x as usize] += 1;
             }
         }
         let extra = add.saturating_sub(chosen.len());
@@ -341,44 +373,23 @@ fn carve_width(
                 }
             }
         }
-        let widen = |img: &RgbaImage| {
-            let mut out = RgbaImage::new(new_w, h);
-            for y in 0..h {
-                let mut ox = 0u32;
-                for x in 0..cw {
-                    let q = *img.get_pixel(x as u32, y);
-                    for _ in 0..times[y as usize][x] {
-                        if ox < new_w {
-                            out.put_pixel(ox, y, q);
-                        }
-                        ox += 1;
-                    }
+        times
+            .iter()
+            .map(|row| {
+                let mut out = Vec::with_capacity(new_w as usize);
+                for (x, &n) in row.iter().enumerate() {
+                    out.extend(std::iter::repeat(x as u32).take(n));
                 }
-            }
-            out
-        };
-        let widen_gray = |m: &GrayImage| {
-            let mut out = GrayImage::new(new_w, h);
-            for y in 0..h {
-                let mut ox = 0u32;
-                for x in 0..cw {
-                    let q = *m.get_pixel(x as u32, y);
-                    for _ in 0..times[y as usize][x] {
-                        if ox < new_w {
-                            out.put_pixel(ox, y, q);
-                        }
-                        ox += 1;
-                    }
-                }
-            }
-            out
-        };
-        for img in imgs.iter_mut() {
-            *img = widen(img);
-        }
-        for m in masks.iter_mut() {
-            *m = widen_gray(m);
-        }
+                out.truncate(new_w as usize);
+                out
+            })
+            .collect()
+    };
+    for img in imgs.iter_mut() {
+        *img = pick_columns(img, &columns, new_w);
+    }
+    for m in masks.iter_mut() {
+        *m = pick_columns(m, &columns, new_w);
     }
 }
 

@@ -114,6 +114,8 @@ menggabungkannya ke warna pertama; klik contoh suatu warna untuk menggambar
 kurvanya dengan warna lain. Mengubah pengaturan yang menjiplak gambar lagi
 melupakan suntingan ini, yang milik jiplakan sebelumnya.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Setel ulang, urungkan, dan ulangi {#steps}
 
 Di bawah panel pengaturan, [[dialog.reset]] mengembalikan pengaturan preset,

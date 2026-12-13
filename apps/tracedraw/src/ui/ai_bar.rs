@@ -139,6 +139,7 @@ mod tests {
     #[test]
     fn the_bar_shows_while_a_service_is_set_up() {
         let mut app = App::headless();
+        app.settings.ai_enabled = true;
         app.settings.ai = Default::default();
         assert!(!visible(&app), "no key yet");
         app.ai.key = "k".into();

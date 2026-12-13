@@ -47,8 +47,12 @@ impl View {
 
     /// Zoom around a screen point, keeping it fixed.
     pub fn zoom_at(&mut self, anchor: Pos2, factor: f32) {
+        self.zoom_to_at(anchor, self.zoom * factor);
+    }
+
+    pub(crate) fn zoom_to_at(&mut self, anchor: Pos2, zoom: f32) {
         let page = self.to_page(anchor);
-        self.zoom = (self.zoom * factor).clamp(0.05, 400.0);
+        self.zoom = zoom.clamp(0.05, 400.0);
         let after = self.to_screen(page);
         self.origin += anchor - after;
     }
@@ -78,7 +82,8 @@ impl View {
         self.fit_with_margin(r, screen, TIGHT_FIT_MARGIN);
     }
 
-    fn fit_with_margin(&mut self, r: Rect, screen: ERect, margin: f32) {
+    /// Fit `r` into `screen` leaving `margin` points round it.
+    pub fn fit_with_margin(&mut self, r: Rect, screen: ERect, margin: f32) {
         let w = (r.width() as f32).max(1e-3);
         let h = (r.height() as f32).max(1e-3);
         let zx = (screen.width() - 2.0 * margin).max(1.0) / w;

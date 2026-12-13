@@ -517,6 +517,31 @@ impl App {
         Some((c2, path))
     }
 
+    /// While an end of a selected connector is dragged with the Shape
+    /// tool, the object it would join if let go at `at`: the topmost
+    /// visible object there that is not a connector (#3860: no anchors
+    /// showed, so the end seemed to join nothing). None otherwise.
+    pub(crate) fn connector_end_target(&self, at: Point) -> Option<ShapeId> {
+        let connector = self.selection.iter().copied().find(|id| {
+            self.doc()
+                .find_shape(*id)
+                .is_some_and(|s| Connection::of(s).is_some())
+        })?;
+        let tol = self.anchor_tolerance().max(0.5);
+        let layers: Vec<_> = self.doc().all_layers().collect();
+        layers
+            .iter()
+            .rev()
+            .flat_map(|l| l.shapes.iter().rev())
+            .find(|s| {
+                s.id != connector
+                    && s.visible
+                    && Connection::of(s).is_none()
+                    && s.bounds().inflate(tol, tol).contains(at)
+            })
+            .map(|s| s.id)
+    }
+
     /// Connectors follow their objects (see the module notes). Runs once
     /// per change of the drawing; the changes join the step that made it.
     pub fn refresh_connectors(&mut self) {
@@ -538,6 +563,12 @@ impl App {
                 walk(s, &mut ids);
             }
         }
+        // Keep an end joined while the Shape tool still holds it.
+        let dragging_end = matches!(
+            self.drag,
+            crate::app::Drag::Node { .. } | crate::app::Drag::NodeMove { .. }
+        );
+        let mut held = false;
         for (id, c) in ids {
             let Some(s) = self.doc().shape_on_page(id) else {
                 continue;
@@ -590,6 +621,7 @@ impl App {
                 // One end dragged (with the Shape tool) onto an anchor of
                 // an object: joined there instead, the other end kept
                 // (#3860: changing an anchor let the connector go).
+                Some(_) if dragging_end && self.selection.contains(&id) => held = true,
                 Some((pa, pb)) => {
                     let keeps_start = near(qa, pa);
                     let change = if keeps_start || near(qb, pb) {
@@ -626,7 +658,9 @@ impl App {
                 }
             }
         }
-        self.connectors_checked = self.engine.revision();
+        if !held {
+            self.connectors_checked = self.engine.revision();
+        }
     }
 }
 
@@ -766,6 +800,27 @@ mod tests {
         assert!(app.pasted_connector_copies(&[foreign], &[pasted]).is_empty());
     }
 
+    /// #3860: while an end of a selected connector is dragged with the
+    /// Shape tool, the object under the pointer is the one whose anchors
+    /// show (not the connector itself); away from objects, none.
+    #[test]
+    fn the_object_under_a_dragged_connector_end_shows_its_anchors() {
+        let mut app = App::headless();
+        app.view.zoom = 1.0;
+        let a = rect(&mut app, 0.0, 0.0);
+        let b = rect(&mut app, 60.0, 0.0);
+        let c = app
+            .connect(a, Point::new(20.0, 10.0), b, Point::new(60.0, 10.0), ConnectorKind::Straight)
+            .expect("connector");
+        app.refresh_connectors();
+        app.select(vec![c]);
+        assert_eq!(app.connector_end_target(Point::new(62.0, 10.0)), Some(b));
+        assert_eq!(app.connector_end_target(Point::new(5.0, 5.0)), Some(a));
+        assert_eq!(app.connector_end_target(Point::new(40.0, 200.0)), None);
+        app.select(vec![a]);
+        assert_eq!(app.connector_end_target(Point::new(62.0, 10.0)), None, "no connector selected");
+    }
+
     /// #3860: an end of a connector dragged onto another anchor (of the
     /// same object or another one) joins it there and stays attached, and
     /// so does one dropped elsewhere on an object; dropped away from every
@@ -821,6 +876,58 @@ mod tests {
         assert!((ends(&app, c).1 - Point::new(66.0, 73.0)).hypot() < 1e-6);
         // Away from every object: let go.
         drag_end(&mut app, Point::new(200.0, 200.0));
+        assert!(Connection::of(&app.doc().shape_on_page(c).expect("c")).is_none());
+    }
+
+    /// #5264: an end of a selected connector dragged off its object with
+    /// the Shape tool stays joined while the button is held, even back
+    /// onto an anchor; it is let go only when dropped away from every
+    /// object.
+    #[test]
+    fn a_connector_end_is_let_go_only_when_dropped() {
+        let mut app = App::headless();
+        app.view.zoom = 1.0;
+        let a = rect(&mut app, 0.0, 0.0);
+        let b = rect(&mut app, 60.0, 0.0);
+        let c = app
+            .connect(a, Point::new(20.0, 10.0), b, Point::new(60.0, 10.0), ConnectorKind::Straight)
+            .expect("connector");
+        app.refresh_connectors();
+        app.select(vec![c]);
+        let move_end = |app: &mut App, to: Point| {
+            let (qa, _) = ends(app, c);
+            let mut path = BezPath::new();
+            path.move_to(qa);
+            path.line_to(to);
+            app.run(Command::SetShapeKind {
+                shape: c,
+                kind: ShapeKind::Path { path, closed: false },
+            });
+            app.refresh_connectors();
+        };
+        app.drag = crate::app::Drag::Node {
+            last: Point::new(200.0, 200.0),
+        };
+        // Out in the open with the button held: still joined.
+        move_end(&mut app, Point::new(200.0, 200.0));
+        let k = Connection::of(&app.doc().shape_on_page(c).expect("c")).expect("held");
+        assert_eq!((k.from, k.to), (a, b));
+        // Back onto b's top anchor, then let go there: joined there.
+        let top = app.anchors_of(b).into_iter().find(|p| p.y.abs() < 1e-6).expect("top");
+        move_end(&mut app, top);
+        app.drag = crate::app::Drag::None;
+        app.refresh_connectors();
+        let k = Connection::of(&app.doc().shape_on_page(c).expect("c")).expect("joined");
+        assert_eq!((k.from, k.to), (a, b));
+        assert!(k.to_anchor.1.abs() < 1e-6, "{:?}", k.to_anchor);
+        // Dragged out again and let go there: let go.
+        app.drag = crate::app::Drag::Node {
+            last: Point::new(200.0, 200.0),
+        };
+        move_end(&mut app, Point::new(200.0, 200.0));
+        assert!(Connection::of(&app.doc().shape_on_page(c).expect("c")).is_some());
+        app.drag = crate::app::Drag::None;
+        app.refresh_connectors();
         assert!(Connection::of(&app.doc().shape_on_page(c).expect("c")).is_none());
     }
 

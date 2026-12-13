@@ -14,7 +14,10 @@
   40 px margin: `zoom = min((W - 80) / w, (H - 80) / h)`. Zoom to fit
   (F4) takes what the page draws, objects with their shadows, contours
   and other live effects (`App::drawn_bounds`), 5 % wider on each side,
-  so a shadow keeps a margin too (#2898).
+  so a shadow keeps a margin too (#2898). Zoom to Fit and Zoom to
+  Selection leave a thin edge that is wide enough for the selection
+  handles, which stand outside the selection box (#5717,
+  `pick_drag_tests::zoom_to_fit_keeps_the_selection_handles_whole`).
 - The zoom box (Standard toolbar, Zoom tool bar) shows the zoom as it
   is, also while it has the focus and the wheel zooms on; what it shows
   is applied when it lets go only if something was typed into it.
@@ -63,18 +66,47 @@
 - The glide follows the wheel's speed (#1648, `view_motion.rs`): the
   zoom still to come is kept as a logarithm and each frame takes
   `1 - 0.1^(dt / T)` of it, `T` the time to reach 90 %. A notch after a
-  pause (speed up to 8 notches a second) glides with `T = 0.10 s`;
+  pause (speed up to 8 notches a second) glides with `T = 0.070 s`;
   faster turns, the notches of an event over the time since the last
   one (at most 0.25 s), shorten it in proportion,
-  `T = 0.10 * 8 / speed`, down to 0.03 s. What is left under 0.0001 goes
+  `T = 0.070 * 8 / speed`, down to 0.03 s. What is left under 0.0015 goes
   at once, so a glide always ends; it goes on about its point when the
   pointer leaves the canvas, and a repaint is asked only while it moves
   (`view_motion::tests::faster_wheel_turns_glide_shorter`,
   `view_motion::tests::a_glide_adds_up_to_the_steps_and_ends`,
   `pick_drag_tests::a_fast_wheel_turn_glides_shorter`).
+- Eased zoom glide (Options > Tools > Zoom/Pan, off at first, under
+  Smooth zoom, #5178): the glide moves toward the zoom still to come as
+  a critically damped spring (rate `3.89 / T`, `T` 1.8 times as long:
+  0.18 s for a slow wheel). It starts gently, eases out without going
+  past, and keeps its speed when more notches come in the middle of a
+  glide, so a turn of several notches is one smooth motion about the
+  point under the pointer
+  (`view_motion::tests::the_glide_eases_in_and_carries_its_speed`).
 - Smooth zoom (Options > Tools > Zoom/Pan, on at first): off, every notch
   zooms its whole step at once
   (`pick_drag_tests::smooth_zoom_off_zooms_the_fixed_step_at_once`).
+- Reuse pixels when panning (Options > Tools > Zoom/Pan, on by default,
+  #5458): a pan that rests at the zoom of the picture shown, by whole
+  device pixels, with nothing else changed, makes the next picture from
+  that one: the pixels still in view are copied, moved, and only the
+  rows and columns the pan uncovered are drawn (`raster::pan_edges`), in
+  one render on the window's thread. Only when the page draws the same in
+  parts (`tracedraw_render::page_redraws_in_parts`), so the edge meets
+  the kept pixels exactly, and the edge is at most a quarter of the
+  picture; otherwise, and for a zoom, the usual render follows. The
+  picture shown is kept as pixels for it while the option is on (memory
+  the size of the picture). The GPU texture wraps on both axes. A pan
+  shifts its sampling origin and uploads only the newly exposed strips.
+  Each corner is uploaded once, including when a strip wraps around
+  (`raster::tests::a_pan_at_one_zoom_draws_only_the_uncovered_edge`:
+  the result is the whole render of the new view, pixel for pixel).
+  The strips of the edge are drawn together with the page's object boxes
+  worked out once (`tracedraw_render::render_page_parts`, #5460), so an
+  object that cannot reach a strip is passed over, and so is a plain
+  polygon with a flat shadow when neither it nor its shadow reaches it;
+  a strip as large as a picture drawn in bands is drawn in bands
+  (`render::tests::parts_skip_shadowed_polygons_that_cannot_reach_them`).
 - Light zoom (Options > Tools > Zoom/Pan, off at first; Help >
   Benchmark turns it on when the score is under 4.0, see `benchmark.md`):
   for slow computers. A notch zooms its whole step at once, without the
@@ -116,6 +148,22 @@
 - A trackpad pinch zooms by the gesture's factor with either setting.
 - On a touch screen two fingers pan the view and a pinch zooms, with any
   tool (the first finger's drag is dropped).
+
+## Retained pictures and render memory
+
+On supported desktop systems, pictures of earlier zooms can stay in
+the cache longer while memory headroom is healthy. The budget drops
+under pressure and recovers only after headroom has stayed available.
+Only inactive pictures are considered. A parked exact viewport counts
+its textures and any retained CPU pixel buffers. This estimate uses
+available system memory (#5271).
+
+On native systems with memory information, large page-render surfaces
+are checked before allocation. Concurrent renders share the estimate
+instead of each assuming it can use the same free memory. A parallel
+render can use a serial path when it can produce the complete picture
+with less working memory. This guard does not count every allocation
+made by effects, bitmap decoders, or the graphics driver (#5272).
 
 ## Pan (H)
 
@@ -190,6 +238,15 @@
   closes the pop-up; a press anywhere else or Esc closes it. Check:
   `ui::window_bars::tests::view_navigator_has_the_key_n`.
 
+## Releasing a dragged object
+
+For a single translation with known paint bounds and a compatible resident
+canvas texture, the renderer repaints the old and new bounds in drawing order.
+The patches replace those pixels in the same texture together, including when
+the texture is a cropped viewport from an earlier zoom. A quick second release
+keeps the visible frame while the next render is pending. Changes that cannot
+be bounded safely use a full render.
+
 ## Continuously panning past the sharp margin
 
 Small pans reuse the extra pixels around the sharp canvas texture.
@@ -199,12 +256,30 @@ When a pan exposes more than a thin edge of the smaller whole-page
 preview, the main canvas requests a new texture while the drag is
 still in progress. Only one main render is in flight at a time.
 
-With exact pan patches enabled, visible missing pixels are submitted
-before the reserve, even after a jump with no overlap. Long visible
-edges send a smaller patch first. Reversing direction drops a pending
-reserve that no longer covers the viewport. The current snapshot keeps
-one spatial index in paint order. Shapes whose effect bounds cannot be
-proved remain candidates for every patch.
+The fixed sheet chooses its extra margin within the exact pan patch
+budget, including screen-pixel rounding and the renderer's margin.
+If the viewport alone cannot fit, the ordinary render still covers
+the viewport at the same scale. The paper rectangle does not clip
+the objects or bound this screen buffer.
+
+On the desktop, the first main-canvas request with exact pan patches
+enabled uses the visible physical pixels. Supported pages publish exact
+pieces as they finish on the same grid used for the next pan. The
+visible viewport is published before work on a directional reserve.
+Effects that need a whole surface use a complete visible image.
+
+Before scheduling a pan or a wheel landing, the canvas checks whether
+resident textures together cover the target viewport at its physical
+scale and pixel phase. A covered return reuses their handles in the
+same drawing revision and display mode. Pieces can form a mosaic when
+they share the world-tile renderer. A picture rendered as one surface
+can satisfy a view it covers by itself. On an exposed edge, the
+renderer paints the gaps, and final publication uploads only pixels
+still missing from the textures. This also covers a visible patch whose
+preview notification could not fit in the queue. Reversing into an
+already covered viewport releases an obsolete job. The current snapshot
+shares its object bounds and spatial index across patches. Shapes whose
+effect bounds cannot be proved remain candidates for every patch.
 
 A simple bottom bitmap and solid translucent filters immediately above it
 can share a 32 MiB composited underlay cache. Aligned power-of-two bitmap
@@ -213,9 +288,18 @@ share an identical raster rectangle to keep bilinear rounding unchanged.
 Changing the drawing snapshot drops the cache. The cache does not change
 the bitmap filter or substitute a low-resolution whole-page preview.
 
+## Retained pictures and memory pressure
+
+On supported desktop systems, inactive zoom frames and exact pan
+regions can share their retained-texture budget while available memory
+stays healthy. The current picture is not evicted. When memory is tight,
+retention shrinks before recovering gradually. The estimate includes the
+CPU copies kept to reuse pixels on a partially covered return.
+
 ## Automatic stroke preview on heavy pages
 
-The desktop editor may show one temporary tile on a newly exposed edge
+With strict sharp rendering disabled, the desktop editor may show one
+temporary tile on a newly exposed edge
 while panning a page with at least 100 eligible open strokes, 1,000,000
 nodes in those strokes, and at least one visible bitmap of 64 million
 pixels or more. Only supported solid polylines use simplified geometry.
@@ -230,6 +314,11 @@ before starting TraceDraw to turn off this automatic preview.
 
 ## Progressive preview memory
 
+Large page-render surface allocations are admitted against shared
+memory headroom. A parallel render can use a serial path when that
+produces the same complete picture with less working memory. This is
+not a budget for all effect, decode, or graphics-driver allocations.
+
 The desktop canvas assembles completed render bands directly into one
 output picture. Finished bands are released after their preview callback;
 they do not accumulate into another whole picture before assembly. The
@@ -243,6 +332,11 @@ the settled view takes the next turn. A render of an earlier document
 revision is cancelled as soon as the revision changes. Cancelled jobs
 leave the previous picture in place, including when their result has
 already reached the queue.
+
+When a single moved object leaves a small, verified changed region,
+the background render returns patches for those pixels. The canvas
+uploads just the patches and only if its base texture and requested
+view still match. Other moves use the ordinary render.
 
 For banded rendering, the renderer prepares lists of visible objects in
 painting order, using each band's blur margins. Objects with uncertain
@@ -261,8 +355,32 @@ that band. The renderer checks actual output alpha before skipping lower
 objects. Wireframe, overprint, focus and live transform previews keep the
 normal drawing order.
 
-This reduces temporary band storage; it does not cap image decoding,
-effect buffers, or the interface's queued texture uploads. The synthetic
+Desktop preview uploads queue at most four updates of up to 4 MiB each.
+A wider or taller completed zoom band is sent in smaller row strips,
+starting near the zoom position, without drawing those pixels again.
+If an update is dropped, the final image supplies the missing pixels.
+The non-progressive band renderer copies completed bands straight into
+their final rows and targets a 64 MiB budget for concurrent band
+surfaces, including their margins. A single larger band can still run
+alone. This budget does not include effect buffers or decoded images.
+
+Display options are part of the canvas texture's sampling key. The
+draft-only options for reduced pictures, tiny text and long curves leave
+fine pictures usable. Smooth pictures uses a separate key for the bitmap
+sampling mode. A job uses the options captured when it was queued, and
+previously rendered views can still be reused within the texture budget.
+
+With `TRACEDRAW_BITMAP_TILES=1`, the experimental desktop bitmap reader
+can split a large upright source window into pieces of at most 32 MiB
+when the sampler can be rebased exactly. It keeps the original filter and
+overlapping source margins. A fractional sampler keeps its source origin
+when that fits the window's separate memory limit. A render can read its
+source rows as soon as they are decoded, with cancellation enabled.
+Completed stripes are compressed and written by a separate worker with
+a bounded queue. Unsupported transforms and failed tile reads still use
+the existing decode path. Stable pan tiles are unchanged.
+
+The synthetic
 `progressive_memory::progressive_assembly_does_not_retain_a_second_picture`
 regression measures live allocations, checks the pixels, and exercises
 cancellation before rendering and from a preview callback. Run that test

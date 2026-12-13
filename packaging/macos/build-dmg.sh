@@ -18,8 +18,49 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/tracedraw.icns"
 
-# Ad-hoc signature so Gatekeeper reports a consistent bundle.
-codesign --force --deep --sign - "$APP"
+# Quick Look thumbnails in Finder (#5501): a thumbnail extension linked
+# with tracedraw-thumbnailer built as a static library (the workflow
+# builds libtracedraw_thumbnailer.a beside the binaries and writes the
+# system libraries it needs to tracedraw_ql_libs.txt). A failure leaves
+# the extension out and is reported as a build annotation; the DMG is
+# still made.
+QL="$ROOT/packaging/macos/quicklook"
+APPEX="$APP/Contents/PlugIns/TraceDrawThumbnail.appex"
+if [ -f "$BIN/libtracedraw_thumbnailer.a" ]; then
+  mkdir -p "$APPEX/Contents/MacOS"
+  sed "s/__VERSION__/$VERSION/g" "$QL/Info.plist" > "$APPEX/Contents/Info.plist"
+  SWIFT_ARCH=$([[ "$ARCH" == arm64 ]] && echo arm64 || echo x86_64)
+  NATIVE=$(cat "$BIN/tracedraw_ql_libs.txt" 2>/dev/null || echo "-lSystem -lc -lm -liconv -framework CoreFoundation -framework Security")
+  # shellcheck disable=SC2086
+  if xcrun swiftc -module-name TraceDrawThumbnail -target "$SWIFT_ARCH-apple-macos11.0" \
+      -O -parse-as-library -application-extension \
+      -import-objc-header "$QL/tracedraw_ql.h" "$QL/ThumbnailProvider.swift" \
+      "$BIN/libtracedraw_thumbnailer.a" $NATIVE \
+      -framework QuickLookThumbnailing -framework CoreGraphics -framework Foundation \
+      -Xlinker -e -Xlinker _NSExtensionMain \
+      -o "$APPEX/Contents/MacOS/TraceDrawThumbnail"; then
+    codesign --force --sign - --entitlements "$QL/thumbnail.entitlements" "$APPEX"
+    echo "Quick Look thumbnail extension built"
+  else
+    rm -rf "$APP/Contents/PlugIns"
+    echo "::error::the Quick Look thumbnail extension did not build; the app ships without it (#5501)"
+  fi
+else
+  echo "::warning::libtracedraw_thumbnailer.a not found: no Quick Look thumbnails (#5501)"
+fi
+
+# Ad-hoc signature so Gatekeeper reports a consistent bundle: the helper
+# and the extension first (each keeps its own signature and
+# entitlements), then the app around them.
+codesign --force --sign - "$APP/Contents/MacOS/tracedraw-cli"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP" || echo "::warning::the app bundle's signature does not verify"
+if [ -d "$APPEX" ]; then
+  plutil -lint "$APPEX/Contents/Info.plist"
+  codesign -d --entitlements - "$APPEX" 2>&1 | grep -q app-sandbox \
+    && echo "Quick Look extension signed with its sandbox" \
+    || echo "::error::the Quick Look extension lost its sandbox entitlement (#5501)"
+fi
 
 DMG="$ROOT/dist/tracedraw-$VERSION-macos-$ARCH.dmg"
 rm -f "$DMG"

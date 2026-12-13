@@ -430,4 +430,35 @@ mod tests {
             .expect("move");
         assert!(!app.fit_curved_text_to_round());
     }
+
+    /// #5438: a Pick drag on a text bent by Curve Text moves the text as
+    /// a whole; it has no path object to slide along, and the drag only
+    /// changed its offset and distance, so it could not be moved.
+    #[test]
+    fn a_curved_text_moves_with_the_pick_tool() {
+        let mut app = App::headless();
+        let id = text(&mut app, "ROUND TEXT");
+        app.set_text_curve(Some(CurvePreset::Circle));
+        let before = shape(&app, id).bounds();
+        let p = before.center();
+        app.start_move(p);
+        assert!(
+            matches!(app.drag, crate::app::Drag::Move { .. }),
+            "{:?}",
+            std::mem::discriminant(&app.drag)
+        );
+        app.drag = crate::app::Drag::None;
+        app.engine
+            .run(&Command::TransformShapes {
+                shapes: vec![id],
+                transform: Affine::translate((30.0, -12.0)),
+            })
+            .expect("move");
+        let after = shape(&app, id).bounds();
+        assert!((after.x0 - before.x0 - 30.0).abs() < 0.01, "{after:?}");
+        let ShapeKind::Text { on_path: Some(op), .. } = &shape(&app, id).kind else {
+            panic!("still curved");
+        };
+        assert_eq!(op.preset, Some(CurvePreset::Circle));
+    }
 }

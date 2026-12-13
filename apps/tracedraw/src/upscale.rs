@@ -302,6 +302,31 @@ pub fn trace_unless(
     enlarge: bool,
     cancel: Option<&Cancel>,
 ) -> Option<(Vec<Traced>, f64)> {
+    // An enlarged copy of a smaller picture is traced at the size it was
+    // drawn at, so the curves follow its shapes and not the steps or the
+    // soft wobble the enlarging left (#4590).
+    if !s.centerline {
+        if let Some(n) = crate::trace_native::native(img) {
+            log::debug!(
+                "tracing {:?} as the {:?} picture it was enlarged from",
+                img.dimensions(),
+                n.img.dimensions()
+            );
+            let (traced, stroke) = trace_picture(&n.img, s, enlarge, cancel)?;
+            let k = 0.5 * (n.scale.0 + n.scale.1);
+            return Some((mapped(traced, n.to_copy()), stroke * k));
+        }
+    }
+    trace_picture(img, s, enlarge, cancel)
+}
+
+/// [`trace_unless`] of a picture drawn at its own size.
+fn trace_picture(
+    img: &RgbaImage,
+    s: &Settings,
+    enlarge: bool,
+    cancel: Option<&Cancel>,
+) -> Option<(Vec<Traced>, f64)> {
     if enlarge {
         match enlarged(img, cancel) {
             Prep::Cancelled => return None,
@@ -332,8 +357,12 @@ pub fn trace_unless(
 }
 
 /// The curves of `traced` scaled by `sx, sy` (pixel space).
-fn scaled(mut traced: Vec<Traced>, sx: f64, sy: f64) -> Vec<Traced> {
-    let map = kurbo::Affine::scale_non_uniform(sx, sy);
+fn scaled(traced: Vec<Traced>, sx: f64, sy: f64) -> Vec<Traced> {
+    mapped(traced, kurbo::Affine::scale_non_uniform(sx, sy))
+}
+
+/// The curves of `traced` (and their blends) moved by `map`.
+fn mapped(mut traced: Vec<Traced>, map: kurbo::Affine) -> Vec<Traced> {
     for t in &mut traced {
         t.path.apply_affine(map);
         if let Some(b) = t.blend.as_mut() {

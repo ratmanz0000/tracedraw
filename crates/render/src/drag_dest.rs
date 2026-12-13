@@ -31,6 +31,8 @@ struct Key {
     view: (u64, u64, u64),
     width: u32,
     flags: [bool; 6],
+    quality: super::DraftQuality,
+    smooth_bitmaps: bool,
 }
 
 /// Rows of the picture a band covers: where the view starts it and how
@@ -54,6 +56,16 @@ struct Kept {
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// Forget the kept drag pixels and the prepared drag scene (when the last
+/// drawing closes, #5513).
+pub(crate) fn clear() {
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -113,6 +125,8 @@ pub(crate) fn look(
             opts.draft,
             opts.paper,
         ],
+        quality: opts.effective_draft_quality(),
+        smooth_bitmaps: opts.smooth_bitmaps,
     };
     let band = (opts.view.origin_y.to_bits(), opts.height);
     if let Some(k) = KEPT.lock().ok()?.as_mut().filter(|k| k.key == key) {

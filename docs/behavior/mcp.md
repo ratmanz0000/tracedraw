@@ -62,7 +62,7 @@ request with a JSON-RPC error (-32000) saying how to turn the option on.
 | `save` | `path`, `version` (optional, `.cdr` only: 7 to 27) | Native `.tdraw`, or `.cdr` through the writer in `version` (default: the version of the `.cdr` the document came from or was last saved in, else the one in Options > Global > File Formats); marks the document saved |
 | `export` | `path`, `page_index` (0), `dpi` (96) | SVG, PDF, EPS, PS, PRN, DXF, EMF, WMF, PLT, PSD, HTML or PNG by extension |
 | `run_script` | `source` | Runs the JavaScript object model (`Application`, `ActiveDocument`, `ActivePage`, `ActiveLayer`, `ActiveSelection`, `Shapes`, `CreateRectangle`, `CreateEllipse`, `CreateArtisticText`, `CreateCurve`, `Fill`, `Outline`, `Move`, `Rotate`, `Stretch`, `Duplicate`, `Delete`, ...) and returns what it printed; the whole script is one undo step |
-| `document_info` | | Title, file, modified flag, pages with size, layers with visibility and lock, every object with id, type, name, bounds in mm, fill, outline, opacity, text and font, group children, effect count; the selection |
+| `document_info` | | Title, file, modified flag, pages with size, layers with visibility and lock, every object with id, type, name, bounds in mm, fill, outline, opacity, text and font, group children, a clip frame's contents (with their boxes on the page), effect count; the selection |
 | `undo`, `redo` | | One step back or forward, then the description |
 | `dock_window`, `undock_window` | `hwnd`, `title` | Windows, the open window only: another program's window docked as a panel (`external-panel.md`) |
 

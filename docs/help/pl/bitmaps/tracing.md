@@ -112,6 +112,8 @@ połączyć je w pierwszy; kliknij próbkę koloru, aby rysować jego krzywe
 innym kolorem. Zmiana ustawienia, które wektoryzuje obraz od nowa, zapomina
 te zmiany, bo należały do poprzedniego wyniku.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Resetowanie, cofanie i ponawianie {#steps}
 
 Pod panelem ustawień [[dialog.reset]] przywraca ustawienia ustawienia

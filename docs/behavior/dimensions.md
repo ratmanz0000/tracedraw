@@ -207,6 +207,9 @@ undistorted text of its size, and the group keeps no transform.
 
 ## Held to the object it measures
 
+On the page, the Dimension tools can measure a clip frame's own shape.
+Its contents can be measured and anchored while open in Edit Contents.
+
 A measured point placed within 3 pixels of an object's node, or else of
 a point along one of its segments (an edge, its midpoint or any point on
 it), holds to it (#838, #1178). Each anchor notes the object, and either

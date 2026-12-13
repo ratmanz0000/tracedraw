@@ -75,11 +75,22 @@ pub struct AlignKey {
 #[derive(Debug, Clone, Default)]
 pub struct StillGeometry(Vec<(Rect, Geo)>);
 
+/// How far past its ends a dragged node's own straight side is drawn on
+/// as a line to snap to (#4851), in mm.
+const SIDE_REACH_MM: f64 = 2000.0;
+
 /// Segments (or lone nodes) in one piece of [`StillGeometry`].
 const STILL_PIECE: usize = 16;
 
 impl StillGeometry {
     pub fn of(start: &[crate::node_edit::StartCurve]) -> Self {
+        Self::of_with_gap(start, 0.0)
+    }
+
+    /// [`Self::of`], with each dragged node's own straight sides drawn on
+    /// past the node (#4851), from `gap` mm beyond it: near where it
+    /// started the node snaps to nothing of its own (#673).
+    pub fn of_with_gap(start: &[crate::node_edit::StartCurve], gap: f64) -> Self {
         use tracedraw_core::geometry::{BezPath, PathEl, Shape as _};
         let mut out = Vec::new();
         for c in start {
@@ -141,6 +152,47 @@ impl StillGeometry {
                     .fold(Rect::from_points(chunk[0], chunk[0]), |r, q| r.union_pt(*q));
                 out.push((b, Geo::Nodes(chunk.to_vec())));
             }
+            // The straight sides the dragged nodes end, where they were,
+            // drawn on past the node: a node slides out along its own side
+            // to lengthen it in line (#4851). Only segments with one end
+            // still (a side moved whole has no fixed line), and not the
+            // side itself, which moves with the node (#673).
+            if gap <= 0.0 {
+                continue;
+            }
+            let sides = tracedraw_core::nodes::line_segments_where(&c.path, |a, b| {
+                moving.contains(&a) != moving.contains(&b)
+            });
+            let moved: Vec<Point> = tracedraw_core::nodes::nodes(&c.path)
+                .iter()
+                .filter(|n| moving.contains(&n.index))
+                .map(|n| n.pos)
+                .collect();
+            for (a, b) in sides.into_iter().take(64) {
+                // From the still end to the moving node.
+                let (still, node) = if moved.iter().any(|m| (*m - b).hypot() < 1e-9) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let (still, node) = (c.transform * still, c.transform * node);
+                let d = node - still;
+                let len = d.hypot();
+                if !(len > 1e-6 && len.is_finite()) {
+                    continue;
+                }
+                let dir = d / len;
+                let mut line = BezPath::new();
+                line.move_to(node + dir * gap);
+                line.line_to(node + dir * SIDE_REACH_MM);
+                out.push((
+                    line.bounding_box(),
+                    Geo::Outline {
+                        path: line,
+                        points: false,
+                    },
+                ));
+            }
         }
         StillGeometry(out)
     }
@@ -191,6 +243,10 @@ impl StillGeometry {
             let mut count = 0;
             let mut first = Point::ZERO;
             let mut last = Point::ZERO;
+            // Segments since the subpath's start: a subpath of a lone
+            // node keeps that node as a point to snap to (#4905).
+            let mut in_sub = 0usize;
+            let mut started = false;
             let mut flush = |piece: &mut BezPath, count: &mut usize, at: Point| {
                 if *count > 0 {
                     let done = std::mem::take(piece);
@@ -199,9 +255,15 @@ impl StillGeometry {
                 *count = 0;
                 piece.move_to(at);
             };
+            let mut lone = Vec::new();
             for el in path.elements() {
                 let el = match *el {
                     PathEl::MoveTo(p) => {
+                        if started && in_sub == 0 && points {
+                            lone.push(first);
+                        }
+                        started = true;
+                        in_sub = 0;
                         flush(&mut piece, &mut count, p);
                         first = p;
                         last = p;
@@ -216,14 +278,59 @@ impl StillGeometry {
                 }
                 piece.push(el);
                 count += 1;
+                in_sub += 1;
                 if let Some(p) = el.end_point() {
                     last = p;
                 }
             }
+            if started && in_sub == 0 && points {
+                lone.push(first);
+            }
             flush(&mut piece, &mut count, last);
+            for p in lone {
+                out.push((Rect::from_points(p, p), Geo::Nodes(vec![p])));
+            }
         }
         StillGeometry(out)
     }
+}
+
+/// The snapping geometry of the page's objects, each in pieces of at most
+/// [`STILL_PIECE`] segments with their boxes, kept for one revision of
+/// one drawing (#4905). Each pointer move looks only at the pieces near
+/// it: an object whose box admits the pointer gave all its geometry, so
+/// a hundred long curves under the pointer rebuilt and scanned every
+/// one of their segments at every move.
+#[derive(Default)]
+pub struct SnapPieces {
+    key: Option<(u64, u64)>,
+    map: std::collections::HashMap<ShapeId, std::rc::Rc<StillGeometry>>,
+}
+
+/// An object with at least this many outline segments snaps from its
+/// pieces; a smaller one gives all its geometry as before (#4905).
+const PIECES_FROM: usize = 4 * STILL_PIECE;
+
+/// Whether `s` is worth splitting into pieces: a curve (or a group of
+/// them) with many segments.
+fn long_outline(s: &Shape) -> bool {
+    fn count(s: &Shape, n: &mut usize) {
+        match &s.kind {
+            ShapeKind::Path { path, .. } => *n += path.elements().len(),
+            ShapeKind::Group { children } => {
+                for c in children {
+                    count(c, n);
+                    if *n >= PIECES_FROM {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    count(s, &mut n);
+    n >= PIECES_FROM
 }
 
 /// The alignment targets of the last frame and what they were built from.
@@ -289,13 +396,19 @@ impl App {
         if !clean_sheet && s.page && bounds {
             xs.extend([page.x0, page.x1, page.center().x]);
             ys.extend([page.y0, page.y1, page.center().y]);
+            // The page margins (Document Setup > Layout) hold objects
+            // as the page's edges do (#4894).
+            if let Some(m) = self.page_margin_rect() {
+                xs.extend([m.x0, m.x1]);
+                ys.extend([m.y0, m.y1]);
+            }
         }
         if !clean_sheet && s.baseline_grid {
             ys.extend(self.baseline_ys());
         }
         if !clean_sheet && s.guides && guides {
             // The page's own guidelines and the master page's (#1928).
-            if let Ok(guides) = self.doc().guides_on_page(self.page) {
+            if let Ok(guides) = self.snap_guides_on_page() {
                 for g in &guides {
                     match g.line {
                         GuideLine::Horizontal { y } => ys.push(y),
@@ -372,6 +485,30 @@ impl App {
     }
 
     fn snap_axis(&self, v: f64, candidates: &[f64], horizontal: bool) -> Option<f64> {
+        self.snap_axis_to(v, candidates, horizontal, true)
+    }
+
+    /// The nearest of `candidates` (guidelines, baselines, edges) within
+    /// the snapping radius of `v`; neither the grid nor whole pixels.
+    fn snap_line(&self, v: f64, candidates: &[f64]) -> Option<f64> {
+        let tol = self.snap_tolerance();
+        candidates
+            .iter()
+            .map(|c| (*c, (c - v).abs()))
+            .filter(|(_, d)| *d <= tol)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(c, _)| c)
+    }
+
+    /// [`Self::snap_axis`], with whole pixels as the last stop only when
+    /// `pixels` (and Pixels is ticked).
+    fn snap_axis_to(
+        &self,
+        v: f64,
+        candidates: &[f64],
+        horizontal: bool,
+        pixels: bool,
+    ) -> Option<f64> {
         let tol = self.snap_tolerance();
         let mut best: Option<(f64, f64)> = None;
         for c in candidates {
@@ -388,7 +525,7 @@ impl App {
                 return Some(g);
             }
         }
-        if best.is_none() && self.snap.pixels {
+        if best.is_none() && pixels && self.snap.pixels {
             // Whole pixels of the document resolution from the page corner.
             let step = 25.4 / self.document_dpi().max(1.0);
             let g = (v / step).round() * step;
@@ -399,8 +536,8 @@ impl App {
         best.map(|b| b.0)
     }
 
-    /// Snap an x value (a vertical guideline being dragged) to everything
-    /// but guidelines.
+    /// Snap an x value (a vertical guideline being dragged): the objects,
+    /// page, grid and the other guidelines, not the moved ones.
     pub fn snap_x_without_guides(&self, x: f64) -> f64 {
         self.snap_guide_axis(x, true, None)
     }
@@ -413,8 +550,8 @@ impl App {
         self.snap_guide_axis(v, x_axis, Some(pointer))
     }
 
-    /// Snap a y value (a horizontal guideline being dragged) to everything
-    /// but guidelines.
+    /// Snap a y value (a horizontal guideline being dragged): as
+    /// [`App::snap_x_without_guides`].
     pub fn snap_y_without_guides(&self, y: f64) -> f64 {
         self.snap_guide_axis(y, false, None)
     }
@@ -432,8 +569,41 @@ impl App {
             return c;
         }
         let (xs, ys) = self.snap_candidates(&[], false, true);
-        let c = if x_axis { &xs } else { &ys };
-        self.snap_axis(v, c, x_axis).unwrap_or(v)
+        let mut c = if x_axis { xs } else { ys };
+        c.extend(self.other_guide_stops(x_axis));
+        self.snap_axis(v, &c, x_axis).unwrap_or(v)
+    }
+
+    /// With Snap to Guidelines on, the guidelines a dragged guideline or
+    /// the ruler origin lands on (#5051): the upright ones' x values
+    /// (`x_axis`) or the level ones' y values, leaving out the guidelines
+    /// being moved, which would hold themselves in place.
+    fn other_guide_stops(&self, x_axis: bool) -> Vec<f64> {
+        if !self.snap.guides || self.symbol_edit_index().is_some() {
+            return Vec::new();
+        }
+        let moving: Vec<GuideLine> = match &self.drag {
+            crate::app::Drag::MoveGuide { index, .. } => {
+                let own = self.page_guides();
+                std::iter::once(*index)
+                    .chain(self.selected_guides.iter().copied())
+                    .filter_map(|i| own.get(i).map(|g| g.line))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let Ok(guides) = self.snap_guides_on_page() else {
+            return Vec::new();
+        };
+        guides
+            .iter()
+            .filter(|g| !moving.contains(&g.line))
+            .filter_map(|g| match g.line {
+                GuideLine::Vertical { x } if x_axis => Some(x),
+                GuideLine::Horizontal { y } if !x_axis => Some(y),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The objects' stop nearest `v` along one axis within the snapping
@@ -537,7 +707,80 @@ impl App {
             })
     }
 
-    /// Snap a point to everything but guidelines.
+    /// The objects' stop nearest a slanted guideline through `o` along
+    /// `dir`, dragged with the pointer at `p`: the move across the line
+    /// that puts it on a node, midpoint, quadrant or centre (by the modes
+    /// on), on a straight side or text baseline running along it, with
+    /// the point it marks. Upright and level guidelines snapped to the
+    /// objects; slanted ones did not (#4967). The stops of the objects
+    /// the pointer is over win, as for the others (#3359).
+    pub(crate) fn slanted_guide_stop(&self, o: Point, dir: Vec2, p: Point) -> Option<(Vec2, Target)> {
+        if !self.snap_enabled() || !self.snaps_to_objects() || dir.hypot() < 1e-12 {
+            return None;
+        }
+        let tol = self.snap_tolerance();
+        // The page turned so the line stands upright: x across it, y
+        // along it.
+        let turn = Affine::rotate(std::f64::consts::FRAC_PI_2 - dir.y.atan2(dir.x));
+        let v = (turn * o).x;
+        let q = (turn * p).y;
+        let clean_sheet = self.symbol_edit_index().is_some();
+        let mut g = Vec::new();
+        let mut best: Option<(f64, f64, Point, snap_points::SnapMode)> = None;
+        for sh in self
+            .page_layers()
+            .into_iter()
+            .filter(|l| l.visible)
+            .flat_map(|l| &l.shapes)
+        {
+            if !sh.visible || (clean_sheet && self.outside_clip_edit(sh.id)) {
+                continue;
+            }
+            let b = turn.transform_rect_bbox(self.snap_bounds(sh));
+            if v < b.x0 - tol || v > b.x1 + tol {
+                continue;
+            }
+            let away = {
+                let d = if q < b.y0 { b.y0 - q } else if q > b.y1 { q - b.y1 } else { 0.0 };
+                (d - tol).max(0.0)
+            };
+            let mut turned = self.snap_shape(sh).into_owned();
+            turned.transform_by(turn);
+            g.clear();
+            snap_points::object_geometry(&turned, &text_baselines, &mut g);
+            for (c, point, mode) in
+                snap_points::axis_stops(&g, &self.settings.snap.modes, true, None, tol)
+            {
+                if (c - v).abs() > tol {
+                    continue;
+                }
+                let better = best.as_ref().is_none_or(|(wa, ca, _, _)| {
+                    away.total_cmp(wa)
+                        .then((c - v).abs().total_cmp(&(ca - v).abs()))
+                        .is_lt()
+                });
+                if better {
+                    best = Some((away, c, point, mode));
+                }
+            }
+        }
+        let back = turn.inverse();
+        best.map(|(_, c, point, mode)| {
+            let shift = back * Point::new(c - v, 0.0) - back * Point::ORIGIN;
+            (
+                shift,
+                Target {
+                    point: back * point,
+                    mode,
+                    edge: None,
+                },
+            )
+        })
+    }
+
+    /// Snap a point (the ruler origin, a slanted guideline's point) as
+    /// [`App::snap_x_without_guides`] does: other guidelines count, so the
+    /// origin lands where two guidelines cross (#5051).
     pub fn snap_point_without_guides(&self, p: Point) -> Point {
         Point::new(
             self.snap_x_without_guides(p.x),
@@ -574,12 +817,41 @@ impl App {
         self.snap.objects || self.is_dimension_tool()
     }
 
+    /// The current page's margin box (Document Setup > Layout), when the
+    /// document has margins.
+    pub(crate) fn page_margin_rect(&self) -> Option<Rect> {
+        self.doc().margin_box(self.page_index(), self.page_rect())
+    }
+
     /// Snapping geometry of the page and of the objects whose bounds come
     /// within `tol` of `p`, leaving out `exclude`.
+    fn page_target_geometry(&self, shape: &Shape, out: &mut Vec<Geo>) {
+        // Only document paths have revision-stable geometry independent of text layout.
+        fn curves(s: &Shape) -> (bool, bool) {
+            match &s.kind {
+                ShapeKind::Path { path, .. } => (true, path.elements().len() > 32),
+                ShapeKind::Group { children } => children.iter().map(curves).fold(
+                    (true, false), |(only, long), (a, b)| (only && a, long || b)),
+                _ => (false, false),
+            }
+        }
+        if curves(shape) == (true, true) {
+            self.page_snap_cache.borrow_mut().object((self.engine.instance(), self.engine.revision()), shape, &text_baselines, out);
+        } else {
+            snap_points::object_geometry(&self.snap_shape(shape), &text_baselines, out);
+        }
+    }
+
     fn snap_geometry(&self, p: Point, tol: f64, exclude: &[ShapeId]) -> Vec<Geo> {
         let mut g = Vec::new();
         if self.snap.page {
             snap_points::page_geometry(self.page_rect(), &mut g);
+            if let Some(m) = self.page_margin_rect() {
+                g.push(Geo::Outline {
+                    path: tracedraw_core::geometry::Shape::to_path(&m, 0.01),
+                    points: true,
+                });
+            }
         }
         if self.snaps_to_objects() {
             // A drag can carry a whole large drawing's ids: a Vec's
@@ -591,6 +863,22 @@ impl App {
                 None => exclude.contains(id),
             };
             let clean_sheet = self.symbol_edit_index().is_some();
+            // The groups and symmetries that hold an excluded object:
+            // they give what else they hold. Left whole, the node
+            // dragged of a curve inside one was its own nearest point at
+            // every step, so it took no edge and no guideline and the mark
+            // always said "node" (#5681).
+            let holders: Vec<ShapeId> = if exclude.len() <= 64 {
+                let doc = self.doc();
+                let mut tops: Vec<ShapeId> = exclude
+                    .iter()
+                    .filter_map(|id| doc.top_level_of(*id).filter(|top| top != id))
+                    .collect();
+                tops.dedup();
+                tops
+            } else {
+                Vec::new()
+            };
             for sh in self
                 .page_layers()
                 .into_iter()
@@ -604,10 +892,38 @@ impl App {
                 if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
                     continue;
                 }
-                snap_points::object_geometry(&self.snap_shape(sh), &text_baselines, &mut g);
+                if holders.contains(&sh.id) {
+                    snap_points::object_geometry_but(
+                        &self.snap_shape(sh),
+                        &|id| excluded(&id),
+                        &text_baselines,
+                        &mut g,
+                    );
+                    continue;
+                }
+                self.page_target_geometry(sh, &mut g);
             }
         }
         g
+    }
+
+    /// The snapping geometry of the page object `sh` in pieces, made once
+    /// for the drawing's revision (#4905).
+    fn snap_pieces_of(&self, sh: &Shape) -> std::rc::Rc<StillGeometry> {
+        let key = (self.engine.instance(), self.engine.revision());
+        let mut cache = self.snap_pieces.borrow_mut();
+        if cache.key != Some(key) {
+            cache.key = Some(key);
+            cache.map.clear();
+        }
+        cache
+            .map
+            .entry(sh.id)
+            .or_insert_with(|| {
+                let shape = self.snap_shape(sh);
+                std::rc::Rc::new(StillGeometry::of_shapes(std::slice::from_ref(&*shape)))
+            })
+            .clone()
     }
 
     /// The object or page point nearest `p` within the snapping radius:
@@ -631,7 +947,7 @@ impl App {
         // What stays put of the curves being edited (#673): only its few
         // pieces near the pointer, each of at most 16 segments.
         geo.extend(own.iter().map(|g| (*g).clone()));
-        snap_points::targets(&geo, p, tol, self.snap_from(), &self.settings.snap.modes)
+        snap_points::targets_cached(&geo, p, tol, self.snap_from(), &self.settings.snap.modes, &self.page_snap_cache.borrow())
     }
 
     /// The selection's own snap point under `p` (a node, midpoint,
@@ -658,7 +974,7 @@ impl App {
             if !b.inflate(tol, tol).contains(p) {
                 continue;
             }
-            snap_points::object_geometry(&self.snap_shape(s), &text_baselines, &mut g);
+            self.page_target_geometry(s, &mut g);
         }
         // Several objects: the middle of them all too, so a move can
         // carry the selection by its centre (#2004).
@@ -669,7 +985,7 @@ impl App {
                 }
             }
         }
-        let found = snap_points::targets(&g, p, tol, None, &self.settings.snap.modes);
+        let found = snap_points::targets_cached(&g, p, tol, None, &self.settings.snap.modes, &self.page_snap_cache.borrow());
         snap_points::best(&found, true, true)
     }
 
@@ -699,6 +1015,11 @@ impl App {
     /// carried by, only the middle of that box by its lower left corner.
     /// Every other object is read as it is.
     pub(crate) fn snap_shape<'a>(&self, s: &'a Shape) -> std::borrow::Cow<'a, Shape> {
+        if self.settings.snap.symmetry_copies {
+            if let Some(all) = with_symmetry_copies(s) {
+                return std::borrow::Cow::Owned(all);
+            }
+        }
         if !matches!(s.kind, ShapeKind::SymbolInstance { .. }) {
             return std::borrow::Cow::Borrowed(s);
         }
@@ -719,6 +1040,11 @@ impl App {
     /// every pointer move, so the box is measured once per change of the
     /// drawing and kept with the other measured boxes (#3559).
     fn snap_bounds(&self, s: &Shape) -> Rect {
+        // The copies of a symmetry snapped to (#5901): the box of all it
+        // draws, also while the symmetry is edited.
+        if self.settings.snap.symmetry_copies && symmetry_of(s).is_some() {
+            return s.visual_bounds();
+        }
         if let Some(b) = self.plain_bounds_cached(s) {
             return b;
         }
@@ -842,7 +1168,7 @@ impl App {
         if !self.snap.guides {
             return None;
         }
-        let guides = self.doc().guides_on_page(self.page).ok()?;
+        let guides = self.snap_guides_on_page().ok()?;
         let mut best: Option<(f64, Point)> = None;
         for g in &guides {
             let (o, dir) = g.line.point_and_direction();
@@ -919,24 +1245,40 @@ impl App {
             return q;
         }
         let (xs, ys) = self.snap_candidates(exclude, true, false);
+        // Whole pixels last: the lattice is always within the radius, so
+        // ahead of the objects' edges it left them out of reach (#5653).
         let axis = Point::new(
-            self.snap_axis(p.x, &xs, true).unwrap_or(p.x),
-            self.snap_axis(p.y, &ys, false).unwrap_or(p.y),
+            self.snap_axis_to(p.x, &xs, true, false).unwrap_or(p.x),
+            self.snap_axis_to(p.y, &ys, false, false).unwrap_or(p.y),
         );
         if axis != p {
             self.mark_axis_snap(p, axis);
             return axis;
         }
+        let edge_or_pixel = || {
+            let q = edge();
+            if q != p || !self.snap.pixels {
+                return q;
+            }
+            let px = Point::new(
+                self.snap_axis(p.x, &[], true).unwrap_or(p.x),
+                self.snap_axis(p.y, &[], false).unwrap_or(p.y),
+            );
+            if px != p {
+                self.mark_axis_snap(p, px);
+            }
+            px
+        };
         // An angled grid (#4395): its crossings first, then its lines.
         if let Some(q) = self.angled_grid_snap(p) {
             return q;
         }
         if !self.snap.guides {
-            return edge();
+            return edge_or_pixel();
         }
         // Angled guides: project onto the nearest one within tolerance.
         let tol = self.snap_tolerance();
-        if let Ok(guides) = self.doc().guides_on_page(self.page) {
+        if let Ok(guides) = self.snap_guides_on_page() {
             let mut best: Option<(f64, Point)> = None;
             for g in &guides {
                 if let GuideLine::Angled { .. } = g.line {
@@ -957,7 +1299,7 @@ impl App {
                 return q;
             }
         }
-        edge()
+        edge_or_pixel()
     }
 
     /// `p` snapped to an angled document grid (#4395): onto the crossing
@@ -989,7 +1331,7 @@ impl App {
         if !self.snap.guides {
             return None;
         }
-        let guides = self.doc().guides_on_page(self.page).ok()?;
+        let guides = self.snap_guides_on_page().ok()?;
         let tol = self.snap_tolerance();
         let lines: Vec<(bool, Point, tracedraw_core::geometry::Vec2)> = guides
             .iter()
@@ -1040,7 +1382,7 @@ impl App {
         let moved_x = (q.x - p.x).abs() > 1e-12;
         let moved_y = (q.y - p.y).abs() > 1e-12;
         let on_guide = self.snap.guides
-            && self.doc().guides_on_page(self.page).is_ok_and(|guides| {
+            && self.snap_guides_on_page().is_ok_and(|guides| {
                 guides.iter().any(|g| match g.line {
                     GuideLine::Horizontal { y } => moved_y && (y - q.y).abs() < 1e-9,
                     GuideLine::Vertical { x } => moved_x && (x - q.x).abs() < 1e-9,
@@ -1109,9 +1451,9 @@ impl App {
             {
                 continue;
             }
-            snap_points::object_geometry(&self.snap_shape(sh), &text_baselines, &mut g);
+            self.page_target_geometry(sh, &mut g);
         }
-        let found = snap_points::targets(&g, p, tol, None, &self.settings.snap.modes);
+        let found = snap_points::targets_cached(&g, p, tol, None, &self.settings.snap.modes, &self.page_snap_cache.borrow());
         if let Some(t) = snap_points::best(&found, true, false) {
             self.snap_mark.set(Some(t));
             return t.point;
@@ -1200,6 +1542,17 @@ impl App {
             None
         };
         if proportional {
+            // A corner keeping the proportions scales by the one axis it
+            // stops on, so a stop on a point far along the side (level
+            // with the corner across the screen) made the size jump; it
+            // stops only on points near the pointer (#5546). Side
+            // handles and free corners still stop along their length.
+            let near = CORNER_STOP_NEAR * self.snap_tolerance();
+            let close = |s: &Option<(f64, Target)>| {
+                s.filter(|(_, t)| (t.point - raw).hypot() <= near)
+            };
+            hx = close(&hx);
+            hy = close(&hy);
             if let (Some((x, _)), Some((y, _))) = (hx, hy) {
                 if (x - raw.x).abs() <= (y - raw.y).abs() {
                     hy = None;
@@ -1260,24 +1613,36 @@ impl App {
                 return q - src;
             }
         }
-        let (mut snapped, mut caught) = if enabled {
-            self.snap_move_caught(bounds, d)
+        let (mut snapped, caught_x, caught_y) = if enabled {
+            self.snap_move_axes(bounds, d)
         } else {
-            (d, false)
+            (d, false, false)
         };
+        let mut caught = caught_x || caught_y;
         // The grabbed point (a node under the pointer) lands on a
         // guideline, a baseline or a grid line it comes near, on each
         // axis, ahead of the box's edges and centre: a curve moved by one
-        // of its nodes puts that node on the guideline (#1645).
+        // of its nodes puts that node on the guideline (#1645). On an
+        // axis where the box has caught an edge already, only a line
+        // does: the grid and the whole pixels, always near, took a
+        // rectangle grabbed by its corner off the edge of the one beside
+        // it (#5940).
         if let (true, Some(src)) = (enabled, source) {
             let (xs, ys) = self.snap_candidates(&self.selection, true, false);
             let q = src + d;
             let mut hit = false;
-            if let Some(x) = self.snap_axis(q.x, &xs, true) {
+            let on_axis = |v: f64, c: &[f64], horizontal: bool, caught: bool| {
+                if caught {
+                    self.snap_line(v, c)
+                } else {
+                    self.snap_axis(v, c, horizontal)
+                }
+            };
+            if let Some(x) = on_axis(q.x, &xs, true, caught_x) {
                 snapped.x = x - src.x;
                 hit = true;
             }
-            if let Some(y) = self.snap_axis(q.y, &ys, false) {
+            if let Some(y) = on_axis(q.y, &ys, false, caught_y) {
                 snapped.y = y - src.y;
                 hit = true;
             }
@@ -1461,7 +1826,12 @@ impl App {
             }
         }
         let page_rects: Vec<Rect> = if o.page {
-            pages.iter().map(|(_, r)| *r).collect()
+            // The page margins line up as the page's edges do (#4894).
+            let margins = pages.iter().filter_map(|(id, r)| {
+                let index = doc.pages.iter().position(|p| p.id == *id)?;
+                doc.margin_box(index, *r)
+            });
+            pages.iter().map(|(_, r)| *r).chain(margins).collect()
         } else {
             Vec::new()
         };
@@ -1536,6 +1906,7 @@ impl App {
                 anchor,
                 start_bounds,
                 mods,
+                frame: None,
                 ..
             } => {
                 let (anchor, factor) = if mods.from_center {
@@ -1645,6 +2016,14 @@ impl App {
     /// candidate on either axis (also when the pointer put it exactly
     /// there).
     fn snap_move_caught(&self, bounds: Rect, d: Vec2) -> (Vec2, bool) {
+        let (v, x, y) = self.snap_move_axes(bounds, d);
+        (v, x || y)
+    }
+
+    /// [`App::snap_move_caught`], with the catch told for each axis
+    /// (x, then y). A catch by a point (a guideline crossing, a slanted
+    /// guideline or line, an angled grid's node) counts on both.
+    fn snap_move_axes(&self, bounds: Rect, d: Vec2) -> (Vec2, bool, bool) {
         let moved = bounds + d;
         // A corner or the centre of the moved box onto where a slanted
         // guideline crosses another guideline: a point, before either
@@ -1666,27 +2045,31 @@ impl App {
         }
         if let Some((_, off)) = crossing {
             self.mark_guide_crossing(moved.center() + off);
-            return (d + off, true);
+            return (d + off, true, true);
         }
         let (xs, ys) = self.snap_candidates_near(&self.selection, true, true, Some(moved));
-        let mut best_dx: Option<f64> = None;
-        for edge in [moved.x0, moved.x1, moved.center().x] {
-            if let Some(t) = self.snap_axis(edge, &xs, true) {
-                let dx = t - edge;
-                if best_dx.map(|b| dx.abs() < b.abs()).unwrap_or(true) {
-                    best_dx = Some(dx);
+        // Whole pixels only where no edge, centre, guideline or grid line
+        // is caught on the axis: the nearer pixel of another side of the
+        // box took the move off the objects it was lined up with (#5653).
+        let catch = |sides: [f64; 3], candidates: &[f64], horizontal: bool| {
+            for pixels in [false, true] {
+                let mut best: Option<f64> = None;
+                for side in sides {
+                    if let Some(t) = self.snap_axis_to(side, candidates, horizontal, pixels) {
+                        let off = t - side;
+                        if best.map(|b| off.abs() < b.abs()).unwrap_or(true) {
+                            best = Some(off);
+                        }
+                    }
+                }
+                if best.is_some() || !self.snap.pixels {
+                    return best;
                 }
             }
-        }
-        let mut best_dy: Option<f64> = None;
-        for edge in [moved.y0, moved.y1, moved.center().y] {
-            if let Some(t) = self.snap_axis(edge, &ys, false) {
-                let dy = t - edge;
-                if best_dy.map(|b| dy.abs() < b.abs()).unwrap_or(true) {
-                    best_dy = Some(dy);
-                }
-            }
-        }
+            None
+        };
+        let best_dx = catch([moved.x0, moved.x1, moved.center().x], &xs, true);
+        let best_dy = catch([moved.y0, moved.y1, moved.center().y], &ys, false);
         // A slanted guideline the selection's outline comes near: the
         // move takes it onto the guideline, across it, when that is a
         // nearer catch than the straight lines' (#4383).
@@ -1697,7 +2080,7 @@ impl App {
                 best_dx.unwrap_or(0.0).hypot(best_dy.unwrap_or(0.0))
             };
             if n.hypot() < axis {
-                return (d + n, true);
+                return (d + n, true, true);
             }
         }
         if best_dx.is_none() && best_dy.is_none() && self.snap.grid {
@@ -1722,13 +2105,14 @@ impl App {
                     }
                 }
                 if let Some((_, off)) = best {
-                    return (d + off, true);
+                    return (d + off, true, true);
                 }
             }
         }
         (
             Vec2::new(d.x + best_dx.unwrap_or(0.0), d.y + best_dy.unwrap_or(0.0)),
-            best_dx.is_some() || best_dy.is_some(),
+            best_dx.is_some(),
+            best_dy.is_some(),
         )
     }
 
@@ -1788,7 +2172,7 @@ impl App {
         if !self.snap.guides || self.symbol_edit_index().is_some() {
             return None;
         }
-        let guides = self.doc().guides_on_page(self.page).ok()?;
+        let guides = self.snap_guides_on_page().ok()?;
         if !guides.iter().any(|g| matches!(g.line, GuideLine::Angled { .. }) && !g.hidden) {
             return None;
         }
@@ -1843,6 +2227,8 @@ impl App {
                 total,
                 ..
             } => *start_bounds + *total,
+            // A turned object's own box: no guideline lies along it (#4535).
+            Drag::Scale { frame: Some(_), .. } => return Vec::new(),
             Drag::Scale { start_bounds, .. } => match self.preview_transform_of(&self.drag) {
                 Some(t) => t.transform_rect_bbox(*start_bounds),
                 None => return Vec::new(),
@@ -1852,7 +2238,7 @@ impl App {
             }
             _ => return Vec::new(),
         };
-        let Ok(guides) = self.doc().guides_on_page(self.page) else {
+        let Ok(guides) = self.snap_guides_on_page() else {
             return Vec::new();
         };
         let on = |v: f64, edges: [f64; 3]| edges.iter().any(|e| (e - v).abs() < 1e-6);
@@ -1978,6 +2364,10 @@ fn inner_sides(s: &Shape, b: Rect, out: &mut impl FnMut(bool, f64, f64, f64)) {
     }
 }
 
+/// How far from the pointer, in snapping radii, a point may be for a
+/// corner keeping the proportions to stop level with it (#5546).
+const CORNER_STOP_NEAR: f64 = 3.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1994,6 +2384,129 @@ mod tests {
             ..SnapSettings::default()
         };
         app
+    }
+
+    /// #4905: a long curve under the pointer gives the same targets from
+    /// its pieces near the pointer as from all its geometry: nodes,
+    /// midpoints, edges, tangents and perpendiculars from a start point,
+    /// intersections, lone nodes and closing sides, at piece boundaries
+    /// too. And the page's long curves snap from their pieces.
+    #[test]
+    fn long_curves_snap_from_their_pieces_as_from_all_their_geometry() {
+        use tracedraw_core::geometry::BezPath;
+        let mut path = BezPath::new();
+        // A lone node, then a zigzag of curves and lines, closed.
+        path.move_to((5.0, 5.0));
+        path.move_to((0.0, 0.0));
+        for i in 1..400 {
+            let x = i as f64 * 0.5;
+            if i % 3 == 0 {
+                path.curve_to((x - 0.4, 3.0), (x - 0.1, -3.0), (x, (i % 2) as f64));
+            } else {
+                path.line_to((x, (i % 2) as f64 * 2.0));
+            }
+        }
+        path.line_to((0.0, 10.0));
+        path.close_path();
+        let mut curve = Shape::new(ShapeId(77), ShapeKind::Path { path, closed: true });
+        curve.transform = Affine::rotate(0.3).then_translate((20.0, 30.0).into());
+        assert!(long_outline(&curve));
+        let mut all = Vec::new();
+        snap_points::object_geometry(&curve, &text_baselines, &mut all);
+        let pieces = StillGeometry::of_shapes(std::slice::from_ref(&curve));
+        assert!(pieces.0.len() > 20, "in pieces");
+        let modes = snap_points::SnapModes::default();
+        let key = |t: &(Target, f64)| {
+            (
+                (t.0.point.x * 1e6).round() as i64,
+                (t.0.point.y * 1e6).round() as i64,
+                format!("{:?}", t.0.mode),
+            )
+        };
+        let set = |v: Vec<(Target, f64)>| {
+            let mut k: Vec<_> = v.iter().map(key).collect();
+            k.sort();
+            k.dedup();
+            k
+        };
+        let tol = 1.5;
+        let mut checked = 0;
+        for i in 0..240 {
+            // Points along the curve, on piece boundaries and between.
+            let local = Point::new(i as f64 * 0.8333, (i % 4) as f64 * 0.7);
+            let p = curve.transform * local;
+            let from = Some(curve.transform * Point::new(local.x + 3.0, -6.0));
+            let lone = curve.transform * Point::new(5.0, 5.2);
+            for (p, from) in [(p, None), (p, from), (lone, None)] {
+                let near: Vec<Geo> = pieces
+                    .0
+                    .iter()
+                    .filter(|(b, _)| b.inflate(tol, tol).contains(p))
+                    .map(|(_, g)| g.clone())
+                    .collect();
+                let a = set(snap_points::targets(&all, p, tol, from, &modes));
+                let b = set(snap_points::targets(&near, p, tol, from, &modes));
+                assert_eq!(a, b, "targets at {p:?} from {from:?}");
+                checked += usize::from(!a.is_empty());
+            }
+        }
+        assert!(checked > 100, "{checked} points found targets");
+        // On the page: the app snaps from the pieces, made once.
+        let mut app = app();
+        let layer = app.doc().pages[0].layers[0].id;
+        let mut doc = app.doc().clone();
+        doc.layer_mut(layer).expect("layer").shapes.push(curve.clone());
+        app.engine.replace(doc);
+        let p = curve.transform * Point::new(100.0, 1.0);
+        let g = app.snap_geometry(p, tol, &[]);
+        assert!(g.len() < 10, "{} pieces of geometry near the pointer", g.len());
+        assert_eq!(app.snap_pieces.borrow().map.len(), 1);
+        let b = set(snap_points::targets(&g, p, tol, None, &modes));
+        let page = set(snap_points::targets(&{
+            let mut v = Vec::new();
+            snap_points::page_geometry(app.page_rect(), &mut v);
+            v.extend(all.iter().cloned());
+            v
+        }, p, tol, None, &modes));
+        assert_eq!(b, page);
+    }
+
+    /// #5051: with Snap to Guidelines on, a dragged guideline lands on
+    /// another one, not on itself, and the ruler origin on the crossing
+    /// of two.
+    #[test]
+    fn a_dragged_guideline_and_the_ruler_origin_snap_to_guidelines() {
+        let mut app = app();
+        app.snap.guides = true;
+        // The page's own guidelines, which the moved one is counted in.
+        app.edit_master_guides = false;
+        let page = app.page;
+        for line in [
+            GuideLine::Vertical { x: 50.0 },
+            GuideLine::Horizontal { y: 120.0 },
+            GuideLine::Vertical { x: 90.0 },
+        ] {
+            app.run(Command::AddGuide { page, guide: line.into() });
+        }
+        assert!((app.snap_x_without_guides(51.5) - 50.0).abs() < 1e-9);
+        assert!((app.snap_y_without_guides(118.8) - 120.0).abs() < 1e-9);
+        let p = app.snap_point_without_guides(Point::new(51.2, 121.4));
+        assert!((p - Point::new(50.0, 120.0)).hypot() < 1e-9, "{p:?}");
+        // The guideline at 90 being moved does not hold itself there.
+        let g = app.page_guides()[2].clone();
+        app.drag = crate::app::Drag::MoveGuide {
+            index: 2,
+            press: Point::new(90.0, 60.0),
+            start: g.clone(),
+            guide: g,
+            delta: kurbo::Vec2::ZERO,
+        };
+        assert!((app.snap_x_without_guides(91.5) - 91.5).abs() < 1e-9);
+        assert!((app.snap_x_without_guides(51.5) - 50.0).abs() < 1e-9);
+        // Snap to Guidelines off: nothing.
+        app.drag = crate::app::Drag::None;
+        app.snap.guides = false;
+        assert!((app.snap_x_without_guides(51.5) - 51.5).abs() < 1e-9);
     }
 
     /// #4234: an angled guideline crossing a vertical one gives a point
@@ -2300,6 +2813,64 @@ mod tests {
     /// At first objects snap as the page does, within 10 px: a node
     /// 9 px from the pointer catches it, one 11 px away leaves it alone;
     /// with snapping to objects turned off, only the page does (#1814).
+    /// #4851: a dragged node snaps onto the line of its own straight
+    /// side, past the side's end, so the side gets longer in line.
+    #[test]
+    fn a_dragged_node_slides_along_its_own_side() {
+        use tracedraw_core::geometry::Shape as _;
+        let mut app = app();
+        app.snap = SnapSettings::default();
+        app.snap.objects = true;
+        app.settings.snap.threshold_px = 5.0;
+        let path = tracedraw_core::geometry::Rect::new(20.0, 20.0, 80.0, 60.0).to_path(0.01);
+        let id = app
+            .new_shape(ShapeKind::Path { path, closed: true })
+            .expect("a square");
+        app.select(vec![id]);
+        let shape = app.doc().find_shape(id).cloned().expect("shape");
+        let ShapeKind::Path { path, .. } = &shape.kind else {
+            panic!("a curve");
+        };
+        let top_right = tracedraw_core::nodes::nodes(path)
+            .into_iter()
+            .find(|n| (n.pos - Point::new(80.0, 60.0)).hypot() < 1e-6)
+            .expect("node")
+            .index;
+        app.node_selection = vec![(id, top_right)];
+        let gap = 2.0 * app.snap_tolerance();
+        let still = StillGeometry::of_with_gap(&app.start_curves(), gap);
+        // Above the square, a little right of its right side's line.
+        let p = Point::new(80.6, 75.0);
+        let own = app.still_near(&still, p);
+        let got = app.snap_point_with(p, &[id], &own);
+        assert!((got.x - 80.0).abs() < 1e-6, "{got:?}");
+    }
+
+    /// #4894: with page margins set, a point near a margin line snaps
+    /// onto it, as onto the page's edge, and a moved box lines up with it.
+    #[test]
+    fn the_page_margins_hold_points_and_moved_boxes() {
+        let mut app = app();
+        app.snap = SnapSettings::default();
+        app.settings.snap = crate::settings::SnapPrefs::default();
+        app.snap.objects = false;
+        let page = app.page_rect();
+        assert!(app.set_page_margins(Some(tracedraw_core::document::PageMargins {
+            top: 20.0,
+            bottom: 20.0,
+            inside: 20.0,
+            outside: 20.0,
+        })));
+        let m = app.page_margin_rect().expect("margins");
+        let near = Point::new(m.x0 + 1.0, page.center().y + 30.0);
+        let got = app.snap_point(near);
+        assert!((got.x - m.x0).abs() < 1e-9, "{got:?} {m:?}");
+        // A box moved so its left side is 1 mm off the margin.
+        let b = tracedraw_core::geometry::Rect::new(100.0, 100.0, 120.0, 110.0);
+        let d = app.snap_move_from(None, b, Vec2::new(m.x0 + 1.0 - 100.0, 0.0), None);
+        assert!((b.x0 + d.x - m.x0).abs() < 1e-9, "{d:?}");
+    }
+
     #[test]
     fn a_first_start_snaps_to_objects_and_the_page_within_10_px() {
         let mut app = app();
@@ -2396,6 +2967,76 @@ mod tests {
         app.snap_mark.set(None);
         let q = app.snap_point(Point::new(103.0, 118.0));
         assert_ne!(q, Point::new(100.0, 120.0));
+    }
+
+    #[test]
+    fn drawing_tools_snap_to_clip_contents_only_while_editing_them() {
+        use crate::tools::Tool;
+
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let frame = rect(&mut app, 40.0, 40.0, 160.0, 140.0);
+        let art = rect(&mut app, 70.0, 70.0, 120.0, 110.0);
+        app.place_inside(vec![art], frame);
+
+        let near_art = Point::new(71.0, 71.0);
+        let near_frame = Point::new(41.0, 41.0);
+        for tool in [
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Bezier,
+            Tool::BSpline,
+            Tool::ParallelDimension,
+        ] {
+            app.tool = tool;
+            // Dimension tools also snap with Snap to Objects off.
+            app.snap.objects = !app.is_dimension_tool();
+            assert_eq!(app.snap_point(near_art), near_art, "{tool:?}");
+            assert!(app.snap_mark.get().is_none(), "{tool:?}");
+            assert_eq!(
+                app.snap_point(near_frame),
+                Point::new(40.0, 40.0),
+                "{tool:?}"
+            );
+            assert_eq!(app.snap_mark.get().map(|m| m.mode), Some(SnapMode::Node));
+
+            app.select(vec![frame]);
+            app.edit_clip_frame();
+            assert_eq!(app.snap_point(near_art), Point::new(70.0, 70.0), "{tool:?}");
+            assert_eq!(app.snap_mark.get().map(|m| m.mode), Some(SnapMode::Node));
+
+            app.finish_clip_frame_edit();
+            app.snap_mark.set(None);
+            assert_eq!(app.snap_point(near_art), near_art, "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn selection_and_guides_snap_to_the_frame_of_a_closed_clip() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let frame = rect(&mut app, 40.0, 40.0, 160.0, 140.0);
+        let art = rect(&mut app, 70.0, 70.0, 120.0, 110.0);
+        app.place_inside(vec![art], frame);
+        app.select(vec![frame]);
+        assert!(app.selection_hover_target(Point::new(71.0, 71.0)).is_none());
+        assert_eq!(
+            app.selection_snap_source(Point::new(41.0, 41.0)),
+            Some(Point::new(40.0, 40.0))
+        );
+
+        let moving = rect(&mut app, 180.0, 150.0, 195.0, 165.0);
+        app.select(vec![moving]);
+        let source = Point::new(180.0, 150.0);
+        let bounds = Rect::new(180.0, 150.0, 195.0, 165.0);
+        let delta = Point::new(71.0, 71.0) - source;
+        assert_eq!(app.snap_move_from(Some(source), bounds, delta, None), delta);
+
+        assert_eq!(app.snap_guide_near(71.0, true, 71.0), 71.0);
+        assert_eq!(app.snap_guide_near(41.0, true, 41.0), 40.0);
+        app.select(vec![frame]);
+        app.edit_clip_frame();
+        assert_eq!(app.snap_guide_near(71.0, true, 71.0), 70.0);
     }
 
     /// A box moved inside a frame (a rectangle with a rectangular hole,
@@ -2704,6 +3345,7 @@ mod tests {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: g,
+            frame: None,
         };
         // Without its start geometry the right side passes the middle of
         // the box freely.
@@ -2869,6 +3511,7 @@ mod tests {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: None,
+            frame: None,
         };
         let q = app.snap_point_excluding(Point::new(49.0, 21.0), &[id]);
         assert_eq!(q, Point::new(50.0, 21.0));
@@ -3037,6 +3680,7 @@ mod tests {
             snapped: (false, false),
             flat: (false, false),
             start_geometry: None,
+            frame: None,
         };
         app.drag = scale(b, 20.0);
         let (q, axes) = app.snap_scale_handle(Point::new(49.0, 20.0));
@@ -3046,6 +3690,52 @@ mod tests {
         app.drag = scale(Rect::new(10.0, 20.0, 30.0, 30.0), 25.0);
         let (q, axes) = app.snap_scale_handle(Point::new(49.0, 25.0));
         assert_eq!((q, axes), (Point::new(49.0, 25.0), (false, false)));
+    }
+
+    /// #5546: a corner keeping the proportions does not stop level with
+    /// a node far along its side (the size jumped as the scale followed
+    /// that axis alone); one near the pointer still stops it (side
+    /// handles: `a_side_handle_stops_on_a_point_the_side_meets`).
+    #[test]
+    fn a_proportional_corner_stops_only_on_points_near_the_pointer() {
+        use crate::app::{Drag, Handle};
+        use tracedraw_core::geometry::BezPath;
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let id = rect(&mut app, 10.0, 10.0, 30.0, 30.0);
+        // A node at (50, 12): level with x = 50, far below a corner
+        // dragged at y = 45.
+        let mut path = BezPath::new();
+        path.move_to((50.0, 12.0));
+        path.line_to((70.0, 0.0));
+        path.line_to((70.0, 5.0));
+        path.close_path();
+        app.new_shape(ShapeKind::Path { path, closed: true })
+            .expect("a wedge");
+        app.select(vec![id]);
+        let b = app.selection_bounds().expect("bounds");
+        let corner = |handle| Drag::Scale {
+            handle,
+            anchor: Point::new(b.x0, b.y0),
+            start_bounds: b,
+            current: Point::new(b.x1, b.y1),
+            grab: Vec2::ZERO,
+            mods: Default::default(),
+            snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
+            frame: None,
+        };
+        let tol = app.snap_tolerance();
+        app.drag = corner(Handle::NE);
+        let raw = Point::new(50.0 - tol * 0.5, 45.0);
+        let (q, axes) = app.snap_scale_handle(raw);
+        assert_eq!((q, axes), (raw, (false, false)));
+        // Near the node, the corner still stops level with it.
+        let raw = Point::new(50.0 - tol * 0.5, 12.0 + tol);
+        let (q, axes) = app.snap_scale_handle(raw);
+        assert!(axes.0 || axes.1, "{q:?}");
+        assert!((q.x - 50.0).abs() < 1e-9 || (q.y - 12.0).abs() < 1e-9, "{q:?}");
     }
 
     /// An object moved onto guidelines shows them highlighted: the ones
@@ -3123,6 +3813,7 @@ mod tests {
                 snapped: (false, false),
                 flat: (false, false),
                 start_geometry: None,
+                frame: None,
             };
             let (q, snapped) = app.snap_scale_handle(Point::new(49.5, y));
             assert_eq!(snapped, (true, false), "{y}");
@@ -3178,5 +3869,205 @@ mod tests {
             .map(|(_, p)| p)
             .expect("the end node");
         assert!((at - Point::new(80.0, 10.0)).hypot() < 1e-6, "{at:?}");
+    }
+
+    /// #4967: a slanted guideline dragged near a corner of an object
+    /// lands on it, as an upright or level one does; one along a text's
+    /// baseline lands on the baseline.
+    #[test]
+    fn a_dragged_slanted_guideline_snaps_to_objects_and_baselines() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        rect(&mut app, 100.0, 100.0, 160.0, 140.0);
+        // A 45 degree line passing 1.5 mm from the corner (160, 140).
+        let dir = Vec2::new(1.0, 1.0) / 2f64.sqrt();
+        let n = Vec2::new(-dir.y, dir.x);
+        let corner = Point::new(160.0, 140.0);
+        let o = corner + n * 1.5 - dir * 30.0;
+        let (shift, t) = app
+            .slanted_guide_stop(o, dir, corner)
+            .expect("the corner catches the line");
+        let q = o + shift;
+        // The moved line passes through the corner.
+        assert!(((corner - q).dot(n)).abs() < 1e-6, "{q:?}");
+        assert!((t.point - corner).hypot() < 1e-6, "{:?}", t.point);
+        // Beyond the radius nothing catches it.
+        assert!(app.slanted_guide_stop(corner + n * 3.54, dir, corner).is_none());
+        // With snapping to objects off, neither.
+        app.snap.objects = false;
+        assert!(app.slanted_guide_stop(o, dir, corner).is_none());
+    }
+
+    /// #4967: a text's baseline holds a slanted guideline at the text's
+    /// angle, as a straight side does.
+    #[test]
+    fn a_slanted_guideline_snaps_to_a_turned_texts_baseline() {
+        const SELAWIK: &[u8] = include_bytes!("../assets/fonts/Selawik-Regular.ttf");
+        tracedraw_text::install();
+        let _ = tracedraw_text::fonts().add_fonts(vec![SELAWIK.to_vec()]);
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::TextSpan::new("Haaa", "Selawik", 48.0)],
+                origin: Point::new(0.0, 0.0),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("text");
+        let turn = Affine::translate((100.0, 100.0)) * Affine::rotate(30f64.to_radians());
+        app.run(tracedraw_core::Command::TransformShapes {
+            shapes: vec![id],
+            transform: turn,
+        });
+        let dir = Vec2::new(30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let n = Vec2::new(-dir.y, dir.x);
+        // The baseline passes through the turned origin (100, 100).
+        let base = Point::new(100.0, 100.0);
+        let along = base + dir * 40.0;
+        let (shift, _) = app
+            .slanted_guide_stop(along + n * 1.2, dir, along)
+            .expect("the baseline catches the line");
+        let q = along + n * 1.2 + shift;
+        assert!(((q - base).dot(n)).abs() < 1e-3, "{q:?}");
+        // A level guideline dragged near an upright text's baseline
+        // lands on it too.
+        app.new_shape(ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new("Haaa", "Selawik", 48.0)],
+            origin: Point::new(300.0, 300.0),
+            frame: None,
+            align: tracedraw_core::TextAlign::Left,
+            para: Default::default(),
+            on_path: None,
+        })
+        .expect("text");
+        assert!((app.snap_guide_near(301.2, false, 330.0) - 300.0).abs() < 1e-6);
+    }
+
+    /// #5653: with Pixels ticked beside Objects (all modes), a drawing
+    /// tool still finds the crossing of two turned lines, the centre of
+    /// a picture and the edge of an object: the pixel lattice, always
+    /// within the radius, took the pointer before the edges.
+    #[test]
+    fn pixel_snapping_leaves_object_points_and_edges_in_reach() {
+        use kurbo::BezPath;
+        let mut app = app();
+        app.snap.pixels = true;
+        app.snap.guides = true;
+        app.snap.page = true;
+        app.settings.snap.threshold_px = 3.0;
+        let line = |app: &mut App, a: Point, b: Point| {
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.line_to(b);
+            app.new_shape(ShapeKind::Path { path, closed: false })
+                .expect("a line")
+        };
+        line(&mut app, Point::new(40.0, 40.0), Point::new(80.0, 80.0));
+        line(&mut app, Point::new(40.0, 80.0), Point::new(80.0, 40.0));
+        let q = app.snap_point(Point::new(61.3, 59.2));
+        assert_eq!(q, Point::new(60.0, 60.0), "crossing");
+        assert_eq!(
+            app.snap_mark.get().map(|m| m.mode),
+            Some(SnapMode::Intersection)
+        );
+        let png = crate::bitmap_fx::encode(&image::RgbaImage::new(8, 8)).expect("png");
+        app.new_shape(ShapeKind::Bitmap {
+            rect: Rect::new(120.0, 20.0, 180.0, 80.0),
+            width_px: 8,
+            height_px: 8,
+            png: png.into(),
+            fx: None,
+        })
+        .expect("picture");
+        let q = app.snap_point(Point::new(151.2, 48.9));
+        assert_eq!(q, Point::new(150.0, 50.0), "picture centre");
+        rect(&mut app, 100.0, 100.0, 160.0, 140.0);
+        app.snap_mark.set(None);
+        let q = app.snap_point(Point::new(161.1, 110.37));
+        assert_eq!(app.snap_mark.get().map(|m| m.mode), Some(SnapMode::Edge));
+        assert!((q.x - 160.0).abs() < 1e-9, "on the edge: {q:?}");
+        // A box moved beside the rectangle lines its left side up with
+        // the rectangle's right one, not its right side with a pixel.
+        let b = Rect::new(170.0, 121.0, 190.3, 131.0);
+        let d = app.snap_move(b, Vec2::new(-8.8, 0.0));
+        assert!((b.x0 + d.x - 160.0).abs() < 1e-9, "lined up: {d:?}");
+    }
+
+    /// #5940: a rectangle dragged by a point of its own (a corner, the
+    /// middle of a side) beside another, with Pixels and the document
+    /// grid ticked as well, still lines up with the other's edge: the
+    /// grabbed point went onto the nearest whole pixel or grid line
+    /// after the box had caught the edge, and took it off.
+    #[test]
+    fn a_rectangle_dragged_by_its_corner_lines_up_with_pixels_and_grid_on() {
+        let mut app = app();
+        app.snap.pixels = true;
+        app.snap.grid = true;
+        app.snap.page = true;
+        app.snap.guides = true;
+        app.settings.snap.threshold_px = 3.0;
+        rect(&mut app, 100.0, 100.0, 160.0, 140.0);
+        let moving = rect(&mut app, 170.0, 103.3, 194.6, 113.3);
+        app.selection = vec![moving];
+        let b = Rect::new(170.0, 103.3, 194.6, 113.3);
+        // Grabbed by its top right corner, well away from the other
+        // rectangle's points and from the grid lines; the left side
+        // comes near the right edge.
+        let grab = Point::new(194.6, 113.3);
+        let d = app.snap_move_from(Some(grab), b, Vec2::new(-8.7, 0.0), None);
+        assert!((b.x0 + d.x - 160.0).abs() < 1e-9, "lined up: {d:?}");
+    }
+}
+
+/// The first symmetry of `s`: its centre, angle, lines and whether it
+/// turns instead of mirroring.
+fn symmetry_of(s: &Shape) -> Option<(tracedraw_core::Point, f64, u8, bool)> {
+    s.effects.iter().find_map(|e| match e {
+        tracedraw_core::live::Effect::Symmetry {
+            center,
+            angle,
+            lines,
+            rotate,
+        } => Some((*center, *angle, *lines, *rotate)),
+        _ => None,
+    })
+}
+
+/// For Options > Snapping "Snap to the copies of a symmetry" (#5901): a
+/// symmetry `s` (an object of the page) as a group of itself and the
+/// copies it draws, placed as the drawing places them. The copies and
+/// what they hold take an id no object has, so a node dragged inside the
+/// symmetry snaps to its own mirror image while its own curve is left
+/// out. `None` for an object without a symmetry.
+fn with_symmetry_copies(s: &Shape) -> Option<Shape> {
+    let (center, angle, lines, rotate) = symmetry_of(s)?;
+    let mut own = s.clone();
+    own.effects
+        .retain(|e| !matches!(e, tracedraw_core::live::Effect::Symmetry { .. }));
+    let mut children = vec![own.clone()];
+    for m in tracedraw_core::live::symmetry_mirrors(center, angle, lines, rotate) {
+        let mut copy = own.clone();
+        copy.transform = m * copy.transform;
+        no_id(&mut copy);
+        children.push(copy);
+    }
+    let mut all = Shape::new(s.id, ShapeKind::Group { children });
+    all.visible = s.visible;
+    Some(all)
+}
+
+/// `s` and everything in it given an id no object has.
+fn no_id(s: &mut Shape) {
+    s.id = ShapeId(u64::MAX);
+    match &mut s.kind {
+        ShapeKind::Group { children } => children.iter_mut().for_each(no_id),
+        ShapeKind::ClipFrame { frame, contents } => {
+            no_id(frame);
+            contents.iter_mut().for_each(no_id);
+        }
+        _ => {}
     }
 }

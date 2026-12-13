@@ -80,8 +80,28 @@ fn mutate(data: &[u8], seed: u64) -> Vec<u8> {
     v
 }
 
+/// The picture kept at the start of the `.tdraw` file `input`, as a PNG
+/// file with its long side `size` pixels; `None` when the file has none
+/// or it is smaller than asked. Only the start of the file is read.
+fn stored_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(input)
+        .ok()?
+        .take(tracedraw_core::document::PREVIEW_HEAD_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    let picture = tracedraw_core::file_preview::stored_picture(&head)?;
+    if size > picture.0.max(picture.1) {
+        return None;
+    }
+    let (w, h, rgba) = tracedraw_core::file_preview::fitted(&picture, size);
+    tracedraw_core::bitmap_warp::encode_rgba(w, h, &rgba)
+}
+
 fn usage() -> ExitCode {
-    eprintln!("usage:\n  tracedraw-cli inspect <file.cdr> [chunk id]\n  tracedraw-cli info <file.cdr|file.cmx|file.tdraw> [--unknown]\n  tracedraw-cli check <file.cdr>   findings of a written file (curves, boxes, ids, text, references)\n  tracedraw-cli icc <profile.icc>\n  tracedraw-cli thumbnail <file> <out.png> [size]   the first page as a picture, for file managers\n  tracedraw-cli stress <file> [iterations]   mutation test of the file's reader\n  tracedraw-cli convert <in.cdr|in.cmx|in.tdraw|in.svg|in.pdf|in.ai|in.eps|in.ps|in.prn|in.dxf|in.psd|in.emf|in.wmf|in.plt|in.txt|in.rtf|in.docx> <out.svg|out.pdf|out.eps|out.ps|out.prn|out.dxf|out.emf|out.wmf|out.plt|out.psd|out.html|out.png|out.tdraw|out.cdr>");
+    eprintln!("usage:\n  tracedraw-cli inspect <file.cdr> [chunk id]\n  tracedraw-cli info <file.cdr|file.cmx|file.tdraw> [--unknown]\n  tracedraw-cli check <file.cdr>   findings of a written file (curves, boxes, ids, text, references)\n  tracedraw-cli icc <profile.icc>\n  tracedraw-cli thumbnail <file> <out.png> [size]   the first page as a picture, for file managers\n  tracedraw-cli stress <file> [iterations]   mutation test of the file's reader\n  tracedraw-cli convert <in.cdr|in.cmx|in.tdraw|in.svg|in.pdf|in.ai|in.eps|in.ps|in.prn|in.dxf|in.psd|in.emf|in.wmf|in.plt|in.txt|in.rtf|in.docx> <out.svg|out.pdf|out.eps|out.ps|out.prn|out.dxf|out.emf|out.wmf|out.plt|out.psd|out.html|out.png|out.tdraw|out.cdr>
+    TRACEDRAW_DPI=dots per inch of a picture (PNG, PSD); TRACEDRAW_SUPERSAMPLE=1|2|4 draws a PNG that many times each side and averages back down");
     ExitCode::from(2)
 }
 
@@ -800,6 +820,18 @@ fn main() -> ExitCode {
                 .filter(|s| s.is_finite() && *s >= 16.0)
                 .unwrap_or(256.0)
                 .min(2048.0);
+            // The small picture a saved drawing carries at its start, when
+            // it is large enough: a drawing of hundreds of megabytes is
+            // not taken apart for its thumbnail (#1740).
+            if let Some(png) = stored_thumbnail(input, size as u32) {
+                return match std::fs::write(output, png) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{output}: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             let doc = match load(input) {
                 Ok((doc, _)) => doc,
                 Err(e) => {
@@ -969,6 +1001,7 @@ fn main() -> ExitCode {
                             // text as paragraph frames, off by default (#1698).
                             paragraph_frames: std::env::var("TRACEDRAW_CDR_PARAGRAPH_FRAMES")
                                 .is_ok_and(|v| v.trim() == "1"),
+                            inner_shadow_picture: Some(tracedraw_io::inner_shadow_picture),
                             // Drop shadows go out as pictures beneath
                             // their objects (#1031).
                             shadows: tracedraw_io::shadow_pictures(
@@ -1021,16 +1054,22 @@ fn main() -> ExitCode {
                     .map_err(tracedraw_io::Error::from)
             } else if output.to_ascii_lowercase().ends_with(".png") {
                 // Rasterise the first page (or TRACEDRAW_PAGE) at 96 dpi
-                // (or TRACEDRAW_DPI).
+                // (or TRACEDRAW_DPI), TRACEDRAW_SUPERSAMPLE=1|2|4 drawing
+                // that many times each side and averaging back down.
                 let dpi = std::env::var("TRACEDRAW_DPI")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(96.0);
-                match doc
-                    .pages
-                    .get(page_index())
-                    .and_then(|p| tracedraw_render::render_page_export_image(&doc, p.id, dpi))
-                {
+                let supersample = std::env::var("TRACEDRAW_SUPERSAMPLE")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u8>().ok())
+                    .map(tracedraw_render::Supersample::from_factor)
+                    .unwrap_or(tracedraw_render::Supersample::Off);
+                match doc.pages.get(page_index()).and_then(|p| {
+                    tracedraw_render::render_page_export_image_ssaa(
+                        &doc, p.id, dpi, true, supersample,
+                    )
+                }) {
                     Some(pm) => pm
                         .save_png(output)
                         .map_err(|e| tracedraw_io::Error::Io(std::io::Error::other(e))),

@@ -64,7 +64,7 @@ object". The settings are kept in the preferences (`tools.brush_radius`,
 
 | Tool | Bar | What a step does |
 |---|---|---|
-| Smooth | Rate 1 to 100 % (20) | each point of the stretch in reach eased towards the average of the stretch around it (a quarter of the nib's radius each side, nearer points counting more) by three quarters of `w`, so jags and wobbles melt away a little with every step; then the points that matter within `0.05 + 1.45 (rate - 1) / 99` mm are kept (Ramer-Douglas-Peucker at half of it), a smooth curve fitted through them and merged into as few curves as stay within that tolerance |
+| Smooth | Rate 1 to 100 % (20) | each point of the stretch in reach eased towards the average of the stretch around it (a quarter of the nib's radius each side, nearer points counting more) by three quarters of `w`, so jags and wobbles melt away a little with every step; then the points that matter within `0.05 + 1.45 (rate - 1) / 99` mm are kept (Ramer-Douglas-Peucker at half of it), a smooth curve fitted through them and merged into as few curves as stay within that tolerance; over a whole stroke no point of the stretch ends further than that tolerance from the outline the stroke began on, so a low rate only tidies the nodes of a curve that is smooth already (#5657) |
 | Smear | Pressure 1 to 100 % (100) | points move by the pointer's move times pressure times `w^2` |
 | Twirl | Speed 1 to 100 % (50); Counterclockwise or Clockwise (Alt or Shift while dragging turns the other way) | points turn about the pointer by `speed / 1000` rad per mm the pointer moved, times `w`, and while the button is down by as much again as if the pointer moved 2π / 0.05 mm a second (at 50 % one whole turn a second at the centre; it went on as if the pointer moved 10 mm a second, a turn in 12 s, and read as slow, #2640). Held in one place, the turn so far is worked out afresh from the outline the hold found, its points measured `radius / 6 / (1 + turn)` apart, so a hold of several turns comes back as one smooth spiral rather than many small twirls each fitted again (`brushes::hold_tests::a_held_twirl_winds_the_outline_round_several_times`); a move starts afresh from the outline as it is |
 | Attract and Repel | Speed 1 to 100 % (50); Attract or Repel (Alt or Shift while dragging swaps them) | the points of the stretch move straight towards (away from) the pointer, the same in every direction, by a dose `f` (0 to 1) that grows by `2 x speed x 0.006 / radius` per mm the pointer moved: a point `d` from the centre goes to `d (1 - f s)` (Attract, never past the centre) or `d + f s (radius - d) / 2` (Repel, never past the nib's edge); both keep the points' order along each ray, so the outline never folds. Each move works on the outline as it is; held still, it works from the outline the hold found, the dose growing as if the pointer moved 10 mm a second, so it pulls or pushes at a steady pace and comes to rest at `f = 1` (a 10 mm nib at 50 % after 1.7 s) |
@@ -109,6 +109,20 @@ behind the nib where a stroke begins still stays (#2710,
 `tracedraw_core::effects::tests::smudge_out_and_back_returns_the_edge`,
 `brushes::tests::smudge_out_and_back_in_one_stroke_returns_the_edge`).
 
+The nib over an end of an open curve moves that end; the rest of the
+stretch in reach still keeps its segments exactly, and the moved part
+is fitted within a hundredth of the nib's radius (0.1 mm at most), so
+a fine nib works finely (#5658,
+`tracedraw_core::effects::tests::smudge_at_an_open_curves_end_leaves_the_rest_alone`).
+
+Each step leaves a node where the stretch it moved meets the outline
+that stayed. The stroke goes on working on that outline, and the
+object gets it with every stretch the stroke changed fitted again in
+few curves, within a fiftieth of the nib's radius (0.02 to 0.2 mm),
+corners kept (`effects::tidy_stroke`): a tongue drawn out of a square
+in forty moves has a handful of nodes, not a pair for every move
+(#5660, `brushes::tests::a_smudge_stroke_leaves_few_nodes`).
+
 A step measures the stretch in reach into points an eighth of the
 radius apart and fits it back, as a Smear step does. On a stroke that
 winds a ring's wall three times round it takes 0.4 ms a step in a
@@ -120,6 +134,7 @@ left 19 elements, having smoothed the stroke away.
 - `tracedraw_core::effects::tests::brushes_touch_only_the_subpaths_they_reach`
 - `tracedraw_core::effects::tests::brushes_leave_the_segments_out_of_reach_exactly`
 - `tracedraw_core::effects::tests::smooth_fits_jagged_lines_within_the_nib`
+- `tracedraw_core::effects::tests::a_light_smooth_stroke_keeps_a_smooth_curve_where_it_was`
 - `tracedraw_core::effects::tests::a_smooth_stroke_along_a_wobbly_spiral_leaves_few_nodes_on_it`
 - `tracedraw_core::effects::tests::long_smudge_and_twirl_strokes_stay_light`
 - `tracedraw_core::effects::tests::smudge_draws_a_tongue_whatever_the_speed`
@@ -136,3 +151,14 @@ left 19 elements, having smoothed the stroke away.
 - `brushes::page_space_tests::smooth_leaves_the_outline_outside_the_nib_alone`
 - `ui::brush_bars::tests::brush_settings_scale_and_stay_in_range`
 - `ui::brush_bars::tests::every_brush_bar_draws`
+
+## Smudge tip (#5659)
+
+The Smudge bar has two tips after Pressure, Round (the start) and
+Pointed (`BrushSettings::smudge_tip`, `effects::SmudgeTip`). Round is
+the nib described above. Pointed carries a part that narrows from the
+nib's centre to nothing at its front, in moves a quarter as long, and
+keeps a corner where the stroke ends, so the outline is drawn out to a
+point instead of a round tongue
+(`effects::tests::the_pointed_smudge_tip_draws_a_point`,
+`brushes::tests::the_smudge_tip_on_the_bar_draws_a_point`).

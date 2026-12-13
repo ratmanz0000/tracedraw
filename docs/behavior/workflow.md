@@ -6,6 +6,13 @@ recolour, add an effect, place or save) runs again on another picture
 without doing each step by hand. The model and the run are in
 `apps/tracedraw/src/flow.rs`, the window in `ui/workflow.rs`.
 
+The window is not a dialog: it blocks nothing (#5144). While it is
+open, objects are selected on the page, the dockers and menus work,
+and Preview or Run take the selection as it is when pressed. It closes
+with its close button; a dialog opened from the main window blocks it
+as it blocks the rest. Its workflow, view and zoom stay for the next
+time it opens.
+
 ## Steps
 
 | Step | Takes | Gives | Settings (defaults) |
@@ -34,8 +41,9 @@ curve's colour and blend colours, then Invert takes each channel to
 ## The canvas
 
 - Add Step adds a step near the top left of the view and selects it;
-  Delete Step or the Delete key (while no field is being typed in)
-  takes the selected step and its wires out.
+  Delete Step, or the Delete key after a click on the canvas, takes the
+  selected step and its wires out (Delete elsewhere acts on the
+  drawing as usual).
 - A box is dragged by any part of it. A wire is drawn from a step's
   output dot (right side) to another step's input dot (left side), or
   dropped on a box (its first free input). A new wire into an input
@@ -46,7 +54,16 @@ curve's colour and blend colours, then Invert takes each channel to
 - One output may feed any number of steps: branches with other
   settings run side by side, and a Compare step shows up to four
   results next to each other in the settings column.
-- Dragging empty space moves the view.
+- Dragging empty space, dragging with the middle button, or dragging
+  with Space held moves the view; the wheel scrolls it.
+- Ctrl+wheel zooms about the pointer, from 20 % to 300 % (#5146). Zoom
+  Out, Zoom In and Fit to View are on the window's tool row, with the
+  zoom shown next to them; after a click on the canvas, + and - zoom
+  and 0 fits. Fit to View shows every box, at 100 % at most; opening a
+  workflow file fits it too.
+- The number fields and sliders of the settings column step with the
+  wheel as everywhere else: plain for whole units, Ctrl for finer
+  steps, Shift for ten (#5145).
 - The selected step's settings are in the column at the right, with its
   result (picture size or number of curves, or why it has none).
 

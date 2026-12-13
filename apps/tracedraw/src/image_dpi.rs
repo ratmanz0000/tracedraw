@@ -14,8 +14,11 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
         png(bytes)
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         jpeg(bytes)
-    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+    } else if [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
+        .iter().any(|magic| bytes.starts_with(*magic)) {
         tiff(bytes)
+    } else if bytes.starts_with(b"II+\0") || bytes.starts_with(b"MM\0+") {
+        big_tiff(bytes)
     } else if bytes.starts_with(b"BM") {
         bmp(bytes)
     } else {
@@ -90,8 +93,9 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
 
 fn tiff(b: &[u8]) -> Option<(f64, f64)> {
     let le = b.starts_with(b"II");
+    let big = matches!(b.get(..4)?, b"II+\0" | b"MM\0+");
     let u16_at = |at: usize| -> Option<u16> {
-        let s: [u8; 2] = b.get(at..at + 2)?.try_into().ok()?;
+        let s: [u8; 2] = b.get(at..at.checked_add(2)?)?.try_into().ok()?;
         Some(if le {
             u16::from_le_bytes(s)
         } else {
@@ -99,37 +103,101 @@ fn tiff(b: &[u8]) -> Option<(f64, f64)> {
         })
     };
     let u32_at = |at: usize| -> Option<u32> {
-        let s: [u8; 4] = b.get(at..at + 4)?.try_into().ok()?;
+        let s: [u8; 4] = b.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if le {
             u32::from_le_bytes(s)
         } else {
             u32::from_be_bytes(s)
         })
     };
-    let ifd = u32_at(4)? as usize;
-    let count = u16_at(ifd)? as usize;
+    let u64_at = |at: usize| -> Option<u64> {
+        let s: [u8; 8] = b.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        Some(if le { u64::from_le_bytes(s) } else { u64::from_be_bytes(s) })
+    };
+    let (ifd, header, entry, value_pos, count) = if big {
+        if u16_at(4)? != 8 || u16_at(6)? != 0 { return None; }
+        let ifd = usize::try_from(u64_at(8)?).ok()?;
+        (ifd, 8, 20, 12, u64_at(ifd)?)
+    } else {
+        let ifd = u32_at(4)? as usize;
+        (ifd, 2, 12, 8, u64::from(u16_at(ifd)?))
+    };
     let (mut x, mut y, mut unit) = (None, None, 2u16);
     for i in 0..count.min(512) {
-        let e = ifd + 2 + i * 12;
+        let e = ifd.checked_add(header + i as usize * entry)?;
         let tag = u16_at(e)?;
-        let kind = u16_at(e + 2)?;
-        let value = |e: usize| -> Option<f64> {
+        let kind = u16_at(e.checked_add(2)?)?;
+        let v = e.checked_add(value_pos)?;
+        let value = || -> Option<f64> {
             match kind {
                 // RATIONAL: numerator and denominator at the offset.
                 5 => {
-                    let off = u32_at(e + 8)? as usize;
-                    let d = u32_at(off + 4)?;
+                    let off = if big { v } else { u32_at(v)? as usize };
+                    let d = u32_at(off.checked_add(4)?)?;
                     (d != 0).then(|| u32_at(off).map(|n| n as f64 / d as f64))?
                 }
-                3 => u16_at(e + 8).map(f64::from),
-                4 => u32_at(e + 8).map(f64::from),
+                3 => u16_at(v).map(f64::from),
+                4 => u32_at(v).map(f64::from),
                 _ => None,
             }
         };
         match tag {
-            282 => x = value(e),
-            283 => y = value(e),
-            296 => unit = u16_at(e + 8)?,
+            282 => x = value(),
+            283 => y = value(),
+            296 => unit = u16_at(v)?,
+            _ => {}
+        }
+    }
+    let (x, y) = (x?, y.or(x)?);
+    match unit {
+        2 => Some((x, y)),
+        3 => Some((x * 2.54, y * 2.54)),
+        _ => None,
+    }
+}
+
+/// BigTIFF (#5013): the same tags as [`tiff`], in a directory of 8-byte
+/// counts and offsets, in either byte order. A rational of 8 bytes sits
+/// in its entry.
+fn big_tiff(b: &[u8]) -> Option<(f64, f64)> {
+    let le = b.starts_with(b"II");
+    let read = |at: usize, n: usize| -> Option<u64> {
+        let s = b.get(at..at.checked_add(n)?)?;
+        let mut v = 0u64;
+        for i in 0..n {
+            let byte = if le { s[n - 1 - i] } else { s[i] };
+            v = (v << 8) | u64::from(byte);
+        }
+        Some(v)
+    };
+    // The offsets are 8 bytes wide; nothing else is BigTIFF.
+    if read(4, 2)? != 8 {
+        return None;
+    }
+    let ifd = usize::try_from(read(8, 8)?).ok()?;
+    let count = usize::try_from(read(ifd, 8)?).ok()?;
+    let (mut x, mut y, mut unit) = (None, None, 2u16);
+    for i in 0..count.min(512) {
+        let e = ifd.checked_add(8 + i * 20)?;
+        let tag = read(e, 2)? as u16;
+        let kind = read(e + 2, 2)? as u16;
+        let n = read(e + 4, 8)?;
+        let value = || -> Option<f64> {
+            match kind {
+                5 if n >= 1 => {
+                    let num = read(e + 12, 4)? as f64;
+                    let den = read(e + 16, 4)? as f64;
+                    (den != 0.0).then(|| num / den)
+                }
+                3 => read(e + 12, 2).map(|v| v as f64),
+                4 => read(e + 12, 4).map(|v| v as f64),
+                _ => None,
+            }
+        };
+        match tag {
+            282 => x = value(),
+            283 => y = value(),
+            296 => unit = read(e + 12, 2)? as u16,
             _ => {}
         }
     }
@@ -259,6 +327,80 @@ mod tests {
         j.extend(exif);
         j.extend_from_slice(&[0xFF, 0xD9]);
         assert_eq!(resolution(&j), Some((240.0, 240.0)));
+    }
+
+    /// A BigTIFF directory with the resolution tags, in either order.
+    fn big_tiff_header(le: bool, x: u32, unit: u16) -> Vec<u8> {
+        let w16 = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let w32 = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let w64 = |v: u64| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut b: Vec<u8> = if le { b"II".to_vec() } else { b"MM".to_vec() };
+        b.extend_from_slice(&w16(43));
+        b.extend_from_slice(&w16(8));
+        b.extend_from_slice(&w16(0));
+        b.extend_from_slice(&w64(16));
+        b.extend_from_slice(&w64(3));
+        let mut entry = |b: &mut Vec<u8>, tag: u16, kind: u16, value: [u8; 8]| {
+            b.extend_from_slice(&w16(tag));
+            b.extend_from_slice(&w16(kind));
+            b.extend_from_slice(&w64(1));
+            b.extend_from_slice(&value);
+        };
+        let mut rational = [0u8; 8];
+        rational[..4].copy_from_slice(&w32(x));
+        rational[4..].copy_from_slice(&w32(1));
+        entry(&mut b, 282, 5, rational);
+        entry(&mut b, 283, 5, rational);
+        let mut u = [0u8; 8];
+        u[..2].copy_from_slice(&w16(unit));
+        entry(&mut b, 296, 3, u);
+        b.extend_from_slice(&w64(0));
+        b
+    }
+
+    #[test]
+    fn big_tiff_resolution_in_both_byte_orders() {
+        for le in [true, false] {
+            assert_eq!(resolution(&big_tiff_header(le, 300, 2)), Some((300.0, 300.0)), "{le}");
+            let (x, _) = resolution(&big_tiff_header(le, 100, 3)).expect("per cm");
+            assert!((x - 254.0).abs() < 1e-9);
+            assert_eq!(resolution(&big_tiff_header(le, 300, 1)), None);
+        }
+        // Cut short: nothing, and no panic.
+        let whole = big_tiff_header(true, 300, 2);
+        for n in 0..whole.len() {
+            let _ = resolution(&whole[..n]);
+        }
+    }
+
+    #[test]
+    fn bigtiff_reads_inline_resolution_in_both_byte_orders() {
+        for le in [true, false] {
+            let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let u64b = |v: u64| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let mut b = if le { b"II+\0".to_vec() } else { b"MM\0+".to_vec() };
+            b.extend(u16b(8));
+            b.extend(u16b(0));
+            b.extend(u64b(16));
+            b.extend(u64b(3));
+            for (tag, n) in [(282, 600), (283, 400)] {
+                b.extend(u16b(tag));
+                b.extend(u16b(5));
+                b.extend(u64b(1));
+                b.extend(u32b(n));
+                b.extend(u32b(2));
+            }
+            b.extend(u16b(296));
+            b.extend(u16b(3));
+            b.extend(u64b(1));
+            b.extend(u16b(2));
+            b.extend([0; 6]);
+            b.extend(u64b(0));
+            assert_eq!(resolution(&b), Some((300.0, 200.0)));
+            b[8..16].fill(255);
+            assert_eq!(resolution(&b), None);
+        }
     }
 
     #[test]

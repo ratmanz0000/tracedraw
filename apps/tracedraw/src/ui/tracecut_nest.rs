@@ -210,8 +210,9 @@ pub fn settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) {
     match st.tool {
         ToolId::ShapeNesting => {
             let s = &mut st.settings.shape_nest;
+            row(ui, "", |ui| check(ui, &mut s.into_shape, "tracecut.nest_into_shape"));
             sheet(ui, units, &mut s.sheet);
-            if !s.sheet.roll {
+            if !s.sheet.roll && !s.into_shape {
                 stock(ui, units, &mut s.count, &mut s.more_sheets, &mut s.smallest);
             }
             row(ui, &tr("tracecut.rotations"), |ui| {

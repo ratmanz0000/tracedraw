@@ -321,6 +321,51 @@ mod tests {
         assert_eq!(live::grid_size(&fewer), (1, 1));
     }
 
+    /// #5373: with Options > Edit > Convert the copies too, Convert to
+    /// Curves on a rectangle with a 3 x 2 Grid gives six curves, as one
+    /// undo step; off, the rectangle alone becomes a curve, its Grid kept.
+    #[test]
+    fn convert_to_curves_takes_the_grids_copies_when_asked() {
+        for on in [false, true] {
+            let mut app = App::headless();
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("shape");
+            let mut effects = app.doc().find_shape(id).expect("shape").effects.clone();
+            effects.push(grid(3, 2, 2.0));
+            app.engine
+                .run(&Command::SetEffects { shape: id, effects })
+                .expect("grid");
+            app.settings.curves_with_copies = on;
+            app.select(vec![id]);
+            assert!(app.can_convert_to_curves());
+            let count = |app: &App| app.page_layers().iter().map(|l| l.shapes.len()).sum::<usize>();
+            let before = count(&app);
+            app.convert_to_curves();
+            let paths = app
+                .page_layers()
+                .iter()
+                .flat_map(|l| l.shapes.iter())
+                .filter(|s| matches!(s.kind, ShapeKind::Path { .. }) && s.effects.is_empty())
+                .count();
+            if on {
+                assert_eq!(paths, 6, "every copy a curve");
+                app.undo();
+                assert_eq!(count(&app), before, "one undo step");
+                let s = app.doc().find_shape(id).expect("back");
+                assert!(grid_of(s).is_some() && matches!(s.kind, ShapeKind::Rect { .. }));
+            } else {
+                assert_eq!(count(&app), before);
+                let s = app.doc().find_shape(id).expect("shape");
+                assert!(grid_of(s).is_some(), "the grid stays live");
+            }
+        }
+    }
+
     /// A drag on a handle in the app changes the grid of the selected
     /// object as one undo step.
     #[test]

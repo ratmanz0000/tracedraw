@@ -9,23 +9,43 @@ use crate::document::{Shape, ShapeKind, Symbol};
 use crate::geometry::{Affine, Point, Rect};
 use crate::{Document, Fill, ShapeId};
 
-/// Compare the complete shape data after removing identity and normalizing
-/// translation. Unsupported local geometry stays unchanged, which can miss
-/// a match but cannot turn different geometry into the same symbol.
-pub fn fingerprint(objects: &[&Shape]) -> Option<(String, Point)> {
-    fn has_bitmap(s: &Shape) -> bool {
-        match &s.kind {
-            ShapeKind::Bitmap { .. } => true,
-            ShapeKind::Group { children } => children.iter().any(has_bitmap),
-            ShapeKind::ClipFrame { frame, contents } => {
-                has_bitmap(frame) || contents.iter().any(has_bitmap)
-            }
-            _ => false,
+// Use a fine grid for keys only. Keep the original positions and sizes
+// when building the symbol and placing the instances.
+const MATCH_GRID_MM: f64 = 0.000_01;
+
+fn match_mm(value: f64) -> f64 {
+    let steps = value / MATCH_GRID_MM;
+    // Beyond this range the grid is finer than the float's precision.
+    if steps.abs() < 4_503_599_627_370_496.0 {
+        let rounded = steps.round();
+        if rounded == 0.0 {
+            return 0.0;
         }
+        return rounded * MATCH_GRID_MM;
     }
-    if objects.iter().any(|s| has_bitmap(s)) {
-        return None;
+    value
+}
+
+fn match_extent(value: f64) -> f64 {
+    let rounded = match_mm(value);
+    // Do not merge a nonzero extent into a degenerate one.
+    if rounded == 0.0 && value != 0.0 {
+        value
+    } else {
+        rounded
     }
+}
+
+/// The normalized shape data. Comparing shapes directly keeps picture
+/// buffers shared instead of encoding them into the key. Equal buffers
+/// compare by content even when they were imported separately.
+#[derive(Debug, PartialEq)]
+pub struct Fingerprint(Vec<Shape>);
+
+/// Compare the complete shape data after removing identity and normalizing
+/// translation. Round translation and normalized primitive extents for the
+/// comparison only. Other local geometry stays unchanged.
+pub fn fingerprint(objects: &[&Shape]) -> Option<(Fingerprint, Point)> {
     let boxes: Vec<Rect> = objects.iter().map(|s| s.bounds()).collect();
     let all = boxes.iter().copied().reduce(|a, b| a.union(b))?;
     if !all.is_finite() {
@@ -59,13 +79,20 @@ pub fn fingerprint(objects: &[&Shape]) -> Option<(String, Point)> {
         if let Some(rect) = rect.filter(|_| normalize_rect) {
             let x = rect.x0;
             let y = rect.y0;
-            *rect = Rect::new(0.0, 0.0, rect.x1 - x, rect.y1 - y);
+            *rect = Rect::new(
+                0.0,
+                0.0,
+                match_extent(rect.x1 - x),
+                match_extent(rect.y1 - y),
+            );
             s.transform *= Affine::translate((x, y));
         }
         s.transform = Affine::translate((-origin.x, -origin.y)) * s.transform;
+        let [a, b, c, d, x, y] = s.transform.as_coeffs();
+        s.transform = Affine::new([a, b, c, d, match_mm(x), match_mm(y)]);
         normalized.push(s);
     }
-    Some((serde_json::to_string(&normalized).ok()?, origin))
+    Some((Fingerprint(normalized), origin))
 }
 
 fn is_text(s: &Shape) -> bool {
@@ -111,32 +138,40 @@ pub struct Plan {
 }
 
 /// Whether a definition can be reused without changing its appearance.
-pub fn definition_matches(def: &Shape, key: &str) -> bool {
+pub fn definition_matches(def: &Shape, key: &Fingerprint) -> bool {
     definition_matches_mode(def, key, false)
 }
 
-fn definition_matches_mode(def: &Shape, key: &str, include_text: bool) -> bool {
+fn definition_matches_mode(def: &Shape, key: &Fingerprint, include_text: bool) -> bool {
+    let ShapeKind::Group { children } = &def.kind else {
+        // A standalone definition also works, as long as anchoring the
+        // instance to the match's corner does not shift the drawing and
+        // the definition cannot change how a scaled instance stretches.
+        return def.scale_grid.is_none()
+            && (include_text || !is_text(def))
+            && fingerprint(&[def]).is_some_and(|(k, at)| &k == key && at == Point::ORIGIN);
+    };
     let mut plain = Shape::new(def.id, def.kind.clone());
     plain.fill = Fill::None;
     plain.stroke = None;
     plain.transform = def.transform;
+    plain.name = def.name.clone();
     plain.uid = def.uid;
-    let ShapeKind::Group { children } = &def.kind else { return false };
     let objects = children.iter().collect::<Vec<_>>();
     def == &plain
         && (include_text || objects.iter().all(|s| !is_text(s)))
         && fingerprint(&objects).is_some_and(|(k, at)| {
-            k == key && def.transform == Affine::translate((-at.x, -at.y))
+            &k == key && def.transform == Affine::translate((-at.x, -at.y))
         })
 }
 
 /// A group can be converted when its own properties and label stacking
 /// survive the replacement.
-pub fn matching_group(s: &Shape, key: &str) -> Option<Match> {
+pub fn matching_group(s: &Shape, key: &Fingerprint) -> Option<Match> {
     matching_group_mode(s, key, false)
 }
 
-fn matching_group_mode(s: &Shape, key: &str, include_text: bool) -> Option<Match> {
+fn matching_group_mode(s: &Shape, key: &Fingerprint, include_text: bool) -> Option<Match> {
     let ShapeKind::Group { children } = &s.kind else { return None; };
     let (graphics, texts) = split_group(s)?;
     let mut plain = Shape::new(s.id, s.kind.clone());
@@ -155,7 +190,7 @@ fn matching_group_mode(s: &Shape, key: &str, include_text: bool) -> Option<Match
         (graphics, texts)
     };
     let (k, at) = fingerprint(&graphics)?;
-    (k == key).then(|| Match {
+    (&k == key).then(|| Match {
         group: s.clone(),
         texts: texts.into_iter().cloned().collect(),
         at,
@@ -220,7 +255,7 @@ fn plan_similar(
     });
     let mut matches = Vec::new();
     let mut skipped = 0usize;
-    fn walk(s: &Shape, key: &str, loose: bool, include_text: bool, out: &mut Vec<Match>, skipped: &mut usize) {
+    fn walk(s: &Shape, key: &Fingerprint, loose: bool, include_text: bool, out: &mut Vec<Match>, skipped: &mut usize) {
         match &s.kind {
             ShapeKind::Group { children } => {
                 if let Some(m) = matching_group_mode(s, key, include_text) {
@@ -244,7 +279,7 @@ fn plan_similar(
                 // lying loose, not only groups copying it.
                 if loose && (include_text || !is_text(s)) {
                     if let Some((k, at)) = fingerprint(&[s]) {
-                        if k == key {
+                        if &k == key {
                             out.push(Match {
                                 group: s.clone(),
                                 texts: Vec::new(),
@@ -388,6 +423,91 @@ mod tests {
     }
     fn blue() -> crate::Color {
         crate::Color::rgb8(30, 30, 200)
+    }
+
+    fn bitmap(id: u64, bytes: &[u8]) -> Shape {
+        let mut s = Shape::new(
+            ShapeId(id),
+            ShapeKind::Bitmap {
+                rect: Rect::new(3.0, 4.0, 8.0, 9.0),
+                width_px: 5,
+                height_px: 5,
+                png: bytes.into(),
+                fx: None,
+            },
+        );
+        s.fill = Fill::None;
+        s.stroke = None;
+        s
+    }
+
+    #[test]
+    fn symbolizes_equal_bitmap_copies_in_place_without_reencoding() {
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let sample = bitmap(1, &[12, 25, 36]);
+        let (key, _) = fingerprint(&[&sample]).unwrap();
+        let ShapeKind::Bitmap { png, .. } = &sample.kind else {
+            panic!("sample bitmap");
+        };
+        let ShapeKind::Bitmap { png: key_png, .. } = &key.0[0].kind else {
+            panic!("key bitmap");
+        };
+        assert!(crate::SharedBytes::ptr_eq(png, key_png));
+
+        let copy = bitmap(3, &[12, 25, 36]);
+        let ShapeKind::Bitmap { png: copy_png, .. } = &copy.kind else {
+            panic!("copy bitmap");
+        };
+        assert!(!crate::SharedBytes::ptr_eq(png, copy_png));
+        let mut grouped = Shape::new(ShapeId(2), ShapeKind::Group { children: vec![copy] });
+        grouped.transform = Affine::translate((30.0, 20.0));
+        for shape in [sample.clone(), grouped, bitmap(4, &[12, 25, 37])] {
+            e.run(&Command::AddShape { layer, shape }).unwrap();
+        }
+
+        let plan = plan_with_text(e.document(), &[&sample]).unwrap();
+        let matched: Vec<_> = plan.matches.iter().map(|m| m.group.id).collect();
+        assert_eq!(matched, [ShapeId(1), ShapeId(2)]);
+        let cmds = commands(&plan, || e.new_shape_id());
+        e.run_batch("Symbolize Similar", &cmds).unwrap();
+
+        let doc = e.document();
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(doc.symbols.len(), 1);
+        for (instance, at) in shapes.iter().zip([(3.0, 4.0), (33.0, 24.0)]) {
+            assert!(matches!(instance.kind, ShapeKind::SymbolInstance { index: 0 }));
+            assert_eq!(instance.transform, Affine::translate(at));
+        }
+        assert!(doc.find_shape(ShapeId(4)).is_some());
+        let ShapeKind::Group { children } = &doc.symbols[0].shape.kind else {
+            panic!("definition group");
+        };
+        let ShapeKind::Bitmap { png: stored, .. } = &children[0].kind else {
+            panic!("definition bitmap");
+        };
+        assert!(crate::SharedBytes::ptr_eq(png, stored));
+    }
+
+    #[test]
+    fn does_not_merge_bitmaps_with_different_editable_originals() {
+        let with_original = |original| {
+            let mut shape = bitmap(1, &[12, 25, 36]);
+            let ShapeKind::Bitmap { rect, fx, .. } = &mut shape.kind else {
+                panic!("bitmap");
+            };
+            *fx = Some(Box::new(crate::document::BitmapFxStack {
+                rect: *rect,
+                width_px: 5,
+                height_px: 5,
+                png: original,
+                effects: Vec::new(),
+            }));
+            shape
+        };
+        let a = with_original([1u8, 2, 3].into());
+        let b = with_original([1u8, 2, 4].into());
+        assert_ne!(fingerprint(&[&a]).unwrap().0, fingerprint(&[&b]).unwrap().0);
     }
 
     /// A drawing with the sample group, a moved copy, a copy nested in
@@ -548,6 +668,50 @@ mod tests {
     }
 
     #[test]
+    fn similarity_ignores_rounding_noise_without_snapping_instances() {
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let make_group = |id, x, y, spacing, width_error| {
+            let mut second = rect(id + 2, x + spacing, y, red());
+            if let ShapeKind::Rect { rect, .. } = &mut second.kind {
+                rect.x1 += width_error;
+            }
+            let mut group = Shape::new(
+                ShapeId(id),
+                ShapeKind::Group {
+                    children: vec![rect(id + 1, x, y, red()), second],
+                },
+            );
+            group.name = Some(format!("Group {id}"));
+            group
+        };
+        let x = 200.1 + 0.000_000_2;
+        let y = 80.2 - 0.000_000_3;
+        for shape in [
+            make_group(1, 0.1, 0.2, 10.0, 0.000_000_2),
+            make_group(4, x, y, 10.0 + 0.000_000_4, -0.000_000_5),
+            make_group(7, x, y, 10.01, 0.0),
+            make_group(10, x, y, 10.0, 0.01),
+        ] {
+            e.run(&Command::AddShape { layer, shape }).unwrap();
+        }
+        let plan = plan(e.document(), ShapeId(1), None).unwrap();
+        let ids: Vec<_> = plan.matches.iter().map(|m| m.group.id).collect();
+        assert_eq!(ids, [ShapeId(1), ShapeId(4)]);
+        let def = &plan.new_symbol.as_ref().unwrap().shape;
+        let ShapeKind::Group { children } = &def.kind else {
+            panic!("symbol definition");
+        };
+        assert_eq!(children[1].bounds().x1, 15.1 + 0.000_000_2);
+        let cmds = commands(&plan, || e.new_shape_id());
+        e.run_batch("Symbolize Similar", &cmds).unwrap();
+        let instance = &e.document().pages[0].layers[0].shapes[1];
+        assert!(matches!(instance.kind, ShapeKind::SymbolInstance { index: 0 }));
+        assert_eq!(instance.name.as_deref(), Some("Group 4"));
+        assert_eq!(instance.transform, Affine::translate((x, y)));
+    }
+
+    #[test]
     fn skips_groups_with_appearance_that_would_be_lost() {
         let (mut e, sample) = drawing();
         let layer = e.document().pages[0].layers[0].id;
@@ -568,7 +732,8 @@ mod tests {
             children: vec![rect(2, 20.0, 30.0, red()), rect(3, 30.0, 30.0, red())],
         });
         e.run(&Command::AddShape { layer, shape: sample }).unwrap();
-        let first = plan(e.document(), ShapeId(1), None).unwrap();
+        let mut first = plan(e.document(), ShapeId(1), None).unwrap();
+        first.new_symbol.as_mut().unwrap().shape.name = Some("Named definition group".into());
         for c in &commands(&first, || e.new_shape_id()) {
             e.run(c).unwrap();
         }
@@ -579,6 +744,34 @@ mod tests {
         let again = plan(e.document(), ShapeId(100), None).unwrap();
         assert!(again.new_symbol.is_none());
         assert_eq!(again.index, 0);
+        assert_eq!(e.document().symbols[0].shape.name.as_deref(), Some("Named definition group"));
+    }
+
+    #[test]
+    fn reuses_a_single_object_definition_only_when_anchored() {
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let sample = rect(1, 30.0, 40.0, red());
+        let mut anchored = sample.clone();
+        anchored.transform_by(Affine::translate((-30.0, -40.0)));
+        let mut stretchable = anchored.clone();
+        stretchable.scale_grid = Some(Box::new(crate::document::ScaleGrid::default()));
+        let (stretchable_key, _) = fingerprint(&[&stretchable]).unwrap();
+        assert!(!definition_matches(&stretchable, &stretchable_key));
+        for (name, shape) in [("Offset", sample.clone()), ("Anchored", anchored)] {
+            e.run(&Command::AddSymbol {
+                symbol: Symbol { name: name.into(), shape },
+            })
+            .unwrap();
+        }
+        e.run(&Command::AddShape { layer, shape: sample }).unwrap();
+        let sample = e.document().find_shape(ShapeId(1)).unwrap();
+        let plan = plan_graphics(e.document(), &[sample], None).unwrap();
+        assert!(plan.new_symbol.is_none());
+        assert_eq!(plan.index, 1, "an offset definition would shift the copy");
+        let instance = replacement(&plan.matches[0], plan.index, ShapeId(2), ShapeId(3));
+        assert_eq!(instance.transform, Affine::translate((30.0, 40.0)));
+        assert!(matches!(instance.kind, ShapeKind::SymbolInstance { index: 1 }));
     }
 
     /// An existing symbol that draws the same is reused: no new definition,

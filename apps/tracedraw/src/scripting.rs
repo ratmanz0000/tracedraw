@@ -61,6 +61,9 @@ struct HostInner {
     /// The view steps a script asked for (#4020), taken once its objects
     /// are in the drawing.
     view_steps: Vec<crate::view_steps::Taken>,
+    /// The macro's project as it changed it through `Application.VBE`
+    /// (#5175), for the app to keep.
+    vbe: Option<Value>,
     /// What a macro's `Copy` or `Cut` took, for its `Paste`: the macro's
     /// own, not the system clipboard, which macros do not reach.
     clip: Vec<Shape>,
@@ -106,6 +109,29 @@ const UNTRUSTED_MAX_CHANGES: usize = 20_000;
 const FILE_METHODS: [&str; 2] = ["export", "import_bitmap"];
 
 struct Host(RefCell<HostInner>);
+
+/// Fresh ids for every object inside `s` (its own id is given when it is
+/// added), so a file's objects never share ids with the drawing's.
+fn renumber_children(s: &mut Shape, next: &mut dyn FnMut() -> ShapeId) {
+    let each = |c: &mut Shape, next: &mut dyn FnMut() -> ShapeId| {
+        c.id = next();
+        renumber_children(c, next);
+    };
+    match &mut s.kind {
+        ShapeKind::Group { children } => {
+            for c in children.iter_mut() {
+                each(c, next);
+            }
+        }
+        ShapeKind::ClipFrame { frame, contents } => {
+            each(frame, next);
+            for c in contents.iter_mut() {
+                each(c, next);
+            }
+        }
+        _ => {}
+    }
+}
 
 impl boa_engine::gc::Finalize for Host {}
 // The host holds no garbage-collected values.
@@ -249,6 +275,15 @@ class Shape {
   get LabelSize() { const s = __call('dimension_style', {id:this.id}); return s ? s.text_size : null; }
   set LabelSize(v) { this.SetDimensionStyle({text_size:Number(v)}); }
   get Children() { return __call('shape_children', {id:this.id}).children.map(c => Object.assign(new Shape(c.id), {IsText:c.is_text, ChildType:c.type, Box:c.bbox})); }
+  // Clip frames (Object > Clip to Frame): put this object into a frame,
+  // take it out again, read what a frame holds and where an object sits.
+  PlaceInsideFrame(frame, centered) { __call('place_inside_frame', {ids:[this.id], frame:frame.id, centered:!!centered}); return new Shape(frame.id); }
+  ExtractFromFrame() { return __call('extract_from_frame', {id:this.id}).ids.map(i => new Shape(i)); }
+  get IsClipFrame() { return __call('frame_info', {id:this.id}).is_frame; }
+  get FrameContents() { return __call('frame_info', {id:this.id}).contents.map(i => new Shape(i)); }
+  get IsInsideFrame() { return __call('frame_info', {id:this.id}).parent !== null; }
+  get FrameShape() { const p = __call('frame_info', {id:this.id}).parent; return p === null ? null : new Shape(p); }
+  FitToFrame(mode) { __call('fit_to_frame', {id:this.id, mode:mode||'proportional'}); }
   CreateSymbol(name) { return __call('create_symbol', {ids:[this.id], name:name||''}); }
   // Every group that draws the same as this one (text aside) becomes an
   // instance of one symbol; groups with text keep it editable.
@@ -330,6 +365,7 @@ class ShapeRange {
   DistributeSpacingHorizontally() { this.Distribute('spacing_h'); }
   DistributeSpacingVertically() { this.Distribute('spacing_v'); }
   CreateSelection() { __call('select', {ids:this.ids, add:false}); }
+  PlaceInsideFrame(frame, centered) { __call('place_inside_frame', {ids:this.ids, frame:frame.id, centered:!!centered}); return new Shape(frame.id); }
   // The dimensions among these objects take the style's settings (#4026).
   SetDimensionStyle(style) { return __call('set_dimension_style', {ids:this.ids, style:style}).count; }
   set LabelSize(v) { this.SetDimensionStyle({text_size:Number(v)}); }
@@ -370,6 +406,7 @@ class Layer {
   CreateCurveSegment(points) { return this.CreateCurve(points, false); }
   CreatePath(d) { return new Shape(__call('create_path', {layer:this.id, d:d}).id); }
   ImportBitmap(path) { return new Shape(__call('import_bitmap', {layer:this.id, path:path}).id); }
+  CreateClipFrame(x, y, w, h) { return new Shape(__call('create_clip_frame', {layer:this.id, x:x, y:y, w:w, h:h}).id); }
   CreateLinearDimension(kind, x1, y1, x2, y2, tx, ty) { return new Shape(__call('create_dimension', {layer:this.id, kind:kind, x1:x1, y1:y1, x2:x2, y2:y2, tx:tx, ty:ty}).id); }
   CreateParallelDimension(x1, y1, x2, y2, tx, ty) { return this.CreateLinearDimension('parallel', x1, y1, x2, y2, tx, ty); }
   CreateHorizontalDimension(x1, y1, x2, y2, tx, ty) { return this.CreateLinearDimension('horizontal', x1, y1, x2, y2, tx, ty); }
@@ -443,7 +480,11 @@ class Document {
   CreateArtisticText(x, y, t, f, s) { return this.ActiveLayer.CreateArtisticText(x, y, t, f, s); }
   CreatePath(d) { return this.ActiveLayer.CreatePath(d); }
   get Symbols() { return __call('symbols', {}).symbols.map(e => ({Index:e.index, Name:e.name})); }
-  Export(path, format) { __call('export', {path:path, format:format||''}); }
+  // selectionOnly: the selected objects alone, on a page their size.
+  Export(path, format, selectionOnly) { __call('export', {path:path, format:format||'', selection:!!selectionOnly}); }
+  // Save As: the drawing (or the selected objects) written to the file,
+  // in the format its name gives (.tdraw, .cdr).
+  SaveAs(path, selectionOnly) { this.Export(path, '', selectionOnly); }
   BeginCommandGroup(name) { }
   EndCommandGroup() { }
 }
@@ -520,6 +561,7 @@ fn host_for(app: &App, trust: Trust) -> HostInner {
         status: None,
         simulate_overprints: None,
         view_steps: Vec::new(),
+        vbe: None,
         clip: Vec::new(),
         dims: DimSettings {
             style: app.dimension_style.clone(),
@@ -560,6 +602,7 @@ fn evaluate_with(
     let trust = inner.trust;
     let trust_vg = inner.vg;
     let mut ctx = Context::default();
+    ctx.register_global_property(js_string!("traceDrawLocale"), boa_engine::JsString::from(crate::i18n::language().as_str()), boa_engine::property::Attribute::empty()).map_err(|e| e.to_string())?;
     if let Some(debug) = debug {
         ctx.insert_data(DebugHandle(std::rc::Rc::new(debug)));
         ctx.register_global_callable(
@@ -719,11 +762,33 @@ pub struct Plugin {
     pub version: String,
     /// The names of its commands, in its order.
     pub commands: Vec<String>,
+    #[serde(default)]
+    pub canvas_tools: Vec<PluginCanvasTool>,
+    #[serde(default)]
+    pub localized_panel: bool,
+    #[serde(default)]
+    pub panel: Option<crate::plugin_panel::Panel>,
     /// Off: kept, but its commands are not in the menu.
     #[serde(default = "plugin_on")]
     pub enabled: bool,
     pub source: String,
 }
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCanvasTool {
+    pub name: String,
+    /// Screen-space text with optional {x} and {y} page-coordinate placeholders.
+    #[serde(default)]
+    pub pointer_label: String,
+    #[serde(default)]
+    pub activate_on_panel_open: bool,
+    #[serde(default)]
+    pub panel_only: bool,
+}
+
+const PLUGIN_CANVAS_TOOLS: &str = "(Array.isArray(TraceDrawPlugin.canvasTools) \
+     ? TraceDrawPlugin.canvasTools.filter(t => t && typeof t.onClick === 'function').slice(0, 64) : [])";
 
 fn plugin_on() -> bool {
     true
@@ -745,7 +810,7 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
          name: String(TraceDrawPlugin.name || ''),\
          description: String(TraceDrawPlugin.description || ''),\
          version: String(TraceDrawPlugin.version || ''),\
-         commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1))))}})"
+         localizedPanel: TraceDrawPlugin.localizedPanel === true, commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))), canvasTools: {PLUGIN_CANVAS_TOOLS}.map((t, i) => ({{name: String(t.name || ('Tool ' + (i + 1))).slice(0, 128), panelOnly: t.panelOnly === true, activateOnPanelOpen: t.activateOnPanelOpen === true, pointerLabel: String(t.pointerLabel || '').slice(0, 128)}})), panel: TraceDrawPlugin.panel}}, (key, value) => {{ if (key === 'controls' && Array.isArray(value) && value.some(c => c && c.type === 'button' && typeof c.run !== 'function')) throw new Error('Panel buttons need run()'); return value; }})"
     );
     let ev = evaluate(blank_host(doc, Trust::Untrusted), src, Some(&call), None)?;
     ev.result?;
@@ -767,14 +832,23 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
                 .collect()
         })
         .unwrap_or_default();
-    if commands.is_empty() {
-        return Err("TraceDrawPlugin has no command with a run() function".into());
+    let canvas_tools: Vec<PluginCanvasTool> = serde_json::from_value(v["canvasTools"].clone()).map_err(|e| e.to_string())?;
+    let panel: Option<crate::plugin_panel::Panel> =
+        serde_json::from_value(v["panel"].clone()).map_err(|e| e.to_string())?;
+    if let Some(panel) = &panel {
+        panel.validate()?;
+    }
+    if commands.is_empty() && panel.is_none() && canvas_tools.is_empty() {
+        return Err("TraceDrawPlugin has no command, panel or canvas tool".into());
     }
     Ok(Plugin {
         name,
         description: field("description"),
         version: field("version"),
         commands,
+        canvas_tools,
+        localized_panel: v["localizedPanel"].as_bool().unwrap_or(false),
+        panel,
         enabled: true,
         source: src.to_string(),
     })
@@ -803,6 +877,85 @@ pub fn run_plugin(app: &mut App, plugin: &Plugin, index: usize) -> Result<Vec<St
     }
     apply(app, inner.commands, inner.selection, inner.page, "Plugin");
     result.map(|_| output)
+}
+
+/// A click is an overlay-only event. Reevaluate the installed declaration
+/// with bounded scripting limits. Never apply the temporary host's changes.
+pub(crate) fn plugin_canvas_click(
+    plugin: &Plugin,
+    index: usize,
+    point: Point,
+    points: Value,
+    slot: Option<usize>,
+    values: Option<serde_json::Map<String, Value>>,
+) -> Result<Value, String> {
+
+    let input = json!({ "x": point.x, "y": point.y, "points": points, "slot": slot, "values": values.unwrap_or_default() }).to_string();
+    let call = format!(
+        "(() => {{ const marker = {PLUGIN_CANVAS_TOOLS}[{index}].onClick(JSON.parse(__input)); \
+         return JSON.stringify(typeof marker === 'string' ? {{marker: marker.slice(0, 128)}} : marker ?? {{}}); }})()"
+    );
+    let doc = Document::new("Plugin tool", tracedraw_core::Size::new(210.0, 297.0));
+    let ev = evaluate(blank_host(doc, Trust::Untrusted), &plugin.source, Some(&call), Some(&input))?;
+    ev.result?;
+    serde_json::from_str(ev.text.as_deref().unwrap_or("{}")).map_err(|e| e.to_string())
+}
+
+/// A cursor formatter runs in an isolated JS context with no document bindings.
+pub(crate) struct PointerFormatter {
+    callback: boa_engine::object::JsObject,
+    context: RefCell<Context>,
+}
+
+impl PointerFormatter {
+    pub fn new(plugin: &Plugin, index: usize, state: &Value) -> Result<Self, String> {
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(UNTRUSTED_LOOP_LIMIT);
+        ctx.runtime_limits_mut().set_recursion_limit(UNTRUSTED_RECURSION_LIMIT);
+        ctx.eval(Source::from_bytes(&plugin.source)).map_err(|e| e.to_string())?;
+        let state = JsValue::from_json(state, &mut ctx).map_err(|e| e.to_string())?;
+        ctx.register_global_property(js_string!("__pointerState"), state, boa_engine::property::Attribute::empty())
+            .map_err(|e| e.to_string())?;
+        let wrapper = format!("((tool) => {{ if (typeof tool.onPointer !== 'function') throw Error('Missing onPointer'); return event => tool.onPointer(event, __pointerState); }})({PLUGIN_CANVAS_TOOLS}[{index}])");
+        let callback = ctx.eval(Source::from_bytes(&wrapper)).map_err(|e| e.to_string())?
+            .as_callable().cloned().ok_or("invalid pointer formatter")?;
+        Ok(Self { callback, context: RefCell::new(ctx) })
+    }
+
+    pub fn label(&self, point: Point, toggles: Value) -> String {
+        let mut ctx = self.context.borrow_mut();
+        let event = json!({"x": point.x, "y": point.y, "toggles": toggles});
+        let Ok(arg) = JsValue::from_json(&event, &mut ctx) else { return String::new() };
+        self.callback.call(&JsValue::undefined(), &[arg], &mut ctx).ok()
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .unwrap_or_default().chars().take(128).collect()
+    }
+}
+
+/// Invoke a declared button; only serialized data crosses the boundary.
+pub(crate) fn run_panel_button(
+    app: &mut App, plugin: &Plugin, event: &Value,
+) -> Result<Option<Value>, String> {
+    let call = r#"(() => {
+        const event = JSON.parse(__input);
+        const button = TraceDrawPlugin.panel.controls.find(
+            c => c && c.type === 'button' && c.id === event.button);
+        if (!button || typeof button.run !== 'function') throw new Error('Unknown panel button');
+        return JSON.stringify(button.run(event.values, event.points ?? []) ?? null);
+    })()"#;
+    let input = event.to_string();
+    let Evaluated { inner, result, text, .. } = evaluate(
+        host_for(app, Trust::User), &plugin.source, Some(call), Some(&input),
+    )?;
+    app.scripts_output.extend(inner.output);
+    if let Some(status) = inner.status {
+        app.status = status;
+    }
+    apply(app, inner.commands, inner.selection, inner.page, "Plugin");
+    result?;
+    let update: Value = serde_json::from_str(text.as_deref().unwrap_or("null"))
+        .map_err(|e| e.to_string())?;
+    Ok((!update.is_null()).then_some(update))
 }
 
 /// The names the object model for macros defines (globals, classes,
@@ -871,6 +1024,7 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         status: None,
         simulate_overprints: None,
         view_steps: Vec::new(),
+        vbe: None,
         clip: Vec::new(),
         dims: DimSettings::default(),
     }
@@ -1322,6 +1476,10 @@ fn replacement_from_json(a: &Value) -> Result<tracedraw_core::find::Replacement,
         if !f.trim().is_empty() {
             r.font = Some(f.trim().to_string());
         }
+    }
+    // The replaced text's new size in points (#5597).
+    if let Some(v) = a.get("new_font_size").and_then(|v| v.as_f64()) {
+        r.font_size = Some(v);
     }
     // Only the numbers or the letters take the new font (#2585).
     if let Some(c) = a.get("font_chars").and_then(|v| v.as_str()) {
@@ -2353,6 +2511,7 @@ impl HostInner {
                 }
                 self.run(Command::Combine {
                     shapes: ids.clone(),
+                    style: None,
                 })?;
                 // The objects became one: the result keeps the id of the
                 // topmost, and the others name nothing now.
@@ -2740,30 +2899,48 @@ impl HostInner {
                 json!({"yes": !path.is_empty() && std::path::Path::new(&path).is_file()})
             }
             "import_bitmap" => {
+                // Pictures and drawings alike, as File > Import reads them
+                // (#5230): several objects come as one group.
                 let layer = self.layer_for(a)?;
                 let path = macro_path(
                     a.get("path")
                         .and_then(|p| p.as_str())
                         .ok_or("missing path")?,
                 );
-                let img = crate::files::open_image(&path)
-                    .map_err(|e| e.to_string())?
-                    .to_rgba8();
-                let (w, h) = img.dimensions();
-                let png = crate::bitmap_fx::encode(&img).ok_or("encode failed")?;
-                let mm_w = w as f64 * 25.4 / 96.0;
-                let mm_h = h as f64 * 25.4 / 96.0;
-                let s = Shape::new(
-                    ShapeId(0),
-                    ShapeKind::Bitmap {
-                        rect: Rect::new(0.0, 0.0, mm_w, mm_h),
-                        width_px: w,
-                        height_px: h,
-                        png: png.into(),
-                        fx: None,
-                    },
-                );
+                let p = std::path::Path::new(&path);
+                let mut shapes = crate::app::App::read_file_objects(p)?;
+                if shapes.is_empty() {
+                    return Err(format!("nothing could be read from {path}"));
+                }
+                let mut s = if shapes.len() == 1 {
+                    shapes.remove(0)
+                } else {
+                    let mut g = Shape::new(ShapeId(0), ShapeKind::Group { children: Vec::new() });
+                    g.fill = tracedraw_core::Fill::None;
+                    g.stroke = None;
+                    g.name = p.file_stem().map(|s| s.to_string_lossy().to_string());
+                    g.kind = ShapeKind::Group { children: shapes };
+                    g
+                };
+                renumber_children(&mut s, &mut || self.new_id());
                 self.add(layer, s)?
+            }
+            "export" if a.get("selection").and_then(|v| v.as_bool()) == Some(true)
+                || !matches!(
+                    std::path::Path::new(a.get("path").and_then(|p| p.as_str()).unwrap_or(""))
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("svg" | "pdf" | "tdraw" | "png")
+                ) =>
+            {
+                // The other formats, and the selection alone, as macros
+                // export them (#5134).
+                match self.vg_call("vg_export", a)? {
+                    Some(v) => v,
+                    None => return Err("export failed".into()),
+                }
             }
             "export" => {
                 let path = a
@@ -2858,6 +3035,28 @@ fn text_style_script(id: u64, spans: &[TextSpan]) -> Option<String> {
         "background": first.background,
     });
     Some(format!("__call('set_text_style', {style});\n"))
+}
+
+/// The recorded line of a File > Save or Save As to `path`
+/// (`selection_only`: Save As with only the selected objects) (#5134).
+pub fn save_script_line(path: &std::path::Path, selection_only: bool) -> String {
+    let p = serde_json::to_string(&path.to_string_lossy()).unwrap_or_default();
+    if selection_only {
+        format!("doc.SaveAs({p}, true);\n")
+    } else {
+        format!("doc.SaveAs({p});\n")
+    }
+}
+
+/// The recorded line of a File > Export to `path` (`selection_only`:
+/// only the selected objects) (#5134).
+pub fn export_script_line(path: &std::path::Path, selection_only: bool) -> String {
+    let p = serde_json::to_string(&path.to_string_lossy()).unwrap_or_default();
+    if selection_only {
+        format!("doc.Export({p}, '', true);\n")
+    } else {
+        format!("doc.Export({p});\n")
+    }
 }
 
 /// Turn recorded commands into a script the user can edit and replay.

@@ -35,6 +35,81 @@ impl App {
         self.wireframe = mode == ViewMode::Wireframe;
     }
 
+    /// Collapse Layer (#5800): the layers holding the selected objects
+    /// fold in the Objects panel, so its layer rows are at hand without
+    /// scrolling to them.
+    pub fn collapse_selection_layers(&mut self) {
+        let layers: Vec<tracedraw_core::LayerId> = self
+            .selection
+            .iter()
+            .filter_map(|id| self.doc().top_level_of(*id))
+            .filter_map(|top| self.doc().locate(top).ok().map(|(l, _)| l))
+            .collect();
+        self.objects_collapsed.extend(layers);
+    }
+
+    /// Page Overview: the `pages` moved, or with `copy` copied, to the
+    /// place before the page at index `slot` (the page count: after the
+    /// last), kept in their order, in one undo step (#5721).
+    pub fn overview_move_pages(&mut self, pages: &[tracedraw_core::PageId], slot: usize, copy: bool) {
+        let order = |app: &App| -> Vec<tracedraw_core::PageId> {
+            app.doc().pages.iter().map(|p| p.id).collect()
+        };
+        let now = order(self);
+        let mut moving: Vec<tracedraw_core::PageId> =
+            now.iter().copied().filter(|id| pages.contains(id)).collect();
+        if moving.is_empty() {
+            return;
+        }
+        // The page the moving ones go in front of (None: the end).
+        let before = now.get(slot).copied();
+        let mark = self.engine.begin_group();
+        if copy {
+            let mut copies = Vec::new();
+            for id in &moving {
+                self.run(tracedraw_core::Command::DuplicatePage {
+                    page: *id,
+                    before: false,
+                    contents: true,
+                });
+                let ids = order(self);
+                if let Some(i) = ids.iter().position(|p| p == id) {
+                    if let Some(c) = ids.get(i + 1) {
+                        copies.push(*c);
+                    }
+                }
+            }
+            moving = copies;
+        }
+        let ids = order(self);
+        let mut rest: Vec<tracedraw_core::PageId> =
+            ids.iter().copied().filter(|id| !moving.contains(id)).collect();
+        let at = before
+            .filter(|b| !moving.contains(b))
+            .and_then(|b| rest.iter().position(|p| *p == b))
+            .unwrap_or(if before.is_some() && !copy {
+                // In front of a page that moves too: where the first
+                // moving page was among the others.
+                let first = ids.iter().position(|p| moving.contains(p)).unwrap_or(0);
+                ids[..first].iter().filter(|p| !moving.contains(p)).count()
+            } else {
+                rest.len()
+            });
+        let at = at.min(rest.len());
+        for (k, id) in moving.iter().enumerate() {
+            rest.insert(at + k, *id);
+        }
+        for (k, id) in rest.iter().enumerate() {
+            let cur = order(self).iter().position(|p| p == id);
+            if cur.is_some_and(|c| c != k) {
+                self.run(tracedraw_core::Command::MovePage { page: *id, to: k });
+            }
+        }
+        self.engine
+            .end_group(mark, if copy { "Copy Pages" } else { "Move Pages" });
+        self.overview_picked = moving;
+    }
+
     /// Text > Sort Lines (#4078): the lines (paragraphs) of every selected
     /// text, or of the text being edited, put in order; each line keeps
     /// its own formatting. Blank lines go to the end. All the texts in one

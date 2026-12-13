@@ -622,6 +622,7 @@ pub(crate) fn layers_section(ui: &mut Ui, pe: &mut PixelEdit) {
     ui.add_space(4.0);
     layer_buttons(ui, pe);
     mask_buttons(ui, pe);
+    crate::ui::pixel_lotc::fill_section(ui, pe);
     ui.add_space(4.0);
     crate::ui::pixel_styles::style_section(ui, pe);
 }

@@ -343,8 +343,11 @@ finish a curve.
 ## 3-point curve
 
 - Drag the chord, then click the point the curve passes through; the
-  curve is the quadratic through the three points (the click at t = 0.5),
-  written as a cubic.
+  curve is the quadratic through the three points, written as a cubic.
+  It passes the click at t = √d1 / (√d1 + √d2), d1 and d2 the click's
+  distances to the chord's start and end, so a click near one end still
+  gives a round bow; a click as far from both ends is passed at t = 0.5
+  (#6032, `pick_drag_tests::a_three_point_curve_with_its_third_point_off_centre_stays_round`).
 - Ctrl (the curve tools' constrain key) while dragging the chord keeps
   it to steps of the constrain angle from its start, so a bow drawn with
   Ctrl stands level or upright (#934,

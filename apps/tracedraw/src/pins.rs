@@ -44,6 +44,30 @@ impl Stiffness {
     }
 }
 
+/// `pins` with each pin's turn (`turns`, radians, by index; missing ones
+/// none) given as four more pins around it, `r` from it, turned with it:
+/// the part at a turned pin turns about it (#5724).
+pub fn with_turns(pins: &[Pin], turns: &[f64], r: f64) -> Vec<Pin> {
+    let mut out = pins.to_vec();
+    if !(r.is_finite() && r > 0.0) {
+        return out;
+    }
+    for (p, t) in pins.iter().zip(turns) {
+        if !t.is_finite() || t.abs() < 1e-9 {
+            continue;
+        }
+        let (s, c) = t.sin_cos();
+        for o in [Vec2::new(r, 0.0), Vec2::new(-r, 0.0), Vec2::new(0.0, r), Vec2::new(0.0, -r)] {
+            let turned = Vec2::new(o.x * c - o.y * s, o.x * s + o.y * c);
+            out.push(Pin {
+                from: p.from + o,
+                to: p.to + turned,
+            });
+        }
+    }
+    out
+}
+
 /// Where `v` goes under `pins` given way as `how` says (see
 /// [`Stiffness`]).
 pub fn bend_point_as(pins: &[Pin], v: Point, reach: f64, how: Stiffness) -> Point {
@@ -363,6 +387,22 @@ mod tests {
 
     fn near(a: Point, b: Point) -> bool {
         (a - b).hypot() < 1e-6
+    }
+
+    #[test]
+    fn a_turned_pin_turns_the_part_about_it() {
+        let pin = Pin {
+            from: Point::new(0.0, 0.0),
+            to: Point::new(0.0, 0.0),
+        };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let all = with_turns(&[pin], &[quarter], 1.0);
+        assert_eq!(all.len(), 5);
+        // A point beside the pin goes round it a quarter turn.
+        let q = bend_point(&all, Point::new(0.5, 0.0), 2.0);
+        assert!(near(q, Point::new(0.0, 0.5)), "{q:?}");
+        // No turn: the pins as they were.
+        assert_eq!(with_turns(&[pin], &[0.0], 1.0).len(), 1);
     }
 
     #[test]

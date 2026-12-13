@@ -190,6 +190,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     {
         crate::ui::palette_bars::start_new_palette(app);
     }
+    // Import Palette Library: palette files one owns kept in the list.
+    if ui
+        .ibutton("menu.window.palette_import_library")
+        .rich_tip(crate::ui::tips::keyed("menu.window.palette_import_library"))
+        .clicked()
+    {
+        app.import_palette_library();
+    }
     ui.add_space(2.0);
     size_controls(app, ui);
     ui.add_space(4.0);
@@ -418,51 +426,75 @@ fn size_controls(app: &mut App, ui: &mut Ui) {
                 crate::ui::palette_bars::set_swatch(app, b, new);
             }
         }
-        ui.horizontal(|ui| {
-            let label = match size {
-                Some(s) => match crate::settings::swatch_step_of(s) {
-                    Some(i) => format!("{} ({s} px)", tr(SWATCH_STEPS[i].1)),
-                    None => trf("palette.size_custom", &[("n", &s.to_string())]),
-                },
-                None => String::from("-"),
-            };
-            ui.label(egui::RichText::new(label).color(Tokens::text_dim()));
-            // The rows of a bar of its own (the document palette's row
-            // under the drawing has one).
-            if let Some(b) = bar.filter(|b| *b != Row::Document) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let prefs = crate::ui::palette::strip_prefs(app, b);
-                    let floating = prefs.dock == Dock::Floating;
-                    let now = if floating {
-                        crate::ui::palette::lines_of(app, b) as u8
+        let label = match size {
+            Some(s) => match crate::settings::swatch_step_of(s) {
+                Some(i) => format!("{} ({s} px)", tr(SWATCH_STEPS[i].1)),
+                None => trf("palette.size_custom", &[("n", &s.to_string())]),
+            },
+            None => String::from("-"),
+        };
+        // The rows of a bar of its own (the document palette's row under
+        // the drawing has one).
+        let rows_bar = bar.filter(|b| *b != Row::Document);
+        // In a narrow panel the rows go on a line of their own: on one
+        // line the size's name and "Rows of the selected bar" were drawn
+        // over each other (#4936).
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let width_of = |ui: &Ui, t: &str| {
+            ui.painter()
+                .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
+        let gap = ui.spacing().item_spacing.x;
+        let needed = width_of(ui, &label)
+            + width_of(ui, &tr("palette.rows_of_selected_bar"))
+            + 84.0
+            + 4.0 * gap
+            + 16.0;
+        let one_line = needed <= ui.available_width();
+        let rows_row = |app: &mut App, ui: &mut Ui, b: Row| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let prefs = crate::ui::palette::strip_prefs(app, b);
+                let floating = prefs.dock == Dock::Floating;
+                let now = if floating {
+                    crate::ui::palette::lines_of(app, b) as u8
+                } else {
+                    prefs.rows
+                };
+                let text = |n: u8| {
+                    if n == crate::settings::ROWS_FIT {
+                        tr("palette.rows_fit")
                     } else {
-                        prefs.rows
-                    };
-                    let text = |n: u8| {
-                        if n == crate::settings::ROWS_FIT {
-                            tr("palette.rows_fit")
-                        } else {
-                            tr(&format!("palette.rows_{n}"))
-                        }
-                    };
-                    crate::ui::keynav::ComboBox::from_id_salt("palette_manager_rows")
-                        .selected_text(text(now))
-                        .width(84.0)
-                        .show_ui(ui, |ui| {
-                            for n in (1..=crate::settings::MAX_ROWS)
-                                .chain(std::iter::once(crate::settings::ROWS_FIT))
-                            {
-                                if ui.selectable_label(now == n, text(n)).clicked() {
-                                    crate::ui::palette_bars::set_rows(app, b, n);
-                                }
+                        tr(&format!("palette.rows_{n}"))
+                    }
+                };
+                crate::ui::keynav::ComboBox::from_id_salt("palette_manager_rows")
+                    .selected_text(text(now))
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        for n in (1..=crate::settings::MAX_ROWS)
+                            .chain(std::iter::once(crate::settings::ROWS_FIT))
+                        {
+                            if ui.selectable_label(now == n, text(n)).clicked() {
+                                crate::ui::palette_bars::set_rows(app, b, n);
                             }
-                        })
-                        .response
-                        .rich_tip(tr("palette.rows_tip"));
-                    ui.label(tr("palette.rows_of_selected_bar"));
-                });
+                        }
+                    })
+                    .response
+                    .rich_tip(tr("palette.rows_tip"));
+                ui.add(egui::Label::new(tr("palette.rows_of_selected_bar")).truncate());
+            });
+        };
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&label).color(Tokens::text_dim())).truncate());
+            if let (Some(b), true) = (rows_bar, one_line) {
+                rows_row(app, ui, b);
             }
         });
+        if let (Some(b), false) = (rows_bar, one_line) {
+            ui.horizontal(|ui| rows_row(app, ui, b));
+        }
     });
 }
 

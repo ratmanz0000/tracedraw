@@ -32,15 +32,56 @@ const TOL: f64 = 0.005;
 /// The last tiles built, newest last.
 const CACHE: usize = 16;
 
+/// The input to the tile geometry, independent of its paint colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProceduralTileKey {
+    pattern: ProceduralPattern,
+    params: [u64; 6],
+    seed: u32,
+}
+
+impl ProceduralTileKey {
+    pub fn new(p: &Procedural) -> Self {
+        let q = p.params.clamped();
+        Self {
+            pattern: p.pattern,
+            params: [
+                q.size_mm,
+                q.line_width_mm,
+                q.share,
+                q.amplitude,
+                q.turns,
+                q.density,
+            ]
+            .map(f64::to_bits),
+            seed: p.seed,
+        }
+    }
+
+    /// The tile dimensions without constructing its paths.
+    pub fn size(self) -> Size {
+        let side = f64::from_bits(self.params[0]);
+        Size::new(side, tile_height(self.pattern, side))
+    }
+}
+
+fn tile_height(pattern: ProceduralPattern, side: f64) -> f64 {
+    match pattern {
+        ProceduralPattern::Triangles => side * 3f64.sqrt() / 2.0,
+        ProceduralPattern::Honeycomb => 3.0 * (side / 3f64.sqrt()),
+        _ => side,
+    }
+}
+
 thread_local! {
-    static TILES: std::cell::RefCell<Vec<(String, Arc<ProceduralTile>)>> =
+    static TILES: std::cell::RefCell<Vec<(ProceduralTileKey, Arc<ProceduralTile>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The tile of `p`, kept from the last time the same numbers were asked
 /// for (the colours are not part of the tile).
 pub fn procedural_tile(p: &Procedural) -> Arc<ProceduralTile> {
-    let key = format!("{:?}|{:?}|{}", p.pattern, p.params, p.seed);
+    let key = ProceduralTileKey::new(p);
     if let Some(hit) = TILES.with(|c| {
         let mut c = c.borrow_mut();
         let i = c.iter().position(|(k, _)| *k == key)?;
@@ -153,7 +194,7 @@ fn octagons(s: f64, w: f64) -> ProceduralTile {
 /// `s sqrt(3) / 2` high, with a horizontal line on each edge and the two
 /// slanted families each as two segments through the row.
 fn triangles(s: f64, w: f64) -> ProceduralTile {
-    let h = s * 3f64.sqrt() / 2.0;
+    let h = tile_height(ProceduralPattern::Triangles, s);
     let (o, m, r, t) = (0.0, s / 2.0, s, h);
     let lines = [
         segment(Point::new(o, o), Point::new(r, o)),
@@ -194,7 +235,7 @@ fn bricks(s: f64, w: f64) -> ProceduralTile {
 /// a hexagon along; the tile holds two rows.
 fn honeycomb(s: f64, w: f64) -> ProceduralTile {
     let r = s / 3f64.sqrt();
-    let height = 3.0 * r;
+    let height = tile_height(ProceduralPattern::Honeycomb, s);
     let hexagon = |c: Point| {
         let pts: Vec<Point> = (0..6)
             .map(|i| {
@@ -347,6 +388,20 @@ mod tests {
 
     fn fill(pattern: ProceduralPattern) -> Procedural {
         Procedural::new(pattern, Color::BLACK)
+    }
+
+    #[test]
+    fn procedural_key_sizes_match_built_tiles() {
+        for pattern in ProceduralPattern::ALL {
+            let mut p = fill(pattern);
+            p.params.size_mm = 13.7;
+            let key = ProceduralTileKey::new(&p);
+            let tile = procedural_tile(&p);
+            assert_eq!(key.size(), tile.size, "{pattern:?}");
+            p.background = None;
+            assert_eq!(key, ProceduralTileKey::new(&p));
+            assert!(Arc::ptr_eq(&tile, &procedural_tile(&p)));
+        }
     }
 
     /// Every pattern yields paths inside a tile of the size its numbers

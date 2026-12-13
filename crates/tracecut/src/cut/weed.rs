@@ -252,6 +252,80 @@ pub fn weeding(objects: &[Vec<BezPath>], spec: &WeedSpec) -> Vec<BezPath> {
     out
 }
 
+/// A weeding line put in by a click at `at` (#5722): straight across,
+/// up and down with `vertical`, through the click, from the nearest
+/// object (grown by the gap, the end pulled back by the shorten length)
+/// or the weeding frame on one side to the same on the other. `None`
+/// when the click is inside an object, outside the frame or the line
+/// would be too short.
+pub fn click_line(
+    objects: &[Vec<BezPath>],
+    spec: &WeedSpec,
+    at: Point,
+    vertical: bool,
+) -> Option<BezPath> {
+    let gap = fin(spec.gap, 0.0).max(0.0);
+    let margin = fin(spec.margin, 0.0).max(0.0);
+    let shorten = fin(spec.shorten, 0.0).max(0.0);
+    if !finite(at) {
+        return None;
+    }
+    let all = objects.iter().filter_map(|o| bounds(o)).reduce(|a, b| a.union(b))?;
+    let frame = all.inflate(margin, margin);
+    if !(at.x >= frame.x0 && at.x <= frame.x1 && at.y >= frame.y0 && at.y <= frame.y1) {
+        return None;
+    }
+    let obstacles: Vec<Obstacle> = objects.iter().filter_map(|o| obstacle(o, gap)).collect();
+    if obstacles.iter().any(|o| o.contains(at)) {
+        return None;
+    }
+    let (from, to) = if vertical {
+        (Point::new(at.x, frame.y0), Point::new(at.x, frame.y1))
+    } else {
+        (Point::new(frame.x0, at.y), Point::new(frame.x1, at.y))
+    };
+    let len = (to - from).hypot();
+    if len < 1e-9 {
+        return None;
+    }
+    let mut ts = vec![0.0, 1.0];
+    for o in &obstacles {
+        o.crossings(from, to, &mut ts);
+    }
+    ts.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+    let t_at = (at - from).hypot() / len;
+    let free = |a: f64, b: f64| {
+        let m = from.lerp(to, (a + b) / 2.0);
+        !obstacles.iter().any(|o| o.contains(m))
+    };
+    // The run of free spans around the click.
+    let k = ts.windows(2).position(|w| t_at >= w[0] && t_at <= w[1])?;
+    let mut lo = k;
+    while lo > 0 && free(ts[lo - 1], ts[lo]) {
+        lo -= 1;
+    }
+    let mut hi = k + 1;
+    while hi + 1 < ts.len() && free(ts[hi], ts[hi + 1]) {
+        hi += 1;
+    }
+    let (t0, t1) = (ts[lo], ts[hi]);
+    let mut a = t0 * len;
+    let mut b = t1 * len;
+    if t0 > 1e-9 {
+        a += shorten;
+    }
+    if t1 < 1.0 - 1e-9 {
+        b -= shorten;
+    }
+    if b - a < MIN_LINE {
+        return None;
+    }
+    let dir = (to - from) / len;
+    Some(line_path(from + dir * a, from + dir * b))
+}
+
 /// Runs of overlapping `(lo, hi)` spans, each merged into one, in order.
 fn merge_spans(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -476,6 +550,23 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_click_between_two_objects_puts_a_line_between_them() {
+        let spec = WeedSpec::default();
+        let objs = [square(0.0, 0.0, 10.0), square(30.0, 0.0, 10.0)];
+        // Up and down between the squares: frame to frame (margin 5).
+        let v = click_line(&objs, &spec, Point::new(20.0, 5.0), true).expect("vertical");
+        let b = v.bounding_box();
+        assert!((b.x0 - 20.0).abs() < 1e-9 && (b.y0 + 5.0).abs() < 1e-6 && (b.y1 - 15.0).abs() < 1e-6, "{b:?}");
+        // Across: from one grown square to the other, both ends pulled back.
+        let h = click_line(&objs, &spec, Point::new(20.0, 5.0), false).expect("across");
+        let b = h.bounding_box();
+        assert!((b.x0 - 13.0).abs() < 0.05 && (b.x1 - 27.0).abs() < 0.05, "{b:?}");
+        // Inside an object or outside the frame: nothing.
+        assert!(click_line(&objs, &spec, Point::new(5.0, 5.0), true).is_none());
+        assert!(click_line(&objs, &spec, Point::new(100.0, 5.0), true).is_none());
     }
 
     #[test]

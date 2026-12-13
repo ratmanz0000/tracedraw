@@ -27,7 +27,9 @@ the right.
 - The active layer is where new objects go (drawn, pasted, duplicated,
   imported). Click a layer to make it active (the selection is cleared).
   Click an object to select it and make its layer active; Shift+click
-  selects every object row from the row clicked before to this one,
+  selects every object row from the previous anchor to this one.
+  Each drawing and page remembers its own anchor. With no anchor in
+  the current list, the range contains just the clicked object.
   Ctrl+Shift+click adds that range, and Ctrl+click (Cmd on a Mac) adds
   one object or takes it out, as in a file list; locked objects stay out
   (#2483,
@@ -41,7 +43,10 @@ the right.
   while the active layer keeps `#D4E6F7`, the 3 px accent bar and the
   bold name. The eye, the printer, the padlock, Delete, Select the
   Layer's Objects, Cut, Copy and Move to Master Page or Move to Page
-  then act on all selected layers together in one undo step
+  then act on all selected layers together in one undo step.
+  Select the Layer's Objects skips hidden and locked layers and objects.
+  For a page range, eligibility is checked after switching to the target
+  page. An empty result leaves unrelated guides and the clipboard alone
   (`ui::objects_docker::tests::selected_layers_batch_visibility_lock_print_select_and_delete`).
 - Drag a layer by its name to reorder it within its page or shared-layer
   section. The insertion line marks whether it will go above or below the

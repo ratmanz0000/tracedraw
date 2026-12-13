@@ -25,7 +25,20 @@ pub struct VariableOutlineState {
     pub node: Option<usize>,
     /// Other nodes picked with it (Ctrl+click, Shift+click).
     pub more: Vec<usize>,
+    /// The least reach on the left and on the right side (mm, the bar's
+    /// Min fields, #4858): a drag toward the outline stops there, and new
+    /// nodes and typed values start at it at least. 0 lets a side close.
+    pub min_left: f64,
+    pub min_right: f64,
     drag: Option<NodeDrag>,
+}
+
+impl VariableOutlineState {
+    /// `left` and `right` kept at the least reach of their side.
+    pub fn at_least(&self, left: f64, right: f64) -> (f64, f64) {
+        let lo = |v: f64, min: f64| if min.is_finite() { v.max(min.max(0.0)) } else { v.max(0.0) };
+        (lo(left, self.min_left), lo(right, self.min_right))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +398,7 @@ impl App {
                     if d <= (l.max(r) * scale) + grab || end.is_some() {
                         let mut nodes = stroke.widths.clone();
                         let new = nodes.len();
+                        let (l, r) = self.vo.at_least(l, r);
                         nodes.push(WidthNode {
                             at: t,
                             left: l,
@@ -520,6 +534,7 @@ impl App {
                     m.left = reach;
                     m.right = reach;
                 }
+                (m.left, m.right) = self.vo.at_least(m.left, m.right);
             }
         }
         self.set_width_nodes(drag.shape, nodes, drag.recorded);
@@ -561,8 +576,7 @@ impl App {
         let mut changed = false;
         for i in self.picked_width_nodes() {
             if let Some(n) = nodes.get_mut(i) {
-                n.left = left.max(0.0);
-                n.right = right.max(0.0);
+                (n.left, n.right) = self.vo.at_least(left, right);
                 changed = true;
             }
         }
@@ -1065,6 +1079,27 @@ mod tests {
         let w = widths(&app, id);
         assert!(w[0].at < w[1].at && w[1].at > 0.69, "{w:?}");
     }
+
+    /// #4858: a least reach for each side: a drag toward the outline
+    /// stops there and typed widths are raised to it.
+    #[test]
+    fn the_least_reach_bounds_drags_and_typed_widths() {
+        let (mut app, id) = line_app();
+        app.vo.min_left = 2.0;
+        app.vo.min_right = 1.0;
+        app.variable_outline_press(Point::new(60.0, 50.5), false);
+        app.variable_outline_drag(Point::new(60.0, 50.6));
+        app.variable_outline_drag(Point::new(60.0, 50.2));
+        app.vo.drag = None;
+        let w = widths(&app, id);
+        assert!(w[0].left >= 2.0 - 1e-9 && w[0].right >= 1.0 - 1e-9, "{w:?}");
+        app.set_variable_outline_node(0.5, 0.2);
+        let w = widths(&app, id);
+        assert!((w[0].left - 2.0).abs() < 1e-9 && (w[0].right - 1.0).abs() < 1e-9, "{w:?}");
+        app.set_variable_outline_node(6.0, 3.0);
+        let w = widths(&app, id);
+        assert!((w[0].left - 6.0).abs() < 1e-9 && (w[0].right - 3.0).abs() < 1e-9, "{w:?}");
+    }
 }
 
 /// The Variable Outline tool's property bar: the picked node's width on
@@ -1096,6 +1131,38 @@ pub fn variable_outline_bar(app: &mut App, ui: &mut egui::Ui) {
     let new_r = field(ui, "vo.right", r);
     if new_l.is_some() || new_r.is_some() {
         app.set_variable_outline_node(new_l.unwrap_or(l), new_r.unwrap_or(r));
+    }
+    // The least reach of each side (#4858): the lower end of the range a
+    // drag or a typed value may take, whatever is picked.
+    let min_field = |ui: &mut egui::Ui, key: &str, mm: f64| -> Option<f64> {
+        ui.label(tr(key)).rich_tip(tr("vo.min_tip"));
+        let mut v = app.units.world_from_mm(mm);
+        let r = ui.add(
+            NumField::new(&mut v)
+                .range(0.0..=app.units.world_from_mm(500.0))
+                .length_decimals(app.settings.precision.min(10) as usize)
+                .unit_mm(app.units.world_to_mm(1.0))
+                .suffix(format!(" {}", app.units.short()))
+                .width(76.0),
+        );
+        let r = r.rich_tip(tr("vo.min_tip"));
+        r.changed().then(|| app.units.world_to_mm(v))
+    };
+    let (ml, mr) = (app.vo.min_left, app.vo.min_right);
+    let new_ml = min_field(ui, "vo.min_left", ml);
+    let new_mr = min_field(ui, "vo.min_right", mr);
+    if let Some(v) = new_ml {
+        app.vo.min_left = v.max(0.0);
+    }
+    if let Some(v) = new_mr {
+        app.vo.min_right = v.max(0.0);
+    }
+    // Picked nodes thinner than a new least reach take it at once.
+    if (new_ml.is_some() || new_mr.is_some()) && node.is_some() {
+        let (nl, nr) = app.vo.at_least(l, r);
+        if (nl - l).abs() > 1e-9 || (nr - r).abs() > 1e-9 {
+            app.set_variable_outline_node(nl, nr);
+        }
     }
     crate::ui::propbar::sep(ui);
     if ui

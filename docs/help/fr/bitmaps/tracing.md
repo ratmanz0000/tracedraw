@@ -119,6 +119,8 @@ sur l'échantillon d'une couleur pour tracer ses courbes dans une autre
 couleur. Changer un paramètre qui vectorise à nouveau l'image oublie ces
 modifications, qui appartenaient au résultat précédent.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Réinitialiser, annuler et rétablir {#steps}
 
 Sous le panneau des paramètres, [[dialog.reset]] remet les paramètres du

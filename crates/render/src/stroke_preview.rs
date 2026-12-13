@@ -99,7 +99,7 @@ pub(super) fn prepare(
                     && matches!(path.elements().first(), Some(PathEl::MoveTo(_)))
                     && path.elements()[1..]
                         .iter()
-                        .all(|el| matches!(el, PathEl::LineTo(_))) =>
+                        .all(|el| matches!(el, PathEl::LineTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..))) =>
                 {
                     nodes = nodes.checked_add(path.elements().len())?;
                     if nodes > MAX_INPUT_NODES {
@@ -127,18 +127,13 @@ pub(super) fn prepare(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let points: Option<Vec<_>> = p
-            .elements()
-            .iter()
-            .map(|e| match *e {
-                PathEl::MoveTo(p) | PathEl::LineTo(p) if p.is_finite() => Some(p),
-                _ => None,
-            })
-            .collect();
-        let Some(points) = points else {
+        let curved = p.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)));
+        let error = if curved { tolerance * 0.5 } else { tolerance };
+        let Some(points) = preview_points(p, error, cancel, &mut work) else {
+            if cancel.load(Ordering::Relaxed) || work == 0 { return None; }
             continue;
         };
-        let simplified = simplify(&points, tolerance, cancel, &mut work)?;
+        let simplified = simplify(&points, error, cancel, &mut work)?;
         if simplified.elements().len() * 4 > p.elements().len() {
             continue;
         }
@@ -150,6 +145,47 @@ pub(super) fn prepare(
     }
     // Do not start a second render for a handful of simplified objects.
     (out.len() >= MIN_OBJECTS && !cancel.load(Ordering::Relaxed)).then_some(PreviewStrokes(out))
+}
+
+// Subdivide only until both controls lie within the tolerance of the finite
+// chord. The convex hull then bounds the whole curve. Reserve the other half
+// of the screen error for polyline simplification.
+fn preview_points(path: &BezPath, error: f64, cancel: &AtomicBool, work: &mut usize) -> Option<Vec<Point>> {
+    use tracedraw_core::geometry::{ParamCurve, PathSeg};
+    let PathEl::MoveTo(first) = *path.elements().first()? else { return None };
+    if !first.is_finite() { return None; }
+    let mut points = vec![first];
+    let mut stack = Vec::new();
+    for seg in path.segments() {
+        stack.push((seg, 0));
+        while let Some((s, depth)) = stack.pop() {
+            if *work == 0 || cancel.load(Ordering::Relaxed) { return None; }
+            *work -= 1;
+            let a = s.start();
+            let b = s.end();
+            if !a.is_finite() || !b.is_finite() { return None; }
+            let close = |q: Point| {
+                let d = b - a;
+                let t = if d.dot(d) == 0. { 0. } else { ((q-a).dot(d) / d.dot(d)).clamp(0., 1.) };
+                (q - (a + d*t)).hypot() <= error
+            };
+            let flat = match s {
+                PathSeg::Line(_) => true,
+                PathSeg::Quad(q) => close(q.p1),
+                PathSeg::Cubic(c) => close(c.p1) && close(c.p2),
+            };
+            if flat {
+                if points.len() >= MAX_INPUT_NODES { return None; }
+                points.push(b);
+            } else {
+                if depth >= 24 { return None; }
+                let (l, r) = s.subdivide();
+                stack.push((r, depth + 1));
+                stack.push((l, depth + 1));
+            }
+        }
+    }
+    Some(points)
 }
 
 fn simplify(

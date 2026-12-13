@@ -198,6 +198,9 @@ pub(crate) fn restore(
         if !start.effects.is_empty() {
             continue;
         }
+        // The steps' group may carry a matrix (#5505: in a turned group
+        // it undoes the outer group's); the start object keeps its place.
+        start.transform = slot.transform * start.transform;
         start.id = group;
         *slot = start;
         restored.push((group, k.blend.clone(), end));

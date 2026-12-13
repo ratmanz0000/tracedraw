@@ -19,7 +19,7 @@ use tracing::warn;
 
 use x11rb::connection::RequestConnection;
 use x11rb::errors::{ConnectError, ConnectionError, IdsExhausted, ReplyError};
-use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xinput;
 use x11rb::protocol::xkb;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::x11_utils::X11Error as LogicalError;
@@ -230,14 +230,6 @@ impl<T: 'static> EventLoop<T> {
             .extension_information(xkb::X11_EXTENSION_NAME)
             .expect("Failed to query XKB extension")
             .expect("X server missing XKB extension");
-
-        // Check for XInput2 support.
-        xconn
-            .xcb_connection()
-            .xinput_xi_query_version(2, 3)
-            .expect("Failed to send XInput2 query version request")
-            .reply()
-            .expect("Error while checking for XInput2 query version reply");
 
         xconn.update_cached_wm_info(root);
 
@@ -978,6 +970,7 @@ pub struct Device {
     // TraceDraw: the valuator labelled "Abs Pressure" of a graphics
     // tablet's pen, with its range (vendor/README.md).
     pressure_axis: Option<PressureAxis>,
+    pinch_scale: crate::pinch_scale::PinchScale,
     // For master devices, this is the paired device (pointer <-> keyboard).
     // For slave devices, this is the master.
     attachment: c_int,
@@ -1046,6 +1039,7 @@ impl Device {
             _name: name.into_owned(),
             scroll_axes,
             pressure_axis,
+            pinch_scale: Default::default(),
             attachment: info.attachment,
         };
         device.reset_scroll_position(info);

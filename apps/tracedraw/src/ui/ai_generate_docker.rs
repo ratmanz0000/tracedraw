@@ -1021,6 +1021,7 @@ mod tests {
     fn the_docker_draws_in_every_mode_and_state() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.ai_enabled = true;
         // Not set up: the banner, controls greyed; also with a service
         // that makes drawings only, and its information page.
         frame(&ctx, &mut app);

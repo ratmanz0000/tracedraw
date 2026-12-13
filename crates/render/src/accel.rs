@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 pub trait BlurAccelerator: Send + Sync {
     /// Box blur premultiplied RGBA `data` (`w` x `h` pixels, 4 bytes each)
     /// in place: `passes` times a horizontal then a vertical pass of
-    /// `radius`, each pixel the average (rounded down) of the
+    /// `radius`, each pixel the average (rounded to the nearest level) of the
     /// `2 * radius + 1` pixels about it with the edge pixels repeated, as
     /// [`crate::box_blur_passes`] does. False when it was not done; `data`
     /// is then unchanged.
@@ -61,21 +61,42 @@ pub(crate) fn on_screen(on_screen: bool) -> OnScreen {
     OnScreen(ON_SCREEN.with(|c| c.replace(on_screen)))
 }
 
+/// Whether the shadows drawn on this thread now go to the screen (not
+/// to an export, a print or Convert to Bitmap).
+pub(crate) fn drawing_on_screen() -> bool {
+    ON_SCREEN.with(|c| c.get())
+}
+
 /// Box blur `pm` with `passes` passes of `radius`: on the graphics card
 /// when one is handed over, the layer is shown on screen and large
 /// enough, else on the CPU.
 pub(crate) fn box_blur(pm: &mut tiny_skia::Pixmap, radius: i32, passes: usize) {
+    if !try_box_blur(pm, radius, passes, None) {
+        crate::box_blur_passes(pm, radius, passes);
+    }
+}
+
+/// Try the accelerator, loading `source` only if the accelerator needs it.
+/// On fallback, callers with a separate source can run the CPU kernel
+/// directly from it.
+pub(crate) fn try_box_blur(
+    pm: &mut tiny_skia::Pixmap,
+    radius: i32,
+    passes: usize,
+    source: Option<&tiny_skia::Pixmap>,
+) -> bool {
     let (w, h) = (pm.width(), pm.height());
     let r = radius.max(1) as u32;
     if ON_SCREEN.with(|c| c.get()) && (w as u64) * (h as u64) >= MIN_PIXELS {
         let a = ACCELERATOR.read().ok().and_then(|g| g.clone());
         if let Some(a) = a {
-            if a.box_blur(pm.data_mut(), w, h, r, passes as u32) {
-                return;
+            if let Some(source) = source {
+                pm.data_mut().copy_from_slice(source.data());
             }
+            return a.box_blur(pm.data_mut(), w, h, r, passes as u32);
         }
     }
-    crate::box_blur_passes(pm, radius, passes);
+    false
 }
 
 #[cfg(test)]

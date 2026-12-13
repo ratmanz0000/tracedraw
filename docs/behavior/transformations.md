@@ -57,6 +57,17 @@ positive), scales in percent.
 - With nothing selected the fields, the boxes, Copies and Apply are pale;
   the page buttons stay usable.
 
+## Object Size
+
+Object > Transformations > Object Size... (#3799, #3890) is a small box
+with the selection's width and height and the proportion lock; the Width
+box takes the keyboard at once, so a shortcut given in Customization, the
+numbers and Enter resize without the mouse. "Show on the selection" (off
+by default, kept in `Settings::object_size_live`) puts the size on the
+selection as it is typed, as a preview: OK keeps it as one undo step,
+Cancel, Esc or the close button put the size back
+(`ui::dialogs::tests::object_size_box_shows_the_size_on_the_selection_when_ticked`).
+
 ## Rotate by Two Lines (#2870)
 
 Object > Transformations > Rotate by Two Lines (with something

@@ -27,6 +27,9 @@ impl App {
     /// Curve `id`, just drawn as a curve of its own: the lines alongside
     /// it when Parallel Lines is on, all selected.
     pub(crate) fn add_parallel_lines(&mut self, id: ShapeId) {
+        // A width shape for new lines (#5521) first: the parallel lines
+        // take the line's outline.
+        self.apply_line_profile(id);
         if !self.draws_parallel_lines() || self.symmetry_edit.is_some() {
             return;
         }

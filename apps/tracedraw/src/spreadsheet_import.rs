@@ -29,6 +29,54 @@ pub fn is_spreadsheet(ext: &str) -> bool {
     EXTENSIONS.contains(&ext)
 }
 
+/// Open embedded XLSX presentations as first-sheet tables when requested.
+/// Keep the attachment and the original shape's placement and identity.
+pub(crate) fn workbook_tables(doc: &mut Document) -> usize {
+    let workbooks: Vec<_> = doc
+        .metadata
+        .embedded_files
+        .iter()
+        .filter(|file| {
+            file.name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xlsx"))
+        })
+        .map(|file| (file.shape, file.data.clone()))
+        .collect();
+    let mut converted = 0;
+    for (id, bytes) in workbooks {
+        let Some(shape) = doc.find_shape_mut(id) else {
+            continue;
+        };
+        if matches!(shape.kind, ShapeKind::Table(_)) {
+            continue;
+        }
+        let b = shape.local_bounds();
+        if !b.is_finite() || b.width() <= 0.0 || b.height() <= 0.0 {
+            continue;
+        }
+        let Ok(rows) = tracedraw_io::xlsx::read_rows(&bytes) else {
+            continue;
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        let top_left = Point::new(b.x0, b.y1);
+        let natural = table_of(&rows, top_left, SIZE_PT).rect;
+        let scale = (b.width() / natural.width()).min(b.height() / natural.height());
+        let size = if scale.is_finite() && scale > 0.0 {
+            (SIZE_PT * scale).clamp(2.0, 72.0)
+        } else {
+            SIZE_PT
+        };
+        let mut table = table_of(&rows, top_left, size);
+        table.source_xlsx = Some(bytes);
+        shape.kind = ShapeKind::Table(table);
+        converted += 1;
+    }
+    converted
+}
+
 /// The rows of the file at `path`: the first sheet of a workbook, or the
 /// lines of a CSV (comma, semicolon or tab) or TSV file, each a row of
 /// cell texts, trailing empty rows left out; with the workbook's bytes
@@ -244,12 +292,103 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn embedded_workbooks_keep_their_attachment_and_placement_when_opened_as_tables() {
+        use tracedraw_core::geometry::Affine;
+        use tracedraw_core::{EmbeddedFile, ShapeId};
+
+        let rows = vec![
+            vec!["Item".into(), "Qty".into()],
+            vec!["Я 7".into(), "10".into()],
+        ];
+        let source: tracedraw_core::SharedBytes = tracedraw_io::xlsx::write_rows(&rows, &[])
+            .expect("workbook")
+            .into();
+        let mut doc = Document::new("sample", Size::new(100.0, 100.0));
+        let good = ShapeId(101);
+        let bad = ShapeId(102);
+        let bounds = Rect::new(0.0, 0.0, 60.0, 30.0);
+        let transform = Affine::translate((17.0, 23.0));
+        for id in [good, bad] {
+            let mut shape = Shape::new(id, ShapeKind::Rect {
+                rect: bounds, radius: 0.0, corners: None,
+            });
+            shape.transform = transform;
+            doc.pages[0].layers[0].shapes.push(shape);
+        }
+        doc.metadata.embedded_files.extend([
+            EmbeddedFile { shape: good, name: "sheet.XLSX".into(), data: source.clone() },
+            EmbeddedFile { shape: bad, name: "invalid.xlsx".into(), data: vec![0, 1].into() },
+        ]);
+
+        assert_eq!(workbook_tables(&mut doc), 1);
+        let shape = doc.find_shape(good).expect("the original shape ID");
+        let ShapeKind::Table(table) = &shape.kind else { panic!("expected a table") };
+        assert_eq!(shape.transform, transform);
+        assert_eq!(table.rect.x0, bounds.x0);
+        assert_eq!(table.rect.y1, bounds.y1);
+        assert_eq!(table.text_rows(), rows);
+        assert_eq!(table.source_xlsx.as_deref(), Some(source.as_ref()));
+        assert_eq!(doc.metadata.embedded_file(good).expect("kept attachment").data, source);
+        assert!(matches!(doc.find_shape(bad).expect("kept preview").kind, ShapeKind::Rect { .. }));
+        assert_eq!(workbook_tables(&mut doc), 0);
+    }
+
     fn sheet(n: usize, cols: usize) -> Vec<Vec<String>> {
         let mut rows = vec![(0..cols).map(|c| format!("Field {c}")).collect::<Vec<_>>()];
         for r in 0..n {
             rows.push((0..cols).map(|c| format!("{}", r * 10 + c)).collect());
         }
         rows
+    }
+
+    /// #5375: with the option on, an embedded spreadsheet's picture opens
+    /// as an editable table of its workbook, in the picture's box, the
+    /// workbook kept; a workbook that cannot be read leaves the picture.
+    #[test]
+    fn embedded_spreadsheet_pictures_become_tables_when_asked() {
+        let rows = vec![
+            vec!["Name".to_string(), "Qty".to_string()],
+            vec!["\u{42f} 7".to_string(), "10".to_string()],
+        ];
+        let book = tracedraw_io::xlsx::write_rows(&rows, &[]).expect("workbook");
+        let mut doc = Document::new("t", Size::new(210.0, 297.0));
+        let mut ids = doc.ids().clone();
+        let mut picture = |id| {
+            let r = Shape::new(
+                ids.shape(),
+                ShapeKind::Rect {
+                    rect: Rect::new(20.0, 100.0, 80.0, 120.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            Shape::new(id, ShapeKind::Group { children: vec![r] })
+        };
+        let (a, b) = (tracedraw_core::ShapeId(9001), tracedraw_core::ShapeId(9002));
+        let pa = picture(a);
+        let pb = picture(b);
+        doc.pages[0].layers[0].shapes.extend([pa, pb]);
+        doc.metadata.embedded_files.extend([
+            tracedraw_core::EmbeddedFile { shape: a, name: "book.xlsx".into(), data: book.clone().into() },
+            tracedraw_core::EmbeddedFile { shape: b, name: "invalid.xlsx".into(), data: b"not a workbook".to_vec().into() },
+        ]);
+        let made = workbook_tables(&mut doc);
+        assert_eq!(made, 1);
+        let s = doc.find_shape(a).expect("kept");
+        let ShapeKind::Table(t) = &s.kind else {
+            panic!("not a table: {:?}", s.kind);
+        };
+        assert_eq!(t.source_xlsx.as_deref(), Some(&book[..]));
+        let text: Vec<String> = t
+            .cells
+            .iter()
+            .map(|c| c.text.iter().map(|sp| sp.text.as_str()).collect())
+            .collect();
+        assert!(text.contains(&"\u{42f} 7".to_string()));
+        assert!((t.rect.x0 - 20.0).abs() < 1e-6 && (t.rect.y1 - 120.0).abs() < 1e-6);
+        assert!(t.rect.width() <= 60.0 + 1e-6 || t.rect.height() <= 20.0 + 1e-6);
+        assert!(matches!(doc.find_shape(b).expect("kept").kind, ShapeKind::Group { .. }));
     }
 
     fn tables(doc: &Document) -> Vec<Table> {

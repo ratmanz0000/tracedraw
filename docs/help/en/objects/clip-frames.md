@@ -76,6 +76,19 @@ objects of the layer instead of on top, or at the back of the layer when
 nothing there is selected. What you have just drawn is selected, so the next
 shape goes behind it in turn. Click it again to draw on top.
 
+**Object > Clip Frame > Photo Collage** fills a
+shape with pictures, like the pieces of a puzzle. Select the pictures (or
+any objects) and the shape to fill, a heart, a letter, a circle or a
+rectangle: the largest selected object is the shape. Its inside is split
+into a grid of cells, as many as the pictures need, each cut to the shape;
+every cell is a clip frame that its picture fills with its proportions
+kept. Set the gap between the cells, rounded corners, a border of any width
+and colour, and a shadow; with **Repeat pictures** on, the pictures are used
+again until every cell is full. The window counts the cells. The cells are
+grouped, the pictures leave the page and the shape stays behind the
+collage; it is one undo step. To swap a picture, edit the cell's contents as
+any clip frame.
+
 ## Opacity masks {#opacity-mask}
 
 [[menu.object > menu.object.clip_frame > menu.object.clip_frame_opacity_mask]]

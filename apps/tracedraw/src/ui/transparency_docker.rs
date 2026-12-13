@@ -127,7 +127,7 @@ impl TransparencyType {
                         front: Color::WHITE,
                         back: Color::BLACK,
                         size_mm: 10.0,
-                        placement: Default::default(),
+                        placement: tracedraw_core::style::PatternPlacement::with_object(),
                     })
                 })
                 .collect(),
@@ -337,7 +337,7 @@ fn bitmap_presets() -> Vec<Fill> {
                 width_px: N,
                 height_px: N,
                 size_mm: 10.0,
-                placement: Default::default(),
+                placement: tracedraw_core::style::PatternPlacement::with_object(),
             }))
         })
         .collect()
@@ -475,6 +475,9 @@ fn fountain_icon(k: FountainKind) -> (&'static str, fn(f32, f32) -> f32) {
         }),
         FountainKind::Square => ("f_square", |u, v| {
             ((u - 0.5).abs().max((v - 0.5).abs()) * 2.0).clamp(0.0, 1.0)
+        }),
+        FountainKind::Diamond => ("f_diamond", |u, v| {
+            (((u - 0.5).abs() + (v - 0.5).abs()) * 2.0).clamp(0.0, 1.0)
         }),
         FountainKind::Shaped => ("f_shaped", |u, v| {
             // A blob, clear at its edge and opaque deep inside.
@@ -660,7 +663,7 @@ pub fn section(app: &mut App, ui: &mut Ui) {
     }
 
     if let Some(f) = field {
-        app.transparency_default = set.clone();
+        app.remember_transparency(&set, has_selection);
         if has_selection {
             app.patch_transparency(&set, &[f]);
         }

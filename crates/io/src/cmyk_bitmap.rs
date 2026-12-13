@@ -474,9 +474,10 @@ fn tiff_of(
     if width == 0 || height == 0 || ink.len() != w.checked_mul(h)?.checked_mul(samples)? {
         return None;
     }
-    // Strips of about 64 KB, a whole number of rows each.
+    // Target one MiB per strip without generating one directory entry
+    // for every scanline of a wide print image.
     let row = w * samples;
-    let rows_per_strip = (65_536 / row).clamp(1, h);
+    let rows_per_strip = ((1 << 20) / row).max(h.div_ceil(65_536)).clamp(1, h);
     let strips: Vec<&[u8]> = ink.chunks(rows_per_strip * row).collect();
     let (num, den) = dpi_rational(dpi).unwrap_or((72_000, 1000));
     let fields = |offsets: &[u32]| {
@@ -518,13 +519,15 @@ fn tiff_of(
     let mut at = u32::try_from(8 + ifd_len).ok()?;
     let mut offsets = Vec::with_capacity(strips.len());
     for s in &strips {
+        at = at.checked_add(at & 1)?;
         offsets.push(at);
-        at = at.checked_add(s.len() as u32)?;
+        at = at.checked_add(u32::try_from(s.len()).ok()?)?;
     }
     let mut out = b"II*\0".to_vec();
     out.extend_from_slice(&8u32.to_le_bytes());
     out.extend_from_slice(&ifd(&mut fields(&offsets), 8));
     for s in strips {
+        if out.len() & 1 != 0 { out.push(0); }
         out.extend_from_slice(s);
     }
     Some(out)

@@ -112,15 +112,34 @@ fn link_stem(s: &Shape) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
+/// `name` without a picture file's extension (".jpg", ".tif"...): a
+/// picture placed from a file is named after the file, and the caption
+/// shows the name alone (#2180).
+fn without_picture_extension(name: &str) -> &str {
+    const EXTS: [&str; 14] = [
+        "jpg", "jpeg", "jpe", "png", "tif", "tiff", "bmp", "gif", "webp", "psd", "heic", "avif",
+        "jfif", "tga",
+    ];
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.trim().is_empty() && EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) =>
+        {
+            stem.trim_end()
+        }
+        _ => name,
+    }
+}
+
 /// The name of the picture `s` stands for: its own, else its linked
-/// file's; a frame's picture's when the frame has none.
+/// file's; a frame's picture's when the frame has none. A file
+/// extension at the end of the name is left out.
 pub fn picture_name(s: &Shape) -> Option<String> {
     let own = s
         .name
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .map(str::to_string);
+        .map(|n| without_picture_extension(n).to_string());
     own.or_else(|| link_stem(s)).or_else(|| match &s.kind {
         ShapeKind::ClipFrame { contents, .. } => contents.iter().find_map(picture_name),
         _ => None,
@@ -509,6 +528,25 @@ mod tests {
         assert!((left.x1 - -2.0).abs() < 1e-9 && (left.center().y - 15.0).abs() < 1e-9);
         let right = at(Side::Right);
         assert!((right.x0 - 42.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_file_extension_is_left_out_of_the_name() {
+        assert_eq!(without_picture_extension("Shirt front.JPG"), "Shirt front");
+        assert_eq!(without_picture_extension("logo.v2.tiff"), "logo.v2");
+        assert_eq!(without_picture_extension("Pasta"), "Pasta");
+        assert_eq!(without_picture_extension("No. 5"), "No. 5");
+        assert_eq!(without_picture_extension(".png"), ".png");
+        tracedraw_text::install();
+        let mut app = App::headless();
+        picture(&mut app, 10.0, Some("Pasta.jpeg"));
+        app.select(Vec::new());
+        app.caption_pictures(&Captions {
+            group: false,
+            ..Default::default()
+        });
+        let caps = captions(&app);
+        assert_eq!(caps.iter().map(text_of).collect::<Vec<_>>(), ["Pasta"]);
     }
 
     #[test]

@@ -116,7 +116,7 @@ pub enum Lead {
 }
 
 /// Settings of [`program`]; lengths in millimetres, rates in mm a minute.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CncSpec {
     pub tool_diameter: f64,
@@ -147,6 +147,14 @@ pub struct CncSpec {
     pub lead: Lead,
     /// Length of a line lead, radius of an arc lead.
     pub lead_length: f64,
+    /// The machine's own commands to run before the job, after the units
+    /// and positioning are set and before the spindle starts: a dust
+    /// extractor, a vacuum table, a tool change. One command a line.
+    pub header: String,
+    /// The machine's own commands to run after the job, once the spindle
+    /// has stopped and the tool is back at X0 Y0, before the program ends:
+    /// parking the spindle, switching relays off.
+    pub footer: String,
 }
 
 impl Default for CncSpec {
@@ -171,6 +179,8 @@ impl Default for CncSpec {
             ramp_length: 10.0,
             lead: Lead::Off,
             lead_length: 5.0,
+            header: String::new(),
+            footer: String::new(),
         }
     }
 }
@@ -209,7 +219,7 @@ impl CncSpec {
             tab_height: c(self.tab_height, d.tab_height, TAB_RANGE),
             ramp_length: c(self.ramp_length, d.ramp_length, RAMP_RANGE),
             lead_length: c(self.lead_length, d.lead_length, LEAD_RANGE),
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -801,6 +811,17 @@ fn lead_moves(pts: &[Point], side: Side, spec: &CncSpec) -> Option<(Vec<Point>, 
 
 /// The program that cuts `objects` (page-space outlines per object) as
 /// `spec` says; `origin` is where X0 Y0 goes with [`Zero::Origin`].
+/// The user's own lines, as typed, without the blank ones and with the
+/// ends of lines trimmed. A `%` alone is left out: the program has no tape
+/// marks, and one in the middle would end it on some controllers.
+fn custom(w: &mut Writer, text: &str) {
+    for l in text.lines().map(str::trim_end) {
+        if !l.trim().is_empty() && l.trim() != "%" {
+            w.line(l);
+        }
+    }
+}
+
 pub fn program(objects: &[Vec<BezPath>], spec: &CncSpec, origin: Point) -> Program {
     let spec = spec.clamped();
     let all: Vec<BezPath> = objects.iter().flatten().cloned().collect();
@@ -839,6 +860,7 @@ pub fn program(objects: &[Vec<BezPath>], spec: &CncSpec, origin: Point) -> Progr
     w.line("G21");
     w.line("G90");
     w.line("G94");
+    custom(&mut w, &spec.header);
     let safe = format!("G0 Z{}", num(spec.safe_z));
     w.line(&safe);
     if spec.spindle > 0.0 {
@@ -955,6 +977,7 @@ pub fn program(objects: &[Vec<BezPath>], spec: &CncSpec, origin: Point) -> Progr
         rapids.push((w.at, zero));
     }
     w.rapid_xy(zero);
+    custom(&mut w, &spec.footer);
     w.line("M30");
     Program {
         gcode: w.out,
@@ -1204,6 +1227,27 @@ mod tests {
     }
 
     #[test]
+    fn the_users_own_lines_go_before_and_after_the_job() {
+        let s = CncSpec {
+            header: "M7 ; dust extractor on\n\n  M64 P1\n".into(),
+            footer: "G53 G0 Z0\r\nM9".into(),
+            ..spec()
+        };
+        let p = program(&[vec![rect(10.0, 20.0, 30.0, 40.0)]], &s, Point::ZERO);
+        let lines: Vec<&str> = p.gcode.lines().collect();
+        let at = |s: &str| lines.iter().position(|l| *l == s).unwrap_or_else(|| panic!("{s}\n{}", p.gcode));
+        let (g94, m7, m64, m3) = (at("G94"), at("M7 ; dust extractor on"), at("  M64 P1"), at("M3 S18000"));
+        assert!(g94 < m7 && m7 + 1 == m64 && m64 < m3, "{}", p.gcode);
+        let (m5, g53, m9) = (at("M5"), at("G53 G0 Z0"), at("M9"));
+        assert!(m5 < g53 && g53 + 1 == m9);
+        assert_eq!(lines.last().copied(), Some("M30"));
+        assert_eq!(lines[lines.len() - 2], "M9");
+        // Nothing typed, nothing added.
+        let plain = program(&[vec![rect(10.0, 20.0, 30.0, 40.0)]], &spec(), Point::ZERO);
+        assert_eq!(plain.gcode.lines().count() + 4, lines.len());
+    }
+
+    #[test]
     fn the_program_has_its_header_and_footer() {
         let p = program(&[vec![rect(10.0, 20.0, 30.0, 40.0)]], &spec(), Point::ZERO);
         let lines: Vec<&str> = p.gcode.lines().collect();
@@ -1302,7 +1346,7 @@ mod tests {
             &objects,
             &CncSpec {
                 tab_height: 10.0,
-                ..s
+                ..s.clone()
             },
             Point::ZERO,
         );

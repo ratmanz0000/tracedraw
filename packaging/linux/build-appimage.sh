@@ -12,6 +12,12 @@ mkdir -p "$DIR/usr/bin" "$DIR/usr/share/applications" "$DIR/usr/share/icons/hico
 cp "$BIN/tracedraw" "$BIN/tracedraw-cli" "$DIR/usr/bin/"
 cp "$ROOT/packaging/linux/tracedraw.desktop" "$DIR/usr/share/applications/"
 cp "$ROOT/assets/icon/tracedraw-256.png" "$DIR/usr/share/icons/hicolor/256x256/apps/tracedraw.png"
+# The drawing type (#5161), as the .deb and the Flatpak carry it: desktop
+# integration tools that add an AppImage to the menu register it, so file
+# managers show .tdraw files as TraceDraw drawings with its picture, not
+# as archives.
+mkdir -p "$DIR/usr/share/mime/packages"
+cp "$ROOT/packaging/linux/tracedraw-mime.xml" "$DIR/usr/share/mime/packages/tracedraw.xml"
 TOOL="$ROOT/dist/linuxdeploy.AppImage"
 [ -f "$TOOL" ] || curl -sSL -o "$TOOL" https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$TOOL_ARCH.AppImage
 chmod +x "$TOOL"

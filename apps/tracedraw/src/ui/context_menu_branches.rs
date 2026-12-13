@@ -21,11 +21,7 @@ pub(crate) fn children(scene: &str, parent: &str) -> &'static [&'static str] {
         ("canvas_object" | "objects_object", "menu.bitmaps.outline_trace") => &[
             "menu.bitmaps.trace_line_art",
             "menu.bitmaps.trace_logo",
-            "menu.bitmaps.trace_detailed_logo",
-            "menu.bitmaps.trace_clipart",
-            "menu.bitmaps.trace_low_quality",
             "menu.bitmaps.trace_high_quality",
-            "menu.bitmaps.trace_optimized",
         ],
         ("canvas_object" | "objects_object", "menu.edit.select_similar") => &[
             "menu.edit.similar_fill",
@@ -379,11 +375,7 @@ mod tests {
             "menu.bitmaps.trace_line_drawing",
             "menu.bitmaps.trace_line_art",
             "menu.bitmaps.trace_logo",
-            "menu.bitmaps.trace_detailed_logo",
-            "menu.bitmaps.trace_clipart",
-            "menu.bitmaps.trace_low_quality",
             "menu.bitmaps.trace_high_quality",
-            "menu.bitmaps.trace_optimized",
         ]);
         assert!(!has_visible_children(
             "canvas_object",
@@ -402,9 +394,6 @@ mod tests {
             "menu.bitmaps.trace_technical",
             "menu.bitmaps.trace_line_drawing",
             "menu.bitmaps.trace_logo",
-            "menu.bitmaps.trace_detailed_logo",
-            "menu.bitmaps.trace_clipart",
-            "menu.bitmaps.trace_low_quality",
             "menu.bitmaps.trace_high_quality",
         ]);
         assert!(has_visible_children(

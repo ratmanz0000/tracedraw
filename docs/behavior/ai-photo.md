@@ -65,6 +65,19 @@ OpenAI Images API gets them as its `mask` (transparent where to change);
 Gemini gets the picture with the marked area tinted red and words that
 say to remove what is painted over in red.
 
+## Edit Selection (photo editor)
+
+In the photo editor, Edit > Edit Selection with AI... (shown under the
+same rule as the commands above) changes what is inside the selection as
+asked in words ("make the sky stormy"). It needs a selection; without
+one, or without words, nothing is sent. Only the selection's box with a
+margin (a quarter of its size, at least 32 pixels, inside the picture)
+of the layer in use goes to the service: as the OpenAI `mask`, or tinted
+red for Gemini. The answer is fitted back to that box and laid only into
+the selected pixels, soft edges blended, as one undo step of the editor.
+When the editor was closed or the picture's size changed while the
+service worked, nothing is applied and an error says so.
+
 ## Depth Map
 
 Asks for a grey depth map of the bitmap (same framing, white nearest,
@@ -107,4 +120,7 @@ The Trace dialog offers the same request beside Clean up a pencil sketch
   go as an OpenAI mask or tinted red for Gemini
   (`remove_object_changes_the_picture_in_place`);
 - Sketch to Curves traces the redrawn sketch into curves over it
-  (`a_sketch_becomes_curves`).
+  (`a_sketch_becomes_curves`);
+- Edit Selection sends only the selection's box and changes only the
+  selected pixels, in one undo step, on both services
+  (`an_area_edit_changes_only_the_selected_pixels`).

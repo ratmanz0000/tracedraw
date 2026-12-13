@@ -89,6 +89,12 @@ pub fn init() {
             log::warn!("the renderer failed to start: {report}");
             return;
         }
+        // The window's painter stopping for a lost graphics card is not
+        // the program's end: the next frame starts it again (#5610).
+        if crate::gpu::card_lost() {
+            log::warn!("after the graphics card was lost: {report}");
+            return;
+        }
         log::error!("{report}");
         // The first error is the cause. One that follows it (the system
         // ending a program whose error cannot pass through its own

@@ -172,6 +172,7 @@ or `null`).
 | `CreateCurve(points, closed)` | straight segments through `[[x, y], ...]` |
 | `CreatePath(pathData)` | SVG path data, `M L H V C S Q T A Z` |
 | `ImportBitmap(path)` | picture from a file |
+| `CreateClipFrame(x, y, w, h)` | an empty clip frame (a rectangle ready to hold objects) |
 
 Every create method returns a `Shape`. New objects go on the layer in front
 of the others, with no fill and a thin black outline; text is black with no
@@ -190,6 +191,7 @@ outline.
 | `Delete()`, `Move(dx, dy)` | on all of them |
 | `Group()` | groups them, returns the group as a `Shape` |
 | `CreateSelection()` | selects them |
+| `PlaceInsideFrame(frame, centered)` | puts them all into the frame, see "Clip frames" |
 | `AlignLeft()`, `AlignRight()`, `AlignTop()`, `AlignBottom()` | to the last object in the range |
 | `AlignCentersHorizontally()`, `AlignCentersVertically()` | centres on the last object |
 
@@ -320,6 +322,36 @@ group. A group with text becomes a group of the instance and its text, so
 each label stays editable. It returns `replaced`, `with_text`, `skipped`,
 `symbol_index`, `symbol_name` and `ids`. A recoloured or reshaped copy is
 left as it is.
+
+### Clip frames
+
+What Object > Clip to Frame does in the window, a script does with these
+(D#5190):
+
+| Name | Meaning |
+|---|---|
+| `Shape.PlaceInsideFrame(frame, centered)` | puts the object into `frame`; the frame becomes a clip frame, or takes one more object when it is one. `centered` true moves the object's centre onto the frame's first, otherwise it stays where it is on the page. Returns the frame |
+| `ShapeRange.PlaceInsideFrame(frame, centered)` | the same for several objects at once (centred together) |
+| `Shape.ExtractFromFrame()` | on an object inside a frame: takes it out alone, where it shows, and the frame keeps the rest (with nothing left it stays an empty frame). On a clip frame: takes everything out and the frame becomes the plain object again. Returns the objects that came out |
+| `Shape.FrameContents` | a clip frame's objects (each a `Shape`), empty for other objects |
+| `Shape.Children` | a group's objects, and a clip frame's objects too |
+| `Shape.IsClipFrame` | whether the object is a clip frame |
+| `Shape.IsInsideFrame`, `Shape.FrameShape` | whether the object sits in a clip frame, and that frame (`null` when not) |
+| `Shape.FitToFrame(mode)` | on a clip frame, its objects; on an object inside one, that object alone: moved and scaled to the frame's box. `mode` is `'proportional'` (fits inside, may leave space, the default), `'fill'` (covers the frame, may be cut), `'stretch'` or `'center'` (moved only) |
+| `Layer.CreateClipFrame(x, y, w, h)` | an empty rectangular frame |
+
+An object inside a group goes into a frame only after it leaves the group,
+and an object already in a frame comes out with `ExtractFromFrame()` before
+it goes into another. `document_info` (MCP) lists a clip frame's objects
+under `contents`, with their boxes where they show on the page.
+
+```js
+const frame = ActiveLayer.CreateClipFrame(20, 20, 60, 80);
+const photo = ActiveLayer.ImportBitmap('photo.jpg');
+photo.PlaceInsideFrame(frame, true);
+photo.FitToFrame('fill');
+print(frame.FrameContents.length, photo.FrameShape.id === frame.id);
+```
 
 ## Limits
 

@@ -2,7 +2,24 @@
   <img src="assets/icon/tracedraw-256.png" alt="TraceDraw" width="120">
 </p>
 
-<h1 align="center">TraceDraw</h1>
+<h1 align="center">TraceDraw | Experimental mapping fork</h1>
+
+This experimental fork of [TraceDraw](https://github.com/tracedraw/tracedraw)
+is based on **0.60.2**. It focuses on editing large maps and keeping zooming
+and panning responsive in documents with dense vector layers and raster imagery.
+
+- **Map calibration.** Use three reference points to align a rotated or stretched
+  map with the [GK-42 coordinate grid](docs/help/en/objects/gk42.md).
+- **Rendering optimizations.** Reuse cached tiles across views, update exposed
+  texture regions during panning and avoid decoding off-screen images.
+
+**[Download the experimental Windows x86-64 ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-windows/TraceDraw-maps-windows-x86_64.zip)**.
+Extract and run `tracedraw.exe`. The archive contains just the unsigned
+desktop application. Settings use the normal user profile.
+See the [build details and SHA-256](https://github.com/ratmanz0000/tracedraw/releases/tag/maps-windows).
+The downloads and store links below refer to upstream TraceDraw releases.
+
+## Upstream TraceDraw
 
 <p align="center">
   <b>Vector illustration, page layout and print; an open-source, clean-room vector editor written from scratch in pure Rust.</b><br>
@@ -495,7 +512,7 @@ For the newest fixes, take the installer below.
 | Windows (x64) | [Microsoft Store](https://apps.microsoft.com/detail/9P50L12VHF33) (signed, may lag behind the latest release), `tracedraw-<version>-windows-x86_64-setup.exe` (installer), `tracedraw-<version>-windows-x86_64-portable.zip` (keeps its settings in the `tracedraw-settings` folder beside the program; not signed yet: if SmartScreen warns, More info > Run anyway); with Chocolatey, `choco install tracedraw` once the package is accepted in its community repository (the release carries `tracedraw.<version>.nupkg`) |
 | Windows 10 (32-bit) | `tracedraw-<version>-windows-x86-setup.exe` (for 32-bit Windows; on 64-bit Windows it asks first and the x64 files are better), `tracedraw-<version>-windows-x86-portable.zip`. Not in the Microsoft Store. A 32-bit program can use at most 2 GB of memory, so very large drawings are better opened on 64-bit Windows |
 | macOS (Apple silicon, Intel) | `tracedraw-<version>-macos-arm64.dmg`, `tracedraw-<version>-macos-x86_64.dmg` (unsigned for now: right-click, Open) |
-| Linux (x86_64, arm64) | `.deb` (`_amd64` or `_arm64`), `tracedraw-<version>-linux-amd64.AppImage` or `-linux-arm64.AppImage`, `tracedraw-<version>-linux-x86_64.tar.gz` or `-linux-arm64.tar.gz`, `tracedraw-<version>-linux-x86_64.flatpak` (`flatpak install --user <file>`; the release also carries the Flathub manifest). The AppImage carries its update information, so AppImageUpdate and Gear Lever update it from the release's `.AppImage.zsync` file, downloading only what changed |
+| Linux (x86_64, arm64) | `.deb` (`_amd64` or `_arm64`), `.rpm` (`.x86_64` or `.aarch64`, for Fedora, openSUSE and RHEL: `sudo dnf install ./<file>` or `sudo zypper install ./<file>`), `tracedraw-<version>-linux-amd64.AppImage` or `-linux-arm64.AppImage`, `tracedraw-<version>-linux-x86_64.tar.gz` or `-linux-arm64.tar.gz`, `tracedraw-<version>-linux-x86_64.flatpak` (`flatpak install --user <file>`; the release also carries the Flathub manifest). The AppImage carries its update information, so AppImageUpdate and Gear Lever update it from the release's `.AppImage.zsync` file, downloading only what changed |
 | Android (64-bit ARM; x86_64 Chromebooks) | `tracedraw-<version>-android-arm64-v8a-debug.apk` (`-x86_64-` for Chromebooks) in the releases and the nightly, signed with a debug key (remove the installed one before installing a build of another run); `scripts/android/build.sh` builds debug-signed APKs and an App Bundle for Google Play, and CI keeps them with each run as the `android-apk` and `android-aab` artifacts after starting the app on Android emulators (see [`docs/behavior/android.md`](docs/behavior/android.md) and [`docs/android-play.md`](docs/android-play.md)) |
 | Web | no download: [open it in the browser](https://tracedraw.github.io/tracedraw/), nothing to install; on an Android tablet, an iPad or a desktop the browser can also install the page as an app that opens full screen and starts offline (see [`docs/behavior/web.md`](docs/behavior/web.md), Installing on a tablet) |
 

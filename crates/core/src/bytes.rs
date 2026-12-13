@@ -9,12 +9,30 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Immutable bytes behind a shared pointer (a PNG, as a rule).
-#[derive(Clone, Default)]
-pub struct SharedBytes(Arc<[u8]>);
+#[derive(Clone)]
+pub struct SharedBytes(Arc<[u8]>, u64);
+
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Default for SharedBytes {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
 
 impl SharedBytes {
+    fn new(bytes: Arc<[u8]>) -> Self {
+        Self(bytes, NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Process-local identity of this buffer, shared by its clones.
+    pub fn buffer_id(&self) -> u64 {
+        self.1
+    }
+
     /// Whether both share one allocation (a cheap "same picture" test).
     pub fn ptr_eq(a: &SharedBytes, b: &SharedBytes) -> bool {
         Arc::ptr_eq(&a.0, &b.0)
@@ -53,19 +71,19 @@ impl AsRef<[u8]> for SharedBytes {
 
 impl From<Vec<u8>> for SharedBytes {
     fn from(v: Vec<u8>) -> Self {
-        SharedBytes(v.into())
+        Self::new(v.into())
     }
 }
 
 impl From<&[u8]> for SharedBytes {
     fn from(v: &[u8]) -> Self {
-        SharedBytes(v.into())
+        Self::new(v.into())
     }
 }
 
 impl<const N: usize> From<[u8; N]> for SharedBytes {
     fn from(v: [u8; N]) -> Self {
-        SharedBytes(v.as_slice().into())
+        Self::new(v.as_slice().into())
     }
 }
 
@@ -318,6 +336,75 @@ impl Serialize for Base64<'_> {
     }
 }
 
+/// Pixels an importer already had when it wrote a picture's PNG, handed
+/// to the first decode of that PNG so it is not inflated again (#4292).
+/// Entries are keyed by the PNG's allocation and hold a weak pointer to
+/// it, so the address cannot be reused while an entry waits; an entry
+/// whose picture is gone, or the oldest ones past [`HANDOFF_BUDGET`],
+/// are dropped.
+struct Handoff {
+    png: std::sync::Weak<[u8]>,
+    width: u32,
+    height: u32,
+    /// Straight (not premultiplied) RGBA, `width * height * 4` bytes.
+    rgba: Vec<u8>,
+}
+
+/// Bytes of pixels kept waiting for their first decode at most.
+pub const HANDOFF_BUDGET: usize = 96 << 20;
+
+fn handoffs() -> std::sync::MutexGuard<'static, Vec<Handoff>> {
+    static LIST: std::sync::OnceLock<std::sync::Mutex<Vec<Handoff>>> = std::sync::OnceLock::new();
+    LIST.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Offers the straight RGBA pixels `png` was encoded from, for the first
+/// decode of `png` to take instead of inflating it. Ignored when the
+/// sizes do not match or the pixels alone pass the budget.
+pub fn offer_pixels(png: &SharedBytes, width: u32, height: u32, rgba: Vec<u8>) {
+    let want = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if png.is_empty() || want != Some(rgba.len()) || rgba.len() > HANDOFF_BUDGET {
+        return;
+    }
+    let mut list = handoffs();
+    list.retain(|h| h.png.strong_count() > 0);
+    let mut held: usize = list.iter().map(|h| h.rgba.len()).sum::<usize>() + rgba.len();
+    while held > HANDOFF_BUDGET && !list.is_empty() {
+        held -= list.remove(0).rgba.len();
+    }
+    list.push(Handoff {
+        png: Arc::downgrade(&png.0),
+        width,
+        height,
+        rgba,
+    });
+}
+
+/// The pixels offered for `png` (the very bytes of a [`SharedBytes`],
+/// matched by address and length), taken out: width, height and
+/// straight RGBA. `None` when none were offered.
+pub fn take_pixels(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if png.is_empty() {
+        return None;
+    }
+    let mut list = handoffs();
+    if list.is_empty() {
+        return None;
+    }
+    list.retain(|h| h.png.strong_count() > 0);
+    let at = list.iter().position(|h| {
+        h.png
+            .upgrade()
+            .is_some_and(|b| b.as_ptr() == png.as_ptr() && b.len() == png.len())
+    })?;
+    let h = list.swap_remove(at);
+    Some((h.width, h.height, h.rgba))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +414,10 @@ mod tests {
         let a = SharedBytes::from(vec![1u8, 2, 3, 250]);
         let b = a.clone();
         assert!(SharedBytes::ptr_eq(&a, &b));
+        assert_eq!(a.buffer_id(), b.buffer_id());
+        let separate = SharedBytes::from(a.as_slice());
+        assert_eq!(a, separate);
+        assert_ne!(a.buffer_id(), separate.buffer_id());
         assert_eq!(a, vec![1u8, 2, 3, 250]);
         #[derive(Serialize)]
         struct Old {
@@ -346,5 +437,24 @@ mod tests {
         let back: New = serde_json::from_str(&old).unwrap();
         assert_eq!(back.png, a);
         assert_eq!(format!("{a:?}"), format!("{:?}", vec![1u8, 2, 3, 250]));
+    }
+
+    #[test]
+    fn offered_pixels_are_taken_once_by_the_same_bytes_only() {
+        let png = SharedBytes::from(vec![9u8; 40]);
+        let twin = SharedBytes::from(vec![9u8; 40]);
+        offer_pixels(&png, 1, 2, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        // Wrong sizes are not kept.
+        offer_pixels(&twin, 3, 3, vec![0; 8]);
+        assert_eq!(take_pixels(&twin), None, "equal bytes elsewhere");
+        let copy = png.clone();
+        assert_eq!(take_pixels(&copy), Some((1, 2, vec![1, 2, 3, 4, 5, 6, 7, 8])));
+        assert_eq!(take_pixels(&png), None, "taken once");
+        // An offer whose picture is dropped goes with it.
+        let gone = SharedBytes::from(vec![7u8; 40]);
+        offer_pixels(&gone, 1, 1, vec![0; 4]);
+        drop(gone);
+        assert_eq!(take_pixels(&twin), None);
+        assert!(handoffs().iter().all(|h| h.png.strong_count() > 0), "dropped");
     }
 }

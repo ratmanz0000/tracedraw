@@ -43,7 +43,14 @@ impl Default for OutlineLib {
 impl OutlineLib {
     pub fn of(app: &App) -> Self {
         OutlineLib {
-            arrows: app.settings.custom_arrowheads.clone(),
+            arrows: {
+                let mut a = app.settings.custom_arrowheads.clone();
+                // More drawn heads after the user's own (#5444).
+                if app.settings.more_arrowheads {
+                    a.extend(crate::arrowhead_library::more_arrowheads());
+                }
+                a
+            },
             dashes: app.settings.custom_dashes.clone(),
             units: app.outline_units(),
             black: app.doc().metadata.primary_color_mode.black(),

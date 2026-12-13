@@ -1,5 +1,5 @@
-//! Office Open XML spreadsheets (`.xlsx`): the first worksheet's cells as
-//! text, for Print Merge data (#377, #378). Read from the public
+//! Office Open XML spreadsheets (`.xlsx`): first-sheet and named-range
+//! cells as text, including Print Merge data (#377, #378). Read from the public
 //! ECMA-376 structure: `xl/workbook.xml` lists the sheets, its
 //! relationships part names each sheet's file, `xl/sharedStrings.xml` holds
 //! the shared strings, and a sheet's `sheetData` holds rows of cells whose
@@ -7,10 +7,57 @@
 //! index, `inlineStr`, `str`, `b`, or a number) and `v` (or `is/t`) the
 //! value.
 
-use std::io::Read;
+use std::{borrow::Cow, collections::HashMap, io::Read};
 
 /// The most bytes one part may have when unpacked.
 const MAX_PART: u64 = 64 * 1024 * 1024;
+const LAST_ROW: usize = 1_048_576;
+const LAST_COLUMN: usize = 16_384;
+const MAX_RANGE_ROWS: usize = 512;
+const MAX_RANGE_COLUMNS: usize = 256;
+const MAX_RANGE_CELLS: usize = 16_384;
+const MAX_RANGE_TEXT: usize = 8 * 1024 * 1024;
+const MAX_RANGE_XML_NODES: u32 = 1_000_000;
+
+type Archive<'a> = zip::ZipArchive<std::io::Cursor<&'a [u8]>>;
+
+fn parse_range_xml<'a>(xml: &'a str, name: &str) -> Result<roxmltree::Document<'a>, String> {
+    roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: MAX_RANGE_XML_NODES,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("{name}: {e}"))
+}
+
+fn open_archive(bytes: &[u8]) -> Result<Archive<'_>, String> {
+    zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not an XLSX file: {e}"))
+}
+
+fn optional_part(zip: &mut Archive<'_>, name: &str) -> Result<Option<String>, String> {
+    let f = match zip.by_name(name) {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(format!("{name}: {e}")),
+    };
+    if f.size() > MAX_PART {
+        return Err(format!("{name} too large"));
+    }
+    let mut raw = Vec::new();
+    f.take(MAX_PART + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{name}: {e}"))?;
+    if raw.len() as u64 > MAX_PART {
+        return Err(format!("{name} too large"));
+    }
+    Ok(Some(decode_xml_bytes(&raw)))
+}
+
+fn part(zip: &mut Archive<'_>, name: &str) -> Result<String, String> {
+    optional_part(zip, name)?.ok_or_else(|| format!("{name} missing"))
+}
 
 /// The first sheet as rows of cell texts, empty rows and trailing empty
 /// cells left out; ragged rows padded to the widest one.
@@ -26,17 +73,7 @@ pub fn read_grid(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
 }
 
 fn read_sheet(bytes: &[u8], grid: bool) -> Result<Vec<Vec<String>>, String> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("not an XLSX file: {e}"))?;
-    let part = |zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str| {
-        let mut f = zip.by_name(name).map_err(|_| format!("{name} missing"))?;
-        if f.size() > MAX_PART {
-            return Err(format!("{name} too large"));
-        }
-        let mut raw = Vec::new();
-        f.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        Ok::<String, String>(decode_xml_bytes(&raw))
-    };
+    let mut zip = open_archive(bytes)?;
     let sheet = first_sheet_path(
         &part(&mut zip, "xl/workbook.xml")?,
         &part(&mut zip, "xl/_rels/workbook.xml.rels").unwrap_or_default(),
@@ -47,6 +84,205 @@ fn read_sheet(bytes: &[u8], grid: bool) -> Result<Vec<Vec<String>>, String> {
         Err(_) => Vec::new(),
     };
     sheet_rows(&part(&mut zip, &sheet)?, &shared, grid)
+}
+
+/// Worksheet names in workbook order. Chart sheets are not worksheets.
+pub fn worksheet_names(bytes: &[u8]) -> Result<Vec<String>, String> {
+    Ok(workbook_parts(&mut open_archive(bytes)?)?
+        .sheets
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Read a named worksheet's explicit, inclusive A1 range, with all blanks
+/// in place. General numbers and integer zero-padding are supported.
+/// Return an error when a selected number has another display format,
+/// rather than silently returning its unformatted stored value.
+pub fn read_range(bytes: &[u8], sheet: &str, range: &str) -> Result<Vec<Vec<String>>, String> {
+    let range = CellRange::parse(range)?;
+    let mut zip = open_archive(bytes)?;
+    let parts = workbook_parts(&mut zip)?;
+    let path = parts
+        .sheets
+        .iter()
+        .find_map(|(name, path)| (name == sheet).then_some(path))
+        .ok_or_else(|| format!("worksheet {sheet:?} not found"))?;
+    let shared = match parts.shared {
+        Some(name) => Some(part(&mut zip, &name)?),
+        None => optional_part(&mut zip, "xl/sharedStrings.xml")?,
+    };
+    let shared = shared
+        .as_deref()
+        .map(|xml| parse_range_xml(xml, "shared strings").map(|doc| shared_values(&doc)))
+        .transpose()?
+        .unwrap_or_default();
+    let styles = match parts.styles {
+        Some(name) => Some(part(&mut zip, &name)?),
+        None => optional_part(&mut zip, "xl/styles.xml")?,
+    };
+    let styles = styles
+        .as_deref()
+        .map(NumberFormats::parse)
+        .transpose()?
+        .unwrap_or_default();
+    range_rows(&part(&mut zip, path)?, &shared, &styles, range)
+}
+
+#[derive(Default)]
+struct WorkbookParts {
+    sheets: Vec<(String, String)>,
+    shared: Option<String>,
+    styles: Option<String>,
+}
+
+fn workbook_parts(zip: &mut Archive<'_>) -> Result<WorkbookParts, String> {
+    let workbook = part(zip, "xl/workbook.xml")?;
+    let rels = part(zip, "xl/_rels/workbook.xml.rels")?;
+    let workbook = parse_range_xml(&workbook, "workbook.xml")?;
+    let rels = parse_range_xml(&rels, "workbook relationships")?;
+    let mut by_id = HashMap::new();
+    let mut out = WorkbookParts::default();
+    for rel in rels
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("Relationship"))
+    {
+        let id = rel.attribute("Id").ok_or("relationship without Id")?;
+        let kind = rel
+            .attribute("Type")
+            .and_then(|value| value.rsplit('/').next());
+        if by_id.insert(id, (kind, rel)).is_some() {
+            return Err("duplicate relationship Id".into());
+        }
+        let slot = match kind {
+            Some("sharedStrings") => &mut out.shared,
+            Some("styles") => &mut out.styles,
+            _ => continue,
+        };
+        if slot.replace(workbook_target(rel)?).is_some() {
+            return Err(format!("duplicate workbook relationship for {kind:?}"));
+        }
+    }
+    let sheets = workbook
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("sheets"))
+        .ok_or("workbook has no sheet list")?;
+    let mut names = std::collections::HashSet::new();
+    for sheet in sheets.children().filter(|n| n.has_tag_name("sheet")) {
+        let name = unescape_ooxml(sheet.attribute("name").ok_or("sheet without name")?);
+        if name.is_empty() || !names.insert(name.to_lowercase()) {
+            return Err("empty or duplicate sheet name".into());
+        }
+        let id = sheet
+            .attributes()
+            .find(|a| a.name() == "id" && a.namespace().is_some())
+            .ok_or("sheet without relationship Id")?
+            .value();
+        let (kind, rel) = by_id.get(id).ok_or("sheet relationship is missing")?;
+        if *kind == Some("worksheet") {
+            out.sheets.push((name, workbook_target(*rel)?));
+        }
+    }
+    Ok(out)
+}
+
+fn workbook_target(rel: roxmltree::Node) -> Result<String, String> {
+    if rel
+        .attribute("TargetMode")
+        .is_some_and(|mode| mode != "Internal")
+    {
+        return Err("external workbook relationship".into());
+    }
+    let target = rel
+        .attribute("Target")
+        .ok_or("relationship without target")?;
+    if target.is_empty() || target.contains(['\\', ':', '?', '#']) {
+        return Err("invalid workbook relationship target".into());
+    }
+    let (mut parts, target) = match target.strip_prefix('/') {
+        Some(path) => (Vec::new(), path),
+        None => (vec!["xl"], target),
+    };
+    for name in target.split('/') {
+        match name {
+            "." => {}
+            ".." => {
+                parts.pop().ok_or("workbook relationship leaves package")?;
+            }
+            "" => return Err("invalid workbook relationship path".into()),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err("workbook relationship has no part".into());
+    }
+    Ok(parts.join("/"))
+}
+
+#[derive(Clone, Copy)]
+struct CellRange {
+    top: usize,
+    left: usize,
+    bottom: usize,
+    right: usize,
+}
+
+impl CellRange {
+    fn parse(range: &str) -> Result<Self, String> {
+        let (first, last) = range
+            .trim()
+            .split_once(':')
+            .unwrap_or((range.trim(), range.trim()));
+        let (top, left) = cell_address(first).ok_or("invalid A1 range start")?;
+        let (bottom, right) = cell_address(last).ok_or("invalid A1 range end")?;
+        if bottom < top || right < left {
+            return Err("A1 range runs backwards".into());
+        }
+        let (rows, cols) = (bottom - top + 1, right - left + 1);
+        if rows > MAX_RANGE_ROWS || cols > MAX_RANGE_COLUMNS || rows * cols > MAX_RANGE_CELLS {
+            return Err("A1 range is too large".into());
+        }
+        Ok(Self {
+            top,
+            left,
+            bottom,
+            right,
+        })
+    }
+
+    fn width(self) -> usize {
+        self.right - self.left + 1
+    }
+
+    fn height(self) -> usize {
+        self.bottom - self.top + 1
+    }
+}
+
+fn cell_address(address: &str) -> Option<(usize, usize)> {
+    let address = address.strip_prefix('$').unwrap_or(address);
+    let count = address.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if !(1..=3).contains(&count) {
+        return None;
+    }
+    let (letters, row) = address.split_at(count);
+    let row = row.strip_prefix('$').unwrap_or(row);
+    let col = column_of(letters)?;
+    (col < LAST_COLUMN).then_some((row_index(row)?, col))
+}
+
+fn row_index(row: &str) -> Option<usize> {
+    if row.is_empty()
+        || row.len() > 7
+        || row.starts_with('0')
+        || !row.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let row = row.parse::<usize>().ok()?;
+    (row <= LAST_ROW).then_some(row - 1)
 }
 
 /// The first sheet's part name, from the workbook and its relationships.
@@ -346,12 +582,15 @@ fn item_text(n: roxmltree::Node) -> String {
 
 fn shared_strings(xml: &str) -> Result<Vec<String>, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| format!("sharedStrings.xml: {e}"))?;
-    Ok(doc
-        .root_element()
+    Ok(shared_values(&doc))
+}
+
+fn shared_values(doc: &roxmltree::Document<'_>) -> Vec<String> {
+    doc.root_element()
         .children()
         .filter(|n| n.has_tag_name("si"))
         .map(item_text)
-        .collect())
+        .collect()
 }
 
 /// The column of a cell reference (`A1` 0, `AB7` 27).
@@ -374,6 +613,289 @@ fn number_text(v: &str) -> String {
         Ok(x) if x.is_finite() && x.fract() == 0.0 && x.abs() < 1e15 => format!("{}", x as i64),
         Ok(x) if x.is_finite() => format!("{x}"),
         _ => v.to_string(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NumberFormat {
+    General,
+    Integer(usize),
+}
+
+#[derive(Default)]
+struct NumberFormats {
+    cells: Vec<u32>,
+    custom: HashMap<u32, NumberFormat>,
+}
+
+impl NumberFormats {
+    fn parse(xml: &str) -> Result<Self, String> {
+        let doc = parse_range_xml(xml, "styles.xml")?;
+        let root = doc.root_element();
+        if !root.has_tag_name("styleSheet") {
+            return Err("invalid spreadsheet styles part".into());
+        }
+        let mut out = Self::default();
+        if let Some(formats) = root.children().find(|n| n.has_tag_name("numFmts")) {
+            let mut ids = std::collections::HashSet::new();
+            for fmt in formats.children().filter(|n| n.has_tag_name("numFmt")) {
+                let id = number_format_id(fmt)?.ok_or("number format without Id")?;
+                if !ids.insert(id) {
+                    return Err("duplicate number format Id".into());
+                }
+                let code = fmt
+                    .attribute("formatCode")
+                    .ok_or("number format without code")?;
+                if code.eq_ignore_ascii_case("General") {
+                    out.custom.insert(id, NumberFormat::General);
+                } else if (1..=32).contains(&code.len()) && code.bytes().all(|b| b == b'0') {
+                    out.custom.insert(id, NumberFormat::Integer(code.len()));
+                }
+            }
+        }
+        let base: Vec<u32> = root
+            .children()
+            .find(|n| n.has_tag_name("cellStyleXfs"))
+            .into_iter()
+            .flat_map(|n| n.children().filter(|n| n.has_tag_name("xf")))
+            .map(|xf| number_format_id(xf).map(|id| id.unwrap_or(0)))
+            .collect::<Result<_, _>>()?;
+        if let Some(formats) = root.children().find(|n| n.has_tag_name("cellXfs")) {
+            for xf in formats.children().filter(|n| n.has_tag_name("xf")) {
+                let direct = number_format_id(xf)?;
+                let use_direct = match xf.attribute("applyNumberFormat") {
+                    Some("0" | "false") => false,
+                    None | Some("1" | "true") => true,
+                    Some(_) => return Err("invalid applyNumberFormat value".into()),
+                };
+                let id = if let Some(id) = direct.filter(|_| use_direct) {
+                    id
+                } else {
+                    match style_index(xf, "xfId")? {
+                        Some(i) => *base.get(i).ok_or("number format base style not found")?,
+                        None => 0,
+                    }
+                };
+                out.cells.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    fn display(&self, value: &str, style: usize) -> Result<String, String> {
+        let id = if style == 0 && self.cells.is_empty() {
+            0
+        } else {
+            *self.cells.get(style).ok_or("cell style not found")?
+        };
+        let format = match id {
+            0 => NumberFormat::General,
+            1 => NumberFormat::Integer(1),
+            _ => *self
+                .custom
+                .get(&id)
+                .ok_or_else(|| format!("unsupported number format {id}"))?,
+        };
+        let number = value
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or("invalid cell number")?;
+        match format {
+            NumberFormat::General => Ok(number_text(value)),
+            NumberFormat::Integer(pad) if number.fract() == 0.0 && number.abs() < 1e15 => {
+                let digits = number.abs() as i64;
+                let sign = if number < 0.0 { "-" } else { "" };
+                Ok(format!("{sign}{digits:0pad$}"))
+            }
+            NumberFormat::Integer(_) => {
+                Err("zero-padding requires a whole number within 15 digits".into())
+            }
+        }
+    }
+}
+
+fn number_format_id(node: roxmltree::Node) -> Result<Option<u32>, String> {
+    node.attribute("numFmtId")
+        .map(|v| v.parse().map_err(|_| "invalid number format Id".into()))
+        .transpose()
+}
+
+fn style_index(node: roxmltree::Node, attr: &str) -> Result<Option<usize>, String> {
+    node.attribute(attr)
+        .map(|v| v.parse().map_err(|_| format!("invalid {attr} style index")))
+        .transpose()
+}
+
+fn range_column_styles(
+    root: roxmltree::Node,
+    range: CellRange,
+) -> Result<Vec<Option<usize>>, String> {
+    let mut styles = vec![None; range.width()];
+    let mut next = 0;
+    for cols in root.children().filter(|n| n.has_tag_name("cols")) {
+        for col in cols.children().filter(|n| n.has_tag_name("col")) {
+            let style = style_index(col, "style")?;
+            let column = |attr| {
+                col.attribute(attr)
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| (1..=LAST_COLUMN).contains(n))
+                    .map(|n| n - 1)
+            };
+            let min = column("min").ok_or("invalid first column style index")?;
+            let max = column("max")
+                .filter(|n| *n >= min)
+                .ok_or("invalid last column style index")?;
+            if min < next {
+                return Err("column styles overlap or run backwards".into());
+            }
+            next = max + 1;
+            let first = min.max(range.left);
+            let last = max.min(range.right);
+            if first <= last {
+                styles[first - range.left..=last - range.left].fill(style);
+            }
+        }
+    }
+    Ok(styles)
+}
+
+fn range_rows(
+    xml: &str,
+    shared: &[String],
+    formats: &NumberFormats,
+    range: CellRange,
+) -> Result<Vec<Vec<String>>, String> {
+    let doc = parse_range_xml(xml, "worksheet")?;
+    let root = doc.root_element();
+    if !root.has_tag_name("worksheet") {
+        return Err("selected part is not a worksheet".into());
+    }
+    let data = root
+        .children()
+        .find(|n| n.has_tag_name("sheetData"))
+        .ok_or("worksheet has no cell data")?;
+    let mut rows = vec![vec![String::new(); range.width()]; range.height()];
+    let columns = range_column_styles(root, range)?;
+    let mut next_row = 0;
+    let mut text_bytes = 0usize;
+    for row in data.children().filter(|n| n.has_tag_name("row")) {
+        let index = match row.attribute("r") {
+            Some(r) => row_index(r).ok_or("invalid worksheet row reference")?,
+            None => {
+                let first = row
+                    .children()
+                    .filter(|n| n.has_tag_name("c"))
+                    .find_map(|n| n.attribute("r"));
+                match first {
+                    Some(r) => cell_address(r).ok_or("invalid worksheet cell reference")?.0,
+                    None => next_row,
+                }
+            }
+        };
+        if index < next_row || index >= LAST_ROW {
+            return Err("worksheet rows repeat or run backwards".into());
+        }
+        next_row = index + 1;
+        if !(range.top..=range.bottom).contains(&index) {
+            continue;
+        }
+        let row_style = match row.attribute("customFormat") {
+            Some("1" | "true") => style_index(row, "s")?,
+            None | Some("0" | "false") => None,
+            Some(_) => return Err("invalid worksheet row customFormat value".into()),
+        };
+        let mut next_col = 0;
+        for cell in row.children().filter(|n| n.has_tag_name("c")) {
+            let col = if let Some(r) = cell.attribute("r") {
+                let (cell_row, col) = cell_address(r).ok_or("invalid worksheet cell reference")?;
+                if cell_row != index {
+                    return Err("cell reference does not match its worksheet row".into());
+                }
+                col
+            } else {
+                next_col
+            };
+            if col < next_col || col >= LAST_COLUMN {
+                return Err("worksheet cells repeat or run backwards".into());
+            }
+            next_col = col + 1;
+            if !(range.left..=range.right).contains(&col) {
+                continue;
+            }
+            let offset = col - range.left;
+            let decode = || {
+                let displayed = range_cell_text(cell, shared)?;
+                match displayed {
+                    RangeCell::Value(text) => Ok(text),
+                    RangeCell::Number(value) => {
+                        let style = style_index(cell, "s")?
+                            .or(row_style)
+                            .or(columns[offset])
+                            .unwrap_or(0);
+                        formats.display(value, style).map(Cow::Owned)
+                    }
+                }
+            };
+            let text =
+                decode().map_err(|e: String| format!("{}{}: {e}", column_name(col), index + 1))?;
+            text_bytes += text.len();
+            if text_bytes > MAX_RANGE_TEXT {
+                return Err("selected range text is too large".into());
+            }
+            rows[index - range.top][offset] = text.into_owned();
+        }
+    }
+    Ok(rows)
+}
+
+enum RangeCell<'a> {
+    Value(Cow<'a, str>),
+    Number(&'a str),
+}
+
+fn range_cell_text<'a>(
+    cell: roxmltree::Node<'a, '_>,
+    shared: &'a [String],
+) -> Result<RangeCell<'a>, String> {
+    use RangeCell::{Number, Value};
+    let value = cell
+        .children()
+        .find(|n| n.has_tag_name("v"))
+        .and_then(|n| n.text());
+    let v = value.unwrap_or("");
+    let kind = cell.attribute("t");
+    if value.is_none() && kind != Some("inlineStr") && cell.children().any(|n| n.has_tag_name("f"))
+    {
+        return Err("formula has no cached result".into());
+    }
+    match kind {
+        Some("s") => {
+            let text = v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| shared.get(i))
+                .ok_or("missing or invalid shared string")?;
+            Ok(Value(Cow::Borrowed(text)))
+        }
+        Some("inlineStr") => {
+            let text = cell
+                .children()
+                .find(|n| n.has_tag_name("is"))
+                .map(item_text)
+                .unwrap_or_default();
+            Ok(Value(Cow::Owned(text)))
+        }
+        Some("b") => match v.trim() {
+            "0" => Ok(Value(Cow::Borrowed("FALSE"))),
+            "1" => Ok(Value(Cow::Borrowed("TRUE"))),
+            _ => Err("invalid boolean cell value".into()),
+        },
+        Some("str" | "e") => Ok(Value(Cow::Owned(unescape_ooxml(v)))),
+        None | Some("n") if v.trim().is_empty() => Ok(Value(Cow::Borrowed(""))),
+        None | Some("n") => Ok(Number(v.trim())),
+        _ => Err("unsupported spreadsheet cell value type".into()),
     }
 }
 
@@ -465,30 +987,144 @@ mod tests {
         assert!(xml.contains("<c r=\"B1\"><v>7000000</v></c>"));
     }
 
-    /// A workbook made here, as a spreadsheet program writes one.
-    fn book(sheet: &str, shared: &str) -> Vec<u8> {
+    fn package(parts: &[(&str, &str)]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut z = zip::ZipWriter::new(&mut buf);
             let o: zip::write::SimpleFileOptions = Default::default();
-            for (name, body) in [
-                (
-                    "xl/workbook.xml",
-                    r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Cards" sheetId="1" r:id="rId7"/></sheets></workbook>"#,
-                ),
-                (
-                    "xl/_rels/workbook.xml.rels",
-                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId7" Type="worksheet" Target="worksheets/cards.xml"/></Relationships>"#,
-                ),
-                ("xl/worksheets/cards.xml", sheet),
-                ("xl/sharedStrings.xml", shared),
-            ] {
+            for &(name, body) in parts {
                 z.start_file(name, o).unwrap();
                 z.write_all(body.as_bytes()).unwrap();
             }
             z.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    /// A workbook made here, as a spreadsheet program writes one.
+    fn book(sheet: &str, shared: &str) -> Vec<u8> {
+        package(&[
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Cards" sheetId="1" r:id="rId7"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId7" Type="worksheet" Target="worksheets/cards.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/cards.xml", sheet),
+            ("xl/sharedStrings.xml", shared),
+        ])
+    }
+
+    fn two_sheets(second: &str) -> Vec<u8> {
+        package(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView activeTab="1"/></bookViews><sheets><sheet name="First" r:id="rId8"/><sheet name="Charts" r:id="rId2"/><sheet name="Данные" r:id="rId7"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId8" Type="worksheet" Target="worksheets/first.xml"/><Relationship Id="rId2" Type="chartsheet" Target="chartsheets/chart.xml"/><Relationship Id="rId7" Type="worksheet" Target="/xl/worksheets/exact.xml"/><Relationship Id="rId3" Type="styles" Target="resources/styles.xml"/><Relationship Id="rId4" Type="sharedStrings" Target="resources/strings.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/first.xml",
+                r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>First only</t></is></c></row></sheetData></worksheet>"#,
+            ),
+            ("xl/worksheets/exact.xml", second),
+            (
+                "xl/resources/styles.xml",
+                r#"<styleSheet><numFmts>
+                    <numFmt numFmtId="164" formatCode="00000"/>
+                    <numFmt numFmtId="165" formatCode="0.00;[Red](0.00)"/>
+                </numFmts><cellStyleXfs><xf numFmtId="164"/></cellStyleXfs>
+                <cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/>
+                    <xf numFmtId="0" xfId="0" applyNumberFormat="0"/>
+                </cellXfs></styleSheet>"#,
+            ),
+            (
+                "xl/resources/strings.xml",
+                "<sst><si><t>Я 7 10</t></si></sst>",
+            ),
+        ])
+    }
+
+    #[test]
+    fn explicit_rectangle_preserves_unicode_text_types_and_empty_edges() {
+        let bytes = two_sheets(
+            r#"<worksheet><sheetData>
+            <row r="1"><c r="C1"><v>99</v></c></row>
+            <row r="3"><c r="B3" t="s"><v>0</v></c>
+                <c r="C3" t="inlineStr"><is><t>Привет 42</t></is></c>
+                <c r="D3" t="inlineStr"><is><t>00042</t></is></c>
+                <c r="E3"><v>1234567890</v></c>
+            </row>
+            <row r="4"><c r="C4" s="1"><v>42</v></c></row>
+        </sheetData></worksheet>"#,
+        );
+        assert_eq!(worksheet_names(&bytes).unwrap(), ["First", "Данные"]);
+        assert_eq!(read_rows(&bytes).unwrap(), [["First only"]]);
+        assert_eq!(
+            read_range(&bytes, "Данные", "$b$2:$E$5").unwrap(),
+            [
+                ["", "", "", ""],
+                ["Я 7 10", "Привет 42", "00042", "1234567890"],
+                ["", "00042", "", ""],
+                ["", "", "", ""],
+            ]
+        );
+        assert!(read_range(&bytes, "Charts", "A1").is_err());
+        assert!(read_range(&bytes, "Missing", "A1").is_err());
+    }
+
+    #[test]
+    fn number_formats_apply_to_default_styles_or_decline_unsupported_values() {
+        let bytes = two_sheets(
+            r#"<worksheet><cols><col min="2" max="2" style="1"/></cols><sheetData>
+            <row r="1"><c r="A1" s="3"><v>-42</v></c><c r="B1"><v>4</v></c><c r="C1" s="2"><v>3.5</v></c></row>
+            <row r="2" s="1" customFormat="1"><c r="A2"><v>7</v></c><c r="B2" s="0"><v>3.50</v></c></row>
+            <row r="3"><c r="A3" s="1"><v>4.5</v></c><c r="B3"><f>A2+1</f></c></row>
+        </sheetData></worksheet>"#,
+        );
+        assert_eq!(
+            read_range(&bytes, "Данные", "A1:B2").unwrap(),
+            [["-00042", "00004"], ["00007", "3.5"]]
+        );
+        assert!(read_range(&bytes, "Данные", "C1")
+            .unwrap_err()
+            .contains("unsupported number format"));
+        assert!(read_range(&bytes, "Данные", "A3")
+            .unwrap_err()
+            .contains("whole number"));
+        assert!(read_range(&bytes, "Данные", "B3")
+            .unwrap_err()
+            .contains("no cached result"));
+    }
+
+    #[test]
+    fn malformed_coordinates_and_overlarge_ranges_are_rejected() {
+        let bytes = book("<worksheet><sheetData/></worksheet>", "<sst/>");
+        for range in [
+            "A0", "A01", "XFE1", "A1048577", "A1:B2:C3", "B1:A1", "Cards!A1", "A1:A513", "A1:IW1",
+            "A1:IV65",
+        ] {
+            assert!(read_range(&bytes, "Cards", range).is_err(), "{range}");
+        }
+        assert_eq!(read_range(&bytes, "Cards", "XFD1048576").unwrap(), [[""]]);
+        for body in [
+            r#"<row r="2"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2"><c r="A2"/><c r="A2"/></row>"#,
+            r#"<row r="2"/><row r="2"/>"#,
+            r#"<row r="100"/><row r="2"/>"#,
+            r#"<row r="2"><c r="A2" t="s"><v>1</v></c></row>"#,
+        ] {
+            let sheet = format!("<worksheet><sheetData>{body}</sheetData></worksheet>");
+            assert!(
+                read_range(&book(&sheet, "<sst/>"), "Cards", "A1:B3").is_err(),
+                "{body}"
+            );
+        }
+        assert!(worksheet_names(b"not a ZIP").is_err());
     }
 
     #[test]

@@ -539,7 +539,8 @@ impl PixelEdit {
         if self.lights.is_live() {
             return;
         }
-        self.history.push(&self.pi);
+        self.history
+            .push_named(&self.pi, crate::i18n::tr(crate::pixel_edit::PixelTool::Light.key()));
         self.changed = true;
         self.preview = None;
         self.lights.begin(&self.pi.img, self.pi.active);

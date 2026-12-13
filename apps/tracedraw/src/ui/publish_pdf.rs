@@ -539,7 +539,7 @@ pub fn pdf_save_dialog(file: &Path) -> crate::files::Dialog {
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Graphic1.pdf".into());
+        .unwrap_or_else(|| format!("{}.pdf", crate::app::App::untitled_name()));
     let mut d = crate::files::Dialog::new()
         .add_filter("PDF (*.pdf)", &["pdf"])
         .set_file_name(name);
@@ -1189,7 +1189,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PublishState, close: &mut b
                 .file
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Graphic1.pdf".into());
+                .unwrap_or_else(|| format!("{}.pdf", crate::app::App::untitled_name()));
             let st = st.clone();
             crate::files::Dialog::new()
                 .add_filter("PDF (*.pdf)", &["pdf"])
@@ -1276,7 +1276,7 @@ fn general(app: &App, ui: &mut Ui, st: &mut PublishState) {
                 .file
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Graphic1.pdf".into());
+                .unwrap_or_else(|| format!("{}.pdf", crate::app::App::untitled_name()));
             crate::files::Dialog::new()
                 .add_filter("PDF (*.pdf)", &["pdf"])
                 .set_file_name(name)

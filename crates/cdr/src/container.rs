@@ -38,6 +38,50 @@ pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::
     None
 }
 
+/// Whether the package's preview of the second page is a spread, twice
+/// as wide as the first page's at the same height: the program that
+/// wrote it draws a book on facing pages so, its first page alone. It
+/// tells facing pages in files whose `mcfg` flag is not known (version
+/// 20, #5057: page 1 previewed 128 x 180, page 2 256 x 180).
+pub fn previews_show_spreads(bytes: &[u8], container: &Container) -> bool {
+    if container.kind == ContainerKind::Riff {
+        return false;
+    }
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    let mut size = |name: &str| -> Option<(u32, u32)> {
+        let f = archive.by_name(name).ok()?;
+        let mut head = [0u8; 24];
+        f.take(24).read_exact(&mut head).ok()?;
+        png_size(&head)
+    };
+    match (size("previews/page1.png"), size("previews/page2.png")) {
+        (Some((w1, h1)), Some((w2, h2))) => spread_of(w1, h1, w2, h2),
+        _ => false,
+    }
+}
+
+/// Width and height from the start of a PNG file (its `IHDR`).
+fn png_size(head: &[u8; 24]) -> Option<(u32, u32)> {
+    if &head[..8] != b"\x89PNG\r\n\x1a\n" || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    Some((w, h))
+}
+
+/// A second page's preview `w2` x `h2` is the spread of two pages
+/// previewed `w1` x `h1` each.
+fn spread_of(w1: u32, h1: u32, w2: u32, h2: u32) -> bool {
+    if w1 < 8 || h1 < 8 || h1.abs_diff(h2) > 2 {
+        return false;
+    }
+    let ratio = w2 as f64 / w1 as f64;
+    (1.9..=2.1).contains(&ratio)
+}
+
 /// The document's primary colour mode, from the `ColorModel` of the
 /// `color/color.xml` member of a ZIP file (`Rgb` or `Cmyk`): what an
 /// RGB document saved its drawing as (#3425). `None` for RIFF files and
@@ -701,6 +745,41 @@ mod tests {
             .0
             .cmyk_profile
             .is_none());
+    }
+
+    /// #5057: a version 20 book on facing pages has no known flag; its
+    /// package previews the second page as a spread, twice as wide as
+    /// the first page alone at the same height.
+    #[test]
+    fn previews_of_a_spread_tell_facing_pages() {
+        let png = |w: u32, h: u32| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0]);
+            b
+        };
+        let spreads = |members: &[(&str, Vec<u8>)]| {
+            let bytes = zip_file(members);
+            let c = detect(&bytes).expect("container");
+            previews_show_spreads(&bytes, &c)
+        };
+        assert!(spreads(&[
+            ("previews/page1.png", png(128, 180)),
+            ("previews/page2.png", png(256, 180)),
+        ]));
+        // Pages previewed alone, a single page, and no previews.
+        assert!(!spreads(&[
+            ("previews/page1.png", png(128, 180)),
+            ("previews/page2.png", png(128, 180)),
+        ]));
+        assert!(!spreads(&[("previews/page1.png", png(128, 180))]));
+        assert!(!spreads(&[]));
+        // A wide second page of another height is a page of its own size.
+        assert!(!spreads(&[
+            ("previews/page1.png", png(128, 180)),
+            ("previews/page2.png", png(256, 90)),
+        ]));
     }
 
     #[test]

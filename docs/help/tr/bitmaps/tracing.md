@@ -111,6 +111,8 @@ tıklayarak onları ilk renkte birleştirin; bir rengin örneğine tıklayarak
 eğrilerini başka bir renkle çizin. Resmi yeniden izleyen bir ayarı
 değiştirmek, önceki ize ait olan bu düzenlemeleri unutur.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Sıfırla, geri al ve yinele {#steps}
 
 Ayarlar panelinin altında [[dialog.reset]] ön ayarın ayarlarını geri getirir

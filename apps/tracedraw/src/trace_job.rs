@@ -92,12 +92,9 @@ fn trace_one(
         first_step(enlarge, &img, settings),
         settings.optimize && !settings.centerline,
     );
-    if enlarge {
-        crate::upscale::trace_unless(&img, settings, true, Some(cancel))
-    } else {
-        let traced = crate::trace::trace_unless(&img, settings, Some(cancel))?;
-        Some((traced, crate::trace::last_stroke_width_px()))
-    }
+    // Traced as the dialog's preview traces it, so what OK places is
+    // what the preview showed.
+    crate::trace_preview::trace_placed(&img, settings, enlarge, Some(cancel))
 }
 
 impl App {

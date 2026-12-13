@@ -4,13 +4,17 @@
 //! scroll bar, the mouse wheel or the arrow, Page Up/Down, Home and End
 //! keys. Pages are drawn when they first come into view and again only
 //! when the pane's width changes.
+//!
+//! The drawing is read and its pages are drawn on a thread of their own
+//! ([`crate::PreviewWork`], #5735): the Explorer waits on this window, so
+//! nothing slow is done on its thread. A page shows as white paper until
+//! its picture comes.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use tracedraw_core::Document;
 use windows::core::{implement, w, Interface, Ref, BOOL, GUID, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, E_FAIL, E_NOINTERFACE, E_NOTIMPL, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT,
@@ -39,23 +43,29 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandlerFrame, IPreviewHandler_Impl};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetScrollInfo,
-    GetWindowLongPtrW, IsWindow, LoadCursorW, RegisterClassW, SetParent, SetWindowLongPtrW,
-    SetWindowPos, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG, SB_BOTTOM,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SetParent,
+    SetWindowLongPtrW, SetWindowPos, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG, SB_BOTTOM,
     SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
     SB_VERT, SCROLLINFO, SIF_ALL, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE,
-    SWP_NOACTIVATE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    SWP_NOACTIVATE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_VSCROLL, WNDCLASSW, WS_CHILD,
     WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 
-use super::com::{read_stream, FONTS, LIVE};
-use crate::Slot;
+use super::com::{read_stream, Busy, FONTS, LIVE};
+use crate::{PreviewNews, PreviewWork, Slot};
 
 /// The grey round the pages, and the line round each.
 const DESK: COLORREF = COLORREF(0x00E6_E6E6);
 const EDGE: COLORREF = COLORREF(0x00A0_A0A0);
 /// Pixels one arrow key or one notch of the wheel moves.
 const STEP: i32 = 48;
+/// Posted to the pane's window by its worker: there is news to take.
+const NEWS: u32 = WM_APP + 1;
+/// How long `DoPreview` waits to learn that a file cannot be read, so
+/// that the Explorer says so itself as before; a drawing that takes
+/// longer to read shows when it is read.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[implement(IPreviewHandler, IInitializeWithStream, IObjectWithSite, IOleWindow)]
 pub(crate) struct Previewer {
@@ -153,17 +163,21 @@ impl IPreviewHandler_Impl for Previewer_Impl {
             return Ok(());
         }
         FONTS.call_once(tracedraw_text::install);
-        let doc = {
-            let data = self.data.borrow();
-            let bytes = data.as_deref().ok_or(windows::core::Error::from(E_FAIL))?;
-            std::panic::catch_unwind(|| crate::preview_document(bytes))
-                .ok()
-                .flatten()
-                .ok_or(windows::core::Error::from(E_FAIL))?
-        };
-        // The file's bytes are not needed once the drawing is read.
-        *self.data.borrow_mut() = None;
-        let pane = Box::new(Pane::new(doc));
+        let bytes = self
+            .data
+            .borrow_mut()
+            .take()
+            .ok_or(windows::core::Error::from(E_FAIL))?;
+        // Read and drawn off this thread (#5735); the worker posts to the
+        // window, once there is one, and keeps the library loaded.
+        let target = Arc::new(AtomicIsize::new(0));
+        let to = target.clone();
+        let work = PreviewWork::start(bytes, Busy::new(), move || tell(&to))
+            .ok_or(windows::core::Error::from(E_FAIL))?;
+        if work.read_within(READ_WAIT) == Some(false) {
+            return Err(E_FAIL.into());
+        }
+        let pane = Box::new(Pane::new(work));
         let instance = module();
         let class = window_class(instance)?;
         let r = self.rect.get();
@@ -188,6 +202,9 @@ impl IPreviewHandler_Impl for Previewer_Impl {
         match made {
             Ok(h) => {
                 self.hwnd.set(h);
+                // News from before the window was there is taken now.
+                target.store(h.0 as isize, Ordering::SeqCst);
+                tell(&target);
                 Ok(())
             }
             Err(e) => {
@@ -314,31 +331,56 @@ thread_local! {
     static TAKEN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Tell the pane's window (its handle in `target`, 0 while there is
+/// none) that its worker has news.
+fn tell(target: &AtomicIsize) {
+    let h = target.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), NEWS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// A page's picture in the pane.
+#[derive(Clone)]
+enum Drawn {
+    /// Not asked for at this width.
+    No,
+    /// Asked of the worker.
+    Asked,
+    /// Drawn (BGRA); an empty picture for a page that could not be.
+    Done((u32, u32, Vec<u8>)),
+}
+
 /// What the pane's window shows.
 struct Pane {
-    doc: Document,
+    work: PreviewWork,
+    /// The pages' sizes; none until the drawing is read.
     sizes: Vec<(f64, f64)>,
     /// The width the pages were laid out and drawn for.
     width: i32,
     slots: Vec<Slot>,
     total: i32,
     scroll: i32,
-    /// Each page as drawn for `width` (BGRA), or `None` while not drawn;
-    /// an empty picture for one that could not be drawn.
-    drawn: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Counts the layouts made: a page asked for an earlier one is not
+    /// taken.
+    layout: u32,
+    /// Each page as drawn for `width`.
+    drawn: Vec<Drawn>,
 }
 
 impl Pane {
-    fn new(doc: Document) -> Self {
-        let sizes = crate::page_sizes(&doc);
+    fn new(work: PreviewWork) -> Self {
         Pane {
-            drawn: vec![None; sizes.len()],
-            doc,
-            sizes,
+            work,
+            sizes: Vec::new(),
             width: 0,
             slots: Vec::new(),
             total: 0,
             scroll: 0,
+            layout: 1,
+            drawn: Vec::new(),
         }
     }
 
@@ -348,27 +390,58 @@ impl Pane {
             let (slots, total) = crate::preview_layout(&self.sizes, width);
             self.slots = slots;
             self.total = total;
-            self.drawn.iter_mut().for_each(|d| *d = None);
+            self.drawn = vec![Drawn::No; self.slots.len()];
+            self.layout = self.layout.wrapping_add(1).max(1);
+            self.work.lay_out(self.layout);
         }
+    }
+
+    /// Take what the worker made. True when the pages' places changed
+    /// (the drawing was just read).
+    fn take_news(&mut self, width: i32) -> bool {
+        let mut read = false;
+        for news in self.work.take() {
+            match news {
+                PreviewNews::Read(sizes) => {
+                    self.sizes = sizes;
+                    self.width = 0;
+                    self.lay_out(width);
+                    read = true;
+                }
+                PreviewNews::Unreadable => {}
+                PreviewNews::Page {
+                    index,
+                    layout,
+                    picture,
+                } => {
+                    if layout == self.layout {
+                        if let Some(d) = self.drawn.get_mut(index) {
+                            *d = Drawn::Done(picture.unwrap_or((0, 0, Vec::new())));
+                        }
+                    }
+                }
+            }
+        }
+        read
     }
 
     fn scroll_to(&mut self, pos: i32, height: i32) {
         self.scroll = pos.clamp(0, (self.total - height).max(0));
     }
 
+    /// Page `i`'s picture when it is drawn; asked of the worker when it
+    /// is not, and shown once that tells.
     fn page(&mut self, i: usize) -> Option<&(u32, u32, Vec<u8>)> {
-        if self.drawn[i].is_none() {
-            let w = self.slots[i].w.max(1) as u32;
-            let doc = &self.doc;
-            let pic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::page_bgra(doc, i, w)
-            }))
-            .ok()
-            .flatten()
-            .unwrap_or((0, 0, Vec::new()));
-            self.drawn[i] = Some(pic);
+        let w = self.slots.get(i)?.w.max(1) as u32;
+        let d = self.drawn.get_mut(i)?;
+        if matches!(d, Drawn::No) {
+            self.work.draw(i, w, self.layout);
+            *d = Drawn::Asked;
         }
-        self.drawn[i].as_ref().filter(|p| p.0 > 0 && p.1 > 0)
+        match d {
+            Drawn::Done(p) if p.0 > 0 && p.1 > 0 => Some(p),
+            _ => None,
+        }
     }
 }
 
@@ -517,6 +590,19 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_PAINT => {
             if let Some(pane) = pane_of(hwnd) {
                 paint(hwnd, pane);
+                return LRESULT(0);
+            }
+        }
+        NEWS => {
+            if let Some(pane) = pane_of(hwnd) {
+                let r = client(hwnd);
+                if pane.take_news(r.right.max(1)) {
+                    pane.scroll_to(pane.scroll, r.bottom);
+                    update_bar(hwnd, pane, r.bottom);
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return LRESULT(0);
             }
         }

@@ -213,6 +213,8 @@ pub mod monitor;
 // TraceDraw: a pen's pressure on X11 and macOS (vendor/README.md).
 #[allow(dead_code)]
 mod pen_pressure;
+#[cfg(free_unix)]
+mod pinch_scale;
 // TraceDraw: a window's size bounds follow the monitor's scaling on
 // Windows (vendor/README.md, #2487).
 #[cfg(windows_platform)]

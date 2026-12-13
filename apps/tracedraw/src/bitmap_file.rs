@@ -261,7 +261,7 @@ pub fn read(bytes: &[u8]) -> Result<ReadPicture, String> {
     if let Some(p) = read_palette_tiff(bytes) {
         return Ok(p);
     }
-    if let Some(p) = read_lab_tiff(bytes) {
+    if let Some(p) = read_lab_tiff_chunks(bytes).or_else(|| read_lab_tiff(bytes)) {
         return Ok(p);
     }
     if let Some(p) = read_jpeg_direct(bytes) {
@@ -270,11 +270,71 @@ pub fn read(bytes: &[u8]) -> Result<ReadPicture, String> {
     read_within(bytes, crate::files::picture_decode_limit())
 }
 
+/// Each frame can be decoded by the regular TIFF paths by changing the
+/// first IFD pointer. Strip and tile offsets remain absolute.
+pub(crate) fn tiff_frame_headers(bytes: &[u8]) -> Result<Vec<(usize, Vec<u8>)>, String> {
+    let magic = bytes.get(..4);
+    let (at, big, le) = match magic {
+        Some(b"II*\0") => (4, false, true),
+        Some(b"MM\0*") => (4, false, false),
+        Some(b"II+\0") => (8, true, true),
+        Some(b"MM\0+") => (8, true, false),
+        _ => return Ok(Vec::new()),
+    };
+    let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes))
+        .map_err(|e| e.to_string())?;
+    let mut headers = Vec::new();
+    loop {
+        let offset = dec.ifd_pointer().ok_or("missing TIFF frame directory")?.0;
+        let header = if big {
+            if le { offset.to_le_bytes() } else { offset.to_be_bytes() }.to_vec()
+        } else {
+            let offset = u32::try_from(offset).map_err(|e| e.to_string())?;
+            if le { offset.to_le_bytes() } else { offset.to_be_bytes() }.to_vec()
+        };
+        headers.push((at, header));
+        if !dec.more_images() { break; }
+        dec.next_image().map_err(|e| e.to_string())?;
+    }
+    Ok(headers)
+}
+
+#[test]
+fn tiff_frame_headers_keep_each_frames_pixels_and_dpi() {
+    use tiff::encoder::{colortype::RGB8, Rational, TiffEncoder};
+    let mut file = std::io::Cursor::new(Vec::new());
+    {
+        let mut enc = TiffEncoder::new_big(&mut file).unwrap();
+        for (color, dpi) in [([1, 2, 3], 150), ([4, 5, 6], 300)] {
+            let mut image = enc.new_image::<RGB8>(1, 1).unwrap();
+            image.resolution(tiff::tags::ResolutionUnit::Inch, Rational { n: dpi, d: 1 });
+            image.write_data(&color).unwrap();
+        }
+    }
+    let mut bytes = file.into_inner();
+    let frames = tiff_frame_headers(&bytes).unwrap();
+    assert_eq!(frames.len(), 2);
+    for ((at, header), (color, dpi)) in frames.into_iter().zip([
+        ([1, 2, 3, 255], 150.0), ([4, 5, 6, 255], 300.0),
+    ]) {
+        bytes[at..at + header.len()].copy_from_slice(&header);
+        assert_eq!(crate::image_dpi::resolution(&bytes), Some((dpi, dpi)));
+        assert_eq!(read(&bytes).unwrap().rgba.get_pixel(0, 0).0, color);
+    }
+}
+
 /// Read a picture file through the image library within `limit` bytes;
 /// a TIFF the library turns away (too large for its memory guard, extra
 /// channels it takes no colour from) is read again strip by strip or
 /// tile by tile ([`read_tiff_by_chunks`], #4036).
 fn read_within(bytes: &[u8], limit: u64) -> Result<ReadPicture, String> {
+    // A 16-bit PNG: read row by row, its low bits dithered into the
+    // eight the screen shows (#5010).
+    if png_bit_depth(bytes) == Some(16) {
+        if let Some(p) = read_png_by_rows(bytes, picture_pixel_budget(limit)) {
+            return Ok(p);
+        }
+    }
     match crate::files::decode_picture_within(bytes, limit) {
         Ok(img) => Ok(ReadPicture {
             rgba: crate::files::rgba8_of(img)?,
@@ -282,7 +342,211 @@ fn read_within(bytes: &[u8], limit: u64) -> Result<ReadPicture, String> {
             mode: file_mode(bytes),
             from_jpeg: false,
         }),
-        Err(e) => read_tiff_by_chunks(bytes, picture_pixel_budget(limit)).ok_or_else(|| e.to_string()),
+        Err(e) => read_png_by_rows(bytes, picture_pixel_budget(limit))
+            .or_else(|| read_tiff_by_chunks(bytes, picture_pixel_budget(limit)))
+            .ok_or_else(|| e.to_string()),
+    }
+}
+
+/// The bit depth a PNG's header gives, `None` for another file.
+fn png_bit_depth(bytes: &[u8]) -> Option<u8> {
+    (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR".as_slice()))
+        .then(|| bytes.get(24).copied())
+        .flatten()
+}
+
+/// The 4 x 4 ordered dither thresholds, in sixteenths.
+const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+/// A 16-bit sample as 8 bits for the pixel at `x`, `y`: its low bits
+/// decide, through a pattern fixed to the picture's pixels, whether it
+/// rounds up, so a smooth 16-bit gradient shows no bands and a picture
+/// read twice gives the same pixels.
+fn dither16(v: u16, x: usize, y: usize) -> u8 {
+    let scaled = u32::from(v) * 255 * 16 / 65535;
+    let t = u32::from(BAYER4[y & 3][x & 3]);
+    ((scaled + t) / 16).min(255) as u8
+}
+
+/// Adam7 starting column and row, then their strides, in pass order.
+const PNG_ADAM7_PASSES: [(u32, u32, u32, u32); 7] = [
+    (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+    (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+];
+
+/// Read an oversized PNG one scanline at a time, including Adam7 passes. Only
+/// the sampled output and the decoder's row buffers reside in memory.
+fn read_png_by_rows(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture> {
+    if max_pixels == 0 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || file_mode(bytes) == FileMode::Lab
+    {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let (w, h) = (info.width, info.height);
+    let interlaced = info.interlaced;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let orientation = info.exif_metadata.as_deref()
+        .and_then(image::metadata::Orientation::from_exif_chunk)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (color, depth) = reader.output_color_type();
+    let wide = depth == png::BitDepth::Sixteen;
+    if (!wide && depth != png::BitDepth::Eight) || color == png::ColorType::Indexed {
+        return None;
+    }
+    let scale = (max_pixels as f64 / (f64::from(w) * f64::from(h))).sqrt().min(1.0);
+    let ow = ((f64::from(w) * scale) as u32).max(1).min(w);
+    let oh = ((f64::from(h) * scale) as u32).max(1).min(h);
+    // A very wide or tall source can round up the shorter dimension.
+    let ow = (u64::from(ow).min(max_pixels / u64::from(oh).min(max_pixels))) as u32;
+    let oh = (u64::from(oh).min(max_pixels / u64::from(ow))) as u32;
+    let len = usize::try_from(u64::from(ow) * u64::from(oh)).ok()?.checked_mul(4)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0);
+    let mut written = 0usize;
+    let stride = color.samples() * if wide { 2 } else { 1 };
+    let passes: &[_] = if interlaced { &PNG_ADAM7_PASSES } else { &[(0, 0, 1, 1)] };
+    for (pass, &(x0, y0, x_step, y_step)) in passes.iter().enumerate() {
+        if x0 >= w { continue; }
+        for (line, sy) in (y0..h).step_by(y_step as usize).enumerate() {
+            let row = reader.next_interlaced_row().ok()??;
+            match row.interlace() {
+                png::InterlaceInfo::Adam7(actual) if interlaced
+                    && *actual == png::Adam7Info::new((pass + 1) as u8, line as u32, w) => {}
+                png::InterlaceInfo::Null(_) if !interlaced => {}
+                _ => return None,
+            }
+            // Invert floor(dy * h / oh); downsampling has at most one
+            // destination row per source row.
+            let dy = (u64::from(sy) * u64::from(oh)).div_ceil(u64::from(h));
+            if dy >= u64::from(oh) || dy * u64::from(h) / u64::from(oh) != u64::from(sy) {
+                continue;
+            }
+            for dx in 0..ow {
+                let sx = (u64::from(dx) * u64::from(w) / u64::from(ow)) as u32;
+                let Some(pass_x) = sx.checked_sub(x0) else { continue; };
+                if pass_x % x_step != 0 { continue; }
+                let at = ((pass_x / x_step) as usize).checked_mul(stride)?;
+                let samples = row.data().get(at..at.checked_add(stride)?)?;
+                let rgba = if wide {
+                    let sample = |i: usize| {
+                        let bytes: [u8; 2] = samples.get(i * 2..i * 2 + 2)?.try_into().ok()?;
+                        Some(u16::from_be_bytes(bytes))
+                    };
+                    let color_at = |i| Some(dither16(sample(i)?, sx as usize, sy as usize));
+                    let alpha_at = |i| Some(((u32::from(sample(i)?) * 255 + 32767) / 65535) as u8);
+                    match color {
+                        png::ColorType::Rgba => [color_at(0)?, color_at(1)?, color_at(2)?, alpha_at(3)?],
+                        png::ColorType::Rgb => [color_at(0)?, color_at(1)?, color_at(2)?, 255],
+                        png::ColorType::GrayscaleAlpha => {
+                            let v = color_at(0)?;
+                            [v, v, v, alpha_at(1)?]
+                        }
+                        png::ColorType::Grayscale => {
+                            let v = color_at(0)?;
+                            [v, v, v, 255]
+                        }
+                        png::ColorType::Indexed => return None,
+                    }
+                } else {
+                    match samples {
+                        [r, g, b, a] => [*r, *g, *b, *a],
+                        [r, g, b] => [*r, *g, *b, 255],
+                        [v, a] => [*v, *v, *v, *a],
+                        [v] => [*v, *v, *v, 255],
+                        _ => return None,
+                    }
+                };
+                let dst = (dy as usize * ow as usize + dx as usize) * 4;
+                pixels.get_mut(dst..dst + 4)?.copy_from_slice(&rgba);
+                written += 1;
+            }
+        }
+    }
+    if written != len / 4 { return None; }
+    reader.finish().ok()?;
+    let rgba = image::RgbaImage::from_raw(ow, oh, pixels)?;
+    let mut img = image::DynamicImage::ImageRgba8(rgba);
+    img.apply_orientation(orientation);
+    Some(ReadPicture { rgba: img.into_rgba8(), planes: None, mode: file_mode(bytes), from_jpeg: false })
+}
+
+#[test]
+fn png_row_fallback_obeys_the_pixel_budget_and_preserves_alpha() {
+    let source = image::RgbaImage::from_fn(32, 32, |x, y| image::Rgba([x as u8, y as u8, 90, 127]));
+    let bytes = crate::bitmap_fx::encode(&source).unwrap();
+    assert!(crate::files::decode_picture_within(&bytes, 256).is_err());
+    let scaled = read_within(&bytes, 256).unwrap().rgba;
+    assert_eq!(scaled.dimensions(), (8, 8));
+    assert_eq!(*scaled.get_pixel(5, 3), image::Rgba([20, 12, 90, 127]));
+    assert!(read_png_by_rows(&bytes, 0).is_none());
+    assert!(read_png_by_rows(&bytes[..32], 64).is_none());
+}
+
+#[test]
+fn png_row_reader_dithers_16_bit_samples_with_a_bounded_output() {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Sixteen);
+    let samples = [32_896u16 + 128, 51_400, 19_789, 30_001];
+    let row = samples.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+    encoder.write_header().unwrap().write_image_data(&row.repeat(64)).unwrap();
+
+    let source = read_png_by_rows(&bytes, 64).expect("16-bit PNG");
+    let reds = source.rgba.pixels().map(|px| px.0[0])
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(reds, [128, 129].into());
+    assert!(source.rgba.pixels().all(|px| px.0[1..] == [200, 77, 117]));
+    let reduced = read_png_by_rows(&bytes, 16).expect("bounded 16-bit PNG");
+    assert_eq!(reduced.rgba.dimensions(), (4, 4));
+}
+
+#[test]
+fn png_row_fallback_reads_adam7_without_a_full_frame() {
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32fast::hash(&out[start..]).to_be_bytes());
+    }
+    for (w, h) in [(21u32, 23u32), (1, 31), (29, 1)] {
+        let source = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([x as u8, y as u8, (x * y) as u8, 130 - y as u8])
+        });
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        for (x0, y0, dx, dy) in PNG_ADAM7_PASSES {
+            if x0 >= w { continue; }
+            for y in (y0..h).step_by(dy as usize) {
+                enc.write_all(&[0]).unwrap(); // filter: none
+                for x in (x0..w).step_by(dx as usize) {
+                    enc.write_all(&source.get_pixel(x, y).0).unwrap();
+                }
+            }
+        }
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = w.to_be_bytes().to_vec();
+        header.extend(h.to_be_bytes());
+        header.extend([8, 6, 0, 0, 1]);
+        chunk(&mut bytes, b"IHDR", &header);
+        chunk(&mut bytes, b"IDAT", &enc.finish().unwrap());
+        chunk(&mut bytes, b"IEND", &[]);
+        assert_eq!(image::load_from_memory(&bytes).unwrap().into_rgba8(), source);
+        for budget in [1, 17, 91, u64::from(w) * u64::from(h)] {
+            let got = read_png_by_rows(&bytes, budget).unwrap().rgba;
+            assert!(u64::from(got.width()) * u64::from(got.height()) <= budget);
+            for (x, y, px) in got.enumerate_pixels() {
+                assert_eq!(px, source.get_pixel(x * w / got.width(), y * h / got.height()));
+            }
+        }
     }
 }
 
@@ -312,6 +576,82 @@ enum TiffInks {
 /// their alpha (an extra channel the file marks as alpha) and with any
 /// other extra channels (a picture's saved selections) left out.
 pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture> {
+    read_tiff_frame_by_chunks(bytes, max_pixels, 0)
+}
+
+/// The number of pictures (frames, pages) a TIFF holds (#5012): 1 for a
+/// TIFF of one picture, 0 for bytes that are not a TIFF the reader opens.
+pub fn tiff_frame_count(bytes: &[u8]) -> usize {
+    let tiff_magic = [&b"II*\0"[..], b"MM\0*", b"II+\0", b"MM\0+"];
+    if !tiff_magic.iter().any(|m| bytes.starts_with(m)) {
+        return 0;
+    }
+    let Ok(mut dec) = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)) else {
+        return 0;
+    };
+    let mut n = 1;
+    // A damaged chain of pictures (one pointing back) stops at a bound.
+    while n < 10_000 && dec.more_images() {
+        if dec.next_image().is_err() {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Picture `frame` (0 the first) of a multi-picture TIFF (#5012): its
+/// pixels and colour mode, and the resolution it records (dots per inch
+/// across and down), read one strip or tile at a time.
+pub fn read_tiff_frame(bytes: &[u8], frame: usize) -> Option<(ReadPicture, Option<(f64, f64)>)> {
+    let msb_first = lsb_first_tiff(bytes);
+    let bytes = msb_first.as_deref().unwrap_or(bytes);
+    let pic = read_tiff_frame_by_chunks(
+        bytes,
+        picture_pixel_budget(crate::files::picture_decode_limit()),
+        frame,
+    )?;
+    Some((pic, tiff_frame_dpi(bytes, frame)))
+}
+
+/// The resolution picture `frame` of a TIFF records, dots per inch.
+fn tiff_frame_dpi(bytes: &[u8], frame: usize) -> Option<(f64, f64)> {
+    use tiff::decoder::ifd::Value;
+    use tiff::tags::Tag;
+    let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)).ok()?;
+    dec.seek_to_image(frame).ok()?;
+    let ratio = |v: Value| -> Option<f64> {
+        match v {
+            Value::Rational(n, d) if d != 0 => Some(n as f64 / d as f64),
+            Value::Unsigned(n) => Some(n as f64),
+            Value::Short(n) => Some(n as f64),
+            _ => None,
+        }
+    };
+    let x = ratio(dec.find_tag(Tag::XResolution).ok()??)?;
+    let y = dec
+        .find_tag(Tag::YResolution)
+        .ok()
+        .flatten()
+        .and_then(ratio)
+        .unwrap_or(x);
+    let unit = dec
+        .find_tag_unsigned::<u16>(Tag::ResolutionUnit)
+        .ok()
+        .flatten()
+        .unwrap_or(2);
+    let per_inch = match unit {
+        3 => 2.54,
+        2 => 1.0,
+        _ => return None,
+    };
+    let (x, y) = (x * per_inch, y * per_inch);
+    (x.is_finite() && y.is_finite() && (1.0..=100_000.0).contains(&x) && (1.0..=100_000.0).contains(&y))
+        .then_some((x, y))
+}
+
+/// [`read_tiff_by_chunks`] for picture `frame` of the file.
+fn read_tiff_frame_by_chunks(bytes: &[u8], max_pixels: u64, frame: usize) -> Option<ReadPicture> {
     use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
     use tiff::tags::Tag;
     let tiff_magic = [&b"II*\0"[..], b"MM\0*", b"II+\0", b"MM\0+"];
@@ -335,6 +675,9 @@ pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture>
     let mut dec = Decoder::new(std::io::Cursor::new(bytes))
         .ok()?
         .with_limits(limits);
+    if frame > 0 {
+        dec.seek_to_image(frame).ok()?;
+    }
     let (w, h) = dec.dimensions().ok()?;
     if w == 0 || h == 0 {
         return None;
@@ -387,7 +730,7 @@ pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture>
         .ok()
         .flatten()
         == Some(2);
-    if planar && (inks == TiffInks::Cmyk || dec.get_chunk_type() != ChunkType::Strip) {
+    if planar && dec.get_chunk_type() != ChunkType::Strip {
         return None;
     }
     if u64::from(w) * u64::from(h) > max_pixels {
@@ -396,6 +739,10 @@ pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture>
     let (ow, oh) = (w, h);
     let out_len = usize::try_from(u64::from(ow) * u64::from(oh) * 4).ok()?;
     let mut out = vec![0u8; out_len];
+    let planar_cmyk = planar && inks == TiffInks::Cmyk;
+    // Store the four ink planes in the output buffer until they can be
+    // converted together. Only an extra alpha plane needs its own storage.
+    let mut cmyk_alpha = (planar_cmyk && alpha).then(|| vec![0u8; out_len / 4]);
     if !alpha {
         for px in out.chunks_exact_mut(4) {
             px[3] = 255;
@@ -482,6 +829,14 @@ pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture>
                     let mut rgba = [None; 4];
                     if planar {
                         let v = value(0);
+                        if planar_cmyk {
+                            if sample_of_plane < 4 {
+                                out[o * 4 + sample_of_plane] = v;
+                            } else if let Some(plane) = &mut cmyk_alpha {
+                                plane[o] = v;
+                            }
+                            continue;
+                        }
                         match (inks, sample_of_plane) {
                             (TiffInks::Grey, 0) => rgba = [Some(v), Some(v), Some(v), None],
                             (TiffInks::Rgb, c @ 0..=2) => rgba[c] = Some(v),
@@ -513,6 +868,18 @@ pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture>
                     }
                 }
             }
+        }
+    }
+    if planar_cmyk {
+        for (i, p) in out.chunks_exact_mut(4).enumerate() {
+            let a = cmyk_alpha.as_ref().map_or(255, |plane| plane[i]);
+            let denom = if premultiplied && a > 0 { f32::from(a) } else { 255.0 };
+            let remaining = |v: u8| 1.0 - (f32::from(v) / denom).min(1.0);
+            let k = remaining(p[3]);
+            for channel in &mut p[..3] {
+                *channel = (remaining(*channel) * k * 255.0).round() as u8;
+            }
+            p[3] = a;
         }
     }
     let rgba = image::RgbaImage::from_raw(ow, oh, out)?;
@@ -751,6 +1118,13 @@ pub fn encode_as(img: &image::RgbaImage, mode: FileMode) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether `bytes` is a Duotone Photoshop file (colour mode 8): it comes
+/// in as its grey picture, its inks and their curves not read (#3025).
+pub fn psd_is_duotone(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"8BPS")
+        && bytes.get(24..26).map(|b| u16::from_be_bytes([b[0], b[1]])) == Some(8)
+}
+
 /// The bitmaps a Photoshop file gave keep its colour mode: a Bitmap
 /// (1-bit), Grayscale, Duotone or Indexed file came in as RGB (#3025).
 pub fn keep_psd_mode(bytes: &[u8], shapes: &mut [Shape]) {
@@ -903,19 +1277,17 @@ fn lsb_first_tiff(bytes: &[u8]) -> Option<Vec<u8>> {
 /// its colour map (TIFF 6.0, section 5: 16-bit red, then green, then
 /// blue levels).
 fn read_palette_tiff(bytes: &[u8]) -> Option<ReadPicture> {
-    let tags = TiffTags::new(bytes)?;
-    let (photometric, at) = tags.short(262)?;
-    if photometric != 3 {
-        return None;
-    }
-    let mut grey = bytes.to_vec();
-    let one = if tags.le { [1, 0] } else { [0, 1] };
-    grey.get_mut(at..at + 2)?.copy_from_slice(&one);
+    let (at, le) = tiff_photometric(bytes, 3)?;
+    let grey = PhotometricInput {
+        cursor: std::io::Cursor::new(bytes),
+        at: at as u64,
+        replacement: if le { [1, 0] } else { [0, 1] },
+    };
     let limit = usize::try_from(crate::files::picture_decode_limit()).unwrap_or(usize::MAX);
     let mut limits = tiff::decoder::Limits::default();
     limits.decoding_buffer_size = limits.decoding_buffer_size.max(limit);
     limits.intermediate_buffer_size = limits.intermediate_buffer_size.max(limit);
-    let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(grey.as_slice()))
+    let mut dec = tiff::decoder::Decoder::new(grey)
         .ok()?
         .with_limits(limits);
     let bits = match dec.colortype().ok()? {
@@ -930,29 +1302,32 @@ fn read_palette_tiff(bytes: &[u8]) -> Option<ReadPicture> {
         return None;
     }
     let (w, h) = dec.dimensions().ok()?;
-    let tiff::decoder::DecodingResult::U8(data) = dec.read_image().ok()? else {
+    let pixels = u64::from(w) * u64::from(h);
+    if w == 0 || h == 0 || pixels > picture_pixel_budget(limit as u64) {
         return None;
-    };
-    let row = (w as usize * usize::from(bits)).div_ceil(8);
-    let level = |v: u16| (v >> 8) as u8;
+    }
+    let (cw, ch) = dec.chunk_dimensions();
+    if cw == 0 || ch == 0 { return None; }
+    let across = w.div_ceil(cw);
+    let chunks = across.checked_mul(h.div_ceil(ch))?;
     let mut rgba = image::RgbaImage::new(w, h);
-    for (y, line) in data.chunks(row).take(h as usize).enumerate() {
-        for x in 0..w as usize {
-            let bit = x * usize::from(bits);
-            let byte = *line.get(bit / 8)?;
-            let i = if bits == 8 {
-                usize::from(byte)
-            } else {
-                let shift = 8 - usize::from(bits) - bit % 8;
-                usize::from(byte >> shift) & (colors - 1)
-            };
-            let px = [
-                level(map[i]),
-                level(map[colors + i]),
-                level(map[2 * colors + i]),
-                255,
-            ];
-            rgba.put_pixel(x as u32, y as u32, image::Rgba(px));
+    for k in 0..chunks {
+        let (dw, dh) = dec.chunk_data_dimensions(k);
+        let x0 = (k % across) * cw;
+        let y0 = (k / across) * ch;
+        let tiff::decoder::DecodingResult::U8(data) = dec.read_chunk(k).ok()? else {
+            return None;
+        };
+        let row = (dw as usize).checked_mul(usize::from(bits))?.div_ceil(8);
+        if row == 0 || data.len() < row.checked_mul(dh as usize)? { return None; }
+        for (y, line) in data.chunks_exact(row).take(dh.min(h - y0) as usize).enumerate() {
+            for x in 0..dw.min(w - x0) as usize {
+                let bit = x * usize::from(bits);
+                let byte = *line.get(bit / 8)?;
+                let i = usize::from(byte >> (8 - usize::from(bits) - bit % 8)) & (colors - 1);
+                let px = [map[i], map[colors + i], map[2 * colors + i]].map(|v| (v >> 8) as u8);
+                rgba.put_pixel(x0 + x as u32, y0 + y as u32, image::Rgba([px[0], px[1], px[2], 255]));
+            }
         }
     }
     Some(ReadPicture {
@@ -961,6 +1336,108 @@ fn read_palette_tiff(bytes: &[u8]) -> Option<ReadPicture> {
         mode: FileMode::Indexed,
         from_jpeg: false,
     })
+}
+
+/// Look up the inline SHORT photometric tag in a TIFF or BigTIFF IFD.
+fn tiff_photometric(bytes: &[u8], expected: u64) -> Option<(usize, bool)> {
+    let (le, big) = match bytes.get(..4)? {
+        b"II*\0" => (true, false),
+        b"MM\0*" => (false, false),
+        b"II+\0" => (true, true),
+        b"MM\0+" => (false, true),
+        _ => return None,
+    };
+    let number = |at: usize, len: usize| -> Option<u64> {
+        let value = bytes.get(at..at.checked_add(len)?)?;
+        let mut out = [0; 8];
+        if le {
+            out.get_mut(..len)?.copy_from_slice(value);
+            Some(u64::from_le_bytes(out))
+        } else {
+            out.get_mut(8 - len..)?.copy_from_slice(value);
+            Some(u64::from_be_bytes(out))
+        }
+    };
+    let (ifd, prefix, step, count_size) = if big {
+        if number(4, 2)? != 8 || number(6, 2)? != 0 { return None; }
+        (usize::try_from(number(8, 8)?).ok()?, 8, 20, 8)
+    } else {
+        (usize::try_from(number(4, 4)?).ok()?, 2, 12, 4)
+    };
+    let count = usize::try_from(number(ifd, prefix)?).ok()?;
+    let start = ifd.checked_add(prefix)?;
+    let end = start.checked_add(count.checked_mul(step)?)?;
+    bytes.get(start..end)?;
+    for entry in (start..end).step_by(step) {
+        if number(entry, 2)? != 262 { continue; }
+        let at = entry + 4 + count_size;
+        return (number(entry + 2, 2)? == 3 && number(entry + 4, count_size)? == 1
+            && number(at, 2)? == expected).then_some((at, le));
+    }
+    None
+}
+
+/// Present raw samples to the TIFF decoder under a supported pixel type,
+/// without copying the file or changing the original directory.
+struct PhotometricInput<'a> {
+    cursor: std::io::Cursor<&'a [u8]>,
+    at: u64,
+    replacement: [u8; 2],
+}
+
+impl std::io::Read for PhotometricInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.cursor.position();
+        let n = std::io::Read::read(&mut self.cursor, buf)?;
+        for (i, byte) in self.replacement.into_iter().enumerate() {
+            if let Some(index) = (self.at + i as u64).checked_sub(start)
+                .and_then(|index| usize::try_from(index).ok()).filter(|&index| index < n)
+            {
+                buf[index] = byte;
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for PhotometricInput<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.cursor, pos)
+    }
+}
+
+#[test]
+fn palette_tiff_reads_separate_packed_strips() {
+    use tiff::{encoder::{TiffEncoder, TiffKind}, tags::Tag};
+    fn encode<W: std::io::Write + std::io::Seek, K: TiffKind>(mut enc: TiffEncoder<W, K>) {
+        let mut dir = enc.image_directory().unwrap();
+        let offsets = [
+            K::convert_offset(dir.write_data(&[0x60u8][..]).unwrap()).unwrap(),
+            K::convert_offset(dir.write_data(&[0x90u8][..]).unwrap()).unwrap(),
+        ];
+        dir.write_tag(Tag::ImageWidth, 3u32).unwrap();
+        dir.write_tag(Tag::ImageLength, 2u32).unwrap();
+        dir.write_tag(Tag::BitsPerSample, 2u16).unwrap();
+        dir.write_tag(Tag::Compression, 1u16).unwrap();
+        dir.write_tag(Tag::PhotometricInterpretation, 3u16).unwrap();
+        dir.write_tag(Tag::RowsPerStrip, 1u32).unwrap();
+        dir.write_tag(Tag::StripOffsets, K::convert_slice(&offsets)).unwrap();
+        dir.write_tag(Tag::StripByteCounts, &[1u32, 1][..]).unwrap();
+        dir.write_tag(Tag::ColorMap, &[0u16, 65535, 0, 0, 0, 0, 65535, 0, 0, 0, 0, 65535][..]).unwrap();
+        dir.finish().unwrap();
+    }
+    for big in [false, true] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        if big { encode(TiffEncoder::new_big(&mut file).unwrap()); }
+        else { encode(TiffEncoder::new(&mut file).unwrap()); }
+        let bytes = file.into_inner();
+        let picture = read_palette_tiff(&bytes).unwrap();
+        assert!(tiff_photometric(&bytes, 3).is_some(), "the original tag stays unchanged");
+        assert_eq!(picture.rgba.dimensions(), (3, 2));
+        assert_eq!(picture.rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(picture.rgba.get_pixel(0, 1).0, [0, 255, 0, 255]);
+        assert_eq!(picture.rgba.get_pixel(1, 1).0, [255, 0, 0, 255]);
+    }
 }
 
 /// `img` as an uncompressed CIE Lab TIFF (photometric interpretation 8,
@@ -1039,6 +1516,71 @@ fn lab_tiff(img: &image::RgbaImage, dpi: f64) -> Vec<u8> {
 /// uncompressed, with or without an alpha channel): its pixels in sRGB
 /// and the Lab mode. The TIFF reader takes no Lab, so the picture
 /// written for Edit Bitmap did not come back (#3539).
+/// Decode chunky 8-bit CIELab as raw component bytes, then apply Lab color
+/// conversion. The TIFF decoder handles compression and tile boundaries.
+fn read_lab_tiff_chunks(bytes: &[u8]) -> Option<ReadPicture> {
+    use tiff::{decoder::{Decoder, DecodingResult}, tags::Tag};
+    let (at, le) = tiff_photometric(bytes, 8)?;
+    let input = PhotometricInput {
+        cursor: std::io::Cursor::new(bytes),
+        at: at as u64,
+        replacement: if le { [2, 0] } else { [0, 2] },
+    };
+    let mut dec = Decoder::new(input).ok()?;
+    if dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok()? == Some(2) {
+        return None;
+    }
+    let components = match dec.colortype().ok()? {
+        tiff::ColorType::RGB(8) => 3,
+        tiff::ColorType::RGBA(8) => 4,
+        _ => return None,
+    };
+    let (w, h) = dec.dimensions().ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > picture_pixel_budget(crate::files::picture_decode_limit()) {
+        return None;
+    }
+    let (cw, ch) = dec.chunk_dimensions();
+    if cw == 0 || ch == 0 { return None; }
+    let across = w.div_ceil(cw);
+    let chunks = across.checked_mul(h.div_ceil(ch))?;
+    let mut rgba = image::RgbaImage::new(w, h);
+    for k in 0..chunks {
+        let (x, y) = ((k % across) * cw, (k / across) * ch);
+        let (dw, dh) = dec.chunk_data_dimensions(k);
+        if dw == 0 || dh == 0 || dw > w - x || dh > h - y { return None; }
+        let DecodingResult::U8(data) = dec.read_chunk(k).ok()? else { return None; };
+        let stride = (dw as usize).checked_mul(components)?;
+        let end = stride.checked_mul(dh as usize)?;
+        for (dy, row) in data.get(..end)?.chunks_exact(stride).enumerate() {
+            for (dx, px) in row.chunks_exact(components).enumerate() {
+                let [r, g, b] = crate::bitmap_modes::lab_to_rgb([
+                    f32::from(px[0]) * 100.0 / 255.0, f32::from(px[1] as i8), f32::from(px[2] as i8),
+                ]);
+                rgba.put_pixel(x + dx as u32, y + dy as u32, image::Rgba([r, g, b, px.get(3).copied().unwrap_or(255)]));
+            }
+        }
+    }
+    Some(ReadPicture { rgba, planes: None, mode: FileMode::Lab, from_jpeg: false })
+}
+
+#[test]
+fn compressed_bigtiff_lab_uses_lab_conversion() {
+    use tiff::{encoder::{colortype::RGB8, Compression, TiffEncoder}, tags::Tag};
+    let mut file = std::io::Cursor::new(Vec::new());
+    {
+        let mut enc = TiffEncoder::new_big(&mut file).unwrap().with_compression(Compression::Lzw);
+        let mut image = enc.new_image::<RGB8>(1, 2).unwrap();
+        image.rows_per_strip(1).unwrap();
+        image.encoder().write_tag(Tag::PhotometricInterpretation, 8u16).unwrap();
+        image.write_data(&[120, 30, 239, 85, 216, 30]).unwrap();
+    }
+    let picture = read_lab_tiff_chunks(file.get_ref()).unwrap();
+    let [r, g, b] = crate::bitmap_modes::lab_to_rgb([120.0 * 100.0 / 255.0, 30.0, -17.0]);
+    assert_eq!(picture.rgba.get_pixel(0, 0).0, [r, g, b, 255]);
+    let [r, g, b] = crate::bitmap_modes::lab_to_rgb([85.0 * 100.0 / 255.0, -40.0, 30.0]);
+    assert_eq!(picture.rgba.get_pixel(0, 1).0, [r, g, b, 255]);
+}
+
 fn read_lab_tiff(bytes: &[u8]) -> Option<ReadPicture> {
     let tags = TiffTags::new(bytes)?;
     if tags.short(262)?.0 != 8 || tags.short(259).is_some_and(|(c, _)| c != 1) {
@@ -1101,7 +1643,8 @@ fn read_lab_tiff(bytes: &[u8]) -> Option<ReadPicture> {
 }
 
 fn read_cmyk_tiff(bytes: &[u8]) -> Result<Option<ReadPicture>, String> {
-    if !(bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")) {
+    if ![b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
+        .iter().any(|magic| bytes.starts_with(*magic)) {
         return Ok(None);
     }
     // Print-size pictures too (#2000): the reader's own guard is 256 MiB.
@@ -1113,6 +1656,13 @@ fn read_cmyk_tiff(bytes: &[u8]) -> Result<Option<ReadPicture>, String> {
     let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes))
         .map_err(|e| e.to_string())?
         .with_limits(limits);
+    // Some non-CMYK formats (notably CIELab) have no decoder ColorType
+    // and are handled by their own reader.
+    if dec.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation)
+        .map_err(|e| e.to_string())? != Some(5)
+    {
+        return Ok(None);
+    }
     let step = match dec.colortype().map_err(|e| e.to_string())? {
         tiff::ColorType::CMYK(8) => 4,
         tiff::ColorType::CMYKA(8) => 5,
@@ -1123,17 +1673,58 @@ fn read_cmyk_tiff(bytes: &[u8]) -> Result<Option<ReadPicture>, String> {
     // to the image reader's "Memory limit exceeded" (#4036): a deflate
     // CMYK scan of 10800x21600 was reported there, the tiff crate's own
     // error lost in `ok()`.
-    let data = match dec.read_image().map_err(|e| e.to_string())? {
-        tiff::decoder::DecodingResult::U8(data) => data,
-        _ => return Ok(None),
-    };
+    use tiff::decoder::DecodingResult;
+    use tiff::tags::Tag;
     let n = (w as usize)
         .checked_mul(h as usize)
         .ok_or_else(|| "the CMYK TIFF is too large".to_string())?;
-    if data.len() < n
-        .checked_mul(step)
-        .ok_or_else(|| "the CMYK TIFF is too large".to_string())?
-    {
+    let len = n.checked_mul(step).filter(|&len| len <= limit)
+        .ok_or_else(|| "the CMYK TIFF is too large".to_string())?;
+    let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+        .map_err(|e| e.to_string())? == Some(2);
+    let data = if planar {
+        let (cw, ch) = dec.chunk_dimensions();
+        if cw == 0 || ch == 0 {
+            return Err("unsupported planar CMYK TIFF layout".into());
+        }
+        let across = w.div_ceil(cw);
+        let chunks = across.checked_mul(h.div_ceil(ch)).ok_or("too many TIFF chunks")?;
+        let mut interleaved = vec![0; len];
+        for plane in 0..step {
+            for chunk in 0..chunks {
+                let index = (plane as u32).checked_mul(chunks).and_then(|i| i.checked_add(chunk))
+                    .ok_or("too many TIFF chunks")?;
+                let (x, y) = ((chunk % across) * cw, (chunk / across) * ch);
+                let (dw, dh) = dec.chunk_data_dimensions(index);
+                if dw == 0 || dh == 0 || dw > cw || dh > ch {
+                    return Err("invalid CMYK TIFF chunk dimensions".into());
+                }
+                let DecodingResult::U8(samples) = dec.read_chunk(index).map_err(|e| e.to_string())? else {
+                    return Err("unsupported CMYK TIFF sample depth".into());
+                };
+                let count = (dw as usize).checked_mul(dh as usize).ok_or("invalid TIFF chunk")?;
+                let samples = samples.get(..count).ok_or("the CMYK TIFF is short of its pixels")?;
+                // The decoder can return padded rows at the bottom of
+                // later planes. Keep its source stride but clip to the image.
+                for (row, src) in samples.chunks_exact(dw as usize)
+                    .take(dh.min(h - y) as usize).enumerate()
+                {
+                    let src = &src[..dw.min(w - x) as usize];
+                    let first = ((y as usize + row) * w as usize + x as usize) * step;
+                    let dst = interleaved.get_mut(first..first + src.len() * step)
+                        .ok_or("invalid TIFF chunk position")?;
+                    for (pixel, &sample) in dst.chunks_exact_mut(step).zip(src) {
+                        pixel[plane] = sample;
+                    }
+                }
+            }
+        }
+        interleaved
+    } else { match dec.read_image().map_err(|e| e.to_string())? {
+        tiff::decoder::DecodingResult::U8(data) => data,
+        _ => return Ok(None),
+    }};
+    if data.len() < len {
         return Err("the CMYK TIFF is short of its pixels".into());
     }
     let px = data.chunks_exact(step).take(n).map(|px| {
@@ -1146,6 +1737,45 @@ fn read_cmyk_tiff(bytes: &[u8]) -> Result<Option<ReadPicture>, String> {
     picture_with_planes(rgba, planes)
         .map(Some)
         .ok_or_else(|| "the CMYK TIFF did not decode".into())
+}
+
+/// The first `planes` planes of an 8-bit planar TIFF stored in strips,
+/// each `w` x `h` bytes, read one strip at a time (#5013). None for
+/// tiles or a strip shorter than its rows.
+fn read_planar_strips<R: std::io::Read + std::io::Seek>(
+    dec: &mut tiff::decoder::Decoder<R>,
+    w: u32,
+    h: u32,
+    planes: usize,
+) -> Option<Vec<Vec<u8>>> {
+    use tiff::decoder::{ChunkType, DecodingResult};
+    if dec.get_chunk_type() != ChunkType::Strip {
+        return None;
+    }
+    let (_, rows) = dec.chunk_dimensions();
+    if rows == 0 {
+        return None;
+    }
+    let n = (w as usize).checked_mul(h as usize)?;
+    let per_plane = h.div_ceil(rows);
+    let mut out = vec![vec![0u8; n]; planes];
+    for (p, plane) in out.iter_mut().enumerate() {
+        for k in 0..per_plane {
+            let index = u32::try_from(p).ok()? * per_plane + k;
+            let (dw, dh) = dec.chunk_data_dimensions(index);
+            let DecodingResult::U8(data) = dec.read_chunk(index).ok()? else {
+                return None;
+            };
+            let (dw, dh) = (dw as usize, dh as usize);
+            if dw != w as usize || data.len() < dw * dh {
+                return None;
+            }
+            let start = (k * rows) as usize * dw;
+            let end = (start + dw * dh).min(n);
+            plane.get_mut(start..end)?.copy_from_slice(&data[..end - start]);
+        }
+    }
+    Some(out)
 }
 
 /// The pixels of `w` by `h` ink coverages (cyan, magenta, yellow,
@@ -1408,6 +2038,23 @@ mod tests {
         rows: u32,
         data: &[u8],
     ) -> Vec<u8> {
+        raw_tiff_with(w, h, spp, bps, photometric, planar, extra, rows, data, &[])
+    }
+
+    /// [`raw_tiff`] with more tags (a colour map).
+    #[allow(clippy::too_many_arguments)]
+    fn raw_tiff_with(
+        w: u32,
+        h: u32,
+        spp: u16,
+        bps: u16,
+        photometric: u16,
+        planar: bool,
+        extra: &[u16],
+        rows: u32,
+        data: &[u8],
+        more: &[(u16, u16, u32, Vec<u8>)],
+    ) -> Vec<u8> {
         let planes = if planar { u32::from(spp) } else { 1 };
         let row_bytes = (w as usize * if planar { 1 } else { spp as usize } * bps as usize).div_ceil(8);
         let per_plane = h.div_ceil(rows);
@@ -1443,6 +2090,8 @@ mod tests {
         if !extra.is_empty() {
             entries.push((338, 3, extra.len() as u32, extra.iter().flat_map(|e| e.to_le_bytes()).collect()));
         }
+        entries.extend(more.iter().cloned());
+        entries.sort_by_key(|e| e.0);
         let n = entries.len() as u32;
         let mut values = ifd + 2 + n * 12 + 4;
         let mut tail = Vec::new();
@@ -1516,6 +2165,208 @@ mod tests {
         let p = read_tiff_by_chunks(&tif, u64::MAX).expect("planar");
         assert_eq!(p.rgba.get_pixel(0, 0).0, [10, 1, 200, 255]);
         assert_eq!(p.rgba.get_pixel(2, 1).0, [60, 6, 200, 255]);
+    }
+
+    #[test]
+    fn planar_cmyk_tiff_combines_ink_planes_and_alpha() {
+        let tif = raw_tiff(2, 1, 5, 8, 5, true, &[2], 1,
+            &[255, 0, 0, 255, 0, 0, 0, 128, 255, 100]);
+        let p = read_tiff_by_chunks(&tif, 2).expect("planar CMYK");
+        assert_eq!(p.rgba.get_pixel(0, 0).0, [0, 255, 255, 255]);
+        assert_eq!(p.rgba.get_pixel(1, 0).0, [127, 0, 127, 100]);
+        let imported = read(&tif).expect("planar CMYK import");
+        assert!(imported.planes.is_some());
+        assert_eq!(imported.rgba.get_pixel(1, 0).0[3], 100);
+    }
+
+    #[test]
+    fn planar_cmyk_tiff_reads_partial_edge_tiles() {
+        use tiff::{encoder::TiffEncoder, tags::Tag};
+        let mut file = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut file).unwrap();
+            let mut dir = enc.image_directory().unwrap();
+            let mut offsets = Vec::new();
+            for plane in 0..5u8 {
+                for tile in 0..4u8 {
+                    let sample = if plane == 4 { 190 + tile } else { plane * 30 + tile };
+                    offsets.push(dir.write_data(&[sample; 256][..]).unwrap() as u32);
+                }
+            }
+            dir.write_tag(Tag::ImageWidth, 17u32).unwrap();
+            dir.write_tag(Tag::ImageLength, 17u32).unwrap();
+            dir.write_tag(Tag::BitsPerSample, &[8u16; 5][..]).unwrap();
+            dir.write_tag(Tag::PhotometricInterpretation, 5u16).unwrap();
+            dir.write_tag(Tag::SamplesPerPixel, 5u16).unwrap();
+            dir.write_tag(Tag::PlanarConfiguration, 2u16).unwrap();
+            dir.write_tag(Tag::ExtraSamples, 2u16).unwrap();
+            dir.write_tag(Tag::TileWidth, 16u32).unwrap();
+            dir.write_tag(Tag::TileLength, 16u32).unwrap();
+            dir.write_tag(Tag::TileOffsets, offsets.as_slice()).unwrap();
+            dir.write_tag(Tag::TileByteCounts, &[256u32; 20][..]).unwrap();
+            dir.finish().unwrap();
+        }
+        let picture = read_cmyk_tiff(file.get_ref()).unwrap().unwrap();
+        assert!(picture.planes.is_some());
+        assert_eq!(picture.rgba.get_pixel(0, 0).0[3], 190);
+        assert_eq!(picture.rgba.get_pixel(16, 0).0[3], 191);
+        assert_eq!(picture.rgba.get_pixel(0, 16).0[3], 192);
+        assert_eq!(picture.rgba.get_pixel(16, 16).0[3], 193);
+    }
+
+    /// A 16-bit RGBA PNG of `w` x `h` from `px` (big-endian samples),
+    /// written plain or Adam7 interlaced by hand (the encoder writes no
+    /// interlaced files).
+    fn png16(w: usize, h: usize, px: &dyn Fn(usize, usize) -> [u16; 4], interlaced: bool) -> Vec<u8> {
+        use std::io::Write;
+        let row = |out: &mut Vec<u8>, y: usize, x0: usize, dx: usize| {
+            out.push(0);
+            for x in (x0..w).step_by(dx) {
+                for v in px(x, y) {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+        };
+        let mut raw = Vec::new();
+        if interlaced {
+            for (x0, y0, dx, dy) in PNG_ADAM7_PASSES.map(|(x, y, dx, dy)| (x as usize, y as usize, dx as usize, dy as usize)) {
+                if x0 >= w || y0 >= h {
+                    continue;
+                }
+                for y in (y0..h).step_by(dy) {
+                    row(&mut raw, y, x0, dx);
+                }
+            }
+        } else {
+            for y in 0..h {
+                row(&mut raw, y, 0, 1);
+            }
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&raw).expect("zlib");
+        let idat = z.finish().expect("zlib");
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc(&body).to_be_bytes());
+        };
+        let mut ihdr = (w as u32).to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[16, 6, 0, 0, u8::from(interlaced)]);
+        chunk(b"IHDR", &ihdr);
+        chunk(b"IDAT", &idat);
+        chunk(b"IEND", &[]);
+        out
+    }
+
+    /// #5010: a 16-bit PNG is read row by row, interlaced or not, to the
+    /// same pixels: its alpha kept, its low bits dithered on a pattern
+    /// fixed to the pixels (a level between two 8-bit ones mixes them,
+    /// an exact one stays), and a picture past the library's limit read.
+    #[test]
+    fn sixteen_bit_pngs_are_read_by_rows_and_dithered() {
+        let (w, h) = (37, 21);
+        let between = 128 * 257 + 128;
+        let px = |x: usize, y: usize| -> [u16; 4] {
+            if x < 20 {
+                [between, 200 * 257, (x * 3000) as u16, ((y * 3000) as u16) | 1]
+            } else {
+                [65535, 0, 77 * 257, 65535]
+            }
+        };
+        let plain = png16(w, h, &px, false);
+        let inter = png16(w, h, &px, true);
+        let a = read_png_by_rows(&plain, u64::MAX).expect("plain");
+        let b = read_png_by_rows(&inter, u64::MAX).expect("interlaced");
+        assert_eq!(a.rgba.dimensions(), (w as u32, h as u32));
+        assert_eq!(a.rgba.as_raw(), b.rgba.as_raw(), "interlaced reads the same");
+        let p = |x: u32, y: u32| a.rgba.get_pixel(x, y).0;
+        assert_eq!(p(30, 5), [255, 0, 77, 255], "exact levels stay");
+        let reds: std::collections::BTreeSet<u8> =
+            (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).map(|(x, y)| p(x, y)[0]).collect();
+        assert_eq!(reds.into_iter().collect::<Vec<_>>(), vec![128, 129], "a level between mixes");
+        assert_eq!(p(3, 10)[1], 200);
+        assert_eq!(p(3, 10)[3], ((30_001u32 * 255 + 32_767) / 65_535) as u8, "alpha rounded");
+        // Each pixel reads the same each time.
+        assert_eq!(read_png_by_rows(&plain, u64::MAX).expect("again").rgba.as_raw(), a.rgba.as_raw());
+        // Past the budget it is left to the library; within a limit too
+        // small for the library's 16-bit buffer it is read.
+        let bounded = read_png_by_rows(&plain, (w * h - 1) as u64).expect("bounded PNG");
+        assert!((bounded.rgba.width() as usize) * (bounded.rgba.height() as usize) < w * h);
+        let limit = (w * h * 4) as u64;
+        assert!(crate::files::decode_picture_within(&plain, limit).is_err());
+        assert_eq!(read_within(&plain, limit).expect("read").rgba.as_raw(), a.rgba.as_raw());
+    }
+
+    /// #5013: an indexed TIFF read one strip at a time, its colours from
+    /// the colour map, in several strips of 8 and 4 bits a pixel.
+    #[test]
+    fn an_indexed_tiff_is_read_strip_by_strip() {
+        let (w, h) = (3u32, 5u32);
+        let mut map = vec![0u16; 256 * 3];
+        for i in 0..256 {
+            map[i] = (i as u16) << 8;
+            map[256 + i] = (255 - i as u16) << 8;
+            map[512 + i] = 0x8000;
+        }
+        let data: Vec<u8> = (0..w * h).map(|i| (i * 17) as u8).collect();
+        let cmap: Vec<u8> = map.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tif = raw_tiff_with(w, h, 1, 8, 3, false, &[], 2, &data, &[(320, 3, map.len() as u32, cmap)]);
+        let p = read(&tif).expect("indexed");
+        assert_eq!(p.mode, FileMode::Indexed);
+        assert_eq!(p.rgba.get_pixel(0, 0).0, [0, 255, 128, 255]);
+        let i = (4 * 3 + 2) * 17 % 256;
+        assert_eq!(p.rgba.get_pixel(2, 4).0, [i as u8, 255 - i as u8, 128, 255]);
+        // Four bits: two pixels a byte.
+        let mut map4 = vec![0u16; 16 * 3];
+        for i in 0..16 {
+            map4[i] = (i as u16 * 17) << 8;
+        }
+        let data4 = [0x01u8, 0x20, 0xF0, 0x00];
+        let cmap4: Vec<u8> = map4.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tif = raw_tiff_with(3, 2, 1, 4, 3, false, &[], 1, &data4, &[(320, 3, 48, cmap4)]);
+        let p = read(&tif).expect("4-bit indexed");
+        assert_eq!(p.rgba.get_pixel(1, 0).0[0], 17);
+        assert_eq!(p.rgba.get_pixel(2, 0).0[0], 34);
+        assert_eq!(p.rgba.get_pixel(0, 1).0[0], 255);
+    }
+
+    /// #5013: 8-bit planar CMYK in strips keeps its inks, and its alpha.
+    #[test]
+    fn a_planar_cmyk_tiff_keeps_its_inks_and_alpha() {
+        let (w, h) = (2u32, 3u32);
+        let n = (w * h) as usize;
+        let c: Vec<u8> = (0..n).map(|i| (i * 40) as u8).collect();
+        let m = vec![255u8; n];
+        let y = vec![0u8; n];
+        let k = vec![10u8; n];
+        let a: Vec<u8> = (0..n).map(|i| 255 - i as u8).collect();
+        let data: Vec<u8> = [&c, &m, &y, &k, &a].iter().flat_map(|p| p.iter().copied()).collect();
+        let tif = raw_tiff(w, h, 5, 8, 5, true, &[2], 2, &data);
+        let p = read(&tif).expect("planar cmyk");
+        let planes = image::load_from_memory(p.planes.as_deref().expect("inks"))
+            .expect("png")
+            .into_luma8();
+        assert_eq!(planes.dimensions(), (w, h * 4));
+        // Cyan plane then magenta, row by row.
+        assert_eq!(planes.get_pixel(1, 2).0[0], c[5]);
+        assert_eq!(planes.get_pixel(0, h).0[0], 255);
+        assert_eq!(planes.get_pixel(0, 3 * h).0[0], 10);
+        assert_eq!(p.rgba.get_pixel(1, 2).0[3], a[5]);
+        assert_eq!(p.rgba.get_pixel(0, 0).0[3], 255);
     }
 
     /// One bit a pixel, white as zero, and 16-bit grey.
@@ -2009,6 +2860,31 @@ mod tests {
             "{name} is a bitmap"
         );
         s[0].clone()
+    }
+
+    #[test]
+    fn imported_high_depth_tiffs_save_the_source_bytes() {
+        use tiff::encoder::{colortype, TiffEncoder};
+        let d = std::env::temp_dir().join(format!("td-tiff-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cmyk = std::io::Cursor::new(Vec::new());
+        TiffEncoder::new_big(&mut cmyk)
+            .unwrap()
+            .write_image::<colortype::CMYK16>(2, 1, &[1, 200, 3000, 40000, 5, 6, 7, 65535])
+            .unwrap();
+        let mut float = std::io::Cursor::new(Vec::new());
+        TiffEncoder::new(&mut float)
+            .unwrap()
+            .write_image::<colortype::RGB32Float>(2, 1, &[0.125, 0.25, 0.5, 0.75, 1.0, 0.03125])
+            .unwrap();
+        for (name, bytes) in [("cmyk.tif", cmyk.into_inner()), ("float.tif", float.into_inner())] {
+            let mut app = App::headless();
+            let s = imported(&mut app, &d, name, &bytes);
+            let output = d.join("saved.tif");
+            app.save_bitmap_to(s.id, &output, BitmapFile::Tiff).unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), bytes, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     fn pixel(s: &Shape, x: u32, y: u32) -> [u8; 4] {
@@ -2583,7 +3459,26 @@ mod tests {
                     .expect("psd");
             keep_psd_mode(&bytes, &mut imported.shapes);
             assert_eq!(mode(&imported.shapes[0]), want);
+            assert!(!psd_is_duotone(&bytes));
         }
+        // #3025: a Duotone file comes in grey, and with the option on the
+        // status line says its inks were not read.
+        let duo = psd(8, 8, &[0, 30, 60, 90, 120, 150, 180, 210, 240, 255]);
+        assert!(psd_is_duotone(&duo));
+        let mut imported =
+            tracedraw_io::psd::parse(&duo, &mut tracedraw_core::id::IdSource::default())
+                .expect("duotone psd");
+        keep_psd_mode(&duo, &mut imported.shapes);
+        assert_eq!(mode(&imported.shapes[0]), crate::bitmap_fx::ColorMode::Grayscale);
+        let d = dir("psd_duotone");
+        let file = d.join("duo.psd");
+        std::fs::write(&file, &duo).expect("write");
+        let mut app = App::headless();
+        app.import_psd(&file);
+        assert!(!app.status.contains(&crate::i18n::tr("status.psd_duotone")));
+        app.settings.warnings.psd_duotone = true;
+        app.import_psd(&file);
+        assert_eq!(app.status, crate::i18n::tr("status.psd_duotone"));
     }
 
     /// #3210, #3063: a JPEG XL file written by the export (lossless,
@@ -2760,6 +3655,50 @@ mod tests {
         app.import_bitmap(&path);
         let id = app.selection[0];
         assert_eq!(png_of(&app, id), bytes, "the file is kept as it is");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #5012: a TIFF of three pictures opens as a drawing of three pages,
+    /// each the size of its picture at its own resolution, with no blank
+    /// page; imported into a drawing, the pictures after the first go on
+    /// new pages after the page in use, undone in one step.
+    #[test]
+    fn a_multi_picture_tiff_opens_a_page_per_picture() {
+        use tiff::encoder::{colortype, Rational, TiffEncoder};
+        let mut file = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut file).expect("tiff");
+            for (w, h, dpi, c) in [(40u32, 20u32, 96u32, 200u8), (30, 60, 300, 90), (10, 10, 72, 10)] {
+                let mut img = enc.new_image::<colortype::RGB8>(w, h).expect("image");
+                img.resolution(tiff::tags::ResolutionUnit::Inch, Rational { n: dpi, d: 1 });
+                img.write_data(&vec![c; (w * h * 3) as usize]).expect("pixels");
+            }
+        }
+        let bytes = file.into_inner();
+        assert_eq!(tiff_frame_count(&bytes), 3);
+        let (second, dpi) = read_tiff_frame(&bytes, 1).expect("second picture");
+        assert_eq!(second.rgba.dimensions(), (30, 60));
+        assert_eq!(dpi, Some((300.0, 300.0)));
+        let d = std::env::temp_dir().join(format!("td-tiff-pages-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let path = d.join("scan.tif");
+        std::fs::write(&path, &bytes).expect("write");
+        let mut app = App::headless();
+        app.open_picture(&path);
+        let pages = &app.doc().pages;
+        assert_eq!(pages.len(), 3, "a page per picture, no blank one");
+        let size = pages[1].size;
+        assert!((size.width - 30.0 * 25.4 / 300.0).abs() < 1e-6, "{size:?}");
+        assert!((size.height - 60.0 * 25.4 / 300.0).abs() < 1e-6, "{size:?}");
+        let on_page = |i: usize| app.doc().pages[i].layers.iter().map(|l| l.shapes.len()).sum::<usize>();
+        assert_eq!((on_page(0), on_page(1), on_page(2)), (1, 1, 1));
+        // Imported into a drawing of one page: two pages added, one undo.
+        let mut app = App::headless();
+        let before = app.doc().pages.len();
+        app.import_bitmap(&path);
+        assert_eq!(app.doc().pages.len(), before + 2);
+        app.undo();
+        assert_eq!(app.doc().pages.len(), before);
         let _ = std::fs::remove_dir_all(&d);
     }
 

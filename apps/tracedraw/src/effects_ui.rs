@@ -55,7 +55,7 @@ impl TransparencySettings {
                 front: Color::WHITE,
                 back: Color::BLACK,
                 size_mm: 10.0,
-                placement: Default::default(),
+                placement: tracedraw_core::style::PatternPlacement::with_object(),
             }),
             3 => Fill::Texture(Texture {
                 kind: TextureKind::Clouds,

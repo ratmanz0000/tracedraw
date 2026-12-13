@@ -29,6 +29,15 @@ straight line, click where it starts and double-click where it ends. Hold
 <kbd>Enter</kbd> or <kbd>Esc</kbd> ends the line at the last node, and
 <kbd>Esc</kbd> drops a lone first click.
 
+To reshape a curve by hand, select it and turn on **Change selected curve**
+on the property bar. Then drag from a point of the curve to another point of
+it: the stroke takes the place of the curve between those two points. On a
+closed shape the shorter way round between them is replaced, so a stroke
+drawn inside cuts into the shape (a wedge out of a circle) and one drawn
+outside adds to it. On an open curve the part between the two points is
+replaced and its ends stay. A stroke that does not start and end on the
+curve draws a new line as usual.
+
 With a graphics tablet, the pen's pressure sets the width of the line along
 it; see [Drawing with a graphics tablet](pen-pressure.md).
 

@@ -7,6 +7,8 @@
 //! vertical spacing arrow at the lower left (line spacing). Text > Straighten
 //! Text and Align to Baseline put shifted characters back.
 
+use std::collections::HashSet;
+
 use crate::app::App;
 use tracedraw_core::{
     document::{spans_apply, spans_char_count, spans_text, ShapeKind, TextSpan},
@@ -69,7 +71,14 @@ pub fn char_nodes(s: &Shape) -> Vec<(usize, Point)> {
     else {
         return Vec::new();
     };
-    let chars: Vec<char> = spans_text(spans).chars().collect();
+    let mut chars = Vec::new();
+    let span_ends: Vec<_> = spans
+        .iter()
+        .map(|span| {
+            chars.extend(span.text.chars());
+            chars.len()
+        })
+        .collect();
     let mut out = Vec::new();
     for line in &layout.lines {
         for c in line.start_char..line.end_char {
@@ -85,7 +94,8 @@ pub fn char_nodes(s: &Shape) -> Vec<(usize, Point)> {
             else {
                 continue;
             };
-            let (dx, dy) = span_at(spans, c)
+            let (dx, dy) = spans
+                .get(span_ends.partition_point(|&end| end <= c))
                 .map(|sp| {
                     (
                         sp.offset_x_pct / 100.0 * sp.size_pt * PT_MM,
@@ -106,24 +116,33 @@ fn path_glyph_frames(s: &Shape) -> Vec<(usize, Point, (Vec2, Vec2))> {
     let Some(layout) = tracedraw_core::document::text_glyph_layout(&s.kind) else {
         return Vec::new();
     };
-    let mut out: Vec<(usize, Point, (Vec2, Vec2))> = Vec::new();
-    for g in &layout.glyphs {
-        if g.text.is_empty() || g.text == "\n" || out.iter().any(|(c, _, _)| *c == g.char_idx) {
+    glyph_frames(&layout.glyphs)
+}
+
+fn glyph_frames(
+    glyphs: &[tracedraw_core::document::text_outline::PlacedGlyph],
+) -> Vec<(usize, Point, (Vec2, Vec2))> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for g in glyphs {
+        if g.text.is_empty() || g.text == "\n" || seen.contains(&g.char_idx) {
             continue;
         }
         let o = g.transform * Point::ZERO;
         let x = g.transform * Point::new(1.0, 0.0) - o;
         let y = g.transform * Point::new(0.0, 1.0) - o;
-        if x.hypot() < 1e-12 {
+        let length = x.hypot();
+        if length < 1e-12 {
             continue;
         }
-        let along = x / x.hypot();
+        let along = x / length;
         // Upright to the path, on the side the letter stands (a slanted
         // letter's own upright leans).
         let mut up = Vec2::new(-along.y, along.x);
         if up.dot(y) < 0.0 {
             up = -up;
         }
+        seen.insert(g.char_idx);
         out.push((g.char_idx, o, (along, up)));
     }
     out.sort_by_key(|(c, _, _)| *c);
@@ -421,7 +440,14 @@ impl App {
     /// chosen with the Shape tool; `None` means the text's first.
     pub fn shown_char(&self, id: ShapeId) -> Option<usize> {
         if let Some(te) = &self.text_edit {
-            return (te.shape == id).then(|| te.caret.saturating_sub(1));
+            // With characters selected, the first of them, whichever
+            // end the caret stands at (#5606).
+            let at = if te.has_selection() {
+                te.selection().0
+            } else {
+                te.caret.saturating_sub(1)
+            };
+            return (te.shape == id).then_some(at);
         }
         self.chosen_chars(id).into_iter().min()
     }
@@ -845,6 +871,68 @@ mod tests {
         assert_eq!(app.text_node_at(Point::new(10.0, 10.0)), Some((id, 0)));
     }
 
+    #[test]
+    fn character_nodes_keep_offsets_across_unicode_span_boundaries() {
+        let (app, id) = text_app("aé\n中");
+        let mut shape = app.doc().find_shape(id).cloned().expect("text");
+        let ShapeKind::Text { spans, .. } = &mut shape.kind else {
+            panic!("text");
+        };
+        let mut first = TextSpan::new("aé", "DejaVu Sans", 24.0);
+        first.offset_x_pct = 25.0;
+        let mut last = TextSpan::new("\n中", "DejaVu Sans", 18.0);
+        last.baseline_shift_pt = 2.0;
+        *spans = vec![first, TextSpan::new("", "DejaVu Sans", 30.0), last];
+
+        let nodes = char_nodes(&shape);
+        assert_eq!(nodes.iter().map(|n| n.0).collect::<Vec<_>>(), [0, 1, 3]);
+        let (layout, to_page) =
+            crate::text_editing::layout_of_text_shape(&shape, Affine::IDENTITY).expect("layout");
+        for (c, point) in nodes {
+            let line = layout
+                .lines
+                .iter()
+                .find(|line| (line.start_char..line.end_char).contains(&c))
+                .expect("character line");
+            let at = c - line.start_char;
+            let x = line.starts.get(at).or_else(|| line.edges.get(at)).expect("character start");
+            let (dx, dy) = if c == 3 { (0.0, 2.0 * PT_MM) } else { (6.0 * PT_MM, 0.0) };
+            assert!((point - to_page * Point::new(x + dx, line.baseline + dy)).hypot() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn path_nodes_keep_the_first_valid_glyph_in_character_order() {
+        use tracedraw_core::document::text_outline::{GlyphFont, PlacedGlyph};
+
+        let glyph = |char_idx, text: &str, transform| PlacedGlyph {
+            font: GlyphFont {
+                data: std::sync::Arc::new(Vec::new()),
+                index: 0,
+                coords: Vec::new(),
+            },
+            glyph_id: 0,
+            transform,
+            text: text.to_owned(),
+            span: 0,
+            char_idx,
+            path: Default::default(),
+            exact: true,
+        };
+        let frames = glyph_frames(&[
+            glyph(2, "", Affine::translate((10.0, 0.0))),
+            glyph(1, "a", Affine::scale(0.0)),
+            glyph(2, "b", Affine::translate((20.0, 0.0))),
+            glyph(1, "a", Affine::translate((30.0, 0.0))),
+            glyph(2, "b", Affine::translate((40.0, 0.0))),
+            glyph(3, "\n", Affine::IDENTITY),
+        ]);
+        assert_eq!(
+            frames.iter().map(|&(c, at, _)| (c, at)).collect::<Vec<_>>(),
+            [(1, Point::new(30.0, 0.0)), (2, Point::new(20.0, 0.0))]
+        );
+    }
+
     /// Right-to-left text: each character's node sits under its own
     /// glyph, the first character's on the right, the nodes spread along
     /// the text instead of bunched at one end (#474).
@@ -1161,6 +1249,43 @@ mod tests {
                 LETTER_KERN_STEP
             ]
         );
+    }
+
+    /// #2171: the gap at the caret widens by moving the letters after
+    /// the caret; the letters before it, the one just before the caret
+    /// too, stay where they were.
+    #[test]
+    fn the_spacing_keys_move_only_the_letters_after_the_caret() {
+        use crate::text_editing::TextEdit;
+        if !has_fonts() {
+            return;
+        }
+        let (mut app, id) = text_app("hello world");
+        let xs = |app: &App| -> Vec<f64> {
+            let s = app.doc().find_shape(id).cloned().expect("text");
+            char_nodes(&s).into_iter().map(|(_, p)| p.x).collect()
+        };
+        let before = xs(&app);
+        app.text_edit = Some(TextEdit {
+            shape: id,
+            caret: 3,
+            anchor: 3,
+            goal_x: None,
+            step: None,
+            created: None,
+            typing: None,
+        });
+        assert!(app.step_char_spacing(true));
+        let after = xs(&app);
+        assert_eq!(before.len(), after.len());
+        for i in 0..3 {
+            assert!((after[i] - before[i]).abs() < 1e-6, "letter {i} stays: {before:?} {after:?}");
+        }
+        let shift = after[3] - before[3];
+        assert!(shift > 0.1, "the letters after the caret move right: {before:?} {after:?}");
+        for i in 3..after.len() {
+            assert!((after[i] - before[i] - shift).abs() < 1e-6, "{i}: {before:?} {after:?}");
+        }
     }
 
     #[test]

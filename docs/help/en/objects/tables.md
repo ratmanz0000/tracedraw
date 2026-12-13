@@ -70,6 +70,21 @@ property bar, gives the whole table a ready look in one step: borders, a dark
 or grey header with bold text, tinted rows and rounding. The text and the
 sizes of the rows and columns stay, so you can try another style or undo.
 
+To put an icon, a logo or a product picture in a cell, place the object on
+the table over the cell, select the table and the object, and use
+**Table > Put Into Cell**. The object goes into that cell,
+fitted inside the cell's margins with its proportions kept, and placed by
+the cell's alignment: left, centre or right, top, middle or bottom, like
+the cell's text, which is drawn over it. From then on it belongs to the
+cell: it moves, scales and turns with the table and stays in its cell when
+rows and columns are added, removed or resized.
+
+**Table > Cell Graphic Fit** sets how the graphics of the
+selected cells, or of every cell when none is selected, take the room:
+**Fit, Proportions Kept**, **Stretch to Fill** or **Original Size**.
+**Table > Take Graphics Out of Cells** puts them back on the page
+where the table drew them, as objects of their own.
+
 ## A table in parts {#parts}
 
 - [[menu.text > menu.table > menu.table.split_table]]: click a cell of the row

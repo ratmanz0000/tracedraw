@@ -120,6 +120,8 @@ klicken Sie auf das Farbfeld einer Farbe, um ihre Kurven in einer anderen
 Farbe zu zeichnen. Eine Änderung, die das Bild neu nachzeichnet, vergisst
 diese Bearbeitungen, die zur vorigen Nachzeichnung gehörten.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Zurücksetzen, Rückgängig und Wiederholen {#steps}
 
 Unter dem Einstellungsbereich setzt [[dialog.reset]] die Einstellungen der

@@ -7,9 +7,30 @@ pub use kurbo::{
     Vec2,
 };
 
+/// No drawing reaches this far from the page corner, in mm (a million
+/// kilometres): a point past it comes from a damaged file.
+pub const TOO_FAR: f64 = 1e12;
+
+/// Whether every point of `path` is a number within [`TOO_FAR`]. A curve
+/// to a point as far as a number goes has more pieces than memory holds:
+/// working them out ended the program.
+pub fn within_reach(path: &BezPath) -> bool {
+    let near = |p: &Point| p.x.abs() < TOO_FAR && p.y.abs() < TOO_FAR;
+    path.elements().iter().all(|el| match el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => near(p),
+        PathEl::QuadTo(a, p) => near(a) && near(p),
+        PathEl::CurveTo(a, b, p) => near(a) && near(b) && near(p),
+        PathEl::ClosePath => true,
+    })
+}
+
 /// Flatten a path into lines within `tolerance`, calling `f` with each
-/// move, line and close element.
+/// move, line and close element. A path out of reach ([`within_reach`])
+/// gives nothing.
 pub fn flatten(path: &BezPath, tolerance: f64, f: &mut dyn FnMut(PathEl)) {
+    if !within_reach(path) {
+        return;
+    }
     kurbo::flatten(path.elements().iter().copied(), tolerance, f);
 }
 
@@ -762,6 +783,28 @@ fn open_bspline_path(points: &[Point]) -> BezPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A curve to a point as far as a number goes gives no pieces (it ran
+    /// out of memory and ended the program); a curve beside it still does.
+    #[test]
+    fn a_path_out_of_reach_is_not_flattened() {
+        for far in [-1e300, 1e300, f64::NAN, f64::NEG_INFINITY] {
+            let mut p = BezPath::new();
+            p.move_to((0.0, 0.0));
+            p.curve_to((10.0, 0.0), (20.0, 5.0), (30.0, far));
+            assert!(!within_reach(&p), "{far}");
+            let mut n = 0;
+            flatten(&p, 0.05, &mut |_| n += 1);
+            assert_eq!(n, 0, "{far}");
+        }
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.curve_to((10.0, 0.0), (20.0, 5.0), (30.0, 1e6));
+        assert!(within_reach(&p));
+        let mut n = 0;
+        flatten(&p, 0.05, &mut |_| n += 1);
+        assert!(n > 2);
+    }
 
     /// #2451: a polygon's sides bent alike bow out (in when negative) by
     /// the same curve each, as far at every side's middle; unbent it is

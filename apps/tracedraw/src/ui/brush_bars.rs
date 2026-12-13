@@ -35,6 +35,8 @@ pub struct BrushSettings {
     pub repel: bool,
     /// Smudge: 1 to 100.
     pub smudge_pressure: u32,
+    /// Smudge: the tip, round at first (#5659).
+    pub smudge_tip: tracedraw_core::effects::SmudgeTip,
     /// Roughen: spikes per 10 mm, 1 to 10.
     pub roughen_frequency: u32,
     /// Roughen: the edge it makes.
@@ -51,6 +53,7 @@ impl Default for BrushSettings {
             attract_speed: 50,
             repel: false,
             smudge_pressure: 100,
+            smudge_tip: tracedraw_core::effects::SmudgeTip::Round,
             roughen_frequency: 5,
             roughen_edge: tracedraw_core::effects::RoughEdge::Jagged,
         }
@@ -154,12 +157,29 @@ pub fn brush_bar(app: &mut App, ui: &mut Ui) {
             "toolbar.pressure_tip",
             &mut b.smear_pressure,
         ),
-        Tool::Smudge => percent(
-            ui,
-            "toolbar.pressure",
-            "toolbar.pressure_tip",
-            &mut b.smudge_pressure,
-        ),
+        Tool::Smudge => {
+            percent(
+                ui,
+                "toolbar.pressure",
+                "toolbar.pressure_tip",
+                &mut b.smudge_pressure,
+            );
+            // The tip: round, or one that draws the outline out to a
+            // point (#5659).
+            use tracedraw_core::effects::SmudgeTip;
+            for (tip, label, hint) in [
+                (SmudgeTip::Round, "toolbar.smudge_round", "toolbar.smudge_round_tip"),
+                (SmudgeTip::Pointed, "toolbar.smudge_pointed", "toolbar.smudge_pointed_tip"),
+            ] {
+                if ui
+                    .selectable_label(b.smudge_tip == tip, tr(label))
+                    .rich_tip(tr(hint))
+                    .clicked()
+                {
+                    b.smudge_tip = tip;
+                }
+            }
+        }
         Tool::Twirl => {
             percent(
                 ui,

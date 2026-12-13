@@ -56,6 +56,23 @@ pub fn without_links(data: &mut Vec<(String, String)>) {
 /// duplicated blend drew its steps back to the original, and in another
 /// drawing to whatever object had that number there.
 pub fn relink_copies(originals: &[Shape], copies: &mut [Shape]) {
+    relink_copies_from(originals.iter(), copies, false);
+}
+
+/// Restore links across the copied layers. Other objects from the source
+/// drawing are not part of the paste, even when their ids exist here.
+pub(crate) fn relink_layer_copies<'a>(
+    originals: impl Iterator<Item = &'a Shape> + Clone,
+    copies: &mut [Shape],
+) {
+    relink_copies_from(originals, copies, true);
+}
+
+fn relink_copies_from<'a>(
+    originals: impl Iterator<Item = &'a Shape> + Clone,
+    copies: &mut [Shape],
+    layers: bool,
+) {
     fn map_ids(o: &Shape, c: &Shape, map: &mut HashMap<ShapeId, ShapeId>) {
         map.insert(o.id, c.id);
         match (&o.kind, &c.kind) {
@@ -82,7 +99,7 @@ pub fn relink_copies(originals: &[Shape], copies: &mut [Shape]) {
             _ => {}
         }
     }
-    fn relink(o: &Shape, c: &mut Shape, map: &HashMap<ShapeId, ShapeId>) {
+    fn relink(o: &Shape, c: &mut Shape, map: &HashMap<ShapeId, ShapeId>, layers: bool) {
         for key in [NEXT, PREV] {
             if let Some(to) = data_id(&o.data, key).and_then(|id| map.get(&id)) {
                 c.data = with_key(std::mem::take(&mut c.data), key, Some(*to));
@@ -90,9 +107,15 @@ pub fn relink_copies(originals: &[Shape], copies: &mut [Shape]) {
         }
         // A text put inside a shape copied along is inside that copy; a
         // copy made without the shape is a plain frame.
-        if let ShapeKind::Text { para, .. } = &mut c.kind {
+        if let ShapeKind::Text { para, on_path, .. } = &mut c.kind {
             if let Some(was) = para.inside {
                 para.inside = map.get(&was).copied();
+            }
+            if let Some(path) = on_path.as_mut().filter(|_| layers) {
+                path.source = path.source.take().and_then(|mut source| {
+                    source.shape = *map.get(&source.shape)?;
+                    Some(source)
+                });
             }
         }
         // A dimension copied with the object it measures measures the
@@ -100,30 +123,54 @@ pub fn relink_copies(originals: &[Shape], copies: &mut [Shape]) {
         // followed the original rectangle and not its own (#3345).
         if let Some(mut d) = crate::dimensions::Dimension::of(o) {
             let mut moved = false;
-            for a in &mut d.anchors {
+            d.anchors.retain_mut(|a| {
                 if let Some(to) = map.get(&a.shape) {
                     a.shape = *to;
                     moved = true;
+                    true
+                } else {
+                    moved |= layers;
+                    !layers
                 }
-            }
+            });
             if moved {
                 c.data = crate::dimensions::with_data(std::mem::take(&mut c.data), &d);
             }
         }
+        if layers {
+            if let Some(mut connection) = crate::connectors::Connection::of(o) {
+                let joined = map
+                    .get(&connection.from)
+                    .zip(map.get(&connection.to))
+                    .map(|(from, to)| {
+                        connection.from = *from;
+                        connection.to = *to;
+                        connection
+                    });
+                c.data = crate::connectors::with_connection(
+                    std::mem::take(&mut c.data), joined.as_ref(),
+                );
+            }
+        }
         for e in &mut c.effects {
-            if let tracedraw_core::live::Effect::Blend {
-                end_id: Some(end), ..
-            } = e
-            {
-                if let Some(to) = map.get(end) {
-                    *end = *to;
+            use tracedraw_core::live::Effect;
+            let reference = match e {
+                Effect::Blend { end_id, .. } => end_id,
+                Effect::PathPattern { pattern_id, .. } if layers => pattern_id,
+                _ => continue,
+            };
+            if let Some(id) = *reference {
+                if let Some(to) = map.get(&id) {
+                    *reference = Some(*to);
+                } else if layers {
+                    *reference = None;
                 }
             }
         }
         match (&o.kind, &mut c.kind) {
             (ShapeKind::Group { children: a }, ShapeKind::Group { children: b }) => {
                 for (x, y) in a.iter().zip(b) {
-                    relink(x, y, map);
+                    relink(x, y, map, layers);
                 }
             }
             (
@@ -136,20 +183,20 @@ pub fn relink_copies(originals: &[Shape], copies: &mut [Shape]) {
                     contents: b,
                 },
             ) => {
-                relink(fa, fb, map);
+                relink(fa, fb, map, layers);
                 for (x, y) in a.iter().zip(b) {
-                    relink(x, y, map);
+                    relink(x, y, map, layers);
                 }
             }
             _ => {}
         }
     }
     let mut map = HashMap::new();
-    for (o, c) in originals.iter().zip(copies.iter()) {
+    for (o, c) in originals.clone().zip(copies.iter()) {
         map_ids(o, c, &mut map);
     }
-    for (o, c) in originals.iter().zip(copies.iter_mut()) {
-        relink(o, c, &map);
+    for (o, c) in originals.zip(copies.iter_mut()) {
+        relink(o, c, &map, layers);
     }
 }
 
@@ -451,11 +498,11 @@ impl App {
         frames
             .iter()
             .find(|f| {
-                (f.overflow || f.chosen)
-                    && !f.linked
+                !f.linked
                     && crate::canvas::flow_tab_rect(screen(f.corners[0]), screen(f.corners[1]), hs)
                         .expand(2.0)
                         .contains(at)
+                    && (f.chosen || f.overflows(self))
             })
             .map(|f| (f.id, false))
             .or_else(|| {
@@ -656,7 +703,7 @@ impl App {
         if chain.len() < 2 {
             return;
         }
-        let Some(all) = self.chain_text(&chain) else {
+        let Some(all) = self.chain_text(&chain, None) else {
             return;
         };
         let cmds = self.flow_commands(&chain, all);
@@ -668,11 +715,97 @@ impl App {
         }
     }
 
+    /// Capture the corrected chain before the uncorrected keystroke
+    /// changes the frame boundaries.
+    pub(crate) fn set_linked_typing_with_correction(
+        &mut self,
+        shape: ShapeId,
+        typed: Vec<TextSpan>,
+        corrected: &[TextSpan],
+    ) {
+        let chain = self.chain_of(shape);
+        let all = self.chain_text(&chain, Some((shape, corrected)));
+        self.set_edit_spans(typed);
+        let Some(all) = all else {
+            return;
+        };
+        let cmds = self.flow_commands(&chain, all);
+        if !cmds.is_empty() {
+            let _ = self.engine.run_batch("Edit Text", &cmds);
+        }
+    }
+
+    /// The whole text of the chain of linked frames `any` is in, for the
+    /// Edit Text box (#5497, Options > Text `edit_text_whole_chain`):
+    /// its first frame and every frame's characters in flow order. `None`
+    /// for a frame of no chain.
+    pub fn whole_chain_text(&self, any: ShapeId) -> Option<(ShapeId, Vec<TextSpan>)> {
+        if !self.is_linked_frame(any) {
+            return None;
+        }
+        let chain = self.chain_of(any);
+        Some((*chain.first()?, self.chain_text(&chain, None)?))
+    }
+
+    /// OK in the Edit Text box opened on a whole chain (#5497): the
+    /// characters `all` flow anew over every frame of the chain, all of
+    /// them with the alignment `align`, in one undo step "Edit Text".
+    pub fn set_chain_text(
+        &mut self,
+        any: ShapeId,
+        all: Vec<TextSpan>,
+        align: tracedraw_core::TextAlign,
+    ) {
+        let chain = self.chain_of(any);
+        let all = tracedraw_core::document::merge_equal_spans(all);
+        if all.is_empty() {
+            return;
+        }
+        let mut kinds = Vec::new();
+        for id in &chain {
+            let Some(mut kind) = self.doc().find_shape(*id).map(|s| s.kind.clone()) else {
+                return;
+            };
+            if let ShapeKind::Text { align: a, .. } = &mut kind {
+                *a = align;
+            }
+            kinds.push(kind);
+        }
+        let mut changed: Vec<(ShapeId, ShapeKind)> = flow_kinds(&chain, kinds.clone(), all);
+        // Frames whose characters stay but whose alignment changed.
+        for (id, kind) in chain.iter().zip(kinds) {
+            if changed.iter().any(|(c, _)| c == id) {
+                continue;
+            }
+            if self.doc().find_shape(*id).map(|s| &s.kind) != Some(&kind) {
+                changed.push((*id, kind));
+            }
+        }
+        let cmds: Vec<Command> = changed
+            .into_iter()
+            .map(|(shape, kind)| Command::SetShapeKind { shape, kind })
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Edit Text", &cmds) {
+            self.status = e.to_string();
+        }
+    }
+
     /// The whole text of the frames `chain`, in that order; `None` when
-    /// one of them is missing.
-    fn chain_text(&self, chain: &[ShapeId]) -> Option<Vec<TextSpan>> {
+    /// one of them is missing. An edited frame can supply its new spans.
+    fn chain_text(
+        &self,
+        chain: &[ShapeId],
+        edited: Option<(ShapeId, &[TextSpan])>,
+    ) -> Option<Vec<TextSpan>> {
         let mut all: Vec<TextSpan> = Vec::new();
         for id in chain {
+            if let Some((_, spans)) = edited.filter(|(shape, _)| shape == id) {
+                all.extend_from_slice(spans);
+                continue;
+            }
             let s = self.doc().find_shape(*id)?;
             if let ShapeKind::Text { spans, .. } = &s.kind {
                 all.extend(spans.iter().cloned());
@@ -745,7 +878,7 @@ impl App {
         let mut cmds = Vec::new();
         for head in heads {
             let chain = self.chain_of(head);
-            let Some(all) = self.chain_text(&chain) else {
+            let Some(all) = self.chain_text(&chain, None) else {
                 continue;
             };
             let left: Vec<ShapeId> = chain
@@ -805,6 +938,7 @@ fn flow_kinds(
 ) -> Vec<(ShapeId, ShapeKind)> {
     let fonts = tracedraw_text::fonts();
     let mut out = Vec::new();
+    let style = all.first().cloned();
     let mut rest = all;
     let n = chain.len();
     for (i, (id, kind)) in chain.iter().zip(kinds).enumerate() {
@@ -819,7 +953,7 @@ fn flow_kinds(
         else {
             continue;
         };
-        let mine = if i + 1 == n {
+        let mut mine = if i + 1 == n {
             std::mem::take(&mut rest)
         } else {
             let layout = fonts.layout(&TextRequest {
@@ -833,6 +967,16 @@ fn flow_kinds(
             rest = tail;
             head
         };
+        // A frame left with no text keeps an empty run in its own style
+        // (else the chain's): with no run at all, typing into it put
+        // nothing in, so two empty frames linked took no text (#4889).
+        if mine.is_empty() {
+            if let Some(style) = old.first().or(style.as_ref()) {
+                let mut empty = style.clone();
+                empty.text.clear();
+                mine.push(empty);
+            }
+        }
         if mine == old {
             continue;
         }
@@ -1104,6 +1248,63 @@ mod tests {
     }
 
     #[test]
+    fn undo_autocorrect_in_linked_frames_keeps_the_chain_text() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        app.settings.autocorrect = crate::autocorrect::AutocorrectPrefs::default();
+        let a = frame(&mut app, "", 30.0, 8.0);
+        let b = frame(&mut app, "", 60.0, 60.0);
+        assert!(app.link_frames(a, b));
+        app.begin_text_edit(a);
+        app.text_insert("hello");
+        app.text_insert(" ");
+        let text = |app: &App| tracedraw_core::spans_text(&app.chain_text(&[a, b], None).unwrap());
+        assert_eq!(text(&app), "Hello ");
+        app.text_undo_redo(false);
+        assert_eq!(text(&app), "hello ");
+    }
+
+    #[test]
+    fn typing_past_a_full_frame_goes_on_in_the_next_in_order() {
+        // #5139: once the first frame was full, each letter typed went to
+        // the start of the next frame, so the words came out backwards.
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let a = frame(&mut app, "", 30.0, 8.0);
+        let b = frame(&mut app, "", 60.0, 60.0);
+        app.select(vec![a, b]);
+        app.link_text_frames();
+        assert_eq!(app.next_frame(a), Some(b));
+        app.begin_text_edit(a);
+        let typed = "I am the egg man. I am the walrus. I am a number of other things";
+        for ch in typed.chars() {
+            app.text_insert(&ch.to_string());
+        }
+        let text_of = |app: &App, id: ShapeId| -> String {
+            match &app.doc().find_shape(id).unwrap().kind {
+                ShapeKind::Text { spans, .. } => spans.iter().map(|s| s.text.as_str()).collect(),
+                _ => String::new(),
+            }
+        };
+        let (ta, tb) = (text_of(&app, a), text_of(&app, b));
+        assert!(!tb.is_empty(), "nothing flowed: {ta:?}");
+        assert_eq!(format!("{ta}{tb}"), typed);
+        // The caret went along: it is at the end, in the second frame.
+        let te = app.text_edit.clone().expect("editing");
+        assert_eq!(te.shape, b);
+        assert_eq!(te.caret, tb.chars().count());
+        // Backspace at the start of the second frame takes the last
+        // character of the first.
+        let n = tb.chars().count();
+        for _ in 0..n {
+            app.text_delete_backward();
+        }
+        app.text_delete_backward();
+        let all = format!("{}{}", text_of(&app, a), text_of(&app, b));
+        assert_eq!(all, &typed[..typed.len() - n - 1]);
+    }
+
+    #[test]
     fn linking_flows_overflow_into_the_second_frame() {
         tracedraw_text::install();
         let mut app = App::headless();
@@ -1172,6 +1373,49 @@ mod tests {
         app.select(vec![d, c]);
         app.link_text_frames();
         assert_eq!(app.next_frame(d), Some(c));
+    }
+
+    /// Two empty frames linked take typing (#4889): in the first one the
+    /// text shows there; in the second one it shows too, at the start of
+    /// the chain since nothing comes before it.
+    #[test]
+    fn typing_in_linked_empty_frames_shows_the_text() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let a = frame(&mut app, "", 60.0, 30.0);
+        let b = frame(&mut app, "", 60.0, 30.0);
+        app.select(vec![a, b]);
+        app.link_text_frames();
+        assert_eq!(app.next_frame(a), Some(b), "{}", app.status);
+        app.begin_text_edit(b);
+        app.text_insert("Hello");
+        assert_eq!(format!("{}{}", text_of(&app, a), text_of(&app, b)), "Hello");
+        app.text_insert(" world");
+        assert_eq!(format!("{}{}", text_of(&app, a), text_of(&app, b)), "Hello world");
+        app.finish_text();
+        assert_eq!(format!("{}{}", text_of(&app, a), text_of(&app, b)), "Hello world");
+        app.begin_text_edit(a);
+        app.text_set_caret_at(0, false);
+        app.text_insert("X");
+        assert_eq!(format!("{}{}", text_of(&app, a), text_of(&app, b)), "XHello world");
+        // Frames with no run at all take typing too.
+        let bare = |app: &mut App| {
+            app.new_shape(ShapeKind::Text {
+                spans: Vec::new(),
+                origin: Point::new(10.0, 10.0),
+                frame: Some(Size::new(60.0, 30.0)),
+                align: TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .unwrap()
+        };
+        let (c, d) = (bare(&mut app), bare(&mut app));
+        app.select(vec![c, d]);
+        app.link_text_frames();
+        app.begin_text_edit(d);
+        app.text_insert("Hi");
+        assert_eq!(format!("{}{}", text_of(&app, c), text_of(&app, d)), "Hi");
     }
 
     /// The flow tab (#371): a click on it, then a click on another page's
@@ -1320,6 +1564,49 @@ mod tests {
         );
     }
 
+    /// #5497: with the option on, Edit Text on any frame of a chain
+    /// holds the whole chain's text; OK flows the edited text over every
+    /// frame in one undo step.
+    #[test]
+    fn edit_text_takes_the_whole_chain_when_asked() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        let a = frame(&mut app, LONG, 30.0, 8.0);
+        let b = frame(&mut app, "", 60.0, 60.0);
+        assert!(app.link_frames(a, b));
+        let whole = format!("{}{}", text_of(&app, a), text_of(&app, b));
+        // Off: the frame's own part.
+        app.select(vec![b]);
+        app.open_edit_text_dialog();
+        let crate::ui::dialogs::Dialog::EditText { text, .. } = &app.dialog else {
+            panic!("the box");
+        };
+        assert_eq!(*text, text_of(&app, b));
+        // On: all of it, from the second frame too.
+        app.settings.edit_text_whole_chain = true;
+        app.open_edit_text_dialog();
+        let crate::ui::dialogs::Dialog::EditText { shape, text, spans, align, .. } = app.dialog.clone()
+        else {
+            panic!("the box");
+        };
+        assert_eq!(shape, a);
+        assert_eq!(text, whole);
+        let before = app.doc().to_json().unwrap();
+        let mut edited = spans.clone();
+        for sp in &mut edited {
+            sp.bold = true;
+        }
+        app.set_edit_text(shape, edited, align);
+        assert_eq!(format!("{}{}", text_of(&app, a), text_of(&app, b)), whole);
+        for id in [a, b] {
+            let s = app.doc().find_shape(id).unwrap();
+            let ShapeKind::Text { spans, .. } = &s.kind else { panic!() };
+            assert!(spans.iter().filter(|sp| !sp.text.is_empty()).all(|sp| sp.bold), "every frame is bold");
+        }
+        app.undo();
+        assert_eq!(app.doc().to_json().unwrap(), before, "one Undo");
+    }
+
     /// Copies made by the Transformations docker of a whole chain are a
     /// chain of their own, as Step and Repeat makes them: they came out
     /// unlinked, each holding the piece of text it showed.
@@ -1448,13 +1735,12 @@ mod tests {
         let shape = app.doc().find_shape(b).cloned().expect("frame");
         assert!(app.text_overflows(&shape), "the rest does not fit");
         app.select(vec![b]);
-        let shown = app
-            .shown_text_frames(None)
+        let frames = app.shown_text_frames(None);
+        let shown = frames
             .iter()
             .find(|f| f.id == b)
-            .copied()
             .expect("the frame is shown");
-        assert!(shown.overflow && !shown.linked && shown.receives);
+        assert!(shown.overflows(&app) && !shown.linked && shown.receives);
         app.undo();
         assert_eq!(app.chain_of(a), vec![a, b, c]);
         assert_eq!(

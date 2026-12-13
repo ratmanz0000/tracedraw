@@ -410,4 +410,85 @@ mod tests {
             "{pts:?}"
         );
     }
+
+    /// A closed curve selected along with open ones is no part of the
+    /// join: it stays its own object, as it was (#5648).
+    #[test]
+    fn join_curves_leaves_closed_curves_alone() {
+        let mut app = App::headless();
+        let curve = |app: &mut App, pts: &[(f64, f64)], closed: bool| {
+            let mut p = BezPath::new();
+            p.move_to(pts[0]);
+            for q in &pts[1..] {
+                p.line_to(*q);
+            }
+            if closed {
+                p.close_path();
+            }
+            app.new_shape(ShapeKind::Path { path: p, closed })
+                .expect("a curve")
+        };
+        let a = curve(&mut app, &[(0.0, 0.0), (8.0, 0.0)], false);
+        let b = curve(&mut app, &[(8.5, 0.0), (20.0, 0.0)], false);
+        let ring = curve(&mut app, &[(0.0, 5.0), (5.0, 5.0), (5.0, 9.0)], true);
+        // The closed curve last: it would have been the one kept.
+        app.select(vec![a, b, ring]);
+        app.join_settings.gap = 1.0;
+        assert_eq!(app.join_curves(), 1);
+        assert_eq!(app.selection, vec![b]);
+        assert!(app.doc().find_shape(a).is_none());
+        let kept = app.doc().find_shape(ring).expect("the closed curve stays");
+        assert_eq!(kept.page_path().elements().len(), 4);
+        let joined = app.doc().find_shape(b).expect("joined").page_path();
+        assert_eq!(
+            joined
+                .elements()
+                .iter()
+                .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_)))
+                .count(),
+            1
+        );
+        // Closed curves alone: nothing to join, nothing changed.
+        app.select(vec![ring]);
+        assert_eq!(app.join_curves(), 0);
+        assert!(app.doc().find_shape(ring).is_some());
+    }
+
+    /// Close Curve on open curves combined into one object closes each
+    /// of them; only the first one closed (#5649).
+    #[test]
+    fn close_curve_closes_every_curve_of_a_combined_object() {
+        let mut app = App::headless();
+        let mut p = BezPath::new();
+        for x in [0.0, 20.0, 40.0] {
+            p.move_to((x, 0.0));
+            p.line_to((x + 10.0, 0.0));
+            p.line_to((x + 10.0, 10.0));
+        }
+        let id = app
+            .new_shape(ShapeKind::Path {
+                path: p,
+                closed: false,
+            })
+            .expect("a curve");
+        app.select(vec![id]);
+        app.close_selected_curves();
+        let s = app.doc().find_shape(id).expect("curve");
+        let ShapeKind::Path { path, closed } = &s.kind else {
+            panic!("{:?}", s.kind);
+        };
+        assert!(*closed);
+        assert!(tracedraw_core::nodes::all_closed(path));
+        assert_eq!(
+            path.elements()
+                .iter()
+                .filter(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath))
+                .count(),
+            3
+        );
+        // One Undo opens them all again.
+        app.undo();
+        let s = app.doc().find_shape(id).expect("curve");
+        assert!(!tracedraw_core::nodes::all_closed(&s.page_path()));
+    }
 }

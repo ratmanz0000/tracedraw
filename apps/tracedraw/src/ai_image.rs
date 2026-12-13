@@ -30,6 +30,9 @@ pub enum ImageProvider {
     Gemini,
     /// The OpenAI Images API (also offered by other services).
     OpenAi,
+    /// OpenRouter: pictures come from its chat address, asked for with
+    /// the image output (#4296), from the image models of many makers.
+    OpenRouter,
 }
 
 impl ImageProvider {
@@ -37,6 +40,7 @@ impl ImageProvider {
         match self {
             ImageProvider::Gemini => "aiimg.provider_gemini",
             ImageProvider::OpenAi => "aiimg.provider_openai",
+            ImageProvider::OpenRouter => "aiimg.provider_openrouter",
         }
     }
 
@@ -45,6 +49,7 @@ impl ImageProvider {
         match self {
             ImageProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             ImageProvider::OpenAi => "https://api.openai.com/v1",
+            ImageProvider::OpenRouter => OPENROUTER_BASE,
         }
     }
 
@@ -52,6 +57,7 @@ impl ImageProvider {
         match self {
             ImageProvider::Gemini => "gemini-2.5-flash-image",
             ImageProvider::OpenAi => "gpt-image-1",
+            ImageProvider::OpenRouter => "google/gemini-2.5-flash-image",
         }
     }
 
@@ -60,9 +66,17 @@ impl ImageProvider {
         match self {
             ImageProvider::Gemini => &["gemini-2.5-flash-image", "gemini-3-pro-image-preview"],
             ImageProvider::OpenAi => &["gpt-image-1", "gpt-image-1-mini", "dall-e-3"],
+            ImageProvider::OpenRouter => &[
+                "google/gemini-2.5-flash-image",
+                "openai/gpt-5-image",
+                "openai/gpt-5-image-mini",
+            ],
         }
     }
 }
+
+/// OpenRouter's API base (#4296).
+pub const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
 
 /// An image service: derived from the one AI service
 /// (`AiPrefs::image_prefs`, with no key: the service's key goes with each
@@ -419,7 +433,9 @@ fn headers(prefs: &ImagePrefs, key: &str, json: bool) -> Vec<(String, String)> {
     if !key.is_empty() {
         match prefs.provider {
             ImageProvider::Gemini => h.push(("x-goog-api-key".to_string(), key.to_string())),
-            ImageProvider::OpenAi => h.push(("authorization".to_string(), format!("Bearer {key}"))),
+            ImageProvider::OpenAi | ImageProvider::OpenRouter => {
+                h.push(("authorization".to_string(), format!("Bearer {key}")))
+            }
         }
     }
     h
@@ -440,6 +456,7 @@ pub fn build_generate(
 ) -> HttpRequest {
     match prefs.provider {
         ImageProvider::Gemini => gemini_request(prefs, key, prompt, None, Some(aspect)),
+        ImageProvider::OpenRouter => openrouter_request(prefs, key, prompt, None, Some(aspect)),
         ImageProvider::OpenAi => {
             let model = prefs.model();
             let mut body = json!({
@@ -473,6 +490,7 @@ pub fn build_edit(
 ) -> HttpRequest {
     match prefs.provider {
         ImageProvider::Gemini => gemini_request(prefs, key, prompt, Some(png), None),
+        ImageProvider::OpenRouter => openrouter_request(prefs, key, prompt, Some(png), None),
         ImageProvider::OpenAi => {
             let boundary = "tracedraw-ai-image-boundary-7f3a9c";
             let mut fields = vec![
@@ -514,6 +532,39 @@ pub fn build_edit(
                 bytes: body,
             }
         }
+    }
+}
+
+/// A picture asked of OpenRouter's chat address (#4296): the prompt, with
+/// `png` to change or follow, and the image output asked for.
+fn openrouter_request(
+    prefs: &ImagePrefs,
+    key: &str,
+    prompt: &str,
+    png: Option<&[u8]>,
+    aspect: Option<Aspect>,
+) -> HttpRequest {
+    let mut content = vec![json!({"type": "text", "text": prompt})];
+    if let Some(png) = png {
+        content.push(json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:image/png;base64,{}", b64(png))},
+        }));
+    }
+    let mut body = json!({
+        "model": prefs.model(),
+        "messages": [{"role": "user", "content": content}],
+        "modalities": ["image", "text"],
+    });
+    if let Some(a) = aspect {
+        body["image_config"] = json!({"aspect_ratio": a.ratio()});
+    }
+    HttpRequest {
+        method: "POST",
+        url: format!("{}/chat/completions", prefs.endpoint()),
+        headers: headers(prefs, key, true),
+        body: body.to_string(),
+        bytes: Vec::new(),
     }
 }
 
@@ -561,6 +612,7 @@ pub fn build_reference(
 ) -> HttpRequest {
     match prefs.provider {
         ImageProvider::Gemini => gemini_request(prefs, key, prompt, Some(png), Some(aspect)),
+        ImageProvider::OpenRouter => openrouter_request(prefs, key, prompt, Some(png), Some(aspect)),
         ImageProvider::OpenAi => build_edit(prefs, key, prompt, png, false),
     }
 }
@@ -580,7 +632,7 @@ pub fn build_models(prefs: &ImagePrefs, key: &str) -> HttpRequest {
     // image models past the first page never showed.
     let url = match prefs.provider {
         ImageProvider::Gemini => format!("{}/models?pageSize=1000", prefs.endpoint()),
-        ImageProvider::OpenAi => format!("{}/models", prefs.endpoint()),
+        ImageProvider::OpenAi | ImageProvider::OpenRouter => format!("{}/models", prefs.endpoint()),
     };
     HttpRequest {
         method: "GET",
@@ -690,6 +742,22 @@ pub fn parse_models(provider: ImageProvider, r: &HttpResponse) -> Result<Vec<Str
                     .collect()
             })
             .unwrap_or_default(),
+        // OpenRouter says which models give pictures (#4296).
+        ImageProvider::OpenRouter => v
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|l| {
+                l.iter()
+                    .filter(|m| {
+                        m.pointer("/architecture/output_modalities")
+                            .and_then(|o| o.as_array())
+                            .is_some_and(|o| o.iter().any(|x| x.as_str() == Some("image")))
+                    })
+                    .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     // The image models among them, told by their names; a service whose
     // image models have other names (a server of the user's) offers them
@@ -774,22 +842,46 @@ pub fn parse_images(provider: ImageProvider, r: &HttpResponse) -> Result<Vec<Vec
                 .into_iter()
                 .flatten()
             {
-                if let Some(s) = d.get("b64_json").and_then(|s| s.as_str()) {
+                // Services that copy this API send an empty `b64_json`
+                // beside a link (#4973): read as no picture, not as one
+                // that cannot be read.
+                if let Some(s) = d
+                    .get("b64_json")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
                     encoded.push(s);
-                } else if d.get("url").is_some() {
+                } else if d.get("url").and_then(|u| u.as_str()).is_some_and(|u| !u.is_empty()) {
                     return Err(tr("aiimg.url_reply"));
                 }
             }
         }
+        // The pictures of the chat reply, as `data:` addresses (#4296).
+        ImageProvider::OpenRouter => {
+            for c in v
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let Some(m) = c.get("message") else {
+                    continue;
+                };
+                for i in m.get("images").and_then(|i| i.as_array()).into_iter().flatten() {
+                    if let Some(u) = i.pointer("/image_url/url").and_then(|u| u.as_str()) {
+                        if u.starts_with("http") {
+                            return Err(tr("aiimg.url_reply"));
+                        }
+                        encoded.push(u);
+                    }
+                }
+                if let Some(t) = m.get("content").and_then(|t| t.as_str()) {
+                    said.push_str(t);
+                }
+            }
+        }
     }
-    let images: Vec<Vec<u8>> = encoded
-        .into_iter()
-        .filter_map(|s| {
-            base64::engine::general_purpose::STANDARD
-                .decode(s.trim())
-                .ok()
-        })
-        .collect();
+    let images: Vec<Vec<u8>> = encoded.into_iter().filter_map(decode_picture).collect();
     if images.is_empty() {
         let said = said.trim();
         return Err(if said.is_empty() {
@@ -802,6 +894,46 @@ pub fn parse_images(provider: ImageProvider, r: &HttpResponse) -> Result<Vec<Vec
         });
     }
     Ok(images)
+}
+
+/// The bytes of a picture sent as text: plain base64, or the way other
+/// services send it (#4973): as a `data:` address, with line breaks, in
+/// the URL alphabet or without the closing `=`.
+fn decode_picture(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let s = s.trim();
+    let s = match s.strip_prefix("data:") {
+        Some(rest) => rest.split_once(',').map_or(rest, |(_, data)| data),
+        None => s,
+    };
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if s.is_empty() {
+        return None;
+    }
+    [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|e| e.decode(&s).ok())
+        .filter(|b| !b.is_empty())
+}
+
+/// Why the picture file `bytes` cannot be read, naming its kind when it
+/// is one TraceDraw does not read (#4973).
+pub fn unreadable_picture(bytes: &[u8]) -> String {
+    let kind = if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        match &bytes[8..12] {
+            b"avif" | b"avis" => Some("AVIF"),
+            b"heic" | b"heix" | b"mif1" | b"msf1" => Some("HEIC"),
+            _ => None,
+        }
+    } else if bytes.starts_with(&[0xFF, 0x0A]) || bytes.starts_with(b"\0\0\0\x0CJXL ") {
+        Some("JPEG XL")
+    } else {
+        None
+    };
+    match kind {
+        Some(k) => trf("aiimg.unreadable_kind", &[("kind", k)]),
+        None => tr("aiimg.unreadable_image"),
+    }
 }
 
 /// A picture file (PNG, JPEG or WebP) as PNG with its size.
@@ -909,6 +1041,14 @@ pub(crate) enum Job {
     Sketch { source: ShapeId },
     /// Remove Object (`ai_photo.rs`).
     RemoveObject { shape: ShapeId },
+    /// Edit Selection with AI (`ai_photo.rs`, #4171): the part sent, the
+    /// picture's size and the selection.
+    EditArea {
+        shape: ShapeId,
+        area: [u32; 4],
+        size: (u32, u32),
+        sel: Box<image::GrayImage>,
+    },
 }
 
 /// A request on its way, with its further tries while the service is
@@ -1236,9 +1376,10 @@ impl App {
         let key = self.ai.key.clone();
         let aspect = self.ai_aspect();
         let reference = self.ai_image.source.as_ref().map(|s| s.png.clone());
-        // Gemini answers one picture a request, and so do edits.
+        // Gemini and OpenRouter answer one picture a request, and so do
+        // edits.
         let requests = match (prefs.provider, &reference) {
-            (ImageProvider::Gemini, _) | (_, Some(_)) => count as usize,
+            (ImageProvider::Gemini | ImageProvider::OpenRouter, _) | (_, Some(_)) => count as usize,
             (ImageProvider::OpenAi, None) => 1,
         };
         self.ai_image_begin(requests);
@@ -1485,7 +1626,9 @@ impl App {
                     .map(|(png, width, height)| GenImage { png, width, height })
                     .collect();
                 if pngs.is_empty() {
-                    Err(tr("aiimg.unreadable_image"))
+                    Err(files
+                        .first()
+                        .map_or_else(|| tr("aiimg.unreadable_image"), |f| unreadable_picture(f)))
                 } else {
                     Ok(pngs)
                 }
@@ -1539,6 +1682,16 @@ impl App {
                 Job::RemoveObject { shape } => {
                     if let Some(img) = images.into_iter().next() {
                         self.ai_receive_removed(shape, img);
+                    }
+                }
+                Job::EditArea {
+                    shape,
+                    area,
+                    size,
+                    sel,
+                } => {
+                    if let Some(img) = images.into_iter().next() {
+                        self.ai_receive_area(shape, area, size, &sel, img);
                     }
                 }
                 Job::Models | Job::Svg => {}
@@ -1774,6 +1927,7 @@ mod tests {
         let preset = match provider {
             ImageProvider::Gemini => "aipreset.gemini",
             ImageProvider::OpenAi => "aipreset.openai",
+            ImageProvider::OpenRouter => "aipreset.openrouter",
         };
         let (_, kind, endpoint) = crate::ai::PRESETS
             .iter()
@@ -1981,6 +2135,37 @@ mod tests {
             body: json!({"data": [{"url": "https://x"}]}).to_string(),
         };
         assert!(parse_images(ImageProvider::OpenAi, &url).is_err());
+        // #4973: pictures as other services send them are read.
+        let one = png(3, 2, |_, _| [9, 9, 9, 255]);
+        let plain = b64(&one);
+        let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&one);
+        for sent in [
+            format!("data:image/png;base64,{plain}"),
+            format!("{}\n{}", &plain[..10], &plain[10..]),
+            url_safe,
+        ] {
+            let r = HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: json!({"data": [{"b64_json": sent}]}).to_string(),
+            };
+            assert_eq!(parse_images(ImageProvider::OpenAi, &r).expect("read"), vec![one.clone()]);
+        }
+        // An empty picture beside a link is the link, not a broken file.
+        let empty = HttpResponse {
+            retry_after: None,
+            status: 200,
+            body: json!({"data": [{"b64_json": "", "url": "https://x"}]}).to_string(),
+        };
+        assert_eq!(
+            parse_images(ImageProvider::OpenAi, &empty).unwrap_err(),
+            tr("aiimg.url_reply")
+        );
+        // A kind TraceDraw does not read is named.
+        let avif = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1";
+        assert!(to_png(avif).is_none());
+        assert!(unreadable_picture(avif).contains("AVIF"));
+        assert_eq!(unreadable_picture(b"junk"), tr("aiimg.unreadable_image"));
         let junk = HttpResponse {
             retry_after: None,
             status: 200,
@@ -2021,6 +2206,7 @@ mod tests {
     #[test]
     fn nothing_is_sent_while_ai_is_off_or_not_set_up() {
         let mut app = App::headless();
+        app.settings.ai_enabled = true;
         app.ai_image.fake = Some(|_| panic!("nothing may be sent"));
         app.ai_image.prompt = "a cat".into();
         // The usual service makes drawings only.

@@ -10,6 +10,7 @@ pub mod eps;
 pub mod eps_import;
 pub mod ggr;
 pub mod html;
+mod on_white;
 pub mod pdf;
 pub mod pdf_crypt;
 pub(crate) mod pdf_glyphs;
@@ -42,6 +43,228 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// How far past its outline the effects the drawing window draws on
+/// `shape` itself (shadows, glows, a blur, halftone dots) reach, mm: the
+/// part of the page a picture of it must cover. A shadow's three blur
+/// passes each spread half its softness, so it fades out over one and a
+/// half times it; a blur's three passes over three times its radius.
+pub(crate) fn drawn_effects_reach(shape: &tracedraw_core::Shape) -> f64 {
+    use tracedraw_core::live::Effect;
+    shape
+        .effects
+        .iter()
+        .map(|e| match e {
+            Effect::OuterShadow { offset, blur, .. } => 1.5 * blur.abs() + offset.hypot(),
+            Effect::Glow { blur, .. } => 1.5 * blur.abs(),
+            Effect::GaussianBlur { radius, pins } => {
+                3.0 * tracedraw_core::live::blur_reach(*radius, pins)
+            }
+            Effect::Halftone { size, .. } => size.abs(),
+            _ => 0.0,
+        })
+        .filter(|r| r.is_finite())
+        .fold(0.0, f64::max)
+        .min(1000.0)
+}
+
+/// Effects the drawing window draws on the object's own pixels that an
+/// export has no form for (a halftone, grain, a blur set by pins): the
+/// object goes out as a picture of it with them.
+pub(crate) fn needs_picture(shape: &tracedraw_core::Shape) -> bool {
+    use tracedraw_core::live::Effect;
+    shape.effects.iter().any(|e| match e {
+        Effect::Halftone { .. } | Effect::Grain { .. } => true,
+        Effect::GaussianBlur { pins, .. } => !pins.is_empty(),
+        _ => false,
+    })
+}
+
+/// `fill`, a fountain read from a file's gradient that lies at `frame` on
+/// the page (the start and the end of its line, or the centre and a point
+/// of the circle of a radial one, and a point square to them as far from
+/// the start as the end is), placed there on an object whose box is `b`:
+/// its nodes are set from the frame. Only the angle of the line was
+/// kept, so a shading that did not run from side to side of its object (a
+/// line across part of it, or one shared by the letters of a word) came in
+/// spread over each object's own box, with other colours showing. A
+/// shading that does run from side to side stays one placed by its angle.
+pub(crate) fn place_fountain(
+    fill: tracedraw_core::Fill,
+    frame: Option<[tracedraw_core::geometry::Point; 3]>,
+    b: tracedraw_core::geometry::Rect,
+) -> tracedraw_core::Fill {
+    use tracedraw_core::geometry::Point;
+    use tracedraw_core::{Fill, Fountain};
+    let (Fill::Fountain(mut f), Some([start, end, skew])) = (fill.clone(), frame) else {
+        return fill;
+    };
+    if !(b.width() > 1e-9 && b.height() > 1e-9)
+        || ![start, end, skew]
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+        || (end - start).hypot() < 1e-9
+        || (skew - start).hypot() < 1e-9
+    {
+        return fill;
+    }
+    // The third node on the side the fill's own nodes have it (the
+    // colours are the same on either side; the page is flipped from the
+    // file's space).
+    let side = |s: Point, e: Point, k: Point| (e - s).cross(k - s) >= 0.0;
+    let own = {
+        let d = f.default_handles(b);
+        let page = |p: Point| Fountain::rel_to_page(b, p);
+        side(page(d.start), page(d.end), page(d.skew))
+    };
+    let skew = if side(start, end, skew) == own {
+        skew
+    } else {
+        start - (skew - start)
+    };
+    let rel = |p: Point| Fountain::page_to_rel(b, p);
+    let placed = tracedraw_core::style::FountainHandles {
+        start: rel(start),
+        end: rel(end),
+        skew: rel(skew),
+    };
+    f.set_handles(b, placed);
+    // As its angle alone would place it: no nodes to keep. A linear
+    // fill's colours depend only on where its line starts and ends.
+    let mut plain = f.clone();
+    plain.handles = None;
+    let d = plain.default_handles(b);
+    let near = |p: Point, q: Point| (p - q).hypot() <= 1e-6;
+    if near(d.start, placed.start) && near(d.end, placed.end) && near(d.skew, placed.skew) {
+        f.handles = None;
+    }
+    Fill::Fountain(f)
+}
+
+/// `dash` (alternating on and off lengths, an odd list repeated once
+/// to make it even) started `offset` along instead of at its start: a
+/// file's dash offset (the phase of a PDF or PostScript dash, an SVG
+/// `stroke-dashoffset`), which an outline does not hold, folded into the
+/// pattern. Starting partway through a dash, the pattern runs from what
+/// is left of it round to its first part, with a gap of nothing between
+/// the two. Starting in a gap needs a dash of nothing first, which round
+/// and square ends would draw as a dot: then only with flat ends
+/// (`flat_ends`), otherwise the pattern stays as it is.
+pub(crate) fn dash_from_offset(dash: &[f64], offset: f64, flat_ends: bool) -> Vec<f64> {
+    if dash.is_empty() || !offset.is_finite() || offset == 0.0 {
+        return dash.to_vec();
+    }
+    let even: Vec<f64> = if dash.len() % 2 == 1 {
+        [dash, dash].concat()
+    } else {
+        dash.to_vec()
+    };
+    let period: f64 = even.iter().sum();
+    if !(period.is_finite() && period > 0.0) {
+        return dash.to_vec();
+    }
+    let at = offset.rem_euclid(period);
+    let (mut i, mut start) = (0, 0.0);
+    while i + 1 < even.len() && start + even[i] <= at {
+        start += even[i];
+        i += 1;
+    }
+    let left = (start + even[i] - at).max(0.0);
+    let first = even[i] - left;
+    if first <= period * 1e-9 {
+        // Right at the start of a piece: the list turned round.
+        if i % 2 == 0 {
+            return [&even[i..], &even[..i]].concat();
+        }
+        if !flat_ends {
+            return dash.to_vec();
+        }
+        return [&[0.0][..], &even[i..], &even[..i], &[0.0][..]].concat();
+    }
+    let mut out = Vec::with_capacity(even.len() + 2);
+    if i % 2 == 1 {
+        if !flat_ends {
+            return dash.to_vec();
+        }
+        out.push(0.0);
+    }
+    out.push(left);
+    out.extend_from_slice(&even[i + 1..]);
+    out.extend_from_slice(&even[..i]);
+    out.push(first);
+    if i % 2 == 0 {
+        out.push(0.0);
+    }
+    out
+}
+
+/// `path` with every shape in it closed: what a fill alone paints of
+/// shapes left open (SVG #3322, PDF #5890).
+pub(crate) fn closed_subpaths(
+    path: &tracedraw_core::geometry::BezPath,
+) -> tracedraw_core::geometry::BezPath {
+    use tracedraw_core::geometry::{BezPath, PathEl};
+    let mut out = BezPath::new();
+    let mut open = false;
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(_) if open => {
+                out.close_path();
+                open = false;
+            }
+            PathEl::ClosePath => open = false,
+            _ => {}
+        }
+        out.push(*el);
+        if !matches!(el, PathEl::ClosePath) {
+            open = true;
+        }
+    }
+    if open {
+        out.close_path();
+    }
+    out
+}
+
+/// SVG and PDF draw on a clear page: a blend mode (Screen, Lighten...)
+/// over nothing leaves the object as it is. TraceDraw's page is white
+/// paper that merge modes mix with (#4787), where Screen over the empty
+/// page turns white. So the objects of an imported page up to the last
+/// one with a merge mode go into one group drawn as one, whose members
+/// mix only with each other, as they did in the file (#5887). A page
+/// with no merge mode is left as it is.
+pub(crate) fn isolate_blends(
+    shapes: &mut Vec<tracedraw_core::Shape>,
+    ids: &mut tracedraw_core::id::IdSource,
+) {
+    use tracedraw_core::live::{Effect, MergeMode};
+    use tracedraw_core::{Shape, ShapeKind};
+    fn blends(s: &Shape) -> bool {
+        let own = s.effects.iter().any(|e| {
+            matches!(e, Effect::Transparency { merge, .. }
+                if !matches!(merge, MergeMode::Normal | MergeMode::Multiply))
+        });
+        own || match &s.kind {
+            ShapeKind::Group { children } if !s.group_look.is_some_and(|l| l.as_one) => {
+                children.iter().any(blends)
+            }
+            _ => false,
+        }
+    }
+    let Some(last) = shapes.iter().rposition(blends) else {
+        return;
+    };
+    let children: Vec<Shape> = shapes.drain(..=last).collect();
+    let mut group = Shape::new(
+        tracedraw_core::ShapeId(ids.shape().0),
+        ShapeKind::Group { children },
+    );
+    group.group_look = Some(tracedraw_core::document::GroupLook {
+        as_one: true,
+        knockout: false,
+    });
+    shapes.insert(0, group);
+}
 
 /// Whether the nonzero fill rule can fill `path` differently from
 /// even-odd: when it has more than one subpath, or one subpath that
@@ -76,26 +299,81 @@ pub(crate) fn nonzero_matters(path: &tracedraw_core::geometry::BezPath) -> bool 
     pts.dedup_by(|a, b| (*a - *b).hypot() < 1e-12);
     let n = pts.len().saturating_sub(1);
     // Too long an outline to check: the rule that fills it right.
-    if n > 4000 {
+    if n > NONZERO_SWEEP_SEGMENTS {
         return true;
     }
-    let cross = |o: Point, a: Point, b: Point| (a - o).cross(b - o);
-    for i in 0..n {
+    self_crosses(&pts).unwrap_or(true)
+}
+
+/// The most segments [`nonzero_matters`] checks one by one.
+const NONZERO_SWEEP_SEGMENTS: usize = 200_000;
+/// The most pairs of segments with overlapping boxes it tests before
+/// taking the rule that fills any outline right.
+const NONZERO_SWEEP_PAIRS: usize = 4_000_000;
+
+/// Whether the closed polyline `pts` (last point = first) crosses itself:
+/// two segments, not neighbours, crossing properly. Segments are swept
+/// along the longer axis of the outline by their boxes, so only those
+/// whose boxes overlap are tested (#4926: every pair was, so a long
+/// imported contour took a quadratic check); the answer is that of the
+/// test of every pair. `None` when more than [`NONZERO_SWEEP_PAIRS`]
+/// pairs would be tested.
+fn self_crosses(pts: &[tracedraw_core::geometry::Point]) -> Option<bool> {
+    use tracedraw_core::geometry::Point;
+    let n = pts.len().saturating_sub(1);
+    if n < 3 {
+        return Some(false);
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for p in pts {
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    let along_x = x1 - x0 >= y1 - y0;
+    // Each segment's extent on the sweep axis and across it.
+    let span = |i: usize| {
         let (a, b) = (pts[i], pts[i + 1]);
-        for j in i + 2..n {
-            // The last segment meets the first at the start.
-            if i == 0 && j == n - 1 {
+        let (u0, u1, v0, v1) = if along_x {
+            (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
+        } else {
+            (a.y.min(b.y), a.y.max(b.y), a.x.min(b.x), a.x.max(b.x))
+        };
+        (u0, u1, v0, v1)
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| span(a).0.total_cmp(&span(b).0));
+    let cross = |o: Point, a: Point, b: Point| (a - o).cross(b - o);
+    let neighbours = |i: usize, j: usize| {
+        let (i, j) = (i.min(j), i.max(j));
+        j == i + 1 || (i == 0 && j == n - 1)
+    };
+    let mut active: Vec<usize> = Vec::new();
+    let mut tested = 0usize;
+    for &j in &order {
+        let (u0, _, v0, v1) = span(j);
+        active.retain(|&i| span(i).1 >= u0);
+        for &i in &active {
+            let (_, _, w0, w1) = span(i);
+            if w1 < v0 || w0 > v1 || neighbours(i, j) {
                 continue;
             }
+            tested += 1;
+            if tested > NONZERO_SWEEP_PAIRS {
+                return None;
+            }
+            let (a, b) = (pts[i], pts[i + 1]);
             let (c, d) = (pts[j], pts[j + 1]);
             let (d1, d2) = (cross(a, b, c), cross(a, b, d));
             let (d3, d4) = (cross(c, d, a), cross(c, d, b));
             if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
-                return true;
+                return Some(true);
             }
         }
+        active.push(j);
     }
-    false
+    Some(false)
 }
 
 /// The document as vector exports should see it: unless the document
@@ -378,6 +656,20 @@ pub fn whole_page_picture(doc: &Document, max_side: u32) -> Option<(Vec<u8>, u32
 /// for files: enough for a printed page, small enough for a file.
 pub const SHADOW_PICTURE_DPI: f64 = 150.0;
 
+/// A portable overlay of an object's inner shadow. This is called
+/// for the placed object during writing, so copies and nested objects do
+/// not pick up a picture made at another position.
+pub fn inner_shadow_picture(
+    shape: &tracedraw_core::Shape,
+    symbols: &[tracedraw_core::Symbol],
+    fill_open_curves: bool,
+) -> Option<(tracedraw_core::Rect, Vec<u8>, u32, u32)> {
+    let (rect, pixels) = tracedraw_render::render_inner_shadow_overlay(
+        shape, symbols, fill_open_curves, SHADOW_PICTURE_DPI,
+    )?;
+    Some((rect, pixels.encode_png().ok()?, pixels.width(), pixels.height()))
+}
+
 pub(crate) fn bitmap_fill_png(
     shape: &tracedraw_core::Shape,
     parent: tracedraw_core::Affine,
@@ -499,6 +791,48 @@ mod tests {
         Color, Fill, Pattern, Stroke,
     };
 
+    /// A dash offset folded into the pattern draws the same dashes as
+    /// the pattern started that far along, from any offset, in a dash or
+    /// in a gap, odd lists and negative offsets too.
+    #[test]
+    fn a_dash_offset_turns_the_pattern_round() {
+        fn on(dash: &[f64], x: f64) -> bool {
+            let even: Vec<f64> = if dash.len() % 2 == 1 {
+                [dash, dash].concat()
+            } else {
+                dash.to_vec()
+            };
+            let period: f64 = even.iter().sum();
+            let mut at = x.rem_euclid(period);
+            for (i, d) in even.iter().enumerate() {
+                if at < *d {
+                    return i % 2 == 0;
+                }
+                at -= d;
+            }
+            false
+        }
+        for dash in [vec![8.0, 4.0, 2.0, 4.0], vec![3.0, 1.0, 2.0], vec![5.0, 3.0]] {
+            for offset in [5.0, 9.0, 12.0, 14.5, 8.0, -3.0, 40.0, 0.5] {
+                let shifted = dash_from_offset(&dash, offset, true);
+                assert_eq!(shifted.len() % 2, 0, "{dash:?} {offset}: {shifted:?}");
+                for k in 0..400 {
+                    // Points between the ends of pieces.
+                    let x = k as f64 * 0.1 + 0.05;
+                    assert_eq!(
+                        on(&shifted, x),
+                        on(&dash, x + offset),
+                        "{dash:?} {offset} at {x}: {shifted:?}"
+                    );
+                }
+            }
+        }
+        // Starting in a gap with round ends: no dot of a dash of nothing,
+        // the pattern stays.
+        assert_eq!(dash_from_offset(&[8.0, 4.0], 9.0, false), vec![8.0, 4.0]);
+        assert_eq!(dash_from_offset(&[8.0, 4.0], 3.0, false), vec![5.0, 4.0, 3.0, 0.0]);
+    }
+
     /// One outline that loops over itself fills differently under the
     /// two rules (the 9 of a bold face, #3868); a plain one does not.
     #[test]
@@ -515,6 +849,13 @@ mod tests {
         };
         let square = poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
         assert!(!nonzero_matters(&square));
+        let mut long = tracedraw_core::geometry::BezPath::new();
+        long.move_to((0., 0.));
+        for i in 1..5000 { long.line_to((f64::from(i), 0.)); }
+        long.line_to((4999., 10.));
+        long.line_to((0., 10.));
+        long.close_path();
+        assert!(!nonzero_matters(&long));
         // A tail that runs back across the body, as a 9's does.
         let looped = poly(&[
             (0.0, 0.0),
@@ -530,6 +871,72 @@ mod tests {
         let mut two = square.clone();
         two.extend(poly(&[(2.0, 2.0), (4.0, 2.0), (4.0, 4.0)]));
         assert!(nonzero_matters(&two));
+    }
+
+    /// #4926: the swept check gives the answer of testing every pair of
+    /// segments, on outlines small enough to test both ways (random
+    /// zigzags that often cross themselves, a star, touching ends and a
+    /// long simple outline past the old 4,000 segment limit).
+    #[test]
+    fn the_swept_self_crossing_check_matches_every_pair() {
+        use tracedraw_core::geometry::Point;
+        fn every_pair(pts: &[Point]) -> bool {
+            let n = pts.len() - 1;
+            let cross = |o: Point, a: Point, b: Point| (a - o).cross(b - o);
+            for i in 0..n {
+                for j in i + 2..n {
+                    if i == 0 && j == n - 1 {
+                        continue;
+                    }
+                    let (a, b, c, d) = (pts[i], pts[i + 1], pts[j], pts[j + 1]);
+                    if cross(a, b, c) * cross(a, b, d) < 0.0 && cross(c, d, a) * cross(c, d, b) < 0.0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f64 / 10.0
+        };
+        let (mut crossing, mut simple) = (0, 0);
+        for k in 0..400 {
+            let len = 3 + k % 40;
+            let mut pts: Vec<Point> = (0..len).map(|_| Point::new(next(), next())).collect();
+            if k % 3 == 0 {
+                // Points on a circle: a simple outline.
+                pts = (0..len)
+                    .map(|i| {
+                        let a = i as f64 / len as f64 * std::f64::consts::TAU;
+                        Point::new(50.0 + 40.0 * a.cos(), 50.0 + 40.0 * a.sin())
+                    })
+                    .collect();
+            }
+            pts.push(pts[0]);
+            let want = every_pair(&pts);
+            assert_eq!(self_crosses(&pts), Some(want), "outline {k}");
+            if want {
+                crossing += 1;
+            } else {
+                simple += 1;
+            }
+        }
+        assert!(crossing > 50 && simple > 50, "{crossing} crossing, {simple} simple");
+        // A long simple outline is checked now, not taken as crossing.
+        let long: Vec<Point> = (0..=20_000)
+            .map(|i| {
+                let a = (i % 20_000) as f64 / 20_000.0 * std::f64::consts::TAU;
+                Point::new(a.cos() * 100.0, a.sin() * 100.0)
+            })
+            .collect();
+        assert_eq!(self_crosses(&long), Some(false));
+        let t = std::time::Instant::now();
+        assert_eq!(self_crosses(&long), Some(false));
+        assert!(t.elapsed().as_secs_f64() < 0.5, "{:?}", t.elapsed());
     }
 
     /// #1331: an inverted star (negative sharpness) reopens as it was

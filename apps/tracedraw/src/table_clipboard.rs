@@ -13,6 +13,9 @@ use tracedraw_core::{
     Command, Fill, TextSpan,
 };
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+mod html;
+
 /// Rows of cell texts as tab-separated text: a cell holding a tab, a line
 /// break or a quote is quoted, its quotes doubled, as spreadsheet apps
 /// write it. Each row ends with a line break.
@@ -84,6 +87,74 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
         rows.push(row);
     }
     rows
+}
+
+/// Use the HTML rectangle, but retain the plain-text values when their
+/// positions agree. The text flavor may contain only the used rectangle.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub(super) fn html_clipboard_rows(html: &str, text: Option<&str>) -> Option<Vec<Vec<String>>> {
+    let mut rows = html::parse(html)?;
+    let width = rows.first()?.len();
+    if rows.len() == 1 && width == 1 {
+        return None;
+    }
+    let Some(text) = text.filter(|s| !s.is_empty()) else {
+        return Some(rows);
+    };
+    if text.len() > 4 * 1024 * 1024
+        || text
+            .bytes()
+            .filter(|&b| matches!(b, b'\t' | b'\n' | b'\r'))
+            .take(32_768)
+            .count()
+            >= 32_768
+    {
+        return None;
+    }
+    let plain = parse_tsv(text);
+    let (mut top, mut left, mut bottom, mut right) = (rows.len(), width, 0, 0);
+    for (r, row) in rows.iter().enumerate() {
+        for (c, _) in row.iter().enumerate().filter(|(_, cell)| !cell.is_empty()) {
+            top = top.min(r);
+            left = left.min(c);
+            bottom = bottom.max(r + 1);
+            right = right.max(c + 1);
+        }
+    }
+    for (r, c, height, width) in [
+        (0, 0, rows.len(), width),
+        (
+            top,
+            left,
+            bottom.saturating_sub(top),
+            right.saturating_sub(left),
+        ),
+    ] {
+        if height == 0 || width == 0 || plain.len() != height {
+            continue;
+        }
+        let Some(block) = rows.get_mut(r..r + height) else {
+            continue;
+        };
+        if !block.iter().zip(&plain).all(|(row, src)| {
+            src.len() == width
+                && row.get(c..c + width).is_some_and(|dst| {
+                    dst.iter().zip(src).all(|(a, b)| a.is_empty() == b.is_empty())
+                })
+        }) {
+            continue;
+        }
+        for (row, src) in block.iter_mut().zip(plain) {
+            if let Some(dst) = row.get_mut(c..c + width) {
+                for (cell, value) in dst.iter_mut().zip(src) {
+                    *cell = value;
+                }
+            }
+        }
+        return Some(rows);
+    }
+    // A copy containing text outside the table need not be a selected grid.
+    None
 }
 
 /// Whether pasted text reads as cells copied in a spreadsheet: two rows
@@ -304,10 +375,14 @@ impl App {
     /// Paste `rows` (cells copied in a spreadsheet app) onto the page as a
     /// new table at the page's centre, selected (#4146).
     pub fn paste_rows_as_table(&mut self, rows: &[Vec<String>]) {
+        self.paste_table(crate::spreadsheet_import::table_of(rows, Point::ZERO, 10.0));
+    }
+
+    /// `t` pasted as a table centred on the page, selected.
+    pub fn paste_table(&mut self, mut t: tracedraw_core::document::Table) {
         let Some(layer) = self.active_layer() else {
             return;
         };
-        let mut t = crate::spreadsheet_import::table_of(rows, Point::ZERO, 10.0);
         let c = self.page_rect().center();
         let (w, h) = (t.rect.width(), t.rect.height());
         let dx = c.x - w / 2.0 - t.rect.x0;
@@ -331,6 +406,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn html_requires_a_grid_matching_the_plain_text_when_both_are_offered() {
+        let html = "<table><tr><td>A</td><td>B</td></tr></table>";
+        assert!(html_clipboard_rows(html, Some("Caption\nA\tB\n")).is_none());
+        assert_eq!(
+            html_clipboard_rows(html, None),
+            Some(vec![vec!["A".to_owned(), "B".to_owned()]])
+        );
+    }
 
     #[test]
     fn tab_separated_text_goes_both_ways() {
@@ -377,6 +463,46 @@ mod tests {
         assert!(html.contains("<td style=\"font-family:'Arial';font-size:10pt;font-weight:bold;background-color:#ff0000;text-align:left;\">Item &lt;1&gt;</td>"), "{html}");
         assert_eq!(html.matches("<tr>").count(), 2);
         assert_eq!(html.matches("<td").count(), 4);
+    }
+
+    /// #5600: cells copied with their HTML paste with their look; a copy
+    /// whose HTML does not match its cells pastes the plain cells.
+    #[test]
+    fn spreadsheet_cells_paste_with_their_look() {
+        let html = "<style>.h{background:#ffff00;font-weight:bold}</style>\
+            <table><tr><td class=h>Item</td><td class=h>Qty</td></tr>\
+            <tr><td>Pen</td><td style='color:#c00000'>3</td></tr></table>";
+        let mut app = App::headless();
+        app.paste_from(crate::clipboard::ClipboardContent {
+            text: Some("Item\tQty\r\nPen\t3\r\n".into()),
+            image: Some(image::RgbaImage::new(40, 20)),
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let id = app.lone_selected_table().expect("a table");
+        let ShapeKind::Table(t) = &app.doc().find_shape(id).expect("shape").kind else {
+            panic!("a table")
+        };
+        let head = t.cells.iter().find(|c| (c.row, c.col) == (0, 1)).expect("cell");
+        assert_eq!(head.fill, Some(Fill::Solid(tracedraw_core::Color::rgb8(255, 255, 0))));
+        assert!(head.text[0].bold);
+        let three = t.cells.iter().find(|c| (c.row, c.col) == (1, 1)).expect("cell");
+        assert_eq!(three.text[0].fill, Some(Fill::Solid(tracedraw_core::Color::rgb8(0xc0, 0, 0))));
+        // One undo step takes it away.
+        app.undo();
+        assert!(app.doc().find_shape(id).is_none());
+        // HTML of other cells: the plain cells.
+        let mut app = App::headless();
+        app.paste_from(crate::clipboard::ClipboardContent {
+            text: Some("a\tb\nc\td\ne\tf\n".into()),
+            html: Some(html.into()),
+            ..Default::default()
+        });
+        let id = app.lone_selected_table().expect("a table");
+        let ShapeKind::Table(t) = &app.doc().find_shape(id).expect("shape").kind else {
+            panic!("a table")
+        };
+        assert_eq!(t.rows(), 3);
     }
 
     /// #4336: cells copied in a spreadsheet come with a picture of them

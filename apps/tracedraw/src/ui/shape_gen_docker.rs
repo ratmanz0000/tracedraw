@@ -2756,6 +2756,8 @@ pub fn shape_generator(app: &mut App, ui: &mut Ui) {
         &crate::ui::tips::keyed("shapegen.make_pattern"),
     ) && app.shape_gen_create().is_some()
     {
-        app.dialog = crate::ui::dialogs::Dialog::CreatePattern { vector: true };
+        // A pattern the Fill lists offer; the default fill stays, so the
+        // shapes drawn next are not filled with it (#4901).
+        app.make_vector_pattern_from_selection();
     }
 }

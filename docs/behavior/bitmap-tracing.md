@@ -37,6 +37,20 @@ with the last trace's settings, no dialog), Open Last Trace Settings
 presets; a bitmap's right-click menu has the same (#452, `ops2::tests::the_last_trace_can_be_repeated_and_reopened`).
 The last trace is kept for the session.
 
+The menus list one preset for each kind of picture, and the dialog each
+opens lists them all in its Image type list (#5085): Outline has Line
+Art, Logo and Photo (High Detail); Centerline has Technical Drawing and
+Sketch. Automatic (Quick Trace) needs no choice:
+it takes the settings from the picture (see Photos below). The Trace
+button of a bitmap's property bar lists the same in groups: Quick Trace
+and Quick Silhouette Trace, then Outline and Centerline under their
+names. Each entry has a picture of the kind of result it gives (a black
+shape, a ring in black and white, two flat colours, a framed landscape,
+hairlines over a square and circle, drawn wavy lines) and a tip saying
+what it is for, in the property bar's list, Image > Trace, the
+right-click menu and the dialog's Image type list
+(`ui::menus::tests::every_trace_entry_has_its_own_picture_and_a_description`).
+
 ### Progress window
 
 Automatic, Repeat Last Trace and the dialog's OK (when its preview has
@@ -541,6 +555,53 @@ Corners are found on the polygon of each lightly smoothed border
   does not bend on, whatever the other does (the corner where the stem
   of a B meets its top).
 
+## Even curves
+
+A picture traced as it is (not enlarged first, Geometric shapes off)
+has its borders drawn by `trace_smooth`, so a clean drawing comes out
+with about as many nodes as it was drawn with, whatever its size in
+pixels (#5087).
+
+- **Edges placed by the picture.** A border walked along the pixels is
+  a staircase. Each of its points is moved across the border to where
+  the picture is half way between what it shows on the one side and on
+  the other, looked at point by point two pixels either way (colour and
+  opacity together, so the edge of a shape on nothing counts). An
+  anti-aliased edge is placed to a few hundredths of a pixel this way. A
+  point that shows no plain step moves as its neighbours do; a border
+  the picture places at fewer than half its points stays; the two ends
+  of an open border stay, since other borders end there.
+- **Hard edges.** A picture drawn without anti-aliasing is traced on
+  its own pixel grid, and its stair steps are taken out by their shape:
+  a slanted line is a row of treads of nearly one length with risers a
+  pixel high, and it runs through the middle of each, so every such run
+  gives its middle; a long run beside short steps gives its two ends;
+  the corner between two runs of two pixels or more is a corner of the
+  drawing and stays.
+- **Sharp corners.** Besides the corners found for small soft pictures
+  (Corners, above), a point is a corner when the border turns there by
+  the corner angle or more than its two sides, each nearly straight over
+  four pixels, would turn by themselves: an arc, however tight, is none.
+  The corner is put where its two sides meet.
+- **Fewest pieces.** Each stretch between two corners is drawn with the
+  cheapest chain of straight lines and curves that stays within the
+  tolerance, chosen for the whole stretch at once. Every curve leaves
+  and arrives along the border's own direction there (the slope of the
+  points five pixels either side), so pieces meet smoothly. A straight
+  line costs less than a curve, two lines in a row more: a straight
+  side stays a line and an arc is never drawn in short lines. One curve
+  turns a little over a quarter turn at most, so circles stay round.
+- **Specks along edges.** A patch of a few pixels between two regions
+  whose colour is a shade of one of them (the rings a compressed
+  picture shows beside a strong edge) joins that region. A patch with
+  one colour all round it, or with a colour of its own, stays.
+
+Centreline traces use the same pieces: the skeleton's stair corners
+are thinned away, lines are walked both ways from where they start and
+carried on to the line they run into (branches meet, loops close),
+spurs shorter than the stroke is wide are dropped, and each line is
+smoothed by a share of the stroke width between its sharp corners.
+
 ## Enlarged pictures
 
 `Settings::pixel_scale` says how many pixels of the picture make one
@@ -828,6 +889,48 @@ on the Colors tab makes its region flat.
 Logo: detail 75, smoothing 20, 16 colours (50, 25, 8 before: letters
 melted and slogans were lost). Detailed logo: detail 90, smoothing 15,
 32 colours (75, 20, 24 before).
+
+## Photos
+
+A picture counts as a photo (`trace::is_photo`) when its eight commonest
+colours (of 4096, sixteen steps a channel) hold less than half of its
+opaque pixels and at least a quarter of them differ a little (4 to 39
+in a channel) from the pixel beside them: many colours and grain. A
+drawing of flat colours fails the first, a smooth gradient the second.
+At most about 160,000 pixels are looked at, evenly spread.
+
+- The Optimized preset, which Quick Trace uses, traces a photo with the
+  colours and smoothing of Photo (High Detail) (96 colours, smoothing
+  15), unless its colours or colour mode were changed
+  (`trace::photo_tests::the_automatic_preset_takes_photo_colours_for_a_photo`).
+- Before the colours are chosen the grain is evened out, at a detail
+  under the one that keeps noise and when the picture is not enlarged:
+  twice, each pixel becomes the mean of the pixels within two of it
+  that are within 24 of it in every channel, so a surface becomes one
+  colour and the edge between two surfaces stays as sharp as it was
+  (`evening_removes_grain_and_keeps_edges`). Drawings are left as they
+  are: evening them moved their edges.
+- Remove > Background colour, found automatically, removes nothing from
+  a photo: its pale backdrop is part of the picture and removing it
+  left holes all over (`a_photo_keeps_its_backdrop`). A background
+  colour specified in the dialog is still removed.
+
+## Compressed drawings
+
+A picture that is no photo yet has at least 7% of grainy pixels is a
+drawing saved with lossy compression (`trace::is_compressed`). Beside
+its strong edges it carries ripples that become specks of their own
+colour. When it is not enlarged, a patch small enough to be a speck
+with one colour all round it joins that colour when another colour
+lies within 6 pixels of its box, the patch is no more unlike its
+surround than 0.8 times what that colour is, and it differs from its
+surround along the line to that colour (at most half of the difference
+off it; a difference under 24 has no direction and counts as a shade).
+The glint in an eye, brighter than anything near it, a dot of a hue of
+its own and a speck far from every edge stay
+(`ripples_beside_an_edge_join_what_surrounds_them`). A drawing saved at
+quality 40 traced with Logo went from 2440 nodes to about 2100, with
+Clipart from 1792 to about 1530.
 
 ## Best settings (Optimized, Best optimization)
 

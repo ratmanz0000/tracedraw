@@ -97,6 +97,182 @@ impl MacroProject {
     }
 }
 
+/// The running macro's project for `Application.VBE` (#5175): each
+/// module with its code (without `Attribute` lines) and each form's
+/// designer (caption, size, top-level controls).
+pub fn vbe_source(p: &vp::Project) -> serde_json::Value {
+    use serde_json::json;
+    let modules: Vec<serde_json::Value> = p
+        .modules
+        .iter()
+        .map(|m| {
+            let kind = match m.kind {
+                vp::ModuleKind::Standard => "std",
+                vp::ModuleKind::Class => "class",
+                vp::ModuleKind::Form => "form",
+                vp::ModuleKind::Document => "doc",
+            };
+            let form = p.form(&m.name).filter(|_| m.kind == vp::ModuleKind::Form).map(|f| {
+                json!({
+                    "caption": f.caption, "width": f.width, "height": f.height,
+                    "controls": f.controls.iter().map(|c| json!({
+                        "name": c.name, "kind": format!("{:?}", c.kind),
+                        "left": c.left, "top": c.top, "width": c.width, "height": c.height,
+                        "caption": c.caption, "value": c.value, "tip": c.tip, "tag": c.tag,
+                        "enabled": c.enabled, "visible": c.visible,
+                    })).collect::<Vec<_>>(),
+                })
+            });
+            let code = m.code();
+            let code = if code.is_empty() { code } else { code + "\r\n" };
+            json!({"name": m.name, "kind": kind, "code": code, "form": form})
+        })
+        .collect();
+    json!({"name": p.name, "modules": modules})
+}
+
+/// The `Attribute` lines a module of this kind starts with.
+fn module_header(name: &str, kind: vp::ModuleKind) -> String {
+    let mut h = format!("Attribute VB_Name = \"{name}\"\r\n");
+    if matches!(kind, vp::ModuleKind::Form | vp::ModuleKind::Class) {
+        h.push_str("Attribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\n");
+        h.push_str(if kind == vp::ModuleKind::Form {
+            "Attribute VB_PredeclaredId = True\r\n"
+        } else {
+            "Attribute VB_PredeclaredId = False\r\n"
+        });
+        h.push_str("Attribute VB_Exposed = False\r\n");
+    }
+    h
+}
+
+/// Put what a macro changed through `Application.VBE` into its project
+/// (#5175): modules added, renamed, rewritten or removed, and forms
+/// designed from code. Modules the macro did not touch stay as they were.
+pub fn apply_vbe(p: &mut vp::Project, v: &serde_json::Value) {
+    let Some(list) = v.get("modules").and_then(|m| m.as_array()) else {
+        return;
+    };
+    let text = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let number = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_f64());
+    let mut modules = Vec::new();
+    let mut forms = Vec::new();
+    for m in list {
+        let name = text(m, "name");
+        if name.is_empty() {
+            continue;
+        }
+        let orig = m.get("orig").and_then(|x| x.as_str());
+        let old = orig.and_then(|o| p.modules.iter().find(|x| x.name == o));
+        let old_form = orig.and_then(|o| p.forms.iter().find(|f| f.name == o));
+        let kind = match text(m, "kind").as_str() {
+            "class" => vp::ModuleKind::Class,
+            "form" => vp::ModuleKind::Form,
+            "doc" => vp::ModuleKind::Document,
+            _ => vp::ModuleKind::Standard,
+        };
+        let edited = m.get("edited").and_then(|x| x.as_bool()).unwrap_or(true);
+        let mut module = match old {
+            Some(o) if !edited => o.clone(),
+            Some(o) => vp::Module {
+                name: name.clone(),
+                source: module_header(&name, o.kind) + &text(m, "code"),
+                ..o.clone()
+            },
+            None => vp::Module {
+                name: name.clone(),
+                kind,
+                source: module_header(&name, kind) + &text(m, "code"),
+                has_source: true,
+                read_only: false,
+                private: false,
+            },
+        };
+        module.name = name.clone();
+        let kind = module.kind;
+        modules.push(module);
+        if kind != vp::ModuleKind::Form {
+            continue;
+        }
+        let f = m.get("form").filter(|f| f.is_object());
+        let designed = f.is_some_and(|f| f.get("edited").and_then(|x| x.as_bool()).unwrap_or(false));
+        let mut form = match (old_form, designed) {
+            (Some(o), false) => o.clone(),
+            (Some(o), true) => vp::Form { raw: Vec::new(), ..o.clone() },
+            (None, _) => vp::Form {
+                enabled: true,
+                ..Default::default()
+            },
+        };
+        form.name = name.clone();
+        if let (Some(f), true) = (f, designed || old_form.is_none()) {
+            if let Some(c) = f.get("caption").and_then(|x| x.as_str()) {
+                form.caption = c.to_string();
+            }
+            form.width = number(f, "width").unwrap_or(form.width as f64) as f32;
+            form.height = number(f, "height").unwrap_or(form.height as f64) as f32;
+            let old_controls = std::mem::take(&mut form.controls);
+            let mut next_id = old_controls.iter().flat_map(|c| c.walk()).map(|c| c.id).max().unwrap_or(0);
+            for c in f.get("controls").and_then(|x| x.as_array()).into_iter().flatten() {
+                let cname = text(c, "name");
+                let isnew = c.get("isnew").and_then(|x| x.as_bool()).unwrap_or(false);
+                let mut ctl = match old_controls.iter().find(|o| !isnew && o.name.eq_ignore_ascii_case(&cname)) {
+                    Some(o) => o.clone(),
+                    None => {
+                        let Some(kind) = vp::ControlKind::from_type_name(&text(c, "kind")) else {
+                            p.warnings.push(format!("{name}: control kind {} is not available", text(c, "kind")));
+                            continue;
+                        };
+                        next_id += 1;
+                        let mut n = vp::Control::new(kind, &cname);
+                        n.id = next_id;
+                        n
+                    }
+                };
+                if isnew || c.get("dirty").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    ctl.name = cname;
+                    ctl.left = number(c, "left").unwrap_or(ctl.left as f64) as f32;
+                    ctl.top = number(c, "top").unwrap_or(ctl.top as f64) as f32;
+                    ctl.width = number(c, "width").unwrap_or(ctl.width as f64) as f32;
+                    ctl.height = number(c, "height").unwrap_or(ctl.height as f64) as f32;
+                    ctl.caption = text(c, "caption");
+                    ctl.value = text(c, "value");
+                    ctl.tip = text(c, "tip");
+                    ctl.tag = text(c, "tag");
+                    let flag = |k: &str, d: bool| c.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
+                    ctl.enabled = flag("enabled", ctl.enabled);
+                    ctl.visible = flag("visible", ctl.visible);
+                    ctl.default = flag("default", ctl.default);
+                    ctl.cancel = flag("cancel", ctl.cancel);
+                    ctl.multiline = flag("multiline", ctl.multiline);
+                    ctl.word_wrap = flag("word_wrap", ctl.word_wrap);
+                    if let Some(g) = c.get("group_name").and_then(|x| x.as_str()) {
+                        ctl.group_name = g.to_string();
+                    }
+                    if let Some(st) = number(c, "list_style") {
+                        ctl.list_style = st as u8;
+                    }
+                    if let Some(items) = c.get("items").and_then(|x| x.as_array()) {
+                        ctl.items = items.iter().filter_map(|i| i.as_str().map(String::from)).collect();
+                    }
+                    if let Some(fo) = c.get("font").filter(|x| x.is_object()) {
+                        let mut font = ctl.font.clone().unwrap_or_default();
+                        font.name = text(fo, "name");
+                        font.size = number(fo, "size").unwrap_or(8.0) as f32;
+                        font.bold = fo.get("bold").and_then(|x| x.as_bool()).unwrap_or(false);
+                        font.italic = fo.get("italic").and_then(|x| x.as_bool()).unwrap_or(false);
+                        ctl.font = Some(font);
+                    }
+                }
+                form.controls.push(ctl);
+            }
+        }
+        forms.push(form);
+    }
+    p.modules = modules;
+    p.forms = forms;
+}
+
 /// What may not work in a project, read from its code: Windows functions
 /// (`Declare`), file statements, objects of other programs, modules saved
 /// without code, a protected project.
@@ -583,6 +759,30 @@ pub fn command_name(key: &str) -> Option<(String, String)> {
     Some((format!("{module}.{name}"), project))
 }
 
+/// The loaded macro a command key names ([`command_key`]): its
+/// project's place in `projects`, its module and its name.
+pub fn macro_of_key(projects: &[MacroProject], key: &str) -> Option<(usize, String, String)> {
+    projects.iter().enumerate().find_map(|(i, p)| {
+        p.macros()
+            .into_iter()
+            .find(|(m, n)| command_key(p.name(), m, n) == key)
+            .map(|(m, n)| (i, m, n))
+    })
+}
+
+/// Every loaded macro as (command key, "Module.Macro", project name),
+/// for the lists that add macros to the bars and menus (#5024).
+pub fn all_macro_keys(projects: &[MacroProject]) -> Vec<(String, String, String)> {
+    projects
+        .iter()
+        .flat_map(|p| {
+            p.macros()
+                .into_iter()
+                .map(move |(m, n)| (command_key(p.name(), &m, &n), format!("{m}.{n}"), p.name().to_string()))
+        })
+        .collect()
+}
+
 impl App {
     /// The browser version has no macros (they run on a thread of their
     /// own, and the browser build has none): any macro command shows a
@@ -696,6 +896,8 @@ impl App {
             }
         };
         let entry = vba::entry_call(&program, module, name);
+        // The project for `Application.VBE` (#5175).
+        let entry = format!("globalThis.__vbe_src={};\n{entry}", vbe_source(&p.project));
         let label = format!("{}.{module}.{name}", p.name());
         let models = p.project.forms.clone();
         match crate::scripting::vba_run::start(self, &program.js, &entry, models, label.clone()) {
@@ -805,6 +1007,26 @@ impl App {
         }
     }
 
+    /// Keep in the running macro's project what it changed through
+    /// `Application.VBE` (#5175): its copy is written and the project
+    /// compiles with the change from the next run on.
+    fn apply_macro_vbe(&mut self, run_name: &str, v: &serde_json::Value) {
+        let Some(i) = self
+            .macros
+            .projects
+            .iter()
+            .position(|p| run_name.starts_with(&format!("{}.", p.name())))
+        else {
+            return;
+        };
+        let p = &mut self.macros.projects[i];
+        apply_vbe(&mut p.project, v);
+        p.warnings = scan(&p.project);
+        if let Err(e) = p.save() {
+            self.status = trf("macros.load_failed", &[("e", &e)]);
+        }
+    }
+
     /// The system's file dialog a macro asks for (`ScriptTools.GetFileBox`,
     /// #4315): `filter` is "Name (*.csv)|*.csv|...", `mode` 0 opens, 1
     /// saves, 2 picks a folder. The macro gets the path, "" for Cancel.
@@ -886,7 +1108,13 @@ impl App {
         let finished = run.is_finished();
         for r in reqs {
             match r {
-                Request::Flush(c) => self.apply_macro_changes(c),
+                Request::Flush(mut c) => {
+                    if let Some(v) = c.vbe.take() {
+                        let name = self.macros.run.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+                        self.apply_macro_vbe(&name, &v);
+                    }
+                    self.apply_macro_changes(c)
+                }
                 Request::MsgBox {
                     prompt,
                     buttons,
@@ -938,7 +1166,10 @@ impl App {
             return false;
         };
         let name = run.name.clone();
-        let done = run.finish();
+        let mut done = run.finish();
+        if let Some(v) = done.changes.vbe.take() {
+            self.apply_macro_vbe(&name, &v);
+        }
         self.apply_macro_changes(done.changes);
         self.macros.prompt = None;
         if !done.skipped.is_empty() && name != "Scripts" && !done.stopped {
@@ -1223,6 +1454,32 @@ fn save_each_macro_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5024 #4820: a loaded macro found by its command key, listed for
+    /// the bars and the right-click menu, its button named Module.Macro.
+    #[test]
+    fn a_macro_is_found_by_its_command_key() {
+        let project = vp::Project {
+            name: "Tools".into(),
+            modules: vec![vp::Module {
+                name: "Main".into(),
+                kind: vp::ModuleKind::Standard,
+                source: "Sub Hello()\r\nEnd Sub\r\n".into(),
+                has_source: true,
+                read_only: false,
+                private: false,
+            }],
+            code_page: 1252,
+            ..Default::default()
+        };
+        let projects = vec![MacroProject::new(PathBuf::new(), project)];
+        let key = command_key("Tools", "Main", "Hello");
+        assert_eq!(macro_of_key(&projects, &key), Some((0, "Main".into(), "Hello".into())));
+        assert_eq!(macro_of_key(&projects, "menu.macro.Tools|Main|Gone"), None);
+        let all = all_macro_keys(&projects);
+        assert_eq!(all, vec![(key.clone(), "Main.Hello".to_string(), "Tools".to_string())]);
+        assert_eq!(command_name(&key).map(|n| n.0).as_deref(), Some("Main.Hello"));
+    }
     use crate::scripting::vba_run::Input;
 
     fn project(name: &str, code: &str, forms: Vec<vp::Form>) -> vp::Project {
@@ -1373,6 +1630,44 @@ mod tests {
         assert_eq!(e.number, 438);
         assert!(app.macros.skipped.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_macro_walks_segments_and_samples_points_along_curves() {
+        // #5176: the issue's loop, Segments with Type, Length and
+        // GetPointPositionAt putting the point into x and y.
+        let code = "Sub Leds()\r\n\
+             Dim crv As Curve, sp As SubPath, sg As Segment, s As Shape\r\n\
+             Dim x As Double, y As Double, n As Long\r\n\
+             ActiveDocument.Unit = cdrMillimeter\r\n\
+             Set crv = ActiveDocument.CreateCurve\r\n\
+             Set sp = crv.CreateSubPath(0, 0)\r\n\
+             sp.AppendLineSegment 40, 0\r\n\
+             sp.AppendCurveSegment2 0, 0, 40, 40, 0, 40\r\n\
+             sp.Closed = True\r\n\
+             Set s = ActiveLayer.CreateCurve(crv)\r\n\
+             For Each sp In s.Curve.SubPaths\r\n\
+             For Each sg In sp.Segments\r\n\
+             n = n + 1\r\n\
+             sg.GetPointPositionAt x, y, 0.5, cdrRelativeSegmentOffset\r\n\
+             Debug.Print n & \" \" & sg.Type & \" \" & (sg.Length > 0) & \" \" & Round(x, 3) & \" \" & Round(y, 3)\r\n\
+             Next sg\r\n\
+             Next sp\r\n\
+             End Sub\r\n";
+        let mut app = app_with(project("Leds", code, Vec::new()));
+        app.run_macro(0, "Main", "Leds");
+        drive(&mut app, |_| {});
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let out = app.scripts_output.join("\n");
+        assert!(out.contains("20") && out.contains("30"), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        // The line's middle, then the curve's top (not its chord's middle).
+        let nums = |l: &str| l.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let a = nums(lines[0]);
+        let b = nums(lines[1]);
+        assert_eq!((a[1].as_str(), a[3].as_str(), a[4].as_str()), ("0", "20", "0"), "{out}");
+        assert_eq!((b[1].as_str(), b[3].as_str(), b[4].as_str()), ("1", "20", "30"), "{out}");
     }
 
     #[test]
@@ -1633,6 +1928,95 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_builds_its_form_through_the_vbe_and_the_project_keeps_it() {
+        // #5175: the issue's installer, run twice (the second run finds the
+        // form and rebuilds it); the form stays in the project's copy and
+        // its button's code runs in a later session.
+        let code = "Sub InstalarJanela()\r\n\
+             Dim pj As Object, proj As Object, comp As Object, frm As Object, c As Object, x As Object\r\n\
+             For Each pj In Application.VBE.VBProjects\r\n\
+             For Each x In pj.VBComponents\r\n\
+             If x.Name = \"Main\" Then Set proj = pj\r\n\
+             Next x\r\n\
+             Next pj\r\n\
+             On Error Resume Next\r\n\
+             Set comp = proj.VBComponents(\"FrmLED\")\r\n\
+             On Error GoTo 0\r\n\
+             If comp Is Nothing Then\r\n\
+             Set comp = proj.VBComponents.Add(3)\r\n\
+             comp.Name = \"FrmLED\"\r\n\
+             Else\r\n\
+             Do While comp.Designer.Controls.Count > 0\r\n\
+             comp.Designer.Controls.Remove comp.Designer.Controls(1).Name\r\n\
+             Loop\r\n\
+             comp.CodeModule.DeleteLines 1, comp.CodeModule.CountOfLines\r\n\
+             End If\r\n\
+             comp.Properties(\"Caption\") = \"LED\"\r\n\
+             comp.Properties(\"Width\") = 320\r\n\
+             Set frm = comp.Designer\r\n\
+             Set c = frm.Controls.Add(\"Forms.ComboBox.1\", \"cbModo\")\r\n\
+             c.Left = 120: c.Top = 12: c.Width = 190\r\n\
+             Set c = frm.Controls.Add(\"Forms.TextBox.1\", \"txtPasso\")\r\n\
+             Set c = frm.Controls.Add(\"Forms.CheckBox.1\", \"chkGrupo\")\r\n\
+             c.Caption = \"Agrupar\"\r\n\
+             Set c = frm.Controls.Add(\"Forms.Label.1\", \"lbModo\")\r\n\
+             c.Caption = \"Modo\"\r\n\
+             Set c = frm.Controls.Add(\"Forms.CommandButton.1\", \"btOK\")\r\n\
+             c.Caption = \"OK\": c.Top = 60\r\n\
+             comp.CodeModule.AddFromString \"Private Sub btOK_Click()\" & vbCrLf & \"ActiveLayer.CreateRectangle 0, 0, 10, 10\" & vbCrLf & \"End Sub\"\r\n\
+             Debug.Print proj.VBComponents.Count; frm.Controls.Count; comp.CodeModule.CountOfLines\r\n\
+             End Sub\r\n";
+        let mut app = app_with(project("Leds", code, Vec::new()));
+        for _ in 0..2 {
+            app.run_macro(0, "Main", "InstalarJanela");
+            drive(&mut app, |_| {});
+            assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        }
+        assert_eq!(app.scripts_output, vec!["253".to_string(), "253".to_string()]);
+        let check = |p: &MacroProject| {
+            let f = p.project.form("FrmLED").expect("the form");
+            assert_eq!(f.caption, "LED");
+            // Kept in the form's own units: within a hundredth of a point.
+            let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+            assert!(near(f.width, 320.0), "{}", f.width);
+            let names: Vec<&str> = f.controls.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["cbModo", "txtPasso", "chkGrupo", "lbModo", "btOK"]);
+            let cb = f.control("cbModo").unwrap();
+            assert_eq!(cb.kind, vp::ControlKind::ComboBox);
+            assert!(near(cb.left, 120.0) && near(cb.top, 12.0) && near(cb.width, 190.0), "{cb:?}");
+            assert_eq!(f.control("btOK").unwrap().caption, "OK");
+            let m = p.project.module("FrmLED").expect("the form's module");
+            assert_eq!(m.kind, vp::ModuleKind::Form);
+            assert_eq!(m.code().matches("btOK_Click").count(), 1, "{}", m.source);
+            p.compile().expect("the project compiles with its new form");
+        };
+        check(&app.macros.projects[0]);
+        // A new session loads the form from the project's copy.
+        let mut again = MacroState {
+            dir: app.macros.dir.clone(),
+            ..Default::default()
+        };
+        again.ensure_loaded();
+        check(&again.projects[0]);
+    }
+
+    #[test]
+    fn the_vbe_renames_and_removes_modules() {
+        let mut p = project("P", "Sub A()\r\nEnd Sub\r\n", Vec::new());
+        let mut v = vbe_source(&p);
+        v["modules"][0]["orig"] = "Main".into();
+        v["modules"][0]["name"] = "Tools".into();
+        v["modules"][0]["edited"] = true.into();
+        apply_vbe(&mut p, &v);
+        assert_eq!(p.modules.len(), 1);
+        assert_eq!(p.modules[0].name, "Tools");
+        assert!(p.modules[0].source.starts_with("Attribute VB_Name = \"Tools\""));
+        assert!(p.modules[0].code().contains("Sub A()"));
+        apply_vbe(&mut p, &serde_json::json!({"modules": []}));
+        assert!(p.modules.is_empty());
+    }
+
+    #[test]
     fn a_javascript_script_asks_with_inputbox_and_prompt() {
         // #4139: the Scripts panel's JavaScript waits for the input box.
         let mut app = App::headless();
@@ -1850,6 +2234,45 @@ mod tests {
             .find(|s| matches!(s.fill, tracedraw_core::Fill::Solid(c) if c == white))
             .expect("a shape filled with the ink");
         assert!(filled.overprint_fill);
+    }
+
+    #[test]
+    fn a_macro_refreshes_the_document_palette_from_the_drawing() {
+        // #5835: empty the document palette swatch by swatch, then fill it
+        // with the colours the drawing uses.
+        let code = "Sub Go()\r\n\
+            Dim s As Shape, documentPalette As Palette, drawing As Document\r\n\
+            Dim swatchIndex As Long\r\n\
+            Set drawing = ActiveDocument\r\n\
+            Set s = ActiveLayer.CreateRectangle2(10, 10, 40, 20)\r\n\
+            s.Fill.UniformColor.RGBAssign 255, 0, 0\r\n\
+            Set documentPalette = drawing.Palette\r\n\
+            Debug.Print \"before \" & documentPalette.Colors.count\r\n\
+            For swatchIndex = documentPalette.Colors.count To 1 Step -1\r\n\
+            documentPalette.RemoveColor swatchIndex\r\n\
+            Next swatchIndex\r\n\
+            Debug.Print \"empty \" & drawing.Palette.ColorCount\r\n\
+            drawing.AddColorsToDocPalette True, 8\r\n\
+            Debug.Print \"after \" & drawing.Palette.ColorCount\r\n\
+            End Sub\r\n";
+        let mut app = app_with(project("Pal", code, Vec::new()));
+        let green = tracedraw_core::Color::rgb8(0, 200, 0);
+        let blue = tracedraw_core::Color::rgb8(0, 0, 200);
+        app.run(tracedraw_core::Command::SetDocumentPalette {
+            colors: vec![green, blue],
+        });
+        app.run_macro(0, "Main", "Go");
+        drive(&mut app, |_| {});
+        assert!(app.macros.error.is_none(), "{:?}", app.macros.error);
+        let out = &app.scripts_output;
+        assert!(out.iter().any(|l| l == "before 2"), "{out:?}");
+        assert!(out.iter().any(|l| l == "empty 0"), "{out:?}");
+        // The rectangle's red fill and its outline's colour.
+        assert!(out.iter().any(|l| l == "after 2"), "{out:?}");
+        let pal = &app.doc().palette;
+        assert_eq!(pal.len(), 2);
+        assert!(pal.contains(&tracedraw_core::Color::rgb8(255, 0, 0)));
+        assert!(!pal.contains(&green) && !pal.contains(&blue));
     }
 
     #[test]

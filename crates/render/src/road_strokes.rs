@@ -1,7 +1,7 @@
 //! Exact tile-local selection for plain open strokes.
 
 use super::{
-    Affine, BezPath, Document, Fill, LCap, LineJoin, PageId, PathBuilder, PathEl, Point, Rect,
+    Affine, BezPath, Document, Fill, LineJoin, PageId, PathBuilder, PathEl, Point, Rect,
     Shape, ShapeId, ShapeKind, SkPath, SkStroke, Stroke,
 };
 use std::{
@@ -69,7 +69,7 @@ impl StablePanGeometry {
                 let (
                     ShapeKind::Path {
                         path,
-                        closed: false,
+                        closed: _,
                     },
                     Some(stroke),
                 ) = (&shape.kind, &shape.stroke)
@@ -96,7 +96,7 @@ impl StablePanGeometry {
                             let original = layers.get(*l)?.shapes.get(*i)?;
                             let ShapeKind::Path {
                                 path: previous,
-                                closed: false,
+                                closed: _,
                             } = &original.kind
                             else {
                                 return None;
@@ -162,18 +162,20 @@ fn index(path: &BezPath, cancel: &AtomicBool) -> Option<Index> {
     if !last.is_finite() {
         return None;
     }
+    let first = last;
     let mut bounds = Rect::from_points(last, last);
     let mut blocks = Vec::with_capacity((els.len() - 1).div_ceil(BLOCK));
-    for block in els[1..].chunks(BLOCK) {
+    for (i, block) in els[1..].chunks(BLOCK).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         let mut b = Rect::from_points(last, last);
-        for el in block {
+        for (j, el) in block.iter().enumerate() {
             let (end, cs) = match *el {
                 PathEl::LineTo(p) => (p, [None, None]),
                 PathEl::QuadTo(c, p) => (p, [Some(c), None]),
                 PathEl::CurveTo(c, d, p) => (p, [Some(c), Some(d)]),
+                PathEl::ClosePath if 2 + i * BLOCK + j == els.len() => (first, [None, None]),
                 _ => return None,
             };
             if !end.is_finite() {
@@ -196,14 +198,13 @@ fn index(path: &BezPath, cancel: &AtomicBool) -> Option<Index> {
 pub(super) fn eligible(shape: &Shape, stroke: &Stroke) -> bool {
     use tracedraw_core::style::{Arrowhead, OutlinePosition};
     matches!(shape.fill, Fill::None)
-        && shape.opacity == 1.
+        && shape.opacity > 0.
         && !shape.overprint_outline
         && shape.shadow.is_none()
         && shape.raster_fx.is_none()
         && shape.extra_fills.is_empty()
         && shape.extra_strokes.is_empty()
         && shape.effects.is_empty()
-        && stroke.cap == LCap::Butt
         && stroke.dash.is_empty()
         && stroke.widths.is_empty()
         && stroke.fill.is_none()
@@ -245,7 +246,7 @@ fn fit(
         return None;
     }
     let rb = direct.transform_rect_bbox(ix.bounds);
-    if !rb.is_finite() || rb.x0 < -4096. || rb.y0 < -4096. || rb.x1 > 4096. || rb.y1 > 4096. {
+    if !rb.is_finite() {
         return None;
     }
     let bound = match stroke.line_join {
@@ -285,9 +286,14 @@ fn fit(
     }
     let point = |x| {
         let x: Point = screen * (page * x);
-        (x.x as f32, x.y as f32)
+        let xy = (x.x as f32, x.y as f32);
+        (xy.0.is_finite() && xy.1.is_finite()).then_some(xy)
     };
     let mut pb = PathBuilder::new();
+    let closed = matches!(els.last(), Some(PathEl::ClosePath));
+    let wrap = closed && runs.len() > 1 && runs[0].0 == 1 && runs.last()?.1 == els.len();
+    if wrap { runs.rotate_left(1); }
+    let first = match els[0] { PathEl::MoveTo(p) => p, _ => return None };
     for (a, b) in runs {
         let p = match els[a - 1] {
             PathEl::MoveTo(p)
@@ -296,30 +302,33 @@ fn fit(
             | PathEl::CurveTo(_, _, p) => p,
             _ => return None,
         };
-        let (x, y) = point(p);
-        pb.move_to(x, y);
+        if !(wrap && a == 1) {
+            let (x, y) = point(p)?;
+            pb.move_to(x, y);
+        }
         for &el in &els[a..b] {
             match el {
                 PathEl::LineTo(p) => {
-                    let (x, y) = point(p);
+                    let (x, y) = point(p)?;
                     pb.line_to(x, y);
                 }
                 PathEl::QuadTo(c, p) => {
-                    let (a, b) = point(c);
-                    let (x, y) = point(p);
+                    let (a, b) = point(c)?;
+                    let (x, y) = point(p)?;
                     pb.quad_to(a, b, x, y);
                 }
                 PathEl::CurveTo(c, d, p) => {
-                    let (a, b) = point(c);
-                    let (c, d) = point(d);
-                    let (x, y) = point(p);
+                    let (a, b) = point(c)?;
+                    let (c, d) = point(d)?;
+                    let (x, y) = point(p)?;
                     pb.cubic_to(a, b, c, d, x, y);
                 }
+                PathEl::ClosePath => { let (x, y) = point(first)?; pb.line_to(x, y); }
                 _ => return None,
             }
         }
     }
-    Some(pb.finish())
+    pb.finish().map(Some)
 }
 
 #[cfg(test)]
@@ -417,6 +426,21 @@ mod tests {
             out.unwrap()
         };
         assert_eq!(render(&prepared), render(&full));
+    }
+
+    #[test]
+    fn distant_vertices_do_not_disable_closed_stroke_culling() {
+        let mut path = BezPath::new();
+        path.move_to((8., 8.));
+        for x in 1..1024 { path.line_to((8. + f64::from(x) * 16., 16.)); }
+        path.line_to((17000., 40.));
+        path.close_path();
+        let ix = index(&path, &AtomicBool::new(false)).unwrap();
+        for cap in [tiny_skia::LineCap::Round, tiny_skia::LineCap::Square] {
+            let stroke = SkStroke { width: 3., line_cap: cap, ..Default::default() };
+            let reduced = fit(&path, &ix, Affine::IDENTITY, Affine::IDENTITY, 64, 64, &stroke);
+            assert!(matches!(reduced, Some(Some(_))));
+        }
     }
 
     #[test]

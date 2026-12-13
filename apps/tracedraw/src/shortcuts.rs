@@ -104,6 +104,14 @@ pub fn same(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the user gave `label` (such as "Ctrl+Shift+E") to a command
+/// or tool other than `own` (#5049): a built-in key the user has handed
+/// to something else then leaves its built-in command alone.
+pub fn taken_by_other(user: &[(String, String)], label: &str, own: &str) -> bool {
+    user.iter()
+        .any(|(k, v)| k != own && !v.is_empty() && same(v, label))
+}
+
 /// The keys that run `id` (a menu command's key or a tool's id): the
 /// user's keys for it when there are any (a command may have several,
 /// #822), else its `built_in` keys. An empty entry of the user's means
@@ -119,6 +127,36 @@ pub fn keys_for(user: &[(String, String)], id: &str, built_in: Option<&str>) -> 
     mine.filter(|(_, v)| !v.is_empty())
         .map(|(_, v)| v.clone())
         .collect()
+}
+
+/// The keys Options > Customization > Commands > "Ctrl+W closes the
+/// drawing, Ctrl+Q exits" gives (#5853), as the user's own: Close Window
+/// on Ctrl+W (Ctrl+F4 kept), Exit on Ctrl+Q (Alt+F4 kept), and the
+/// commands those keys ran on keys of their own, Refresh Window on Ctrl+F5
+/// and Convert to Curves on Alt+Shift+C.
+pub const CLOSE_QUIT_KEYS: &[(&str, &str)] = &[
+    ("menu.window.close_window", "Ctrl+W"),
+    ("menu.window.close_window", "Ctrl+F4"),
+    ("menu.file.exit", "Ctrl+Q"),
+    ("menu.file.exit", "Alt+F4"),
+    ("menu.window.refresh_window", "Ctrl+F5"),
+    ("menu.object.convert_to_curves", "Alt+Shift+C"),
+];
+
+/// Add [`CLOSE_QUIT_KEYS`] to the user's keys (`on`), or take them away
+/// again, leaving every other key of the user's as it was (#5853).
+pub fn set_close_quit_keys(user: &mut Vec<(String, String)>, on: bool) {
+    let ours = |k: &str, v: &str| {
+        CLOSE_QUIT_KEYS
+            .iter()
+            .any(|(id, key)| *id == k && same(key, v))
+    };
+    user.retain(|(k, v)| !ours(k, v));
+    if on {
+        for (id, key) in CLOSE_QUIT_KEYS {
+            user.push((id.to_string(), key.to_string()));
+        }
+    }
 }
 
 /// The editor's shortcuts a browser may keep for itself (#1409), with the
@@ -423,9 +461,46 @@ pub fn allowed(mods: Modifiers, key: Key) -> bool {
             ))
 }
 
+/// [`allowed`], and with Options > Space can be a shortcut on
+/// (`space`), plain Space and Shift+Space too (D#5056).
+pub fn allowed_with(mods: Modifiers, key: Key, space: bool) -> bool {
+    allowed(mods, key) || (space && key == Key::Space && !(mods.command || mods.ctrl || mods.alt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5853: the option gives Ctrl+W to Close Window and Ctrl+Q to Exit,
+    /// keeps their old keys, moves Refresh Window and Convert to Curves,
+    /// and turned off leaves the user's other keys as they were.
+    #[test]
+    fn close_quit_keys_come_and_go() {
+        let mine = ("menu.file.export".to_string(), "Ctrl+Shift+X".to_string());
+        let mut user = vec![mine.clone()];
+        set_close_quit_keys(&mut user, true);
+        assert_eq!(
+            keys_for(&user, "menu.window.close_window", Some("Ctrl+F4")),
+            vec!["Ctrl+W", "Ctrl+F4"]
+        );
+        assert_eq!(
+            keys_for(&user, "menu.file.exit", Some("Alt+F4")),
+            vec!["Ctrl+Q", "Alt+F4"]
+        );
+        assert_eq!(
+            keys_for(&user, "menu.window.refresh_window", Some("Ctrl+W")),
+            vec!["Ctrl+F5"]
+        );
+        assert_eq!(
+            keys_for(&user, "menu.object.convert_to_curves", Some("Ctrl+Q")),
+            vec!["Alt+Shift+C"]
+        );
+        // Twice on adds nothing twice.
+        set_close_quit_keys(&mut user, true);
+        assert_eq!(user.len(), CLOSE_QUIT_KEYS.len() + 1);
+        set_close_quit_keys(&mut user, false);
+        assert_eq!(user, vec![mine]);
+    }
 
     #[test]
     fn shortcut_text_round_trips() {
@@ -453,6 +528,12 @@ mod tests {
             parse("Hyper+E").is_none() && parse("").is_none() && parse("Ctrl+Nothing").is_none()
         );
         assert!(!allowed(Modifiers::NONE, Key::Escape));
+        // Space is a shortcut only with the option on (D#5056); Esc never.
+        assert!(!allowed_with(Modifiers::NONE, Key::Space, false));
+        assert!(allowed_with(Modifiers::NONE, Key::Space, true));
+        assert!(allowed_with(Modifiers::SHIFT, Key::Space, true));
+        assert!(allowed_with(Modifiers::ALT, Key::Space, false));
+        assert!(!allowed_with(Modifiers::NONE, Key::Escape, true));
         assert!(allowed(Modifiers::COMMAND, Key::Enter) && allowed(Modifiers::NONE, Key::F9));
         assert!(
             !allowed(Modifiers::ALT, Key::AltLeft)

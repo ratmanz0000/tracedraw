@@ -106,3 +106,16 @@ than scanning the drawing every frame.
   transformed dimensions, text spans, container traversal and query history.
 - `select_same::tests` in the app: selection scope and selection Undo/Redo.
 - `ui::select_same_docker::tests`: panel controls and empty-selection feedback.
+
+## More colour measures (0.60.0)
+
+- **Delta E 76**: Lab distance up to 100 x t^1.6. **OKLab**: OKLab distance
+  up to t^1.6. **HSB**: distance in the HSB cone up to t^1.3 (t = the
+  tolerance from 0 to 1).
+- **Separate H/S/L**: hue, saturation and lightness each have their own
+  tolerance (defaults 10 degrees, 20, 20); greys match on any hue.
+- With Opacity on, an opacity tolerance (0 = use the colour tolerance).
+- **Same spot ink**: objects whose fill (fountain stops included) or
+  outline uses one of the reference object's spot inks.
+
+Test: `select_same::tests::separate_tolerances_other_measures_and_spot_inks`.

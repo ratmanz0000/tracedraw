@@ -260,6 +260,74 @@ fn ctrl_z_while_typing_undoes_and_the_text_is_edited_on() {
     assert!(app.doc().find_shape(id).is_none());
 }
 
+/// Undo and Redo while typing put the caret where the characters
+/// changed, not where it happened to be (#5613): after the characters
+/// that came back, or where those that went were.
+#[test]
+fn undo_while_typing_puts_the_caret_where_the_text_changed() {
+    let (ctx, mut app, _) = editing_hello_world();
+    let caret = |app: &App| app.text_edit.as_ref().map(|t| (t.caret, t.anchor));
+    if let Some(te) = app.text_edit.as_mut() {
+        te.caret = 2;
+        te.anchor = 2;
+    }
+    tap(&ctx, &mut app, egui::Key::Z, Modifiers::COMMAND);
+    assert_eq!(app.edit_text(), "Hello");
+    assert_eq!(caret(&app), Some((5, 5)), "where \" world\" was");
+    tap(&ctx, &mut app, egui::Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(app.edit_text(), "Hello world");
+    assert_eq!(caret(&app), Some((11, 11)), "after what came back");
+    // Characters cut from the middle come back with the caret after them.
+    if let Some(te) = app.text_edit.as_mut() {
+        te.anchor = 2;
+        te.caret = 8;
+    }
+    tap(&ctx, &mut app, egui::Key::Delete, Modifiers::NONE);
+    assert_eq!(app.edit_text(), "Herld");
+    if let Some(te) = app.text_edit.as_mut() {
+        te.caret = 5;
+        te.anchor = 5;
+    }
+    tap(&ctx, &mut app, egui::Key::Z, Modifiers::COMMAND);
+    assert_eq!(app.edit_text(), "Hello world");
+    assert_eq!(caret(&app), Some((8, 8)));
+}
+
+/// A capital autocorrect puts at the start of a sentence is an undo
+/// step of its own (#5816): Ctrl+Z takes back the capital alone, the
+/// letters and the space typed stay with the caret after them, and
+/// Ctrl+Shift+Z puts the capital back.
+#[test]
+fn ctrl_z_takes_back_an_autocorrect_capital_alone() {
+    let (ctx, mut app, _) = setup();
+    app.settings.autocorrect.enabled = true;
+    app.settings.autocorrect.capitalize_sentences = true;
+    app.set_tool(Tool::Text);
+    app.start_text(Point::new(20.0, 80.0), None);
+    for c in ["h", "e", "l", "l", "o", " "] {
+        app.text_insert(c);
+    }
+    let id = app.text_edit.as_ref().expect("editing").shape;
+    assert_eq!(app.edit_text(), "Hello ");
+    let caret = |app: &App| app.text_edit.as_ref().map(|t| (t.caret, t.anchor));
+    tap(&ctx, &mut app, egui::Key::Z, Modifiers::COMMAND);
+    assert_eq!(app.text_edit.as_ref().map(|t| t.shape), Some(id));
+    assert_eq!(app.edit_text(), "hello ");
+    assert_eq!(caret(&app), Some((6, 6)), "after the space");
+    tap(
+        &ctx,
+        &mut app,
+        egui::Key::Z,
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert_eq!(app.edit_text(), "Hello ");
+    assert_eq!(caret(&app), Some((6, 6)));
+    // Undone again, typing goes on after the space.
+    tap(&ctx, &mut app, egui::Key::Z, Modifiers::COMMAND);
+    app.text_insert("w");
+    assert_eq!(app.edit_text(), "hello w");
+}
+
 /// Ctrl+Shift+T while a text is being typed with the Text tool opens
 /// Edit Text for it (#3266).
 #[test]
@@ -325,6 +393,24 @@ fn zoom_1to1_takes_a_key_and_shows_the_real_size() {
         "{}",
         app.zoom_percent()
     );
+}
+
+/// With Options > Tools > Zoom/Pan "Zoom In and Out by a fixed step" on,
+/// Ctrl++ and Ctrl+- change the zoom by that percent each time instead
+/// of going to the next level of the list (#5886); off, the list.
+#[test]
+fn ctrl_plus_zooms_by_the_fixed_step_when_asked() {
+    let (ctx, mut app, _) = setup();
+    app.set_zoom_percent(100.0);
+    tap(&ctx, &mut app, egui::Key::Plus, Modifiers::COMMAND);
+    assert!((app.zoom_percent() - 150.0).abs() < 0.01, "{}", app.zoom_percent());
+    app.settings.key_zoom_fixed = true;
+    app.settings.key_zoom_step = 10.0;
+    app.set_zoom_percent(100.0);
+    tap(&ctx, &mut app, egui::Key::Plus, Modifiers::COMMAND);
+    assert!((app.zoom_percent() - 110.0).abs() < 0.01, "{}", app.zoom_percent());
+    tap(&ctx, &mut app, egui::Key::Minus, Modifiers::COMMAND);
+    assert!((app.zoom_percent() - 100.0).abs() < 0.01, "{}", app.zoom_percent());
 }
 
 /// Edit > Find and Replace: a word copied elsewhere and pasted with

@@ -119,6 +119,8 @@ muestra de un color para dibujar sus curvas en otro color. Cambiar un
 ajuste que calca de nuevo la imagen olvida estas ediciones, que pertenecían
 al resultado anterior.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Restablecer, deshacer y rehacer {#steps}
 
 Bajo el panel de ajustes, [[dialog.reset]] devuelve los ajustes del ajuste

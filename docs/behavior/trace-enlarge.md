@@ -53,6 +53,20 @@ and closes the dialog; the curves come in as that command places them.
 Until the service is set up (or with AI features off) the button opens
 Options > AI > Service, and Cancel there comes back to the Trace dialog.
 
+## Pictures that were enlarged before (#4590)
+
+A logo saved small and blown up before it reached the trace (as blocks
+of equal pixels, or smoothly) is traced at the size it was drawn at,
+whether or not this option is on: `trace_native::native` finds the
+blocks (nearly every sharp step falls between whole blocks of the same
+size both ways) or the soft copy (its narrower edges several times as
+wide as a sharp edge), the picture is read back at that size (one pixel
+per block, or shrunk), and the curves are put back over the copy. A big
+round edge then comes out as a few smooth curves instead of steps with
+specks of the in-between colours, or a row of small bumps. The smaller
+picture keeps at least 240 pixels on its longest side; centreline traces
+and pictures drawn at their own size are traced as they are.
+
 ## Checks
 
 - `upscale::tests::small_pictures_are_enlarged_up_to_four_times`
@@ -65,3 +79,6 @@ Options > AI > Service, and Cancel there comes back to the Trace dialog.
   `a_convolution_reads_its_neighbours_and_the_zero_border`.
 - `upscale::tests::compare` (ignored): a picture traced as it is and
   enlarged, side by side.
+- `trace_native::tests`: blocks read one pixel each, a soft copy shrunk
+  back, a picture at its own size left alone, an enlarged logo traced
+  as a few smooth curves.

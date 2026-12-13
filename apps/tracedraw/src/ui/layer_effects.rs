@@ -613,9 +613,60 @@ pub fn layer_effects(app: &mut App, ui: &mut Ui) {
         .map(|(i, _)| i)
         .collect();
     ui.data_mut(|d| d.insert_temp(seen_id(), (shape.id, kinds)));
+    let alike = app.settings.effect_rows_alike;
     for kind in Kind::ALL {
         let at = find(&stack, kind);
         ui.horizontal(|ui| {
+            if alike {
+                // "Effect rows alike" (#5223): an effect the object has
+                // gets the eye and the remove button of every effect row;
+                // one it has not gets an add button at the right edge.
+                match at {
+                    Some(i) => {
+                        let on = stack[i].1;
+                        if crate::ui::effects_docker::eye_button(ui, on)
+                            .rich_tip(tr("layer_fx.toggle"))
+                            .clicked()
+                        {
+                            app.set_layer_effect_on(kind, !on, &stack[i].0);
+                            current = kind;
+                        }
+                    }
+                    None => {
+                        ui.add_space(crate::ui::effects_docker::EYE + ui.spacing().item_spacing.x);
+                    }
+                }
+                let name = egui::RichText::new(tr(kind.key()));
+                let name = if at.is_some() { name } else { name.color(Tokens::text_dim()) };
+                if ui
+                    .selectable_label(current == kind, name)
+                    .rich_tip(tr("layer_fx.pick"))
+                    .clicked()
+                {
+                    current = kind;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::ui::effects_docker::clear_of_scroll_bar(ui);
+                    if at.is_some() {
+                        if ui
+                            .small_button("\u{00D7}")
+                            .rich_tip(tr("effects.remove"))
+                            .clicked()
+                        {
+                            app.remove_layer_effect(kind);
+                        }
+                    } else if ui
+                        .small_button("+")
+                        .rich_tip(tr("docker.add_effect"))
+                        .clicked()
+                    {
+                        let start = app.layer_fx_start(kind);
+                        app.set_layer_effect_on(kind, true, &start);
+                        current = kind;
+                    }
+                });
+                return;
+            }
             let mut on = at.is_some_and(|i| stack[i].1);
             if ui
                 .checkbox(&mut on, "")
@@ -1330,10 +1381,15 @@ fn settings(app: &App, ui: &mut Ui, e: &mut Effect) -> bool {
                         "layer_fx.halftone_rgb",
                         "layer_fx.halftone_cmyk",
                         "layer_fx.halftone_mono",
+                        "layer_fx.halftone_garment",
                     ],
                 );
                 if *mode == 2 {
                     changed |= color(ui, "layer_fx.color", c);
+                }
+                // The garment's colour, which shows through (#4562).
+                if *mode == 3 {
+                    changed |= color(ui, "layer_fx.halftone_garment_color", c);
                 }
             });
             ui.horizontal(|ui| {

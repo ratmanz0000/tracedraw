@@ -13,6 +13,9 @@ use crate::theme::Tokens;
 use crate::ui::tips::RichTip;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+/// The width of the button at the strip's right end that lists every
+/// drawing, shown when the tabs do not all fit (#5132).
+const LIST_W: f32 = 24.0;
 /// Height of a tab; the blue line adds one pixel under it.
 pub const TAB_HEIGHT: f32 = 26.0;
 const PAD: f32 = 15.0;
@@ -54,8 +57,19 @@ pub fn document_tabs(app: &mut App, ui: &mut Ui) {
     let changed = ui.ctx().data(|d| d.get_temp::<Option<usize>>(shown_id)) != Some(active_now);
     ui.ctx().data_mut(|d| d.insert_temp(shown_id, active_now));
     // More tabs than the window is wide: the strip slides with its « and
-    // » buttons and the mouse wheel (#1908).
-    crate::ui::overflow::row_showing(ui, "document_tabs", |ui| {
+    // » buttons and the mouse wheel (#1908), and a list of every drawing
+    // stands at its right end (#5132).
+    let long = crate::ui::overflow::was_long(ui, "document_tabs", strip.width());
+    // The tabs' own room, left of the list button when it shows.
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        let mut row = strip;
+        if long {
+            row.max.x -= LIST_W;
+        }
+        d.insert_temp(egui::Id::new("document_tabs_strip"), row)
+    });
+    let mut draw_row = |ui: &mut Ui| crate::ui::overflow::row_showing(ui, "document_tabs", |ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
         let mut keep = None;
         let welcome = app.show_welcome;
@@ -172,6 +186,26 @@ pub fn document_tabs(app: &mut App, ui: &mut Ui) {
         }
         keep
     });
+    if long {
+        let list = Rect::from_min_size(
+            Pos2::new(strip.right() - LIST_W, strip.top()),
+            Vec2::new(LIST_W, TAB_HEIGHT),
+        );
+        let row = Rect::from_min_max(strip.min, Pos2::new(list.left(), list.bottom()));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(*ui.layout()));
+        let clip = ui.clip_rect();
+        child.set_clip_rect(Rect::from_min_max(
+            clip.min,
+            Pos2::new(clip.max.x.min(list.left()), clip.max.y),
+        ));
+        draw_row(&mut child);
+        ui.allocate_rect(Rect::from_min_max(strip.min, list.max), Sense::hover());
+        if let Some(i) = all_drawings_list(app, ui, list) {
+            action = Some(Action::Switch(i));
+        }
+    } else {
+        draw_row(ui);
+    }
     let line_y = strip.top() + TAB_HEIGHT;
     ui.painter().rect_filled(
         Rect::from_min_max(
@@ -210,6 +244,41 @@ pub fn document_tabs(app: &mut App, ui: &mut Ui) {
         }
         None => {}
     }
+}
+
+/// The button at the right end of a strip too long for the window: a
+/// small downward arrow whose menu lists every open drawing by its tab's
+/// title, the active one ticked (#5132). The drawing picked.
+fn all_drawings_list(app: &App, ui: &mut Ui, rect: Rect) -> Option<usize> {
+    let resp = ui.interact(rect, egui::Id::new("doc_tabs_list"), Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, tab_fill(false, resp.hovered()));
+    let c = rect.center();
+    let col = crate::theme::Tokens::text_dim();
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-5.0, -2.5),
+            c + Vec2::new(5.0, -2.5),
+            c + Vec2::new(0.0, 3.5),
+        ],
+        col,
+        Stroke::NONE,
+    ));
+    let resp = resp.rich_tip(tr("tabs.all_drawings"));
+    let mut picked = None;
+    egui::Popup::menu(&resp).show(|ui| {
+        for i in crate::ui::detached::main_tabs(app) {
+            let active = !app.show_welcome && i == app.active_doc;
+            if ui
+                .add(egui::Button::selectable(active, app.document_tab_title(i)))
+                .clicked()
+            {
+                picked = Some(i);
+                ui.close();
+            }
+        }
+    });
+    picked
 }
 
 /// The place among all the drawings' tabs (`App::move_document`) of the

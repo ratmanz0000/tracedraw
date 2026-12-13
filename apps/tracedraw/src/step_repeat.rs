@@ -275,8 +275,10 @@ impl App {
         } else {
             sr.dy
         };
-        // An axis turned off moves the copies none that way; Left and Up
-        // turn the step round (#2572). The page's y runs down.
+        // An axis turned off moves the copies none that way; Left turns
+        // the step round (#2572). The page's y runs up, so Down is the
+        // negative way and Up the positive one: the two were the wrong
+        // way round (#4230).
         let along = |on: bool, back: bool, d: f64| match (on, back) {
             (false, _) => 0.0,
             (true, true) => -d,
@@ -284,7 +286,7 @@ impl App {
         };
         Some(Vec2::new(
             along(sr.use_x, sr.left, dx),
-            along(sr.use_y, sr.up, dy),
+            along(sr.use_y, !sr.up, dy),
         ))
     }
 
@@ -634,7 +636,8 @@ mod tests {
         );
         app.step_repeat.dy = -7.0;
         let step = app.step_and_repeat_preview().expect("a preview").step;
-        assert!((step.y + 7.0).abs() < 1e-9);
+        // Down by -7: 7 up the page (its y runs up, #4230).
+        assert!((step.y - 7.0).abs() < 1e-9);
         app.select(Vec::new());
         assert!(app.step_and_repeat_preview().is_none());
     }
@@ -794,8 +797,8 @@ mod tests {
         app.step_repeat.grid = true;
         let offsets = app.step_repeat.offsets(step);
         assert_eq!(offsets.len(), 11);
-        assert!(offsets.contains(&Vec2::new(90.0, 40.0)));
-        assert!(offsets.contains(&Vec2::new(0.0, 20.0)));
+        assert!(offsets.contains(&Vec2::new(90.0, -40.0)));
+        assert!(offsets.contains(&Vec2::new(0.0, -20.0)));
         assert!(!offsets.contains(&Vec2::new(0.0, 0.0)));
         assert_eq!(app.step_and_repeat_preview().expect("preview").copies, 11);
         let before = shape_count(&app);
@@ -826,17 +829,17 @@ mod tests {
         sr.dx = 5.0;
         sr.mode_y = 1;
         sr.dy = 2.0;
-        // Both on, as before: across by 25 and down by 12.
-        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(25.0, 12.0)));
+        // Both on: across by 25 and down by 12 (the page's y runs up).
+        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(25.0, -12.0)));
         // Across only, to the left.
         app.step_repeat.use_y = false;
         app.step_repeat.left = true;
         assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(-25.0, 0.0)));
-        // Up only.
+        // Up only: higher on the page (#4230).
         app.step_repeat.use_x = false;
         app.step_repeat.use_y = true;
         app.step_repeat.up = true;
-        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(0.0, -12.0)));
+        assert_eq!(app.step_and_repeat_step(), Some(Vec2::new(0.0, 12.0)));
         let before = shape_count(&app);
         app.step_and_repeat_apply();
         assert_eq!(shape_count(&app), before + 3);
@@ -848,7 +851,7 @@ mod tests {
         assert_eq!(tops.len(), 3);
         for (k, y) in tops.iter().enumerate() {
             assert!(
-                (y - (10.0 - 12.0 * (k + 1) as f64)).abs() < 1e-9,
+                (y - (10.0 + 12.0 * (k + 1) as f64)).abs() < 1e-9,
                 "{tops:?}"
             );
         }

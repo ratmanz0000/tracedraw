@@ -43,6 +43,11 @@ radius (3 mm at first), never more than a quarter of the distance or half
 a leg. The connector is an open path named "Connector" with no fill and
 the default outline (`connectors.rs`).
 
+While an end of a selected connector is dragged with the Shape tool, the
+anchors of the object under the pointer show, the object it joins when
+let go (#3860,
+`connectors::tests::the_object_under_a_dragged_connector_end_shows_its_anchors`).
+
 ## Staying attached
 
 The connector keeps what it joins in its object data (`connector`): the

@@ -59,6 +59,33 @@ pub fn pattern_tile_outline(p: &Pattern, object: Affine) -> [Point; 4] {
     ]
 }
 
+/// The same pattern with its first tile moved by whole blocks of the
+/// repeat to the one under page point `at` (the middle of the object):
+/// it fills the same, and its nodes show on the object. A new bitmap fill
+/// starts its tiles at the page's corner, far from an object elsewhere,
+/// so the tool showed no nodes until a drag laid the tiles anew (#3379).
+pub fn near_point(p: &Pattern, object: Affine, at: Point) -> Pattern {
+    let pl = p.placement().sanitized();
+    let block = pl.transform(p.tile_size());
+    let m = frame(p, object) * block;
+    if m.determinant().abs() < 1e-12 {
+        return p.clone();
+    }
+    let u = m.inverse() * at;
+    if !(u.x.is_finite() && u.y.is_finite()) {
+        return p.clone();
+    }
+    let k = Point::new(u.x.floor(), u.y.floor());
+    if k == Point::ZERO {
+        return p.clone();
+    }
+    let shift = block * k - block * Point::ZERO;
+    let mut moved = pl;
+    moved.offset_x += shift.x;
+    moved.offset_y += shift.y;
+    p.clone().with_placement(moved.sanitized())
+}
+
 /// The pattern with node `h` of its first tile at page point `at`.
 pub fn moved_pattern(p: &Pattern, object: Affine, h: PatternHandle, at: Point) -> Pattern {
     let f = frame(p, object);
@@ -107,7 +134,10 @@ impl App {
         }
         let s = self.selected_shapes().into_iter().next()?;
         match &s.fill {
-            Fill::Pattern(p) => Some((s.id, p.clone(), s.transform)),
+            Fill::Pattern(p) => {
+                let middle = s.bounds().center();
+                Some((s.id, near_point(p, s.transform, middle), s.transform))
+            }
             _ => None,
         }
     }
@@ -297,7 +327,8 @@ mod tests {
     #[test]
     fn a_drag_on_a_node_is_one_undo_step() {
         let (mut app, id) = app_with_pattern(two_color(10.0));
-        let corner = Point::new(0.0, 0.0);
+        let (_, shown, object) = app.selected_pattern().expect("a pattern");
+        let corner = pattern_handles(&shown, object)[0].1;
         assert_eq!(app.pattern_handle_at(corner), Some(PatternHandle::Origin));
         assert!(app.begin_fountain_drag(corner, corner));
         for x in 1..=5 {
@@ -315,5 +346,32 @@ mod tests {
             panic!("not a pattern");
         };
         assert!(p.placement().is_default());
+    }
+
+    /// #3379: a new pattern fill starts its tiles at the page's corner;
+    /// on an object elsewhere the tool shows the tile under the object's
+    /// middle (the fill unchanged), so its nodes are there at once.
+    #[test]
+    fn the_nodes_show_on_an_object_away_from_the_corner() {
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(200.0, 100.0, 260.0, 140.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        app.select(vec![id]);
+        app.apply_fill(Fill::Pattern(two_color(10.0)));
+        app.tool = crate::tools::Tool::InteractiveFill;
+        let (_, shown, object) = app.selected_pattern().expect("a pattern");
+        let bounds = app.doc().find_shape(id).expect("shape").bounds();
+        for (_, q) in pattern_handles(&shown, object) {
+            assert!(bounds.inflate(1e-6, 1e-6).contains(q), "{q:?} outside {bounds:?}");
+        }
+        // The tiles lie as before: moved by whole tiles only.
+        let o = shown.placement();
+        assert!((o.offset_x / 10.0).fract().abs() < 1e-9 && (o.offset_y / 10.0).fract().abs() < 1e-9);
+        assert_eq!(fill_of(&app, id), Fill::Pattern(two_color(10.0)));
     }
 }

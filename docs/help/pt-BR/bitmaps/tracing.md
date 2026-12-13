@@ -113,7 +113,9 @@ mudar as configurações antes que ele termine, o resultado dele é descartado.
 
 A guia [[dialog.trace_tab_colors]] define o [[dialog.color_mode]] (RGB,
 tons de cinza, ou preto e branco) e o [[dialog.trace_number_of_colors]] (2 a
-256), e lista as cores do resultado com o número de curvas de cada uma.
+256). [[dialog.trace_color_tolerance]] (0 a 50%, 0 no início) junta numa
+só cor as cores mais próximas que isso, como os tons em que o ruído de um
+JPEG divide uma cor lisa. A guia também lista as cores do resultado com o número de curvas de cada uma.
 Marque duas ou mais cores e clique em [[dialog.trace_merge_colors]] para
 juntá-las na primeira; clique na amostra de uma cor para desenhar suas
 curvas em outra cor. Mudar uma configuração que vetoriza a imagem de novo

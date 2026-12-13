@@ -2,14 +2,16 @@
 
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     fs::{File, OpenOptions},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
+    time::Duration,
 };
 use tiny_skia::{IntSize, Pixmap};
 use tracedraw_core::SharedBytes;
@@ -19,12 +21,20 @@ const MAX_SIDE: usize = 65_536;
 const MAX_BYTES: u64 = 768 << 20;
 const CACHE_DISK_BYTES: u64 = 2 << 30;
 const MAX_STORES: usize = 8;
-const MAX_WINDOW: usize = 32 << 20;
+pub(crate) const MAX_WINDOW: usize = 32 << 20;
+/// A fractional sampler may need transparent leading padding to run on
+/// its original source coordinates. Bound that allocation independently
+/// from the number of pixels read from disk.
+pub(crate) const MAX_PHASE_WINDOW: usize = 128 << 20;
 const MAX_DECODED: usize = 32 << 20;
+const STAGED_BYTES: usize = 48 << 20;
 
+/// Independently compressed source blocks for large desktop pictures,
+/// on unless `TRACEDRAW_BITMAP_TILES` is `0` (the 64 MP threshold in
+/// `draw_bitmap_window` still decides whether a picture uses them).
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TRACEDRAW_BITMAP_TILES").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| !std::env::var_os("TRACEDRAW_BITMAP_TILES").is_some_and(|v| v == "0"))
 }
 
 struct Temporary(PathBuf);
@@ -66,14 +76,26 @@ impl DecodedCache {
     }
 }
 
-struct Store {
+pub(crate) struct Store {
     decoded: Mutex<DecodedCache>,
     file: Mutex<File>,
     _temporary: Temporary,
-    tiles: Vec<(u64, usize)>,
-    disk_bytes: u64,
+    index: Mutex<Index>,
+    ready: Condvar,
     width: usize,
     height: usize,
+}
+
+#[derive(Default)]
+struct Index {
+    tiles: Vec<(u64, usize)>,
+    disk_bytes: u64,
+    rows: usize,
+    staged: VecDeque<Arc<Vec<u8>>>,
+    active: Vec<u8>,
+    waiting: BTreeMap<usize, usize>,
+    /// None while scanning, false if the source or the scratch file failed.
+    finished: Option<bool>,
 }
 
 fn temporary() -> Option<(Temporary, File)> {
@@ -109,9 +131,56 @@ fn premultiply(value: u8, alpha: u8) -> u8 {
 }
 
 impl Store {
-    fn build(source: &[u8], width: usize, height: usize, level: u32) -> Option<Self> {
+    fn new(width: usize, height: usize, level: u32) -> Option<Self> {
+        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+            return None;
+        }
+        let scale = 1usize.checked_shl(level)?;
+        let (temporary, file) = temporary()?;
+        Some(Self {
+            decoded: Mutex::default(),
+            file: Mutex::new(file),
+            _temporary: temporary,
+            index: Mutex::default(),
+            ready: Condvar::new(),
+            width: width.div_ceil(scale),
+            height: height.div_ceil(scale),
+        })
+    }
+
+    fn build(&self, source: &[u8], width: usize, height: usize, level: u32) -> Option<()> {
+        // Include both the writer's stripe and the stripe published before
+        // its send completes. Very wide sources use a rendezvous channel
+        // and can hold at most those two stripes.
+        let stripe_bytes = self.width * self.height.min(SIDE) * 4;
+        let capacity = (STAGED_BYTES / stripe_bytes).saturating_sub(2);
+        std::thread::scope(|scope| {
+            let (send, receive) = sync_channel(capacity);
+            let writer = std::thread::Builder::new()
+                .name("bitmap-tile-writer".into())
+                .spawn_scoped(scope, || self.write_stripes(receive))
+                .ok()?;
+            let scanned = self.scan(source, width, height, level, &send);
+            drop(send);
+            let written = writer.join().ok().flatten();
+            scanned.and(written)
+        })
+    }
+
+    fn scan(
+        &self,
+        source: &[u8],
+        width: usize,
+        height: usize,
+        level: u32,
+        send: &SyncSender<Arc<Vec<u8>>>,
+    ) -> Option<()> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(source));
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        decoder.set_transformations(if source.get(24) == Some(&16) {
+            png::Transformations::EXPAND
+        } else {
+            png::Transformations::normalize_to_color8()
+        });
         let mut reader = decoder.read_info().ok()?;
         let info = reader.info();
         if info.interlaced
@@ -123,35 +192,87 @@ impl Store {
             return None;
         }
         let (color, depth) = reader.output_color_type();
-        if depth != png::BitDepth::Eight || color == png::ColorType::Indexed {
+        if !matches!(depth, png::BitDepth::Eight | png::BitDepth::Sixteen)
+            || color == png::ColorType::Indexed
+        {
             return None;
         }
-        let (temporary, file) = temporary()?;
-        let mut file = BufWriter::new(file);
-        let mut sizes = vec![width];
-        let mut out_h = height;
-        for _ in 0..level {
-            sizes.push(sizes.last().copied()?.div_ceil(2));
-            out_h = out_h.div_ceil(2);
-        }
-        let out_w = *sizes.last()?;
-        let mut stripe = Vec::with_capacity(out_w * out_h.min(SIDE) * 4);
-        let mut pending: Vec<Option<Vec<u8>>> = vec![None; level as usize];
-        let mut tiles = Vec::new();
-        let mut offset = 0u64;
-        let mut out_y = 0usize;
-        let mut emit = |row: Vec<u8>| -> Option<()> {
-            stripe.extend_from_slice(&row);
-            out_y += 1;
-            let rows = out_y % SIDE;
-            if rows != 0 && out_y != out_h {
-                return Some(());
+        let mut pending: Vec<_> = (0..level).map(|_| super::image_cache::MipRows::default()).collect();
+        let emit = |row: &[u8]| -> Option<()> {
+            if let Some(stripe) = self.publish_row(row)? {
+                send.send(stripe).ok()?;
             }
-            let rows = if rows == 0 { SIDE } else { rows };
-            for x in (0..out_w).step_by(SIDE) {
-                let w = (out_w - x).min(SIDE);
+            Some(())
+        };
+        let mut rgba = Vec::with_capacity(width * 4);
+        for y in 0..height {
+            let row = reader.next_row().ok()??;
+            rgba.clear();
+            if depth == png::BitDepth::Sixteen {
+                rgba.resize(width * 4, 0);
+                super::image_cache::rgba16_row(row.data(), &mut rgba, color, y)?;
+            } else {
+                for px in row.data().chunks_exact(color.samples()) {
+                    let (r, g, b, a) = match *px {
+                        [r, g, b, a] => (r, g, b, a),
+                        [r, g, b] => (r, g, b, 255),
+                        [v, a] => (v, v, v, a),
+                        [v] => (v, v, v, 255),
+                        _ => return None,
+                    };
+                    rgba.extend([premultiply(r, a), premultiply(g, a), premultiply(b, a), a]);
+                }
+            }
+            if rgba.len() != width * 4 {
+                return None;
+            }
+            if let Some(row) = super::image_cache::mip_cascade(&rgba, &mut pending) {
+                emit(row)?;
+            }
+        }
+        // Duplicate the last row at each odd-sized level, as the normal mip path does.
+        for i in 0..pending.len() {
+            let (stage, rest) = pending[i..].split_first_mut()?;
+            while let Some(next) = stage.finish_next() {
+                if let Some(row) = super::image_cache::mip_cascade(next, rest) {
+                    emit(row)?;
+                }
+            }
+        }
+        (self.index.lock().ok()?.rows == self.height).then_some(())
+    }
+
+    fn publish_row(&self, row: &[u8]) -> Option<Option<Arc<Vec<u8>>>> {
+        let mut index = self.index.lock().ok()?;
+        if index.active.is_empty() {
+            let height = (self.height - index.rows).min(SIDE);
+            index.active.try_reserve_exact(self.width * height * 4).ok()?;
+        }
+        index.active.extend_from_slice(row);
+        index.rows += 1;
+        let stripe = if index.rows % SIDE == 0 || index.rows == self.height {
+            let stripe = Arc::new(std::mem::take(&mut index.active));
+            index.staged.push_back(Arc::clone(&stripe));
+            Some(stripe)
+        } else {
+            None
+        };
+        let notify = index.waiting.contains_key(&index.rows);
+        drop(index);
+        if notify {
+            self.ready.notify_all();
+        }
+        Some(stripe)
+    }
+
+    fn write_stripes(&self, receive: Receiver<Arc<Vec<u8>>>) -> Option<()> {
+        let mut entries = Vec::with_capacity(self.width.div_ceil(SIDE));
+        let mut offset = 0u64;
+        for stripe in receive {
+            for x in (0..self.width).step_by(SIDE) {
+                let w = (self.width - x).min(SIDE);
                 let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-                for row in stripe.chunks_exact(out_w * 4).take(rows) {
+                for row in stripe.chunks_exact(self.width * 4) {
                     encoder.write_all(row.get(x * 4..(x + w) * 4)?).ok()?;
                 }
                 let bytes = encoder.finish().ok()?;
@@ -159,58 +280,83 @@ impl Store {
                 if end > MAX_BYTES {
                     return None;
                 }
-                file.write_all(&bytes).ok()?;
-                tiles.push((offset, bytes.len()));
+                {
+                    let mut file = self.file.lock().ok()?;
+                    file.seek(SeekFrom::Start(offset)).ok()?;
+                    file.write_all(&bytes).ok()?;
+                }
+                entries.push((offset, bytes.len()));
                 offset = end;
             }
-            stripe.clear();
-            Some(())
-        };
-        for _ in 0..height {
-            let row = reader.next_row().ok()??;
-            let mut rgba = Vec::with_capacity(width * 4);
-            for px in row.data().chunks_exact(color.samples()) {
-                let (r, g, b, a) = match *px {
-                    [r, g, b, a] => (r, g, b, a),
-                    [r, g, b] => (r, g, b, 255),
-                    [v, a] => (v, v, v, a),
-                    [v] => (v, v, v, 255),
-                    _ => return None,
-                };
-                rgba.extend([premultiply(r, a), premultiply(g, a), premultiply(b, a), a]);
-            }
-            if rgba.len() != width * 4 {
-                return None;
-            }
-            if let Some(row) = cascade(rgba, 0, &sizes, &mut pending) {
-                emit(row)?;
-            }
+            let mut index = self.index.lock().ok()?;
+            index.tiles.append(&mut entries);
+            index.disk_bytes = offset;
+            index.staged.pop_front();
         }
-        // Duplicate the last row at each odd-sized level, as the normal mip path does.
-        for i in 0..pending.len() {
-            if let Some(row) = pending[i].take() {
-                let next = half_row(&row, &row, sizes[i]);
-                if let Some(row) = cascade(next, i + 1, &sizes, &mut pending) {
-                    emit(row)?;
+        Some(())
+    }
+
+    fn finish(&self, success: bool) {
+        let mut index = self.index.lock().unwrap_or_else(|error| error.into_inner());
+        if !success {
+            if let Ok(file) = self.file.lock() {
+                if file.set_len(0).is_ok() {
+                    index.disk_bytes = 0;
+                } else if let Ok(info) = file.metadata() {
+                    index.disk_bytes = info.len();
                 }
             }
+            index.tiles.clear();
+            index.staged.clear();
+            index.active = Vec::new();
         }
-        if out_y != out_h {
-            return None;
+        index.finished = Some(success);
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn build_complete(source: &[u8], width: usize, height: usize, level: u32) -> Option<Self> {
+        let store = Self::new(width, height, level)?;
+        store.build(source, width, height, level)?;
+        store.finish(true);
+        Some(store)
+    }
+
+    fn wait_for_rows(&self, bottom: usize, cancel: Option<&AtomicBool>) -> Option<()> {
+        let mut index = self.index.lock().ok()?;
+        if index.rows >= bottom {
+            return (!crate::is_cancelled(cancel) && index.finished != Some(false)).then_some(());
         }
-        Some(Self {
-            decoded: Mutex::default(),
-            file: Mutex::new(file.into_inner().ok()?),
-            _temporary: temporary,
-            tiles,
-            disk_bytes: offset,
-            width: out_w,
-            height: out_h,
-        })
+        *index.waiting.entry(bottom).or_default() += 1;
+        while index.rows < bottom && index.finished.is_none() && !crate::is_cancelled(cancel) {
+            // Observe cancellation even while the decoder is blocked.
+            index = self.ready.wait_timeout(index, Duration::from_millis(20)).ok()?.0;
+        }
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = index.waiting.entry(bottom) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+        (index.rows >= bottom && !crate::is_cancelled(cancel) && index.finished != Some(false))
+            .then_some(())
+    }
+
+    fn wait_for_build(&self, cancel: Option<&AtomicBool>) -> Option<()> {
+        let mut index = self.index.lock().ok()?;
+        while index.finished.is_none() && !crate::is_cancelled(cancel) {
+            index = self
+                .ready
+                .wait_timeout(index, Duration::from_millis(20))
+                .ok()?
+                .0;
+        }
+        (!crate::is_cancelled(cancel)).then_some(())
     }
 
     fn decoded_tile(&self, tile: usize, size: usize) -> Option<Arc<[u8]>> {
-        let &(offset, len) = self.tiles.get(tile)?;
+        let (offset, len) = *self.index.lock().ok()?.tiles.get(tile)?;
         let slot = self.decoded.lock().ok()?.slot(tile, size);
         slot.get_or_init(|| {
             let mut bytes = vec![0; len];
@@ -225,21 +371,76 @@ impl Store {
         }).clone()
     }
 
-    fn window(&self, [x0, y0, x1, y1]: [usize; 4]) -> Option<Pixmap> {
+    #[cfg(test)]
+    fn window(
+        &self,
+        [x0, y0, x1, y1]: [usize; 4],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Pixmap> {
+        self.window_from([x0, y0, x1, y1], [x0, y0], cancel)
+    }
+
+    pub(crate) fn window_from(
+        &self,
+        [x0, y0, x1, y1]: [usize; 4],
+        [ox, oy]: [usize; 2],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Pixmap> {
         let w = x1.checked_sub(x0)?;
         let h = y1.checked_sub(y0)?;
         if w == 0
             || h == 0
             || x1 > self.width
             || y1 > self.height
+            || ox > x0
+            || oy > y0
             || w.checked_mul(h)?.checked_mul(4)? > MAX_WINDOW
         {
             return None;
         }
-        let mut output = vec![0; w * h * 4];
+        let width = x1 - ox;
+        let height = y1 - oy;
+        let len = width.checked_mul(height)?.checked_mul(4)?;
+        if len > MAX_PHASE_WINDOW {
+            return None;
+        }
+        self.wait_for_rows(y1, cancel)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(len).ok()?;
+        output.resize(len, 0);
+        let copy_raw = |output: &mut [u8], stripe: &[u8], by: usize| -> Option<()> {
+            let n = w * 4;
+            for y in by.max(y0)..(by + SIDE).min(y1) {
+                let from = ((y - by) * self.width + x0) * 4;
+                let to = ((y - oy) * width + x0 - ox) * 4;
+                output.get_mut(to..to + n)?.copy_from_slice(stripe.get(from..from + n)?);
+            }
+            Some(())
+        };
         for ty in y0 / SIDE..=(y1 - 1) / SIDE {
             let by = ty * SIDE;
             let bh = (self.height - by).min(SIDE);
+            // Read the live rows before looking at the disk index. Completed
+            // stripes stay readable in RAM until their tiles are published.
+            let staged = {
+                let index = self.index.lock().ok()?;
+                if index.finished == Some(false) || crate::is_cancelled(cancel) {
+                    return None;
+                }
+                let written = index.tiles.len() / self.width.div_ceil(SIDE);
+                match ty.checked_sub(written) {
+                    Some(i) if i == index.staged.len() => {
+                        copy_raw(&mut output, &index.active, by)?;
+                        continue;
+                    }
+                    Some(i) => Some(Arc::clone(index.staged.get(i)?)),
+                    None => None,
+                }
+            };
+            if let Some(stripe) = staged {
+                copy_raw(&mut output, &stripe, by)?;
+                continue;
+            }
             for tx in x0 / SIDE..=(x1 - 1) / SIDE {
                 let bx = tx * SIDE;
                 let bw = (self.width - bx).min(SIDE);
@@ -249,125 +450,241 @@ impl Store {
                 let n = (right - left) * 4;
                 for y in by.max(y0)..(by + bh).min(y1) {
                     let from = ((y - by) * bw + left - bx) * 4;
-                    let to = ((y - y0) * w + left - x0) * 4;
+                    let to = ((y - oy) * width + left - ox) * 4;
                     output
                         .get_mut(to..to + n)?
                         .copy_from_slice(decoded.get(from..from + n)?);
                 }
             }
         }
-        Pixmap::from_vec(output, IntSize::from_wh(w as u32, h as u32)?)
+        Pixmap::from_vec(output, IntSize::from_wh(width as u32, height as u32)?)
     }
 }
 
-fn half_row(top: &[u8], bottom: &[u8], width: usize) -> Vec<u8> {
-    let mut row = Vec::with_capacity(width.div_ceil(2) * 4);
-    for x in (0..width).step_by(2) {
-        let a = x * 4;
-        let b = (x + 1).min(width - 1) * 4;
-        for c in 0..4 {
-            let sum = u16::from(top[a + c])
-                + u16::from(top[b + c])
-                + u16::from(bottom[a + c])
-                + u16::from(bottom[b + c]);
-            row.push(((sum + 2) / 4) as u8);
-        }
-    }
-    row
-}
+type Entry = (SharedBytes, u32, Arc<Store>);
 
-fn cascade(
-    mut row: Vec<u8>,
-    from: usize,
-    sizes: &[usize],
-    pending: &mut [Option<Vec<u8>>],
-) -> Option<Vec<u8>> {
-    for i in from..pending.len() {
-        if let Some(top) = pending[i].take() {
-            row = half_row(&top, &row, sizes[i]);
-        } else {
-            pending[i] = Some(row);
-            return None;
-        }
-    }
-    Some(row)
-}
-
-type Slot = Arc<OnceLock<Option<Arc<Store>>>>;
-type Entry = (SharedBytes, u32, Slot);
-
-fn reserve_build(cache: &mut Vec<Entry>, limit: u64, reserve: u64) {
-    let bytes = |e: &Entry| e.2.get().and_then(Option::as_ref).map_or(0, |s| s.disk_bytes);
+fn reserve_build(cache: &mut Vec<Entry>, limit: u64, reserve: u64) -> Option<()> {
+    let bytes = |e: &Entry| e.2.index.lock().map_or(MAX_BYTES, |index| index.disk_bytes);
     let mut held: u64 = cache.iter().map(bytes).sum();
-    while !cache.is_empty()
-        && (cache.len() >= MAX_STORES || held.saturating_add(reserve) > limit)
-    {
-        held = held.saturating_sub(bytes(&cache.remove(0)));
+    while cache.len() >= MAX_STORES || held.saturating_add(reserve) > limit {
+        // A reader keeps its scratch file and decoded tiles alive. Do not
+        // drop them from the budget before the reader releases the store.
+        let oldest_unused = cache.iter().position(|e| Arc::strong_count(&e.2) == 1)?;
+        held = held.saturating_sub(bytes(&cache.remove(oldest_unused)));
     }
+    Some(())
 }
 
-pub(crate) fn window(
+pub(crate) fn source_store(
     source: &SharedBytes,
     width: u32,
     height: u32,
     level: u32,
-    bounds: [usize; 4],
-) -> Option<Pixmap> {
+    cancel: Option<&AtomicBool>,
+) -> Option<Arc<Store>> {
+    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    source_store_in(&CACHE, source, width, height, level, cancel)
+}
+
+fn source_store_in(
+    cache: &Mutex<Vec<Entry>>,
+    source: &SharedBytes,
+    width: u32,
+    height: u32,
+    level: u32,
+    cancel: Option<&AtomicBool>,
+) -> Option<Arc<Store>> {
     // Keep recent source levels within a byte budget. Reserve the maximum
     // output of the one background build before opening its scratch file.
-    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let slot = {
-        let mut cache = CACHE.lock().ok()?;
-        if let Some(index) = cache
+    while !crate::is_cancelled(cancel) {
+        let mut entries = cache.lock().ok()?;
+        if let Some(index) = entries
             .iter()
             .position(|(old, old_level, _)| *old_level == level && SharedBytes::ptr_eq(old, source))
         {
-            let entry = cache.remove(index);
-            let slot = Arc::clone(&entry.2);
-            cache.push(entry);
-            slot
-        } else {
-            if cache.iter().any(|entry| entry.2.get().is_none()) {
-                return None;
-            }
-            reserve_build(&mut cache, CACHE_DISK_BYTES, MAX_BYTES);
-            let slot = Slot::default();
-            let build = Arc::clone(&slot);
-            let png = source.clone();
-            std::thread::Builder::new()
-                .name("bitmap-tile-index".into())
-                .spawn(move || {
-                    let store =
-                        Store::build(&png, width as usize, height as usize, level).map(Arc::new);
-                    let _ = build.set(store);
-                })
-                .ok()?;
-            cache.push((source.clone(), level, slot));
-            return None;
+            // Readers of the same level can use rows as they are published.
+            let entry = entries.remove(index);
+            let store = Arc::clone(&entry.2);
+            entries.push(entry);
+            return Some(store);
         }
-    };
-    slot.get()?.as_ref()?.window(bounds)
+        let building = entries.iter().find_map(|(_, _, store)| {
+            store
+                .index
+                .lock()
+                .ok()?
+                .finished
+                .is_none()
+                .then(|| Arc::clone(store))
+        });
+        if let Some(building) = building {
+            // Waiting outside the cache lock lets other readers find their
+            // own store. Once the build ends, check the key again in case
+            // another requester started this level while we were waiting.
+            drop(entries);
+            building.wait_for_build(cancel)?;
+            continue;
+        }
+        reserve_build(&mut entries, CACHE_DISK_BYTES, MAX_BYTES)?;
+        let store = Arc::new(Store::new(width as usize, height as usize, level)?);
+        let build = Arc::clone(&store);
+        let png = source.clone();
+        std::thread::Builder::new()
+            .name("bitmap-tile-index".into())
+            .spawn(move || {
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build.build(&png, width as usize, height as usize, level)
+                }));
+                build.finish(matches!(made, Ok(Some(()))));
+            })
+            .ok()?;
+        entries.push((source.clone(), level, Arc::clone(&store)));
+        return Some(store);
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    #[test]
+    fn a_window_can_read_a_published_stripe_before_the_index_finishes() {
+        let store = Store::new(SIDE, SIDE + 1, 0).expect("store");
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let rgba = [42, 31, 19, 255];
+        encoder.write_all(&rgba.repeat(SIDE * SIDE)).unwrap();
+        let bytes = encoder.finish().unwrap();
+        store.file.lock().unwrap().write_all(&bytes).unwrap();
+        {
+            let mut index = store.index.lock().unwrap();
+            index.tiles.push((0, bytes.len()));
+            index.disk_bytes = bytes.len() as u64;
+            index.rows = SIDE;
+        }
+        let window = store.window([91, 127, 98, 149], None).expect("published window");
+        assert_eq!(window.data(), rgba.repeat(7 * 22));
+        let aligned = store.window_from([91, 127, 98, 149], [0, 0], None).expect("phase window");
+        let crop = tiny_skia::IntRect::from_xywh(91, 127, 7, 22).unwrap();
+        assert_eq!(aligned.clone_rect(crop).unwrap().data(), window.data());
+        assert_eq!(aligned.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(store.index.lock().unwrap().finished, None);
+
+        let cancel = AtomicBool::new(true);
+        assert!(store.window([0, SIDE, 1, SIDE + 1], Some(&cancel)).is_none());
+        store.finish(false);
+        assert!(store.window([91, 127, 98, 149], None).is_none());
+    }
+
+    #[test]
+    fn a_window_reads_staged_and_partial_stripes_with_no_disk_writes() {
+        let width = 12;
+        let store = Store::new(width, 3 * SIDE, 0).expect("store");
+        let expected_row = |y: usize| [y as u8, (y >> 8) as u8, 19, 255];
+        for y in 0..SIDE + 3 {
+            store.publish_row(&expected_row(y).repeat(width)).unwrap();
+        }
+        let bounds = [2, SIDE - 2, 5, SIDE + 3];
+        let expected: Vec<u8> = (bounds[1]..bounds[3])
+            .flat_map(|y| expected_row(y).repeat(bounds[2] - bounds[0]))
+            .collect();
+        assert_eq!(store.window(bounds, None).unwrap().data(), expected);
+        {
+            let index = store.index.lock().unwrap();
+            assert!(index.tiles.is_empty());
+            assert_eq!(index.disk_bytes, 0);
+            assert_eq!(index.staged.len(), 1);
+        }
+
+        // The same request can cross from a persisted stripe into live rows.
+        let (send, receive) = sync_channel(1);
+        send.send(Arc::clone(&store.index.lock().unwrap().staged[0])).unwrap();
+        drop(send);
+        store.write_stripes(receive).unwrap();
+        assert_eq!(store.window(bounds, None).unwrap().data(), expected);
+    }
+
     #[test]
     fn source_tile_cache_reserves_disk_bytes_and_keeps_recent_small_levels() {
         let source = Pixmap::new(8, 8).unwrap().encode_png().unwrap();
         let mut cache = Vec::new();
         let mut bytes = 0;
         for _ in 0..3 {
-            let slot = Slot::default();
-            let store = Store::build(&source, 8, 8, 0).unwrap();
-            bytes += store.disk_bytes;
-            let _ = slot.set(Some(Arc::new(store)));
-            cache.push((source.clone().into(), 0, slot));
+            let store = Store::build_complete(&source, 8, 8, 0).unwrap();
+            bytes += store.index.lock().unwrap().disk_bytes;
+            cache.push((source.clone().into(), 0, Arc::new(store)));
         }
-        reserve_build(&mut cache, bytes + 1, 1);
+        reserve_build(&mut cache, bytes + 1, 1).expect("room for a build");
         assert_eq!(cache.len(), 3);
-        reserve_build(&mut cache, bytes, bytes / 2);
+        let in_use = Arc::clone(&cache[0].2);
+        reserve_build(&mut cache, bytes, bytes / 2).expect("evict unused stores");
         assert_eq!(cache.len(), 1);
+        assert!(Arc::ptr_eq(&cache[0].2, &in_use));
+        assert!(reserve_build(&mut cache, bytes, bytes).is_none());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_second_source_waits_for_the_build_slot_and_reads_its_own_mip() {
+        let first_source: SharedBytes = vec![1].into();
+        let first = Arc::new(Store::new(8, 8, 0).expect("first store"));
+        let cache = Mutex::new(vec![(first_source.clone(), 0, Arc::clone(&first))]);
+        let mut image = Pixmap::new(8, 8).unwrap();
+        let rgba = [42, 31, 19, 255];
+        for pixel in image.data_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&rgba);
+        }
+        let second_source: SharedBytes = image.encode_png().unwrap().into();
+        let (send, ready) = sync_channel(1);
+        let second = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = source_store_in(&cache, &second_source, 8, 8, 1, None);
+                send.send(result).unwrap();
+            });
+            let early = ready.recv_timeout(Duration::from_millis(50));
+            let (send_same, same_ready) = sync_channel(1);
+            let (cache_ref, first_source_ref) = (&cache, &first_source);
+            scope.spawn(move || {
+                let same = source_store_in(cache_ref, first_source_ref, 8, 8, 0, None);
+                let _ = send_same.send(same);
+            });
+            let same = same_ready.recv_timeout(Duration::from_secs(5));
+            first.finish(false);
+            assert!(matches!(early, Err(RecvTimeoutError::Timeout)));
+            let same = same.expect("same-key request returned").expect("same-key reader");
+            assert!(Arc::ptr_eq(&first, &same));
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("second store")
+        });
+        assert_eq!(
+            second.window([0, 0, 4, 4], None).unwrap().data(),
+            rgba.repeat(16)
+        );
+    }
+
+    #[test]
+    fn a_different_mip_can_cancel_before_the_current_build_finishes() {
+        let source: SharedBytes = vec![1].into();
+        let first = Arc::new(Store::new(8, 8, 0).expect("first store"));
+        let cache = Mutex::new(vec![(source.clone(), 0, Arc::clone(&first))]);
+        let cancel = AtomicBool::new(false);
+        let (send, ready) = sync_channel(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = source_store_in(&cache, &source, 8, 8, 1, Some(&cancel));
+                let _ = send.send(result);
+            });
+            let early = ready.recv_timeout(Duration::from_millis(50));
+            cancel.store(true, Ordering::Relaxed);
+            let cancelled = ready.recv_timeout(Duration::from_secs(5));
+            first.finish(false);
+            assert!(matches!(early, Err(RecvTimeoutError::Timeout)));
+            assert!(matches!(cancelled, Ok(None)));
+            assert_eq!(cache.lock().unwrap().len(), 1);
+        });
     }
 
     #[test]
@@ -393,7 +710,7 @@ mod tests {
         let path = std::env::var_os("TRACEDRAW_BENCH_BITMAP").expect("fixture path");
         let png = std::fs::read(path).expect("fixture");
         let start = Instant::now();
-        let store = Store::build(&png, 20_000, 20_000, 0).expect("tile store");
+        let store = Store::build_complete(&png, 20_000, 20_000, 0).expect("tile store");
         eprintln!("400 MP cold index build: {:?}", start.elapsed());
         let areas = (0..10).map(|i| [5000, 5000 + 32*i, 6200, 5080 + 32*i]).collect::<Vec<_>>();
         let (mut before, mut after) = (Vec::new(), Vec::new());
@@ -403,12 +720,12 @@ mod tests {
             for &area in &areas {
                 *store.decoded.lock().expect("cache") = DecodedCache::default();
                 let start = Instant::now();
-                checks.push(store.window(area).expect("uncached"));
+                checks.push(store.window(area, None).expect("uncached"));
                 total += start.elapsed();
             }
             before.push(total);
             let start = Instant::now();
-            let cached = areas.iter().map(|&area| store.window(area).expect("cached")).collect::<Vec<_>>();
+            let cached = areas.iter().map(|&area| store.window(area, None).expect("cached")).collect::<Vec<_>>();
             after.push(start.elapsed());
             for (a, b) in checks.iter().zip(&cached) {
                 assert_eq!(a.data(), b.data());
@@ -429,7 +746,7 @@ mod tests {
         let png = whole.encode_png().expect("PNG");
         let mut reference = Pixmap::decode_png(&png).expect("read PNG");
         for level in 0..=2 {
-            let store = Store::build(&png, 1031, 779, level).expect("store");
+            let store = Store::build_complete(&png, 1031, 779, level).expect("store");
             let bounds = [
                 245,
                 151,
@@ -444,7 +761,7 @@ mod tests {
             )
             .expect("window");
             let want = reference.clone_rect(rect).expect("crop");
-            assert_eq!(store.window(bounds).expect("tiles").data(), want.data());
+            assert_eq!(store.window(bounds, None).expect("tiles").data(), want.data());
             reference = crate::image_cache::halve(&reference).expect("halve");
         }
     }

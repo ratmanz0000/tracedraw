@@ -33,6 +33,7 @@ use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, Wind
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
+pub mod pinch;
 pub mod relative_pointer;
 
 impl PointerHandler for WinitState {
@@ -209,10 +210,24 @@ impl PointerHandler for WinitState {
                         )
                     };
 
-                    self.events_sink.push_window_event(
-                        WindowEvent::MouseWheel { device_id, delta, phase },
-                        window_id,
-                    )
+                    // egui treats the boundary phases as lifecycle signals. The compositor
+                    // can include real movement in the first and last frame.
+                    let mut send = |delta, phase| {
+                        self.events_sink.push_window_event(
+                            WindowEvent::MouseWheel { device_id, delta, phase },
+                            window_id,
+                        );
+                    };
+                    let zero = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0));
+                    if phase == TouchPhase::Started {
+                        send(zero, TouchPhase::Started);
+                    }
+                    if phase == TouchPhase::Moved || delta != zero {
+                        send(delta, TouchPhase::Moved);
+                    }
+                    if phase == TouchPhase::Ended {
+                        send(zero, TouchPhase::Ended);
+                    }
                 },
             }
         }

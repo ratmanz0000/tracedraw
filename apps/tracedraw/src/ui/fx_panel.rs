@@ -29,22 +29,65 @@ pub fn fits(id: &str) -> bool {
 /// Show `st` in the panel when the option is on and the effect fits;
 /// true when it went there (the dialog then closes).
 pub fn take_over(app: &mut App, st: &EffectState) -> bool {
-    if !app.settings.fx_in_panel || !fits(&st.effect.id) || app.selection.is_empty() {
+    let apart = app.settings.fx_window;
+    if !(app.settings.fx_in_panel || apart) || !fits(&st.effect.id) || app.selection.is_empty() {
         return false;
     }
     app.fx_panel_sel = app.selection.clone();
     app.fx_panel = Some(st.clone());
-    app.open_docker(DockerTab::Effects);
+    // In a window of its own (#5714) the Effects docker is left as it
+    // is: the panel in front of it stays in front.
+    if !apart {
+        app.open_docker(DockerTab::Effects);
+    }
     true
 }
 
 /// Each frame: a panel whose pictures are no longer the selection, or
 /// opened in the image editing mode, ends with its preview taken back.
+/// The window of its own (#5714) stays open for the new selection; it
+/// closes only by its own button, Cancel, or with nothing selected.
 pub fn watch(app: &mut App) {
     if app.fx_panel.is_none() {
         return;
     }
-    if app.selection != app.fx_panel_sel || app.pixel_edit.is_some() {
+    if app.pixel_edit.is_some() {
+        app.fx_panel = None;
+        app.end_bitmap_effect_preview();
+        return;
+    }
+    if app.selection != app.fx_panel_sel {
+        app.end_bitmap_effect_preview();
+        if app.settings.fx_window && !app.selection.is_empty() {
+            app.fx_panel_sel = app.selection.clone();
+            if let Some(st) = app.fx_panel.as_mut() {
+                // An effect being edited belonged to the picture left.
+                st.edit = None;
+            }
+        } else {
+            app.fx_panel = None;
+        }
+    }
+}
+
+/// Options > Edit > "Bitmap effect settings in a window of their own"
+/// (#5714): the settings float beside the drawing instead of taking the
+/// Effects docker's place, and stay after Apply for the next picture.
+pub fn window(app: &mut App, ctx: &egui::Context) {
+    if !app.settings.fx_window || app.fx_panel.is_none() {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new(tr("fx_panel.title"))
+        .id(egui::Id::new("fx_panel_window"))
+        .open(&mut open)
+        .resizable(true)
+        .default_width(280.0)
+        .collapsible(true)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| panel(app, ui));
+        });
+    if !open {
         app.fx_panel = None;
         app.end_bitmap_effect_preview();
     }
@@ -157,7 +200,15 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         return;
     }
     match ask {
-        Some(Ask::Apply) => app.commit_bitmap_effect(&st),
+        Some(Ask::Apply) => {
+            app.commit_bitmap_effect(&st);
+            // In its own window the settings stay, ready for the next
+            // picture (#5714); the effect just kept is not edited again.
+            if app.settings.fx_window {
+                st.edit = None;
+                app.fx_panel = Some(st);
+            }
+        }
         Some(Ask::Cancel) => app.end_bitmap_effect_preview(),
         None => {
             app.preview_bitmap_effect(ui.ctx(), &st);
@@ -239,5 +290,27 @@ mod tests {
         watch(&mut app);
         assert!(app.fx_panel.is_none());
         assert_eq!(effects(&app, id), 0);
+    }
+
+    /// #5714: in a window of its own the settings leave the Effects
+    /// docker alone and stay for the next picture selected.
+    #[test]
+    fn the_window_of_its_own_stays_for_the_next_picture() {
+        let mut app = App::headless();
+        let id = picture(&mut app);
+        let other = picture(&mut app);
+        app.select(vec![id]);
+        app.settings.fx_window = true;
+        let docks = app.open_docker_list();
+        assert!(take_over(&mut app, &EffectState::new("gaussian_blur")));
+        assert_eq!(app.open_docker_list(), docks, "no docker comes to the front");
+        app.select(vec![other]);
+        watch(&mut app);
+        assert!(app.fx_panel.is_some(), "still open");
+        assert_eq!(app.fx_panel_sel, vec![other]);
+        app.select(vec![]);
+        watch(&mut app);
+        assert!(app.fx_panel.is_none(), "nothing to work on");
+        assert_eq!(effects(&app, id) + effects(&app, other), 0);
     }
 }

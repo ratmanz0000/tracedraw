@@ -43,6 +43,12 @@ any other. Click [[docker.cancel_symbol_edit]] beside [[clip.finish]] on
 the bar or in the panel to drop the changes and leave the symbol as it
 was.
 
+To edit a symbol where it stands instead, turn on [[docker.symbols_in_place]]
+at the top of the Symbols panel. Then editing an instance keeps the view and
+the rest of the drawing as they are, draws an orange box around the objects
+being edited, and every other instance of the symbol shows each change as
+you make it. Finish and Cancel work as above.
+
 Selected instances, and groups holding them, are outlined around the objects
 they show, not around a square.
 

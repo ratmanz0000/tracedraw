@@ -23,6 +23,96 @@ use tracedraw_core::{
 };
 
 const PT_MM: f64 = 25.4 / 72.0;
+
+/// Whether everything inside `sb` is inside the clip, so that an object
+/// with those bounds needs no clip frame. The clip's box holding `sb` is
+/// not enough unless the clip is that box: the bands of a fountain drawn
+/// inside a round shape lie within the shape's box, yet their corners
+/// stick out of the shape, and they showed as straight bands around it
+/// (#5621). For any other clip each corner of `sb` must be inside it and
+/// none of its outline may come into `sb`.
+fn clip_holds(clip: &BezPath, sb: Rect) -> bool {
+    let cb = clip.bounding_box();
+    let in_box = cb.x0 <= sb.x0 + 1e-6
+        && cb.y0 <= sb.y0 + 1e-6
+        && cb.x1 >= sb.x1 - 1e-6
+        && cb.y1 >= sb.y1 - 1e-6;
+    if !in_box {
+        return false;
+    }
+    let moves = clip
+        .elements()
+        .iter()
+        .filter(|e| matches!(e, PathEl::MoveTo(_)))
+        .count();
+    if moves <= 1 && (clip.area().abs() - cb.area()).abs() <= 1e-6 * cb.area().max(1.0) {
+        return true;
+    }
+    let corners = [
+        Point::new(sb.x0, sb.y0),
+        Point::new(sb.x1, sb.y0),
+        Point::new(sb.x1, sb.y1),
+        Point::new(sb.x0, sb.y1),
+    ];
+    if corners.iter().any(|p| clip.winding(*p) == 0) {
+        return false;
+    }
+    // The outline of the clip, flattened, must not come into the box:
+    // no point of it strictly inside, and no stretch of it across.
+    let inner = sb.inset(-1e-6);
+    let mut into = false;
+    let mut last: Option<Point> = None;
+    let mut start: Option<Point> = None;
+    tracedraw_core::geometry::flatten(clip, 0.01, &mut |el| {
+        if into {
+            return;
+        }
+        let p = match el {
+            PathEl::MoveTo(p) => {
+                last = Some(p);
+                start = Some(p);
+                return;
+            }
+            PathEl::LineTo(p) => p,
+            PathEl::ClosePath => match start {
+                Some(p) => p,
+                None => return,
+            },
+            _ => return,
+        };
+        if inner.contains(p) {
+            into = true;
+        } else if let Some(a) = last {
+            into = segment_crosses_rect(a, p, inner);
+        }
+        last = Some(p);
+    });
+    !into
+}
+
+/// Whether the segment `a`-`b` passes through the inside of `r`.
+fn segment_crosses_rect(a: Point, b: Point, r: Rect) -> bool {
+    // Clip the segment's parameter range to the slab of each axis.
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, d, lo, hi) in [(a.x, b.x - a.x, r.x0, r.x1), (a.y, b.y - a.y, r.y0, r.y1)] {
+        if d.abs() < 1e-12 {
+            if p <= lo || p >= hi {
+                return false;
+            }
+            continue;
+        }
+        let (mut u0, mut u1) = ((lo - p) / d, (hi - p) / d);
+        if u0 > u1 {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        t0 = t0.max(u0);
+        t1 = t1.min(u1);
+        if t0 >= t1 {
+            return false;
+        }
+    }
+    true
+}
 const MAX_OPS: u64 = 6_000_000;
 const MAX_DEPTH: usize = 200;
 /// How deep `{ ... }` procedures may nest in the program text. The
@@ -809,10 +899,18 @@ struct GState {
     color: Color,
     /// Pattern fill set with `setpattern`.
     pattern: Option<Fill>,
+    /// Where the shading of `pattern` lies on the page (see
+    /// `Interp::shading_frame`).
+    pattern_frame: Option<[Point; 3]>,
     line_width: f64,
     cap: LineCap,
     join: LineJoin,
+    /// The mitre limit as a ratio of mitre length to width
+    /// (`setmiterlimit`, 10 when none is set).
+    miter: f64,
     dash: Vec<f64>,
+    /// The offset of `setdash`: how far along the pattern a line starts.
+    dash_offset: f64,
     clip: Option<BezPath>,
     font: Option<FontInfo>,
     /// Current path in device space (points) and the current point in user space.
@@ -839,10 +937,13 @@ impl Default for GState {
             ctm: Affine::IDENTITY,
             color: Color::BLACK,
             pattern: None,
+            pattern_frame: None,
             line_width: 1.0,
             cap: LineCap::Butt,
             join: LineJoin::Miter,
+            miter: 10.0,
             dash: Vec::new(),
+            dash_offset: 0.0,
             clip: None,
             font: None,
             path: BezPath::new(),
@@ -884,6 +985,13 @@ struct Interp<'a> {
     rand_state: u64,
     /// Device transform: PostScript points, y up (same as ours) to mm.
     base: Affine,
+    /// Where the shading [`Self::shading_fountain`] read last lies on the
+    /// page: the start and the end of its line (the centre and a point
+    /// of the circle of a radial one) and a point square to them.
+    shading_frame: Option<[Point; 3]>,
+    /// The pixels the mask of the masked picture being placed leaves
+    /// clear, row by row.
+    image_clear: Option<Vec<bool>>,
     bbox: Option<Rect>,
     /// Components of the current colour space (setcolor operands).
     color_space: usize,
@@ -944,6 +1052,8 @@ impl<'a> Interp<'a> {
             resources: HashMap::new(),
             rand_state: 0x2545F4914F6CDD1D,
             base,
+            shading_frame: None,
+            image_clear: None,
             bbox,
             color_space: 1,
             color_space_obj: None,
@@ -1522,10 +1632,7 @@ impl<'a> Interp<'a> {
             if cb.width() <= 0.0 || cb.height() <= 0.0 || apart {
                 return;
             }
-            let inside = cb.x0 <= sb.x0 + 1e-6
-                && cb.y0 <= sb.y0 + 1e-6
-                && cb.x1 >= sb.x1 - 1e-6
-                && cb.y1 >= sb.y1 - 1e-6;
+            let inside = clip_holds(clip, sb);
             let is_text = matches!(shape.kind, ShapeKind::Text { .. });
             if !inside && !(is_text && sb.intersect(cb).area() >= 0.6 * sb.area()) {
                 let mut frame = self.new_shape(ShapeKind::Path {
@@ -1569,7 +1676,7 @@ impl<'a> Interp<'a> {
         });
         shape.fill = if fill {
             match &self.gs.pattern {
-                Some(p) => p.clone(),
+                Some(p) => crate::place_fountain(p.clone(), self.gs.pattern_frame, shape.bounds()),
                 None => Fill::Solid(self.gs.color),
             }
         } else {
@@ -1589,8 +1696,12 @@ impl<'a> Interp<'a> {
             }
             s.cap = self.gs.cap;
             s.join = self.gs.join;
+            s.miter_limit = Stroke::miter_angle_from_ratio(self.gs.miter);
             if !self.gs.dash.is_empty() && s.width > 0.0 {
-                s.dash = self.gs.dash.iter().map(|d| d * scale / s.width).collect();
+                // The offset goes into the pattern; it started at its start.
+                let dash: Vec<f64> = self.gs.dash.iter().map(|d| d * scale / s.width).collect();
+                let offset = self.gs.dash_offset * scale / s.width;
+                s.dash = crate::dash_from_offset(&dash, offset, s.cap == LineCap::Butt);
             }
             Some(s)
         } else {
@@ -1682,7 +1793,20 @@ impl<'a> Interp<'a> {
                 {
                     old.clone()
                 } else {
-                    ob.intersect(nb).to_path(0.01)
+                    // What the two areas share, not what their boxes do.
+                    let both = tracedraw_core::shaping::overlay(
+                        old,
+                        &path,
+                        tracedraw_core::shaping::Op::Intersect,
+                    );
+                    if both.elements().is_empty() && ob.intersect(nb).area() > 0.0 {
+                        ob.intersect(nb).to_path(0.01)
+                    } else if both.elements().is_empty() {
+                        // Nothing shared: nothing shows.
+                        Rect::new(nb.x0, nb.y0, nb.x0, nb.y0).to_path(0.01)
+                    } else {
+                        both
+                    }
                 }
             }
             None => path,
@@ -2671,7 +2795,6 @@ impl<'a> Interp<'a> {
             | "setstrokeadjust"
             | "setoverprint"
             | "setsmoothness"
-            | "setmiterlimit"
             | "setblackgeneration"
             | "setundercolorremoval"
             | "settransfer"
@@ -3139,6 +3262,7 @@ impl<'a> Interp<'a> {
                     v: v.clamp(0.0, 1.0) as f32,
                 };
                 self.gs.pattern = None;
+                self.gs.pattern_frame = None;
             }
             "setrgbcolor" => {
                 let b = need!(self.pop_num());
@@ -3150,6 +3274,7 @@ impl<'a> Interp<'a> {
                     b: b.clamp(0.0, 1.0) as f32,
                 };
                 self.gs.pattern = None;
+                self.gs.pattern_frame = None;
             }
             "sethsbcolor" => {
                 let b = need!(self.pop_num());
@@ -3161,6 +3286,7 @@ impl<'a> Interp<'a> {
                     b: b.clamp(0.0, 1.0) as f32,
                 };
                 self.gs.pattern = None;
+                self.gs.pattern_frame = None;
             }
             "setcmykcolor" => {
                 let k = need!(self.pop_num());
@@ -3174,6 +3300,7 @@ impl<'a> Interp<'a> {
                     k: k.clamp(0.0, 1.0) as f32,
                 };
                 self.gs.pattern = None;
+                self.gs.pattern_frame = None;
             }
             "setcolorspace" => {
                 let cs = need!(self.pop());
@@ -3266,6 +3393,7 @@ impl<'a> Interp<'a> {
                     _ => self.gs.color,
                 };
                 self.gs.pattern = None;
+                self.gs.pattern_frame = None;
             }
             "currentgray" => {
                 let [r, g, b] = self.gs.color.to_rgb_f32();
@@ -3337,10 +3465,14 @@ impl<'a> Interp<'a> {
                 LineJoin::Round => 1,
                 LineJoin::Bevel => 2,
             })),
-            "currentmiterlimit" => self.push(Obj::Real(10.0)),
+            // The mitre limit was passed over, so every outline took the
+            // program's own (a ratio of 2.6) and corners sharper than that
+            // came in bevelled where the file mitres them.
+            "setmiterlimit" => self.gs.miter = need!(self.pop_num()),
+            "currentmiterlimit" => self.push(Obj::Real(self.gs.miter)),
             "currentflat" => self.push(Obj::Real(1.0)),
             "setdash" => {
-                let _offset = self.pop_num();
+                let offset = self.pop_num();
                 let a = need!(self.pop());
                 self.gs.dash = match a {
                     Obj::Array(items, _) => items
@@ -3354,11 +3486,12 @@ impl<'a> Interp<'a> {
                 if self.gs.dash.iter().all(|v| *v == 0.0) {
                     self.gs.dash.clear();
                 }
+                self.gs.dash_offset = offset.filter(|v| v.is_finite()).unwrap_or(0.0);
             }
             "currentdash" => {
                 let d: Vec<Obj> = self.gs.dash.iter().map(|v| Obj::Real(*v)).collect();
                 self.push(mk_array(d, false));
-                self.push(Obj::Real(0.0));
+                self.push(Obj::Real(self.gs.dash_offset));
             }
             // ----- matrices -----
             "translate" | "scale" => {
@@ -3919,8 +4052,10 @@ impl<'a> Interp<'a> {
         if ptype == 2 {
             let sh = d.borrow().map.get("Shading").cloned();
             if let Some(Obj::Dict(sh)) = sh {
+                self.shading_frame = None;
                 if let Some(f) = self.shading_fountain(&sh, self.base * m) {
                     self.gs.pattern = Some(Fill::Fountain(f));
+                    self.gs.pattern_frame = self.shading_frame.take();
                 }
             }
             return;
@@ -3973,9 +4108,11 @@ impl<'a> Interp<'a> {
     }
 
     fn shfill(&mut self, sh: &Dict) {
+        self.shading_frame = None;
         let Some(f) = self.shading_fountain(sh, self.gs.ctm) else {
             return;
         };
+        let frame = self.shading_frame.take();
         let area = match &self.gs.clip {
             Some(c) => c.clone(),
             None => {
@@ -3990,7 +4127,7 @@ impl<'a> Interp<'a> {
             path: area,
             closed: true,
         });
-        shape.fill = Fill::Fountain(f);
+        shape.fill = crate::place_fountain(Fill::Fountain(f), frame, shape.bounds());
         shape.stroke = None;
         self.shapes.push(shape);
     }
@@ -4030,12 +4167,31 @@ impl<'a> Interp<'a> {
         }
         let (kind, angle) = match (stype, coords.len()) {
             (2, 4) => {
-                let a = m * Point::new(coords[0], coords[1]);
-                let bpt = m * Point::new(coords[2], coords[3]);
+                let (p0, p1) = (
+                    Point::new(coords[0], coords[1]),
+                    Point::new(coords[2], coords[3]),
+                );
+                let a = m * p0;
+                let bpt = m * p1;
                 let d = bpt - a;
+                // The bands run square to the line in the shading's own
+                // space.
+                let across = p0 + Vec2::new(-(p1.y - p0.y), p1.x - p0.x);
+                self.shading_frame = Some([a, bpt, m * across]);
                 (FountainKind::Linear, d.y.atan2(d.x).to_degrees())
             }
-            (3, 6) => (FountainKind::Radial, 0.0),
+            (3, 6) => {
+                // The outer circle: its centre and its radius both ways.
+                let (c, r) = (Point::new(coords[3], coords[4]), coords[5]);
+                if r > 0.0 {
+                    self.shading_frame = Some([
+                        m * c,
+                        m * (c + Vec2::new(r, 0.0)),
+                        m * (c + Vec2::new(0.0, r)),
+                    ]);
+                }
+                (FountainKind::Radial, 0.0)
+            }
             _ => (FountainKind::Linear, 0.0),
         };
         Some(Fountain {
@@ -4352,6 +4508,26 @@ impl<'a> Interp<'a> {
         // Level 2 dictionary form.
         if let Some(Obj::Dict(d)) = self.stack.last().cloned() {
             self.pop();
+            // A masked picture (image type 3) whose samples each come
+            // after their mask sample: read as one picture, clear where
+            // the mask says so. Other layouts: the picture without its
+            // mask.
+            let masked = {
+                let b = d.borrow();
+                let int = |k: &str| b.map.get(k).and_then(|o| o.num()).map(|v| v as i64);
+                match (int("ImageType"), b.map.get("DataDict"), b.map.get("MaskDict")) {
+                    (Some(3), Some(Obj::Dict(data)), Some(Obj::Dict(mask))) => Some((
+                        data.clone(),
+                        mask.borrow().map.get("Decode").map(nums_of).unwrap_or_default(),
+                        int("InterleaveType").unwrap_or(0),
+                    )),
+                    _ => None,
+                }
+            };
+            let (d, mask) = match masked {
+                Some((data, decode, kind)) => (data, (kind == 1).then_some(decode)),
+                None => (d, None),
+            };
             let b = d.borrow();
             let w = b.map.get("Width").and_then(|o| o.num()).unwrap_or(0.0) as u32;
             let h = b.map.get("Height").and_then(|o| o.num()).unwrap_or(0.0) as u32;
@@ -4380,6 +4556,26 @@ impl<'a> Interp<'a> {
             };
             let is_mask = op == "imagemask";
             let Some(src) = src else { return };
+            if let (Some(mask_decode), false) = (&mask, multi || is_mask) {
+                if bpc != 8 || w > 20_000 || h > 20_000 {
+                    self.warn("masked image of this layout skipped");
+                    return;
+                }
+                let each = ncomp + 1;
+                let all = self.read_source(&src, w as usize * h as usize * each);
+                // Mask sample 0 paints (Decode [0 1]); 1 paints with [1 0].
+                let inverted = mask_decode.first().is_some_and(|v| *v == 1.0);
+                let mut data = Vec::with_capacity(all.len() / each * ncomp);
+                let mut clear = Vec::with_capacity(all.len() / each);
+                for px in all.chunks_exact(each) {
+                    clear.push((px[0] == 0) == inverted);
+                    data.extend_from_slice(&px[1..]);
+                }
+                self.image_clear = Some(clear);
+                self.place_image(w, h, bpc, ncomp, false, &decode, &data, m);
+                self.image_clear = None;
+                return;
+            }
             let bytes_needed = ((w as usize * ncomp * bpc as usize).div_ceil(8)) * h as usize;
             let data = if multi {
                 // One source per component, read row by row in turn.
@@ -4620,6 +4816,13 @@ impl<'a> Interp<'a> {
                     }
                 };
                 rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        if let Some(clear) = self.image_clear.take() {
+            for (px, c) in rgba.chunks_exact_mut(4).zip(clear) {
+                if c {
+                    px.copy_from_slice(&[0, 0, 0, 0]);
+                }
             }
         }
         let png = crate::svg::encode_png(w, h, &rgba);
@@ -5164,6 +5367,46 @@ mod tests {
         assert_eq!(imp.shapes[1].fill_rule, FillRule::EvenOdd);
     }
 
+    /// `setmiterlimit` sets the outline's mitre limit (10 when none is
+    /// set, as PostScript has it) and `currentmiterlimit` gives it back:
+    /// it was passed over, so sharp corners came in bevelled.
+    #[test]
+    fn the_mitre_limit_comes_in() {
+        let imp = run(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 100\n\
+             4 setlinewidth newpath 10 10 moveto 60 40 lineto 110 10 lineto stroke\n\
+             3 setmiterlimit currentmiterlimit 3 ne { 0 setlinewidth } if\n\
+             newpath 10 50 moveto 60 80 lineto 110 50 lineto stroke\nshowpage\n",
+        );
+        assert_eq!(imp.shapes.len(), 2, "{:?}", imp.warnings);
+        let ratios: Vec<f64> = imp
+            .shapes
+            .iter()
+            .map(|s| s.stroke.as_ref().expect("an outline").miter_ratio())
+            .collect();
+        assert!((ratios[0] - 10.0).abs() < 1e-6, "{ratios:?}");
+        assert!((ratios[1] - 3.0).abs() < 1e-6, "{ratios:?}");
+        assert!(imp.shapes[1].stroke.as_ref().unwrap().width > 0.5);
+    }
+
+    /// The offset of `setdash` starts the line that far along the
+    /// pattern (it was dropped), and `currentdash` gives it back.
+    #[test]
+    fn a_dash_offset_goes_into_the_pattern() {
+        let imp = run(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 100\n\
+             3 setlinewidth [8 4] 5 setdash currentdash 5 ne { 0 setlinewidth } if pop\n\
+             newpath 10 50 moveto 90 50 lineto stroke\nshowpage\n",
+        );
+        let st = imp.shapes[0].stroke.as_ref().expect("an outline");
+        assert!(st.width > 0.5, "{st:?}");
+        let want = [3.0 / 3.0, 4.0 / 3.0, 5.0 / 3.0, 0.0];
+        assert_eq!(st.dash.len(), want.len(), "{:?}", st.dash);
+        for (d, w) in st.dash.iter().zip(want) {
+            assert!((d - w).abs() < 1e-3, "{:?}", st.dash);
+        }
+    }
+
     /// #4602: straight horizontal and vertical lines stroked inside a
     /// clip have no area; they were dropped as outside the clip.
     #[test]
@@ -5182,6 +5425,38 @@ mod tests {
         for s in &imp.shapes {
             assert!(s.stroke.is_some(), "{s:?}");
         }
+    }
+
+    /// #5621: the bands of a fountain drawn inside a round clip lie within
+    /// the clip's box, yet their corners stick out of the round shape:
+    /// they are clipped by it. A band well inside the shape needs no clip,
+    /// nor does anything inside a rectangular clip.
+    #[test]
+    fn bands_inside_a_round_clip_s_box_are_clipped() {
+        let imp = run(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 200\n\
+             gsave newpath 100 100 80 0 360 arc closepath clip\n\
+             0.9 setgray 25 70 150 60 rectfill\n\
+             0.8 setgray 90 90 20 20 rectfill grestore\n\
+             gsave newpath 10 10 180 180 rectclip 0.7 setgray 20 20 50 50 rectfill grestore\n\
+             showpage\n",
+        );
+        assert_eq!(imp.shapes.len(), 3, "{:?}", imp.warnings);
+        assert!(
+            matches!(imp.shapes[0].kind, ShapeKind::ClipFrame { .. }),
+            "{:?}",
+            imp.shapes[0].kind
+        );
+        assert!(
+            !matches!(imp.shapes[1].kind, ShapeKind::ClipFrame { .. }),
+            "{:?}",
+            imp.shapes[1].kind
+        );
+        assert!(
+            !matches!(imp.shapes[2].kind, ShapeKind::ClipFrame { .. }),
+            "{:?}",
+            imp.shapes[2].kind
+        );
     }
 
     #[test]

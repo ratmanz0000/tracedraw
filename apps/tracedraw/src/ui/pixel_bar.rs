@@ -49,19 +49,29 @@ fn percent(ui: &mut egui::Ui, key: &str, v: &mut f32) {
     }
 }
 
-pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
+/// The tool in use's options; true when the saved brushes changed.
+pub(crate) fn tool_options(
+    ui: &mut egui::Ui,
+    pe: &mut crate::pixel_edit_app::PixelEdit,
+    saved: &mut Vec<crate::pixel_brush::BrushPreset>,
+) -> bool {
+    let mut saved_changed = false;
     let t = pe.tool;
     if t == PixelTool::Light {
         super::pixel_lights::options(ui, pe);
-        return;
+        return false;
     }
     if t == PixelTool::Move {
         placement_options(ui, pe);
-        return;
+        return false;
     }
     if t == PixelTool::Text {
         text_options(ui, pe);
-        return;
+        return false;
+    }
+    if matches!(t, PixelTool::Transform | PixelTool::Crop) {
+        crate::ui::pixel_lotc::quad_options(ui, pe);
+        return false;
     }
     if matches!(t, PixelTool::Clone | PixelTool::Heal) {
         // Where the source comes from and how it is turned (#4394).
@@ -119,6 +129,10 @@ pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::Pi
     }
     if t == PixelTool::TransparencyBrush {
         percent(ui, "pixel.opt.transparency", &mut o.transparency);
+    }
+    if t == PixelTool::BackgroundEraser {
+        // How near a colour must be to the one sampled to go (#5813).
+        ui.add(egui::Slider::new(&mut o.tolerance, 0..=255).text(tr("pixel.opt.tolerance")));
     }
     if t == PixelTool::LayerFade {
         percent(ui, "pixel.opt.fade_from", &mut o.fade_from);
@@ -232,6 +246,8 @@ pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::Pi
                 o.roundness = r / 100.0;
             }
         });
+        // Saved and artistic brushes, the pen and the symmetry.
+        saved_changed = crate::ui::pixel_brush_ui::brush_bar(ui, t, o, saved);
     }
     if matches!(
         t,
@@ -295,6 +311,7 @@ pub(crate) fn tool_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::Pi
             .color(Tokens::text_dim())
             .small(),
     );
+    saved_changed
 }
 
 /// The selection tools' settings: how a new selection joins the one
@@ -472,6 +489,7 @@ fn text_options(ui: &mut egui::Ui, pe: &mut crate::pixel_edit_app::PixelEdit) {
     ui.label(tr("pixel.text.tracking"));
     ui.add(egui::DragValue::new(&mut t.tracking).range(-50.0..=500.0).speed(0.5).suffix(" %"))
         .rich_tip(tr("pixel.text.tracking_tip"));
+    crate::ui::pixel_lotc::text_shape_options(ui, &mut t);
     let is_text = pe.active_text().is_some();
     if is_text {
         ui.separator();
@@ -1096,7 +1114,11 @@ pub(crate) fn apply_panel_effect(pe: &mut crate::pixel_edit_app::PixelEdit) {
     if pe.effect_applied {
         return;
     }
-    pe.apply(true, |pi| pixel_edit::apply_effect(pi, &e));
+    pe.panels.next_label = Some(crate::i18n::tr(&format!("fx.{}", e.id)));
+    if pe.apply(true, |pi| pixel_edit::apply_effect(pi, &e)) {
+        crate::pixel_actions::record_effect(&e);
+    }
+    pe.panels.next_label = None;
     pe.effect = Some(crate::fx::new_effect(&e.id));
     pe.effect_applied = true;
     pe.refresh_preview();

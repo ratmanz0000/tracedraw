@@ -21,6 +21,15 @@ fn ci(ui: &mut Ui, close: &mut bool, key: &str, shortcut: &str, enabled: bool) -
     r
 }
 
+/// [`ci`] with the item's description in a hover tip.
+fn ci_described(ui: &mut Ui, close: &mut bool, key: &str, enabled: bool) -> bool {
+    let r = crate::ui::menus::item_described(ui, key, "", enabled);
+    if r {
+        *close = true;
+    }
+    r
+}
+
 /// [`ci`] with a hover tip for the greyed row.
 fn ci_tip(ui: &mut Ui, close: &mut bool, key: &str, enabled: bool, tip: Option<&str>) -> bool {
     let r = crate::ui::menus::item_tip(ui, key, "", enabled, tip);
@@ -133,6 +142,37 @@ pub(crate) fn menu_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
             builder_colors(app, ui, p, close);
         }
         object_menu(app, ui, close);
+    }
+    if matches!(location, "canvas_object" | "canvas_page") {
+        macro_rows(app, ui, close);
+    }
+}
+
+/// The macros Options > Customization > Context Menus adds at the end of
+/// the drawing's right-click menu (#5024, #4820): one row each, named
+/// "Module.Macro", that runs it. Macros no longer loaded are left out.
+fn macro_rows(app: &mut App, ui: &mut Ui, close: &mut bool) {
+    let rows: Vec<(String, (usize, String, String))> = app
+        .settings
+        .context_macros
+        .iter()
+        .filter_map(|key| {
+            crate::macros::macro_of_key(&app.macros.projects, key).map(|m| (key.clone(), m))
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    ui.separator();
+    let running = app.macros.run.is_some();
+    for (_key, (project, module, name)) in rows {
+        if ui
+            .add_enabled(!running, egui::Button::new(format!("{module}.{name}")))
+            .clicked()
+        {
+            app.request_macro(project, &module, &name);
+            *close = true;
+        }
     }
 }
 
@@ -272,6 +312,12 @@ fn guide_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
                 app.status = tr("status.guideline_locked");
             }
         }
+        "guides.center_page" => {
+            sep(ui);
+            if ci(ui, close, "guides.center_page", "P", !locked && !selected.is_empty()) {
+                app.center_selected_guides(crate::ops::Align::CenterPage);
+            }
+        }
         guide_lock_key => {
             sep(ui);
             if locked {
@@ -295,9 +341,44 @@ fn guide_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
     }
 }
 
+/// A misspelled word under the right click of a text being typed, with
+/// Underline misspelled words on (#4539): the dictionaries' suggestions,
+/// each replacing the word, then Add to Dictionary.
+fn spelling_items(app: &mut App, ui: &mut Ui, close: &mut bool) {
+    let p = app.context_menu.map(|(_, p)| p);
+    let Some((a, b, word)) = app.misspelled_word_under(p) else {
+        return;
+    };
+    let suggestions = crate::spell::suggest(&word);
+    if suggestions.is_empty() {
+        ui.add_enabled(
+            false,
+            egui::Button::new(crate::i18n::tr("writing.no_suggestions")).frame(false),
+        );
+    }
+    for s in suggestions.iter().take(6) {
+        if ui
+            .add(egui::Button::new(egui::RichText::new(s).strong()).frame(false))
+            .clicked()
+        {
+            app.replace_typed_word(a, b, s);
+            *close = true;
+        }
+    }
+    if ui
+        .add(egui::Button::new(crate::i18n::tr("dialog.add_to_dictionary")).frame(false))
+        .clicked()
+    {
+        crate::spell::add_user_word(&word);
+        *close = true;
+    }
+    sep(ui);
+}
+
 /// Right-click while a text is being edited: the editing commands act on
 /// its characters (#1377), and the Properties docker.
 pub(crate) fn text_edit_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
+    spelling_items(app, ui, close);
     let picked = app.text_selection_active();
     crate::ui::context_menu_filter::ordered_menu! { ui;
         "menu.edit.undo" => {
@@ -343,6 +424,16 @@ pub(crate) fn text_edit_menu(app: &mut App, ui: &mut Ui, close: &mut bool) {
             // ends with the text selected, as Shift+F3 does while typing.
             if ci(ui, close, "menu.text.change_case", "Shift+F3", true) {
                 open_change_case(app);
+            }
+        }
+        "menu.text.highlight" => {
+            if ci(ui, close, "menu.text.highlight", "", picked) {
+                app.highlight_text();
+            }
+        }
+        "menu.text.remove_highlight" => {
+            if ci(ui, close, "menu.text.remove_highlight", "", picked) {
+                app.remove_highlight();
             }
         }
         "menu.table" => {
@@ -735,7 +826,7 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                     let last = app.last_trace.is_some();
                     crate::ui::context_menu_filter::ordered_menu! { ui;
                         "menu.bitmaps.quick_trace" => {
-                            if ci(ui, close, "menu.bitmaps.quick_trace", "", true) {
+                            if ci_described(ui, close, "menu.bitmaps.quick_trace", true) {
                                 app.quick_trace();
                             }
                         }
@@ -764,7 +855,7 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                                         continue;
                                     };
                                     let preset = *preset;
-                                    if ci(ui, close, key, "", true) {
+                                    if ci_described(ui, close, key, true) {
                                         app.open_trace(preset);
                                     }
                                 }
@@ -784,7 +875,7 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                                         continue;
                                     };
                                     let preset = *preset;
-                                    if ci(ui, close, key, "", true) {
+                                    if ci_described(ui, close, key, true) {
                                         app.open_trace(preset);
                                     }
                                 }
@@ -1039,6 +1130,16 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                 app.ungroup_all();
             }
         }
+        "menu.object.add_to_group" => {
+            if app.can_add_to_group() && ci(ui, close, "menu.object.add_to_group", "", true) {
+                app.add_to_group();
+            }
+        }
+        "menu.object.extract_from_group" => {
+            if app.can_extract_from_group() && ci(ui, close, "menu.object.extract_from_group", "", true) {
+                app.extract_from_group();
+            }
+        }
         "menu.object.hide_object" => {
             sep(ui);
             if ci(ui, close, "menu.object.hide_object", "", true) {
@@ -1086,6 +1187,20 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                 app.extract_clip_contents();
             }
         }
+        "menu.object.clip_frame_extract_selected" => {
+            if app.can_extract_selected_from_clip()
+                && ci(ui, close, "menu.object.clip_frame_extract_selected", "", true)
+            {
+                app.extract_selected_from_clip();
+            }
+        }
+        // The contents of a clip frame copied into every selected
+        // object at once (#5752, D#4221).
+        "menu.object.clip_frame_copy_from" => {
+            if ci(ui, close, "menu.object.clip_frame_copy_from", "", true) {
+                app.start_copy_clip_contents();
+            }
+        }
         "menu.object.clip_frame_finish" => {
             finish_clip_edit_row(app, ui, close);
         }
@@ -1122,6 +1237,13 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
             sep(ui);
             if ci(ui, close, "menu.object.symmetry_create", "Alt+S", true) {
                 app.create_symmetry();
+            }
+        }
+        // The selection's layers folded in the Objects panel, from the
+        // drawing window (#5800).
+        "context.collapse_layer" => {
+            if ci(ui, close, "context.collapse_layer", "", true) {
+                app.collapse_selection_layers();
             }
         }
         "context.create_symbol" => {
@@ -1259,6 +1381,28 @@ fn object_menu_for(app: &mut App, ui: &mut Ui, close: &mut bool, source: Option<
                     }
                 },
             );
+        }
+        // The lines of a text in order, on the right click too (#5510).
+        "menu.text.sort_a_z" => {
+            if is_text && ci(ui, close, "menu.text.sort_a_z", "", true) {
+                app.sort_text_lines(crate::quick_commands::SortLines::AToZ);
+            }
+        }
+        "menu.text.sort_z_a" => {
+            if is_text && ci(ui, close, "menu.text.sort_z_a", "", true) {
+                app.sort_text_lines(crate::quick_commands::SortLines::ZToA);
+            }
+        }
+        // A colour behind the characters, and off again (#5619).
+        "menu.text.highlight" => {
+            if is_text && ci(ui, close, "menu.text.highlight", "", true) {
+                app.highlight_text();
+            }
+        }
+        "menu.text.remove_highlight" => {
+            if is_text && ci(ui, close, "menu.text.remove_highlight", "", true) {
+                app.remove_highlight();
+            }
         }
         "context.wrap_paragraph_text" => {
             sep(ui);

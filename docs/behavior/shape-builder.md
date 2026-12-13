@@ -14,6 +14,13 @@ crossing make five parts, the middle and the four arms
 (`shape_builder::tests::overlapping_squares_cut_each_other_into_three_parts`,
 `a_part_is_the_one_piece_under_the_point`).
 
+A place outside every object that the objects' edges close in on every
+side, alone or with selected open lines, is a part too: the hole in the
+middle of a ring of overlapping circles can be merged with them or made
+an object of its own, which takes the look of the front object round it
+(#5296, `the_hole_in_a_ring_of_objects_is_a_part`,
+`an_object_and_a_line_close_in_a_part`).
+
 The part under the pointer is hatched in the selection colour and edged
 with it. It is worked out again only when the pointer leaves it, or the
 drawing or the selection changes.

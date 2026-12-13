@@ -48,6 +48,10 @@ pub const HIDDEN_MENU_ROWS: &[&str] = &[
     "menu.layout.facing_start",
     // Object
     "menu.object.insert_flare",
+    "menu.object.insert_calendar",
+    "menu.object.insert_impact",
+    "menu.file.import_contact_sheet",
+    "menu.object.photo_collage",
     "menu.object.insert_serials",
     "menu.object.insert_table_shapes",
     "menu.object.insert_object",
@@ -77,6 +81,7 @@ pub const HIDDEN_MENU_ROWS: &[&str] = &[
     "menu.object.combine_live",
     "menu.object.cut_below",
     "menu.object.cut_grid",
+    "menu.object.cut_sectors",
     "menu.object.remove_strays",
     "menu.object.break_apart_keep_holes",
     "menu.object.add_perspective",

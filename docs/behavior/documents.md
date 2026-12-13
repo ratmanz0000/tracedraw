@@ -145,7 +145,14 @@ versions included.
   DLL with the programs; the portable zip registers nothing and has no
   thumbnails. Explorer keeps the pictures it made in its thumbnail cache:
   files seen before the install show their picture once the cache lets
-  go of the icon (Disk Cleanup, Thumbnails).
+  go of the icon (Disk Cleanup, Thumbnails). A thumbnail is answered
+  within 2.5 seconds whatever the file (#5716): the drawing is read and
+  drawn on a thread of its own, the installed fonts being read off the
+  thread Explorer waits on from the moment the provider is made, and
+  when that takes longer the small picture the file itself carries is
+  given (a `.tdraw` file's own, a `.cdr` package's `previews/` picture
+  or the `DISP` picture of an older `.cdr`), or none
+  (`tracedraw_thumbnailer::tests::a_slow_thumbnail_gives_way_to_the_picture_the_file_carries`).
 - Linux: the `.deb` installs the `application/x-tdraw` type and a
   thumbnailer that runs `tracedraw-cli thumbnail`.
 

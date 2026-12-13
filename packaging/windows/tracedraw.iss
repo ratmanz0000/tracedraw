@@ -97,6 +97,18 @@ polish.Use64Setup=To jest 32-bitowy TraceDraw dla 32-bitowego systemu Windows. T
 russian.Use64Setup=Это 32-битный TraceDraw для 32-битной Windows. Ваша Windows 64-битная: установщик x86_64 (tracedraw-...-windows-x86_64-setup.exe) работает быстрее и может использовать всю память. Всё равно установить 32-битную версию?
 spanish.Use64Setup=Este es TraceDraw de 32 bits, para Windows de 32 bits. Su Windows es de 64 bits: el instalador x86_64 (tracedraw-...-windows-x86_64-setup.exe) es más rápido y puede usar toda la memoria. ¿Instalar la versión de 32 bits de todos modos?
 turkish.Use64Setup=Bu, 32 bit Windows için 32 bit TraceDraw'dur. Windows'unuz 64 bit: x86_64 kurulumu (tracedraw-...-windows-x86_64-setup.exe) daha hızlıdır ve tüm belleği kullanabilir. Yine de 32 bit sürüm kurulsun mu?
+english.ExplorerTags=Show drawing tags, authors and rating in Explorer (all users)
+brazilianportuguese.ExplorerTags=Mostrar etiquetas, autores e classificação dos desenhos no Explorer (todos os usuários)
+czech.ExplorerTags=Zobrazit štítky, autory a hodnocení kreseb v Průzkumníku (všichni uživatelé)
+dutch.ExplorerTags=Labels, auteurs en waardering van tekeningen tonen in Verkenner (alle gebruikers)
+french.ExplorerTags=Afficher les mots-clés, auteurs et notes des dessins dans l'Explorateur (tous les utilisateurs)
+german.ExplorerTags=Markierungen, Autoren und Bewertung von Zeichnungen im Explorer anzeigen (alle Benutzer)
+italian.ExplorerTags=Mostra tag, autori e valutazione dei disegni in Esplora file (tutti gli utenti)
+japanese.ExplorerTags=エクスプローラーに図面のタグ、作成者、評価を表示する (すべてのユーザー)
+polish.ExplorerTags=Pokazuj tagi, autorów i ocenę rysunków w Eksploratorze (wszyscy użytkownicy)
+russian.ExplorerTags=Показывать теги, авторов и оценку рисунков в Проводнике (все пользователи)
+spanish.ExplorerTags=Mostrar etiquetas, autores y clasificación de los dibujos en el Explorador (todos los usuarios)
+turkish.ExplorerTags=Çizimlerin etiketlerini, yazarlarını ve derecelendirmesini Gezgin'de göster (tüm kullanıcılar)
 english.AddToPath=Add tracedraw-cli to PATH
 english.CommandLine=Command line:
 brazilianportuguese.AddToPath=Adicionar tracedraw-cli ao PATH
@@ -161,6 +173,10 @@ turkish.AppLanguageSystem=Sistem dili
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:CommandLine}"
+; Explorer shows the drawing's tags, authors and rating (#5344): off
+; unless ticked; Explorer reads property handlers from the machine's keys
+; alone, so only an install for all users offers it.
+Name: "explorertags"; Description: "{cm:ExplorerTags}"; Flags: unchecked; Check: IsAdminInstallMode
 
 [Files]
 Source: "{#SrcDir}\tracedraw.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -216,6 +232,16 @@ Root: HKA; Subkey: "Software\Classes\TraceDraw.Document\ShellEx\{{8895b1c6-b41f-
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tdraw\ShellEx\{{8895b1c6-b41f-4c1c-a562-0d564250836f}"; ValueType: string; ValueName: ""; ValueData: "{{3C9B0727-3F4F-4DFB-9993-68CAF8283667}"; Flags: uninsdeletekey
 ; .cdr files in the fallback key alone, as for their thumbnails.
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.cdr\ShellEx\{{8895b1c6-b41f-4c1c-a562-0d564250836f}"; ValueType: string; ValueName: ""; ValueData: "{{3C9B0727-3F4F-4DFB-9993-68CAF8283667}"; Flags: uninsdeletekey
+; Explorer's Tags, Authors, Subject, Comments, Copyright and Rating of a
+; .tdraw drawing, from File > Document Properties (#5344): the property
+; handler in tracedraw_thumbnailer.dll, when the setup task is ticked.
+Root: HKA; Subkey: "Software\Classes\CLSID\{{5AD640E7-E716-4FF3-9671-85DC6BF28EA6}"; ValueType: string; ValueName: ""; ValueData: "TraceDraw properties"; Flags: uninsdeletekey; Tasks: explorertags
+Root: HKA; Subkey: "Software\Classes\CLSID\{{5AD640E7-E716-4FF3-9671-85DC6BF28EA6}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\tracedraw_thumbnailer.dll"; Tasks: explorertags
+Root: HKA; Subkey: "Software\Classes\CLSID\{{5AD640E7-E716-4FF3-9671-85DC6BF28EA6}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Tasks: explorertags
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\.tdraw"; ValueType: string; ValueName: ""; ValueData: "{{5AD640E7-E716-4FF3-9671-85DC6BF28EA6}"; Flags: uninsdeletekey; Tasks: explorertags
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tdraw"; ValueType: string; ValueName: "PreviewDetails"; ValueData: "prop:System.Keywords;System.Author;System.Subject;System.Rating;System.Comment;System.Copyright;System.DateModified;System.Size"; Flags: uninsdeletevalue; Tasks: explorertags
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tdraw"; ValueType: string; ValueName: "FullDetails"; ValueData: "prop:System.PropGroup.Description;System.Subject;System.Rating;System.Keywords;System.Comment;System.PropGroup.Origin;System.Author;System.Copyright;System.PropGroup.FileSystem;System.ItemNameDisplay;System.ItemType;System.ItemFolderPathDisplay;System.Size;System.DateCreated;System.DateModified"; Flags: uninsdeletevalue; Tasks: explorertags
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tdraw"; ValueType: string; ValueName: "InfoTip"; ValueData: "prop:System.ItemType;System.Keywords;System.Author;System.Rating;System.Size;System.DateModified"; Flags: uninsdeletevalue; Tasks: explorertags
 ; "Open with TraceDraw" for .cdr, without stealing the default
 Root: HKA; Subkey: "Software\Classes\.cdr\OpenWithProgids"; ValueType: string; ValueName: "TraceDraw.Document"; ValueData: ""; Flags: uninsdeletevalue
 ; "Open with TraceDraw" for pictures, without stealing their default: a
@@ -284,6 +310,7 @@ begin
       $54: Result := 'lo';
       $2A: Result := 'vi';
       $22: Result := 'uk';
+      $12: Result := 'ko';
     else
       Result := '';
     end;
@@ -338,6 +365,7 @@ begin
   AddAppLanguage('vi', 'Tiếng Việt');
   AddAppLanguage('eo', 'Esperanto');
   AddAppLanguage('uk', 'Українська');
+  AddAppLanguage('ko', '한국어');
   SystemCode := AppLanguageForLangId(GetUILanguage);
   if SystemCode = '' then
     SystemCode := 'en';

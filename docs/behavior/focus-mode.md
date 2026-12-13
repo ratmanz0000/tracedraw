@@ -17,6 +17,10 @@ ungrouping it, with the rest of the drawing faded behind it.
   focus mode. The ✕ on the breadcrumb leaves at once, and so does a
   double click on an empty place outside the focused object (#4322,
   `pick_drag_tests::combine_live_inside_a_group_leaves_picking_working`).
+- On the desktop the ordinary canvas is kept separately while a group is
+  in focus. Returning to the same view without edits reuses its resident
+  pixels. After an edit the last focused picture fills gaps until the new
+  ordinary picture covers the view. It never counts as exact coverage.
 
 ## Breadcrumb
 

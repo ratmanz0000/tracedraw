@@ -75,6 +75,9 @@ pub struct ConvertOptions {
     pub overprint_black: bool,
     pub anti_alias: bool,
     pub transparent: bool,
+    /// How much each side is drawn and averaged back down (#5925):
+    /// 0 once, 2 twice, 4 four times, while `anti_alias` is on.
+    pub supersample: u8,
 }
 
 impl Default for ConvertOptions {
@@ -86,6 +89,7 @@ impl Default for ConvertOptions {
             overprint_black: false,
             anti_alias: true,
             transparent: true,
+            supersample: 0,
         }
     }
 }
@@ -101,6 +105,16 @@ impl ConvertOptions {
     /// alpha it was stored as grayscale (#3204).
     pub fn keeps_transparency(&self) -> bool {
         self.transparent && self.mode != ConvertMode::BlackWhite
+    }
+
+    /// How much Convert to Bitmap is supersampled: the factor while
+    /// anti-aliasing is on, otherwise once.
+    pub fn supersample_mode(&self) -> tracedraw_render::Supersample {
+        if self.anti_alias {
+            tracedraw_render::Supersample::from_factor(self.supersample)
+        } else {
+            tracedraw_render::Supersample::Off
+        }
     }
 }
 

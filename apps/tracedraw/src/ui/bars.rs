@@ -400,8 +400,10 @@ pub fn toolbox_window_id() -> egui::Id {
 pub const EDGE_ZONE: f32 = 56.0;
 
 /// The most rows the docked property bar wraps to (#4566); a bar longer
-/// than that slides on one row.
-pub const PROPERTY_MAX_ROWS: u8 = 3;
+/// than that slides on one row. Four: a text fitted to a path, with its
+/// path fields before the text fields, took four rows in a window 1100
+/// pixels wide and slid instead of wrapping (#5402).
+pub const PROPERTY_MAX_ROWS: u8 = 4;
 
 thread_local! {
     /// The rows the docked property bar took when it was last drawn: its
@@ -496,6 +498,12 @@ pub struct BarLayout {
     /// the grip no longer turns red when the bar wraps (#4657, #4660).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub property_rows_kept: bool,
+    /// The wrapping property bar always takes two rows, whatever tool is
+    /// picked, so the drawing below it never moves when the tool changes
+    /// (#4719, #4888): items needing more slide on one row in that band.
+    /// Off at first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub property_two_rows: bool,
     /// The property bar's buttons show their pictures without their
     /// names (the name in the tip), and its hint sentences go to the
     /// status bar (#4567). Off at first.
@@ -567,6 +575,7 @@ impl Default for BarLayout {
             locked: false,
             property_scroll: true,
             property_rows_kept: false,
+            property_two_rows: false,
             property_icons: false,
             property_float_width: None,
             version: LAYOUT_VERSION,
@@ -1098,7 +1107,8 @@ pub fn background(app: &mut App, ui: &mut Ui, bar: Bar) -> egui::Response {
 
 /// A right click anywhere in `rect`, the part of the window the bar
 /// takes, on its buttons and boxes too, opens the bar's menu, as the
-/// toolbox does (#835). Call after drawing the bar's controls, every
+/// toolbox does (#835); a text box keeps the menu of its text (#5611).
+/// Call after drawing the bar's controls, every
 /// frame: the menu keeps a popup of its own, shown here for as long as it
 /// is open. `opened` says a menu of the bar opened from this click
 /// already (its background got it): showing a second menu then, or one
@@ -1114,7 +1124,11 @@ fn menu_anywhere(app: &mut App, ui: &mut Ui, bar: Bar, rect: Rect, opened: bool)
         && ui.input(|i| {
             i.pointer.secondary_clicked()
                 && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
-        });
+        })
+        // A text box of the bar opens the menu of its text (#5611).
+        && !ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| crate::ui::text_field_menu::field_at(ui.ctx(), p).is_some());
     if !hit && !egui::Popup::is_id_open(ui.ctx(), id) {
         return;
     }
@@ -1795,11 +1809,12 @@ fn toolbar_body(app: &mut App, ui: &mut Ui, bar: Bar) -> f32 {
         }
         Bar::Property => {
             let row_h = Bar::Property.inner_height_at(crate::theme::bar_size());
-            let (len, rows) =
-                overflow::wrapped_row(ui, "property", PROPERTY_MAX_ROWS, row_h, |ui| {
-                    property_bar_body(app, ui)
-                });
-            set_property_rows(app, &ui.ctx().clone(), rows);
+            let two = app.settings.bars.property_two_rows;
+            let max = if two { 2 } else { PROPERTY_MAX_ROWS };
+            let (len, rows) = overflow::wrapped_row(ui, "property", max, row_h, |ui| {
+                property_bar_body(app, ui)
+            });
+            set_property_rows(app, &ui.ctx().clone(), property_band_rows(two, rows));
             len
         }
         Bar::Text => overflow::row(ui, "text", |ui| toolbar::text_toolbar(app, ui)),
@@ -1811,14 +1826,34 @@ fn toolbar_body(app: &mut App, ui: &mut Ui, bar: Bar) -> f32 {
     }
 }
 
+/// The rows the docked, wrapping property bar's band takes when its
+/// items took `rows`: always two when Options keeps it at two rows
+/// (#4719), so its height does not change with the tool.
+pub fn property_band_rows(two: bool, rows: u8) -> u8 {
+    if two {
+        2
+    } else {
+        rows
+    }
+}
+
 /// The property bar's items, with the buttons' names or pictures only
 /// as chosen (#4567), its hint gathered for the status bar.
 pub fn property_bar_body(app: &mut App, ui: &mut Ui) {
     let icons = app.settings.bars.property_icons;
     crate::ui::propbar::begin_bar_hint();
+    crate::ui::propbar::arm_bar_command();
     crate::ui::btn_icons::with_icons_only(icons, || {
         crate::ui::toolbar::property_bar(app, ui)
     });
+    // A shortcut of the user's for a bar button the bar does not show
+    // now, or that cannot run (#5040).
+    if let Some(id) = crate::ui::propbar::disarm_bar_command() {
+        app.status = crate::i18n::trf(
+            "status.command_unavailable",
+            &[("name", &crate::ui::propbar::bar_command_name(&id))],
+        );
+    }
     crate::ui::propbar::end_bar_hint();
 }
 
@@ -2184,6 +2219,12 @@ pub fn floating_bars(app: &mut App, ctx: &egui::Context) {
 /// down smaller. The wheel is taken, so the bar does not slide with it
 /// and the drawing does not zoom.
 pub fn size_buttons_by_wheel(app: &mut App, ui: &Ui, rect: Rect, bar: Bar) {
+    // A number field (or a list) on the bar under the pointer stepped
+    // with this turn already: the turn is its alone, and the bars'
+    // buttons keep their size (#5253).
+    if crate::ui::field::wheel_taken(ui.ctx()) {
+        return;
+    }
     if let Some(steps) = ctrl_wheel_steps(ui, rect, egui::Id::new(("bar_size_wheel", bar.salt()))) {
         app.settings.button_size = app.settings.button_size.stepped(steps);
     }
@@ -2672,6 +2713,26 @@ mod tests {
         );
     }
 
+    /// #4719 #4888: with the wrapping bar kept at two rows, its band is
+    /// as high with nothing picked as with a text picked, so the drawing
+    /// does not move when the tool or the selection changes. Off at first.
+    #[test]
+    fn the_property_bar_kept_at_two_rows_keeps_its_height() {
+        assert!(!BarLayout::default().property_two_rows);
+        assert_eq!(property_band_rows(false, 1), 1);
+        assert_eq!(property_band_rows(true, 1), 2);
+        let mut app = app_with_text();
+        app.settings.bars.property_scroll = false;
+        app.settings.bars.property_two_rows = true;
+        app.select(Vec::new());
+        let (empty, rows) = property_band(&mut app, 1600.0);
+        assert_eq!(rows, 2);
+        app.select_all();
+        let (text, rows) = property_band(&mut app, 1400.0);
+        assert_eq!(rows, 2);
+        assert!((empty.height() - text.height()).abs() < 0.5, "{empty:?} {text:?}");
+    }
+
     /// A new window's property bar keeps one row (0.55.1), also with
     /// settings saved by an earlier version that wrapped it.
     #[test]
@@ -2719,6 +2780,62 @@ mod tests {
         }
         assert!(property_rows() >= 2);
         assert!(right <= width + 0.5, "an item reaches {right}");
+    }
+
+    /// #5402: a text fitted to a path, picked with the wrapping bar
+    /// on, wraps the property bar and keeps every item in the window.
+    #[test]
+    fn a_fitted_text_wraps_the_property_bar_in_the_window() {
+        tracedraw_text::install();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.settings.autocorrect.enabled = false;
+        app.settings.bars.property_scroll = false;
+        let e = app
+            .new_shape(tracedraw_core::document::ShapeKind::Ellipse {
+                rect: tracedraw_core::geometry::Rect::new(40.0, 100.0, 140.0, 160.0),
+                arc: None,
+            })
+            .expect("ellipse");
+        app.start_text(tracedraw_core::geometry::Point::new(10.0, 20.0), None);
+        app.text_insert("Curve");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.fit_text_to_path();
+        app.selection = vec![t];
+        assert!(app.fitted_text().is_some());
+        for width in [1100.0f32, 1366.0, 1600.0] {
+            let ctx = crate::theme::ui_context();
+            let mut right = 0.0f32;
+            for _ in 0..5 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| crate::ui::root(&mut app, ui));
+                out.textures_delta.clear();
+                let band = app
+                    .bar_rows
+                    .iter()
+                    .flat_map(|r| r.slots.iter())
+                    .find(|(bar, _)| *bar == Bar::Property)
+                    .map(|(_, rect)| *rect)
+                    .expect("the property bar");
+                right = out
+                    .shapes
+                    .iter()
+                    .filter(|c| c.clip_rect.intersects(band))
+                    .map(|c| c.shape.visual_bounding_rect())
+                    .filter(|r| {
+                        r.is_positive() && r.center().y > band.top() && r.center().y < band.bottom()
+                    })
+                    .map(|r| r.right())
+                    .fold(0.0, f32::max);
+            }
+            assert!(property_rows() >= 2, "{width}: wrapped");
+            assert!(right <= width + 0.5, "{width}: an item reaches {right}");
+        }
     }
 
     /// A property bar wrapped on to more rows has a red grip, which turns
@@ -2969,6 +3086,58 @@ mod tests {
         let names: std::collections::HashSet<String> =
             bars.iter().map(|(k, _)| crate::i18n::tr(k)).collect();
         assert_eq!(names.len(), 5);
+    }
+
+    /// Ctrl+wheel over a number field on a bar steps the field alone: the
+    /// bars' buttons keep their size, while Ctrl+wheel over the bar away
+    /// from the field still steps it (#5253).
+    #[test]
+    fn ctrl_wheel_over_a_bar_field_leaves_the_button_size() {
+        let _sizes = crate::theme::button_sizes_lock();
+        use crate::settings::ButtonSize;
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let mut value = 5.0f64;
+        let bar_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(400.0, 30.0));
+        let mut field_rect = Rect::NOTHING;
+        let mut run = |app: &mut App, value: &mut f64, events: Vec<egui::Event>, mods| {
+            let mut all = vec![egui::Event::ModifiersChanged(mods)];
+            all.extend(events);
+            let input = egui::RawInput {
+                screen_rect: Some(screen()),
+                events: all,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::ui::field::hold_taken_wheel(ui.ctx());
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bar_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                field_rect = child
+                    .add(crate::ui::field::NumField::new(value).width(60.0))
+                    .rect;
+                size_buttons_by_wheel(app, &child, bar_rect, Bar::Property);
+            });
+            out.textures_delta.clear();
+            field_rect
+        };
+        let at = run(&mut app, &mut value, Vec::new(), egui::Modifiers::NONE).center();
+        run(&mut app, &mut value, vec![egui::Event::PointerMoved(at)], egui::Modifiers::NONE);
+        assert_eq!(app.settings.button_size, ButtonSize::Small);
+        run(&mut app, &mut value, wheel(at, 1.0, egui::Modifiers::CTRL), egui::Modifiers::CTRL);
+        assert!(value > 5.0, "the field stepped: {value}");
+        assert_eq!(app.settings.button_size, ButtonSize::Small, "the bars kept their size");
+        for _ in 0..3 {
+            run(&mut app, &mut value, Vec::new(), egui::Modifiers::NONE);
+        }
+        // Over the bar beside the field, Ctrl+wheel still sizes the buttons.
+        let away = pos2(bar_rect.right() - 20.0, bar_rect.center().y);
+        run(&mut app, &mut value, vec![egui::Event::PointerMoved(away)], egui::Modifiers::NONE);
+        run(&mut app, &mut value, wheel(away, 1.0, egui::Modifiers::CTRL), egui::Modifiers::CTRL);
+        assert_eq!(app.settings.button_size, ButtonSize::Medium);
+        app.settings.button_size = ButtonSize::Small;
     }
 
     /// One frame of the whole window with `events`, the keys held first.

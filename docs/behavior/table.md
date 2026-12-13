@@ -28,6 +28,12 @@
 - A drag that starts over a table (or on its lines and edge pointers)
   never draws a second table on top.
 
+The Table tool and property bar reach tables inside groups, including
+calendar months selected with Ctrl+click. With **Table settings change
+every selected table** enabled in Options > Edit, shared appearance
+changes and table styles apply to the selected tables in one undo step.
+Cell data and table dimensions are kept when applying a shared appearance.
+
 ## Selecting cells
 
 The Table tool works on the table being edited, else the selected one.
@@ -35,6 +41,10 @@ The reach of its lines and edge pointers is 4 screen points.
 
 - Click in a cell: it becomes the active cell (the caret goes to the
   character under the pointer) and the only selected cell.
+- Drag inside a cell (Table tool, or Text tool): the caret goes where
+  the drag starts and the drag selects the cell's characters up to the
+  pointer; once the pointer leaves the cell it selects cells as below
+  (#5484).
 - Drag across cells: the block from the cell where the drag began to
   the cell under the pointer; past the table's edge the edge cells are
   taken. A block always grows to take in whole merged cells.
@@ -105,6 +115,12 @@ Split into Rows or Columns, acting the same way (#2976,
 `table::tests::the_context_menu_has_the_table_commands`); Cut, Copy,
 Paste and Delete stay where the menu has them.
 
+With cells selected, the Table tool's property bar (and the bar of a
+table picked with the Pick tool) has Merge Cells, Unmerge Cells, Split
+into Rows and Split into Columns as pictures after the cell size, their
+names in the tips, doing what the menu items do (#3393,
+`ui::table_bar::tests::the_bar_merges_and_splits_selected_cells`).
+
 - Insert: Row Above, Row Below, Column Left, Column Right insert as many
   rows (columns) as the selected cells cover, above the first or below
   the last of them (left of the first, right of the last); without a
@@ -164,6 +180,10 @@ With cells selected (the active cell counts), the property bar shows:
   table is the selection. A right click on a palette colour gives every
   border of those cells that colour, keeping the width and style the
   bar shows (No Color takes them away; "Cell Borders" undo step) (#2707).
+  With characters selected in the cell being edited (a drag in it, or
+  Shift+arrows), a palette colour goes to those characters instead: a
+  click their fill ("Character Fill"), a right click their outline
+  ("Character Outline"), each its own undo step (#5484).
 - Border: which borders of the selected cells to set (All, Outside,
   Inside, Top, Bottom, Left, Right, Inner horizontal, Inner vertical),
   then the width (0 = no border), colour and style. Outside, Top,
@@ -289,7 +309,14 @@ With the Table tool, or the Text tool, a click in a cell makes it active
 and puts the caret at the character under the pointer; the Text tool
 makes no new text over the table, and a click off the table lets the
 cell go (#2438,
-`pick_drag_tests::the_text_tool_types_into_the_table_cell_clicked`). Typing, Backspace, Delete, Home, End,
+`pick_drag_tests::the_text_tool_types_into_the_table_cell_clicked`). A
+cell picked with the Shape tool (which a double click on a table with the
+Pick tool chooses) shows the caret and takes what is typed as well (#5697,
+`small_requests_tests::a_cell_picked_with_the_shape_tool_takes_what_is_typed`). Dragging within the active cell selects text for formatting, including palette colours. The
+bar's text fields (font, size, bold, italic, underline, alignment) show
+those of the cell's text at the caret, read again when the caret, the
+cell or the drawing changes; an empty cell leaves them (#5744,
+`table_tool::tests::the_text_fields_show_the_text_at_the_caret_of_a_cell`). Typing, Backspace, Delete, Home, End,
 Ctrl+Home/End, Ctrl+A and Ctrl+B/I/U work as in text editing (formatting
 applies to the selected characters, or to the whole cell without a
 selection); Enter adds a line, Tab and Shift+Tab move to the next and
@@ -314,11 +341,15 @@ itself. While cells are typed in, Ctrl+C with no characters chosen copies
 the chosen cells the same way (the active cell alone when only it is
 chosen).
 
-Pasting cells copied in a spreadsheet app (text of two rows or more, each
-with two cells or more separated by tabs) onto the page makes a new
-table of them at the page's centre, selected: the first row bold,
-numbers to the right, columns as wide as their texts, as an imported
-sheet (one undo step). Other text still pastes as a text.
+Pasting cells copied in a spreadsheet app onto the page makes a new
+table at the page's centre, selected, in one undo step. On Windows,
+when the clipboard's HTML table describes the selected rectangle, the
+paste keeps its full grid, including empty rows and columns at the
+edges. Each value stays in the same row and column within the range.
+Without a usable HTML table, paste falls back to plain text. Two or more
+rows of two or more tab-separated cells make a table, as before. The
+first row is bold, numbers align to the right, and columns fit their
+text, as in an imported sheet. Other text still pastes as text.
 
 While a cell is typed in, pasted text that holds a tab, or several lines
 ending with a line break (one column of a spreadsheet), goes over the

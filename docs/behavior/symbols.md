@@ -64,19 +64,24 @@ selected group, or, when the selection is a symbol instance, that
 symbol's definition, or, for loose selected objects, those objects
 themselves (text apart). It compares the ordered graphics' normalized
 shape data, including geometry, stroke and appearance. Matching ignores
-object IDs and normalizes the common position. Some equivalent shapes with
-different internal representations can remain separate. Bitmap candidates
-are skipped, as are groups that would lose their own appearance or
-change the stacking order of labels. Labels above the graphics stay
-editable text beside the instance.
+object IDs and normalizes the common position. For comparison only, it
+rounds translations and normalized primitive box dimensions to 0.00001 mm.
+Some equivalent shapes with different internal representations can remain
+separate. Bitmaps can match when their embedded image data, geometry and
+appearance match. Images with different data stay separate, even if they
+look alike. Groups that would lose their own appearance or change the
+stacking order of labels still do not match. Labels above the graphics
+stay editable text beside the instance.
 
 The search walks every layer of every page and the master layers, into
 groups and clip frames at any depth. The outermost matching group wins;
-its own members are not matched again. An existing symbol whose
-definition has the same fingerprint is reused, with its index and name;
-otherwise a new definition is appended, named `Symbol {n}` (or the name
-a script gives). The definition is the group's graphics moved so the
-corner of their common box sits at the origin.
+its own members are not matched again. An existing symbol whose normalized
+definition matches is reused, even if its enclosing group has a name or
+it is an ungrouped object anchored at the origin without stretch zones.
+It keeps its index and name. Otherwise a new definition is appended,
+named `Symbol {n}` (or the name a script gives). The definition is the
+group's graphics moved so the corner of their common box sits at the
+origin.
 
 Each matched group is replaced in place by `Command::ReplaceShapes`:
 the instance takes the group's slot, so its parent and its z-order stay,
@@ -87,7 +92,7 @@ whole plan runs as one batch, one undo step
 `symbols::tests::symbolize_matches_at_every_depth_and_keeps_labels`,
 `symbols::tests::symbolize_reuses_a_symbol_that_draws_the_same`).
 
-The status bar tells when no group is selected
+The status bar and panel tell when no group is selected
 (`status.symbolize_needs_group`) or no group copies the selection
 (`status.symbolize_none`); the count and the symbol's name
 (`status.symbolized`) are shown under the list.
@@ -109,6 +114,9 @@ The merge is `Command::MergeSymbols { from, to }`:
 - every instance of the source becomes an instance of the target, on
   every page and master layer, inside groups and clip frames, and
   inside other symbols' definitions too;
+- the replacement uses the source's bounds origin as its anchor, even
+  when the target definition is stored away from its origin. An instance
+  keeps its scale and rotation, and existing target instances do not move;
 - the source definition is removed, and every index after it shifts
   down a place, everywhere;
 - one undo step brings the definitions, the indices and the instances

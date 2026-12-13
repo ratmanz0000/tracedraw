@@ -58,6 +58,59 @@ impl Default for GridCut {
     }
 }
 
+/// The settings of Object > Shaping > Divide into Sectors (#4674): the
+/// window is open while `open`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SectorCut {
+    pub open: bool,
+    /// How many equal sectors each ellipse becomes.
+    pub count: u32,
+    /// Where the first sector starts, degrees counter-clockwise from the
+    /// right.
+    pub start_deg: f64,
+}
+
+impl Default for SectorCut {
+    fn default() -> Self {
+        Self {
+            open: false,
+            count: 6,
+            start_deg: 90.0,
+        }
+    }
+}
+
+/// The most sectors Divide into Sectors makes.
+pub const SECTOR_CUT_MAX: u32 = 360;
+
+/// The `count` equal pie sectors of the whole ellipse `src`, from
+/// `start_deg` round, each with `src`'s paint, transform and effects;
+/// new ids from `next_id`. Empty for anything but a whole ellipse.
+pub fn sectors_of(src: &Shape, count: u32, start_deg: f64, mut next_id: impl FnMut() -> ShapeId) -> Vec<Shape> {
+    let ShapeKind::Ellipse { rect, arc: None } = &src.kind else {
+        return Vec::new();
+    };
+    let n = count.clamp(2, SECTOR_CUT_MAX);
+    let step = 360.0 / n as f64;
+    (0..n)
+        .map(|i| {
+            let mut s = src.clone();
+            s.id = next_id();
+            s.name = None;
+            s.kind = ShapeKind::Ellipse {
+                rect: *rect,
+                arc: Some(tracedraw_core::document::EllipseArc {
+                    start_deg: start_deg + i as f64 * step,
+                    end_deg: start_deg + (i + 1) as f64 * step,
+                    pie: true,
+                    inner: 0.0,
+                }),
+            };
+            s
+        })
+        .collect()
+}
+
 /// The smallest row height or column width Cut into Grid makes, mm.
 const GRID_CUT_MIN_CELL: f64 = 1e-3;
 
@@ -426,6 +479,50 @@ impl App {
         self.select(made_ids);
     }
 
+    /// The selected objects Divide into Sectors works on: unlocked whole
+    /// ellipses placed straight on a layer.
+    fn sector_cut_targets(&self) -> Vec<(Shape, LayerId, usize)> {
+        self.grid_cut_targets()
+            .into_iter()
+            .filter(|(s, _, _)| matches!(s.kind, ShapeKind::Ellipse { arc: None, .. }))
+            .collect()
+    }
+
+    /// Whether Divide into Sectors can run.
+    pub fn sector_cut_ready(&self) -> bool {
+        !self.sector_cut_targets().is_empty()
+    }
+
+    /// Divide into Sectors (#4674): each selected whole ellipse becomes
+    /// a group of `count` equal pie sectors, in its place, paint and
+    /// transform, the first starting at `start_deg`. One undo step.
+    pub fn cut_into_sectors(&mut self) {
+        let spec = self.sector_cut;
+        let mut targets = self.sector_cut_targets();
+        targets.sort_by_key(|t| std::cmp::Reverse(t.2));
+        let mut cmds = Vec::new();
+        let mut made_ids = Vec::new();
+        for (s, layer, index) in targets {
+            let engine = &mut self.engine;
+            let parts = sectors_of(&s, spec.count, spec.start_deg, || engine.new_shape_id());
+            if parts.is_empty() {
+                continue;
+            }
+            let group = Shape::new(self.engine.new_shape_id(), ShapeKind::Group { children: parts });
+            made_ids.push(group.id);
+            replace_with(&mut cmds, layer, index, s.id, vec![group]);
+        }
+        if cmds.is_empty() {
+            self.status = crate::i18n::tr("status.no_pieces");
+            return;
+        }
+        if let Err(e) = self.engine.run_batch("Divide into Sectors", &cmds) {
+            self.status = e.to_string();
+            return;
+        }
+        self.select(made_ids);
+    }
+
     /// The strays on the current page's unlocked, shown layers: curves of
     /// one node or none, curves with no fill, outline or effect, and
     /// artistic texts with nothing but spaces in them; inside groups too.
@@ -733,6 +830,61 @@ pub fn grid_cut_window(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Divide into Sectors' window (#4674): how many sectors and where the
+/// first starts, OK and Cancel.
+pub fn sector_cut_window(app: &mut App, ctx: &egui::Context) {
+    if !app.sector_cut.open {
+        return;
+    }
+    use crate::i18n::tr;
+    use crate::ui::tips::{pair, RichTip};
+    if !app.sector_cut_ready() {
+        app.sector_cut.open = false;
+        return;
+    }
+    let mut close = false;
+    let mut done = false;
+    let mut g = app.sector_cut;
+    let before = crate::ui::chrome::take_close_request(ctx);
+    crate::ui::chrome::window(tr("sector_cut.title"))
+        .id_salt("sector_cut")
+        .beside_drawing()
+        .show(ctx, |ui| {
+            egui::Grid::new("sector_cut_grid").num_columns(2).show(ui, |ui| {
+                ui.label(tr("sector_cut.count"))
+                    .rich_tip(pair("sector_cut.count", "sector_cut.count_tip"));
+                ui.add(egui::DragValue::new(&mut g.count).range(2..=SECTOR_CUT_MAX));
+                ui.end_row();
+                ui.label(tr("sector_cut.start"))
+                    .rich_tip(pair("sector_cut.start", "sector_cut.start_tip"));
+                ui.add(
+                    egui::DragValue::new(&mut g.start_deg)
+                        .range(-360.0..=360.0)
+                        .speed(1.0)
+                        .suffix("°"),
+                );
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                done = crate::ui::dialogs::ok_cancel(ui, &mut close);
+            });
+        });
+    if before || crate::ui::chrome::take_close_request(ctx) {
+        close = true;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    app.sector_cut = g;
+    if done {
+        app.sector_cut.open = false;
+        app.cut_into_sectors();
+    } else if close {
+        app.sector_cut.open = false;
+    }
+}
+
 /// The most pieces the preview draws box by box; a finer grid shows the
 /// rows' and columns' edges as lines right across the object.
 const PREVIEW_BOXES: usize = 2500;
@@ -815,6 +967,45 @@ mod tests {
             .all_layers()
             .flat_map(|l| l.shapes.clone())
             .collect()
+    }
+
+    /// #4674: Divide into Sectors makes a circle a group of equal pie
+    /// sectors that cover it, in its paint; a rectangle is not offered.
+    /// One undo step.
+    #[test]
+    fn a_circle_divides_into_equal_sectors() {
+        let mut app = App::headless();
+        let r = rect(&mut app, Rect::new(100.0, 0.0, 110.0, 10.0));
+        app.select(vec![r]);
+        assert!(!app.sector_cut_ready());
+        let c = app
+            .new_shape(ShapeKind::Ellipse { rect: Rect::new(0.0, 0.0, 20.0, 20.0), arc: None })
+            .expect("shape");
+        app.engine
+            .run(&Command::SetFill { shapes: vec![c], fill: Fill::Solid(Color::rgb8(0, 0, 200)) })
+            .expect("fill");
+        app.select(vec![c]);
+        assert!(app.sector_cut_ready());
+        app.sector_cut.count = 8;
+        let depth = app.engine.history_labels().0.len();
+        app.cut_into_sectors();
+        assert_eq!(app.engine.history_labels().0.len(), depth + 1);
+        let shapes = top_level(&app);
+        let group = shapes.iter().find(|s| matches!(s.kind, ShapeKind::Group { .. })).expect("group");
+        let ShapeKind::Group { children } = &group.kind else { unreachable!() };
+        assert_eq!(children.len(), 8);
+        let whole = std::f64::consts::PI * 100.0;
+        let mut sum = 0.0;
+        for k in children {
+            let a = shaping::filled_area(&k.page_path(), FillRule::NonZero);
+            assert!((a - whole / 8.0).abs() < whole * 0.01, "{a}");
+            assert_eq!(k.fill, Fill::Solid(Color::rgb8(0, 0, 200)));
+            sum += a;
+        }
+        assert!((sum - whole).abs() < whole * 0.01);
+        assert!(shapes.iter().all(|s| s.id != c));
+        app.undo();
+        assert!(top_level(&app).iter().any(|s| s.id == c));
     }
 
     /// A square over the middle of a wide box cuts it into three parts

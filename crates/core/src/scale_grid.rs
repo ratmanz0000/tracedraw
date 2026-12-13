@@ -312,6 +312,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recursive_stretch_does_not_expand_its_own_definition_again() {
+        let mut nested = Shape::new(ShapeId(2), ShapeKind::SymbolInstance { index: 0 });
+        nested.transform = Affine::scale(2.0);
+        let mut definition = Shape::new(ShapeId(3), ShapeKind::Group {
+            children: vec![frame(), nested.clone(), nested],
+        });
+        definition.scale_grid = Some(Box::new(ScaleGrid::default()));
+        let symbols = [Symbol { name: "Recursive".into(), shape: definition }];
+        let mut instance = Shape::new(ShapeId(4), ShapeKind::SymbolInstance { index: 0 });
+        instance.transform = Affine::scale(2.0);
+        let expanded = instance.expand(&symbols).pop().expect("the outer instance expands");
+        let ShapeKind::Group { children } = expanded.kind else {
+            panic!("the definition stays a group");
+        };
+        assert_eq!(children.len(), 3);
+        assert!(children[1..].iter().all(|c| matches!(c.kind, ShapeKind::SymbolInstance { index: 0 })));
+    }
+
+    #[test]
     fn a_curve_across_a_line_is_cut_there() {
         let def = Shape::new(
             ShapeId(1),

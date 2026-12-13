@@ -32,6 +32,11 @@ const FORMAT: u32 = 1;
 /// The data key of a clone naming its master's id.
 const CLONE_MASTER: &str = "clone.master";
 
+/// The data keys of a linked paragraph frame naming the frames after and
+/// before it by id.
+const TEXT_NEXT: &str = "text.next";
+const TEXT_PREV: &str = "text.prev";
+
 /// Dimension anchors name shapes by their drawing IDs. Keep the targets'
 /// static IDs too, so those references can be translated when the CDR is
 /// read and the drawing assigns fresh shape IDs.
@@ -272,6 +277,17 @@ pub(crate) fn restore(doc: &mut Document, kept: &[KeptData], ids: &HashMap<u32, 
             s.style = k.style;
         }
         for (key, value) in &k.data {
+            // A linked frame names the frames before and after it by
+            // their ids in the drawing saved (#4716): those of the
+            // drawing read replace them, and a link to a frame not read
+            // back goes.
+            if key == TEXT_NEXT || key == TEXT_PREV {
+                s.data.retain(|(have, _)| have != key);
+                if let Some(other) = value.parse::<u64>().ok().and_then(|m| renamed.get(&m)) {
+                    s.data.push((key.clone(), other.raw().to_string()));
+                }
+                continue;
+            }
             if s.data.iter().any(|(have, _)| have == key) {
                 continue;
             }

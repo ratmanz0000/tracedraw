@@ -3,6 +3,7 @@
 //! effect selected, its settings, live (see `path_pattern_app.rs`).
 
 use crate::app::App;
+use crate::ui::btn_icons::IconUi;
 use crate::i18n::tr;
 use crate::ui::docker_form::{indented, row, section};
 use crate::ui::field::NumField;
@@ -34,6 +35,47 @@ fn amount(app: &App, ui: &mut Ui, key: &str, v: &mut f64, relative: bool) -> boo
         r
     };
     r.rich_tip(pair(key, &desc)).changed()
+}
+
+/// A percent or degree field of the brush settings, 0 to `max`.
+fn share(ui: &mut Ui, key: &str, v: &mut f64, max: f64, suffix: &str) {
+    row(ui, &tr(key), |ui| {
+        ui.add(NumField::new(v).range(0.0..=max).suffix(suffix).width(80.0))
+            .rich_tip(crate::ui::tips::keyed(key));
+    });
+}
+
+/// The brush settings (#5233, Options > Edit): the stretched brush's
+/// kept ends, the scattered brush's random amounts and seed, and the
+/// tiled brush's sides fitted from corner to corner.
+pub(crate) fn brush_section(ui: &mut Ui, o: &mut PathPatternOptions) {
+    section(ui, Some(&tr("path_pattern.brush")));
+    share(ui, "path_pattern.end_length", &mut o.end_length, 49.0, " %");
+    share(ui, "path_pattern.size_jitter", &mut o.size_jitter, 100.0, " %");
+    share(ui, "path_pattern.turn_jitter", &mut o.turn_jitter, 180.0, " °");
+    share(ui, "path_pattern.spacing_jitter", &mut o.spacing_jitter, 100.0, " %");
+    share(ui, "path_pattern.offset_jitter", &mut o.offset_jitter, 500.0, " %");
+    share(ui, "path_pattern.hue_jitter", &mut o.hue_jitter, 180.0, " °");
+    row(ui, &tr("path_pattern.seed"), |ui| {
+        let mut seed = o.seed as f64;
+        let r = ui
+            .add(NumField::new(&mut seed).range(0.0..=99_999.0).max_decimals(0).width(80.0))
+            .rich_tip(crate::ui::tips::keyed("path_pattern.seed"));
+        if r.changed() {
+            o.seed = seed.round().clamp(0.0, 99_999.0) as u32;
+        }
+        if ui
+            .ibutton("path_pattern.new_seed")
+            .rich_tip(crate::ui::tips::keyed("path_pattern.new_seed"))
+            .clicked()
+        {
+            o.seed = (o.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 8) % 100_000;
+        }
+    });
+    indented(ui, |ui| {
+        ui.checkbox(&mut o.fit_sides, tr("path_pattern.fit_sides"))
+            .rich_tip(crate::ui::tips::keyed("path_pattern.fit_sides"));
+    });
 }
 
 pub fn path_pattern(app: &mut App, ui: &mut Ui) {
@@ -128,9 +170,13 @@ pub fn path_pattern(app: &mut App, ui: &mut Ui) {
         o.normal_offset = conv(o.normal_offset, ph, o.relative);
     }
     check(ui, &mut o.vertical, "path_pattern.vertical");
+    check(ui, &mut o.keep_shape, "path_pattern.keep_shape");
     check(ui, &mut o.flip, "path_pattern.flip");
     check(ui, &mut o.reverse, "path_pattern.reverse");
     check(ui, &mut o.show_path, "path_pattern.show_path");
+    if app.settings.pattern_brush {
+        brush_section(ui, &mut o);
+    }
     if o != before {
         let e = Effect::PathPattern {
             pattern: pattern.clone(),

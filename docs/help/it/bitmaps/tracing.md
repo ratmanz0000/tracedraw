@@ -117,6 +117,8 @@ di un colore per disegnare le sue curve in un altro colore. Cambiare
 un'impostazione che ricalca di nuovo l'immagine dimentica queste
 modifiche, che appartenevano al risultato precedente.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Ripristina, annulla e ripeti {#steps}
 
 Sotto il pannello delle impostazioni, [[dialog.reset]] rimette le

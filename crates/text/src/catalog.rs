@@ -723,7 +723,6 @@ impl FontSystem {
         families.sort();
         families.dedup();
         *self.families.write().unwrap_or_else(|e| e.into_inner()) = families;
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.faces.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.fonts_changed();
         files

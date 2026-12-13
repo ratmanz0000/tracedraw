@@ -89,8 +89,21 @@ pub fn arrange_boxes(app: &App, g: &crate::ops::GridArrange) -> Vec<Rect> {
 }
 
 /// The boxes of the copies Fill With Copies makes (gaps in mm).
+#[cfg(test)]
 pub fn copies_boxes(app: &App, gap_x: f64, gap_y: f64) -> Vec<Rect> {
-    match app.fill_with_copies_plan(gap_x, gap_y) {
+    copies_layout_boxes(
+        app,
+        &crate::ops::CopiesLayout {
+            gap_x,
+            gap_y,
+            ..Default::default()
+        },
+    )
+}
+
+/// The boxes of the copies Fill With Copies makes with every setting.
+pub fn copies_layout_boxes(app: &App, l: &crate::ops::CopiesLayout) -> Vec<Rect> {
+    match app.fill_with_copies_layout_plan(l) {
         Some((_, b, places)) => places.into_iter().map(|d| b + d).collect(),
         None => Vec::new(),
     }
@@ -158,12 +171,19 @@ pub fn paint(app: &App, painter: &egui::Painter) {
             };
             paint_boxes(app, painter, &arrange_boxes(app, &g));
         }
-        Dialog::FillWithCopies { gap_x, gap_y } => {
-            paint_boxes(
-                app,
-                painter,
-                &copies_boxes(app, u.to_mm(*gap_x), u.to_mm(*gap_y)),
-            );
+        Dialog::FillWithCopies {
+            gap_x,
+            gap_y,
+            stagger,
+            margin,
+        } => {
+            let l = crate::ops::CopiesLayout {
+                gap_x: u.to_mm(*gap_x),
+                gap_y: u.to_mm(*gap_y),
+                stagger: *stagger,
+                margin: u.to_mm(*margin),
+            };
+            paint_boxes(app, painter, &copies_layout_boxes(app, &l));
         }
         Dialog::OutlineOffset {
             distance,

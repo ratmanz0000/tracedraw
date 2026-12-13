@@ -69,8 +69,9 @@ fn line(color: Color, width: f64) -> EdgeBorder {
     EdgeBorder::Stroke(Box::new(Stroke::new(color, width)))
 }
 
-/// Every cell back to the table's border, no fill, plain text, square
-/// corners and shared borders: the base each style starts from.
+/// Every cell back to the table's border, no fill, plain text in its
+/// own colour, square corners and shared borders: the base each style
+/// starts from.
 fn reset(t: &mut Table, border: Option<Stroke>) {
     t.border = border;
     t.cell_fill = Fill::None;
@@ -81,7 +82,12 @@ fn reset(t: &mut Table, border: Option<Stroke>) {
         c.borders = CellBorders::default();
         for s in c.text.iter_mut() {
             s.bold = false;
-            s.fill = None;
+            // The text keeps its own colour, such as a calendar's red
+            // Sundays and holidays (#6111); only the white a style gave a
+            // dark header goes, so it shows on the next style's.
+            if s.fill == Some(Fill::Solid(Color::WHITE)) {
+                s.fill = None;
+            }
         }
     }
 }
@@ -98,14 +104,16 @@ fn header_rows(t: &Table) -> u32 {
         .min(t.rows())
 }
 
-/// The header cells get `fill` and bold text in `ink`.
+/// The header cells get `fill` and bold text, in `ink` when given.
 fn style_header(t: &mut Table, fill: Option<Color>, ink: Option<Color>) {
     let h = header_rows(t);
     for c in t.cells.iter_mut().filter(|c| c.row < h) {
         c.fill = fill.map(Fill::Solid);
         for s in c.text.iter_mut() {
             s.bold = true;
-            s.fill = ink.map(Fill::Solid);
+            if let Some(ink) = ink {
+                s.fill = Some(Fill::Solid(ink));
+            }
         }
     }
 }
@@ -214,6 +222,29 @@ fn totals(t: &mut Table) {
 impl App {
     /// Give the edited or selected table a ready style, one undo step.
     pub fn table_apply_template(&mut self, tpl: &TableTemplate) {
+        // Several tables selected, the option on (#5558): each gets the
+        // style in full (its own header row and bands), in one step.
+        if let Some(ids) = self.many_tables() {
+            let cmds: Vec<tracedraw_core::Command> = ids
+                .into_iter()
+                .filter_map(|id| match &self.doc().find_shape(id)?.kind {
+                    tracedraw_core::ShapeKind::Table(t) => {
+                        let mut t = t.clone();
+                        (tpl.apply)(&mut t);
+                        t.refit();
+                        Some(tracedraw_core::Command::SetShapeKind {
+                            shape: id,
+                            kind: tracedraw_core::ShapeKind::Table(t),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Err(e) = self.engine.run_batch("Table Style", &cmds) {
+                self.status = e.to_string();
+            }
+            return;
+        }
         let Some((id, _, mut t)) = self.table_target() else {
             return;
         };
@@ -275,6 +306,29 @@ mod tests {
         assert_eq!(h.fill, Some(Fill::Solid(Color::WHITE)));
         rounded(&mut t);
         assert!(t.corner_radii().iter().all(|r| *r > 0.0));
+    }
+
+    /// #6111: a style keeps the colour of the text in the cells, such as
+    /// a calendar's red Sundays, in every style; the white of a dark
+    /// header goes with the next style, so the header can be read.
+    #[test]
+    fn styles_keep_the_texts_own_colours() {
+        let red = Fill::Solid(Color::rgb8(220, 0, 0));
+        let mut base = table();
+        let sunday = base.cell_index(2, 0).unwrap();
+        base.cells[sunday].text[0].fill = Some(red.clone());
+        for tpl in TEMPLATES {
+            let mut t = base.clone();
+            (tpl.apply)(&mut t);
+            assert_eq!(t.cells[sunday].text[0].fill, Some(red.clone()), "{}", tpl.key);
+        }
+        let mut t = base.clone();
+        banded(&mut t);
+        let head = t.cell_index(0, 1).unwrap();
+        assert_eq!(t.cells[head].text[0].fill, Some(Fill::Solid(Color::WHITE)));
+        grid(&mut t);
+        assert_eq!(t.cells[head].text[0].fill, None);
+        assert_eq!(t.cells[sunday].text[0].fill, Some(red));
     }
 
     /// Applying a style from the app is one undo step.

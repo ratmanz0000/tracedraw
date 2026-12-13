@@ -28,6 +28,25 @@ Window > Panels > Color, Shift+F11, and Outline Colour (Shift+F12).
   colour's inks (black ink for the height, the strongest of C, M and Y
   for the width) and reaches every edge. In the other models the square
   is the screen's saturation and brightness.
+- Color wheel (gear menu, off at first, #5664): the viewer becomes a
+  ring of hues round a triangle whose corners are the pure hue, white
+  and black. Hue 0 (red) points up and the hues go round clockwise; the
+  triangle turns with the hue. Drag round the ring for the hue (a grey
+  takes full saturation as with the strip) and in the triangle for
+  saturation and brightness; a drag keeps to the part it began in. In
+  CMYK the ring and triangle show how the inks print, as the square
+  does. Kept between sessions with the other docker choices; Reset panel
+  turns it off
+  (`ui::color_docker::tests::the_wheel_triangle_reads_back_what_it_shows`).
+- Color harmonies (gear menu, off at first, #5664): a row under the
+  viewer with a rule list (monochromatic, analogous, complementary,
+  split complementary, triadic, tetradic rectangle and square, double
+  complementary, shades; complementary at first) and five swatches the
+  rule makes from the new colour, the first the colour itself. A click
+  on a swatch makes it the new colour (with Apply while choosing on it
+  goes to the selection as any pick does); "+" adds the five to the
+  document palette. The rule is kept between sessions
+  (`ui::color_docker::tests::the_wheel_and_harmonies_are_kept_and_reset`).
 - Color sliders: one row per component of the model, its letter, the
   slider and its value box: RGB and YIQ 0 to 255, CMYK, saturation,
   brightness, lightness and grey 0 to 100, hues 0 to 360 degrees, Lab L

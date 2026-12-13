@@ -62,6 +62,7 @@ fn one_line_a_paragraph(req: &TextRequest) -> Vec<Line> {
             edges,
             starts: Vec::new(),
             ends: Vec::new(),
+            col_x: 0.0,
         });
         start = end + 1;
     }

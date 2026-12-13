@@ -420,6 +420,8 @@ impl Tool {
             Tool::BrushStrokes => "I",
             Tool::OutlinePen => "F12",
             Tool::OutlineColor => "Shift+F12",
+            // Quick colour capture (#5049).
+            Tool::ColorEyedropper => "Shift+I",
             _ => return None,
         })
     }

@@ -34,6 +34,13 @@ picture (its shadow still comes back with it), a paragraph text casts one
 for the whole text, and the shadow of an object with a blend is not
 written (the blend goes out alone, with a warning in the log).
 
+When saving to `.cdr` through the app or command line, the inner shadow
+is a transparent overlay above the object's ordinary artwork. A vector
+object remains editable in the standard artwork. The overlay preserves
+spread and approximates the blend at translucent edges. In version 14
+and later TraceDraw restores the live shadow from its own data. An
+effect that reads nearby objects cannot be baked on its own.
+
 ## Property bar
 
 The shadow icons switch between Drop Shadow and Inner Shadow. In the

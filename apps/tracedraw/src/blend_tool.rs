@@ -201,12 +201,20 @@ impl App {
             accel_colors,
             path,
             options,
+            end_id,
             ..
         } = e
         else {
             return None;
         };
         let start = self.doc().shape_on_page(id)?.bounds().center();
+        // The end object where it is on the page: the blend's copy of it
+        // lies in the space of a group holding the blend, which is not
+        // the page once the group has moved (#5039).
+        let end = end_id
+            .and_then(|e| self.doc().shape_on_page(e))
+            .map(Box::new)
+            .unwrap_or(end);
         let can_bend = path.is_none();
         Some(BlendControls {
             shape: id,

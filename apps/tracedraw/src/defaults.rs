@@ -98,7 +98,20 @@ impl App {
 
     /// The outline new graphic objects get.
     pub fn default_stroke(&self) -> Option<Stroke> {
-        self.doc().defaults.graphic.stroke.clone()
+        let mut stroke = self.doc().defaults.graphic.stroke.clone();
+        // Options > Tools > Curves: a mitre limit of the user's for new
+        // outlines that still have the usual one (#3907).
+        if self.settings.custom_miter_limit {
+            if let Some(s) = stroke.as_mut() {
+                if s.miter_limit == Stroke::DEFAULT_MITER_LIMIT {
+                    s.miter_limit = self
+                        .settings
+                        .new_miter_limit
+                        .clamp(*Stroke::MITER_LIMIT_RANGE.start(), *Stroke::MITER_LIMIT_RANGE.end());
+                }
+            }
+        }
+        stroke
     }
 
     /// A fill or outline chosen with nothing selected: ask which kinds of
@@ -327,5 +340,26 @@ mod tests {
         };
         assert_eq!((para.columns, para.bullets), (2, true));
         assert_eq!(para.hyphenate, app.text_hyphenation);
+    }
+
+    #[test]
+    fn new_outlines_take_the_miter_limit_of_the_option() {
+        let mut app = App::headless();
+        let usual = app.default_stroke().expect("a default outline");
+        assert_eq!(usual.miter_limit, Stroke::DEFAULT_MITER_LIMIT);
+        // Off by default: nothing changes.
+        assert!(!app.settings.custom_miter_limit);
+        app.settings.new_miter_limit = 5.0;
+        assert_eq!(
+            app.default_stroke().unwrap().miter_limit,
+            Stroke::DEFAULT_MITER_LIMIT
+        );
+        app.settings.custom_miter_limit = true;
+        assert_eq!(app.default_stroke().unwrap().miter_limit, 5.0);
+        // A limit chosen for the default outline itself is kept.
+        let mut defaults = app.doc().defaults.clone();
+        defaults.graphic.stroke.as_mut().unwrap().miter_limit = 30.0;
+        app.run(Command::SetObjectDefaults { defaults });
+        assert_eq!(app.default_stroke().unwrap().miter_limit, 30.0);
     }
 }

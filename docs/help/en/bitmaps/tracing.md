@@ -8,15 +8,21 @@ scale without losing quality: a scanned logo, a sketch, a photo.
 Select a bitmap and choose [[menu.bitmaps > menu.bitmaps.trace > menu.bitmaps.quick_trace]]. It uses
 the preset chosen on the [[options.bitmap_tracing]] page of the global options
 ([[menu.bitmaps.trace_optimized]] at first, which chooses the detail for each
-picture: as faithful to it as it can be in the fewest nodes).
+picture: as faithful to it as it can be in the fewest nodes). It tells a
+photo from a drawing by itself: a photo is traced with the colors of
+[[menu.bitmaps.trace_high_quality]] and keeps its backdrop, a drawing keeps
+only its own flat colors.
 
 [[menu.bitmaps.repeat_last_trace]] traces the selected bitmap again as the last trace did, without the dialog box, and [[menu.bitmaps.last_trace_settings]] opens the dialog box with the last trace's settings. A bitmap's right-click menu has these commands too, with [[menu.bitmaps.centerline_trace]] and [[menu.bitmaps.outline_trace]].
 
 ## The Trace Bitmap dialog box {#trace}
 
 [[menu.bitmaps > menu.bitmaps.trace > menu.bitmaps.outline_trace]] and
-[[menu.bitmaps.centerline_trace]] list presets; choose one to open the trace
-dialog box.
+[[menu.bitmaps.centerline_trace]] list one preset for each kind of picture;
+choose one to open the trace dialog box. The Trace button of a bitmap's
+property bar lists the same in groups. Each entry shows a picture of the
+kind of result it gives, and resting the pointer on it says what it is
+for. The dialog box lists every preset under [[dialog.trace_image_type]]:
 
 - **Outline** fills areas of color with shapes:
   [[menu.bitmaps.trace_line_art]], [[menu.bitmaps.trace_logo]],
@@ -106,7 +112,9 @@ done, its result is left out.
 
 The [[dialog.trace_tab_colors]] tab sets the [[dialog.color_mode]] (RGB,
 grayscale, or black and white) and the [[dialog.trace_number_of_colors]]
-(2 to 256), and lists the colors of the trace with the number of curves of
+(2 to 256). [[dialog.trace_color_tolerance]] (0 to 50%, 0 at first)
+traces colors closer than that as one color, such as the shades the
+noise of a JPEG splits one flat color into. The trace then lists the colors of the trace with the number of curves of
 each. Tick two or more colors and click [[dialog.trace_merge_colors]] to
 join them into the first one; click a color's swatch to draw its curves in
 another color. Changing a setting that traces the picture again forgets

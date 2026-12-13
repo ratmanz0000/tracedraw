@@ -192,6 +192,85 @@ fn a_curve_keeps_the_same_pixels_across_strips_and_a_pan_reversal() {
     }
 }
 
+#[test]
+fn offscreen_shadow_crosses_a_world_tile_on_pan_and_reversal() {
+    let mut doc = Document::new("shadow crossing tile", Size::new(400.0, 120.0));
+    let page = doc.pages[0].id;
+    let mut caster = Shape::new(
+        doc.ids_mut().shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(124.0, 36.0, 156.0, 76.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    caster.stroke = None;
+    caster.fill = Fill::Solid(Color::rgb8(210, 70, 30));
+    caster.shadow = Some(tracedraw_core::Shadow {
+        offset: tracedraw_core::geometry::Vec2::new(50.4, 0.0),
+        blur: 5.0,
+        opacity: 0.8,
+        ..Default::default()
+    });
+    doc.pages[0].layers[0].shapes.push(caster);
+    let doc = Arc::new(doc);
+    let prepared = ProgressivePage::new_stable_pan(doc.clone(), page);
+    let width = 64;
+    let height = 96;
+    let options = RenderOptions {
+        width: 340,
+        height,
+        view: ViewTransform {
+            zoom: 1.25,
+            origin_x: 0.0,
+            origin_y: 128.0,
+            stretch_y: 1.0,
+        },
+        paper: false,
+        ..Default::default()
+    };
+    // The uncut reference includes the whole caster and blur on the same device grid.
+    let reference = tracedraw_render::render_page(&doc, page, &options).unwrap();
+    let alpha = |x| reference.pixel(x, 48).unwrap().alpha();
+    assert!(alpha(240) > alpha(255) && alpha(255) > alpha(256) && alpha(256) > 0);
+    assert_eq!(alpha(280), 0);
+    let stop = AtomicBool::new(false);
+    for start in [224, 240, 224] {
+        // The caster ends at device x=195. Only its feathered shadow is visible.
+        let mut opts = options.clone();
+        opts.width = width;
+        opts.view.origin_x = -f64::from(start);
+        let seam = 256 - start;
+        let strips = [[0, 0, seam, height], [seam, 0, width, height]];
+        let mut covered = Vec::new();
+        visit_pan_chunks(
+            &doc,
+            page,
+            &opts,
+            &strips,
+            &stop,
+            Some(&prepared),
+            |[x, y], tile| {
+                covered.push([x, y, tile.width(), tile.height()]);
+                for row in 0..tile.height() {
+                    for col in 0..tile.width() {
+                        let world_x = start + x + col;
+                        let world_y = y + row;
+                        assert_eq!(
+                            tile.pixel(col, row),
+                            reference.pixel(world_x, world_y),
+                            "view starts at {start}, world pixel ({world_x}, {world_y})"
+                        );
+                    }
+                }
+                Some(())
+            },
+        )
+        .expect("exact shadow tiles");
+        assert_eq!(covered, [[0, 0, seam, height], [seam, 0, width - seam, height]]);
+    }
+}
+
 // The same prepared page can render transparency for output and paper for the editor.
 #[test]
 fn stable_pan_keeps_paper_and_transparent_tiles_separate() {
@@ -217,4 +296,3 @@ fn stable_pan_keeps_paper_and_transparent_tiles_separate() {
         if paper { assert_eq!(rgba.red(), 255); }
     }
 }
-

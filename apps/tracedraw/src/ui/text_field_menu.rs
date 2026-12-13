@@ -1,6 +1,7 @@
 //! A right click on any text box (a font's name, a size, a field of a
 //! dialog box), or a finger resting on it on a touch screen (#4262),
-//! opens Cut, Copy, Paste, Select All and Delete for its text (#3798). The box is found under the pointer among the frame's widgets
+//! opens Undo (#5611), Cut, Copy, Paste, Select All and Delete for its
+//! text (#3798). The box is found under the pointer among the frame's widgets
 //! that keep a text box's state; the command picked reaches it as the
 //! keyboard's would, the next frame, with the box given the focus.
 
@@ -10,6 +11,8 @@ use std::cell::RefCell;
 /// What the menu does to the text of its box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// Takes back the last change typed in the box (#5611).
+    Undo,
     Cut,
     Copy,
     Paste,
@@ -78,6 +81,7 @@ pub fn events_for(action: Action, clipboard: Option<String>) -> Vec<Event> {
         modifiers,
     };
     match action {
+        Action::Undo => vec![key(Key::Z, Modifiers::COMMAND)],
         Action::Cut => vec![Event::Cut],
         Action::Copy => vec![Event::Copy],
         Action::Paste => clipboard
@@ -103,9 +107,15 @@ pub fn raw_input(raw: &mut RawInput) {
     raw.events.extend(events_for(action, clipboard));
 }
 
+/// The menu of a text box is open.
+#[cfg(test)]
+pub(crate) fn is_open() -> bool {
+    OPEN.with(|o| o.borrow().is_some())
+}
+
 /// The text box under `pos`: the topmost widget there that keeps a text
 /// box's state.
-fn field_at(ctx: &Context, pos: Pos2) -> Option<Id> {
+pub(crate) fn field_at(ctx: &Context, pos: Pos2) -> Option<Id> {
     let layer = ctx.layer_id_at(pos)?;
     let ids: Vec<Id> = ctx.viewport(|v| {
         v.this_pass
@@ -208,6 +218,10 @@ pub fn show(ctx: &Context) {
             egui::Frame::menu(ui.style()).show(ui, |ui| {
                 ui.set_min_width(150.0);
                 use crate::ui::menus::item;
+                if item(ui, "menu.edit.undo", "Ctrl+Z", true) {
+                    picked = Some(Action::Undo);
+                }
+                crate::ui::menus::sep(ui);
                 for (key, shortcut, action, enabled) in [
                     ("menu.edit.cut", "Ctrl+X", Action::Cut, open.selected),
                     ("menu.edit.copy", "Ctrl+C", Action::Copy, open.selected),
@@ -312,6 +326,12 @@ mod tests {
         raw_input(&mut raw);
         run(&ctx, &mut text, raw);
         assert_eq!(text, "pasted");
+        // #5611: Undo takes the changes back, as Ctrl+Z in the box does.
+        PENDING.with(|p| *p.borrow_mut() = Some((field, Action::Undo)));
+        let mut raw = input(vec![]);
+        raw_input(&mut raw);
+        run(&ctx, &mut text, raw);
+        assert_eq!(text, "hello");
     }
 
     /// #4486: text selected before the right click stays selected, so

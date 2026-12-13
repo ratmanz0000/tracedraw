@@ -1,7 +1,9 @@
 //! One window for every start (#646). A start that finds TraceDraw running
 //! hands the files it was given to that window, which opens them in tabs of
 //! their own, and ends; started with no file it opens a window of its own,
-//! as `--new-instance` always does.
+//! as `--new-instance` always does, unless Options > General allows only
+//! one TraceDraw at a time (#5188): then it brings the running window to
+//! the front and ends.
 //!
 //! The first start holds a lock on `instance.lock` in the settings folder
 //! for as long as it runs (the system lets go of it when the process ends,
@@ -119,10 +121,25 @@ pub fn hands_over(args: &[String]) -> bool {
     })
 }
 
+/// [`claim_with`] as before the option: a start without files opens a
+/// window of its own.
+#[cfg(test)]
+pub fn claim(dir: Option<&Path>, files: &[PathBuf], inbox: Sender<Vec<PathBuf>>) -> Claim {
+    claim_with(dir, files, inbox, false)
+}
+
 /// Become the first start in `dir` (the settings folder), or hand `files`
 /// to the window that is (waiting up to three seconds for one just
-/// starting). Files that arrive later go to `inbox`.
-pub fn claim(dir: Option<&Path>, files: &[PathBuf], inbox: Sender<Vec<PathBuf>>) -> Claim {
+/// starting). Files that arrive later go to `inbox`. With `one_window`
+/// (Options > General, only one TraceDraw at a time, #5188) a start
+/// without files goes to the running window too: it comes to the front
+/// and this start ends.
+pub fn claim_with(
+    dir: Option<&Path>,
+    files: &[PathBuf],
+    inbox: Sender<Vec<PathBuf>>,
+    one_window: bool,
+) -> Claim {
     let Some(dir) = dir else {
         return Claim::Alone;
     };
@@ -146,7 +163,8 @@ pub fn claim(dir: Option<&Path>, files: &[PathBuf], inbox: Sender<Vec<PathBuf>>)
             }
         },
         Err(std::fs::TryLockError::WouldBlock) => {
-            if !files.is_empty() && hand_over(dir, files, Duration::from_secs(3)) {
+            if (!files.is_empty() || one_window) && hand_over(dir, files, Duration::from_secs(3))
+            {
                 Claim::HandedOver
             } else {
                 Claim::Alone
@@ -546,6 +564,51 @@ mod tests {
         assert!(!dir.join(INFO_FILE).exists());
         let (tx3, _rx3) = channel();
         assert!(matches!(claim(Some(&dir), &[], tx3), Claim::Primary(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #5188: with only one TraceDraw allowed (read from the settings
+    /// file), a second start without files goes to the running window,
+    /// which is woken to come to the front with nothing to open, and
+    /// ends; off (no file, or the option unticked) it opens its own.
+    #[test]
+    fn one_window_only_sends_a_bare_start_to_the_running_window() {
+        let dir = temp_dir("instance-one-window");
+        assert!(!crate::settings::one_window_only(Some(&dir)));
+        std::fs::write(dir.join("settings.json"), r#"{"single_instance":false}"#).expect("write");
+        assert!(!crate::settings::one_window_only(Some(&dir)));
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","single_instance":true,"other":1}"#,
+        )
+        .expect("write");
+        let one = crate::settings::one_window_only(Some(&dir));
+        assert!(one);
+        let (tx, rx) = channel();
+        let Claim::Primary(first) = claim_with(Some(&dir), &[], tx, one) else {
+            panic!("the first start keeps the window");
+        };
+        let ctx = egui::Context::default();
+        let _ = first.wake.set(ctx.clone());
+        let (tx2, _rx2) = channel();
+        assert!(matches!(
+            claim_with(Some(&dir), &[], tx2.clone(), one),
+            Claim::HandedOver
+        ));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok(), Some(vec![]));
+        assert!(ctx.has_requested_repaint());
+        // The window comes up for it, with nothing to open.
+        let mut inbox = Inbox::new(rx);
+        let (tx_back, rx_back) = channel();
+        let _ = tx_back.send(Vec::new());
+        inbox.arriving = rx_back;
+        assert!(bring_up_for_handed_over(&ctx, &mut inbox));
+        // Off: a window of its own.
+        assert!(matches!(
+            claim_with(Some(&dir), &[], tx2, false),
+            Claim::Alone
+        ));
+        drop(first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

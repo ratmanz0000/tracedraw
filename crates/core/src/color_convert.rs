@@ -125,11 +125,15 @@ fn map_shape(s: &mut Shape, f: &dyn Fn(Color) -> Color, to: Option<ColorTarget>)
         let cmyk = to == ColorTarget::Cmyk;
         if s.cmyk_bitmap != cmyk {
             s.cmyk_bitmap = cmyk;
+            s.original_tiff = None;
             n += 1;
         }
         // An RGB picture prints its pixels through the colour
         // management, not the inks it was read with (#1659).
         if !cmyk {
+            if s.picture_inks.is_some() {
+                s.original_tiff = None;
+            }
             s.picture_inks = None;
         }
     }
@@ -144,8 +148,10 @@ fn map_shape(s: &mut Shape, f: &dyn Fn(Color) -> Color, to: Option<ColorTarget>)
     // The ink channels hold no colour to convert; kept out of the
     // serialised form with the pixels.
     let inks = s.picture_inks.take();
+    let original_tiff = s.original_tiff.take();
     n += convert_value(s, f);
     s.picture_inks = inks;
+    s.original_tiff = original_tiff;
     if let Some(mut kind) = saved {
         match &mut kind {
             ShapeKind::Group { children } => {
@@ -266,6 +272,103 @@ pub fn replace_colors(doc: &mut Document, pairs: &[(Color, Color)]) -> usize {
     n
 }
 
+/// Which uses of a colour Replace Color changes (#4704): every use, only
+/// fills (with characters' colours and gradient stops) or only outlines
+/// (with characters' outlines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorParts {
+    #[default]
+    All,
+    Fill,
+    Outline,
+}
+
+impl ColorParts {
+    pub fn is_all(&self) -> bool {
+        *self == ColorParts::All
+    }
+}
+
+/// [`map_shape_colors`] on the uses `parts` names only: for fills, the
+/// object's fill and its characters' colours; for outlines, its outline
+/// and its characters' outlines; the objects inside groups and clip
+/// frames too. The number changed.
+pub fn map_shape_parts(s: &mut Shape, f: &dyn Fn(Color) -> Color, parts: ColorParts) -> usize {
+    if parts == ColorParts::All {
+        return map_shape_colors(s, f);
+    }
+    let mut n = 0;
+    match parts {
+        ColorParts::Fill => n += convert_value(&mut s.fill, f),
+        _ => n += convert_value(&mut s.stroke, f),
+    }
+    match &mut s.kind {
+        ShapeKind::Text { spans, .. } => {
+            for span in spans.iter_mut() {
+                match parts {
+                    ColorParts::Fill => n += convert_value(&mut span.fill, f),
+                    _ => n += convert_value(&mut span.outline, f),
+                }
+            }
+        }
+        ShapeKind::Group { children } => {
+            n += children.iter_mut().map(|c| map_shape_parts(c, f, parts)).sum::<usize>();
+        }
+        ShapeKind::ClipFrame { frame, contents } => {
+            n += map_shape_parts(frame, f, parts);
+            n += contents.iter_mut().map(|c| map_shape_parts(c, f, parts)).sum::<usize>();
+        }
+        _ => {}
+    }
+    n
+}
+
+/// [`replace_colors`] or [`replace_colors_in`] on the uses `parts` names
+/// (#4704); `shapes` empty: the whole drawing with its symbols.
+pub fn replace_color_parts(
+    doc: &mut Document,
+    shapes: &[ShapeId],
+    pairs: &[(Color, Color)],
+    parts: ColorParts,
+) -> usize {
+    if parts == ColorParts::All {
+        return if shapes.is_empty() {
+            replace_colors(doc, pairs)
+        } else {
+            replace_colors_in(doc, shapes, pairs)
+        };
+    }
+    let pairs: Vec<(Color, Color)> = pairs.iter().copied().filter(|(a, b)| a != b).collect();
+    if pairs.is_empty() {
+        return 0;
+    }
+    let f = |c: Color| {
+        pairs
+            .iter()
+            .find(|(from, _)| *from == c)
+            .map_or(c, |(_, to)| *to)
+    };
+    let mut n = 0;
+    if shapes.is_empty() {
+        for l in doc.all_layers_mut() {
+            for s in l.shapes.iter_mut() {
+                n += map_shape_parts(s, &f, parts);
+            }
+        }
+        for sym in doc.symbols.iter_mut() {
+            n += map_shape_parts(&mut sym.shape, &f, parts);
+        }
+    } else {
+        for id in shapes {
+            if let Some(s) = doc.find_shape_mut(*id) {
+                n += map_shape_parts(s, &f, parts);
+            }
+        }
+    }
+    n
+}
+
 /// [`replace_colors`] on `shapes` only (and the objects inside them):
 /// the number changed (#3534).
 pub fn replace_colors_in(doc: &mut Document, shapes: &[ShapeId], pairs: &[(Color, Color)]) -> usize {
@@ -303,6 +406,51 @@ mod tests {
 
     fn is_model(c: Color, m: &str) -> bool {
         c.model_name() == m
+    }
+
+    /// Replace Color on fills only leaves the same colour in outlines,
+    /// and outlines only leaves fills (#4704).
+    #[test]
+    fn replace_on_fills_or_outlines_only() {
+        let red = Color::rgb8(220, 0, 0);
+        let blue = Color::rgb8(0, 0, 220);
+        let make = || {
+            let mut doc = Document::new("t", Size::new(100.0, 100.0));
+            let mut a = rect(1);
+            a.fill = Fill::Solid(red);
+            a.stroke = Some(Stroke::new(red, 0.5));
+            let mut b = rect(2);
+            b.fill = Fill::Solid(red);
+            b.stroke = Some(Stroke::new(red, 0.5));
+            let mut g = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![b] });
+            g.fill = Fill::None;
+            g.stroke = None;
+            doc.pages[0].layers[0].shapes = vec![a, g];
+            doc
+        };
+        let fill_of = |s: &Shape| match &s.fill {
+            Fill::Solid(c) => Some(*c),
+            _ => None,
+        };
+        let mut doc = make();
+        assert_eq!(replace_color_parts(&mut doc, &[], &[(red, blue)], ColorParts::Fill), 2);
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(fill_of(&shapes[0]), Some(blue));
+        assert_eq!(shapes[0].stroke.as_ref().map(|s| s.color), Some(red));
+        let ShapeKind::Group { children } = &shapes[1].kind else {
+            panic!("group");
+        };
+        assert_eq!(fill_of(&children[0]), Some(blue), "inside groups too");
+        assert_eq!(children[0].stroke.as_ref().map(|s| s.color), Some(red));
+        let mut doc = make();
+        assert_eq!(replace_color_parts(&mut doc, &[ShapeId(1)], &[(red, blue)], ColorParts::Outline), 1);
+        let shapes = &doc.pages[0].layers[0].shapes;
+        assert_eq!(fill_of(&shapes[0]), Some(red));
+        assert_eq!(shapes[0].stroke.as_ref().map(|s| s.color), Some(blue));
+        let ShapeKind::Group { children } = &shapes[1].kind else {
+            panic!("group");
+        };
+        assert_eq!(children[0].stroke.as_ref().map(|s| s.color), Some(red), "not selected");
     }
 
     #[test]

@@ -90,6 +90,7 @@ pub trait RichTip {
 impl RichTip for Response {
     fn rich_tip(self, tip: impl AsRef<str>) -> Response {
         let tip = tip.as_ref().to_string();
+        crate::ui::help_strip::note(&self, &tip);
         #[cfg(test)]
         record(&tip);
         self.on_hover_ui(|ui| show(ui, &tip))
@@ -103,6 +104,11 @@ impl RichTip for Response {
     }
 
     fn rich_tip_with(self, tip: impl FnOnce() -> String) -> Response {
+        if crate::ui::help_strip::is_on() && (self.hovered() || self.has_focus()) {
+            let tip = tip();
+            crate::ui::help_strip::note(&self, &tip);
+            return self.on_hover_ui(|ui| show(ui, &tip));
+        }
         self.on_hover_ui(|ui| show(ui, &tip()))
     }
 

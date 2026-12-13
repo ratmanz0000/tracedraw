@@ -78,6 +78,61 @@ impl crate::app::App {
 }
 
 impl crate::app::App {
+    /// The Lens panel follows the selection: the settings of the first
+    /// selected object's lens, or, for an object with no lens yet, its
+    /// own colour for the Transparency lens (see
+    /// [`Self::lens_takes_fill`]). Once per object selected, so what is
+    /// set on the panel afterwards stays.
+    pub fn sync_lens_panel(&mut self) {
+        use tracedraw_core::live::Effect;
+        let first = self.selection.first().copied();
+        if self.lens_synced_to == first {
+            return;
+        }
+        let lens = self.selected_shapes().first().and_then(|s| {
+            s.effects.iter().find_map(|e| match e {
+                Effect::Lens(l) => Some(l.clone()),
+                _ => None,
+            })
+        });
+        match lens {
+            Some(l) => {
+                self.lens = LensSettings::from_lens(&l);
+                self.lens_synced_to = first;
+            }
+            None => {
+                if self.lens_takes_fill() {
+                    self.lens_synced_to = first;
+                }
+            }
+        }
+    }
+
+    /// The Transparency lens starts with the colour the first selected
+    /// object is filled with, when it has a plain fill and no lens yet:
+    /// the object turns see-through in its own colour. The panel's
+    /// colour stayed white whatever the object's fill, so a red object
+    /// became a white veil (#5654). Whether the colour was taken.
+    pub fn lens_takes_fill(&mut self) -> bool {
+        use tracedraw_core::live::Effect;
+        if self.lens.kind != 10 {
+            return false;
+        }
+        let Some(s) = self.selected_shapes().into_iter().next() else {
+            return false;
+        };
+        if s.effects.iter().any(|e| matches!(e, Effect::Lens(_))) {
+            return false;
+        }
+        match &s.fill {
+            tracedraw_core::Fill::Solid(c) => {
+                self.lens.color = *c;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Lens docker Apply with Frozen: each selected object with a lens
     /// keeps what the lens shows now, as a picture placed inside it (a
     /// clip frame), and loses the lens, so it can be moved and keeps the
@@ -345,6 +400,57 @@ mod tests {
             }
         );
         assert_eq!(LensSettings::from_lens(&lens), s);
+    }
+
+    /// #5654: the Transparency lens takes the colour of the object it is
+    /// chosen for, once; a colour set on the panel afterwards stays, and
+    /// an object that has a lens shows that lens's settings.
+    #[test]
+    fn the_transparency_lens_starts_with_the_objects_fill() {
+        use crate::app::App;
+        use tracedraw_core::{Fill, Rect, ShapeKind};
+        let mut app = App::headless();
+        let mut make = |app: &mut App, x: f64, c: Color| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: Rect::new(x, 0.0, x + 20.0, 20.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("a rectangle");
+            app.select(vec![id]);
+            app.apply_fill(Fill::Solid(c));
+            id
+        };
+        let red = make(&mut app, 0.0, Color::rgb8(255, 0, 0));
+        let blue = make(&mut app, 30.0, Color::rgb8(0, 0, 255));
+        // Another lens chosen: the panel's colour is left alone.
+        app.select(vec![red]);
+        app.lens.kind = 2;
+        app.sync_lens_panel();
+        assert_eq!(app.lens.color, Color::WHITE);
+        // Transparency chosen on the panel: the red of the object.
+        app.lens.kind = 10;
+        assert!(app.lens_takes_fill());
+        assert_eq!(app.lens.color, Color::rgb8(255, 0, 0));
+        // Another object selected with Transparency still chosen: its blue.
+        app.select(vec![blue]);
+        app.sync_lens_panel();
+        assert_eq!(app.lens.color, Color::rgb8(0, 0, 255));
+        // A colour set on the panel afterwards stays.
+        app.lens.color = Color::rgb8(0, 255, 0);
+        app.sync_lens_panel();
+        assert_eq!(app.lens.color, Color::rgb8(0, 255, 0));
+        let lens = app.lens.to_lens().expect("a lens");
+        app.push_effect(Effect::Lens(lens), true);
+        // The red object again, then back: the lens it has, as applied.
+        app.select(vec![red]);
+        app.sync_lens_panel();
+        assert_eq!(app.lens.color, Color::rgb8(255, 0, 0));
+        app.select(vec![blue]);
+        app.sync_lens_panel();
+        assert_eq!(app.lens.color, Color::rgb8(0, 255, 0));
+        assert_eq!(app.lens.kind, 10);
     }
 
     /// #3097: Apply with Frozen keeps what the lens shows, also once the

@@ -9,8 +9,8 @@ use crate::quick_export::{
 use crate::theme::{theme, Theme, Tokens};
 use crate::ui::btn_icons::Ib;
 use crate::ui::dialogs::{
-    ico_size_combo, ExportColorMode, EXPORT_COLOR_MODES, EXPORT_FORMATS, EXPORT_SCALE_RANGE,
-    MIN_EXPORT_DPI,
+    ico_size_combo, supersample_combo, ExportColorMode, EXPORT_COLOR_MODES, EXPORT_FORMATS,
+    EXPORT_SCALE_RANGE, MIN_EXPORT_DPI,
 };
 use crate::ui::field::{parse, select_all_when_focused};
 use crate::ui::keynav::{self, ComboBox};
@@ -486,6 +486,9 @@ fn export_options(ui: &mut Ui, q: &mut QuickExportState, ext: &str, raster: bool
             }
             ui.checkbox(&mut q.export.anti_alias, tr("quick_export.smooth"))
                 .rich_tip(keyed("quick_export.smooth_desc"));
+            ui.add_enabled_ui(q.export.anti_alias, |ui| {
+                supersample_combo(ui, &mut q.export.supersample, "quick_export_ss");
+            });
         }
         ui.add_enabled(drawing, Checkbox::new(&mut q.separate_objects, tr(label)))
             .rich_tip(keyed(tip));

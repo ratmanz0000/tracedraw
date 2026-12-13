@@ -57,7 +57,7 @@ pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
     borders(app, ui, cells);
     if target.is_some() {
         vsep(ui);
-        ui.imenu_button("table.options", |ui| table_options(app, ui))
+        ui.imenu_button_of_fields("table.options", |ui| table_options(app, ui))
             .response
             .rich_tip(crate::ui::tips::keyed("table.options"));
         // Ready styles for the whole table (#4691).
@@ -90,10 +90,45 @@ pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
     if cells {
         vsep(ui);
         cell_text(app, ui);
+        // After the text settings, so the size box keeps its place.
+        vsep(ui);
+        merge_split(app, ui);
     }
     if drawing {
         vsep(ui);
         dim(ui, "toolbar.drag_to_draw_table");
+    }
+}
+
+/// Merge, Unmerge and Split of the selected cells, as on the Table
+/// menu, as pictures with their names in the tips (#3393).
+fn merge_split(app: &mut App, ui: &mut Ui) {
+    for key in MERGE_SPLIT {
+        let clicked = crate::ui::btn_icons::with_icons_only(true, || {
+            ui.add(crate::ui::btn_icons::Ib::new(key))
+                .rich_tip(tr(key).trim_end_matches(['.', '…']).to_string())
+                .clicked()
+        });
+        if clicked {
+            merge_split_run(app, key);
+        }
+    }
+}
+
+/// The Table menu's commands the bar offers for selected cells.
+pub(crate) const MERGE_SPLIT: [&str; 4] = [
+    "menu.table.merge_cells",
+    "menu.table.unmerge_cells",
+    "menu.table.split_into_rows",
+    "menu.table.split_into_columns",
+];
+
+fn merge_split_run(app: &mut App, key: &str) {
+    match key {
+        "menu.table.merge_cells" => app.table_op(crate::table::TableOp::Merge),
+        "menu.table.unmerge_cells" => app.table_op(crate::table::TableOp::Unmerge),
+        "menu.table.split_into_rows" => app.open_table_count(TableCountKind::SplitRows),
+        _ => app.open_table_count(TableCountKind::SplitCols),
     }
 }
 
@@ -351,17 +386,16 @@ fn table_options(app: &mut App, ui: &mut Ui) {
     egui::Grid::new("table_rounding")
         .num_columns(2)
         .show(ui, |ui| {
+            // The choices are listed in place: a drop-down list opened
+            // from inside this menu closed at once with it (#4884).
             ui.label(tr("table.round_which"));
-            crate::ui::keynav::ComboBox::from_id_salt("table_round_which")
-                .width(170.0)
-                .selected_text(tr(current.key()))
-                .show_ui(ui, |ui| {
-                    for c in RoundChoice::ALL {
-                        if ui.selectable_label(c == current, tr(c.key())).clicked() {
-                            app.table_set_rounding(c, radius);
-                        }
+            ui.vertical(|ui| {
+                for c in RoundChoice::ALL {
+                    if ui.radio(c == current, tr(c.key())).clicked() && c != current {
+                        app.table_set_rounding(c, radius);
                     }
-                });
+                }
+            });
             ui.end_row();
             if current != RoundChoice::None {
                 ui.label(tr("table.round_radius"));
@@ -506,6 +540,9 @@ fn cell_text(app: &mut App, ui: &mut Ui) {
     if changed {
         app.apply_text_style();
     }
+    // Top, center or bottom in the cell, beside left, center and right
+    // (#4915): only the text bar had it.
+    crate::ui::toolbar::text_vertical_align_list(app, ui);
 }
 
 /// What the count dialog does.
@@ -701,6 +738,30 @@ mod tests {
         );
     }
 
+    /// #3393: with cells selected the bar offers Merge, Unmerge and
+    /// Split as on the Table menu, and Merge merges them.
+    #[test]
+    fn the_bar_merges_and_splits_selected_cells() {
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::Table;
+        let t = Table::new(Rect::new(0.0, 0.0, 40.0, 20.0), 2, 2, None);
+        let id = app.new_shape(ShapeKind::Table(t)).unwrap();
+        app.select(vec![id]);
+        app.table_click(id, tracedraw_core::Point::new(5.0, 15.0), false);
+        app.table_click(id, tracedraw_core::Point::new(35.0, 15.0), true);
+        let _ = bar_texts(&mut app);
+        merge_split_run(&mut app, MERGE_SPLIT[0]);
+        assert!(
+            table(&app).cells.iter().any(|c| c.col_span == 2),
+            "the two cells merged"
+        );
+        merge_split_run(&mut app, MERGE_SPLIT[3]);
+        assert!(matches!(
+            &app.dialog,
+            Dialog::TableCount(st) if st.kind == TableCountKind::SplitCols
+        ));
+    }
+
     #[test]
     fn the_count_dialog_inserts_and_splits() {
         let mut app = App::headless();
@@ -747,5 +808,74 @@ mod tests {
         draw(&mut app);
         app.table_click(id, tracedraw_core::Point::new(5.0, 15.0), false);
         draw(&mut app);
+    }
+
+    /// #6112: a click in the Radius field of the table's Options menu
+    /// puts the cursor in it; the menu closed at once, so a value could
+    /// only be set with the arrows.
+    #[test]
+    fn a_click_in_a_table_option_field_keeps_the_menu_open() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::Pick;
+        let mut t = Table::new(Rect::new(0.0, 0.0, 40.0, 20.0), 2, 2, None);
+        t.rounding = Some(tracedraw_core::TableRounding {
+            radius: 3.0,
+            corners: tracedraw_core::RoundCorners::Outer,
+        });
+        let id = app.new_shape(ShapeKind::Table(t)).unwrap();
+        app.select(vec![id]);
+        let ctx = crate::theme::ui_context();
+        let mut texts_of = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| table_bar(app, ui, false));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.job.text.clone(), t.pos, t.galley.rect.size())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |p: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            vec![egui::Event::PointerMoved(p), button(true), button(false)]
+        };
+        let texts = texts_of(&mut app, vec![]);
+        let (_, p, sz) = texts.iter().find(|t| t.0 == "Options").cloned().expect("Options");
+        texts_of(&mut app, click(p + sz / 2.0));
+        let texts = texts_of(&mut app, vec![]);
+        let (_, rp, rsz) = texts
+            .iter()
+            .find(|t| t.0.starts_with("Radius"))
+            .cloned()
+            .expect("the menu is open");
+        let field = texts
+            .iter()
+            .filter(|t| (t.1.y - rp.y).abs() < 6.0 && t.1.x > rp.x + rsz.x)
+            .map(|t| t.1 + t.2 / 2.0)
+            .next()
+            .expect("the Radius field");
+        texts_of(&mut app, click(field));
+        for _ in 0..2 {
+            let after = texts_of(&mut app, vec![]);
+            assert!(after.iter().any(|t| t.0.starts_with("Radius")), "the menu stays open");
+        }
+        // A click away from it closes it.
+        texts_of(&mut app, click(egui::pos2(1500.0, 850.0)));
+        let after = texts_of(&mut app, vec![]);
+        assert!(!after.iter().any(|t| t.0.starts_with("Radius")), "closed by a click outside");
     }
 }

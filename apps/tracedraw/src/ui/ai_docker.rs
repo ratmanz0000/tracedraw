@@ -392,6 +392,10 @@ fn image_model_field(prefs: &mut crate::ai::AiPrefs, listed: &[String], ui: &mut
             ImageProvider::Gemini.default_model().to_string(),
             ImageProvider::Gemini.preset_models(),
         ),
+        ImageSupport::OpenRouter => (
+            ImageProvider::OpenRouter.default_model().to_string(),
+            ImageProvider::OpenRouter.preset_models(),
+        ),
         _ => (tr("ai.image_model_none"), &[]),
     };
     // The image model set up stays in the list once the service's own

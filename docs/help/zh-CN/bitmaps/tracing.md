@@ -51,6 +51,8 @@
 
 [[dialog.trace_tab_colors]] 选项卡设置 [[dialog.color_mode]]（RGB、灰度或黑白）和 [[dialog.trace_number_of_colors]]（2 到 256），并列出描摹结果的颜色及每种颜色的曲线数。勾选两种或更多颜色并单击 [[dialog.trace_merge_colors]]，可把它们合并到第一种颜色；单击某种颜色的色样，可用另一种颜色绘制它的曲线。更改会重新描摹图片的设置时，这些属于上一次描摹的编辑会被忘记。
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## 重置、撤消和重做 {#steps}
 
 在设置面板下方，[[dialog.reset]] 恢复预设的设置，两个箭头在对话框中所做的每项更改之间前后移动：每次松开滑块、选择列表项、勾选复选框、编辑颜色和重置都是一步。撤消后所做的更改会丢弃已撤消的步骤。

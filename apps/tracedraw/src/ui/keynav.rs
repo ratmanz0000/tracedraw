@@ -1799,6 +1799,22 @@ mod tests {
         assert!(app.symmetry_edit.is_some());
     }
 
+    /// #5090: Alt+E, N clones the selection, as it always did; it never
+    /// runs Delete Unselected, whose words also hold an N.
+    #[test]
+    fn alt_e_n_clones() {
+        let ctx = crate::theme::ui_context();
+        let mut app = app_with_shapes();
+        keys(&ctx, &mut app, Vec::new());
+        let count = |app: &App| app.doc().all_layers().map(|l| l.shapes.len()).sum::<usize>();
+        let before = count(&app);
+        keys(&ctx, &mut app, vec![press(Key::E, Modifiers::ALT)]);
+        assert_eq!(open_menu(&ctx), Some(1), "Edit");
+        keys(&ctx, &mut app, vec![press(Key::N, Modifiers::NONE)]);
+        keys(&ctx, &mut app, Vec::new());
+        assert_eq!(count(&app), before + 1, "a clone made, nothing deleted");
+    }
+
     /// The arrows never nudge the selection while a menu of the bar is
     /// open.
     #[test]

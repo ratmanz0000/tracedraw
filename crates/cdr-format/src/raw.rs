@@ -104,7 +104,7 @@ impl UnknownTags {
 #[derive(Debug, Clone, Default)]
 pub struct RawTable {
     /// The buffers the records point into: the main stream first, then
-    /// the tree's out-of-line streams in their order.
+    /// the tree's out-of-line streams in their order. Unused slots are empty.
     pub buffers: Vec<SharedBytes>,
     /// The list paths records refer to, each the list types from the
     /// root down (`["CDRU", "page", "layr", "obj "]`).
@@ -198,7 +198,26 @@ pub fn collect(tree: &Tree, main: SharedBytes, version: u16, known: &Known) -> R
     let root = [tree.root.list_type.unwrap_or(*b"RIFF")];
     let root_path = c.path(&root);
     c.list(&tree.root, Owner::Document, root_path, &root);
+    release_unused_streams(&mut table);
     table
+}
+
+/// Let go of decoded buffers no kept record points into (#5003).
+/// This includes the main stream when no records refer to it. Keep
+/// every buffer's place so the record buffer numbers stay right.
+fn release_unused_streams(table: &mut RawTable) {
+    let mut used = vec![false; table.buffers.len()];
+    for r in table.records.values().flatten() {
+        if let Some(u) = used.get_mut(r.buffer as usize) {
+            *u = true;
+        }
+    }
+    let empty = SharedBytes::default();
+    for (buf, used) in table.buffers.iter_mut().zip(used) {
+        if !used {
+            *buf = empty.clone();
+        }
+    }
 }
 
 struct Collector<'a> {
@@ -399,6 +418,58 @@ mod tests {
         chunks: &[*b"vrsn", *b"usdn", *b"trfd", *b"flgs"],
         args: &[20, 30],
     };
+
+    /// #5003: a stream no kept record points into is let go, in its
+    /// place; the referenced main file and external stream stay.
+    #[test]
+    fn streams_no_record_uses_are_let_go_in_place() {
+        let record = |buffer: u32| RawRecord {
+            key: Key::Chunk(*b"obbx"),
+            path: 0,
+            index: 0,
+            slot: 0,
+            buffer,
+            start: 0,
+            end: 2,
+        };
+        let mut table = RawTable {
+            buffers: vec![Arc::new(vec![1; 4]), Arc::new(vec![2; 4]), Arc::new(vec![3; 4])],
+            paths: vec![vec![*b"CDRD"]],
+            records: BTreeMap::new(),
+        };
+        table.records.insert(Owner::Object(1), vec![record(2), record(0)]);
+        release_unused_streams(&mut table);
+        assert_eq!(table.buffers.len(), 3, "places kept");
+        assert_eq!(*table.buffers[0], vec![1; 4], "the referenced file stays");
+        assert!(table.buffers[1].is_empty(), "unused stream let go");
+        assert_eq!(table.bytes(&table.records[&Owner::Object(1)][0]), &[3, 3]);
+    }
+
+    #[test]
+    fn releases_unreferenced_streams_without_renumbering() {
+        let redirect = |stream: u32| {
+            [stream, 4, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut body = b"CDRG".to_vec();
+        body.extend(chunk(b"trfd", &redirect(0)));
+        body.extend(chunk(b"sumi", &redirect(1)));
+        let main = Arc::new(chunk(b"RIFF", &body));
+        let known = Arc::new(vec![1; 4]);
+        let unknown = Arc::new(vec![2; 4]);
+        let tree = riff::parse_with_shared(&main, vec![known.clone(), unknown.clone()], 16)
+            .expect("tree");
+        let table = collect(&tree, main.clone(), 16, &KNOWN);
+        drop(tree);
+        assert_eq!(Arc::strong_count(&main), 1, "no kept record uses the main buffer");
+        assert_eq!(Arc::strong_count(&known), 1);
+        let record = &table.records[&Owner::Document][0];
+        assert_eq!(record.buffer, 2);
+        assert_eq!(table.bytes(record), &[2; 4]);
+        assert!(Arc::ptr_eq(&table.buffers[2], &unknown));
+    }
 
     #[test]
     fn keeps_what_the_reader_leaves_by_owner_in_file_order() {

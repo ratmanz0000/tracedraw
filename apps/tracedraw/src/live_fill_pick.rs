@@ -51,6 +51,14 @@ impl App {
         true
     }
 
+    /// Whether `id` is a group with live fills.
+    pub fn has_live_paint(&self, id: ShapeId) -> bool {
+        self.doc()
+            .find_shape(id)
+            .and_then(live_paint)
+            .is_some_and(|(fills, _)| !fills.is_empty())
+    }
+
     /// The live fill chosen, while its group is the selection.
     pub fn chosen_live_fill(&self) -> Option<(ShapeId, usize)> {
         let (group, index) = self.live_fill_pick?;
@@ -111,7 +119,8 @@ impl App {
         let s = self.doc().shape_on_page(group)?;
         let (fills, edges) = live_paint(&s)?;
         let &(x, y, _) = fills.get(index)?;
-        let area = tracedraw_core::live_paint::region_at_with(&s, Point::new(x, y), edges)?;
+        let walls = self.symbols_drawn(&s);
+        let area = tracedraw_core::live_paint::fill_region_with(&walls, Point::new(x, y), edges)?;
         Some(s.transform * area)
     }
 }

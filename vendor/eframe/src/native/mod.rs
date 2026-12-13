@@ -28,6 +28,14 @@ pub(crate) mod monitor_place;
 // hovered files (see vendor/README.md, #3058).
 mod pending_input;
 
+// TraceDraw: a program run from a macOS app bundle leaves the Dock the
+// bundle's own icon (see vendor/README.md, #5985).
+pub(crate) mod app_bundle;
+
+// TraceDraw: a lost graphics card stops the painting, not the program
+// (see vendor/README.md, #5610).
+pub(crate) mod card_lost;
+
 #[cfg(feature = "glow")]
 mod glow_integration;
 

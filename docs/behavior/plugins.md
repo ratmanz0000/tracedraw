@@ -20,7 +20,7 @@ const TraceDrawPlugin = {
   Scripts panel's **Install as Plugin**. The script is checked first: it
   runs against an empty drawing with the limits of AI Drawing scripts and
   nothing it does is kept, then `TraceDrawPlugin` must have a name and at
-  least one command with a `run()` function (a command without a name is
+  least one command with a `run()` function or a panel (a command without a name is
   called "Command n"; a plugin with a `run()` and no `commands` is one
   command named after the plugin). It is kept in the preferences
   (`plugins`) with its source; a plugin of the same name is replaced and
@@ -43,7 +43,28 @@ const TraceDrawPlugin = {
 - **New Plugin**: an example plugin of two commands in the Scripts panel
   (`plugins::TEMPLATE`).
 
-Tests: `plugins::tests`.
+## Dockable plugin panels (#5069)
+
+An installed plugin may provide `panel: { title, controls }` without menu
+commands. Open the panel by title in Tools > Plugins. Each enabled plugin
+gets its own dock tab. Closing its tab keeps the form values for the session.
+Disabling, removing, or replacing the plugin closes its panel and clears them.
+
+Controls declare a `type`: `label`, `text`, `number`, `toggle`, `choice`,
+`table` or `button`. Controls other than labels have a unique `id` and
+a visible `label`. A choice uses a zero-based index into `options`. A table
+has `columns: [{title, editable}]` and string-valued `rows` matching its width.
+
+A button declares `run(values)`. Values are keyed by control ID, with table
+values given as `{rows, selected}`. Selection is a zero-based index or null.
+A button may return a partial object keyed by control ID to update fields
+and tables. A table update supplies just its replacement row array.
+Editing the form does not run JavaScript. Document changes made by the button
+follow the normal plugin undo rules.
+
+See [Marks](../examples/plugins/marks.js) for a standalone example.
+
+Tests: `plugins::tests`, `plugin_panel::tests`.
 
 ## Window buttons (#2574)
 
@@ -57,3 +78,32 @@ menu bar between the last title and the buttons acts as a title bar: a
 drag moves the window, a double click maximizes or restores it.
 
 Tests: `window_buttons::tests`.
+
+## Connecting a panel and a canvas tool
+
+A panel button can return `{ canvasTool: 0, panel: { status: "Picking" } }`.
+The index selects a canvas tool from the same plugin. Return `canvasTool: null`
+to stop that plugin's active tool. A tool's `onClick` receives page coordinates
+in millimeters, previous clicks and current panel `values`. It may return a
+marker string or an object with `marker`, `panel` value updates, an optional
+`pointerLabel` template and `complete`. Table updates are arrays of rows.
+Completion stops new clicks without hiding the markers. Escape, tool switches
+and leaving the page clear the overlay and restore the panel if the session was
+unfinished. The click handler does not change document artwork.
+
+Install [Reference points](../examples/plugins/reference-points.js), open its
+panel and choose Pick three points. Click three times with pan and zoom in
+between. The table follows the clicks and the markers stay on the page.
+
+### Dynamic pointer labels
+
+A click or panel button can supply JSON data in `pointerState` for the active
+tool. Its `onPointer(event, state)` function receives page coordinates
+(`event.x`, `event.y`, in millimetres) and the panel's current boolean
+toggles keyed by control ID in `event.toggles`. Return a string to display
+beside the cursor or an empty string to hide it. The formatter runs in a
+separate JavaScript context without document bindings. Setting
+`pointerState` to null clears it. Simple tools can still use `pointerLabel`.
+
+Install [GK-42](../examples/plugins/gk42.js) with **Tools > Plugins > Install
+Plugin**, then open the GK-42 panel. Choose **Place points** and click three noncollinear reference points on the page. Enter their X and Y coordinates in metres and apply the calibration. Further clicks add points to a separate measurements table. Clear measurements to keep the calibration, or reset to start again. The two cursor toggles control coordinates and grid code independently. Calibration belongs to the current canvas session.

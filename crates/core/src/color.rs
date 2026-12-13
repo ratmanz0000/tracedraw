@@ -91,6 +91,22 @@ pub mod engine {
         MAP_GRAY.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The midtone dot gain of the grayscale profile, in hundredths of a
+    /// percent (0: none), applied to grey colours on screen (#4561).
+    static GRAY_GAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Show grey colours through a "Dot Gain N%" grayscale profile: a 50 %
+    /// grey prints as 50 + N % ink, the ends stay (0 for none).
+    pub fn set_gray_dot_gain(percent: f32) {
+        let v = (percent.clamp(0.0, 100.0) * 100.0).round() as u32;
+        GRAY_GAIN.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The grayscale profile's midtone dot gain, in percent (0: none).
+    pub fn gray_dot_gain() -> f32 {
+        GRAY_GAIN.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0
+    }
+
     /// The installed ICC engine, if any.
     pub fn icc() -> Option<Arc<IccEngine>> {
         ICC.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -336,6 +352,13 @@ impl Color {
         if let Color::Spot { .. } = self {
             return self.process().to_rgb_f32();
         }
+        if let Color::Gray { v } = self {
+            let gain = engine::gray_dot_gain();
+            if gain > 0.0 {
+                let v = 1.0 - dot_gain_ink(1.0 - v.clamp(0.0, 1.0), gain / 100.0);
+                return [v, v, v];
+            }
+        }
         if matches!(
             self,
             Color::Rgb { .. } | Color::Cmyk { .. } | Color::Lab { .. }
@@ -508,6 +531,27 @@ impl Color {
         }
     }
 
+    /// The colour in OKLab: `[L, a, b]`, L 0 (black) to 1 (white).
+    pub fn to_oklab(self) -> [f32; 3] {
+        let [r, g, b] = self.to_rgb_f32();
+        rgb_to_oklab(r, g, b)
+    }
+
+    /// The sRGB colour of an OKLab triple `[L, a, b]`, each channel
+    /// clamped into 0..1 (#5583, colour family replacement).
+    pub fn from_oklab(lab: [f32; 3]) -> Color {
+        let [l, a, b] = lab;
+        let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+        let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+        let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+        let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+        let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
+        let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
+        let bb = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+        let f = |v: f32| linear_to_srgb(v.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        Color::Rgb { r: f(r), g: f(g), b: f(bb) }
+    }
+
     /// Delta between two colours in Lab (CIE76), for gamut and harmony tools.
     pub fn delta_e(self, other: Color) -> f32 {
         let [r1, g1, b1] = self.to_rgb_f32();
@@ -515,6 +559,17 @@ impl Color {
         let (l1, a1, c1) = rgb_to_lab(r1, g1, b1);
         let (l2, a2, c2) = rgb_to_lab(r2, g2, b2);
         ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (c1 - c2).powi(2)).sqrt()
+    }
+
+    /// Delta between two colours by CIEDE2000, which follows how far apart
+    /// people see two colours more closely than [`Self::delta_e`] does:
+    /// about 1 is a just visible difference, 100 is black from white.
+    pub fn delta_e2000(self, other: Color) -> f32 {
+        let [r1, g1, b1] = self.to_rgb_f32();
+        let [r2, g2, b2] = other.to_rgb_f32();
+        let (l1, a1, bb1) = rgb_to_lab(r1, g1, b1);
+        let (l2, a2, bb2) = rgb_to_lab(r2, g2, b2);
+        delta_e2000_lab([l1, a1, bb1], [l2, a2, bb2])
     }
 
     /// Whether the colour is printable in CMYK: round trip error under the
@@ -610,6 +665,87 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
+/// CIEDE2000 between two L*a*b* colours (the formula as published by
+/// the CIE, with unit weights).
+pub fn delta_e2000_lab(c1: [f32; 3], c2: [f32; 3]) -> f32 {
+    let [l1, a1, b1] = c1.map(f64::from);
+    let [l2, a2, b2] = c2.map(f64::from);
+    let deg = std::f64::consts::PI / 180.0;
+    let c1s = (a1 * a1 + b1 * b1).sqrt();
+    let c2s = (a2 * a2 + b2 * b2).sqrt();
+    let cm = (c1s + c2s) / 2.0;
+    let g = 0.5 * (1.0 - (cm.powi(7) / (cm.powi(7) + 25f64.powi(7))).sqrt());
+    let a1p = a1 * (1.0 + g);
+    let a2p = a2 * (1.0 + g);
+    let c1p = (a1p * a1p + b1 * b1).sqrt();
+    let c2p = (a2p * a2p + b2 * b2).sqrt();
+    let hue = |b: f64, a: f64| {
+        if a == 0.0 && b == 0.0 {
+            0.0
+        } else {
+            let h = b.atan2(a) / deg;
+            if h < 0.0 {
+                h + 360.0
+            } else {
+                h
+            }
+        }
+    };
+    let h1p = hue(b1, a1p);
+    let h2p = hue(b2, a2p);
+    let dl = l2 - l1;
+    let dc = c2p - c1p;
+    let dh = if c1p * c2p == 0.0 {
+        0.0
+    } else {
+        let d = h2p - h1p;
+        if d.abs() <= 180.0 {
+            d
+        } else if d > 180.0 {
+            d - 360.0
+        } else {
+            d + 360.0
+        }
+    };
+    let dhh = 2.0 * (c1p * c2p).sqrt() * (dh * deg / 2.0).sin();
+    let lm = (l1 + l2) / 2.0;
+    let cmp = (c1p + c2p) / 2.0;
+    let hm = if c1p * c2p == 0.0 {
+        h1p + h2p
+    } else if (h1p - h2p).abs() <= 180.0 {
+        (h1p + h2p) / 2.0
+    } else if h1p + h2p < 360.0 {
+        (h1p + h2p + 360.0) / 2.0
+    } else {
+        (h1p + h2p - 360.0) / 2.0
+    };
+    let t = 1.0 - 0.17 * ((hm - 30.0) * deg).cos()
+        + 0.24 * ((2.0 * hm) * deg).cos()
+        + 0.32 * ((3.0 * hm + 6.0) * deg).cos()
+        - 0.20 * ((4.0 * hm - 63.0) * deg).cos();
+    let dtheta = 30.0 * (-((hm - 275.0) / 25.0).powi(2)).exp();
+    let rc = 2.0 * (cmp.powi(7) / (cmp.powi(7) + 25f64.powi(7))).sqrt();
+    let sl = 1.0 + 0.015 * (lm - 50.0).powi(2) / (20.0 + (lm - 50.0).powi(2)).sqrt();
+    let sc = 1.0 + 0.045 * cmp;
+    let sh = 1.0 + 0.015 * cmp * t;
+    let rt = -(2.0 * dtheta * deg).sin() * rc;
+    let (x, y, z) = (dl / sl, dc / sc, dhh / sh);
+    (x * x + y * y + z * z + rt * y * z).max(0.0).sqrt() as f32
+}
+
+/// sRGB (0 to 1) to OKLab `[L, a, b]`.
+pub fn rgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let (r, g, b) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
 pub fn rgb_to_lab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let (r, g, b) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
     let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
@@ -650,9 +786,51 @@ pub fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {
     ]
 }
 
+
+/// The ink a dot of `ink` (0 to 1) prints as with a midtone dot gain of
+/// `gain` (0.2 for "Dot Gain 20%"): a 50 % dot grows by `gain`, the ends
+/// stay where they are (#4561).
+pub fn dot_gain_ink(ink: f32, gain: f32) -> f32 {
+    let k = ink.clamp(0.0, 1.0);
+    (k + 4.0 * gain * k * (1.0 - k)).clamp(0.0, 1.0)
+}
+
+/// The midtone dot gain, in percent, of a grayscale profile named like
+/// "Dot Gain 20%" (any case, the space optional); `None` for others
+/// ("Gray Gamma 2.2", a profile file of another name).
+pub fn dot_gain_of_profile(name: &str) -> Option<f32> {
+    let lower = name.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("dot gain")?.trim();
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    digits.parse::<f32>().ok().filter(|g| (0.0..=100.0).contains(g))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_gain_profiles_darken_the_midtones_only() {
+        assert_eq!(dot_gain_of_profile("Dot Gain 20%"), Some(20.0));
+        assert_eq!(dot_gain_of_profile("dot gain 15 %"), Some(15.0));
+        assert_eq!(dot_gain_of_profile("Dot Gain 30%"), Some(30.0));
+        assert_eq!(dot_gain_of_profile("Gray Gamma 2.2"), None);
+        // A 50 % dot prints as 70 % with 20 % gain; paper and solid stay.
+        assert!((dot_gain_ink(0.5, 0.2) - 0.7).abs() < 1e-6);
+        assert_eq!(dot_gain_ink(0.0, 0.2), 0.0);
+        assert_eq!(dot_gain_ink(1.0, 0.2), 1.0);
+        // More gain, darker; the curve keeps its order.
+        assert!(dot_gain_ink(0.3, 0.3) > dot_gain_ink(0.3, 0.1));
+        let mut last = 0.0;
+        for i in 0..=20 {
+            let k = dot_gain_ink(i as f32 / 20.0, 0.3);
+            assert!(k >= last);
+            last = k;
+        }
+    }
 
     /// A colour with a component that is not a number (one a damaged
     /// file's gradient function gave) still has a screen colour: the
@@ -825,6 +1003,14 @@ mod tests {
     }
 
     #[test]
+    fn oklab_goes_there_and_back() {
+        for c in [Color::rgb8(200, 30, 30), Color::rgb8(12, 140, 230), Color::rgb8(250, 250, 240)] {
+            let back = Color::from_oklab(c.to_oklab());
+            assert_eq!(back.to_rgb8(), c.to_rgb8());
+        }
+    }
+
+    #[test]
     fn screen_red_is_outside_the_press_gamut() {
         assert!(!Color::rgb8(255, 0, 0).in_cmyk_gamut(2.0));
         assert!(!Color::rgb8(0, 0, 255).in_cmyk_gamut(2.0));
@@ -911,5 +1097,27 @@ mod tests {
             assert!((*a as i32 - b as i32).abs() <= 1, "{screen:?}");
         }
         assert!(e.rgb_profile().is_some());
+    }
+
+    /// Published test pairs of the CIEDE2000 formula (Sharma, Wu and
+    /// Dalal, 2005).
+    #[test]
+    fn delta_e2000_matches_the_published_pairs() {
+        let pairs = [
+            ([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485], 2.0425),
+            ([50.0, 3.1571, -77.2803], [50.0, 0.0, -82.7485], 2.8615),
+            ([50.0, 2.5, 0.0], [50.0, 0.0, -2.5], 4.3065),
+            ([50.0, 2.5, 0.0], [73.0, 25.0, -18.0], 27.1492),
+            ([60.2574, -34.0099, 36.2677], [60.4626, -34.1751, 39.4387], 1.2644),
+            ([22.7233, 20.0904, -46.694], [23.0331, 14.973, -42.5619], 2.0373),
+            ([90.8027, -2.0831, 1.441], [91.1528, -1.6435, 0.0447], 1.4441),
+        ];
+        for (a, b, want) in pairs {
+            let got = delta_e2000_lab(a, b);
+            assert!((got - want).abs() < 1e-3, "{a:?} {b:?}: {got} not {want}");
+        }
+        let red = Color::rgb8(255, 0, 0);
+        assert_eq!(red.delta_e2000(red), 0.0);
+        assert!(Color::BLACK.delta_e2000(Color::WHITE) > 99.0);
     }
 }

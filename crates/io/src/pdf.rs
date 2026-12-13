@@ -368,27 +368,91 @@ fn fnv1a(data: &[u8], seed: u64) -> u64 {
 
 /// RGB8 samples to CMYK8 with the built-in conversion.
 fn rgb_to_cmyk_bytes(rgb: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
-    for px in rgb.chunks_exact(3) {
-        let (r, g, b) = (
-            px[0] as f32 / 255.0,
-            px[1] as f32 / 255.0,
-            px[2] as f32 / 255.0,
-        );
-        let k = 1.0 - r.max(g).max(b);
-        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if k >= 1.0 - 1e-6 {
-            out.extend_from_slice(&[0, 0, 0, 255]);
-        } else {
-            out.extend_from_slice(&[
-                q((1.0 - r - k) / (1.0 - k)),
-                q((1.0 - g - k) / (1.0 - k)),
-                q((1.0 - b - k) / (1.0 - k)),
-                q(k),
-            ]);
+    // The inks the drawing's own RGB to CMYK conversion gives (the colour
+    // profiles, else the press model), as for vector colours: the plain
+    // formula put every dark into black ink alone, which prints and
+    // shows much lighter than the drawing (#5540).
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let ink = |r: u8, g: u8, b: u8| -> [u8; 4] {
+        match Color::rgb8(r, g, b).convert_to("CMYK") {
+            Color::Cmyk { c, m, y, k } => [byte(c), byte(m), byte(y), byte(k)],
+            _ => plain_cmyk(r, g, b),
+        }
+    };
+    let pixels = rgb.len() / 3;
+    let mut out = Vec::with_capacity(pixels * 4);
+    if pixels <= CMYK_EXACT_PIXELS {
+        let mut seen: std::collections::HashMap<[u8; 3], [u8; 4]> = std::collections::HashMap::new();
+        for px in rgb.chunks_exact(3) {
+            let key = [px[0], px[1], px[2]];
+            let v = *seen.entry(key).or_insert_with(|| ink(px[0], px[1], px[2]));
+            out.extend_from_slice(&v);
+        }
+        return out;
+    }
+    // A big picture: the conversion on a grid, each pixel blended from
+    // the 8 grid points around it.
+    let n = CMYK_GRID;
+    let step = 255.0 / (n - 1) as f32;
+    let mut grid: Vec<[f32; 4]> = Vec::with_capacity(n * n * n);
+    for r in 0..n {
+        for g in 0..n {
+            for b in 0..n {
+                let q = |i: usize| (i as f32 * step).round() as u8;
+                grid.push(ink(q(r), q(g), q(b)).map(f32::from));
+            }
         }
     }
+    let at = |r: usize, g: usize, b: usize| grid[(r * n + g) * n + b];
+    let pos = |v: u8| {
+        let x = f32::from(v) / step;
+        let i = (x.floor() as usize).min(n - 2);
+        (i, x - i as f32)
+    };
+    for px in rgb.chunks_exact(3) {
+        let (ri, rf) = pos(px[0]);
+        let (gi, gf) = pos(px[1]);
+        let (bi, bf) = pos(px[2]);
+        let mut acc = [0.0f32; 4];
+        for (dr, wr) in [(0, 1.0 - rf), (1, rf)] {
+            for (dg, wg) in [(0, 1.0 - gf), (1, gf)] {
+                for (db, wb) in [(0, 1.0 - bf), (1, bf)] {
+                    let w = wr * wg * wb;
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let v = at(ri + dr, gi + dg, bi + db);
+                    for (a, x) in acc.iter_mut().zip(v) {
+                        *a += w * x;
+                    }
+                }
+            }
+        }
+        out.extend(acc.map(|v| v.round().clamp(0.0, 255.0) as u8));
+    }
     out
+}
+
+/// Pictures up to this many pixels have each colour converted on its
+/// own; bigger ones go through a grid ([`CMYK_GRID`] points a side).
+const CMYK_EXACT_PIXELS: usize = 1 << 16;
+const CMYK_GRID: usize = 33;
+
+/// CMYK of an RGB colour by the plain formula (all the grey in black).
+fn plain_cmyk(r: u8, g: u8, b: u8) -> [u8; 4] {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let k = 1.0 - r.max(g).max(b);
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if k >= 1.0 - 1e-6 {
+        [0, 0, 0, 255]
+    } else {
+        [
+            q((1.0 - r - k) / (1.0 - k)),
+            q((1.0 - g - k) / (1.0 - k)),
+            q((1.0 - b - k) / (1.0 - k)),
+            q(k),
+        ]
+    }
 }
 
 /// PDF date string for now (UTC).
@@ -684,12 +748,12 @@ impl PageWriter<'_> {
     /// dictionary names it: a sampled function (type 0, a stream of
     /// [`SAMPLED_FUNCTION_SIZE`] colours) when the colours follow a hue
     /// path, a smooth transition or an acceleration, otherwise the
-    /// stitching function over the stops, inline. A stepped fountain
+    /// stitching function over the stops, inline. A stepped or sharp fountain
     /// takes the stitching function too: its bands are the function's
     /// constant segments, exact where a sampled function's values would
     /// be interpolated between.
     fn fountain_function(&mut self, ft: &tracedraw_core::Fountain, cmyk: bool) -> String {
-        if ft.has_blend_options() && !ft.stepped() {
+        if ft.has_blend_options() && !ft.hard_edged() {
             let id = sampled_function_in(ft, self.pdf, cmyk);
             return format!("{id} 0 R");
         }
@@ -1029,7 +1093,22 @@ impl PageWriter<'_> {
             return;
         }
         if !shape.effects.is_empty() {
-            let ev = tracedraw_core::live::evaluate(shape);
+            // A blur, an inner glow, a soft edge, a halftone or grain on
+            // the object's own pixels has no PDF form: the object goes in
+            // as a picture of it with its effects, as the drawing window
+            // draws it (they were left out, the object sharp and plain).
+            // Without transparency in the file the page flattening draws
+            // it.
+            if self.pdf.allow_alpha && drawn_on_its_pixels(shape) {
+                let reach = crate::drawn_effects_reach(shape);
+                if let Some(raster) =
+                    raster_within(shape, parent, self.symbols, SHADOW_DPI, reach)
+                {
+                    self.shape(&raster, Affine::IDENTITY);
+                }
+                return;
+            }
+            let ev = tracedraw_core::live::evaluate_with(shape, self.symbols);
             // An object whose effects draw objects of their own (the body
             // of an extrusion, a contour's steps) casts the shadow of all
             // of it, once, beneath all of it, as the drawing window draws
@@ -1039,6 +1118,15 @@ impl PageWriter<'_> {
                 && !matches!(ev.main.kind, ShapeKind::Bitmap { .. });
             if whole {
                 self.drop_shadow(shape, parent);
+            }
+            // Outer shadows and glows beneath the object, as pictures
+            // like its drop shadow (they were left out of the file).
+            for sh in effect_shadows(&shape.effects) {
+                let mut caster = ev.main.clone();
+                caster.effects.clear();
+                caster.shadow = Some(sh);
+                caster.opacity = shape.opacity;
+                self.drop_shadow(&caster, parent);
             }
             for b in &ev.below {
                 let mut b = b.clone();
@@ -1070,6 +1158,23 @@ impl PageWriter<'_> {
                         fade = Some((crate::svg::average_luminance(mask) as f64, *target));
                         mask_fill = Some(mask.clone());
                         blend = pdf_blend_mode(*merge);
+                        // Invert lays the object's opposite colours over
+                        // what lies beneath (#5778): its colours go out
+                        // turned round and drawn normally. A picture has
+                        // pixels no colour reaches, so an object holding
+                        // one keeps the nearest blend.
+                        if *merge == tracedraw_core::live::MergeMode::Invert
+                            && !holds_picture(&main)
+                        {
+                            tracedraw_core::color_convert::map_shape_colors(
+                                &mut main,
+                                &|c: Color| {
+                                    let [r, g, b] = c.to_rgb8();
+                                    Color::rgb8(255 - r, 255 - g, 255 - b)
+                                },
+                            );
+                            blend = "Normal";
+                        }
                     }
                     tracedraw_core::live::Effect::Lens(
                         tracedraw_core::live::Lens::Transparency { rate, color },
@@ -1141,6 +1246,9 @@ impl PageWriter<'_> {
                     self.shape(&part, parent);
                 }
             }
+            // The inner shadow over the object, cut to its shape (#5226:
+            // it was left out of the file).
+            self.inner_shadow(&ev.main, &shape.effects, parent);
             for a in &ev.above {
                 let mut a = a.clone();
                 a.effects.clear();
@@ -1617,6 +1725,76 @@ impl PageWriter<'_> {
         pic.fill = Fill::None;
         pic.stroke = None;
         let blend = pdf_blend_mode(sh.merge);
+        if blend != "Normal" {
+            let name = format!("GS{}", self.gstates.len());
+            let id = self
+                .pdf
+                .add_str(format!("<< /Type /ExtGState /BM /{blend} >>"));
+            self.gstates.push((name.clone(), id));
+            let _ = writeln!(self.content, "q\n/{name} gs");
+            self.shape(&pic, Affine::IDENTITY);
+            self.content.push_str("Q\n");
+        } else {
+            self.shape(&pic, Affine::IDENTITY);
+        }
+    }
+
+    /// The inner shadow of `main` (the first `Effect::InnerShadow` of
+    /// `effects`, `main` placed by `parent`) as the drawing window draws
+    /// it over the object: a picture with a soft mask at [`SHADOW_DPI`],
+    /// cut to the object's shape, merged by the shadow's merge mode
+    /// (#5226). Without transparency in the file the page flattening has
+    /// drawn it already.
+    fn inner_shadow(
+        &mut self,
+        main: &Shape,
+        effects: &[tracedraw_core::live::Effect],
+        parent: Affine,
+    ) {
+        let Some(e) = effects
+            .iter()
+            .find(|e| matches!(e, tracedraw_core::live::Effect::InnerShadow { .. }))
+        else {
+            return;
+        };
+        let tracedraw_core::live::Effect::InnerShadow { merge, .. } = e else {
+            return;
+        };
+        if !self.pdf.allow_alpha || main.opacity <= 0.0 {
+            return;
+        }
+        let mut placed = main.clone();
+        placed.transform = parent * main.transform;
+        placed.effects = vec![e.clone()];
+        use tracedraw_core::geometry::Shape as _;
+        let area = placed.page_path().bounding_box();
+        if misses(area, self.media) {
+            return;
+        }
+        let area_in2 = (area.width() / 25.4) * (area.height() / 25.4);
+        let dpi = SHADOW_DPI
+            .min((40.0e6 / area_in2.max(1e-9)).sqrt())
+            .max(1.0);
+        let Some((rect, pm)) = tracedraw_render::render_inner_shadow_image(&placed, dpi) else {
+            return;
+        };
+        let Ok(png) = pm.encode_png() else {
+            return;
+        };
+        let mut pic = Shape::new(
+            main.id,
+            ShapeKind::Bitmap {
+                rect,
+                width_px: pm.width(),
+                height_px: pm.height(),
+                png: png.into(),
+                fx: None,
+            },
+        );
+        pic.fill = Fill::None;
+        pic.stroke = None;
+        pic.opacity = main.opacity;
+        let blend = pdf_blend_mode(*merge);
         if blend != "Normal" {
             let name = format!("GS{}", self.gstates.len());
             let id = self
@@ -2163,7 +2341,7 @@ fn stitching_function_in(ft: &tracedraw_core::Fountain, cmyk_only: bool) -> Stri
 /// colour of no ink at all (white). Not one whose colours follow a hue
 /// path or a smooth blend, which a spot tint cannot.
 fn one_spot_ink(ft: &tracedraw_core::Fountain) -> Option<u32> {
-    if ft.has_blend_options() && !ft.stepped() {
+    if ft.has_blend_options() && !ft.hard_edged() {
         return None;
     }
     let mut ink = None;
@@ -2699,6 +2877,77 @@ const MASK_DPI: f64 = 300.0;
 /// The resolution drop shadows are drawn at in PDF output.
 const SHADOW_DPI: f64 = 300.0;
 
+/// The outer shadows and glows among `effects`, as the drop shadows the
+/// drawing window draws them with beneath the object.
+pub(crate) fn effect_shadows(
+    effects: &[tracedraw_core::live::Effect],
+) -> Vec<tracedraw_core::Shadow> {
+    use tracedraw_core::live::Effect;
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::OuterShadow {
+                offset,
+                color,
+                opacity,
+                blur,
+                merge,
+            } => Some(tracedraw_core::Shadow {
+                offset: *offset,
+                opacity: *opacity,
+                blur: *blur,
+                color: *color,
+                merge: *merge,
+                ..Default::default()
+            }),
+            Effect::Glow {
+                inner: false,
+                color,
+                opacity,
+                blur,
+                merge,
+            } => Some(tracedraw_core::Shadow {
+                offset: tracedraw_core::geometry::Vec2::ZERO,
+                opacity: *opacity,
+                blur: *blur,
+                color: *color,
+                merge: *merge,
+                feather_direction: tracedraw_core::shadow::FeatherDirection::Outside,
+                ..Default::default()
+            }),
+            _ => None,
+        })
+        .filter(|sh| sh.opacity.is_finite() && sh.opacity > 0.0)
+        .collect()
+}
+
+/// Effects drawn on the object's own pixels that a PDF has no form for:
+/// a blur, an inner glow, a soft edge, a halftone, grain.
+fn drawn_on_its_pixels(s: &Shape) -> bool {
+    use tracedraw_core::live::Effect;
+    crate::needs_picture(s)
+        || s.effects.iter().any(|e| match e {
+            Effect::GaussianBlur { radius, pins } => {
+                tracedraw_core::live::blur_reach(*radius, pins) > 0.0
+            }
+            Effect::Glow { inner: true, opacity, .. } => *opacity > 0.0,
+            Effect::Feather { radius } => *radius > 0.0,
+            _ => false,
+        })
+}
+
+/// Whether `s` is or holds a picture (at any depth).
+fn holds_picture(s: &Shape) -> bool {
+    match &s.kind {
+        ShapeKind::Bitmap { .. } => true,
+        ShapeKind::Group { children } => children.iter().any(holds_picture),
+        ShapeKind::ClipFrame { frame, contents } => {
+            holds_picture(frame) || contents.iter().any(holds_picture)
+        }
+        _ => false,
+    }
+}
+
 /// The PDF blend mode closest to a merge mode (the drawing window's blend
 /// for it, see `tracedraw_render::merge_blend`), of a shadow or a
 /// transparency. Modes with no PDF blend draw normally.
@@ -2736,7 +2985,21 @@ pub(crate) fn raster_of(
     symbols: &[tracedraw_core::Symbol],
     dpi: f64,
 ) -> Option<Shape> {
-    let b = parent.transform_rect_bbox(shape.bounds());
+    raster_within(shape, parent, symbols, dpi, 0.0)
+}
+
+/// [`raster_of`] covering `reach` mm more each way, for what the object's
+/// effects draw past its outline (a shadow, a glow, a blur).
+pub(crate) fn raster_within(
+    shape: &Shape,
+    parent: Affine,
+    symbols: &[tracedraw_core::Symbol],
+    dpi: f64,
+    reach: f64,
+) -> Option<Shape> {
+    let b = parent
+        .transform_rect_bbox(shape.bounds())
+        .inflate(reach.max(0.0), reach.max(0.0));
     if !(b.width() > 0.0 && b.height() > 0.0 && b.width().is_finite() && b.height().is_finite()) {
         return None;
     }
@@ -3109,7 +3372,7 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
             // would describe another press.
             profile_condition(icc)
         } else {
-            "CGATS TR 001".to_string()
+            DEFAULT_CONDITION.to_string()
         };
         let profile_ref = profile.map(|icc| {
             let n = icc_channels(icc);
@@ -3119,7 +3382,16 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         // A press the ICC registry names goes by its registered name, the
         // condition as given (a profile's name, say) staying beside it
         // (#3829).
-        let identifier = registered_condition(&condition).unwrap_or(&condition);
+        // Without a profile the identifier must be a press the registry
+        // names, or the file is no PDF/X (#5545): a condition that names
+        // none (the built-in "Generic CMYK (open)" conversion, a profile
+        // whose file is not on this computer) goes out for the default
+        // press, its own name kept as the condition.
+        let identifier = match (registered_condition(&condition), profile) {
+            (Some(id), _) => id,
+            (None, Some(_)) => condition.as_str(),
+            (None, None) => DEFAULT_CONDITION,
+        };
         let intent = pdf.add_str(format!(
             "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier {} /OutputCondition {} /RegistryName (http://www.color.org) /Info {}{} >>",
             pdf_text_any(identifier),
@@ -3187,6 +3459,10 @@ fn output_profile<'a>(opts: &'a PdfOptions, doc: &'a Document) -> Option<&'a [u8
             .filter(|icc| icc_channels(icc) == 4)
     })
 }
+
+/// The press a PDF/X file is made for when none is given, or the one
+/// given is not registered and no profile goes with it (#5545).
+const DEFAULT_CONDITION: &str = "CGATS TR 001";
 
 /// The name the ICC characterization data registry gives the printing
 /// condition `name` stands for: a registered name itself, or the name of
@@ -4565,6 +4841,44 @@ mod tests {
         out
     }
 
+    #[test]
+    fn an_inner_shadow_goes_in_over_its_object() {
+        // #5226: an object's inner shadow was left out of the PDF.
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let id = doc.ids_mut().shape();
+        let mut s = Shape::new(
+            id,
+            ShapeKind::Rect {
+                rect: Rect::new(20.0, 20.0, 60.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        s.stroke = None;
+        s.effects = vec![tracedraw_core::live::Effect::InnerShadow {
+            offset: tracedraw_core::geometry::Vec2::new(2.0, -2.0),
+            color: Color::rgb8(0, 0, 255),
+            opacity: 0.8,
+            blur: 1.0,
+            merge: tracedraw_core::live::MergeMode::Normal,
+            spread: 0.0,
+        }];
+        doc.layer_mut(layer).unwrap().shapes.push(s);
+        let bytes = document_to_pdf(&doc);
+        let content = page_content(&bytes);
+        let fill = content.find("1 0 0 rg").expect("the object's fill");
+        let draw = content.find(" cm /Im0 Do").expect("the inner shadow's picture");
+        assert!(fill < draw, "the shadow over the object");
+        let images = image_streams(&bytes);
+        let mask = images
+            .iter()
+            .find(|(d, _)| d.contains("/DeviceGray"))
+            .expect("a soft mask");
+        assert!(mask.1.iter().any(|a| *a > 100), "the shadow shows");
+    }
+
     /// A drop shadow reaches the PDF: a blurred picture in the shadow's
     /// colour with its opacity in a soft mask, under the object, over the
     /// shadow's area, multiplied (#1029: the shadow showed only once
@@ -4846,6 +5160,13 @@ mod pdfx_tests {
             let fill = content.find("0 0 1 rg").expect("the blue fill");
             assert!(gs < fill, "{merge:?}: the state before the object");
         }
+        // #5778: Invert goes out as the opposite colour drawn normally
+        // (the blue rectangle yellow), as the drawing window lays it over.
+        let bytes = document_to_pdf(&doc_with(MergeMode::Invert));
+        assert!(!String::from_utf8_lossy(&bytes).contains("/BM"));
+        let content = page_content(&bytes);
+        assert!(content.contains("1 1 0 rg"), "{content}");
+        assert!(!content.contains("0 0 1 rg"), "{content}");
         // #1238: Add goes out as Screen, the nearest blend.
         let bytes = document_to_pdf(&doc_with(MergeMode::Add));
         assert!(String::from_utf8_lossy(&bytes).contains("/BM /Screen"));
@@ -4863,6 +5184,82 @@ mod pdfx_tests {
         };
         let bytes = document_to_pdf_with(&doc_with(MergeMode::Screen), &opts);
         assert!(!String::from_utf8_lossy(&bytes).contains("/BM"));
+    }
+
+    /// An outer shadow or glow goes in as a picture beneath the object, as
+    /// a drop shadow does, the object drawn over it as it is; a blur
+    /// makes the object a picture of it. Both were left out of the file.
+    #[test]
+    fn outer_shadows_and_blurs_go_in_as_pictures() {
+        use tracedraw_core::live::Effect;
+        let doc_with = |e: Effect| {
+            let mut doc = doc_with_transparent_rect();
+            let top = &mut doc.pages[0].layers[0].shapes[1];
+            top.opacity = 1.0;
+            top.effects.push(e);
+            doc
+        };
+        let images = |bytes: &[u8]| String::from_utf8_lossy(bytes).matches("/Subtype /Image").count();
+        let plain = document_to_pdf(&doc_with_transparent_rect());
+        assert_eq!(images(&plain), 0);
+        let bytes = document_to_pdf(&doc_with(Effect::OuterShadow {
+            offset: tracedraw_core::geometry::Vec2::new(2.0, -2.0),
+            color: Color::BLACK,
+            opacity: 0.6,
+            blur: 3.0,
+            merge: Default::default(),
+        }));
+        assert!(images(&bytes) >= 1);
+        let content = page_content(&bytes);
+        let pic = content.find(" Do").expect("the shadow");
+        let fill = content.find("0 0 1 rg").expect("the blue object, still drawn");
+        assert!(pic < fill, "the shadow beneath: {content}");
+        let bytes = document_to_pdf(&doc_with(Effect::GaussianBlur { radius: 2.0, pins: Vec::new() }));
+        assert!(images(&bytes) >= 1);
+        assert!(!page_content(&bytes).contains("0 0 1 rg"), "the object as a picture");
+    }
+
+    /// #5540: a picture's pixels go to CMYK as the drawing's colours do,
+    /// darks with colour inks under the black, not black ink alone (which
+    /// shows and prints much lighter); a big picture's grid lands close.
+    #[test]
+    fn cmyk_pictures_get_the_drawings_own_inks() {
+        let px: [[u8; 3]; 4] = [[30, 30, 30], [60, 60, 60], [200, 40, 60], [250, 250, 250]];
+        let small: Vec<u8> = px.iter().flatten().copied().collect();
+        let got = rgb_to_cmyk_bytes(&small);
+        for (i, p) in px.iter().enumerate() {
+            let Color::Cmyk { c, m, y, k } = Color::rgb8(p[0], p[1], p[2]).convert_to("CMYK")
+            else {
+                panic!("not CMYK");
+            };
+            let want = [c, m, y, k].map(|v| (v * 255.0).round() as u8);
+            assert_eq!(&got[i * 4..i * 4 + 4], &want, "{p:?}");
+        }
+        // The darks show as dark as in the drawing: the plain formula's
+        // inks show lighter.
+        let shown = |v: &[u8]| {
+            let f = |i: usize| f32::from(v[i]) / 255.0;
+            let [r, g, b] = Color::Cmyk { c: f(0), m: f(1), y: f(2), k: f(3) }.to_rgb8();
+            (i32::from(r) + i32::from(g) + i32::from(b)) / 3
+        };
+        for (i, p) in [[30u8, 30, 30], [60, 60, 60], [200, 40, 60]].iter().enumerate() {
+            let ours = shown(&got[i * 4..i * 4 + 4]);
+            let plain = shown(&plain_cmyk(p[0], p[1], p[2]));
+            assert!(ours < plain, "{p:?}: {ours} vs {plain}");
+            let want = (i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])) / 3;
+            assert!((ours - want).abs() <= 6, "{p:?}: {ours}");
+        }
+        // A picture past the exact limit: the grid's inks show within a
+        // few steps of the same colours.
+        let mut big = Vec::with_capacity((CMYK_EXACT_PIXELS + 4) * 3);
+        for _ in 0..CMYK_EXACT_PIXELS / 4 + 1 {
+            big.extend_from_slice(&small);
+        }
+        let grid = rgb_to_cmyk_bytes(&big);
+        for i in 0..4 {
+            let (a, b) = (shown(&grid[i * 4..i * 4 + 4]), shown(&got[i * 4..i * 4 + 4]));
+            assert!((a - b).abs() <= 4, "{:?} {:?}", &grid[..16], got);
+        }
     }
 
     #[test]
@@ -5246,7 +5643,11 @@ mod pdfx_tests {
                 ..Default::default()
             },
         );
-        assert!(text.contains("/OutputConditionIdentifier (House press)"));
+        // A press the registry does not name, with no profile, cannot be
+        // the identifier of a PDF/X file (#5545): the default press is,
+        // the name staying as the condition.
+        assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"), "{text}");
+        assert!(text.contains("/OutputCondition (House press)"), "{text}");
     }
 
     #[test]

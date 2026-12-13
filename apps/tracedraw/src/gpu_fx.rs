@@ -3,7 +3,7 @@
 //! option on and the window drawn on a graphics card, the blur of a large
 //! drop shadow shown on screen, the slowest step of drawing it, goes to
 //! the card as a compute shader. The shader adds up the same pixels and
-//! rounds down as the CPU does, so the screen shows exactly the pixels an
+//! rounds as the CPU does, so the screen shows exactly the pixels an
 //! export (always drawn on the CPU) holds. Whatever the card cannot do (a
 //! layer larger than it takes, a lost device, a driver error) falls back
 //! to the CPU. See docs/behavior/gpu-effects.md.
@@ -20,9 +20,12 @@ const MAX_RADIUS: u32 = 128;
 /// Pixels a workgroup keeps in shared memory (`cache` in the shader): a
 /// tile and the widest radius either side.
 const CACHE: u32 = TILE + 2 * MAX_RADIUS;
+/// Keep at most 12 MiB across the three pixel buffers. Larger draws use
+/// a temporary set and do not leave it on the card between frames.
+const MAX_CACHED_BUFFER_BYTES: u64 = 4 << 20;
 
 /// One pass of the box blur: each pixel of row (or column) `o` the
-/// average, rounded down, of the `2r + 1` pixels about it, the edge
+/// average, rounded to the nearest level, of the `2r + 1` pixels about it, the edge
 /// pixels repeated, as `tracedraw_render::box_blur_passes` works it out.
 /// A workgroup first reads its tile and `r` pixels either side into
 /// shared memory.
@@ -66,7 +69,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var k = 0u; k <= 2u * p.r; k++) {
         acc += cache[li + k];
     }
-    let q = acc / vec4<u32>(2u * p.r + 1u);
+    let span = 2u * p.r + 1u;
+    let q = (acc + vec4<u32>(span / 2u)) / vec4<u32>(span);
     dst[index(o, i)] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
 }
 "#;
@@ -81,8 +85,90 @@ pub struct GpuBlur {
     enabled: AtomicBool,
     /// Set once the card failed: the CPU blurs from then on.
     broken: AtomicBool,
-    /// One blur at a time: the bands of a page drawn at once take turns.
-    turn: Mutex<()>,
+    /// One blur may use the buffers and map the readback at a time.
+    buffers: Mutex<Option<BlurBuffers>>,
+    /// Disabling the option can happen while a worker holds the buffers.
+    release_pending: AtomicBool,
+}
+
+struct BlurBuffers {
+    capacity: u64,
+    a: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    horizontal: wgpu::Buffer,
+    vertical: wgpu::Buffer,
+    /// These own the references to both storage buffers, including b.
+    groups: [wgpu::BindGroup; 2],
+}
+
+impl BlurBuffers {
+    fn new(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, capacity: u64) -> Self {
+        use wgpu::BufferUsages as Usage;
+
+        let buffer = |label, size, usage| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let a = buffer(
+            "shadow blur a",
+            capacity,
+            Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+        );
+        let b = buffer("shadow blur b", capacity, Usage::STORAGE);
+        let readback = buffer("shadow blur read", capacity, Usage::MAP_READ | Usage::COPY_DST);
+        let horizontal = buffer("shadow blur horizontal", 16, Usage::UNIFORM | Usage::COPY_DST);
+        let vertical = buffer("shadow blur vertical", 16, Usage::UNIFORM | Usage::COPY_DST);
+        let group = |params: &wgpu::Buffer, from: &wgpu::Buffer, to: &wgpu::Buffer| {
+            d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow blur"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: from.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: to.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let groups = [group(&horizontal, &a, &b), group(&vertical, &b, &a)];
+        Self {
+            capacity,
+            a,
+            readback,
+            horizontal,
+            vertical,
+            groups,
+        }
+    }
+}
+
+fn cached_capacity(size: u64, limits: &wgpu::Limits) -> Option<u64> {
+    let limit = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size)
+        .min(MAX_CACHED_BUFFER_BYTES);
+    let limit = limit / 4 * 4;
+    (size <= limit).then(|| size.next_power_of_two().min(limit))
+}
+
+fn blur_params(w: u32, h: u32, radius: u32, horizontal: u32) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    for (out, word) in bytes.chunks_exact_mut(4).zip([w, h, radius, horizontal]) {
+        out.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
 }
 
 /// Whether a device with `limits` can run the blur's compute shader: two
@@ -159,14 +245,41 @@ impl GpuBlur {
             layout,
             enabled: AtomicBool::new(false),
             broken: AtomicBool::new(false),
-            turn: Mutex::new(()),
+            buffers: Mutex::new(None),
+            release_pending: AtomicBool::new(false),
         })
     }
 
+    fn set_enabled(&self, enabled: bool) {
+        let was_enabled = self.enabled.swap(enabled, Ordering::AcqRel);
+        if !enabled {
+            if was_enabled {
+                self.release_pending.store(true, Ordering::Release);
+            }
+            self.try_release_buffers();
+        }
+    }
+
+    fn try_release_buffers(&self) {
+        if !self.release_pending.load(Ordering::Acquire) || self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        // Retry on the next call when a blur still owns the workspace.
+        if let Ok(mut buffers) = self.buffers.try_lock() {
+            if !self.enabled.load(Ordering::Acquire) {
+                self.discard_buffers(&mut buffers);
+            }
+        }
+    }
+
+    fn discard_buffers(&self, buffers: &mut Option<BlurBuffers>) {
+        *buffers = None;
+        self.release_pending.store(false, Ordering::Release);
+    }
+
     /// Whether a layer `w` x `h` blurred with `radius` fits the card.
-    fn fits(&self, w: u32, h: u32, radius: u32) -> bool {
+    fn fits(&self, w: u32, h: u32, radius: u32, bytes: u64) -> bool {
         let limits = self.device.limits();
-        let bytes = (w as u64) * (h as u64) * 4;
         let groups = limits.max_compute_workgroups_per_dimension;
         w > 0
             && h > 0
@@ -177,61 +290,41 @@ impl GpuBlur {
             && w.max(h) <= groups
     }
 
-    /// The blur, `None` when the card did not do it.
-    fn run(&self, data: &[u8], w: u32, h: u32, radius: u32, passes: u32) -> Option<Vec<u8>> {
-        use wgpu::util::DeviceExt as _;
+    /// Dispatch the blur and copy the validated readback into the layer.
+    /// Record the copy before unmapping, so a cleanup failure cannot
+    /// cause this already blurred layer to be blurred again on the CPU.
+    fn run(
+        &self,
+        cached: &mut Option<BlurBuffers>,
+        data: &mut [u8],
+        size: [u32; 2],
+        radius: u32,
+        passes: u32,
+        copied: &mut bool,
+    ) -> Option<()> {
+        let [w, h] = size;
         let d = &self.device;
-        let size = data.len() as u64;
-        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let a = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shadow blur a"),
-            contents: data,
-            usage: usage | wgpu::BufferUsages::COPY_DST,
-        });
-        let b = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow blur b"),
-            size,
-            usage,
-            mapped_at_creation: false,
-        });
-        let params = |horizontal: u32| {
-            let words = [w, h, radius, horizontal];
-            let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
-            d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("shadow blur params"),
-                contents: &bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
+        // An error of the card here makes this blur fail, so the CPU does
+        // it, instead of reaching the window's handler (#5429).
+        let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let bytes = data.len() as u64;
+        let temporary;
+        let buffers: &BlurBuffers = if let Some(capacity) = cached_capacity(bytes, &d.limits()) {
+            if cached.as_ref().is_some_and(|b| b.capacity < bytes) {
+                *cached = None;
+            }
+            cached.get_or_insert_with(|| BlurBuffers::new(d, &self.layout, capacity))
+        } else {
+            *cached = None;
+            temporary = BlurBuffers::new(d, &self.layout, bytes);
+            &temporary
         };
-        let (ph, pv) = (params(1), params(0));
-        let group = |p: &wgpu::Buffer, from: &wgpu::Buffer, to: &wgpu::Buffer| {
-            d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shadow blur"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: p.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: from.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: to.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        // Horizontal from a to b, vertical back to a.
-        let (gh, gv) = (group(&ph, &a, &b), group(&pv, &b, &a));
-        let read = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow blur read"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        self.queue.write_buffer(&buffers.a, 0, data);
+        self.queue
+            .write_buffer(&buffers.horizontal, 0, &blur_params(w, h, radius, 1));
+        self.queue
+            .write_buffer(&buffers.vertical, 0, &blur_params(w, h, radius, 0));
         let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("shadow blur"),
         });
@@ -242,56 +335,87 @@ impl GpuBlur {
             });
             pass.set_pipeline(&self.pipeline);
             for _ in 0..passes {
-                pass.set_bind_group(0, &gh, &[]);
+                pass.set_bind_group(0, &buffers.groups[0], &[]);
                 pass.dispatch_workgroups(w.div_ceil(TILE), h, 1);
-                pass.set_bind_group(0, &gv, &[]);
+                pass.set_bind_group(0, &buffers.groups[1], &[]);
                 pass.dispatch_workgroups(h.div_ceil(TILE), w, 1);
             }
         }
-        enc.copy_buffer_to_buffer(&a, 0, &read, 0, size);
+        enc.copy_buffer_to_buffer(&buffers.a, 0, &buffers.readback, 0, bytes);
         let index = self.queue.submit([enc.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        read.map_async(wgpu::MapMode::Read, .., move |r| {
-            let _ = tx.send(r.is_ok());
-        });
-        d.poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
-            timeout: Some(std::time::Duration::from_secs(5)),
-        })
-        .ok()?;
-        if !rx.recv_timeout(std::time::Duration::from_secs(5)).ok()? {
+        let failed = [memory, validation].map(|g| pollster::block_on(g.pop()));
+        if let Some(e) = failed.iter().flatten().next() {
+            log::warn!("the graphics card could not blur a shadow: {e}");
             return None;
         }
-        let out = read.get_mapped_range(..).ok()?.to_vec();
-        read.unmap();
-        (out.len() == data.len()).then_some(out)
+        // Keep cleanup errors local too, including a device loss while
+        // cancelling a map that timed out.
+        let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let read = buffers.readback.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r.is_ok());
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        let waited = d
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(timeout),
+            })
+            .is_ok();
+        let mapped = if waited {
+            rx.recv_timeout(timeout).ok()
+        } else {
+            rx.try_recv().ok()
+        };
+        if waited && mapped == Some(true) {
+            if let Some(out) = read.get_mapped_range().ok().filter(|out| out.len() == data.len()) {
+                data.copy_from_slice(&out);
+                *copied = true;
+            }
+        }
+        if mapped != Some(false) {
+            // The mapped view above has dropped. On a timeout with no
+            // callback yet, unmapping cancels the outstanding request.
+            buffers.readback.unmap();
+        }
+        let failed = [memory, validation].map(|g| pollster::block_on(g.pop()));
+        (*copied && failed.iter().all(Option::is_none)).then_some(())
     }
 }
 
 impl tracedraw_render::accel::BlurAccelerator for GpuBlur {
     fn box_blur(&self, data: &mut [u8], w: u32, h: u32, radius: u32, passes: u32) -> bool {
-        if !self.enabled.load(Ordering::Relaxed)
+        let bytes = data.len() as u64;
+        if !self.enabled.load(Ordering::Acquire)
             || self.broken.load(Ordering::Relaxed)
-            || data.len() as u64 != (w as u64) * (h as u64) * 4
-            || !self.fits(w, h, radius)
+            || (u64::from(w) * u64::from(h)).checked_mul(4) != Some(bytes)
+            || !self.fits(w, h, radius, bytes)
         {
             return false;
         }
-        let _turn = self.turn.lock();
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run(data, w, h, radius, passes)
-        }));
-        match done {
-            Ok(Some(out)) => {
-                data.copy_from_slice(&out);
-                true
-            }
-            _ => {
-                log::warn!("the graphics card could not blur a shadow; the CPU blurs from now on");
-                self.broken.store(true, Ordering::Relaxed);
-                false
-            }
+        // Let other render workers keep going on the CPU instead of
+        // queuing behind this readback.
+        let Ok(mut buffers) = self.buffers.try_lock() else {
+            return false;
+        };
+        if !self.enabled.load(Ordering::Acquire) || self.broken.load(Ordering::Relaxed) {
+            self.discard_buffers(&mut buffers);
+            return false;
         }
+        let mut copied = false;
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run(&mut buffers, data, [w, h], radius, passes, &mut copied)
+        }));
+        if !matches!(done, Ok(Some(()))) {
+            log::warn!("the graphics card could not blur a shadow; the CPU blurs from now on");
+            self.broken.store(true, Ordering::Relaxed);
+            self.discard_buffers(&mut buffers);
+        }
+        drop(buffers);
+        self.try_release_buffers();
+        copied
     }
 }
 
@@ -325,7 +449,7 @@ pub fn set_enabled(on: bool) {
             2 => true,
             _ => on,
         };
-        b.enabled.store(on, Ordering::Relaxed);
+        b.set_enabled(on);
     }
 }
 
@@ -344,7 +468,7 @@ pub fn force(on: Option<bool>) {
         Ordering::Relaxed,
     );
     if let (Some(b), Some(on)) = (BLUR.get(), on) {
-        b.enabled.store(on, Ordering::Relaxed);
+        b.set_enabled(on);
     }
 }
 
@@ -394,6 +518,25 @@ mod tests {
         assert!(!limits_allow(&small));
         // The shader's shared memory is the size checked.
         assert!(SHADER.contains(&format!("array<vec4<u32>, {CACHE}>")));
+    }
+
+    #[test]
+    fn retained_buffer_capacity_respects_the_budget_and_device_limits() {
+        let limits = wgpu::Limits::default();
+        assert_eq!(cached_capacity(1028, &limits), Some(2048));
+        assert_eq!(
+            cached_capacity(MAX_CACHED_BUFFER_BYTES, &limits),
+            Some(MAX_CACHED_BUFFER_BYTES)
+        );
+        assert_eq!(cached_capacity(MAX_CACHED_BUFFER_BYTES + 4, &limits), None);
+
+        let limits = wgpu::Limits {
+            max_buffer_size: 1003,
+            max_storage_buffer_binding_size: 1010,
+            ..limits
+        };
+        assert_eq!(cached_capacity(996, &limits), Some(1000));
+        assert_eq!(cached_capacity(1004, &limits), None);
     }
 
     /// The same on a real device opened with such limits: no blur is
@@ -463,11 +606,13 @@ mod tests {
         };
         let blur = GpuBlur::new(device, queue).expect("shader");
         blur.enabled.store(true, Ordering::Relaxed);
+        let mut allocated = None;
         for (w, h, r, passes) in [
             (301, 257, 4, 3),
             (640, 300, 64, 3),
             (300, 513, 110, 1),
             (517, 260, 1, 3),
+            (640, 300, 18, 1),
         ] {
             let mut cpu = layer(w, h);
             let mut gpu = cpu.clone();
@@ -477,6 +622,14 @@ mod tests {
                 "{w}x{h} r{r}"
             );
             assert!(cpu.data() == gpu.data(), "{w}x{h} r{r} x{passes} differs");
+            let buffers = blur.buffers.lock().expect("blur buffers");
+            let b = buffers.as_ref().expect("retained buffers");
+            if let Some((capacity, storage)) = &allocated {
+                if *capacity >= gpu.data().len() as u64 {
+                    assert_eq!(storage, &b.a, "sufficient storage should be reused");
+                }
+            }
+            allocated = Some((b.capacity, b.a.clone()));
         }
     }
 
@@ -494,7 +647,33 @@ mod tests {
         blur.enabled.store(true, Ordering::Relaxed);
         assert!(!blur.box_blur(pm.data_mut(), 300, 300, MAX_RADIUS + 1, 1));
         assert!(!blur.box_blur(pm.data_mut(), 300, 299, 4, 3));
+        let _busy = blur.buffers.lock().expect("blur buffers");
+        assert!(!blur.box_blur(pm.data_mut(), 300, 300, 4, 3), "already in use");
         assert!(pm.data() == before.data());
+    }
+
+    #[test]
+    fn disabling_the_accelerator_drops_the_retained_workspace_without_waiting() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let blur = GpuBlur::new(device, queue).expect("shader");
+        let mut pm = layer(300, 300);
+        blur.set_enabled(true);
+        assert!(blur.box_blur(pm.data_mut(), 300, 300, 4, 3));
+        {
+            let busy = blur.buffers.lock().expect("blur buffers");
+            blur.set_enabled(false);
+            assert!(busy.is_some(), "the active worker still owns the buffers");
+            assert!(blur.release_pending.load(Ordering::Acquire));
+        }
+        blur.set_enabled(false);
+        assert!(blur.buffers.lock().expect("blur buffers").is_none());
+        assert!(!blur.release_pending.load(Ordering::Acquire));
+        blur.set_enabled(true);
+        assert!(blur.box_blur(pm.data_mut(), 300, 300, 4, 3));
+        blur.set_enabled(false);
+        assert!(blur.buffers.lock().expect("blur buffers").is_none());
     }
 
     /// The whole page drawn as the canvas draws it, with shadows blurred

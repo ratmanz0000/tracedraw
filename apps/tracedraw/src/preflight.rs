@@ -46,6 +46,9 @@ pub enum Check {
     /// Text in a font whose licence forbids embedding: PDF files get its
     /// text as curves.
     RestrictedFont,
+    /// CMYK colours whose inks add up to more than the ink limit (total
+    /// area coverage, #5584): the ink does not dry and the sheets smear.
+    InkCoverage,
 }
 
 /// How serious an issue is.
@@ -58,7 +61,7 @@ pub enum Severity {
 }
 
 impl Check {
-    pub const ALL: [Check; 14] = [
+    pub const ALL: [Check; 15] = [
         Check::EmptyText,
         Check::TextOverflow,
         Check::MissingFont,
@@ -73,6 +76,7 @@ impl Check {
         Check::EmptyPage,
         Check::HiddenObjects,
         Check::RestrictedFont,
+        Check::InkCoverage,
     ];
 
     /// Stable id, used in the preferences and the i18n keys.
@@ -92,6 +96,7 @@ impl Check {
             Check::EmptyPage => "empty_page",
             Check::HiddenObjects => "hidden_objects",
             Check::RestrictedFont => "restricted_font",
+            Check::InkCoverage => "ink_coverage",
         }
     }
 
@@ -128,6 +133,9 @@ pub struct PreflightPrefs {
     pub rich_black_below_pt: f64,
     /// Outlines thinner than this, in mm, are reported.
     pub min_outline_mm: f64,
+    /// CMYK colours with more ink than this, in percent of one ink
+    /// (C + M + Y + K), are reported (#5584).
+    pub max_ink_percent: f64,
 }
 
 impl Default for PreflightPrefs {
@@ -139,6 +147,7 @@ impl Default for PreflightPrefs {
             min_text_pt: 5.0,
             rich_black_below_pt: 12.0,
             min_outline_mm: 0.1,
+            max_ink_percent: 300.0,
         }
     }
 }
@@ -397,6 +406,20 @@ fn visit(ctx: &Ctx, s: &Shape, parent: Affine, out: &mut Vec<Issue>) {
     if ctx.cmyk && colors.iter().any(|c| is_rgb_like(*c)) {
         ctx.issue(out, Check::RgbColor, String::new());
     }
+    if let Some(most) = colors.iter().filter_map(|c| ink_total(*c)).reduce(f64::max) {
+        if most > ctx.prefs.max_ink_percent + 0.5 {
+            ctx.issue(out, Check::InkCoverage, format!("{most:.0} %"));
+        }
+    }
+}
+
+/// The ink a CMYK colour lays down, in percent of one solid ink (C + M +
+/// Y + K, total area coverage); `None` for colours that are not CMYK.
+pub fn ink_total(c: Color) -> Option<f64> {
+    match c {
+        Color::Cmyk { c, m, y, k } => Some(((c + m + y + k) * 100.0) as f64),
+        _ => None,
+    }
 }
 
 /// The font that draws `family` in this style forbids embedding (its
@@ -564,6 +587,24 @@ mod tests {
 
     fn checks(issues: &[Issue]) -> Vec<Check> {
         issues.iter().map(|i| i.check).collect()
+    }
+
+    #[test]
+    fn colours_over_the_ink_limit_are_reported() {
+        let mut d = doc();
+        let heavy = add(&mut d, rect(10.0, 10.0, 20.0, 20.0));
+        let rich = Color::Cmyk { c: 0.8, m: 0.75, y: 0.7, k: 0.95 };
+        d.find_shape_mut(heavy).unwrap().fill = Fill::Solid(rich);
+        add(&mut d, rect(40.0, 10.0, 20.0, 20.0));
+        let prefs = PreflightPrefs::default();
+        let issues = run(&d, &[], &prefs);
+        assert_eq!(checks(&issues), vec![Check::InkCoverage]);
+        assert_eq!(issues[0].shape, Some(heavy));
+        assert_eq!(issues[0].detail, "320 %");
+        assert_eq!(ink_total(rich).map(|v| v.round()), Some(320.0));
+        // A higher limit lets it through.
+        let loose = PreflightPrefs { max_ink_percent: 340.0, ..prefs };
+        assert!(run(&d, &[], &loose).is_empty());
     }
 
     #[test]

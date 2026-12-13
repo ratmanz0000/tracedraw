@@ -17,6 +17,8 @@ use crate::geometry::{flatten, Affine, BezPath, PathEl, Point, Rect, Shape as _}
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+const WRAP_FLATTEN_TOLERANCE: f64 = 0.1;
+
 /// Whether text keeps away from an object's outline or from its bounding
 /// box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -114,7 +116,7 @@ impl WrapRegion {
         let mut segments = Vec::new();
         let mut start: Option<Point> = None;
         let mut last: Option<Point> = None;
-        flatten(path, 0.1, &mut |el| match el {
+        flatten(path, WRAP_FLATTEN_TOLERANCE, &mut |el| match el {
             PathEl::MoveTo(p) => {
                 if let (Some(a), Some(b)) = (last, start) {
                     segments.push((a, b));
@@ -436,6 +438,40 @@ fn obstacle_path(item: &Item) -> BezPath {
     }
 }
 
+/// The box of the points of `path` (ends and control points): the path
+/// lies inside it.
+fn control_box(path: &BezPath) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut add = |p: Point| {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    };
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => add(p),
+            PathEl::QuadTo(a, b) => {
+                add(a);
+                add(b);
+            }
+            PathEl::CurveTo(a, b, c) => {
+                add(a);
+                add(b);
+                add(c);
+            }
+            PathEl::ClosePath => {}
+        }
+    }
+    if x0 <= x1 && y0 <= y1 {
+        Rect::new(x0, y0, x1, y1)
+    } else {
+        // No finite point: the outline makes no region (see
+        // [`WrapRegion::from_path`]), whatever box is given.
+        Rect::ZERO
+    }
+}
+
 /// The flow of every paragraph frame of one stacking order, in order.
 fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<Option<FrameFlow>> {
     // The shapes texts were put into, by id.
@@ -445,12 +481,20 @@ fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<O
             .find(|it| it.shape.id == id)
             .map(|it| it.parent * it.shape.page_path())
     };
-    let obstacles: Vec<(usize, BezPath, crate::text_flow::TextWrap)> = items
+    // Each obstacle with the box of its control points on the page,
+    // worked out once: a frame it cannot reach is passed by that box
+    // before its outline is moved into the frame and flattened (#4951).
+    let obstacles: Vec<(usize, BezPath, crate::text_flow::TextWrap, Rect)> = items
         .iter()
         .enumerate()
         .filter(|(_, it)| it.visible && it.shape.wrap_text)
-        .map(|(i, it)| (i, obstacle_path(it), it.shape.wrap_style))
+        .map(|(i, it)| {
+            let path = obstacle_path(it);
+            let reach = control_box(&path);
+            (i, path, it.shape.wrap_style, reach)
+        })
         .collect();
+    let last_obstacle = obstacles.last().map(|o| o.0);
     items
         .iter()
         .enumerate()
@@ -468,7 +512,9 @@ fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<O
             let to_page = it.parent * it.shape.transform;
             let det = to_page.determinant();
             let mut wrap = Vec::new();
-            if det.is_finite() && det.abs() > 1e-12 {
+            // Nothing to keep inside or away from: no frame space needed.
+            let shaped_by = para.inside.is_some() || last_obstacle.is_some_and(|j| j > i);
+            if shaped_by && det.is_finite() && det.abs() > 1e-12 {
                 let to_layout =
                     Affine::translate((-origin.x, -(origin.y + f.height))) * to_page.inverse();
                 let frame_box = Rect::new(0.0, -f.height, f.width, 0.0);
@@ -480,7 +526,7 @@ fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<O
                         wrap.push(region);
                     }
                 }
-                for (j, path, style) in &obstacles {
+                for (j, path, style, reach) in &obstacles {
                     if *j <= i {
                         continue;
                     }
@@ -488,12 +534,18 @@ fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<O
                     if para.inside == Some(items[*j].shape.id) {
                         continue;
                     }
+                    // The control box's corners in the frame's space hold
+                    // the outline there: when their box, with the offset,
+                    // misses the frame, so does the outline's own box.
+                    let m = style.margin();
+                    if !to_layout.transform_rect_bbox(*reach).inflate(m, m).overlaps(frame_box) {
+                        continue;
+                    }
                     let local = to_layout * path.clone();
                     let Some(region) = WrapRegion::from_path(&local, *style) else {
                         continue;
                     };
                     // Only objects over the frame (with their offset) count.
-                    let m = style.margin();
                     if !region.bbox.inflate(m, m).overlaps(frame_box) {
                         continue;
                     }
@@ -776,6 +828,84 @@ mod tests {
         doc.pages[0].layers[0].shapes[2].wrap_text = false;
         doc.refresh_text_flow();
         assert!(flow(&doc).is_empty());
+
+        // The obstacle is outside the frame on the page, but its
+        // two layout units of wrap offset reach the scaled frame.
+        let shapes = &mut doc.pages[0].layers[0].shapes;
+        shapes[1].transform = Affine::scale_non_uniform(2.0, 1.0);
+        shapes[3].kind = ShapeKind::Rect {
+            rect: Rect::new(222.0, 110.0, 230.0, 120.0),
+            radius: 0.0,
+            corners: None,
+        };
+        shapes[3].wrap_style.offset = 2.0;
+        doc.refresh_text_flow();
+        assert_eq!(flow(&doc).wrap.len(), 1);
+    }
+
+    /// #4951: passing obstacles by their box before moving them into the
+    /// frame keeps exactly the obstacles that reach it, with the frame
+    /// turned and stretched more one way than the other and the obstacles
+    /// round (their control points outside their outline).
+    #[test]
+    fn far_obstacles_are_passed_as_before_in_a_stretched_frame() {
+        let mut doc = Document::new("t", Size::new(400.0, 400.0));
+        let (origin, size) = (Point::new(100.0, 150.0), Size::new(100.0, 50.0));
+        let mut frame = Shape::new(
+            ShapeId(1),
+            ShapeKind::Text {
+                spans: vec![TextSpan::new("text", "Sans", 12.0)],
+                origin,
+                frame: Some(size),
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            },
+        );
+        frame.transform = Affine::translate((150.0, 175.0))
+            * Affine::rotate(0.4)
+            * Affine::scale_non_uniform(1.7, 0.6)
+            * Affine::translate((-150.0, -175.0));
+        let to_layout = Affine::translate((-origin.x, -(origin.y + size.height)))
+            * frame.transform.inverse();
+        let frame_box = Rect::new(0.0, -size.height, size.width, 0.0);
+        let mut shapes = vec![frame];
+        let mut want = 0;
+        let mut id = 2;
+        for gx in 0..16 {
+            for gy in 0..16 {
+                let c = Point::new(gx as f64 * 25.0, gy as f64 * 25.0);
+                let mut s = Shape::new(
+                    ShapeId(id),
+                    ShapeKind::Ellipse {
+                        rect: Rect::from_center_size(c, (18.0, 10.0)),
+                        arc: None,
+                    },
+                );
+                id += 1;
+                s.wrap_text = true;
+                s.wrap_style.offset = 2.0;
+                let local = to_layout * obstacle_path(&Item {
+                    shape: &s,
+                    parent: Affine::IDENTITY,
+                    visible: true,
+                });
+                let m = s.wrap_style.margin();
+                if WrapRegion::from_path(&local, s.wrap_style)
+                    .is_some_and(|r| r.bbox.inflate(m, m).overlaps(frame_box))
+                {
+                    want += 1;
+                }
+                shapes.push(s);
+            }
+        }
+        assert!(want > 3 && want < 200, "{want}");
+        doc.pages[0].layers[0].shapes = shapes;
+        doc.refresh_text_flow();
+        let ShapeKind::Text { para, .. } = &doc.pages[0].layers[0].shapes[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(para.flow.wrap.len(), want);
     }
 
     #[test]

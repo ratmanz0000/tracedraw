@@ -865,6 +865,166 @@ pub fn nest_shapes(
     layout
 }
 
+/// Place each object inside `boundary`, a closed shape on the page (a
+/// circle, a polygon, a letter), instead of on sheets (#4756). The
+/// objects stay the sheet's spacing apart and the sheet's margin inside
+/// the boundary's edge, holes of the boundary included; those that do
+/// not fit are left out. The placements move the objects where they go on
+/// the page. One sheet at most, the boundary; `sheet_rects` stays empty.
+pub fn nest_in_shape(
+    parts: &[Vec<BezPath>],
+    boundary: &[BezPath],
+    s: &ShapeSettings,
+    out_of_time: &mut dyn FnMut() -> bool,
+) -> Layout {
+    let mut layout = Layout {
+        placements: vec![None; parts.len()],
+        ..Default::default()
+    };
+    let spec = SheetSpec {
+        width: 1.0,
+        height: 1.0,
+        roll: false,
+        ..s.sheet
+    };
+    let Some(spec) = spec.sane() else {
+        return layout;
+    };
+    let tol = if s.tolerance.is_finite() {
+        s.tolerance.clamp(0.01, 50.0)
+    } else {
+        0.5
+    };
+    // The inside of the boundary, its holes kept.
+    let mut rings = Vec::new();
+    for b in boundary {
+        let (r, closed) = rings_of(b, Affine::IDENTITY, tol / 20.0);
+        rings.extend(r.into_iter().take(closed));
+    }
+    let inside = Region::new(rings);
+    if inside.is_empty() || inside.area() <= EPS {
+        return layout;
+    }
+    let bb = inside.bbox;
+    // The objects grow by half the spacing; the outside grows by the
+    // margin less that, so the gap at the edge is the margin.
+    let d = spec.spacing / 2.0 + 0.3 * tol;
+    let edge = spec.margin - spec.spacing / 2.0;
+    let pad = edge.abs() + 4.0 * d + 1.0;
+    let frame = bb.inflate(pad, pad);
+    let mut outside_rings = vec![vec![
+        Point::new(frame.x0, frame.y0),
+        Point::new(frame.x1, frame.y0),
+        Point::new(frame.x1, frame.y1),
+        Point::new(frame.x0, frame.y1),
+    ]];
+    outside_rings.extend(inside.rings.iter().cloned());
+    let mut outside = rings_to_path(&outside_rings);
+    if edge.abs() > 1e-9 {
+        outside = shaping::offset_polygon(&outside, edge);
+    }
+    // The usable area: the boundary's box, the grid's origin at its
+    // bottom-left corner.
+    let origin = Vec2::new(bb.x0, bb.y0);
+    let obstacle = Region::new(
+        path_to_rings(&outside, tol / 20.0)
+            .iter()
+            .map(|r| simplify_ring(r, tol / 8.0))
+            .collect(),
+    )
+    .moved(-origin);
+    let cell = tol.max(bb.width().max(bb.height()) / 256.0);
+    let Some(area) = Area::of(bb.width(), bb.height(), 0.0, cell) else {
+        return layout;
+    };
+    let prepared: Vec<Option<Part>> = parts
+        .iter()
+        .map(|p| prepare(p, Affine::IDENTITY, s, d, tol, cell))
+        .collect();
+    let mut order: Vec<usize> = (0..parts.len())
+        .filter(|i| prepared[*i].is_some())
+        .collect();
+    let key = |i: usize| prepared[i].as_ref().map_or(0.0, |p| p.key);
+    order.sort_by(|a, b| key(*b).total_cmp(&key(*a)).then(a.cmp(b)));
+    let fresh = || {
+        let mut grid = area.new_grid();
+        grid.paint(&obstacle);
+        SheetState {
+            grid,
+            placed: vec![obstacle.clone()],
+        }
+    };
+    // One pass in `order`: the spots and the score (left out, then the
+    // sum of the tops).
+    let pass = |order: &[usize]| {
+        let mut sheet = fresh();
+        let mut spots: Vec<Option<(usize, Vec2)>> = vec![None; parts.len()];
+        let (mut left, mut tops) = (0usize, 0.0);
+        for &i in order {
+            let Some(Some(part)) = prepared.get(i) else {
+                continue;
+            };
+            match best_on(part, &sheet, &area) {
+                Some((oi, pos)) => {
+                    let o = &part.orients[oi];
+                    let placed = o.region.moved(pos);
+                    sheet.grid.paint(&placed);
+                    sheet.placed.push(placed);
+                    tops += pos.y + o.h;
+                    spots[i] = Some((oi, pos));
+                }
+                None => left += 1,
+            }
+        }
+        (spots, (left, tops))
+    };
+    let (mut best, mut score) = pass(&order);
+    let n = order.len();
+    let mut rng = Rng::new(s.seed);
+    if n >= 2 {
+        for _ in 0..s.rounds {
+            if score.0 == 0 && n > 200 {
+                break;
+            }
+            if out_of_time() {
+                layout.stopped_by_time = true;
+                break;
+            }
+            let mut cand = order.clone();
+            let i = rng.below(n);
+            let mut j = rng.below(n - 1);
+            if j >= i {
+                j += 1;
+            }
+            cand.swap(i, j);
+            layout.rounds += 1;
+            let (spots, sc) = pass(&cand);
+            if sc.0 < score.0 || (sc.0 == score.0 && sc.1 <= score.1 + EPS) {
+                best = spots;
+                score = sc;
+                order = cand;
+            }
+        }
+    }
+    for (i, spot) in best.iter().enumerate() {
+        let (Some((oi, pos)), Some(Some(part))) = (spot, prepared.get(i)) else {
+            continue;
+        };
+        let o = &part.orients[*oi];
+        layout.placements[i] = Some(Placement {
+            sheet: 0,
+            transform: Affine::translate(origin + *pos) * o.local,
+            angle: o.angle,
+        });
+        layout.parts_area += part.area;
+    }
+    if layout.placed() > 0 {
+        layout.sheets = 1;
+        layout.used_area = inside.area();
+    }
+    layout
+}
+
 /// The page-space box of `paths` after `t` (for callers and tests).
 pub fn placed_bounds(paths: &[BezPath], t: Affine) -> Option<Rect> {
     paths
@@ -980,6 +1140,56 @@ mod tests {
         );
         assert_eq!(r.sheets, 2);
         assert!(l.utilisation() > r.utilisation());
+    }
+
+    /// Nesting into a chosen shape (#4756): every object ends up inside a
+    /// circle, the spacing apart and the margin from its edge; what does
+    /// not fit is left out.
+    #[test]
+    fn objects_nest_inside_a_circle_and_keep_off_its_edge() {
+        let circle = tracedraw_core::geometry::Circle::new((300.0, 300.0), 50.0).to_path(0.01);
+        let parts: Vec<Vec<BezPath>> = (0..40).map(|i| vec![square(i as f64 * 20.0, 0.0, 15.0)]).collect();
+        let mut s = settings(1.0, 1.0, 2.0);
+        s.sheet.margin = 3.0;
+        s.rounds = 5;
+        let l = nest_in_shape(&parts, &[circle.clone()], &s, &mut never());
+        let placed = l.placed();
+        // The disc's area (7854) over a 17 mm square (289) bounds the count.
+        assert!(placed >= 12 && placed < 27, "{placed}");
+        assert_eq!(l.sheets, 1);
+        assert!(l.sheet_rects.is_empty());
+        let moved = moved(&parts, &l);
+        no_overlaps(&moved);
+        for p in &moved {
+            for el in p.elements() {
+                if let PathEl::MoveTo(q) | PathEl::LineTo(q) = el {
+                    let r = (*q - Point::new(300.0, 300.0)).hypot();
+                    assert!(r <= 50.0 - 3.0 + 0.3, "{q:?} {r}");
+                }
+            }
+        }
+        for (a, i) in moved.iter().zip(0..) {
+            for b in &moved[i + 1..] {
+                assert!(clearance(a, b) >= 2.0 - 0.3, "{a:?} {b:?}");
+            }
+        }
+        // A ring: nothing goes in its hole.
+        let hole = tracedraw_core::geometry::Circle::new((300.0, 300.0), 30.0).to_path(0.01);
+        let mut ring = circle.clone();
+        ring.extend(hole.iter());
+        let l = nest_in_shape(&parts, &[ring], &s, &mut never());
+        for p in moved_placed(&parts, &l) {
+            let b = p.bounding_box();
+            assert!((b.center() - Point::new(300.0, 300.0)).hypot() > 30.0, "{b:?}");
+        }
+    }
+
+    fn moved_placed(parts: &[Vec<BezPath>], l: &Layout) -> Vec<BezPath> {
+        parts
+            .iter()
+            .zip(&l.placements)
+            .filter_map(|(p, pl)| pl.as_ref().map(|pl| pl.transform * p[0].clone()))
+            .collect()
     }
 
     #[test]

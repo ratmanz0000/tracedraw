@@ -96,6 +96,23 @@ fn set_tool_shown(app: &mut App, tool: Tool, on: bool) {
     }
 }
 
+/// A click on `tool`'s row of the "+" menu, in group `gi`'s section
+/// (#4473): leaves the tool out of its flyout or shows it again.
+/// Unticking the last tool the flyout shows hides the whole flyout, as
+/// its header does; ticking a tool of a hidden flyout shows the flyout
+/// with that tool.
+fn tool_row_clicked(app: &mut App, gi: usize, tool: Tool) {
+    let shown = !tool_hidden(app, tool);
+    if !group_visible(app, gi) {
+        set_group_visible(app, gi, true);
+        set_tool_shown(app, tool, true);
+    } else if shown && shown_tools(app, gi).len() == 1 {
+        set_group_visible(app, gi, false);
+    } else {
+        set_tool_shown(app, tool, !shown);
+    }
+}
+
 /// The name of group `gi` in the "+" menu.
 pub fn group_name(gi: usize) -> String {
     GROUPS
@@ -1240,11 +1257,9 @@ pub(crate) fn quick_customize_menu(app: &mut App, ui: &mut Ui) {
                 if group.tools.len() < 2 {
                     continue;
                 }
-                let listed = shown_tools(app, gi);
                 for t in group.tools {
                     let shown = !tool_hidden(app, *t);
-                    // The last tool a flyout shows stays.
-                    let enabled = !(shown && listed.len() == 1);
+                    let enabled = true;
                     let keys = tool_keys(app, *t);
                     let resp = qc_row(
                         ui,
@@ -1252,7 +1267,7 @@ pub(crate) fn quick_customize_menu(app: &mut App, ui: &mut Ui) {
                             width,
                             height: row_h,
                             indent: QC_INDENT,
-                            on: shown,
+                            on: shown && on,
                             enabled,
                             tool: *t,
                             name: t.name(),
@@ -1263,7 +1278,7 @@ pub(crate) fn quick_customize_menu(app: &mut App, ui: &mut Ui) {
                     );
                     let resp = resp.on_hover_ui(|ui| tool_tooltip(ui, *t, &keys));
                     if enabled && resp.clicked() {
-                        set_tool_shown(app, *t, !shown);
+                        tool_row_clicked(app, gi, *t);
                     }
                 }
             }
@@ -1447,6 +1462,23 @@ mod tests {
             (0..GROUPS.len()).map(group_name).collect();
         assert_eq!(names.len(), GROUPS.len());
         assert!(names.iter().all(|n| !n.starts_with("toolbox.group")));
+    }
+
+    /// #4473: unticking the last tool a flyout shows in the "+" menu
+    /// hides the flyout; ticking one of its tools shows it again with
+    /// that tool.
+    #[test]
+    fn unticking_a_flyouts_last_tool_hides_the_flyout() {
+        let mut app = App::headless();
+        let zoom = GROUPS.iter().position(|g| g.tools[0] == Tool::Zoom).unwrap();
+        tool_row_clicked(&mut app, zoom, Tool::Zoom);
+        assert_eq!(shown_tools(&app, zoom), vec![Tool::Pan]);
+        assert!(group_visible(&app, zoom));
+        tool_row_clicked(&mut app, zoom, Tool::Pan);
+        assert!(!group_visible(&app, zoom), "the flyout is hidden");
+        tool_row_clicked(&mut app, zoom, Tool::Zoom);
+        assert!(group_visible(&app, zoom));
+        assert_eq!(shown_tools(&app, zoom), vec![Tool::Zoom, Tool::Pan]);
     }
 
     /// The Outline flyout is off at first, as the toolbox hides it until

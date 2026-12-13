@@ -232,6 +232,47 @@ pub fn draw(painter: &Painter, r: Rect, pic: Pic, color: Color32) {
                 .collect();
             polyline(&pts, Stroke::new(1.3 * k, accent(BLUE)));
         }
+        // The traces, each showing the kind of result it gives (#5085).
+        Pic::TraceSilhouette => {
+            painter.circle_filled(q(r, 8.0, 4.8), 3.0 * k, color);
+            filled(&[(2.5, 14.5), (4.5, 9.5), (11.5, 9.5), (13.5, 14.5)], color);
+        }
+        Pic::TraceLineArt => {
+            painter.circle_stroke(q(r, 8.0, 8.0), 5.6 * k, Stroke::new(1.7 * k, color));
+            painter.circle_filled(q(r, 8.0, 8.0), 2.2 * k, color);
+        }
+        Pic::TraceLogo => {
+            painter.rect_filled(
+                Rect::from_min_max(q(r, 1.5, 5.5), q(r, 10.0, 14.0)),
+                0.0,
+                accent(BLUE),
+            );
+            painter.circle_filled(q(r, 10.5, 6.0), 4.2 * k, accent(RED));
+        }
+        Pic::TracePhoto => {
+            rect(1.5, 2.5, 14.5, 13.5, thin);
+            painter.circle_filled(q(r, 11.2, 5.6), 1.4 * k, color);
+            filled(&[(2.5, 12.5), (6.0, 6.5), (9.5, 12.5)], accent(GREEN));
+            filled(&[(7.5, 12.5), (10.5, 8.5), (13.5, 12.5)], accent(GREEN));
+        }
+        Pic::TraceTechnical => {
+            let hair = Stroke::new(0.6 * k, color);
+            rect(2.5, 2.5, 13.5, 13.5, thin);
+            painter.circle_stroke(q(r, 8.0, 8.0), 3.2 * k, thin);
+            line((0.5, 8.0), (15.5, 8.0), hair);
+            line((8.0, 0.5), (8.0, 15.5), hair);
+        }
+        Pic::TraceSketch => {
+            for (y, reach) in [(5.0_f32, 2.4_f32), (10.5, 1.8)] {
+                let pts: Vec<(f32, f32)> = (0..=12)
+                    .map(|i| {
+                        let t = i as f32 / 12.0;
+                        (1.5 + t * 13.0, y + (t * 7.0).sin() * reach)
+                    })
+                    .collect();
+                polyline(&pts, s);
+            }
+        }
         Pic::NewWindow => {
             window(1.5, 3.5, 12.5, 14.5);
             painter.rect_filled(

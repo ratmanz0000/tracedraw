@@ -272,6 +272,58 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
     None
 }
 
+/// How many bytes the package's streams take once inflated, by the sizes
+/// its directory declares: the RIFF stream and every data stream that
+/// `dataFileList.dat` lists, each within the ceiling it is read to
+/// ([`member_limit`]). 0 for RIFF files. Reading them all holds this much
+/// at once, so the program can tell before inflating anything whether
+/// the machine has room (#5865).
+pub fn inflated_size(bytes: &[u8], container: &Container) -> u64 {
+    let ContainerKind::Zip {
+        riff_member,
+        data_files,
+    } = &container.kind
+    else {
+        return 0;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return 0;
+    };
+    let mut size = |name: &str| {
+        archive
+            .by_name(name)
+            .map(|f| f.size().min(member_limit(f.size())))
+            .ok()
+    };
+    let mut total = size(riff_member).unwrap_or(0);
+    for name in data_files {
+        let candidates = [
+            format!("content/data/{name}"),
+            format!("content/{name}"),
+            name.to_string(),
+        ];
+        let found = candidates.iter().find_map(|c| size(c));
+        total = total.saturating_add(found.unwrap_or(0));
+    }
+    total
+}
+
+/// Whether `free` bytes of memory hold the package's streams once
+/// inflated ([`inflated_size`]): a version 16+ file of large pictures
+/// declares gigabytes of data streams, and reading them all with less
+/// memory free ran the machine out of memory instead of saying so
+/// (#5865). Unknown free memory (0) lets every file through.
+pub fn room_for_streams(bytes: &[u8], container: &Container, free: u64) -> Result<()> {
+    if free == 0 {
+        return Ok(());
+    }
+    let need = inflated_size(bytes, container);
+    if need > free {
+        return Err(Error::NeedsMemory { need, free });
+    }
+    Ok(())
+}
+
 /// A member of the ZIP package by its exact name, read up to `limit`
 /// bytes; `None` for RIFF files, packages without it and members past
 /// the limit.
@@ -372,6 +424,57 @@ mod tests {
             super::MAX_DATA_STREAM,
             5 << 30
         ));
+    }
+
+    /// The streams' inflated size comes from the sizes the archive
+    /// declares, data streams listed by `dataFileList.dat` included, and
+    /// a package needing more than the free memory is refused with both
+    /// sizes instead of being read (#5865).
+    #[test]
+    fn a_package_larger_than_the_free_memory_is_refused_before_reading() {
+        use std::io::Write;
+        let riff = b"RIFF\x04\0\0\0CDRN".to_vec();
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("content/riffData.cdr", opts).expect("member");
+            w.write_all(&riff).expect("written");
+            w.start_file("content/dataFileList.dat", opts)
+                .expect("member");
+            w.write_all(b"Bitmaps.dat\nmissing.dat\n").expect("written");
+            w.start_file("content/data/Bitmaps.dat", opts)
+                .expect("member");
+            w.write_all(&vec![0u8; 300_000]).expect("written");
+            w.finish().expect("finished");
+        }
+        let c = detect(&buf).expect("the package is found");
+        let need = inflated_size(&buf, &c);
+        assert_eq!(need, riff.len() as u64 + 300_000);
+        // Far smaller packed than inflated: the declared sizes count.
+        assert!((buf.len() as u64) < need / 10, "{} packed", buf.len());
+        assert!(room_for_streams(&buf, &c, need).is_ok());
+        assert!(room_for_streams(&buf, &c, 0).is_ok(), "unknown memory");
+        match room_for_streams(&buf, &c, 100_000) {
+            Err(e @ Error::NeedsMemory { .. }) => {
+                let why = e.to_string();
+                assert!(why.contains("about 1 MB"), "{why}");
+                assert!(why.contains("only 1 MB is free"), "{why}");
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        let big = Error::NeedsMemory {
+            need: 9_400_000_000,
+            free: 3_200_000_000,
+        }
+        .to_string();
+        assert!(big.contains("about 9.4 GB"), "{big}");
+        assert!(big.contains("only 3.2 GB is free"), "{big}");
+        let mut b = b"RIFF".to_vec();
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"CDRC");
+        assert_eq!(inflated_size(&b, &detect(&b).unwrap()), 0);
     }
 
     #[test]

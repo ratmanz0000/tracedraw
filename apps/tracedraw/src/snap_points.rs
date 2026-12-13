@@ -204,21 +204,30 @@ pub type BaselinesOf<'a> = &'a dyn Fn(&Shape, Affine) -> Vec<(Point, Point)>;
 
 /// Collect the snapping geometry of `s` under `parent`.
 pub fn geometry(s: &Shape, parent: Affine, baselines: BaselinesOf, out: &mut Vec<Geo>) {
-    if !s.visible {
+    geometry_but(s, parent, &|_| false, baselines, out);
+}
+
+/// [`geometry`] without the objects inside `s` that `skip` names.
+fn geometry_but(
+    s: &Shape,
+    parent: Affine,
+    skip: &dyn Fn(tracedraw_core::ShapeId) -> bool,
+    baselines: BaselinesOf,
+    out: &mut Vec<Geo>,
+) {
+    if !s.visible || skip(s.id) {
         return;
     }
     let t = parent * s.transform;
     match &s.kind {
         ShapeKind::Group { children } => {
             for c in children {
-                geometry(c, t, baselines, out);
+                geometry_but(c, t, skip, baselines, out);
             }
         }
-        ShapeKind::ClipFrame { frame, contents } => {
-            geometry(frame, t, baselines, out);
-            for c in contents {
-                geometry(c, t, baselines, out);
-            }
+        ShapeKind::ClipFrame { frame, .. } => {
+            // Edit Contents exposes the contents as separate page objects.
+            geometry_but(frame, t, skip, baselines, out);
         }
         ShapeKind::Text { .. } => {
             for (a, b) in baselines(s, parent) {
@@ -285,18 +294,121 @@ pub fn page_geometry(page: Rect, out: &mut Vec<Geo>) {
     out.push(Geo::Center(page.center()));
 }
 
-/// Segments of an outline.
-fn segments(path: &BezPath) -> Vec<PathSeg> {
-    path.segments().collect()
+const BLOCK: usize = 32;
+
+#[derive(Debug)]
+struct SnapBlock {
+    start: usize,
+    last: Point,
+    first: Point,
+    bounds: Rect,
 }
+
+impl SnapBlock {
+    fn elements<'a>(&self, path: &'a BezPath) -> &'a [kurbo::PathEl] {
+        let all = path.elements();
+        &all[self.start..(self.start + BLOCK).min(all.len())]
+    }
+
+    fn segments<'a>(&self, path: &'a BezPath) -> impl Iterator<Item = PathSeg> + 'a {
+        use kurbo::PathEl;
+        let mut first = self.first;
+        let mut last = self.last;
+        let head = PathEl::MoveTo(last);
+        let els = self.elements(path).iter().copied().filter_map(move |el| {
+            match el {
+                PathEl::MoveTo(p) => first = p,
+                PathEl::ClosePath => {
+                    if last == first { return None; }
+                    last = first;
+                    return Some(PathEl::LineTo(first));
+                }
+                _ => {}
+            }
+            if let Some(p) = el.end_point() { last = p; }
+            Some(el)
+        });
+        kurbo::segments(std::iter::once(head).chain(els))
+    }
+}
+
+#[derive(Debug)]
+struct OutlineIndex {
+    bounds: Rect,
+    blocks: Vec<SnapBlock>,
+}
+
+impl OutlineIndex {
+    fn new(path: &BezPath) -> Self {
+        use kurbo::PathEl;
+        let mut first = Point::ZERO;
+        let mut last = Point::ZERO;
+        let mut blocks = Vec::new();
+        for (i, els) in path.elements().chunks(BLOCK).enumerate() {
+            let seed = match els.first() { Some(PathEl::MoveTo(p)) => *p, _ => last };
+            let mut bounds = Rect::from_points(seed, seed);
+            let state = (first, last);
+            for el in els {
+                match *el {
+                    PathEl::MoveTo(p) => { first = p; last = p; }
+                    PathEl::LineTo(p) => last = p,
+                    PathEl::QuadTo(q, p) => { bounds = bounds.union_pt(q); last = p; }
+                    PathEl::CurveTo(q, r, p) => { bounds = bounds.union_pt(q).union_pt(r); last = p; }
+                    PathEl::ClosePath => last = first,
+                }
+                bounds = bounds.union_pt(last);
+            }
+            blocks.push(SnapBlock { start: i * BLOCK, first: state.0, last: state.1, bounds });
+        }
+        Self { bounds: path.bounding_box(), blocks }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PageSnapCache {
+    state: Option<(u64, u64)>,
+    objects: std::collections::HashMap<(tracedraw_core::ShapeId, [u64; 6]), Vec<Geo>>,
+    // Each pointer is kept alive by its outline in objects until both maps clear.
+    indices: std::collections::HashMap<usize, OutlineIndex>,
+}
+
+impl PageSnapCache {
+    pub(crate) fn object(&mut self, state: (u64, u64), s: &Shape, baselines: BaselinesOf, out: &mut Vec<Geo>) {
+        if self.state != Some(state) {
+            self.indices.clear();
+            self.objects.clear();
+            self.state = Some(state);
+        }
+        let geometry = self.objects.entry((s.id, s.transform.as_coeffs().map(f64::to_bits))).or_insert_with(|| {
+            let mut g = Vec::new();
+            object_geometry(s, baselines, &mut g);
+            for item in &g {
+                if let Geo::Outline { path, .. } = item {
+                    if path.elements().len() > BLOCK {
+                        self.indices.insert(path.elements().as_ptr() as usize, OutlineIndex::new(path));
+                    }
+                }
+            }
+            g
+        });
+        out.extend_from_slice(geometry);
+    }
+}
+
+
 
 /// End points of the outline's segments within `tol` of `p`, without
 /// repeats. Only the few near the pointer are compared with each other:
 /// comparing every node with every other took seconds a frame on a
 /// combined curve of tens of thousands of nodes (#764).
 fn nodes_near(path: &BezPath, p: Point, tol: f64) -> Vec<Point> {
+    near_nodes(path.elements().iter(), p, tol)
+}
+
+fn near_nodes<'a>(els: impl Iterator<Item=&'a kurbo::PathEl>, p: Point, tol: f64) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::new();
-    for el in path.elements() {
+    let mut cells = std::collections::HashMap::<(i64, i64), Vec<Point>>::new();
+    for el in els {
         use tracedraw_core::geometry::PathEl;
         let n = match el {
             PathEl::MoveTo(n) | PathEl::LineTo(n) => *n,
@@ -306,7 +418,14 @@ fn nodes_near(path: &BezPath, p: Point, tol: f64) -> Vec<Point> {
         if (n - p).hypot() > tol {
             continue;
         }
-        if !out.iter().any(|q| (*q - n).hypot() < 1e-9) {
+        let bin = |v: f64| (v / 1e-9).floor() as i64;
+        let (x, y) = (bin(n.x), bin(n.y));
+        let seen = (-1..=1).any(|dx| (-1..=1).any(|dy| {
+            cells.get(&(x.saturating_add(dx), y.saturating_add(dy)))
+                .is_some_and(|nodes| nodes.iter().any(|q| (*q - n).hypot() < 1e-9))
+        }));
+        if !seen {
+            cells.entry((x, y)).or_default().push(n);
             out.push(n);
         }
     }
@@ -315,7 +434,7 @@ fn nodes_near(path: &BezPath, p: Point, tol: f64) -> Vec<Point> {
 
 /// The segment's control points come within `tol` of `p` (the segment
 /// lies inside their box, so one that does not cannot either).
-fn may_reach(seg: &PathSeg, p: Point, tol: f64) -> bool {
+pub(crate) fn may_reach(seg: &PathSeg, p: Point, tol: f64) -> bool {
     let pts: &[Point] = match seg {
         PathSeg::Line(l) => &[l.p0, l.p1],
         PathSeg::Quad(q) => &[q.p0, q.p1, q.p2],
@@ -429,9 +548,8 @@ pub fn points_with_modes(geo: &[Geo], modes: &SnapModes) -> Vec<(Point, SnapMode
                 }
                 if modes.midpoint {
                     out.extend(
-                        segments(path)
-                            .iter()
-                            .map(|s| (midpoint(s), SnapMode::Midpoint)),
+                        path.segments()
+                            .map(|s| (midpoint(&s), SnapMode::Midpoint)),
                     );
                 }
             }
@@ -504,6 +622,25 @@ pub fn axis_stops(
         .map(|(p, m)| (along(p), p, m))
         .collect();
     for g in geo {
+        // A text's baseline running along the line holds it, as a
+        // straight side does: a guideline lands on the baseline (#4967).
+        if let Geo::Baseline(a, b) = *g {
+            let tilt = (along(a) - along(b)).abs();
+            if modes.text_baseline && tilt <= 1e-6 * (a - b).hypot().max(1.0) {
+                let (s0, s1) = (across(a).min(across(b)), across(a).max(across(b)));
+                if s1 >= lo && s0 <= hi {
+                    let mid = ((s0.max(lo) + s1.min(hi)) / 2.0).clamp(s0, s1);
+                    let at = (along(a) + along(b)) / 2.0;
+                    let p = if x_axis {
+                        Point::new(at, mid)
+                    } else {
+                        Point::new(mid, at)
+                    };
+                    out.push((at, p, SnapMode::TextBaseline));
+                }
+            }
+            continue;
+        }
         let Geo::Outline { path, points: true } = g else {
             continue;
         };
@@ -601,11 +738,24 @@ fn turning_params(seg: &PathSeg, x_axis: bool) -> Vec<f64> {
 /// texts, open curves, symbols, clip frames): the Pick tool and every
 /// snapping drag can take any object by its middle (#2004).
 pub fn object_geometry(s: &Shape, baselines: BaselinesOf, out: &mut Vec<Geo>) {
+    object_geometry_but(s, &|_| false, baselines, out);
+}
+
+/// [`object_geometry`] without the objects inside `s` that `skip` names:
+/// a group or a symmetry that holds the curve whose node is being
+/// dragged gives its other objects only, not the dragged node itself
+/// (#5681).
+pub fn object_geometry_but(
+    s: &Shape,
+    skip: &dyn Fn(tracedraw_core::ShapeId) -> bool,
+    baselines: BaselinesOf,
+    out: &mut Vec<Geo>,
+) {
     if !s.visible {
         return;
     }
     let start = out.len();
-    geometry(s, Affine::IDENTITY, baselines, out);
+    geometry_but(s, Affine::IDENTITY, skip, baselines, out);
     let composite = matches!(
         s.kind,
         ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. }
@@ -631,6 +781,10 @@ pub fn targets(
     from: Option<Point>,
     modes: &SnapModes,
 ) -> Vec<(Target, f64)> {
+    targets_cached(geo, p, tol, from, modes, &PageSnapCache::default())
+}
+
+pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point>, modes: &SnapModes, cache: &PageSnapCache) -> Vec<(Target, f64)> {
     let mut out = Vec::new();
     // Segments near the pointer, for edges, intersections, tangents and
     // perpendiculars; with their outline's index.
@@ -639,15 +793,19 @@ pub fn targets(
         match g {
             Geo::Outline { path, points } => {
                 let points = *points;
-                if !path.bounding_box().inflate(tol, tol).contains(p) {
+                let index = cache.indices.get(&(path.elements().as_ptr() as usize));
+                if !index.map_or_else(|| path.bounding_box(), |i| i.bounds).inflate(tol, tol).contains(p) {
                     continue;
                 }
+                let nearby = || index.into_iter().flat_map(|i| &i.blocks).filter(|b| b.bounds.inflate(tol, tol).contains(p));
                 if modes.node && points {
-                    for n in nodes_near(path, p, tol) {
+                    let nodes = if index.is_some() { near_nodes(nearby().flat_map(|b| b.elements(path)), p, tol) } else { nodes_near(path, p, tol) };
+                    for n in nodes {
                         add(&mut out, p, n, SnapMode::Node, tol);
                     }
                 }
-                for (si, seg) in segments(path).into_iter().enumerate() {
+                let segments: Box<dyn Iterator<Item=PathSeg> + '_> = if index.is_some() { Box::new(nearby().flat_map(|b| b.segments(path))) } else { Box::new(path.segments()) };
+                for (si, seg) in segments.enumerate() {
                     if !may_reach(&seg, p, tol) {
                         continue;
                     }
@@ -887,6 +1045,27 @@ pub fn best(found: &[(Target, f64)], points: bool, lines: bool) -> Option<Target
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_targets_match_full_path_across_blocks_and_subpaths() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        for i in 1..75 { path.line_to((f64::from(i), 1.)); }
+        path.close_path();
+        path.move_to((100., 30.));
+        path.curve_to((110., 80.), (120., -20.), (130., 30.));
+        path.move_to((200., 50.));
+        let idx = OutlineIndex::new(&path);
+        let actual: Vec<_> = idx.blocks.iter().flat_map(|b| b.segments(&path)).collect();
+        assert_eq!(actual, path.segments().collect::<Vec<_>>());
+        let mut cache = PageSnapCache::default();
+        cache.indices.insert(path.elements().as_ptr() as usize, idx);
+        let geo = [Geo::Outline { path, points: true }];
+        for p in [Point::new(32., 1.), Point::new(37., 0.5), Point::new(200., 50.)] {
+            assert_eq!(targets_cached(&geo, p, 1., None, &SnapModes::default(), &cache),
+                       targets(&geo, p, 1., None, &SnapModes::default()));
+        }
+    }
 
     #[test]
     fn screen_tips_name_the_modes_in_lower_case_in_english() {

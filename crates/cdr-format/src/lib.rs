@@ -47,6 +47,25 @@ pub enum Error {
     /// it ends short); [`container::accept_damaged`] reads what is there.
     #[error("the file is damaged: {0}")]
     Damaged(String),
+    /// The package's streams inflate to more than the free memory the
+    /// program reported (`need` and `free` in bytes), so it was not read
+    /// rather than run the machine out of memory (#5865).
+    #[error(
+        "the file's pictures and data need about {} of memory once unpacked, but only {} is free. Close other programs and try again",
+        gigabytes(*need),
+        gigabytes(*free)
+    )]
+    NeedsMemory { need: u64, free: u64 },
+}
+
+/// `bytes` as gigabytes with one decimal ("3.2 GB"), as whole megabytes
+/// below one gigabyte ("640 MB", at least 1).
+fn gigabytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{} MB", (bytes as f64 / 1e6).round().max(1.0))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

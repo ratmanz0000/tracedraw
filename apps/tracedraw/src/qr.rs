@@ -25,7 +25,31 @@ pub struct Grid {
 
 /// The pixel grid of a code of the kind `symbol` holding `payload`.
 pub fn modules(payload: &str, symbol: QrSymbol) -> Result<Grid, String> {
-    modules_at(payload, symbol, false, 0)
+    modules_at(payload, symbol, qrcode::EcLevel::M, 0)
+}
+
+/// The error correction level a QR code takes (#4637): the one asked
+/// for; Auto takes medium, or high when room is kept for a logo so the
+/// code still reads with its middle covered (#4511).
+pub fn ec_level(qr: &QrCode) -> qrcode::EcLevel {
+    use tracedraw_core::QrEc;
+    match qr.ec {
+        QrEc::Low => qrcode::EcLevel::L,
+        QrEc::Medium => qrcode::EcLevel::M,
+        QrEc::Quartile => qrcode::EcLevel::Q,
+        QrEc::High => qrcode::EcLevel::H,
+        QrEc::Auto if qr.logo_space > 0.0 => qrcode::EcLevel::H,
+        QrEc::Auto => qrcode::EcLevel::M,
+    }
+}
+
+/// The light margin round a code, mm (#4637): the one asked for, else
+/// [`QUIET`] pixels.
+pub fn quiet_mm(qr: &QrCode) -> f64 {
+    match qr.margin_mm {
+        Some(m) if m.is_finite() => m.clamp(0.0, 1000.0),
+        _ => QUIET as f64 * qr.pixel_mm.max(0.01),
+    }
 }
 
 /// The version (1 to 40) of a QR code drawn as `g`.
@@ -33,17 +57,16 @@ pub fn qr_version(g: &Grid) -> u8 {
     (g.cols.saturating_sub(17) / 4).clamp(1, 40) as u8
 }
 
-/// The pixel grid of the code `qr` draws: with room kept for a logo, a
-/// QR code at the highest error correction, so it reads with its middle
-/// covered (#4511).
+/// The pixel grid of the code `qr` draws, at its error correction level
+/// ([`ec_level`]).
 pub fn code_modules(qr: &QrCode) -> Result<Grid, String> {
-    modules_at(&qr.payload(), qr.symbol, qr.logo_space > 0.0, qr.min_version)
+    modules_at(&qr.payload(), qr.symbol, ec_level(qr), qr.min_version)
 }
 
 fn modules_at(
     payload: &str,
     symbol: QrSymbol,
-    high: bool,
+    ec: qrcode::EcLevel,
     min_version: u8,
 ) -> Result<Grid, String> {
     if payload.trim().is_empty() {
@@ -51,11 +74,6 @@ fn modules_at(
     }
     match symbol {
         QrSymbol::Qr => {
-            let ec = if high {
-                qrcode::EcLevel::H
-            } else {
-                qrcode::EcLevel::M
-            };
             // At least the version asked for, larger only when the text
             // needs more room (#4585).
             let fixed = (min_version > 0)
@@ -170,7 +188,7 @@ fn finders(g: &Grid, symbol: QrSymbol) -> Vec<(usize, usize)> {
 pub fn styled_pixels_path(g: &Grid, qr: &QrCode, pixel: f64, top_left: Point) -> BezPath {
     use tracedraw_core::geometry::{Circle, RoundedRect, Shape as _};
     use tracedraw_core::{QrEyeStyle, QrModuleStyle};
-    let inset = QUIET as f64 * pixel;
+    let inset = quiet_mm(qr);
     let origin = Point::new(top_left.x + inset, top_left.y - inset);
     let mut dark = g.dark.clone();
     for (i, c) in logo_cells(g, qr).into_iter().enumerate() {
@@ -278,10 +296,8 @@ pub fn logo_from_bytes(bytes: &[u8]) -> Option<tracedraw_core::QrLogo> {
 /// The size of the whole object (code and quiet zone) in millimetres.
 pub fn size_mm(g: &Grid, qr: &QrCode) -> (f64, f64) {
     let p = qr.pixel_mm.max(0.01);
-    (
-        (g.cols + 2 * QUIET) as f64 * p,
-        (g.rows + 2 * QUIET) as f64 * p,
-    )
+    let q = 2.0 * quiet_mm(qr);
+    (g.cols as f64 * p + q, g.rows as f64 * p + q)
 }
 
 /// The dark pixels as one path, with the object's top-left corner at
@@ -289,8 +305,14 @@ pub fn size_mm(g: &Grid, qr: &QrCode) -> (f64, f64) {
 /// a node only where they turn ([`grid_outline`]), the same as a merged
 /// record's code, so a QR code object and the codes Data Merge makes from
 /// it have the same nodes (#4502).
+#[cfg(test)]
 pub fn pixels_path(g: &Grid, pixel: f64, top_left: Point) -> BezPath {
-    let inset = QUIET as f64 * pixel;
+    pixels_path_inset(g, pixel, QUIET as f64 * pixel, top_left)
+}
+
+/// [`pixels_path`] with the code `inset` mm in from `top_left` (its
+/// margin, #4637).
+pub fn pixels_path_inset(g: &Grid, pixel: f64, inset: f64, top_left: Point) -> BezPath {
     grid_outline(
         g.cols,
         g.rows,
@@ -443,7 +465,7 @@ pub(crate) fn code_children(
     let path = if styled {
         styled_pixels_path(&g, qr, pixel, top_left)
     } else {
-        pixels_path(&g, pixel, top_left)
+        pixels_path_inset(&g, pixel, quiet_mm(qr), top_left)
     };
     let mut pixels = Shape::new(new_id(), ShapeKind::Path { path, closed: true });
     pixels.fill = qr.dark.clone();
@@ -481,7 +503,10 @@ pub(crate) fn code_children(
     if qr.frame != tracedraw_core::QrFrame::None {
         let band = label_band_mm(qr);
         let outer = Rect::new(top_left.x, top_left.y - h - band, top_left.x + w, top_left.y);
-        let line = pixel * 0.6;
+        let line = qr
+            .frame_width_mm
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map_or(pixel * 0.6, |w| w.min(100.0));
         let inner = outer.inset(-line);
         let mut ring = BezPath::new();
         let rect_path = |r: Rect, ccw: bool| {
@@ -517,7 +542,10 @@ pub(crate) fn code_children(
             } else {
                 qr.frame_text.clone()
             };
-            let size_pt = (band * 0.55) / 25.4 * 72.0;
+            let size_pt = qr
+                .frame_text_pt
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .map_or((band * 0.55) / 25.4 * 72.0, |p| p.min(1000.0));
             let mut span = tracedraw_core::document::TextSpan::new(&text, "Inter", size_pt);
             span.bold = true;
             let mut label = Shape::new(
@@ -682,7 +710,7 @@ fn fill_luma(f: &Fill) -> f32 {
 pub fn validate(qr: &QrCode) -> Result<String, String> {
     use crate::i18n::tr;
     let payload = qr.payload();
-    let g = modules(&payload, qr.symbol)?;
+    let g = code_modules(qr)?;
     let (d, l) = (fill_luma(&qr.dark), fill_luma(&qr.light));
     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let (dv, lv) = (to8(d), to8(l));
@@ -880,6 +908,32 @@ mod tests {
         assert!(v.starts_with("BEGIN:VCARD\nVERSION:3.0\nN:Silva;Ana\nFN:Ana Silva\n"));
         assert!(v.contains("TEL:123\n") && v.ends_with("END:VCARD"));
         assert_eq!(qr(QrKind::Location, &["1", ""]).payload(), "");
+        // A Wi-Fi network (#4987): WPA by default with a password, open
+        // without one, special characters escaped.
+        assert_eq!(
+            qr(QrKind::Wifi, &["Home", "pa;ss", ""]).payload(),
+            "WIFI:T:WPA;S:Home;P:pa\\;ss;;"
+        );
+        assert_eq!(qr(QrKind::Wifi, &["Cafe", "", ""]).payload(), "WIFI:T:nopass;S:Cafe;;");
+        assert_eq!(
+            qr(QrKind::Wifi, &["Old", "k", "wep"]).payload(),
+            "WIFI:T:WEP;S:Old;P:k;;"
+        );
+        assert_eq!(qr(QrKind::Wifi, &["", "k", ""]).payload(), "");
+        // WhatsApp and Telegram chats (D#4425): the links the phones open.
+        assert_eq!(
+            qr(QrKind::WhatsApp, &["+55 (11) 98765-4321", "Olá, quero um orçamento"]).payload(),
+            "https://wa.me/5511987654321?text=Ol%C3%A1%2C%20quero%20um%20or%C3%A7amento"
+        );
+        assert_eq!(
+            qr(QrKind::WhatsApp, &["351 912 345 678", ""]).payload(),
+            "https://wa.me/351912345678"
+        );
+        assert_eq!(qr(QrKind::WhatsApp, &["abc", "hi"]).payload(), "");
+        assert_eq!(qr(QrKind::Telegram, &["@my_shop"]).payload(), "https://t.me/my_shop");
+        assert_eq!(qr(QrKind::Telegram, &["https://t.me/my_shop/"]).payload(), "https://t.me/my_shop");
+        assert_eq!(qr(QrKind::Telegram, &["+351 912 345 678"]).payload(), "https://t.me/+351912345678");
+        assert_eq!(qr(QrKind::Telegram, &["@"]).payload(), "");
         // Fields shared by name carry over to another kind.
         assert_eq!(
             QrKind::Sms.carry(QrKind::Phone, &["123".into()]),
@@ -1099,5 +1153,88 @@ mod tests {
         // error correction then, so it has at least as many pixels.
         assert!(logo_cells(&g, &plain).iter().all(|c| !c));
         assert!(code_modules(&styled).unwrap().cols >= g.cols);
+    }
+
+    /// #4637: the error correction level picked sets the code's size
+    /// and still reads; the margin, the frame's line and the band's text
+    /// size are the ones asked for; a code saved with none of them set
+    /// writes none of them.
+    #[test]
+    fn error_correction_margin_and_frame_settings() {
+        use super::*;
+        use tracedraw_core::{QrEc, QrFrame};
+        let base = QrCode {
+            kind: QrKind::Text,
+            fields: vec!["https://example.org/a/rather/long/address?with=some&query=1".into()],
+            ..QrCode::default()
+        };
+        let cols = |ec: QrEc| {
+            code_modules(&QrCode { ec, ..base.clone() })
+                .expect("a code")
+                .cols
+        };
+        assert!(cols(QrEc::Low) < cols(QrEc::High), "{} {}", cols(QrEc::Low), cols(QrEc::High));
+        assert!(cols(QrEc::Low) <= cols(QrEc::Medium) && cols(QrEc::Medium) <= cols(QrEc::Quartile));
+        assert_eq!(cols(QrEc::Auto), cols(QrEc::Medium));
+        for ec in QrEc::ALL {
+            assert!(validate(&QrCode { ec, ..base.clone() }).is_ok(), "{ec:?}");
+        }
+        // The margin: two pixels unless asked; 0 puts the code at the edge.
+        let g = code_modules(&base).expect("a code");
+        let p = base.pixel_mm;
+        assert!((size_mm(&g, &base).0 - (g.cols as f64 + 4.0) * p).abs() < 1e-9);
+        let tight = QrCode {
+            margin_mm: Some(0.0),
+            ..base.clone()
+        };
+        assert!((size_mm(&g, &tight).0 - g.cols as f64 * p).abs() < 1e-9);
+        let wide = QrCode {
+            margin_mm: Some(10.0),
+            ..base.clone()
+        };
+        assert!((size_mm(&g, &wide).0 - (g.cols as f64 * p + 20.0)).abs() < 1e-9);
+        let mut n = 0u64;
+        let kids = code_children(&wide, Point::new(0.0, 100.0), &mut || {
+            n += 1;
+            ShapeId(n)
+        })
+        .expect("made");
+        let ShapeKind::Path { path, .. } = &kids[1].kind else {
+            panic!("pixels");
+        };
+        use tracedraw_core::geometry::Shape as _;
+        let b = path.bounding_box();
+        assert!((b.x0 - 10.0).abs() < 1e-9 && (b.y1 - 90.0).abs() < 1e-9, "{b:?}");
+        // The frame's line width and the band's text size.
+        let framed = QrCode {
+            frame: QrFrame::Label,
+            frame_width_mm: Some(2.0),
+            frame_text_pt: Some(24.0),
+            ..base.clone()
+        };
+        let kids = code_children(&framed, Point::new(0.0, 100.0), &mut || {
+            n += 1;
+            ShapeId(n)
+        })
+        .expect("made");
+        let frame = kids
+            .iter()
+            .find(|s| s.name.as_deref() == Some(crate::i18n::tr("qr.frame").as_str()))
+            .expect("frame");
+        let (_, h) = size_mm(&g, &framed);
+        let ShapeKind::Path { path, .. } = &frame.kind else {
+            panic!("frame path");
+        };
+        // 1.8 mm in from the edge is on a 2 mm line (the usual line of
+        // 0.6 of a 2.5 mm pixel is 1.5 mm); 2.2 mm is past it.
+        let y = 100.0 - h / 2.0;
+        assert!(path.winding(Point::new(1.8, y)) != 0, "on the line");
+        assert!(path.winding(Point::new(2.2, y)) == 0, "past the line");
+        assert!(kids.iter().any(|s| matches!(&s.kind, ShapeKind::Text { spans, .. } if (spans[0].size_pt - 24.0).abs() < 1e-9)));
+        let json = serde_json::to_string(&base).expect("json");
+        assert!(!json.contains("margin_mm") && !json.contains("\"ec\""), "{json}");
+        let json = serde_json::to_string(&framed).expect("json");
+        let back: QrCode = serde_json::from_str(&json).expect("back");
+        assert_eq!(back, framed);
     }
 }

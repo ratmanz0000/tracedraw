@@ -191,7 +191,7 @@ impl Edges {
 
 /// The share of the borders in the picture drawn without anti-aliasing
 /// for the picture to count as drawn so.
-const HARD_SHARE: f64 = 0.7;
+pub(crate) const HARD_SHARE: f64 = 0.7;
 
 /// Whether the picture's edges are drawn hard, with no pixels blending
 /// the two colours (pixel art, a one-bit scan, a drawing saved without
@@ -200,8 +200,14 @@ const HARD_SHARE: f64 = 0.7;
 /// sides. Such edges say nothing of where they run inside a pixel: they
 /// are stair steps, and only smoothing makes slopes of them.
 pub(crate) fn hard_edges(labels: &[usize], edges: &Edges, w: usize, h: usize) -> bool {
+    hard_share(labels, edges, w, h) >= HARD_SHARE
+}
+
+/// The share of the picture's borders drawn hard ([`hard_edges`]): 0
+/// for a picture with no borders.
+pub(crate) fn hard_share(labels: &[usize], edges: &Edges, w: usize, h: usize) -> f64 {
     if labels.len() != w * h {
-        return false;
+        return 0.0;
     }
     let full = |i: usize| {
         edges
@@ -223,7 +229,10 @@ pub(crate) fn hard_edges(labels: &[usize], edges: &Edges, w: usize, h: usize) ->
             }
         }
     }
-    borders > 0 && hard as f64 >= HARD_SHARE * borders as f64
+    if borders == 0 {
+        return 0.0;
+    }
+    hard as f64 / borders as f64
 }
 
 /// How much of the way from the colour `pa` to the colour `pb` a faint
@@ -602,6 +611,14 @@ pub(crate) struct Fit {
     /// may lie, as a share of the end's width: infinite when any end
     /// found is taken.
     pub cap_near: f64,
+    /// Even curves ([`crate::trace_smooth`]): each stretch between two
+    /// corners is drawn with the fewest lines and curves that fit it,
+    /// chosen together and joined smoothly.
+    pub even: bool,
+    /// The whole picture is stair steps, with no pixels blending two
+    /// colours: its borders are drawn through the steps
+    /// ([`crate::trace_smooth::unstepped`]).
+    pub stepped: bool,
 }
 
 /// The least smoothing of a picture drawn with hard edges
@@ -725,6 +742,8 @@ impl Fit {
             round_most: ROUND_MOST + soft.clamp(0.0, 1.0) * (ROUND_MOST_SOFT - ROUND_MOST),
             reach: CORNER_REACH * k,
             cap_near: f64::INFINITY,
+            even: false,
+            stepped: false,
         }
     }
 }
@@ -1496,6 +1515,14 @@ fn corners_of(p: &[Point], closed: bool, f: &Fit) -> Vec<Corner> {
     out
 }
 
+/// How near (pixels along the border) a corner already found another
+/// is the same corner.
+const SHARP_APART: f64 = 3.0;
+
+/// The shortest ring without corners (pixels round) drawn with even
+/// curves: a smaller one is four quarters.
+const EVEN_RING: f64 = 16.0;
+
 /// The furthest a straight line may stray from the border it stands for.
 const LINE_MOST: f64 = 0.2;
 
@@ -1547,6 +1574,17 @@ fn fit_piece(pts: &[Point], tolerance: f64, k: f64, out: &mut BezPath) {
 /// two ends, where the borders of the other regions meeting there end
 /// too.
 pub(crate) fn fit(corners: &[Point], closed: bool, f: &Fit) -> BezPath {
+    fit_seen(corners, closed, f, None)
+}
+
+/// [`fit`], the middles of the border's steps first moved to where the
+/// edge runs in the picture `seen` ([`crate::trace_smooth::placed`]).
+pub(crate) fn fit_seen(
+    corners: &[Point],
+    closed: bool,
+    f: &Fit,
+    seen: Option<&crate::trace_smooth::Seen>,
+) -> BezPath {
     let mut out = BezPath::new();
     let n = corners.len();
     if n == 0 {
@@ -1573,10 +1611,50 @@ pub(crate) fn fit(corners: &[Point], closed: bool, f: &Fit) -> BezPath {
         out.line_to(mids[n - 1]);
         return out;
     }
+    // The steps of the border taken out: by the picture where its
+    // edges are soft, by the steps themselves where they are hard.
+    let mids = if f.even && f.stepped {
+        let even = crate::trace_smooth::unstepped(corners, closed, f.k);
+        if even.len() >= 6 {
+            even
+        } else {
+            mids
+        }
+    } else if let Some(pic) = seen {
+        crate::trace_smooth::placed(&mids, closed, pic, f.k)
+    } else {
+        mids
+    };
+    let n = mids.len();
     // Lightly smoothed: the steps of the finer grid go, corners stay
     // within a fraction of a pixel.
     let light = smooth(&mids, passes_for((f.light * f.k).max(1.0)), closed);
-    let found = corners_of(&light, closed, f);
+    let mut found = corners_of(&light, closed, f);
+    if f.even {
+        // The sharp corners of a large drawing, which the search above
+        // (made for corners a blur rounded within a pixel or two) takes
+        // for bends.
+        let near = (SHARP_APART * f.k) as usize;
+        for (at, point, leave) in crate::trace_smooth::sharp_corners(&light, closed, f.k, f.corner) {
+            let apart = |c: &Corner| {
+                let d = c.at.abs_diff(at);
+                if closed {
+                    d.min(n - d)
+                } else {
+                    d
+                }
+            };
+            if found.iter().all(|c| apart(c) > near) {
+                found.push(Corner {
+                    at,
+                    point,
+                    back: leave,
+                    fwd: leave,
+                });
+            }
+        }
+        found.sort_by_key(|c| c.at);
+    }
     let sigma = (f.sigma * f.k).max(1.0);
     let tolerance = f.tolerance * f.k;
     let more = if f.sigma > f.light {
@@ -1595,6 +1673,14 @@ pub(crate) fn fit(corners: &[Point], closed: bool, f: &Fit) -> BezPath {
         // Smoothing draws a small ring in (a dot of three pixels loses a
         // quarter of its area): it is given the area of its border back.
         let soft = same_area(soft, &mids);
+        if f.even && n as f64 >= EVEN_RING * f.k {
+            let mut ring = soft;
+            ring.push(ring[0]);
+            out.move_to(ring[0]);
+            crate::trace_smooth::stretch(&ring, tolerance, f.k, true, &mut out);
+            out.close_path();
+            return out;
+        }
         let reach = (n / 8).clamp(1, 6);
         let tangent = |i: usize| unit(soft[(i + reach) % n] - soft[(i + n - reach) % n]);
         out.move_to(soft[0]);
@@ -1653,11 +1739,17 @@ pub(crate) fn fit(corners: &[Point], closed: bool, f: &Fit) -> BezPath {
             }
         }
         piece.push(pb);
-        if more > 0 && piece.len() > 3 {
-            let soft = smooth_kept(&piece, more, false);
-            fit_piece(&soft, tolerance, f.k, &mut out);
+        let soft;
+        let piece: &[Point] = if more > 0 && piece.len() > 3 {
+            soft = smooth_kept(&piece, more, false);
+            &soft
         } else {
-            fit_piece(&piece, tolerance, f.k, &mut out);
+            &piece
+        };
+        if f.even {
+            crate::trace_smooth::stretch(piece, tolerance, f.k, false, &mut out);
+        } else {
+            fit_piece(piece, tolerance, f.k, &mut out);
         }
     }
     if closed {

@@ -106,7 +106,7 @@ impl Cache {
             Some(prefix),
             None,
             None,
-            None,
+            super::PaintSurface::New,
             mode.3,
             None,
         )?);

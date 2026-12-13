@@ -108,6 +108,8 @@ první; kliknutím na vzorek barvy nakreslíte její křivky jinou barvou. Změn
 nastavení, která obrázek vektorizuje znovu, tyto úpravy zapomene, protože
 patřily k předchozí vektorizaci.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Obnovit, zpět a znovu {#steps}
 
 Pod panelem nastavení [[dialog.reset]] vrátí nastavení předvolby a dvě šipky

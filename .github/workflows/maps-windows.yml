@@ -1,0 +1,79 @@
+name: Maps Windows x86-64
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maps-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    if: github.repository == 'ratmanz0000/tracedraw' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build the GPU-enabled desktop application
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p tracedraw --bin tracedraw -j 2
+      - name: Check machine type and archive contents
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/tracedraw.exe'
+          $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Resolve-Path $exe).Path))
+          try {
+            $reader.BaseStream.Position = 0x3c
+            $offset = $reader.ReadInt32()
+            $reader.BaseStream.Position = $offset
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+              throw 'Expected an AMD64 PE executable'
+            }
+          } finally { $reader.Dispose() }
+          $zip = 'TraceDraw-maps-windows-x86_64.zip'
+          Compress-Archive -LiteralPath $exe -DestinationPath $zip -CompressionLevel Optimal
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            if ($archive.Entries.Count -ne 1 -or $archive.Entries[0].FullName -cne 'tracedraw.exe') {
+              throw 'Expected exactly one tracedraw.exe at the root'
+            }
+          } finally { $archive.Dispose() }
+          Expand-Archive -LiteralPath $zip -DestinationPath verify
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash verify/tracedraw.exe).Hash) {
+            throw 'Archive round trip failed'
+          }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "Experimental unsigned Windows x86-64 build. Extract and run tracedraw.exe.`n`nSource commit $env:GITHUB_SHA`n`nZIP SHA-256: $hash" | Set-Content notes.md
+      - name: Publish the single-EXE ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = 'maps-windows'
+          $zip = 'TraceDraw-maps-windows-x86_64.zip'
+          $title = 'TraceDraw Maps for Windows x86-64 (experimental)'
+          $tags = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($tags -contains $tag) {
+            gh release upload $tag $zip --clobber
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            gh release edit $tag --notes-file notes.md
+          } else {
+            gh release create $tag $zip --target $env:GITHUB_SHA --title $title --prerelease --notes-file notes.md
+          }

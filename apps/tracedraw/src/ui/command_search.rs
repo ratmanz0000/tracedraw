@@ -520,6 +520,11 @@ fn gather(app: &mut App, ctx: &egui::Context) -> Vec<Found> {
     found
 }
 
+/// Where [`bar_field`] drew the field this frame (an `egui::Rect` in the
+/// context's temporary data; the menu bar clears it before the menus are
+/// drawn).
+pub const FIELD_RECT: &str = "find_functions_field";
+
 /// The Find Functions field at the end of the menu bar (#4574): it looks
 /// like a search box and opens the box with a click. Drawn only when the
 /// menu titles leave room for it.
@@ -576,9 +581,10 @@ pub fn bar_field(app: &mut App, ui: &mut egui::Ui) {
             galley,
             Tokens::text_dim(),
         );
-        #[cfg(test)]
+        // Where the field is this frame: the part of the bar that moves
+        // the window stops short of it (#5684).
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new("find_functions_field"), rect));
+            .data_mut(|d| d.insert_temp(egui::Id::new(FIELD_RECT), rect));
         if resp
             .clone()
             .rich_tip(crate::ui::tips::pair(MENU_KEY, "command_search.field_tip"))

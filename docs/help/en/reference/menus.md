@@ -358,11 +358,7 @@ only the Welcome Screen is open. The menus can show your own shortcuts; see
 | [[menu.bitmaps.outline_trace]] | [Tracing](../bitmaps/tracing.md) |
 | [[menu.bitmaps.trace_line_art]] | [Tracing](../bitmaps/tracing.md) |
 | [[menu.bitmaps.trace_logo]] | [Tracing](../bitmaps/tracing.md) |
-| [[menu.bitmaps.trace_detailed_logo]] | [Tracing](../bitmaps/tracing.md) |
-| [[menu.bitmaps.trace_clipart]] | [Tracing](../bitmaps/tracing.md) |
-| [[menu.bitmaps.trace_low_quality]] | [Tracing](../bitmaps/tracing.md) |
 | [[menu.bitmaps.trace_high_quality]] | [Tracing](../bitmaps/tracing.md) |
-| [[menu.bitmaps.trace_optimized]] | [Tracing](../bitmaps/tracing.md) |
 | [[menu.bitmaps.plugins]] | [Bitmaps](../bitmaps/index.md) |
 | [[menu.bitmaps.bitmap_mask]] | [Color mask](../bitmaps/bitmap-mask.md) |
 

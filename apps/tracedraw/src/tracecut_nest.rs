@@ -180,6 +180,9 @@ pub struct ShapeNestSettings {
     /// Each sheet becomes the smallest size in stock that holds it.
     pub smallest: bool,
     pub output: NestOutput,
+    /// The largest selected object holds the others instead of the
+    /// sheets: a circle, a polygon, any closed shape (#4756).
+    pub into_shape: bool,
 }
 
 impl ShapeNestSettings {
@@ -209,6 +212,7 @@ impl Default for ShapeNestSettings {
             more_sheets: Vec::new(),
             smallest: false,
             output: NestOutput::default(),
+            into_shape: false,
         }
     }
 }
@@ -565,6 +569,9 @@ impl App {
 
     /// Shape nesting of the selection.
     pub fn tracecut_shape_nest(&self, s: &ShapeNestSettings) -> Changes {
+        if s.into_shape {
+            return self.tracecut_nest_into_shape(s);
+        }
         let (ids, outlines) = self.tracecut_nest_parts(&s.output);
         let settings = ShapeSettings {
             sheet: s.output.sheet(&s.sheet),
@@ -593,6 +600,71 @@ impl App {
             s.draw_sheets,
             &s.output,
         )
+    }
+
+    /// Shape nesting into the largest selected object (#4756): the others
+    /// (and their copies) go inside it, the spacing apart and the margin
+    /// from its edge, by their true outlines; it stays where it is.
+    fn tracecut_nest_into_shape(&self, s: &ShapeNestSettings) -> Changes {
+        let (ids, outlines) = self.tracecut_parts();
+        let size = |p: &[BezPath]| bounds_of(p).map_or(0.0, |b| b.width() * b.height());
+        let holder = (0..ids.len())
+            .max_by(|a, b| size(&outlines[*a]).total_cmp(&size(&outlines[*b])).then(b.cmp(a)));
+        let Some(h) = holder.filter(|_| ids.len() >= 2) else {
+            return Changes {
+                label: "Shape Nesting",
+                summary: tr("tracecut.nest_into_shape_needs_two"),
+                ..Default::default()
+            };
+        };
+        let boundary = outlines[h].clone();
+        let n = s.output.copies().max(1);
+        let mut all_ids = Vec::new();
+        let mut all = Vec::new();
+        for _ in 0..n {
+            for (i, (id, o)) in ids.iter().zip(&outlines).enumerate() {
+                if i != h {
+                    all_ids.push(*id);
+                    all.push(o.clone());
+                }
+            }
+        }
+        let settings = ShapeSettings {
+            sheet: s.sheet,
+            rotations: s.rotations,
+            holes: s.holes,
+            tolerance: s.tolerance,
+            rounds: s.rounds.min(1000),
+            seed: 1,
+            ..Default::default()
+        };
+        let limit = if s.seconds.is_finite() {
+            s.seconds.clamp(0.0, 60.0)
+        } else {
+            2.0
+        };
+        let start = web_time::Instant::now();
+        let mut out_of_time = || start.elapsed().as_secs_f64() > limit;
+        let layout = shapes::nest_in_shape(&all, &boundary, &settings, &mut out_of_time);
+        let output = NestOutput {
+            pages: false,
+            ..s.output.clone()
+        };
+        let mut out = self.tracecut_layout_changes(
+            "Shape Nesting",
+            &all_ids,
+            &all,
+            &layout,
+            &SheetSpec {
+                roll: false,
+                ..s.sheet
+            },
+            false,
+            &output,
+        );
+        // The holder stays in sight.
+        out.preview.extend(boundary);
+        out
     }
 
     /// The commands that apply a nesting plan, and the new objects to
@@ -1218,6 +1290,54 @@ mod tests {
         assert!(ba.x1 <= 100.0 + 1e-6 && bb.x1 <= 100.0 + 1e-6);
         let overlap = ba.intersect(bb);
         assert!(overlap.width() <= 1e-6 || overlap.height() <= 1e-6);
+    }
+
+    /// #4756: with Nest inside a shape, the largest selected object (a
+    /// circle here) holds the others; it stays where it is and what does
+    /// not fit is left where it was.
+    #[test]
+    fn shape_nesting_into_the_largest_object() {
+        let mut app = App::headless();
+        let disc = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(0.0, 0.0, 80.0, 80.0),
+                arc: None,
+            })
+            .expect("disc");
+        let parts: Vec<_> = (0..30)
+            .map(|i| rect(&mut app, 200.0 + 25.0 * f64::from(i), 300.0, 20.0, 20.0))
+            .collect();
+        let mut sel = vec![disc];
+        sel.extend(&parts);
+        app.select(sel);
+        let s = ShapeNestSettings {
+            sheet: SheetSpec {
+                margin: 2.0,
+                spacing: 2.0,
+                ..small_sheet()
+            },
+            rounds: 2,
+            into_shape: true,
+            ..Default::default()
+        };
+        let c = app.tracecut_shape_nest(&s);
+        assert!(app.tracecut_apply_changes(&c));
+        let b = |id| app.doc().shape_on_page(id).expect("shape").page_path().bounding_box();
+        assert_eq!(b(disc), Rect::new(0.0, 0.0, 80.0, 80.0), "the holder stays");
+        let inside: Vec<Rect> = parts.iter().map(|id| b(*id)).filter(|r| r.x1 < 100.0).collect();
+        // A 22 mm square in the 76 mm disc left: about eight at most.
+        assert!(inside.len() >= 4 && inside.len() <= 9, "{}", inside.len());
+        for r in &inside {
+            for p in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
+                let d = (Point::new(p.0, p.1) - Point::new(40.0, 40.0)).hypot();
+                assert!(d <= 38.0 + 0.3, "{r:?}");
+            }
+        }
+        assert!(c.summary.contains(&inside.len().to_string()), "{}", c.summary);
+        // One object alone: nothing to hold.
+        app.select(vec![disc]);
+        let c = app.tracecut_shape_nest(&s);
+        assert!(c.changes.is_empty());
     }
 
     /// #2227: an object with an envelope is nested by what it draws. A

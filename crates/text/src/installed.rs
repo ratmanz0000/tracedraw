@@ -35,12 +35,62 @@ pub(crate) fn unregistered_faces(
         .collect()
 }
 
-/// Leave out the system fonts Windows no longer lists as installed.
+/// The file name (lower case) of a value of the font registry: a bare
+/// file name, or a whole path with either kind of slash.
+pub(crate) fn value_key(value: &str) -> Option<String> {
+    let name = value.trim().rsplit(['\\', '/']).next()?;
+    (!name.is_empty()).then(|| name.to_lowercase())
+}
+
+/// Whether a value of the font registry names a whole path (a drive or a
+/// network share) rather than a file in a font folder: a font installed
+/// as a shortcut, whose file stays where it was (#6004).
+pub(crate) fn names_a_path(value: &str) -> bool {
+    let v = value.trim().as_bytes();
+    (v.len() > 2 && v[0].is_ascii_alphabetic() && v[1] == b':' && (v[2] == b'\\' || v[2] == b'/'))
+        || value.trim().starts_with("\\\\")
+}
+
+/// The registry's values that name a font file elsewhere than the font
+/// folders, whose file name no face of `db` was read from: the fonts
+/// installed as shortcuts, which a scan of the font folders never finds
+/// (#6004). In the registry's order, each once.
+pub(crate) fn shortcut_files(db: &fontdb::Database, values: &[String]) -> Vec<String> {
+    let loaded: HashSet<String> = db
+        .faces()
+        .filter_map(|f| match &f.source {
+            fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => file_key(p),
+            _ => None,
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .filter(|v| names_a_path(v))
+        .filter(|v| value_key(v).is_some_and(|k| !loaded.contains(&k) && seen.insert(k)))
+        .map(|v| v.trim().to_string())
+        .collect()
+}
+
+/// Add the fonts Windows lists as installed from files outside its font
+/// folders (installed as shortcuts, #6004), then leave out the system
+/// fonts it no longer lists as installed.
 #[cfg(windows)]
-pub(crate) fn drop_unregistered(db: &mut fontdb::Database) {
-    let Some(registered) = registered_files() else {
+pub(crate) fn match_registry(db: &mut fontdb::Database) {
+    let Some(values) = registered_values() else {
         return;
     };
+    let mut added = 0;
+    for file in shortcut_files(db, &values) {
+        let before = db.len();
+        if db.load_font_file(&file).is_ok() {
+            added += db.len() - before;
+        }
+    }
+    if added > 0 {
+        log::info!("{added} font faces added from fonts installed as shortcuts");
+    }
+    let registered: HashSet<String> = values.iter().filter_map(|v| value_key(v)).collect();
     let gone = unregistered_faces(db, &registered);
     if !gone.is_empty() {
         log::info!("{} font faces left out: not installed", gone.len());
@@ -50,10 +100,12 @@ pub(crate) fn drop_unregistered(db: &mut fontdb::Database) {
     }
 }
 
-/// The file names (lower case) of the fonts Windows lists as installed,
-/// for the machine and for the user; `None` when neither list reads.
+/// The values of the font registry (a file name, or a whole path for a
+/// font installed as a shortcut), for the machine and for the user, with
+/// environment variables such as %SystemRoot% filled in; `None` when
+/// neither list reads.
 #[cfg(windows)]
-fn registered_files() -> Option<HashSet<String>> {
+fn registered_values() -> Option<Vec<String>> {
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -63,7 +115,7 @@ fn registered_files() -> Option<HashSet<String>> {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let mut files = HashSet::new();
+    let mut files = Vec::new();
     let mut read = false;
     let mut name = vec![0u16; 16384];
     let mut data = vec![0u8; 8192];
@@ -104,14 +156,42 @@ fn registered_files() -> Option<HashSet<String>> {
                 .take_while(|&c| c != 0)
                 .collect();
             let value = String::from_utf16_lossy(&wide);
-            if let Some(k) = file_key(Path::new(value.trim())) {
-                files.insert(k);
+            let value = if kind == REG_EXPAND_SZ { expand_vars(&value) } else { value };
+            if !value.trim().is_empty() {
+                files.push(value);
             }
         }
         // SAFETY: `h` was opened above.
         unsafe { RegCloseKey(h) };
     }
     read.then_some(files)
+}
+
+/// `value` with its %NAME% parts replaced by the environment's values
+/// (left as they are when unset).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_vars_with(value: &str, var: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        let Some(len) = rest[start + 1..].find('%') else {
+            break;
+        };
+        let name = &rest[start + 1..start + 1 + len];
+        out.push_str(&rest[..start]);
+        match var(name) {
+            Some(v) if !name.is_empty() => out.push_str(&v),
+            _ => out.push_str(&rest[start..start + len + 2]),
+        }
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
+fn expand_vars(value: &str) -> String {
+    expand_vars_with(value, &|n| std::env::var(n).ok())
 }
 
 #[cfg(test)]
@@ -151,5 +231,47 @@ mod tests {
         let short: HashSet<String> = ["kept.ttf".to_string()].into();
         assert!(unregistered_faces(&db, &short).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #6004: a value naming a whole path is a font installed as a
+    /// shortcut; its file is added unless a face was read from a file of
+    /// that name already; bare names and repeats are not.
+    #[test]
+    fn fonts_installed_as_shortcuts_are_found_by_their_paths() {
+        assert!(names_a_path("D:\\Fonts\\Brand Sans.otf"));
+        assert!(names_a_path("c:/fonts/a.ttf"));
+        assert!(names_a_path("\\\\server\\share\\a.ttf"));
+        assert!(!names_a_path("arial.ttf"));
+        assert!(!names_a_path("Fonts\\arial.ttf"));
+        assert_eq!(value_key("D:\\Fonts\\Brand Sans.OTF").as_deref(), Some("brand sans.otf"));
+        assert_eq!(value_key("arial.ttf").as_deref(), Some("arial.ttf"));
+        let font: &[u8] =
+            include_bytes!("../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf");
+        let dir = std::env::temp_dir().join(format!("td_shortcut_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let loaded = dir.join("Loaded.ttf");
+        std::fs::write(&loaded, font).expect("write");
+        let mut db = fontdb::Database::new();
+        db.load_font_file(&loaded).expect("loaded");
+        let values: Vec<String> = [
+            "arial.ttf",
+            "D:\\Brand\\Brand Sans.otf",
+            "E:\\Other\\loaded.ttf",
+            "d:\\brand\\brand sans.otf",
+            "%SystemRoot%\\Fonts\\x.ttf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(shortcut_files(&db, &values), vec!["D:\\Brand\\Brand Sans.otf".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn environment_names_in_registry_values_are_filled_in() {
+        let var = |n: &str| (n == "SystemRoot").then(|| "C:\\Windows".to_string());
+        assert_eq!(expand_vars_with("%SystemRoot%\\Fonts\\a.ttf", &var), "C:\\Windows\\Fonts\\a.ttf");
+        assert_eq!(expand_vars_with("%Nope%\\a.ttf", &var), "%Nope%\\a.ttf");
+        assert_eq!(expand_vars_with("50%.ttf", &var), "50%.ttf");
     }
 }

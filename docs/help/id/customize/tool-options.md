@@ -45,6 +45,9 @@ ada di bilah properti masing-masing alat.
   singkat, bukan lompatan; makin cepat roda diputar, makin singkat. Nonaktif,
   tiap takik langsung melakukan zoom.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
+- [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
+- [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] seberapa besar satu takik memperbesar atau
   memperkecil, 1 sampai 100 persen (awalnya 15 %).
 - [[options.pan_right_button]] [[options.zoom_out]] atau [[options.context_menu]] (awalnya).

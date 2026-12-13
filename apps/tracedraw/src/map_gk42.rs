@@ -29,6 +29,8 @@ const MM_DIGITS: usize = 2;
 /// picked points and the draft coordinate fields of the panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gk42State {
+    show_cursor_xy: bool,
+    show_cursor_square: bool,
     /// The mode is on: a click on the page places the markers or adds a
     /// picked point (the top-bar dot is pressed).
     pub on: bool,
@@ -66,6 +68,8 @@ pub struct Gk42State {
 impl Default for Gk42State {
     fn default() -> Self {
         Gk42State {
+            show_cursor_xy: true,
+            show_cursor_square: true,
             on: false,
             step: 0,
             marker1: None,
@@ -541,6 +545,22 @@ pub(crate) fn gk_readout(g: GkPoint) -> String {
     format!("GK-42: Y {}  X {}", fmt_gk_plain(g.y), fmt_gk_plain(g.x))
 }
 
+/// YYXXN uses the last two digits of each kilometre index and the
+/// three-by-three cell containing the point within that kilometre.
+fn snail_square(g: GkPoint) -> Option<String> {
+    if !g.x.is_finite() || !g.y.is_finite() {
+        return None;
+    }
+    let x = g.x.floor() as i64;
+    let y = g.y.floor() as i64;
+    let row = ((1000 - y.rem_euclid(1000)) * 3 / 1000).min(2);
+    let col = x.rem_euclid(1000) * 3 / 1000;
+    let cell = [1, 2, 3, 8, 9, 4, 7, 6, 5].get((row * 3 + col) as usize)?;
+    let xx = x.div_euclid(1000).rem_euclid(100);
+    let yy = y.div_euclid(1000).rem_euclid(100);
+    Some(format!("{yy:02}{xx:02}{cell}"))
+}
+
 /// Page millimetres for display.
 pub fn fmt_mm(v: f64) -> String {
     format!("{:.*}", MM_DIGITS, v)
@@ -610,19 +630,25 @@ fn plate(painter: &Painter, anchor: Pos2, lines: &[String]) {
     }
 }
 
-/// Page millimetres and GK-42 metres at the cursor, in the same Y, X
-/// order and whole-metre format as the picked-point table.
+/// Selected calibrated readouts beside the cursor.
 pub fn cursor_lines(app: &App) -> Option<Vec<String>> {
-    let active_t = preview_transform(app).map(|(t, _)| t);
-    if !app.map_gk42.on && active_t.is_none() {
+    let state = &app.map_gk42;
+    if !state.show_cursor_xy && !state.show_cursor_square {
         return None;
     }
     let p = app.pointer_page?;
-    let mut lines = vec![format!("Y: {}  X: {} mm", fmt_mm(p.y), fmt_mm(p.x),)];
-    if let Some(t) = active_t {
-        lines.push(gk_readout(t.to_gk(p)));
+    let (t, _) = preview_transform(app)?;
+    let g = t.to_gk(p);
+    let mut lines = Vec::with_capacity(2);
+    if state.show_cursor_square {
+        if let Some(square) = snail_square(g) {
+            lines.push(format!("{} {square}", tr("gk42.cursor_square")));
+        }
     }
-    Some(lines)
+    if state.show_cursor_xy {
+        lines.push(gk_readout(g));
+    }
+    (!lines.is_empty()).then_some(lines)
 }
 
 /// The canvas overlay: badges at the markers, the dashed line between
@@ -723,6 +749,10 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
                 ui.label(dim(&tr(hint)));
             }
         }
+    });
+    ui.menu_button(tr("gk42.cursor_display"), |ui| {
+        ui.checkbox(&mut app.map_gk42.show_cursor_square, tr("gk42.cursor_square"));
+        ui.checkbox(&mut app.map_gk42.show_cursor_xy, tr("gk42.cursor_xy"));
     });
     if let Some((t, _)) = &preview {
         if t.reverses_orientation() {
@@ -1554,11 +1584,17 @@ mod tests {
         assert!(app.map_gk42.error.is_none());
     }
 
-    /// The floating window next to the cursor carries both the real
-    /// coordinates (Y then X, as in the table) and the GK-42 coordinates
-    /// (whole metres, Y easting then X northing) as soon
-    /// as the markers have GK-42 values, before and after Apply, and
-    /// even when the pick mode is switched off.
+    #[test]
+    fn snail_square_covers_all_nine_cells_and_keeps_leading_zeroes() {
+        for (y, row) in [(900.0, [1, 2, 3]), (500.0, [8, 9, 4]), (0.0, [7, 6, 5])] {
+            for (x, cell) in [0.0, 500.0, 999.0].into_iter().zip(row) {
+                let g = GkPoint { x: 6_501_000.0 + x, y: 42_503_000.0 + y };
+                assert_eq!(snail_square(g), Some(format!("0301{cell}")));
+            }
+        }
+    }
+
+    /// The cursor shows the two selected readouts before and after Apply.
     #[test]
     fn cursor_plate_matches_the_picked_point_table() {
         let mut app = App::headless();
@@ -1574,7 +1610,7 @@ mod tests {
         // Before Apply: draft GK-42 coordinates already resolve on the cursor plate.
         let before = cursor_lines(&app).expect("cursor lines");
         assert_eq!(before.len(), 2, "{before:?}");
-        assert_eq!(before[0], "Y: 80.00  X: 120.00 mm");
+        assert_eq!(before[0], format!("{} 91168", tr("gk42.cursor_square")));
         assert_eq!(before[1], "GK-42: Y 7491498  X 5416225");
         assert!(!before[1].contains(','));
 
@@ -1594,6 +1630,13 @@ mod tests {
             .collect();
         assert_eq!(&row[1..3], &["80", "120"]);
         assert_eq!(after[1], format!("GK-42: Y {}  X {}", row[3], row[4]));
+
+        app.map_gk42.show_cursor_xy = false;
+        assert_eq!(cursor_lines(&app), Some(vec![after[0].clone()]));
+        app.map_gk42.show_cursor_square = false;
+        assert_eq!(cursor_lines(&app), None);
+        app.map_gk42.show_cursor_xy = true;
+        assert_eq!(cursor_lines(&app), Some(vec![after[1].clone()]));
     }
 
     /// The copied table and the CSV put the Y column before the X one,

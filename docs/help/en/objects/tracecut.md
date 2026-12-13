@@ -95,6 +95,13 @@ and ends. A lead that would cross the part is shortened.
 outside cuts so the parts do not move when they come free; set how many,
 how wide and how thick. Apply shows the toolpaths, OK saves the .nc file.
 
+**Start code** and **End code** hold your machine's own commands, one a
+line, written into every program: the start code after the units are set
+and before the spindle starts (a dust extractor, a vacuum table, a tool
+change), the end code after the spindle stops and the tool is back at X0
+Y0, just before the program ends (parking the spindle, relays off). They
+are kept with the other settings and in presets.
+
 ## Laser Output {#laser-output}
 
 Turns the selection into a G-code program for a laser cutter or engraver
@@ -252,6 +259,13 @@ true outlines, turning them and fitting small ones into holes, to waste as
 little material as possible. **Rectangle Nesting** does the same by their
 boxes, faster. Set the sheet or roll size, the margin and the spacing between
 objects; OK moves the objects onto the material and can draw the sheets.
+
+To fill a shape instead of sheets, turn on **Nest inside a shape** and
+select that shape with the objects: the largest selected object, a circle,
+a polygon or any closed shape, holds the others. They go inside it by their
+true outlines, the spacing apart and the margin from its edge (and from the
+edges of its holes); it stays where it is, and objects that do not fit stay
+where they were.
 
 ## Measuring {#measuring}
 

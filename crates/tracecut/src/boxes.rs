@@ -42,7 +42,10 @@
 //! equal spaces. Where they cross they are halved into each other: the
 //! ones across the width slotted from the top, the others from the
 //! bottom, half the height each, the slots a thickness plus the play
-//! wide.
+//! wide. With divider tabs on, each divider ends in a tab a thickness
+//! long over the middle third of its height, and the walls it meets get
+//! a hole for it, the tab's size plus the play (less twice the burn, as
+//! every hole).
 
 use crate::cut::{fin, polygon_path};
 use tracedraw_core::geometry::{BezPath, Point};
@@ -92,6 +95,9 @@ pub struct BoxSpec {
     /// depth (running side to side).
     pub dividers_x: u32,
     pub dividers_y: u32,
+    /// The dividers end in tabs through holes in the walls, which hold
+    /// them in place; off, they stand free between the walls.
+    pub divider_tabs: bool,
 }
 
 impl Default for BoxSpec {
@@ -111,6 +117,7 @@ impl Default for BoxSpec {
             tool: 3.175,
             dividers_x: 0,
             dividers_y: 0,
+            divider_tabs: false,
         }
     }
 }
@@ -219,8 +226,10 @@ pub struct Panel {
     /// corners.
     pub outline: Vec<Point>,
     /// What is cut: the outline with the play, the burn and the corner
-    /// relief, in the panel's own space.
+    /// relief, in the panel's own space, then the holes.
     pub path: BezPath,
+    /// Holes for the dividers' tabs, as designed (play included).
+    pub holes: Vec<[Point; 2]>,
 }
 
 impl BoxSpec {
@@ -433,9 +442,43 @@ pub fn panels(spec: &BoxSpec) -> Result<Vec<Panel>, BoxError> {
                 path: cut_path(&cut, pw, ph, &s),
                 outline: designed,
                 edges,
+                holes: Vec::new(),
             }
         })
         .collect();
+    if s.divider_tabs {
+        // The holes the dividers' tabs go through: in the front and the
+        // back for those across the width, in the sides for the others.
+        let ih = h - t - top_c;
+        let (a, b) = (ih / 3.0 - s.play / 2.0, 2.0 * ih / 3.0 + s.play / 2.0);
+        let slot = t + s.play;
+        let at = |n: usize, span: f64| -> Vec<f64> {
+            (1..=n).map(|k| t + span * k as f64 / (n + 1) as f64).collect()
+        };
+        let xs = at(s.dividers_x as usize, w - 2.0 * t);
+        let ys = at(s.dividers_y as usize, d - 2.0 * t);
+        for p in &mut out {
+            let places = match p.kind {
+                PanelKind::Front | PanelKind::Back => &xs,
+                PanelKind::Left | PanelKind::Right => &ys,
+                _ => continue,
+            };
+            for &c in places {
+                let hole = [Point::new(c - slot / 2.0, t + a), Point::new(c + slot / 2.0, t + b)];
+                let (x0, y0) = (hole[0].x + s.burn, hole[0].y + s.burn);
+                let (x1, y1) = (hole[1].x - s.burn, hole[1].y - s.burn);
+                if x1 > x0 && y1 > y0 {
+                    // Clockwise, against the outline.
+                    p.path.move_to(Point::new(x0, y0));
+                    p.path.line_to(Point::new(x0, y1));
+                    p.path.line_to(Point::new(x1, y1));
+                    p.path.line_to(Point::new(x1, y0));
+                    p.path.close_path();
+                }
+                p.holes.push(hole);
+            }
+        }
+    }
     out.extend(dividers(&s, w, d, h, top_c));
     Ok(out)
 }
@@ -460,7 +503,13 @@ fn dividers(s: &BoxSpec, w: f64, d: f64, h: f64, top_c: f64) -> Vec<Panel> {
         let len = (len - s.play).max(t);
         let inset = s.play / 2.0;
         let half = ih / 2.0;
-        let mut pts = vec![Point::new(0.0, 0.0)];
+        // A tab at each end through the wall: the body then starts a
+        // thickness (and half the play) in.
+        let tab = if s.divider_tabs { t + inset } else { 0.0 };
+        let (ta, tb) = (ih / 3.0, 2.0 * ih / 3.0);
+        let inset = inset - tab;
+        let len = len + tab;
+        let mut pts = vec![Point::new(tab, 0.0)];
         // The bottom edge, left to right, with the slots cut up into it.
         if !from_top {
             for &c in cuts {
@@ -472,6 +521,12 @@ fn dividers(s: &BoxSpec, w: f64, d: f64, h: f64, top_c: f64) -> Vec<Panel> {
             }
         }
         pts.push(Point::new(len, 0.0));
+        if tab > 0.0 {
+            pts.push(Point::new(len, ta));
+            pts.push(Point::new(len + tab, ta));
+            pts.push(Point::new(len + tab, tb));
+            pts.push(Point::new(len, tb));
+        }
         pts.push(Point::new(len, ih));
         // The top edge, right to left, with the slots cut down into it.
         if from_top {
@@ -483,14 +538,22 @@ fn dividers(s: &BoxSpec, w: f64, d: f64, h: f64, top_c: f64) -> Vec<Panel> {
                 pts.push(Point::new(a, ih));
             }
         }
-        pts.push(Point::new(0.0, ih));
+        pts.push(Point::new(tab, ih));
+        if tab > 0.0 {
+            pts.push(Point::new(tab, tb));
+            pts.push(Point::new(0.0, tb));
+            pts.push(Point::new(0.0, ta));
+            pts.push(Point::new(tab, ta));
+        }
+        let width = len + tab;
         Panel {
             kind,
-            width: len,
+            width,
             height: ih,
             edges: [Edge::Flat; 4],
-            path: cut_path(&pts, len, ih, s),
+            path: cut_path(&pts, width, ih, s),
             outline: pts,
+            holes: Vec::new(),
         }
     };
     let mut out = Vec::new();
@@ -1011,6 +1074,57 @@ mod tests {
             .sum::<f64>()
             .abs()
             / 2.0
+    }
+
+    /// #4758: with divider tabs, each divider ends in a tab through a hole
+    /// in the wall it meets, the hole the tab's size plus the play.
+    #[test]
+    fn divider_tabs_go_through_holes_in_the_walls() {
+        let t = 6.0;
+        let spec = BoxSpec {
+            dividers_x: 1,
+            dividers_y: 2,
+            play: 0.2,
+            divider_tabs: true,
+            ..Default::default()
+        };
+        let ps = panels(&spec).expect("box");
+        let ih = 100.0 - 2.0 * t;
+        let kind = |k: PanelKind| ps.iter().filter(move |p| p.kind == k);
+        // One hole in the front and the back, two in each side.
+        for k in [PanelKind::Front, PanelKind::Back] {
+            let p = kind(k).next().expect("wall");
+            assert_eq!(p.holes.len(), 1);
+            let [a, b] = p.holes[0];
+            assert!(((a.x + b.x) / 2.0 - 100.0).abs() < 1e-9, "{a:?} {b:?}");
+            assert!((b.x - a.x - (t + 0.2)).abs() < 1e-9);
+            assert!((a.y - (t + ih / 3.0 - 0.1)).abs() < 1e-9);
+            assert!((b.y - (t + 2.0 * ih / 3.0 + 0.1)).abs() < 1e-9);
+            // The hole is cut: two closed rings.
+            let rings = p.path.elements().iter().filter(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath)).count();
+            assert_eq!(rings, 2);
+        }
+        for k in [PanelKind::Left, PanelKind::Right] {
+            assert_eq!(kind(k).next().expect("side").holes.len(), 2);
+        }
+        assert!(kind(PanelKind::Bottom).next().expect("bottom").holes.is_empty());
+        // The divider across the width reaches through both walls: the
+        // inside depth less the play, plus a thickness and half the play
+        // each end; its tab is the middle third of its height.
+        let x = kind(PanelKind::DividerX).next().expect("divider");
+        assert!((x.width - (150.0 - 2.0 * t - 0.2 + 2.0 * (t + 0.1))).abs() < 1e-9, "{}", x.width);
+        assert!(inside(Point::new(1.0, ih / 2.0), &x.outline));
+        assert!(!inside(Point::new(1.0, ih / 4.0), &x.outline));
+        assert!(!inside(Point::new(x.width - 1.0, 3.0 * ih / 4.0), &x.outline));
+        assert!(inside(Point::new(x.width - 1.0, ih / 2.0), &x.outline));
+        // The halving slots stay where the crossing dividers stand.
+        let y = kind(PanelKind::DividerY).next().expect("divider");
+        let mid = t + 0.1 + (200.0 - 2.0 * t) / 2.0 - 0.1;
+        assert!(!inside(Point::new(mid, 1.0), &y.outline));
+        assert!(inside(Point::new(mid, ih - 1.0), &y.outline));
+        // Off, nothing changes.
+        let plain = panels(&BoxSpec { divider_tabs: false, ..spec }).expect("box");
+        assert!(plain.iter().all(|p| p.holes.is_empty()));
     }
 
     /// #4758: dividers stand on the bottom as tall as the inside, the ones

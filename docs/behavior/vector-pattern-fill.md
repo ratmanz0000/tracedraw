@@ -51,6 +51,18 @@ Pattern Fill (in a browser, the picture import). Below the type row:
   500 at most), each with a thumbnail made a few a frame, and the one
   clicked becomes the tile as Import picture... would make it
   (`ui::pattern_pick::tests::the_pattern_folders_pictures_are_listed_and_one_becomes_the_tile`).
+- Edit Fill (F11) has the same type row as the Properties panel, the
+  vector and bitmap patterns with buttons of their own, and the same
+  pattern list. Beside a bitmap pattern it shows the pattern folder
+  (#3323): the "Picture folder..." button, the folder's name, "Show file
+  names" (on: a row per picture with its thumbnail and name; off: a grid
+  of larger thumbnails, the name in the tip; kept in
+  `Settings::pattern_folder_names`) and the pictures; the one clicked
+  becomes the dialog's tile, keeping the placement, and goes onto the
+  selection with OK. The bitmap button takes the drawing's first bitmap
+  pattern, else a picture on the page, else the folder's first picture,
+  else asks for a picture file (the dialog's fill, not the selection's)
+  (`ui::edit_fill::tests::edit_fill_takes_a_bitmap_pattern_from_the_folder`).
 
 Picking a pattern keeps the placement the fill had. Then the placement
 fields every kind shares (below).

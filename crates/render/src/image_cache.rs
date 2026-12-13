@@ -1,6 +1,6 @@
 //! Decoded pictures, kept between draws: decoding a large PNG takes far
 //! longer than drawing it, and a page draws its pictures again on every
-//! change of the view. Pictures are found by a fingerprint of their PNG
+//! change of the view. Pictures are found by their shared PNG buffer identity
 //! bytes; past a memory budget the least recently drawn go first, and
 //! the budget floats with the machine: what its free memory and page
 //! file afford, capped at a share of its memory, read again at every
@@ -11,8 +11,8 @@
 //! picture it crosses again, on every render. A picture being decoded
 //! is decoded once; other threads that need it wait for that result.
 
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::{hash_map::Entry as MapEntry, HashMap};
+use tracedraw_core::SharedBytes;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::Pixmap;
 
@@ -66,14 +66,14 @@ fn budget() -> usize {
 /// memory of the machine (a file read on Linux) for each of them cost
 /// more than the draw of a picture already decoded.
 #[cfg(target_arch = "wasm32")]
-fn system_budget_recent() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget_recent() -> Option<(usize, usize, usize)> {
     // No clock in the browser, and nothing to read there anyway.
     system_budget()
 }
 
 /// See the browser's twin above.
 #[cfg(not(target_arch = "wasm32"))]
-fn system_budget_recent() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget_recent() -> Option<(usize, usize, usize)> {
     type Read = Option<(std::time::Instant, Option<(usize, usize, usize)>)>;
     static LAST: Mutex<Read> = Mutex::new(None);
     let now = std::time::Instant::now();
@@ -97,7 +97,7 @@ fn system_budget_recent() -> Option<(usize, usize, usize)> {
 /// plus what the page file may still take), and the memory of the
 /// whole machine. `None` where it cannot be read.
 #[cfg(target_os = "windows")]
-fn system_budget() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget() -> Option<(usize, usize, usize)> {
     use std::mem::size_of;
 
     /// The `MEMORYSTATUSEX` record of the Windows API.
@@ -180,7 +180,7 @@ fn windows_amounts(
 /// memory, that plus the free swap for what the commit limit still
 /// has room for, and `MemTotal` for the memory of the whole machine.
 #[cfg(target_os = "linux")]
-fn system_budget() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget() -> Option<(usize, usize, usize)> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kilobytes = |name: &str| -> Option<usize> {
         info.lines().find_map(|line| {
@@ -202,7 +202,7 @@ fn system_budget() -> Option<(usize, usize, usize)> {
 /// Free memory is not read on macOS, Android and other systems: they
 /// get the fixed default.
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn system_budget() -> Option<(usize, usize, usize)> {
+pub(crate) fn system_budget() -> Option<(usize, usize, usize)> {
     None
 }
 
@@ -223,10 +223,16 @@ impl DecodeSlot {
 
     fn load(&self, cancel: Cancel<'_>, make: impl FnOnce() -> Option<Arc<Pixmap>>) -> Option<Arc<Pixmap>> {
         if crate::is_cancelled(cancel) { return None; }
-        if let Some(done) = self.get() { return done.clone(); }
-        let _build = self.build.lock().ok()?;
+        if let Some(done) = self.get() {
+            crate::edge_profile::hit();
+            return done.clone();
+        }
+        let _build = crate::edge_profile::timed(|s| &mut s.wait_us, || self.build.lock()).ok()?;
         if crate::is_cancelled(cancel) { return None; }
-        if let Some(done) = self.get() { return done.clone(); }
+        if let Some(done) = self.get() {
+            crate::edge_profile::hit();
+            return done.clone();
+        }
         let decoded = make();
         // A superseded view is not a failed image. The next live job
         // may decode the same source using the same slot.
@@ -246,7 +252,9 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
-    map: HashMap<u64, Entry>,
+    map: HashMap<ImageKey, Entry>,
+    /// Completed failures have no pixels to count against the byte budget.
+    failed: HashMap<ImageKey, Entry>,
     bytes: usize,
     tick: u64,
     /// One picture larger than the whole budget, kept a moment after its
@@ -255,8 +263,11 @@ struct Cache {
     /// after, take it instead of decoding all of it again, which on a
     /// picture of 20,000 pixels square took seconds each time.
     #[cfg(not(target_arch = "wasm32"))]
-    oversized: Option<(u64, Slot, std::time::Instant)>,
+    oversized: Option<(ImageKey, Slot, std::time::Instant)>,
 }
+
+/// Keep recent decode failures so a broken picture is not retried on every draw.
+const MAX_FAILED_DECODES: usize = 256;
 
 /// How long the picture larger than the budget is kept after its last
 /// use ([`Cache::oversized`]).
@@ -264,8 +275,19 @@ struct Cache {
 const OVERSIZED_KEPT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl Cache {
+    /// Publish an exact sibling without waiting for or replacing its builder.
+    fn remember_sibling(&mut self, key: ImageKey, image: Arc<Pixmap>, budget: usize) {
+        if self.map.contains_key(&key) || self.failed.contains_key(&key) {
+            return;
+        }
+        let slot = self.slot(key);
+        if slot.ready.set(Some(image)).is_ok() {
+            self.decoded_with(key, &slot, budget, None);
+        }
+    }
+
     /// The slot of `key`, a new empty one when it has none.
-    fn slot(&mut self, key: u64) -> Slot {
+    fn slot(&mut self, key: ImageKey) -> Slot {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((k, slot, at)) = &mut self.oversized {
             let now = std::time::Instant::now();
@@ -276,13 +298,29 @@ impl Cache {
                 return slot.clone();
             }
         }
+        // Keeping the neighbors recently used lets the next step of a zoom
+        // reuse exact pixels without raising the cache's byte budget.
+        if (2..=MAX_LEVEL).contains(&key.1) {
+            for level in nearby_finer(key.1) {
+                if let Some(entry) = self.map.get_mut(&(key.0, level)).filter(|e| e.size != 0) {
+                    self.tick += 1;
+                    entry.last_use = self.tick;
+                }
+            }
+        }
         self.tick += 1;
         let tick = self.tick;
-        let e = self.map.entry(key).or_insert_with(|| Entry {
-            slot: Slot::default(),
-            size: 0,
-            last_use: tick,
-        });
+        let e = match self.map.entry(key) {
+            MapEntry::Occupied(e) => e.into_mut(),
+            MapEntry::Vacant(e) => match self.failed.get_mut(&key) {
+                Some(failed) => failed,
+                None => e.insert(Entry {
+                    slot: Slot::default(),
+                    size: 0,
+                    last_use: tick,
+                }),
+            },
+        };
         e.last_use = tick;
         e.slot.clone()
     }
@@ -291,7 +329,7 @@ impl Cache {
     /// recently used pictures until the cache fits `budget`; a picture
     /// larger than the whole budget is not kept.
     #[cfg(test)]
-    fn decoded(&mut self, key: u64, slot: &Slot, budget: usize) {
+    fn decoded(&mut self, key: ImageKey, slot: &Slot, budget: usize) {
         self.decoded_with(key, slot, budget, None);
     }
 
@@ -300,7 +338,7 @@ impl Cache {
     /// and commit memory, read before the lock) has twice its size.
     fn decoded_with(
         &mut self,
-        key: u64,
+        key: ImageKey,
         slot: &Slot,
         budget: usize,
         headroom: Option<(usize, usize)>,
@@ -313,7 +351,21 @@ impl Cache {
         }
         let size = match slot.get() {
             Some(Some(img)) => img.data().len(),
-            _ => return false,
+            Some(None) => {
+                if let Some(mut entry) = self.map.remove(&key) {
+                    self.tick += 1;
+                    entry.last_use = self.tick;
+                    self.failed.insert(key, entry);
+                }
+                if self.failed.len() > MAX_FAILED_DECODES {
+                    let oldest = self.failed.iter().min_by_key(|(_, e)| e.last_use);
+                    if let Some((&oldest, _)) = oldest {
+                        self.failed.remove(&oldest);
+                    }
+                }
+                return false;
+            }
+            None => return false,
         };
         if size > budget {
             self.map.remove(&key);
@@ -329,6 +381,11 @@ impl Cache {
             return false;
         }
         e.size = size;
+        // Just made, so the newest: it was asked for before the finer
+        // levels it is made from, and counted as older than them it
+        // was the first to go.
+        self.tick += 1;
+        e.last_use = self.tick;
         self.bytes += size;
         while self.bytes > budget {
             let oldest = self
@@ -344,26 +401,59 @@ impl Cache {
         }
         false
     }
+
+    /// Drop a caller's slot under the cache lock. If the decode was abandoned,
+    /// the last caller can remove its empty slot without replacing a shared builder.
+    fn finish_decode(
+        &mut self,
+        key: ImageKey,
+        slot: Slot,
+        budget: usize,
+        headroom: Option<(usize, usize)>,
+    ) -> bool {
+        if slot.get().is_none() {
+            if self.map.get(&key).is_some_and(|e| {
+                Arc::ptr_eq(&e.slot, &slot) && Arc::strong_count(&slot) == 2
+            }) {
+                self.map.remove(&key);
+            }
+            return false;
+        }
+        self.decoded_with(key, &slot, budget, headroom)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn oversized_wait(
+        &mut self,
+        watched: &std::sync::Weak<DecodeSlot>,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let (_, slot, last_use) = self.oversized.as_ref()?;
+        if !std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot)) {
+            return None;
+        }
+        let wait = OVERSIZED_KEPT.saturating_sub(now.saturating_duration_since(*last_use));
+        if wait.is_zero() {
+            self.oversized = None;
+            return None;
+        }
+        Some(wait)
+    }
 }
 
 /// Lets go of [`Cache::oversized`] once it has gone unused for
 /// [`OVERSIZED_KEPT`], also when nothing asks the cache for a picture
 /// meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
-fn forget_oversized_later() {
+fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
     let _ = std::thread::Builder::new()
         .name("picture-keep".into())
-        .spawn(|| loop {
-            std::thread::sleep(OVERSIZED_KEPT);
-            let mut c = cache();
-            match &c.oversized {
-                Some((_, _, at)) if at.elapsed() < OVERSIZED_KEPT => continue,
-                Some(_) => {
-                    c.oversized = None;
-                    return;
-                }
-                None => return,
-            }
+        .spawn(move || loop {
+            // A weak slot identifies this generation even when the same
+            // image replaces it, without retaining the decoded pixels.
+            let wait = cache().oversized_wait(&watched, std::time::Instant::now());
+            let Some(wait) = wait else { return };
+            std::thread::sleep(wait);
         });
 }
 
@@ -375,50 +465,115 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// A fingerprint of `png`: its length and bytes taken from its start, its
-/// end (the last chunks and their checksums) and evenly in between.
-pub(crate) fn fingerprint(png: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let n = png.len();
-    n.hash(&mut h);
-    let mut take = |at: usize, len: usize| {
-        png.get(at.min(n)..at.saturating_add(len).min(n))
-            .hash(&mut h);
-    };
-    take(0, 64);
-    take(n.saturating_sub(64), 64);
-    for i in 1..32 {
-        take(n / 32 * i, 32);
-    }
-    h.finish()
+/// Forget every decoded picture (when the last drawing closes, so the
+/// memory goes back, #5513). A picture still being drawn keeps its own
+/// copy until it is done.
+pub(crate) fn clear() {
+    *cache() = Cache::default();
 }
 
+// Keep identity and level separate so hash collisions cannot alias images.
+type ImageKey = (u64, u32);
+
 /// The picture of `png`, decoded once and then kept.
-pub(crate) fn decode(png: &[u8]) -> Option<Arc<Pixmap>> {
+pub(crate) fn decode(png: &SharedBytes) -> Option<Arc<Pixmap>> {
     decode_in(png, budget(), None)
 }
 
-fn decode_in(png: &[u8], budget: usize, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
+fn decode_in(png: &SharedBytes, budget: usize, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
     decode_in_with_handoff(png, budget, cancel, true)
 }
 
 fn decode_in_with_handoff(
-    png: &[u8], budget: usize, cancel: Cancel<'_>, retain_oversized: bool,
+    png: &SharedBytes, budget: usize, cancel: Cancel<'_>, retain_oversized: bool,
 ) -> Option<Arc<Pixmap>> {
-    let key = fingerprint(png);
+    let key = (png.buffer_id(), 0);
     made_once(key, budget, cancel, retain_oversized, || {
         #[cfg(test)]
         count_decode(key);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(flag) = cancel {
-            return decode_png_until(png, flag).map(Arc::new);
+        if let Some(img) = handed_over(png) {
+            return Some(Arc::new(img));
         }
-        Pixmap::decode_png(png).ok().map(Arc::new)
+        crate::edge_profile::timed(|s| &mut s.decode_us, || {
+            if png.get(24) == Some(&16) || cancel.is_some() {
+                static NEVER_CANCEL: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                return decode_png_until(png, cancel.unwrap_or(&NEVER_CANCEL)).map(Arc::new);
+            }
+            decode_png_for_cache(png).map(Arc::new)
+        })
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn decode_png_until(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Option<Pixmap> {
+    decode_png_at_level(bytes, cancel, 0)
+}
+
+fn decode_png_for_cache(bytes: &[u8]) -> Option<Pixmap> {
+    // Leave all other headers with the original decoder.
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.get(24) != Some(&8)
+        || !matches!(bytes.get(25).copied(), Some(0 | 2 | 4))
+        || bytes.get(28) != Some(&0)
+    {
+        return Pixmap::decode_png(bytes).ok();
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let Some((w, h, color)) = rgb_gray_row_format(&reader) else {
+        drop(reader);
+        return Pixmap::decode_png(bytes).ok();
+    };
+    decode_rgb_gray_rows(&mut reader, w, h, color, None)
+}
+
+fn rgb_gray_row_format<R: std::io::BufRead + std::io::Seek>(
+    reader: &png::Reader<R>,
+) -> Option<(u32, u32, png::ColorType)> {
+    let info = reader.info();
+    let (color, depth) = reader.output_color_type();
+    (!info.interlaced
+        && info.animation_control.is_none()
+        && info.frame_control.is_none()
+        && depth == png::BitDepth::Eight
+        && matches!(
+            info.color_type,
+            png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+        )
+        && matches!(
+            color,
+            png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+        ))
+    .then_some((info.width, info.height, color))
+}
+
+/// Expand directly into the final RGBA surface rather than also keeping
+/// a full-size RGB or gray frame. Decoder scratch is only line-sized.
+fn decode_rgb_gray_rows<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut png::Reader<R>,
+    w: u32,
+    h: u32,
+    color: png::ColorType,
+    cancel: Cancel<'_>,
+) -> Option<Pixmap> {
+    let stride = (w as usize).checked_mul(4)?;
+    let mut image = Pixmap::new(w, h)?;
+    for dst in image.data_mut().chunks_exact_mut(stride) {
+        if crate::is_cancelled(cancel) {
+            return None;
+        }
+        let row = reader.next_row().ok()??;
+        rgba8_row(row.data(), dst, color)?;
+    }
+    // Finish the current IDAT sequence just as next_frame did.
+    if crate::is_cancelled(cancel) || reader.next_row().ok()?.is_some() {
+        return None;
+    }
+    Some(image)
+}
+
+fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, level: u32) -> Option<Pixmap> {
     use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
     struct Input<'a>(Cursor<&'a [u8]>, &'a std::sync::atomic::AtomicBool);
     impl Read for Input<'_> {
@@ -436,13 +591,96 @@ fn decode_png_until(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Opt
         }
     }
     let mut decoder = png::Decoder::new(BufReader::new(Input(Cursor::new(bytes), cancel)));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(if bytes.get(24) == Some(&16) {
+        png::Transformations::EXPAND
+    } else {
+        png::Transformations::normalize_to_color8()
+    });
     let mut reader = decoder.read_info().ok()?;
+    let (color, depth) = reader.output_color_type();
+    if level > 0 {
+        if color == png::ColorType::Indexed
+            || !matches!(depth, png::BitDepth::Eight | png::BitDepth::Sixteen)
+        {
+            return None;
+        }
+        if reader.info().interlaced {
+            return decode_adam7_mip(&mut reader, color, depth, level, cancel);
+        }
+        let (w, h) = reader.info().size();
+        let (mut ow, mut oh) = (w, h);
+        let mut stages = Vec::new();
+        for _ in 0..level {
+            if ow == 1 && oh == 1 { break; }
+            ow = ow.div_ceil(2);
+            oh = oh.div_ceil(2);
+            stages.push(MipRows::default());
+        }
+        let size = tiny_skia::IntSize::from_wh(ow, oh)?;
+        let stride = (w as usize).checked_mul(4)?;
+        let len = (ow as usize).checked_mul(oh as usize)?.checked_mul(4)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(len).ok()?;
+        let mut row = Vec::new();
+        row.try_reserve_exact(stride).ok()?;
+        row.resize(stride, 0);
+        let mut append = |src: &[u8]| -> Option<()> {
+            if output.len().checked_add(src.len())? > len { return None; }
+            output.extend_from_slice(src);
+            Some(())
+        };
+        for y in 0..h as usize {
+            if crate::is_cancelled(Some(cancel)) { return None; }
+            let src = reader.next_row().ok()??;
+            if depth == png::BitDepth::Sixteen {
+                rgba16_row(src.data(), &mut row, color, y)?;
+            } else {
+                rgba8_row(src.data(), &mut row, color)?;
+            }
+            if let Some(reduced) = mip_cascade(&row, &mut stages) {
+                append(reduced)?;
+            }
+        }
+        for i in 0..stages.len() {
+            let (stage, rest) = stages[i..].split_first_mut()?;
+            while let Some(reduced) = stage.finish_next() {
+                if let Some(reduced) = mip_cascade(reduced, rest) {
+                    append(reduced)?;
+                }
+            }
+        }
+        reader.finish().ok()?;
+        return (output.len() == len).then(|| Pixmap::from_vec(output, size))?;
+    }
+    if let Some((w, h, color)) = rgb_gray_row_format(&reader) {
+        return decode_rgb_gray_rows(&mut reader, w, h, color, Some(cancel));
+    }
+    if depth == png::BitDepth::Sixteen && !reader.info().interlaced {
+        let (w, h) = reader.info().size();
+        let mut image = try_rgba_pixmap(w, h)?;
+        for (y, dst) in image.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+            if crate::is_cancelled(Some(cancel)) { return None; }
+            let src = reader.next_row().ok()??;
+            rgba16_row(src.data(), dst, color, y)?;
+        }
+        reader.finish().ok()?;
+        return Some(image);
+    }
     let mut decoded = Vec::new();
     let len = reader.output_buffer_size()?;
     decoded.try_reserve_exact(len).ok()?;
     decoded.resize(len, 0);
     let frame = reader.next_frame(&mut decoded).ok()?;
+    if frame.bit_depth == png::BitDepth::Sixteen {
+        let mut image = try_rgba_pixmap(frame.width, frame.height)?;
+        for (y, (src, dst)) in decoded.get(..frame.buffer_size())?.chunks_exact(frame.line_size)
+            .zip(image.data_mut().chunks_exact_mut(frame.width as usize * 4)).enumerate()
+        {
+            if crate::is_cancelled(Some(cancel)) { return None; }
+            rgba16_row(src, dst, frame.color_type, y)?;
+        }
+        return Some(image);
+    }
     if frame.bit_depth != png::BitDepth::Eight || frame.color_type == png::ColorType::Indexed {
         return None;
     }
@@ -483,10 +721,250 @@ fn decode_png_until(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Opt
     Some(image)
 }
 
+// The seven Adam7 passes in order, with (first x, first y, step x, step y).
+const ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+fn decode_adam7_mip(
+    reader: &mut png::Reader<impl std::io::BufRead + std::io::Seek>,
+    color: png::ColorType,
+    depth: png::BitDepth,
+    level: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Pixmap> {
+    let (width, height) = reader.info().size();
+    let (w, h) = (width as usize, height as usize);
+    let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+    // The passes arrive out of order. Keep the unrounded 2x2 sums at
+    // level one, half the bytes of a full RGBA decode at even dimensions.
+    // Once all passes are read, the ordinary row filters do the rest.
+    let count = half_w.checked_mul(half_h)?;
+    let mut sums = Vec::new();
+    sums.try_reserve_exact(count).ok()?;
+    sums.resize(count, [0u16; 4]);
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(w.checked_mul(4)?).ok()?;
+    for (x0, y0, dx, dy) in ADAM7_PASSES {
+        let samples = w.saturating_sub(x0).div_ceil(dx);
+        if samples == 0 {
+            continue;
+        }
+        rgba.resize(samples * 4, 0);
+        for y in (y0..h).step_by(dy) {
+            if crate::is_cancelled(Some(cancel)) {
+                return None;
+            }
+            let row = reader.next_interlaced_row().ok()??;
+            if depth == png::BitDepth::Sixteen {
+                rgba16_row_at(row.data(), &mut rgba, color, x0, dx, y)?;
+            } else {
+                rgba8_row(row.data(), &mut rgba, color)?;
+            }
+            let (start, end) = (y / 2 * half_w, (y / 2 + 1) * half_w);
+            let sums = sums.get_mut(start..end)?;
+            let y_weight = 1 + u16::from(y + 1 == h && h % 2 == 1);
+            for (x, rgba) in (x0..w).step_by(dx).zip(rgba.as_chunks::<4>().0) {
+                let weight = y_weight * (1 + u16::from(x + 1 == w && w % 2 == 1));
+                for (sum, value) in sums.get_mut(x / 2)?.iter_mut().zip(rgba) {
+                    *sum += u16::from(*value) * weight;
+                }
+            }
+        }
+    }
+    reader.finish().ok()?;
+    mip_from_adam7_sums(sums, half_w, half_h, level, cancel)
+}
+
+fn mip_from_adam7_sums(
+    sums: Vec<[u16; 4]>,
+    half_w: usize,
+    half_h: usize,
+    level: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Pixmap> {
+    let (mut out_w, mut out_h) = (half_w as u32, half_h as u32);
+    let mut stages = vec![MipRows::default()];
+    for _ in 1..level {
+        if out_w == 1 && out_h == 1 {
+            break;
+        }
+        out_w = out_w.div_ceil(2);
+        out_h = out_h.div_ceil(2);
+        stages.push(MipRows::default());
+    }
+    let mut output = try_rgba_pixmap(out_w, out_h)?;
+    let mut dest = output.data_mut().chunks_exact_mut(out_w as usize * 4);
+    let (first, rest) = stages.split_first_mut()?;
+    for row in sums.chunks_exact(half_w) {
+        if crate::is_cancelled(Some(cancel)) {
+            return None;
+        }
+        // The first stage already has both source rows in the sums.
+        first.next.clear();
+        first
+            .next
+            .extend(row.iter().flat_map(|rgba| rgba.map(|sum| ((sum + 2) / 4) as u8)));
+        if !first.advance() {
+            continue;
+        }
+        if let Some(reduced) = mip_cascade(&first.output, rest) {
+            dest.next()?.copy_from_slice(reduced);
+        }
+    }
+    for i in 0..stages.len() {
+        let (stage, rest) = stages[i..].split_first_mut()?;
+        while let Some(row) = stage.finish_next() {
+            if let Some(reduced) = mip_cascade(row, rest) {
+                dest.next()?.copy_from_slice(reduced);
+            }
+        }
+    }
+    dest.next().is_none().then_some(output)
+}
+
+fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Option<()> {
+    let components = color.samples();
+    if src.len() != (dst.len() / 4).checked_mul(components)? { return None; }
+    for (src, dst) in src.chunks_exact(components).zip(dst.chunks_exact_mut(4)) {
+        let (r, g, b, a) = match *src {
+            [r, g, b, a] => (r, g, b, a),
+            [r, g, b] => (r, g, b, 255),
+            [g, a] => (g, g, g, a),
+            [g] => (g, g, g, 255),
+            _ => return None,
+        };
+        let p = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        dst.copy_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+    }
+    Some(())
+}
+
+/// Pass a row of pixels through the mip stages that are still taking input.
+/// The final row borrows the last stage's work buffer (or the input at level 0).
+pub(crate) fn mip_cascade<'a>(mut row: &'a [u8], stages: &'a mut [MipRows]) -> Option<&'a [u8]> {
+    for stage in stages {
+        row = stage.push(row)?;
+    }
+    Some(row)
+}
+
+#[test]
+fn streamed_mips_match_full_decode_without_caching_level_zero() {
+    let mut original = Pixmap::new(23, 17).unwrap();
+    for (i, p) in original.data_mut().chunks_exact_mut(4).enumerate() {
+        let a = (i % 256) as u8;
+        p.copy_from_slice(&[a / 2, a / 3, a / 4, a]);
+    }
+    let png: SharedBytes = original.encode_png().unwrap().into();
+    for level in (1..=5).rev() {
+        let mut reference = Pixmap::decode_png(&png).unwrap();
+        for _ in 0..level { reference = halve(&reference).unwrap(); }
+        let actual = decode_level(&png, level).unwrap();
+        assert_eq!((actual.width(), actual.height()), (reference.width(), reference.height()));
+        assert_eq!(actual.data(), reference.data(), "level {level}");
+    }
+    assert_eq!(decodes_of(&png), 0);
+}
+
+fn try_rgba_pixmap(w: u32, h: u32) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(w, h)?;
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    data.resize(len, 0);
+    Pixmap::from_vec(data, size)
+}
+
+/// Quantize 16-bit samples only at the 8-bit render surface. A fixed
+/// ordered pattern uses the low bits instead of truncating them, and is
+/// anchored in source coordinates so tiles and the full decode agree.
+pub(crate) fn rgba16_row(src: &[u8], dst: &mut [u8], color: png::ColorType, y: usize) -> Option<()> {
+    rgba16_row_at(src, dst, color, 0, 1, y)
+}
+
+fn rgba16_row_at(
+    src: &[u8],
+    dst: &mut [u8],
+    color: png::ColorType,
+    x0: usize,
+    dx: usize,
+    y: usize,
+) -> Option<()> {
+    if color == png::ColorType::Indexed { return None; }
+    let stride = color.samples() * 2;
+    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || src.len() % stride != 0 {
+        return None;
+    }
+    const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let sample = |p: &[u8], c: usize| u32::from(u16::from_be_bytes([p[c * 2], p[c * 2 + 1]]));
+    for (x, (p, out)) in (x0..)
+        .step_by(dx)
+        .zip(src.chunks_exact(stride).zip(dst.chunks_exact_mut(4)))
+    {
+        let (r, g, b, a) = match color {
+            png::ColorType::Grayscale => (0, 0, 0, 65535),
+            png::ColorType::GrayscaleAlpha => (0, 0, 0, sample(p, 1)),
+            png::ColorType::Rgb => (0, 1, 2, 65535),
+            png::ColorType::Rgba => (0, 1, 2, sample(p, 3)),
+            png::ColorType::Indexed => return None,
+        };
+        let alpha = (a + 128) / 257;
+        let round = (BAYER[y % 4][x % 4] * 2 + 1) * 257 / 32;
+        for (out, channel) in out[..3].iter_mut().zip([r, g, b]) {
+            let premul = (sample(p, channel) * a + 32767) / 65535;
+            *out = ((premul + round) / 257).min(alpha) as u8;
+        }
+        out[3] = alpha as u8;
+    }
+    Some(())
+}
+
+#[test]
+fn png_16_bit_low_bits_are_used_in_the_display_surface() {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 4, 4);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_color(png::ColorType::Grayscale);
+        // Exactly halfway between two neighboring 8-bit values.
+        let sample = (128u16 * 257 + 128).to_be_bytes();
+        encoder.write_header().unwrap().write_image_data(&sample.repeat(16)).unwrap();
+    }
+    let image = decode(&bytes.into()).unwrap();
+    let values: Vec<_> = image.pixels().iter().map(|p| p.red()).collect();
+    assert_eq!(values.iter().filter(|&&v| v == 128).count(), 8);
+    assert_eq!(values.iter().filter(|&&v| v == 129).count(), 8);
+    assert!(image.pixels().iter().all(|p| p.red() == p.green() && p.green() == p.blue() && p.alpha() == 255));
+}
+
+/// The picture of `png` from the pixels its importer offered (#4292),
+/// premultiplied as [`Pixmap::decode_png`] does, so it is the same
+/// picture without inflating the PNG again.
+fn handed_over(png: &[u8]) -> Option<Pixmap> {
+    let (w, h, mut rgba) = tracedraw_core::bytes::take_pixels(png)?;
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a != 255 {
+            for c in &mut px[..3] {
+                let prod = u16::from(*c) * u16::from(a) + 128;
+                *c = ((prod + (prod >> 8)) >> 8) as u8;
+            }
+        }
+    }
+    Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(w, h)?)
+}
+
 /// The picture under `key`, made by `make` once and then kept (other
 /// threads asking meanwhile wait for that result).
 fn made_once(
-    key: u64,
+    key: ImageKey,
     budget: usize,
     cancel: Cancel<'_>,
     retain_oversized: bool,
@@ -494,6 +972,7 @@ fn made_once(
 ) -> Option<Arc<Pixmap>> {
     let slot = cache().slot(key);
     if let Some(done) = slot.get() {
+        crate::edge_profile::hit();
         return done.clone();
     }
     // Made outside the lock; a thread that asks meanwhile waits here.
@@ -503,9 +982,11 @@ fn made_once(
         Some(i) if retain_oversized && i.data().len() > budget => system_budget_recent().map(|(p, c, _)| (p, c)),
         _ => None,
     };
-    if cache().decoded_with(key, &slot, budget, headroom) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let watched = Arc::downgrade(&slot);
+    if cache().finish_decode(key, slot, budget, headroom) {
         #[cfg(not(target_arch = "wasm32"))]
-        forget_oversized_later();
+        forget_oversized_later(watched);
     }
     img
 }
@@ -515,7 +996,7 @@ const HANDOFF_IDLE: std::time::Duration = std::time::Duration::from_millis(1500)
 
 #[cfg(not(target_arch = "wasm32"))]
 struct ImageHandoff {
-    key: u64,
+    key: ImageKey,
     image: Arc<Pixmap>,
     expires: std::time::Instant,
 }
@@ -529,7 +1010,7 @@ fn can_handoff(bytes: usize, free: usize, commit: usize, total: usize) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn take_recent_image(key: u64, available: Option<(usize, usize, usize)>) -> Option<Arc<Pixmap>> {
+fn take_recent_image(key: ImageKey, available: Option<(usize, usize, usize)>) -> Option<Arc<Pixmap>> {
     let now = std::time::Instant::now();
     let mut handoff = HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
     let allowed = handoff.as_ref().is_some_and(|entry| {
@@ -548,7 +1029,7 @@ fn take_recent_image(key: u64, available: Option<(usize, usize, usize)>) -> Opti
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn offer_recent_image(key: u64, image: &Arc<Pixmap>) {
+fn offer_recent_image(key: ImageKey, image: &Arc<Pixmap>) {
     let Some((free, commit, total)) = system_budget() else {
         return;
     };
@@ -600,13 +1081,13 @@ fn offer_recent_image(key: u64, image: &Arc<Pixmap>) {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct FrameImageLease {
-    entry: Mutex<Option<(u64, Slot)>>,
+    entry: Mutex<Option<(ImageKey, Slot)>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FrameImageLease {
-    fn decode(&self, png: &[u8], budget: usize, oversized: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
-        let key = fingerprint(png);
+    fn decode(&self, png: &SharedBytes, budget: usize, oversized: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
+        let key = (png.buffer_id(), 0);
         let slot = {
             let mut entry = self.entry.lock().unwrap_or_else(|e| e.into_inner());
             match entry.as_ref() {
@@ -623,6 +1104,7 @@ impl FrameImageLease {
             Some(slot) => slot
                 .load(cancel, || {
                     if let Some(retained) = take_recent_image(key, system_budget_recent()) {
+                        crate::edge_profile::hit();
                         return Some(retained);
                     }
                     let img = decode_in_with_handoff(png, budget, cancel, false)?;
@@ -657,7 +1139,31 @@ pub(crate) fn with_frame_image<R>(lease: &Arc<FrameImageLease>, render: impl FnO
 }
 
 pub(crate) fn decode_page_bitmap(
-    png: &[u8],
+    png: &SharedBytes,
+    level: u32,
+    width: u32,
+    height: u32,
+    cancel: Cancel<'_>,
+) -> Option<Arc<Pixmap>> {
+    let before = crate::edge_profile::sample();
+    let result = crate::edge_profile::timed(
+        |s| &mut s.bitmap_us,
+        || decode_page_bitmap_inner(png, level, width, height, cancel),
+    );
+    if let (Some(before), Some(after)) = (before, crate::edge_profile::sample()) {
+        let total = after.bitmap_us - before.bitmap_us;
+        if total >= 1_000 {
+            log::info!(target: "tracedraw::edge_trace",
+                "bitmap source={} size={width}x{height} level={level} ready={} total_us={total} decode_us={} mip_us={} cache_wait_us={} cache_hits={}",
+                png.buffer_id(), result.is_some(), after.decode_us - before.decode_us,
+                after.mip_us - before.mip_us, after.wait_us - before.wait_us, after.hits - before.hits);
+        }
+    }
+    result
+}
+
+fn decode_page_bitmap_inner(
+    png: &SharedBytes,
     level: u32,
     width: u32,
     height: u32,
@@ -691,68 +1197,546 @@ pub(crate) const MAX_LEVEL: u32 = 12;
 /// up, and it reads far more memory per drawn pixel (#853). Levels a
 /// view no longer uses go first when memory runs short, the full
 /// picture too.
-pub(crate) fn decode_level(png: &[u8], level: u32) -> Option<Arc<Pixmap>> {
+pub(crate) fn decode_level(png: &SharedBytes, level: u32) -> Option<Arc<Pixmap>> {
     decode_level_in(png, level, budget(), None)
+}
+
+/// How many finer reduced levels stay in use while a level is drawn
+/// ([`nearby_finer`]).
+const NEARBY_LEVELS: u32 = 2;
+
+/// The two retained reduced levels just finer than `level`. A full
+/// original is never retained by this policy.
+fn nearby_finer(level: u32) -> std::ops::Range<u32> {
+    level.saturating_sub(NEARBY_LEVELS).max(1)..level
 }
 
 /// `decode_level` with the budget read once for the whole chain of
 /// levels, so one picture reads the machine one time, not one time
 /// per level.
-fn decode_level_in(png: &[u8], level: u32, budget: usize, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
+fn decode_level_in(png: &SharedBytes, level: u32, budget: usize, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
     let level = level.min(MAX_LEVEL);
     if level == 0 {
         return decode_in(png, budget, cancel);
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (fingerprint(png), level).hash(&mut h);
-    made_once(h.finish(), budget, cancel, true, || {
+    made_once((png.buffer_id(), level), budget, cancel, true, || {
+        if png.starts_with(b"\x89PNG\r\n\x1a\n")
+            && png.get(28).is_some_and(|&method| method <= 1)
+        {
+            // Reuse a finer level if already decoded. A cold request
+            // never creates level zero or puts it in the cache.
+            let cached = {
+                let mut cache = cache();
+                (0..level).rev().find_map(|finer| {
+                    let key = (png.buffer_id(), finer);
+                    let image = cache.map.get(&key)?.slot.get()?.as_ref()?.clone();
+                    cache.slot(key);
+                    Some((finer, image))
+                })
+            };
+            if let Some((finer, mut image)) = cached {
+                for _ in finer..level {
+                    if image.width() == 1 && image.height() == 1 { break; }
+                    image = Arc::new(crate::edge_profile::timed(|s| &mut s.mip_us, || halve_until(&image, cancel))?);
+                }
+                return Some(image);
+            }
+            static NEVER_CANCEL: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            return decode_cold_levels(png, level, budget, cancel.unwrap_or(&NEVER_CANCEL));
+        }
         let above = decode_level_in(png, level - 1, budget, cancel)?;
         if above.width() <= 1 && above.height() <= 1 {
             return Some(above);
         }
-        halve_until(&above, cancel).map(Arc::new)
+        crate::edge_profile::timed(|s| &mut s.mip_us, || halve_until(&above, cancel)).map(Arc::new)
     })
 }
 
-/// `src` at half its width and height (rounded up), each pixel the
-/// average of the (up to) four beneath it. Premultiplied colours average
-/// to premultiplied colours.
+/// Options > Display > Sharpen pictures shown smaller (#4923): off at
+/// first. On, a picture drawn from a reduced level on screen is lightly
+/// sharpened, so small print and fine lines in it stay legible.
+static SHARPEN_REDUCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the light sharpening of reduced pictures on screen on or off.
+pub fn set_sharpen_reduced(on: bool) {
+    SHARPEN_REDUCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether reduced pictures are sharpened on screen.
+pub fn sharpen_reduced() -> bool {
+    SHARPEN_REDUCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Options > Display > Smooth pictures (#4989): on at first. Off, a
+/// picture drawn larger than its pixels on screen shows each pixel as a
+/// hard-edged square (no blending between neighbours), so the edges of
+/// low-resolution artwork can be traced exactly. Exports keep smoothing.
+static SMOOTH_BITMAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the smoothing of enlarged pictures on screen on or off.
+pub fn set_smooth_bitmaps(on: bool) {
+    SMOOTH_BITMAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether pictures drawn larger than their pixels are smoothed on screen.
+pub fn smooth_bitmaps() -> bool {
+    SMOOTH_BITMAPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`decode_level`] for the screen: a reduced level lightly sharpened
+/// while [`sharpen_reduced`] is on (kept apart from the plain levels,
+/// which the next levels are made from and exports draw).
+#[cfg(test)]
+pub(crate) fn decode_level_shown(png: &SharedBytes, level: u32, screen: bool) -> Option<Arc<Pixmap>> {
+    decode_level_sharpened(png, level, screen && sharpen_reduced(), None)
+}
+
+/// A reduced level with the sharpening choice made by the caller.
+pub(crate) fn decode_level_sharpened(png: &SharedBytes, level: u32, sharpened: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
+    let level = level.min(MAX_LEVEL);
+    if level == 0 || !sharpened {
+        return decode_level(png, level);
+    }
+    let budget = budget();
+    made_once((png.buffer_id(), MAX_LEVEL + level), budget, cancel, false, || {
+        let plain = decode_level_in(png, level, budget, cancel)?;
+        Some(Arc::new(sharpen(&plain)))
+    })
+}
+
+/// How much [`sharpen`] adds of a pixel's difference from its
+/// neighbours.
+const SHARPEN_AMOUNT: i32 = 3; // of 8
+
+/// `src` lightly sharpened: each colour moved away from the mean of its
+/// four neighbours by 3/8 of the difference (edge pixels use the
+/// neighbours they have), colours kept within their alpha so the
+/// premultiplied picture stays valid and no halo shows on a clear ground.
+pub(crate) fn sharpen(src: &Pixmap) -> Pixmap {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let mut out = src.clone();
+    let from = src.data();
+    let to = out.data_mut();
+    let at = |x: usize, y: usize, c: usize| from[(y * w + x) * 4 + c] as i32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut near = [(x, y); 4];
+            let mut n = 0;
+            if x > 0 {
+                near[n] = (x - 1, y);
+                n += 1;
+            }
+            if x + 1 < w {
+                near[n] = (x + 1, y);
+                n += 1;
+            }
+            if y > 0 {
+                near[n] = (x, y - 1);
+                n += 1;
+            }
+            if y + 1 < h {
+                near[n] = (x, y + 1);
+                n += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            let o = (y * w + x) * 4;
+            let mut px = [0i32; 4];
+            for c in [3, 0, 1, 2] {
+                let own = at(x, y, c);
+                let sum: i32 = near[..n].iter().map(|&(a, b)| at(a, b, c)).sum();
+                let d = own * n as i32 - sum;
+                let v = own + (d * SHARPEN_AMOUNT) / (8 * n as i32);
+                let top = if c == 3 { 255 } else { px[3] };
+                px[c] = v.clamp(0, top);
+            }
+            for c in 0..4 {
+                to[o + c] = px[c] as u8;
+            }
+        }
+    }
+    out
+}
+
+const BASE_PYRAMID_BYTES: usize = 32 << 20;
+const WIDE_PYRAMID_BYTES: usize = 96 << 20;
+
+/// Keep the previous speculative limit on machines with unknown or tight
+/// headroom. Use both physical and commit memory before raising it.
+fn cold_pyramid_limit(budget: usize, headroom: Option<(usize, usize)>) -> usize {
+    let allowed = headroom
+        .map(|(physical, commit)| physical.min(commit) / 8)
+        .unwrap_or(BASE_PYRAMID_BYTES)
+        .clamp(BASE_PYRAMID_BYTES, WIDE_PYRAMID_BYTES);
+    (budget / 2).min(allowed)
+}
+
+/// At most two widened decodes may use the same memory snapshot. A
+/// competing worker falls back immediately instead of waiting for a slot.
+struct WidePyramid;
+
+static WIDE_PYRAMIDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+impl WidePyramid {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        WIDE_PYRAMIDS
+            .fetch_update(Relaxed, Relaxed, |count| (count < 2).then_some(count + 1))
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for WidePyramid {
+    fn drop(&mut self) {
+        WIDE_PYRAMIDS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Count all retained levels, including the requested one, for a single
+/// source build. Permit one extra step only under the widened limit.
+/// Do not allocate the full-resolution image in this path.
+fn finest_cold_level(width: u32, height: u32, level: u32, limit: usize) -> u32 {
+    let lookahead = if limit > BASE_PYRAMID_BYTES { 3 } else { 2 };
+    let bytes = |level| {
+        let scale = 1u32 << level;
+        (u64::from(width.div_ceil(scale)) * u64::from(height.div_ceil(scale))).saturating_mul(4)
+    };
+    let mut total = bytes(level);
+    let mut finest = level;
+    for finer in (level.saturating_sub(lookahead).max(1)..level).rev() {
+        total = total.saturating_add(bytes(finer));
+        if total > limit as u64 {
+            break;
+        }
+        finest = finer;
+    }
+    finest
+}
+
+fn decode_cold_levels(
+    png: &SharedBytes,
+    level: u32,
+    budget: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Arc<Pixmap>> {
+    let mut wide = None;
+    let finest = match (png.get(16..20), png.get(20..24)) {
+        (Some(w), Some(h)) => {
+            let w = u32::from_be_bytes(w.try_into().ok()?);
+            let h = u32::from_be_bytes(h.try_into().ok()?);
+            if u64::from(w) * u64::from(h) >= 16_000_000 {
+                let base = cold_pyramid_limit(budget, None);
+                let room = system_budget_recent().map(|(physical, commit, _)| (physical, commit));
+                let limit = cold_pyramid_limit(budget, room);
+                let base_finest = finest_cold_level(w, h, level, base);
+                let chosen = finest_cold_level(w, h, level, limit);
+                if chosen < base_finest {
+                    wide = WidePyramid::try_acquire();
+                }
+                let (finest, admitted) = if wide.is_some() { (chosen, limit) } else { (base_finest, base) };
+                if crate::edge_profile::sample().is_some() {
+                    log::info!(target: "tracedraw::edge_trace",
+                        "bitmap pyramid source={} size={w}x{h} requested={level} finest={finest} limit_bytes={admitted}",
+                        png.buffer_id());
+                }
+                finest
+            } else {
+                level
+            }
+        }
+        _ => level,
+    };
+    let stream = |level| {
+        crate::edge_profile::timed(|s| &mut s.decode_us, || decode_png_at_level(png, cancel, level))
+            .map(Arc::new)
+    };
+    if finest == level {
+        return stream(level);
+    }
+    let Some(mut image) = stream(finest) else {
+        return if crate::is_cancelled(Some(cancel)) { None } else { stream(level) };
+    };
+    let mut siblings = Vec::new();
+    for finer in finest..level {
+        let Some(next) = crate::edge_profile::timed(
+            |s| &mut s.mip_us,
+            || halve_until(&image, Some(cancel)),
+        ) else {
+            drop(siblings);
+            drop(image);
+            return if crate::is_cancelled(Some(cancel)) { None } else { stream(level) };
+        };
+        siblings.push((finer, image));
+        image = Arc::new(next);
+    }
+    if crate::is_cancelled(Some(cancel)) {
+        return None;
+    }
+    let mut cache = cache();
+    // The caller owns only the requested level's build lock. Publish vacant
+    // siblings oldest first, so the finest reusable source is kept newest.
+    for (finer, image) in siblings.into_iter().rev() {
+        cache.remember_sibling((png.buffer_id(), finer), image, budget);
+    }
+    let _ = cache.slot((png.buffer_id(), level));
+    Some(image)
+}
+
+#[test]
+fn cold_pyramid_stays_within_the_optional_budget() {
+    let base = cold_pyramid_limit(MIN_BUDGET, None);
+    assert_eq!(finest_cold_level(22_127, 15_388, 5, base), 3);
+    assert_eq!(finest_cold_level(22_127, 15_388, 5, cold_pyramid_limit(16 << 20, None)), 4);
+    assert_eq!(finest_cold_level(22_127, 15_388, 1, base), 1);
+    assert_eq!(finest_cold_level(u32::MAX, u32::MAX, 2, base), 2);
+}
+
+#[test]
+fn cold_pyramid_widens_only_with_memory_headroom() {
+    let budget = 256 << 20;
+    let wide = cold_pyramid_limit(budget, Some((1 << 30, 768 << 20)));
+    assert_eq!(wide, 96 << 20);
+    assert_eq!(finest_cold_level(17_280, 12_018, 5, wide), 2);
+    // All four levels jointly require more than 64 MiB.
+    assert_eq!(finest_cold_level(17_280, 12_018, 5, 64 << 20), 3);
+    for room in [None, Some((1 << 30, 256 << 20)), Some((256 << 20, 1 << 30))] {
+        let limit = cold_pyramid_limit(budget, room);
+        assert_eq!(limit, 32 << 20);
+        assert_eq!(finest_cold_level(17_280, 12_018, 5, limit), 3);
+    }
+    assert_eq!(cold_pyramid_limit(MIN_BUDGET, Some((1 << 30, 1 << 30))), 32 << 20);
+}
+
+#[test]
+fn cold_pyramid_caches_exact_siblings_without_replacing_builders() {
+    let (width, height) = (4001, 4001);
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::GrayscaleAlpha);
+        let mut writer = encoder.write_header().unwrap();
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| [(i % 251) as u8, ((i / width + i) % 253) as u8])
+            .collect();
+        writer.write_image_data(&pixels).unwrap();
+    }
+    let png: SharedBytes = bytes.into();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let key = |level| (png.buffer_id(), level);
+    let requested = decode_level_in(&png, 5, MIN_BUDGET, Some(&cancel)).unwrap();
+    let get = |level| {
+        cache().map.get(&key(level)).and_then(|e| e.slot.get()?.clone())
+    };
+    for level in 3..=5 {
+        let warmed = get(level).expect("cached level");
+        let reference = decode_png_at_level(&png, &cancel, level).unwrap();
+        assert_eq!(warmed.data(), reference.data(), "level {level}");
+    }
+    assert!(Arc::ptr_eq(&requested, &get(5).unwrap()));
+    assert!(get(0).is_none());
+
+    let mut isolated = Cache::default();
+    let active = isolated.slot(key(3));
+    isolated.remember_sibling(key(3), get(3).unwrap(), MIN_BUDGET);
+    assert!(Arc::ptr_eq(&active, &isolated.slot(key(3))));
+    assert!(active.get().is_none());
+    assert_eq!(isolated.bytes, 0);
+}
+
+/// Streaming 2:1 reduction shared by whole pictures and the tile builder.
+/// First average pairs on both axes, then apply a mild four-neighbour
+/// unsharp mask to the reduced pixels. Replicate borders on both passes.
+#[derive(Default)]
+pub(crate) struct MipRows {
+    // Empty rows have not been filled. Clearing them retains their storage.
+    pending: Vec<u8>,
+    above: Vec<u8>,
+    center: Vec<u8>,
+    next: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl MipRows {
+    fn pair(top: &[u8], bottom: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let top = top.as_chunks::<4>().0;
+        let bottom = bottom.as_chunks::<4>().0;
+        out.reserve(top.len().div_ceil(2) * 4);
+        for (a, b) in top.chunks(2).zip(bottom.chunks(2)) {
+            let (Some(tl), Some(tr), Some(bl), Some(br)) =
+                (a.first(), a.last(), b.first(), b.last())
+            else {
+                continue;
+            };
+            let px: [u8; 4] = std::array::from_fn(|c| {
+                let sum = u16::from(tl[c]) + u16::from(tr[c]) + u16::from(bl[c]) + u16::from(br[c]);
+                ((sum + 2) / 4) as u8
+            });
+            out.extend_from_slice(&px);
+        }
+    }
+
+    fn sharpen(top: &[u8], row: &[u8], bottom: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let byte_len = row.len();
+        let top = top.as_chunks::<4>().0;
+        let row = row.as_chunks::<4>().0;
+        let bottom = bottom.as_chunks::<4>().0;
+        out.reserve(byte_len);
+        let left = row.first().into_iter().chain(row.iter());
+        let right = row.iter().skip(1).chain(row.last());
+        for (((above, center), below), (left, right)) in
+            top.iter().zip(row).zip(bottom).zip(left.zip(right))
+        {
+            let channel = |c: usize| {
+                let v = i32::from(center[c]);
+                let around = i32::from(left[c]) + i32::from(right[c])
+                    + i32::from(above[c]) + i32::from(below[c]);
+                ((20 * v - around + 8) / 16).clamp(0, 255) as u8
+            };
+            let alpha = channel(3);
+            out.extend_from_slice(&[channel(0).min(alpha), channel(1).min(alpha), channel(2).min(alpha), alpha]);
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.center.is_empty() {
+            std::mem::swap(&mut self.center, &mut self.next);
+            return false;
+        }
+        let above = if self.above.is_empty() { &self.center } else { &self.above };
+        Self::sharpen(above, &self.center, &self.next, &mut self.output);
+        std::mem::swap(&mut self.above, &mut self.center);
+        std::mem::swap(&mut self.center, &mut self.next);
+        true
+    }
+
+    pub(crate) fn push(&mut self, row: &[u8]) -> Option<&[u8]> {
+        if self.pending.is_empty() {
+            self.pending.extend_from_slice(row);
+            return None;
+        }
+        Self::pair(&self.pending, row, &mut self.next);
+        self.pending.clear();
+        self.advance().then_some(self.output.as_slice())
+    }
+
+    /// Emit the remaining rows one at a time, reusing the output buffer.
+    pub(crate) fn finish_next(&mut self) -> Option<&[u8]> {
+        if !self.pending.is_empty() {
+            Self::pair(&self.pending, &self.pending, &mut self.next);
+            self.pending.clear();
+            if self.advance() {
+                return Some(&self.output);
+            }
+        }
+        if self.center.is_empty() {
+            return None;
+        }
+        let above = if self.above.is_empty() { &self.center } else { &self.above };
+        Self::sharpen(above, &self.center, &self.center, &mut self.output);
+        self.center.clear();
+        self.above.clear();
+        Some(&self.output)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn halve(src: &Pixmap) -> Option<Pixmap> {
     halve_until(src, None)
 }
 
 fn halve_until(src: &Pixmap, cancel: Cancel<'_>) -> Option<Pixmap> {
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let (w, h) = (sw.div_ceil(2).max(1), sh.div_ceil(2).max(1));
-    let mut out = Pixmap::new(w as u32, h as u32)?;
-    let from = src.data();
-    let to = out.data_mut();
-    for y in 0..h {
+    let mut out = try_rgba_pixmap(src.width().div_ceil(2), src.height().div_ceil(2))?;
+    let stride = out.width() as usize * 4;
+    let mut dest = out.data_mut().chunks_exact_mut(stride);
+    let mut stage = MipRows::default();
+    for row in src.data().chunks_exact(src.width() as usize * 4) {
         if crate::is_cancelled(cancel) { return None; }
-        let ys = [2 * y, (2 * y + 1).min(sh - 1)];
-        for x in 0..w {
-            let xs = [2 * x, (2 * x + 1).min(sw - 1)];
-            let mut sum = [0u32; 4];
-            for yy in ys {
-                for xx in xs {
-                    let i = (yy * sw + xx) * 4;
-                    if let Some(px) = from.get(i..i + 4) {
-                        for (s, v) in sum.iter_mut().zip(px) {
-                            *s += *v as u32;
-                        }
-                    }
+        if let Some(reduced) = stage.push(row) { dest.next()?.copy_from_slice(reduced); }
+    }
+    while let Some(reduced) = stage.finish_next() { dest.next()?.copy_from_slice(reduced); }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn mip_rows_match_the_two_pass_filter_at_edges() {
+    for (w, h) in [(1usize, 1usize), (1, 7), (7, 1), (3, 3), (7, 5), (8, 6)] {
+        let mut src = Pixmap::new(w as u32, h as u32).expect("source");
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = ((i * 109 + 31) % 256) as u8;
+            px.copy_from_slice(&[if i % 2 == 0 { a } else { 0 }, a / 3, a / 5, a]);
+        }
+        let source = src.data().as_chunks::<4>().0;
+        let (mw, mh) = (w.div_ceil(2), h.div_ceil(2));
+        let mut average = vec![[0u8; 4]; mw * mh];
+        for (i, dst) in average.iter_mut().enumerate() {
+            let (x, y) = (i % mw * 2, i / mw * 2);
+            let (r, b) = ((x + 1).min(w - 1), (y + 1).min(h - 1));
+            *dst = std::array::from_fn(|c| {
+                let sum = u16::from(source[y * w + x][c])
+                    + u16::from(source[y * w + r][c])
+                    + u16::from(source[b * w + x][c])
+                    + u16::from(source[b * w + r][c]);
+                ((sum + 2) / 4) as u8
+            });
+        }
+        let mut want = Vec::<[u8; 4]>::with_capacity(mw * mh);
+        for y in 0..mh {
+            for x in 0..mw {
+                let at = |x: usize, y: usize, c| i32::from(average[y * mw + x][c]);
+                let mut px = std::array::from_fn(|c| {
+                    let neighbors = at(x.saturating_sub(1), y, c)
+                        + at((x + 1).min(mw - 1), y, c)
+                        + at(x, y.saturating_sub(1), c)
+                        + at(x, (y + 1).min(mh - 1), c);
+                    ((20 * at(x, y, c) - neighbors + 8) / 16).clamp(0, 255) as u8
+                });
+                let alpha = px[3];
+                for c in &mut px[..3] {
+                    *c = (*c).min(alpha);
                 }
-            }
-            let o = (y * w + x) * 4;
-            if let Some(px) = to.get_mut(o..o + 4) {
-                for (d, s) in px.iter_mut().zip(sum) {
-                    *d = ((s + 2) / 4) as u8;
-                }
+                want.push(px);
             }
         }
+        let got = halve(&src).expect("reduced");
+        assert_eq!((got.width(), got.height()), (mw as u32, mh as u32));
+        assert_eq!(got.data(), want.as_flattened(), "{w}x{h}");
     }
-    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn warm_mip_stages_reuse_their_row_storage() {
+    let mut stage = MipRows::default();
+    let row = [80u8; 4 * 31];
+    let buffers = |stage: &MipRows| {
+        let mut addresses = [
+            stage.pending.as_ptr().addr(),
+            stage.above.as_ptr().addr(),
+            stage.center.as_ptr().addr(),
+            stage.next.as_ptr().addr(),
+            stage.output.as_ptr().addr(),
+        ];
+        addresses.sort_unstable();
+        addresses
+    };
+    for _ in 0..8 {
+        let _ = stage.push(&row);
+    }
+    let warm = buffers(&stage);
+    for _ in 0..100 {
+        let _ = stage.push(&row);
+        assert_eq!(buffers(&stage), warm);
+    }
+    while stage.finish_next().is_some() {
+        assert_eq!(buffers(&stage), warm);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -784,10 +1768,10 @@ fn cancelled_decode_does_not_poison_shared_slot() {
 }
 
 #[cfg(test)]
-static DECODES: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
+static DECODES: Mutex<Option<HashMap<ImageKey, usize>>> = Mutex::new(None);
 
 #[cfg(test)]
-fn count_decode(key: u64) {
+fn count_decode(key: ImageKey) {
     if let Ok(mut d) = DECODES.lock() {
         *d.get_or_insert_with(HashMap::new).entry(key).or_default() += 1;
     }
@@ -795,11 +1779,11 @@ fn count_decode(key: u64) {
 
 /// How often the picture of `png` was decoded, for tests.
 #[cfg(test)]
-pub(crate) fn decodes_of(png: &[u8]) -> usize {
+pub(crate) fn decodes_of(png: &SharedBytes) -> usize {
     DECODES
         .lock()
         .ok()
-        .and_then(|d| d.as_ref()?.get(&fingerprint(png)).copied())
+        .and_then(|d| d.as_ref()?.get(&(png.buffer_id(), 0)).copied())
         .unwrap_or(0)
 }
 
@@ -807,10 +1791,180 @@ pub(crate) fn decodes_of(png: &[u8]) -> usize {
 mod tests {
     use super::*;
 
-    fn png(w: u32, h: u32, shade: u8) -> Vec<u8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn adam7_png(w: usize, h: usize, color: png::ColorType, depth: png::BitDepth) -> SharedBytes {
+        use std::io::Write;
+        // Encode unfiltered scanlines in the pass order, then wrap them in PNG chunks.
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        for (x0, y0, dx, dy) in ADAM7_PASSES {
+            if x0 >= w {
+                continue;
+            }
+            for y in (y0..h).step_by(dy) {
+                zlib.write_all(&[0]).unwrap();
+                for x in (x0..w).step_by(dx) {
+                    let v = x * 2971 + y * 827;
+                    if color == png::ColorType::Indexed {
+                        zlib.write_all(&[(v % 4) as u8]).unwrap();
+                    } else if depth == png::BitDepth::Eight {
+                        zlib.write_all(&[v as u8, (v / 7) as u8, (v / 3) as u8, (v / 5) as u8]).unwrap();
+                    } else {
+                        for value in [v, v * 7 + 125, v * 3 + 77, v * 5 + 50033] {
+                            zlib.write_all(&(value as u16).to_be_bytes()).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        let mut png = Vec::new();
+        let mut info = png::Info::with_size(w as u32, h as u32);
+        info.interlaced = true;
+        info.color_type = color;
+        info.bit_depth = depth;
+        let mut encoder = png::Encoder::with_info(&mut png, info).unwrap();
+        if color == png::ColorType::Indexed {
+            encoder.set_palette(vec![0, 0, 0, 80, 2, 2, 60, 130, 30, 0, 0, 240]);
+            encoder.set_trns(vec![0, 91, 128]);
+        }
+        let mut chunks = encoder.write_header().unwrap();
+        chunks.write_chunk(png::chunk::IDAT, &zlib.finish().unwrap()).unwrap();
+        chunks.finish().unwrap();
+        png.into()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cold_adam7_mips_match_full_decode_without_retaining_the_original() {
+        let _kept = CLEARING.read().unwrap_or_else(|err| err.into_inner());
+        for (w, h) in [(1, 1), (7, 1), (1, 7), (2, 3), (8, 8), (23, 17)] {
+            for (color, depth) in [
+                (png::ColorType::Rgba, png::BitDepth::Eight),
+                (png::ColorType::Rgba, png::BitDepth::Sixteen),
+                (png::ColorType::Indexed, png::BitDepth::Eight),
+            ] {
+                let bytes = adam7_png(w, h, color, depth);
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut reference = decode_png_until(&bytes, &cancel).expect("full image");
+                if depth == png::BitDepth::Eight {
+                    let normal = decode_png_for_cache(&bytes).expect("normal decoder");
+                    assert_eq!(normal.data(), reference.data());
+                }
+                let levels: Vec<_> = (1..=5).map(|_| {
+                    reference = halve(&reference).expect("reduce full image");
+                    reference.clone()
+                }).collect();
+                for (i, reference) in levels.iter().enumerate().rev() {
+                    let level = i as u32 + 1;
+                    let mip = decode_level(&bytes, level).expect("Adam7 mip");
+                    assert_eq!((mip.width(), mip.height()), (reference.width(), reference.height()));
+                    assert_eq!(mip.data(), reference.data(), "{w}x{h} {color:?}/{depth:?} mip {level}");
+                }
+                assert_eq!(decodes_of(&bytes), 0);
+                assert!(!cache().map.contains_key(&(bytes.buffer_id(), 0)));
+                assert!(decode_png_at_level(&bytes[..bytes.len() / 2], &cancel, 2).is_none());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_oversized_watcher_only_expires_its_own_slot() {
+        let now = std::time::Instant::now();
+        let key = (1, 0);
+        let old = Arc::new(DecodeSlot::default());
+        let watched = Arc::downgrade(&old);
+        let replacement = Arc::new(DecodeSlot::default());
+        let mut cache = Cache {
+            oversized: Some((key, old, now)),
+            ..Cache::default()
+        };
+        assert_eq!(cache.oversized_wait(&watched, now), Some(OVERSIZED_KEPT));
+        cache.oversized = Some((key, replacement.clone(), now));
+        let expired = now + OVERSIZED_KEPT;
+        assert_eq!(cache.oversized_wait(&watched, expired), None);
+        assert!(cache.oversized.is_some());
+        assert_eq!(cache.oversized_wait(&Arc::downgrade(&replacement), expired), None);
+        assert!(cache.oversized.is_none());
+    }
+
+    fn rows_png(width: u32, height: u32, color: png::ColorType, animated: bool) -> Vec<u8> {
+        let samples = (width * height) as usize * color.samples();
+        let data: Vec<u8> = (0..samples).map(|i| (i * 47 + 11) as u8).collect();
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(color);
+            if animated {
+                encoder.set_animated(2, 0).expect("enable animation");
+            }
+            let mut writer = encoder.write_header().expect("PNG header");
+            writer.write_image_data(&data).expect("PNG pixels");
+            if animated {
+                writer.write_image_data(&data).expect("second animation frame");
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn row_decoding_matches_the_regular_png_decoder() {
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba};
+
+        for (width, height) in [(1, 5), (5, 1), (5, 7)] {
+            for color in [Rgb, Grayscale, GrayscaleAlpha, Rgba] {
+                let source = rows_png(width, height, color, false);
+                let expected = Pixmap::decode_png(&source).expect("regular decode");
+                let image = decode_png_for_cache(&source).expect("cache decode");
+                assert_eq!(image.width(), expected.width());
+                assert_eq!(image.height(), expected.height());
+                assert_eq!(image.data(), expected.data(), "{color:?}, {width}x{height}");
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let image = decode_png_until(&source, &cancel).expect("cancellable decode");
+                assert_eq!(image.data(), expected.data(), "cancellable {color:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn animated_pngs_keep_the_regular_path_and_truncated_rows_fail() {
+        let source = rows_png(5, 7, png::ColorType::Rgb, true);
+        let expected = Pixmap::decode_png(&source).expect("regular animation decode");
+        let image = decode_png_for_cache(&source).expect("animation cache decode");
+        assert_eq!(image.data(), expected.data());
+
+        let mut truncated = rows_png(5, 7, png::ColorType::Rgb, false);
+        let idat = truncated.windows(4).position(|chunk| chunk == b"IDAT").expect("IDAT");
+        truncated.truncate(idat + 8);
+        assert!(decode_png_for_cache(&truncated).is_none());
+    }
+
+    /// Held by tests that count decodes, taken whole by the one that
+    /// empties the cache, so it never empties it under them.
+    static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    /// #5513: the memory of the decoded pictures stayed taken after the
+    /// last drawing closed; emptied, the cache holds none of them and the
+    /// picture is decoded again when drawn next.
+    #[test]
+    fn emptied_the_cache_holds_no_picture() {
+        let _all = CLEARING.write().unwrap_or_else(|e| e.into_inner());
+        let a = png(24, 20, 211);
+        let shown = decode(&a).expect("decoded");
+        assert!(cache().map.contains_key(&(a.buffer_id(), 0)));
+        clear();
+        assert!(!cache().map.contains_key(&(a.buffer_id(), 0)));
+        assert_eq!(cache().bytes, 0);
+        // A picture still drawn keeps its own copy.
+        assert_eq!(shown.width(), 24);
+        let before = decodes_of(&a);
+        decode(&a).expect("decoded again");
+        assert_eq!(decodes_of(&a), before + 1);
+    }
+
+    fn png(w: u32, h: u32, shade: u8) -> SharedBytes {
         let mut p = Pixmap::new(w, h).expect("pixmap");
         p.fill(tiny_skia::Color::from_rgba8(shade, 0, 0, 255));
-        p.encode_png().expect("png")
+        p.encode_png().expect("png").into()
     }
 
     /// #4524: a 32-bit program on a machine with plenty of memory
@@ -886,25 +2040,257 @@ mod tests {
         assert_eq!(decodes_of(&source), before + 2);
     }
 
+    /// #4292: pixels an importer offers with the PNG it wrote are the
+    /// first decode, the very picture inflating the PNG gives.
+    #[test]
+    fn offered_pixels_are_the_decoded_picture() {
+        let (w, h) = (7u32, 5u32);
+        let mut p = Pixmap::new(w, h).expect("pixmap");
+        for (i, px) in p.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = [0u8, 1, 37, 128, 200, 254, 255][i % 7];
+            let c = |k: usize| ((i * 53 + k * 91) % 256) as u8;
+            px.copy_from_slice(&[c(0).min(a), c(1).min(a), c(2).min(a), a]);
+        }
+        let png = tracedraw_core::SharedBytes::from(p.encode_png().expect("png"));
+        let straight: Vec<u8> = p
+            .pixels()
+            .iter()
+            .flat_map(|c| {
+                let c = c.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect();
+        tracedraw_core::bytes::offer_pixels(&png, w, h, straight);
+        let img = decode(&png).expect("decoded");
+        assert_eq!(tracedraw_core::bytes::take_pixels(&png), None, "taken");
+        let inflated = Pixmap::decode_png(&png).expect("png");
+        assert_eq!(img.data(), inflated.data());
+    }
+
     #[test]
     fn a_picture_is_decoded_once() {
         let a = png(4, 4, 10);
         let b = png(4, 4, 200);
         let first = decode(&a).expect("decoded");
-        let again = decode(&a).expect("decoded");
+        let again = decode(&a.clone()).expect("decoded");
         assert!(Arc::ptr_eq(&first, &again));
         let other = decode(&b).expect("decoded");
         assert!(!Arc::ptr_eq(&first, &other));
         assert_eq!(other.pixel(0, 0).map(|p| p.red()), Some(200));
-        assert!(decode(b"not a png").is_none());
-        assert!(decode(b"not a png").is_none());
-        assert_ne!(fingerprint(&a), fingerprint(&b));
-        assert_ne!(fingerprint(&[]), fingerprint(&[0]));
+        let invalid = SharedBytes::from(&b"not a png"[..]);
+        assert!(decode(&invalid).is_none());
+        assert!(decode(&invalid).is_none());
+    }
+
+    #[test]
+    fn failed_decodes_are_bounded_and_evict_the_least_recent_failure() {
+        let mut c = Cache::default();
+        let pending = c.slot((0, 0));
+        let image = c.slot((1, 0));
+        assert!(image.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
+        c.decoded((1, 0), &image, 4);
+        let fail = |c: &mut Cache, key| {
+            let slot = c.slot(key);
+            assert!(slot.load(None, || None).is_none());
+            c.finish_decode(key, slot, 4, None);
+        };
+        for id in 2..2 + MAX_FAILED_DECODES as u64 {
+            fail(&mut c, (id, 0));
+        }
+        let recent = c.slot((2, 0));
+        assert!(recent.get().is_some_and(Option::is_none));
+        fail(&mut c, (2 + MAX_FAILED_DECODES as u64, 0));
+
+        assert_eq!(c.failed.len(), MAX_FAILED_DECODES);
+        assert_eq!(c.map.len(), 2, "only the image and the pending decode");
+        assert_eq!(c.bytes, 4);
+        assert!(Arc::ptr_eq(&c.slot((0, 0)), &pending));
+        assert!(Arc::ptr_eq(&c.slot((1, 0)), &image));
+        assert!(Arc::ptr_eq(&c.slot((2, 0)), &recent));
+        assert!(c.slot((3, 0)).get().is_none(), "the oldest failure can retry");
+    }
+
+    #[test]
+    fn cancelled_decodes_release_the_empty_slot_only_after_the_last_caller() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut c = Cache::default();
+        let key = (0, 0);
+        let first = c.slot(key);
+        let waiting = c.slot(key);
+        assert!(Arc::ptr_eq(&first, &waiting));
+        let cancel = AtomicBool::new(false);
+        assert!(first
+            .load(Some(&cancel), || {
+                cancel.store(true, Ordering::Relaxed);
+                None
+            })
+            .is_none());
+        c.finish_decode(key, first, 4, None);
+        assert!(Arc::ptr_eq(&c.slot(key), &waiting));
+        assert!(waiting.load(Some(&cancel), || None).is_none());
+        c.finish_decode(key, waiting, 4, None);
+        assert!(c.map.is_empty());
+        assert!(c.failed.is_empty());
+        let retry = c.slot(key);
+        assert!(retry.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
+        c.finish_decode(key, retry, 4, None);
+        assert_eq!(c.bytes, 4);
+    }
+
+    #[test]
+    fn different_pixels_between_old_sample_windows_do_not_share_cache_entries() {
+        // Insert valid ancillary chunks before and after the image data,
+        // putting the changed pixels and their CRC outside the old windows.
+        fn padding(len: u32) -> Vec<u8> {
+            let mut chunk = len.to_be_bytes().to_vec();
+            chunk.extend_from_slice(b"paDd");
+            chunk.resize(8 + len as usize, 0);
+            let mut crc = u32::MAX;
+            for &byte in &chunk[4..] {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+            chunk.extend_from_slice(&(!crc).to_be_bytes());
+            chunk
+        }
+        let image = |shade| {
+            let source = png(4, 4, shade);
+            let iend = source.len() - 12;
+            SharedBytes::from([
+                &source[..33],
+                &padding(65_536),
+                &source[33..iend],
+                &padding((256 - source.len()) as u32),
+                &padding(64_000),
+                &source[iend..],
+            ].concat())
+        };
+        let a = image(10);
+        let b = image(200);
+        let n = a.len();
+        assert_eq!(n, b.len());
+        assert_eq!(a[..64], b[..64]);
+        assert_eq!(a[n - 64..], b[n - 64..]);
+        for i in 1..32 {
+            let offset = n / 32 * i;
+            assert_eq!(a[offset..offset + 32], b[offset..offset + 32]);
+        }
+        for level in [0, 1] {
+            let first = decode_level(&a, level).expect("first image");
+            let second = decode_level(&b, level).expect("second image");
+            assert_eq!(first.pixel(0, 0).expect("pixel").red(), 10);
+            assert_eq!(second.pixel(0, 0).expect("pixel").red(), 200);
+        }
+    }
+
+    #[test]
+    fn failed_decodes_have_their_own_bounded_cache() {
+        let mut cache = Cache::default();
+        let live = cache.slot((u64::MAX, 0));
+        let picture = cache.slot((u64::MAX - 1, 0));
+        assert!(picture.ready.set(Pixmap::new(2, 2).map(Arc::new)).is_ok());
+        cache.decoded((u64::MAX, 0), &live, 64);
+        cache.decoded((u64::MAX - 1, 0), &picture, 64);
+
+        let keep = cache.slot((0, 0));
+        assert!(keep.ready.set(None).is_ok());
+        cache.decoded((0, 0), &keep, 64);
+        for key in 1..MAX_FAILED_DECODES as u64 {
+            let slot = cache.slot((key, 0));
+            assert!(slot.ready.set(None).is_ok());
+            cache.decoded((key, 0), &slot, 64);
+        }
+        assert!(Arc::ptr_eq(&keep, &cache.slot((0, 0))));
+
+        let key = MAX_FAILED_DECODES as u64;
+        let slot = cache.slot((key, 0));
+        assert!(slot.ready.set(None).is_ok());
+        cache.decoded((key, 0), &slot, 64);
+
+        assert_eq!(cache.failed.len(), MAX_FAILED_DECODES);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.bytes, 16);
+        assert!(Arc::ptr_eq(&keep, &cache.slot((0, 0))));
+        assert!(Arc::ptr_eq(&live, &cache.slot((u64::MAX, 0))));
+        assert!(Arc::ptr_eq(&picture, &cache.slot((u64::MAX - 1, 0))));
+        assert!(
+            cache.slot((1, 0)).get().is_none(),
+            "the least recent failure can retry"
+        );
+    }
+
+    /// Two PNGs of one length whose bytes differ only between the
+    /// sampled places (a pixel chunk edited in place, the chunks after
+    /// it unchanged) have distinct immutable buffer keys at every
+    /// level and are never drawn as each other (#5004).
+    #[test]
+    fn pngs_alike_where_sampled_have_different_keys() {
+        const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let n = 32_000usize;
+        let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8], crc: u32| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.to_be_bytes());
+        };
+        let make = |byte: u8, crc: u32| {
+            let mut png = SIGNATURE.to_vec();
+            let mut first = vec![7u8; 584];
+            first[484] = byte;
+            chunk(&mut png, b"IDAT", &first, crc);
+            let rest = vec![9u8; n - png.len() - 12];
+            chunk(&mut png, b"tEXt", &rest, 0x1234_5678);
+            assert_eq!(png.len(), n);
+            png
+        };
+        let a: SharedBytes = make(1, 0xaaaa_aaaa).into();
+        let b: SharedBytes = make(2, 0xbbbb_bbbb).into();
+        assert_eq!(a.buffer_id(), a.clone().buffer_id());
+        for level in 0..=MAX_LEVEL {
+            assert_ne!((a.buffer_id(), level), (b.buffer_id(), level));
+        }
+    }
+
+    /// #5129: the finer levels a zoom in goes to stay while a coarser
+    /// level is drawn, and other pictures made meanwhile go first; the
+    /// full picture is never held this way.
+    #[test]
+    fn finer_levels_stay_while_a_coarser_one_is_drawn() {
+        let mut c = Cache::default();
+        let budget = 12_000;
+        let put = |c: &mut Cache, key: ImageKey, side: u32| {
+            let slot = c.slot(key);
+            let _ = slot.ready.set(Pixmap::new(side, side).map(Arc::new));
+            c.decoded(key, &slot, budget);
+        };
+        let id = 0x5129;
+        assert_eq!(nearby_finer(1).next(), None, "never the full picture");
+        assert_eq!(nearby_finer(4).collect::<Vec<_>>(), vec![2, 3]);
+        // Made on the way down to level 4: level 1 is larger than the budget.
+        for (level, side) in [(1, 64), (2, 32), (3, 16), (4, 8)] {
+            put(&mut c, (id, level), side);
+        }
+        assert!(!c.map.contains_key(&(id, 1)));
+        assert!(c.map.contains_key(&(id, 4)), "the drawn level stays");
+        put(&mut c, (1, 0), 32);
+        for _ in 0..3 {
+            let _ = c.slot((id, 4));
+        }
+        put(&mut c, (2, 0), 32);
+        assert!(c.bytes <= budget);
+        assert!(!c.map.contains_key(&(1, 0)), "the other picture went first");
+        for level in 2..=4 {
+            assert!(c.map.contains_key(&(id, level)), "level {level}");
+        }
     }
 
     /// Threads asking for one picture at once share a single decode.
     #[test]
     fn threads_share_one_decode() {
+        let _kept = CLEARING.read().unwrap_or_else(|e| e.into_inner());
         let a = png(64, 64, 77);
         let all: Vec<Arc<Pixmap>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..8).map(|_| sc.spawn(|| decode(&a))).collect();
@@ -917,6 +2303,43 @@ mod tests {
         assert!(all.iter().all(|p| Arc::ptr_eq(p, &all[0])));
     }
 
+    /// #4923: sharpening is off at first and on screen only; on, a
+    /// reduced picture's edges get steeper, flat areas and the colours'
+    /// alpha stay valid.
+    #[test]
+    fn reduced_pictures_sharpen_only_when_asked() {
+        // A grey bar on white, 64 wide, made of a 1-pixel stripe pattern
+        // that reduces to an edge.
+        let mut pm = Pixmap::new(16, 4).expect("pixmap");
+        for (i, px) in pm.data_mut().chunks_mut(4).enumerate() {
+            let x = i % 16;
+            let v = if x < 8 { 255 } else { 60 };
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        let sharp = sharpen(&pm);
+        let row = |p: &Pixmap, x: usize| p.data()[(16 + x) * 4];
+        assert_eq!(row(&sharp, 2), 255, "flat stays");
+        assert_eq!(row(&sharp, 12), 60, "flat stays");
+        assert!(row(&sharp, 8) < 60 && row(&sharp, 7) == 255, "the edge steeper");
+        // Premultiplied: no colour above its alpha.
+        let mut half = Pixmap::new(4, 4).expect("pixmap");
+        for (i, px) in half.data_mut().chunks_mut(4).enumerate() {
+            let a = if i % 4 < 2 { 128 } else { 0 };
+            px.copy_from_slice(&[a, a, a, a]);
+        }
+        for px in sharpen(&half).data().chunks(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "{px:?}");
+        }
+        let png = png(64, 64, 200);
+        assert!(!sharpen_reduced(), "off at first");
+        let plain = decode_level_sharpened(&png, 1, false, None).expect("level");
+        assert!(Arc::ptr_eq(&plain, &decode_level(&png, 1).expect("level")));
+        let shown = decode_level_sharpened(&png, 1, true, None).expect("level");
+        assert!(!Arc::ptr_eq(&shown, &plain), "sharpened apart");
+        assert!(Arc::ptr_eq(&shown, &decode_level_sharpened(&png, 1, true, None).expect("level")), "kept");
+        assert!(Arc::ptr_eq(&decode_level_shown(&png, 1, false).expect("level"), &plain), "exports draw the plain level");
+    }
+
     /// Each level halves the sides (rounded up) and averages the pixels:
     /// a one-pixel checkerboard turns an even grey.
     #[test]
@@ -927,7 +2350,7 @@ mod tests {
             let v = if (x + y) % 2 == 0 { 255 } else { 0 };
             px.copy_from_slice(&[v, v, v, 255]);
         }
-        let png = p.encode_png().expect("png");
+        let png: SharedBytes = p.encode_png().expect("png").into();
         let one = decode_level(&png, 1).expect("level 1");
         assert_eq!((one.width(), one.height()), (5, 2));
         let c = one.pixel(1, 1).expect("pixel");
@@ -953,24 +2376,24 @@ mod tests {
         };
         let has = |c: &mut Cache, key| c.map.get(&key).is_some_and(|e| e.size > 0);
         // 256 bytes each, a budget of 600: two fit.
-        put(&mut c, 1, 1);
-        put(&mut c, 2, 2);
-        c.slot(1); // 1 is now newer than 2
-        put(&mut c, 3, 3);
-        assert!(!has(&mut c, 2));
-        assert!(has(&mut c, 1) && has(&mut c, 3));
+        put(&mut c, (1, 0), 1);
+        put(&mut c, (2, 0), 2);
+        c.slot((1, 0)); // 1 is now newer than 2
+        put(&mut c, (3, 0), 3);
+        assert!(!has(&mut c, (2, 0)));
+        assert!(has(&mut c, (1, 0)) && has(&mut c, (3, 0)));
         assert_eq!(c.bytes, 512);
         // Counted once however often it is reported.
-        let slot = c.slot(3);
-        c.decoded(3, &slot, 600);
+        let slot = c.slot((3, 0));
+        c.decoded((3, 0), &slot, 600);
         assert_eq!(c.bytes, 512);
         // Too large for the budget: not kept.
-        let slot = c.slot(4);
+        let slot = c.slot((4, 0));
         let _ = slot.ready.set(Some(Arc::new(
             Pixmap::decode_png(&png(16, 16, 4)).expect("png"),
         )));
-        c.decoded(4, &slot, 600);
-        assert!(!c.map.contains_key(&4));
+        c.decoded((4, 0), &slot, 600);
+        assert!(!c.map.contains_key(&(4, 0)));
         assert_eq!(c.bytes, 512);
     }
 
@@ -1033,14 +2456,14 @@ mod tests {
         };
         let has = |c: &mut Cache, key| c.map.get(&key).is_some_and(|e| e.size > 0);
         // 256 bytes each, a budget of 600: both fit.
-        put(&mut c, 1, (8, 8), 1);
-        put(&mut c, 2, (8, 8), 2);
+        put(&mut c, (1, 0), (8, 8), 1);
+        put(&mut c, (2, 0), (8, 8), 2);
         assert_eq!(c.bytes, 512);
         // A 512-byte picture takes most of the budget: it is kept, and
         // the two older ones go to make room.
-        put(&mut c, 3, (16, 8), 3);
-        assert!(has(&mut c, 3));
-        assert!(!has(&mut c, 1) && !has(&mut c, 2));
+        put(&mut c, (3, 0), (16, 8), 3);
+        assert!(has(&mut c, (3, 0)));
+        assert!(!has(&mut c, (1, 0)) && !has(&mut c, (2, 0)));
         assert_eq!(c.bytes, 512);
     }
 
@@ -1053,6 +2476,7 @@ mod tests {
         if system_budget_recent().is_none() {
             return; // the free memory cannot be read here
         }
+        let _kept = CLEARING.read().unwrap_or_else(|e| e.into_inner());
         let a = png(48, 40, 123);
         let first = decode_in(&a, 16, None).expect("decoded");
         let again = decode_in(&a, 16, None).expect("decoded");

@@ -143,6 +143,9 @@ fn box_settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) {
             whole(ui, v, (0, boxes::MAX_DIVIDERS), key)
         });
     }
+    if s.dividers_x + s.dividers_y > 0 {
+        tick(ui, "tracecut.box_divider_tabs", &mut s.divider_tabs);
+    }
 }
 
 /// Cutting Grid: the size (or the selection's), the columns and rows

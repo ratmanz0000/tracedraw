@@ -33,6 +33,12 @@ pub enum Command {
     SetDocumentData {
         data: Vec<(String, String)>,
     },
+    /// A layer's own colour, which Wireframe can draw its objects in
+    /// (#5799); `None` takes it away.
+    SetLayerColor {
+        layer: LayerId,
+        color: Option<crate::Color>,
+    },
 
     // Pages
     AddPage {
@@ -72,6 +78,13 @@ pub enum Command {
     AddMasterLayer {
         name: String,
         scope: MasterScope,
+    },
+    /// The master page's desktop layer (D#4399), for a drawing that lacks
+    /// one (made before it existed, or opened from another format):
+    /// objects on it show and can be picked from every page. Does nothing
+    /// when the drawing has one already.
+    AddDesktopLayer {
+        name: String,
     },
     /// A master layer constrained to document page positions.
     AddRangeLayer {
@@ -258,8 +271,9 @@ pub enum Command {
     /// Merge symbol `from` into symbol `to` (Replace Symbol): every
     /// instance of `from`, on any page or master layer, in groups, clip
     /// frames and inside other symbols' definitions, becomes an instance
-    /// of `to`; the definition of `from` goes and the indices after it
-    /// shift down. One undo step. A symbol cannot merge into itself, nor
+    /// of `to` at the same local drawing anchor. The definition of `from`
+    /// goes and the indices after it shift down. One undo step. A symbol
+    /// cannot merge into itself, nor
     /// into one whose definition draws it.
     MergeSymbols { from: usize, to: usize },
     /// Delete symbol `index` (the Symbols panel's X): every instance of
@@ -479,6 +493,10 @@ pub enum Command {
         cmyk: bool,
         inks: Option<Box<crate::picture_inks::PictureInks>>,
     },
+    SetOriginalTiff {
+        shape: ShapeId,
+        file: crate::SharedBytes,
+    },
     /// Set the text in font family `from` in family `to` throughout the
     /// drawing: every span of every text and table cell, on every layer,
     /// in groups, clip frames and symbols (a missing font replaced for
@@ -512,6 +530,9 @@ pub enum Command {
         /// drawing (#3534).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shapes: Vec<ShapeId>,
+        /// Every use, or only fills or only outlines (#4704).
+        #[serde(default, skip_serializing_if = "crate::color_convert::ColorParts::is_all")]
+        parts: crate::color_convert::ColorParts,
     },
     /// Move `shapes` directly in front of (or behind) `reference` in its layer.
     OrderRelative {
@@ -543,6 +564,11 @@ pub enum Command {
     /// Merge several shapes into one curve (even-odd fill), like Ctrl+L.
     Combine {
         shapes: Vec<ShapeId>,
+        /// The part whose fill, outline and transparency the curve takes
+        /// (the one picked last, as Weld does, #5826); `None` for the
+        /// part on top.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<ShapeId>,
     },
     /// Split a curve into one object per subpath, like Ctrl+K.
     BreakApart {
@@ -566,6 +592,14 @@ pub enum Command {
     /// Take the contents out of a clip frame, leaving the frame as a plain object.
     ExtractContents {
         clip: ShapeId,
+    },
+    /// Take only `shapes` (objects of its contents, at any depth) out of
+    /// the clip frame `clip`, onto the page just above the object holding
+    /// the frame, where they show; the frame keeps its other contents
+    /// (#5617).
+    ExtractFromClip {
+        clip: ShapeId,
+        shapes: Vec<ShapeId>,
     },
     RenamePage {
         page: PageId,
@@ -722,6 +756,7 @@ impl Command {
             self,
             Command::SetTitle { .. }
                 | Command::SetDocumentData { .. }
+                | Command::SetLayerColor { .. }
                 | Command::MovePage { .. }
                 | Command::RenamePage { .. }
                 | Command::RenameLayer { .. }
@@ -755,6 +790,7 @@ impl Command {
                 | Command::SetFillRule { .. }
                 | Command::SetObjectData { .. }
                 | Command::SetPictureInks { .. }
+                | Command::SetOriginalTiff { .. }
                 | Command::ConvertColors { .. }
                 | Command::Recolor { .. }
                 | Command::ReplaceColors { .. }
@@ -776,12 +812,14 @@ impl Command {
             Command::SelectSame { .. } => "Select Same",
             Command::SetTitle { .. } => "Rename Document",
             Command::SetDocumentData { .. } => "Document Data",
+            Command::SetLayerColor { .. } => "Layer Color",
             Command::AddPage { .. } | Command::InsertPage { .. } => "Insert Page",
             Command::DeletePage { .. } => "Delete Page",
             Command::ResizePage { .. } => "Resize Page",
             Command::AddLayer { .. } => "New Layer",
             Command::AddMasterLayer { .. } => "New Master Layer",
             Command::AddRangeLayer { .. } => "New Range Layer",
+            Command::AddDesktopLayer { .. } => "New Desktop Layer",
             Command::SetLayerPageRange { .. } => "Layer Page Range",
             Command::AddMasterPage { .. } => "New Master Page",
             Command::DeleteMasterPage { .. } => "Delete Master Page",
@@ -857,6 +895,7 @@ impl Command {
             Command::SetWrapStyle { .. } => "Wrap Style",
             Command::SetObjectData { .. } => "Object Data",
             Command::SetPictureInks { .. } => "Edit Object",
+            Command::SetOriginalTiff { .. } => "Edit Object",
             Command::ConvertColors { .. } => "Convert Colors",
             Command::Recolor { .. } => "Recolor",
             Command::ReplaceColors { .. } => "Color Styles",
@@ -870,6 +909,7 @@ impl Command {
             Command::BreakApart { .. } | Command::BreakApartKeepHoles { .. } => "Break Apart",
             Command::PlaceInside { .. } => "Place Inside Frame",
             Command::ExtractContents { .. } => "Extract Contents",
+            Command::ExtractFromClip { .. } => "Extract Selected Contents",
             Command::RenamePage { .. } => "Rename Page",
             Command::DuplicatePage { .. } => "Duplicate Page",
             Command::RenameLayer { .. } => "Rename Layer",
@@ -906,6 +946,13 @@ impl Command {
             }
             Command::SetTitle { title } => doc.title = title.clone(),
             Command::SetDocumentData { data } => doc.data = data.clone(),
+            Command::SetLayerColor { layer, color } => {
+                doc.layer(*layer)?;
+                doc.layer_colors.retain(|(id, _)| id != layer);
+                if let Some(c) = color {
+                    doc.layer_colors.push((*layer, *c));
+                }
+            }
 
             Command::AddPage { name, size, layer } => {
                 let n = doc.pages.len() + 1;
@@ -995,6 +1042,14 @@ impl Command {
             Command::AddMasterLayer { name, scope } => {
                 let id = doc.ids_mut().layer();
                 doc.master.push(Layer::master(id, name.clone(), *scope));
+            }
+            Command::AddDesktopLayer { name } => {
+                if !doc.master.iter().any(|l| l.desktop) {
+                    let id = doc.ids_mut().layer();
+                    let mut layer = Layer::master(id, name.clone(), MasterScope::All);
+                    layer.desktop = true;
+                    doc.master.push(layer);
+                }
             }
             Command::AddRangeLayer { name, page_range } => {
                 if page_range.is_empty() {
@@ -1344,39 +1399,53 @@ impl Command {
             }
             Command::MergeSymbols { from, to } => {
                 let (from, to) = (*from, *to);
-                if from >= doc.symbols.len() {
-                    return Err(Error::SymbolNotFound(from));
-                }
-                if to >= doc.symbols.len() {
-                    return Err(Error::SymbolNotFound(to));
-                }
+                let source = doc.symbols.get(from).ok_or(Error::SymbolNotFound(from))?;
+                let target = doc.symbols.get(to).ok_or(Error::SymbolNotFound(to))?;
                 // Into itself, or into a symbol whose definition draws the
                 // source: the result would draw itself without end.
                 if from == to
-                    || crate::document::draws_symbol(&doc.symbols[to].shape, from, &doc.symbols)
+                    || crate::document::draws_symbol(&target.shape, from, &doc.symbols)
                 {
                     return Err(Error::SymbolCycle(from));
                 }
-                fn remap(s: &mut Shape, from: usize, to: usize) {
+                // Imported definitions can draw far from their local origin.
+                // Line up the artwork's anchors, not the coordinate origins.
+                // Apply the offset in instance coordinates before its affine.
+                let offset = source.shape.visual_bounds_with(&doc.symbols).origin()
+                    - target.shape.visual_bounds_with(&doc.symbols).origin();
+                let placement = (offset.x.is_finite()
+                    && offset.y.is_finite()
+                    && (offset.x != 0.0 || offset.y != 0.0))
+                    .then(|| Affine::translate(offset));
+                fn remap(s: &mut Shape, from: usize, to: usize, placement: Option<Affine>) {
                     match &mut s.kind {
-                        ShapeKind::SymbolInstance { index } if *index == from => *index = to,
+                        ShapeKind::SymbolInstance { index } if *index == from => {
+                            *index = to;
+                            if let Some(placement) = placement {
+                                s.transform = s.transform * placement;
+                            }
+                        }
                         ShapeKind::Group { children } => {
-                            children.iter_mut().for_each(|c| remap(c, from, to))
+                            children
+                                .iter_mut()
+                                .for_each(|c| remap(c, from, to, placement));
                         }
                         ShapeKind::ClipFrame { frame, contents } => {
-                            remap(frame, from, to);
-                            contents.iter_mut().for_each(|c| remap(c, from, to));
+                            remap(frame, from, to, placement);
+                            contents
+                                .iter_mut()
+                                .for_each(|c| remap(c, from, to, placement));
                         }
                         _ => {}
                     }
                 }
                 for l in doc.all_layers_mut() {
                     for s in &mut l.shapes {
-                        remap(s, from, to);
+                        remap(s, from, to, placement);
                     }
                 }
                 for sym in &mut doc.symbols {
-                    remap(&mut sym.shape, from, to);
+                    remap(&mut sym.shape, from, to, placement);
                 }
                 doc.symbols.remove(from);
                 // The indices after the removed one shift down a place.
@@ -1578,7 +1647,19 @@ impl Command {
                     any(doc, *id)?;
                 }
                 for id in shapes {
-                    for_group_deep(any_mut(doc, *id)?, &mut |s| s.stroke = stroke.clone());
+                    // A text takes the outline on every character, like a
+                    // fill (#4131): characters with their own outline
+                    // (from a file's character style, or outlined while
+                    // editing) kept it and the text looked unchanged
+                    // (#5463).
+                    for_group_deep(any_mut(doc, *id)?, &mut |s| {
+                        s.stroke = stroke.clone();
+                        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+                            for sp in spans {
+                                sp.outline = None;
+                            }
+                        }
+                    });
                 }
             }
             Command::PatchStroke {
@@ -1595,7 +1676,16 @@ impl Command {
                             s.stroke.as_ref(),
                             stroke,
                             fields,
-                        ))
+                        ));
+                        // Characters with their own outline take the
+                        // changed parts too, and keep the rest (#5463).
+                        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+                            for sp in spans {
+                                if let Some(o) = sp.outline.as_mut() {
+                                    *o = crate::patch::patch_stroke(Some(o), stroke, fields);
+                                }
+                            }
+                        }
                     });
                 }
             }
@@ -1977,6 +2067,16 @@ impl Command {
                 }
                 s.cmyk_bitmap = *cmyk;
                 s.picture_inks = inks.clone();
+                s.original_tiff = None;
+            }
+            Command::SetOriginalTiff { shape, file } => {
+                let s = any_mut(doc, *shape)?;
+                let ShapeKind::Bitmap { png, .. } = &s.kind else {
+                    return Err(Error::NotBitmap(*shape));
+                };
+                s.original_tiff = Some(Box::new(crate::document::OriginalTiff {
+                    file: file.clone(), preview: png.clone(),
+                }));
             }
             Command::ConvertColors { shapes, to, spots } => {
                 for id in shapes {
@@ -1993,15 +2093,11 @@ impl Command {
             Command::ReplaceFontFamily { from, to } => {
                 doc.replace_font_family(from, to);
             }
-            Command::ReplaceColors { pairs, shapes } => {
-                if shapes.is_empty() {
-                    crate::color_convert::replace_colors(doc, pairs);
-                } else {
-                    for id in shapes {
-                        any(doc, *id)?;
-                    }
-                    crate::color_convert::replace_colors_in(doc, shapes, pairs);
+            Command::ReplaceColors { pairs, shapes, parts } => {
+                for id in shapes {
+                    any(doc, *id)?;
                 }
+                crate::color_convert::replace_color_parts(doc, shapes, pairs, *parts);
             }
             Command::OrderRelative {
                 shapes,
@@ -2057,7 +2153,7 @@ impl Command {
                     }
                 }
             }
-            Command::Combine { shapes } => {
+            Command::Combine { shapes, style } => {
                 if shapes.len() < 2 {
                     return Ok(());
                 }
@@ -2066,12 +2162,17 @@ impl Command {
                     .map(|id| doc.locate(*id).map(|(l, i)| (*id, l, i)))
                     .collect::<Result<_>>()?;
                 located.sort_by_key(|(_, _, i)| *i);
-                // Result takes the attributes of the topmost shape.
+                // The result keeps the id of the topmost shape and takes the
+                // attributes of `style` when it is one of the parts (the
+                // last picked, #5826), else of the topmost.
                 let top_id = located
                     .last()
                     .map(|(id, _, _)| *id)
                     .ok_or(Error::ShapeNotFound(shapes[0]))?;
-                let top = doc.shape(top_id)?.1.clone();
+                let look_id = style
+                    .filter(|id| located.iter().any(|(l, _, _)| l == id))
+                    .unwrap_or(top_id);
+                let top = doc.shape(look_id)?.1.clone();
                 let layer_id = located[0].1;
                 let insert_at = located[0].2;
                 // Open curves stay open (#1934): the result is an open
@@ -2236,6 +2337,13 @@ impl Command {
                 // A clip frame inside another one (#4227): the objects
                 // join its contents where it lies, brought into its space.
                 if doc.shape(*frame).is_err() {
+                    let plain = doc
+                        .find_shape(*frame)
+                        .filter(|f| !matches!(f.kind, ShapeKind::ClipFrame { .. } | ShapeKind::Group { .. }))
+                        .is_some();
+                    if plain {
+                        return place_inside_grouped(doc, contents, *frame);
+                    }
                     let nested = doc
                         .find_shape(*frame)
                         .filter(|f| matches!(f.kind, ShapeKind::ClipFrame { .. }))
@@ -2328,7 +2436,35 @@ impl Command {
                 let target = &mut doc.layer_mut(flid)?.shapes;
                 target.insert(fi.min(target.len()), clip);
             }
+            Command::ExtractFromClip { clip, shapes } => {
+                extract_from_clip(doc, *clip, shapes)?;
+            }
             Command::ExtractContents { clip } => {
+                // A clip frame inside a group (a template's): its contents
+                // come out onto the layer above the group, where they show,
+                // and the frame stays in the group, empty, so that Place
+                // Inside puts them back there (#4792: the contents stayed
+                // clipped and the edit misplaced them).
+                if doc.shape(*clip).is_err() {
+                    let nested = doc
+                        .find_shape(*clip)
+                        .filter(|f| matches!(f.kind, ShapeKind::ClipFrame { .. }))
+                        .map(|f| f.transform)
+                        .ok_or(Error::ShapeNotFound(*clip))?;
+                    let space = doc.parent_transform(*clip).unwrap_or(Affine::IDENTITY) * nested;
+                    let top = doc.top_level_of(*clip).ok_or(Error::ShapeNotFound(*clip))?;
+                    let (lid, i) = doc.locate(top)?;
+                    let taken = match doc.find_shape_mut(*clip).map(|f| &mut f.kind) {
+                        Some(ShapeKind::ClipFrame { contents, .. }) => std::mem::take(contents),
+                        _ => Vec::new(),
+                    };
+                    let layer = doc.layer_mut(lid)?;
+                    for (k, mut c) in taken.into_iter().enumerate() {
+                        c.transform_by(space);
+                        layer.shapes.insert(i + 1 + k, c);
+                    }
+                    return Ok(());
+                }
                 let (lid, i) = doc.locate(*clip)?;
                 let s = doc.layer_mut(lid)?.shapes.remove(i);
                 match s.kind {
@@ -2542,6 +2678,57 @@ impl Command {
         }
         Ok(())
     }
+}
+
+/// [`Command::PlaceInside`] into `frame`, an object (no group, no clip
+/// frame) inside a group (#5391): it becomes a clip frame where it lies
+/// in the group, keeping its id, and the objects, taken from their
+/// layers in stacking order, go inside it brought into the group's space,
+/// so everything stays where it shows.
+fn place_inside_grouped(doc: &mut Document, contents: &[ShapeId], frame: ShapeId) -> Result<()> {
+    let top = doc.top_level_of(frame).ok_or(Error::ShapeNotFound(frame))?;
+    if contents.contains(&top) || contents.contains(&frame) {
+        return Ok(());
+    }
+    let space = doc.parent_transform(frame).unwrap_or(Affine::IDENTITY);
+    if space.determinant().abs() < 1e-12 {
+        return Ok(());
+    }
+    let back = space.inverse();
+    let mut ordered = Vec::with_capacity(contents.len());
+    for id in contents {
+        if !ordered.iter().any(|(_, o)| o == id) {
+            let (lid, i) = doc.locate(*id)?;
+            let li = doc.all_layers().position(|l| l.id == lid).unwrap_or(0);
+            ordered.push(((li, i), *id));
+        }
+    }
+    ordered.sort_by_key(|(at, _)| *at);
+    let mut inner = Vec::new();
+    for (_, id) in &ordered {
+        let (lid, i) = doc.locate(*id)?;
+        let mut s = doc.layer_mut(lid)?.shapes.remove(i);
+        s.transform_by(back);
+        inner.push(s);
+    }
+    let new_id = doc.ids_mut().shape();
+    let Some(slot) = doc.find_shape_mut(frame) else {
+        return Err(Error::ShapeNotFound(frame));
+    };
+    let mut frame_shape = slot.clone();
+    frame_shape.id = new_id;
+    let mut clip = Shape::new(
+        frame,
+        ShapeKind::ClipFrame {
+            frame: Box::new(frame_shape.clone()),
+            contents: inner,
+        },
+    );
+    clip.name = frame_shape.name.clone();
+    clip.data = frame_shape.data.clone();
+    clip.opacity = frame_shape.opacity;
+    *slot = clip;
+    Ok(())
 }
 
 /// Deep copy of a shape with fresh ids (groups included).
@@ -2766,6 +2953,65 @@ fn drop_empty_groups(shapes: &mut Vec<Shape>) {
 
 /// [`Command::PlaceBeside`] (`in_front` given) and
 /// [`Command::PlaceInGroup`] (`None`: into the group `target`, on top).
+/// Take `id` out of `shapes` or the groups and clip frame contents in
+/// them (not out of a frame's own outline).
+fn take_nested(shapes: &mut Vec<Shape>, id: ShapeId) -> Option<Shape> {
+    if let Some(i) = shapes.iter().position(|s| s.id == id) {
+        return Some(shapes.remove(i));
+    }
+    shapes.iter_mut().find_map(|s| match &mut s.kind {
+        ShapeKind::Group { children } => take_nested(children, id),
+        ShapeKind::ClipFrame { contents, .. } => take_nested(contents, id),
+        _ => None,
+    })
+}
+
+/// [`Command::ExtractFromClip`]: each of `shapes` inside the contents of
+/// `clip` comes out with its place on the page, in drawing order, just
+/// above the top object holding the frame.
+fn extract_from_clip(doc: &mut Document, clip: ShapeId, shapes: &[ShapeId]) -> Result<()> {
+    if !matches!(
+        doc.find_shape(clip).ok_or(Error::ShapeNotFound(clip))?.kind,
+        ShapeKind::ClipFrame { .. }
+    ) {
+        return Err(Error::ShapeNotFound(clip));
+    }
+    let top = doc.top_level_of(clip).ok_or(Error::ShapeNotFound(clip))?;
+    let mut moving: Vec<Shape> = Vec::new();
+    for id in shapes {
+        let inside = doc.ancestors(*id);
+        // Only the contents of this frame, each once, and not one whose
+        // holder also comes out.
+        if !inside.contains(&clip) || inside.iter().any(|a| shapes.contains(a)) {
+            continue;
+        }
+        if moving.iter().any(|m| m.id == *id) {
+            continue;
+        }
+        let space = doc.parent_transform(*id).unwrap_or(Affine::IDENTITY);
+        let taken = match doc.find_shape_mut(clip).map(|f| &mut f.kind) {
+            Some(ShapeKind::ClipFrame { contents, .. }) => take_nested(contents, *id),
+            _ => None,
+        };
+        if let Some(mut s) = taken {
+            s.transform_by(space);
+            moving.push(s);
+        }
+    }
+    if moving.is_empty() {
+        return Ok(());
+    }
+    if let Some(ShapeKind::ClipFrame { contents, .. }) = doc.find_shape_mut(clip).map(|f| &mut f.kind) {
+        drop_empty_groups(contents);
+    }
+    let (lid, i) = doc.locate(top)?;
+    let layer = doc.layer_mut(lid)?;
+    for (k, s) in moving.into_iter().enumerate() {
+        layer.shapes.insert(i + 1 + k, s);
+    }
+    Ok(())
+}
+
 fn place_nested(
     doc: &mut Document,
     shapes: &[ShapeId],
@@ -4502,7 +4748,12 @@ mod tests {
         // Combine of the loose ones, named back to front.
         let mut loose = want_rest.clone();
         loose.reverse();
-        Command::Combine { shapes: loose }.apply(&mut doc).unwrap();
+        Command::Combine {
+            shapes: loose,
+            style: None,
+        }
+        .apply(&mut doc)
+        .unwrap();
         let shapes = &doc.pages[0].layers[0].shapes;
         assert_eq!(shapes.len(), 3, "front, group and the combined curve");
         assert_eq!(shapes[0].id, fid);
@@ -4541,6 +4792,65 @@ mod tests {
         let mut short = vec![gone[0], ids[2], gone[1], ids[30]];
         doc.retain_existing(&mut short);
         assert_eq!(short, vec![ids[2], ids[30]]);
+    }
+
+    /// #5007: short and long selections of objects nested in transformed
+    /// groups match individual lookups in selection order, with repeated
+    /// IDs retained and missing IDs omitted, even after a reorder and delete.
+    #[test]
+    fn many_nested_objects_are_found_as_one_by_one() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let mut ids = Vec::new();
+        for k in 0..500 {
+            let s = rect(&mut doc, (k % 50) as f64 * 20.0);
+            ids.push(s.id);
+            Command::AddShape { layer, shape: s }.apply(&mut doc).unwrap();
+        }
+        let turn = Affine::rotate(0.3).then_translate(kurbo::Vec2::new(5.0, -7.0));
+        let mut groups = Vec::new();
+        for chunk in ids[..400].chunks(10) {
+            Command::Group { shapes: chunk.to_vec() }.apply(&mut doc).unwrap();
+            let g = doc.ancestors(chunk[0])[0];
+            Command::TransformShapes { shapes: vec![g], transform: turn }
+                .apply(&mut doc)
+                .unwrap();
+            groups.push(g);
+        }
+        for pair in groups.chunks(2) {
+            Command::Group { shapes: pair.to_vec() }.apply(&mut doc).unwrap();
+        }
+        let check = |doc: &Document, wanted: &[ShapeId]| {
+            let one: Vec<Shape> = wanted.iter().filter_map(|&id| doc.shape_on_page(id)).collect();
+            let all = doc.shapes_on_page(wanted);
+            assert_eq!(all, one, "the selection keeps page-space shapes in input order");
+            all
+        };
+        let ids_of = |found: &[Shape]| found.iter().map(|shape| shape.id).collect::<Vec<_>>();
+        let gone = doc.ids_mut().shape();
+        let small = [ids[7], gone, ids[450], ids[11], groups[1], ids[7]];
+        assert_eq!(
+            ids_of(&check(&doc, &small)),
+            [ids[7], ids[450], ids[11], groups[1], ids[7]],
+        );
+
+        let mut wanted: Vec<ShapeId> = ids.iter().rev().copied().collect();
+        wanted.insert(3, gone);
+        wanted.push(ids[7]);
+        wanted.push(groups[1]);
+        let all = check(&doc, &wanted);
+        assert_eq!(all.len(), wanted.len() - 1);
+        assert!(all.iter().all(|s| s.id != gone), "missing ID omitted");
+        assert_eq!(all[all.len() - 2].id, ids[7], "repeat keeps its position");
+        assert_eq!(all.iter().filter(|s| s.id == ids[7]).count(), 2);
+        let top = doc.ancestors(ids[0])[0];
+        Command::Reorder { shape: top, layer, index: 0 }.apply(&mut doc).unwrap();
+        Command::DeleteShapes { shapes: vec![ids[11], ids[450]] }.apply(&mut doc).unwrap();
+        assert_eq!(ids_of(&check(&doc, &small)), [ids[7], groups[1], ids[7]]);
+        let all = check(&doc, &wanted);
+        assert_eq!(all.len(), wanted.len() - 3);
+        assert!(all.iter().all(|s| ![gone, ids[11], ids[450]].contains(&s.id)));
+        assert_eq!(all.iter().filter(|s| s.id == ids[7]).count(), 2);
     }
 
     /// Objects inside a group take page-space transforms, fills and
@@ -4619,6 +4929,66 @@ mod tests {
             panic!("text")
         };
         assert!(spans.iter().all(|sp| sp.fill.is_none()), "{spans:?}");
+    }
+
+    /// #5463: an outline given to a whole text reaches the characters
+    /// that had an outline of their own.
+    #[test]
+    fn an_outline_given_to_a_text_reaches_every_character() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let id = doc.ids_mut().shape();
+        use crate::document::TextSpan;
+        use crate::geometry::Point;
+        let grey = Stroke {
+            color: Color::rgb8(128, 128, 128),
+            width: 0.5,
+            ..Stroke::default()
+        };
+        let mut outlined = TextSpan::new("Grey", "Arial", 24.0);
+        outlined.outline = Some(grey.clone());
+        let shape = Shape::new(
+            id,
+            ShapeKind::Text {
+                spans: vec![outlined],
+                origin: Point::new(1.0, 1.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            },
+        );
+        Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
+        let span_outline = |doc: &Document| {
+            let ShapeKind::Text { spans, .. } = &doc.find_shape(id).unwrap().kind else {
+                panic!("text")
+            };
+            spans[0].outline.clone()
+        };
+        // A colour only: the characters turn black and keep their width.
+        let black = Stroke {
+            color: Color::BLACK,
+            ..Stroke::default()
+        };
+        Command::PatchStroke {
+            shapes: vec![id],
+            stroke: black.clone(),
+            fields: vec![crate::patch::StrokeField::Paint],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let o = span_outline(&doc).expect("own outline kept");
+        assert_eq!(o.color, Color::BLACK);
+        assert_eq!(o.width, 0.5);
+        // A whole outline (or none) replaces the characters' own.
+        Command::SetStroke {
+            shapes: vec![id],
+            stroke: None,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        assert!(span_outline(&doc).is_none());
+        assert!(doc.find_shape(id).unwrap().stroke.is_none());
     }
 
     #[test]
@@ -5105,6 +5475,7 @@ mod tests {
             .unwrap();
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5147,7 +5518,12 @@ mod tests {
             for shape in [under, top] {
                 Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
             }
-            Command::Combine { shapes: ids }.apply(&mut doc).unwrap();
+            Command::Combine {
+                shapes: ids,
+                style: None,
+            }
+            .apply(&mut doc)
+            .unwrap();
             doc.layer(layer).unwrap().shapes[0].fill.clone()
         };
         // A part inside the mesh's square: the mesh, on the page.
@@ -5314,6 +5690,7 @@ mod tests {
         }
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5331,6 +5708,7 @@ mod tests {
         assert!(!path.elements().contains(&PathEl::ClosePath));
         Command::Combine {
             shapes: vec![ib, ic],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -5521,6 +5899,45 @@ mod tests {
         assert_eq!(cmd, Command::duplicate_page(page));
     }
 
+    /// #5391: objects placed inside an object that lies in a group: it
+    /// becomes a clip frame where it lies in the group, keeping its id,
+    /// the objects inside it where they showed, even with the group
+    /// moved; one undo puts everything back.
+    #[test]
+    fn place_inside_an_object_in_a_group() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let a = rect(&mut doc, 0.0);
+        let b = rect(&mut doc, 20.0);
+        let c = rect(&mut doc, 3.0);
+        let (ia, ib, ic) = (a.id, b.id, c.id);
+        let mut e = crate::Engine::new(doc);
+        for s in [a, b, c] {
+            e.run(&Command::AddShape { layer, shape: s }).unwrap();
+        }
+        e.run(&Command::Group { shapes: vec![ia, ib] }).unwrap();
+        let group = e.document().top_level_of(ia).unwrap();
+        e.run(&Command::TransformShapes { shapes: vec![group], transform: Affine::translate((7.0, 0.0)) })
+            .unwrap();
+        let shown = e.document().shape_on_page(ic).unwrap().bounds();
+        e.run(&Command::PlaceInside { contents: vec![ic], frame: ia }).unwrap();
+        let d = e.document();
+        assert!(d.shape(ic).is_err(), "off the layer");
+        let clip = d.find_shape(ia).expect("clip frame keeps the id");
+        assert!(matches!(&clip.kind, ShapeKind::ClipFrame { contents, .. } if contents.len() == 1));
+        assert_eq!(d.top_level_of(ia), Some(group), "still in the group");
+        let now = d.shape_on_page(ic).unwrap().bounds();
+        assert!((now.x0 - shown.x0).abs() < 1e-9 && (now.y0 - shown.y0).abs() < 1e-9, "{now:?} {shown:?}");
+        e.undo().unwrap();
+        assert!(e.document().shape(ic).is_ok());
+        assert!(matches!(e.document().find_shape(ia).map(|s| &s.kind), Some(ShapeKind::Rect { .. })));
+        // The group itself can't go inside one of its own objects.
+        let mut d = e.document().clone();
+        Command::PlaceInside { contents: vec![group], frame: ib }.apply(&mut d).unwrap();
+        assert!(matches!(d.find_shape(ib).map(|s| &s.kind), Some(ShapeKind::Rect { .. })));
+        assert!(d.shape(group).is_ok());
+    }
+
     #[test]
     fn clip_frame_place_and_extract() {
         let mut doc = Document::default();
@@ -5550,6 +5967,63 @@ mod tests {
             .unwrap();
         assert_eq!(doc.layer(layer).unwrap().shapes.len(), 2);
         assert!(doc.shape(ia).is_ok());
+    }
+
+    /// #5617: only the chosen contents come out of a clip frame, where
+    /// they showed; the frame keeps the rest.
+    #[test]
+    fn extract_from_clip_takes_only_the_chosen_contents() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let a = rect(&mut doc, 0.0);
+        let c = rect(&mut doc, 2.0);
+        let b = rect(&mut doc, 5.0);
+        let (ia, ic, ib) = (a.id, c.id, b.id);
+        for shape in [a, c, b] {
+            Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
+        }
+        Command::PlaceInside {
+            contents: vec![ia, ic],
+            frame: ib,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        // The clip frame moved after the contents went in.
+        Command::TransformShapes {
+            shapes: vec![ib],
+            transform: Affine::translate((10.0, 0.0)),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let before = doc.shape_on_page(ia).unwrap().bounds();
+        Command::ExtractFromClip {
+            clip: ib,
+            shapes: vec![ia],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let shapes = &doc.layer(layer).unwrap().shapes;
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[1].id, ia, "just above the frame");
+        assert!(doc.shape(ia).is_ok());
+        match &doc.shape(ib).unwrap().1.kind {
+            ShapeKind::ClipFrame { contents, .. } => {
+                assert_eq!(contents.len(), 1);
+                assert_eq!(contents[0].id, ic);
+            }
+            _ => panic!("still a clip frame"),
+        }
+        let after = doc.shape_on_page(ia).unwrap().bounds();
+        assert!((before.x0 - after.x0).abs() < 1e-9 && (before.y1 - after.y1).abs() < 1e-9);
+        // An object that is not in the frame is left alone.
+        let mut d = doc.clone();
+        Command::ExtractFromClip {
+            clip: ib,
+            shapes: vec![ia],
+        }
+        .apply(&mut d)
+        .unwrap();
+        assert_eq!(d.layer(layer).unwrap().shapes.len(), 2);
     }
 
     /// Objects placed inside a frame keep their stacking order, the
@@ -5714,6 +6188,7 @@ mod tests {
         }
         Command::Combine {
             shapes: vec![ia, ib],
+            style: None,
         }
         .apply(&mut doc)
         .unwrap();
@@ -6712,6 +7187,72 @@ mod tests {
         assert_eq!(index_of(&e, 1), 0);
         assert_eq!(index_of(&e, 2), 2);
         assert_eq!(index_of(&e, 4), 0);
+    }
+
+    #[test]
+    fn merging_off_origin_bitmap_symbols_keeps_instance_placement() {
+        let bitmap = |name: &str, rect, offset, pixels| {
+            let mut shape = Shape::new(
+                ShapeId(0),
+                ShapeKind::Bitmap {
+                    rect,
+                    width_px: 1,
+                    height_px: 1,
+                    png: crate::SharedBytes::from(vec![pixels]),
+                    fx: None,
+                },
+            );
+            shape.transform = Affine::translate(offset);
+            Symbol {
+                name: name.into(),
+                shape,
+            }
+        };
+        let mut e = crate::Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let source = bitmap("A", Rect::new(120.0, 160.0, 132.0, 168.0), (3.0, -2.0), 1);
+        let target = bitmap("B", Rect::new(920.0, -740.0, 932.0, -732.0), (0.0, 0.0), 2);
+        for symbol in [source, target] {
+            e.run(&Command::AddSymbol { symbol }).unwrap();
+        }
+        let source_id = e.new_shape_id();
+        let target_id = e.new_shape_id();
+        let mut source = Shape::new(source_id, ShapeKind::SymbolInstance { index: 0 });
+        source.transform = Affine::new([0.0, 2.0, -3.0, 0.0, 504.0, -216.0]);
+        let mut existing = Shape::new(target_id, ShapeKind::SymbolInstance { index: 1 });
+        existing.transform = Affine::translate((-810.0, 820.0));
+        for shape in [source, existing] {
+            e.run(&Command::AddShape { layer, shape }).unwrap();
+        }
+
+        let target = e.document().symbols[1].clone();
+        let source = e.document().find_shape(source_id).unwrap().clone();
+        let existing = e.document().find_shape(target_id).unwrap().clone();
+        let old_bounds = source.visual_bounds_with(&e.document().symbols);
+        assert_eq!(old_bounds, Rect::new(6.0, 30.0, 30.0, 54.0));
+        e.run(&Command::MergeSymbols { from: 0, to: 1 }).unwrap();
+        let doc = e.document();
+        assert_eq!(doc.symbols, vec![target]);
+        let replaced = doc.find_shape(source_id).unwrap();
+        assert!(matches!(
+            replaced.kind,
+            ShapeKind::SymbolInstance { index: 0 }
+        ));
+        assert_eq!(replaced.visual_bounds_with(&doc.symbols), old_bounds);
+        assert_eq!(
+            replaced.transform.as_coeffs()[..4],
+            source.transform.as_coeffs()[..4]
+        );
+        let retained = doc.find_shape(target_id).unwrap();
+        assert!(matches!(
+            retained.kind,
+            ShapeKind::SymbolInstance { index: 0 }
+        ));
+        assert_eq!(retained.transform, existing.transform);
+
+        e.undo().expect("undo merge");
+        assert_eq!(e.document().find_shape(source_id), Some(&source));
+        assert_eq!(e.document().find_shape(target_id), Some(&existing));
     }
 
     /// Delete Symbol takes the definition and every instance with it,

@@ -117,6 +117,8 @@ het staal van een kleur om haar curven in een andere kleur te tekenen. Een
 instelling wijzigen die de afbeelding opnieuw overtrekt, vergeet deze
 bewerkingen, die bij het vorige resultaat hoorden.
 
+[[dialog.trace_color_tolerance]] (0–50 %)
+
 ## Herstellen, ongedaan maken en opnieuw {#steps}
 
 Onder het instellingenpaneel zet [[dialog.reset]] de instellingen van de

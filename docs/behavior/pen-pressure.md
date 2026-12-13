@@ -261,3 +261,12 @@ too and move the pointer to the same place.
   thinner than a hairline; and the profile averages the samples within
   the window and scales the width between the floor and the full width
   (tests in `pen.rs`).
+- One drag stays one drag (#5353, `drag_chatter.rs`): the frame's raw
+  input drops a primary press while the button is down and a release
+  while it is up (a pen reported as a touch and as the mouse), and holds
+  a release that ends a drag for 0.12 s with the moves after it; a press
+  within 12 points of it in that time drops both and the drag goes on.
+  Clicks and double clicks pass at once. Tested in `drag_chatter.rs` and
+  with the whole window in `help_scenes.rs`
+  (`an_envelope_drag_with_a_lifting_pen_is_one_undo_step`: unfiltered,
+  the drag made several undo steps).

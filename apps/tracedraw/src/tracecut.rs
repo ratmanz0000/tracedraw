@@ -65,6 +65,7 @@ impl Group {
 pub enum ToolId {
     #[default]
     PlotterOutput,
+    CutQueue,
     CncToolpath,
     LaserOutput,
     Weeding,
@@ -86,8 +87,9 @@ pub enum ToolId {
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 19] = [
+    pub const ALL: [ToolId; 20] = [
         ToolId::PlotterOutput,
+        ToolId::CutQueue,
         ToolId::CncToolpath,
         ToolId::LaserOutput,
         ToolId::Weeding,
@@ -123,6 +125,7 @@ impl ToolId {
     pub fn id(self) -> &'static str {
         match self {
             ToolId::PlotterOutput => "plotter_output",
+            ToolId::CutQueue => "cut_queue",
             ToolId::CncToolpath => "cnc_toolpath",
             ToolId::LaserOutput => "laser_output",
             ToolId::Weeding => "weeding",
@@ -149,7 +152,7 @@ impl ToolId {
     pub fn needs_selection(self) -> bool {
         !matches!(
             self,
-            ToolId::BoxMaker | ToolId::FoldedTray | ToolId::CuttingGrid
+            ToolId::BoxMaker | ToolId::FoldedTray | ToolId::CuttingGrid | ToolId::CutQueue
         )
     }
 
@@ -159,7 +162,7 @@ impl ToolId {
         self.group() == Group::Measure
             || matches!(
                 self,
-                ToolId::FoldedTray | ToolId::Eyelets | ToolId::CuttingGrid
+                ToolId::FoldedTray | ToolId::Eyelets | ToolId::CuttingGrid | ToolId::CutQueue
             )
     }
 
@@ -167,6 +170,7 @@ impl ToolId {
     pub fn key(self) -> &'static str {
         match self {
             ToolId::PlotterOutput => "tracecut.plotter_output",
+            ToolId::CutQueue => "tracecut.cut_queue",
             ToolId::CncToolpath => "tracecut.cnc_toolpath",
             ToolId::LaserOutput => "tracecut.laser_output",
             ToolId::Weeding => "tracecut.weeding",
@@ -200,6 +204,14 @@ pub struct TraceCutPrefs {
     pub tool: ToolId,
     /// Folded Tray's settings as last used.
     pub tray: TraySpec,
+    /// Options > General: a Send to Cutter button beside OK that does what
+    /// OK does but keeps the window open for the next job (#5420). Off at
+    /// first.
+    pub send_button: bool,
+    /// Options > General: the Cut Queue can lay the copies of its jobs
+    /// side by side across the media and send them as one job (#5419).
+    /// Off at first.
+    pub nest_queue: bool,
 }
 
 impl Default for TraceCutPrefs {
@@ -208,6 +220,8 @@ impl Default for TraceCutPrefs {
             show: true,
             tool: ToolId::default(),
             tray: TraySpec::default(),
+            send_button: false,
+            nest_queue: false,
         }
     }
 }
@@ -266,6 +280,7 @@ pub const TOLERANCE_RANGE: (f64, f64) = (0.001, 10.0);
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ToolSettings {
     pub plotter: PlotterSettings,
+    pub queue: crate::tracecut_queue::QueueSettings,
     pub cnc: CncSpec,
     pub laser: LaserSettings,
     pub weeding: WeedSpec,
@@ -284,6 +299,23 @@ pub struct ToolSettings {
     pub boxes: BoxSpec,
     pub tray: TraySpec,
     pub grid: crate::tracecut_make::GridSpec,
+    /// Weeding: what a click in the preview puts in (#5722).
+    pub weed_click: WeedClick,
+    /// Weeding: the lines put in by clicks in the preview, each the page
+    /// point clicked and whether it runs up and down (#5722).
+    pub weed_clicks: Vec<(Point, bool)>,
+}
+
+/// What a click in the Weeding preview puts in (#5722).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeedClick {
+    /// Nothing: the preview only zooms and pans.
+    #[default]
+    Off,
+    /// A line across through the click.
+    Across,
+    /// A line up and down through the click.
+    UpDown,
 }
 
 /// Perimeter and Area has nothing to set; its presets are empty.
@@ -296,6 +328,10 @@ macro_rules! with_settings {
         match $tool {
             ToolId::PlotterOutput => {
                 let $v = &mut $s.plotter;
+                $body
+            }
+            ToolId::CutQueue => {
+                let $v = &mut $s.queue;
                 $body
             }
             ToolId::CncToolpath => {
@@ -604,6 +640,9 @@ pub struct TraceCutState {
     /// and the drawing revision, settings and targets they were found on.
     pub laser_keys: Vec<(String, [u8; 3])>,
     pub laser_keys_of: Option<(u64, tracedraw_tracecut::laser::GroupBy, Vec<ShapeId>)>,
+    /// Opened from the TraceCut panel on one tool: no tool list, the
+    /// settings beside the preview (#5823).
+    pub focused: bool,
 }
 
 /// A zoomed or panned preview: interface points per millimetre and the
@@ -639,6 +678,18 @@ impl TraceCutState {
         if let Some(v) = v {
             self.views.push((tool, v));
         }
+    }
+
+    /// The Plotter Output's settings for the Cut Queue: those of the
+    /// window when they were changed here, else its current preset's.
+    pub fn plotter_settings(&mut self) -> PlotterSettings {
+        if self.settings.plotter == PlotterSettings::default() {
+            let p = self.presets.tool(ToolId::PlotterOutput);
+            if let Some(v) = p.current.as_ref().and_then(|n| p.items.get(n)).cloned() {
+                self.settings.load_json(ToolId::PlotterOutput, &v);
+            }
+        }
+        self.settings.plotter.clone()
     }
 
     /// Load the preset the preset list shows for the current tool (the
@@ -690,6 +741,16 @@ impl App {
         st.settings.tray = self.settings.tracecut.tray.clone();
         st.load_shown_preset();
         self.dialog = crate::ui::dialogs::Dialog::TraceCut(Box::new(st));
+    }
+
+    /// The TraceCut window on `tool` alone, from the TraceCut panel: no
+    /// tool list, the settings beside the preview (#5823).
+    pub fn open_tracecut_tool(&mut self, tool: ToolId) {
+        self.settings.tracecut.tool = tool;
+        self.open_tracecut();
+        if let crate::ui::dialogs::Dialog::TraceCut(st) = &mut self.dialog {
+            st.focused = true;
+        }
     }
 
     /// The objects the tools work on: the selection, in stacking order
@@ -761,7 +822,9 @@ impl App {
                     summary,
                 }
             }
-            ToolId::Weeding => Outcome::Changes(Box::new(self.tracecut_weeding(&settings.weeding))),
+            ToolId::Weeding => Outcome::Changes(Box::new(
+                self.tracecut_weeding_with(&settings.weeding, &settings.weed_clicks),
+            )),
             ToolId::Bridges => Outcome::Changes(Box::new(self.tracecut_bridges(&settings.bridges))),
             ToolId::CutOrder => {
                 Outcome::Changes(Box::new(self.tracecut_cut_order(&settings.order)))
@@ -783,6 +846,7 @@ impl App {
             ToolId::FoldedTray => Outcome::Changes(Box::new(self.tracecut_tray(&settings.tray))),
             ToolId::CuttingGrid => Outcome::Changes(Box::new(self.tracecut_grid(&settings.grid))),
             ToolId::Measure => Outcome::Report(Box::new(self.tracecut_measure())),
+            ToolId::CutQueue => Outcome::Report(Box::new(self.tracecut_queue_report())),
             ToolId::CuttingTime => Outcome::Report(Box::new(self.tracecut_time(&settings.time).0)),
             ToolId::Cost => {
                 Outcome::Report(Box::new(self.tracecut_cost(&settings.cost, &settings.time)))

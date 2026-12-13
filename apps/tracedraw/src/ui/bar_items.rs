@@ -156,6 +156,11 @@ pub fn menu_command(id: &str) -> Option<&'static str> {
         "zoom_in" => "menu.view.zoom_in",
         "zoom_out" => "menu.view.zoom_out",
         "zoom_fit" => "menu.view.zoom_to_fit",
+        "zoom_selected" => "menu.view.zoom_to_selected",
+        "zoom_page" => "menu.view.zoom_to_page",
+        "zoom_width" => "menu.view.zoom_to_page_width",
+        "zoom_height" => "menu.view.zoom_to_page_height",
+        "ai" => "menu.tools.ai_generate",
         _ => return None,
     })
 }

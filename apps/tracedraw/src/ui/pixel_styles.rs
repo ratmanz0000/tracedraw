@@ -170,6 +170,38 @@ pub(crate) fn style_section(ui: &mut Ui, pe: &mut PixelEdit) {
                 percent(ui, "pixel.opt.opacity", &mut s.opacity);
             });
             st.stroke.on = on;
+            let mut on = st.satin.on;
+            effect(ui, &mut on, "pixel.style.satin", |ui| {
+                let s = &mut st.satin;
+                color_row(ui, &mut s.color);
+                merge_row(ui, &mut s.merge, "satin");
+                percent(ui, "pixel.opt.opacity", &mut s.opacity);
+                angle(ui, &mut s.angle);
+                px(ui, "pixel.style.distance", &mut s.distance, 0.0..=250.0);
+                px(ui, "pixel.style.size", &mut s.size, 0.0..=250.0);
+                ui.checkbox(&mut s.invert, tr("pixel.style.satin_invert"));
+            });
+            st.satin.on = on;
+            let mut on = st.pattern_overlay.on;
+            effect(ui, &mut on, "pixel.style.pattern", |ui| {
+                let p = &mut st.pattern_overlay;
+                egui::ComboBox::from_id_salt("pixel_style_pattern")
+                    .selected_text(tr(p.pattern.key()))
+                    .show_ui(ui, |ui| {
+                        for k in crate::pixel_fill::Pattern::ALL {
+                            ui.selectable_value(&mut p.pattern, k, tr(k.key()));
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    color4(ui, &mut p.color);
+                    color4(ui, &mut p.color2);
+                });
+                merge_row(ui, &mut p.merge, "pattern");
+                percent(ui, "pixel.opt.opacity", &mut p.opacity);
+                px(ui, "pixel.fill.cell", &mut p.scale, 2.0..=200.0);
+                angle(ui, &mut p.angle);
+            });
+            st.pattern_overlay.on = on;
         });
     let next = if clear {
         None

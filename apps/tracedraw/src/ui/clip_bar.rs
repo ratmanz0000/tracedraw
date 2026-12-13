@@ -81,7 +81,12 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 ui.separator();
                                 cancel_symbol_button(app, ui);
                             }
-                            return;
+                            // A clip frame inside the contents being
+                            // edited has its buttons too (#4864).
+                            if clip.is_none() || app.tool != crate::tools::Tool::Pick {
+                                return;
+                            }
+                            ui.separator();
                         }
                         let Some(clip) = clip else {
                             return;
@@ -149,11 +154,17 @@ pub fn show(app: &mut App, ctx: &Context) {
 
 /// The Finish button with its green tick, as the symmetry bar has it.
 fn finish_button(app: &mut App, ui: &mut egui::Ui) {
+    // Inside a frame inside another, how many levels Finish goes back
+    // out of in all (#4864).
+    let depth = app.clip_edit_outer.len();
+    let label = if depth > 0 {
+        format!("      {} ({})", tr("clip.finish"), depth + 1)
+    } else {
+        format!("      {}", tr("clip.finish"))
+    };
     let finish = ui
         .add(
-            egui::Button::new(
-                RichText::new(format!("      {}", tr("clip.finish"))).color(Tokens::text()),
-            )
+            egui::Button::new(RichText::new(label).color(Tokens::text()))
             .frame(false),
         )
         .rich_tip(tr(if app.symbol_edit_index().is_some() {

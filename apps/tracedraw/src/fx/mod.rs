@@ -270,7 +270,11 @@ pub fn apply_effect(img: &RgbaImage, e: &BitmapEffect) -> RgbaImage {
                 spec: s,
                 values: &e.params,
             };
-            let out = (s.apply)(img, &p);
+            // What shows must not depend on the colour kept under fully
+            // transparent pixels: the effect sees the nearest colour that
+            // shows there.
+            let filled = util::shown_colour_under_clear(img);
+            let out = (s.apply)(filled.as_ref().unwrap_or(img), &p);
             if out.dimensions() == img.dimensions() {
                 out
             } else {
@@ -391,6 +395,19 @@ pub fn vector_fx_dpi(meta: &tracedraw_core::document::Metadata) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RasterFxCheck {
+    document: u64,
+    revision: u64,
+    dpi: u64,
+    auto_inflate: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RASTER_FX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The resolution on the page of the picture `fx` holds for `shape`.
 fn fx_picture_dpi(shape: &tracedraw_core::Shape, fx: &tracedraw_core::document::RasterFx) -> f64 {
     let (sx, _) = tracedraw_core::document::transform_scale(shape.transform);
@@ -429,9 +446,12 @@ pub fn vector_base(
     }
     let mut c = shape.clone();
     c.raster_fx = None;
-    // A blend's steps are drawn beside the picture, not in it.
-    c.effects
-        .retain(|e| !tracedraw_core::document::beside_picture(e));
+    // A blend's steps are drawn beside the picture, not in it; a merge
+    // mode is drawn with the picture, over what lies beneath it (#6144).
+    c.effects.retain(|e| {
+        !tracedraw_core::document::beside_picture(e)
+            && !tracedraw_core::document::mixes_with_backdrop(e)
+    });
     // Fountain fills lie on the page box, so they are turned and mirrored
     // the way the picture will be turned back on the page, or a turned or
     // mirrored object's gradient ran the wrong way in its picture (#3983).
@@ -558,19 +578,69 @@ impl crate::app::App {
     }
 
     /// Add an effect to every selected bitmap, in one undo step.
+    /// Invert Colors on a vector object inverts its colours and keeps it
+    /// a vector (#5041): as an effect on its picture it came out at the
+    /// document's resolution, with jagged edges.
     pub fn add_bitmap_effect(&mut self, e: BitmapEffect) {
         let label = "Add Effect";
         let ids: Vec<_> = self.selection.clone();
-        let cmds: Vec<_> = ids
-            .into_iter()
-            .filter_map(|id| self.bitmap_fx_command(id, |list| list.push(e.clone())))
-            .collect();
+        let mut cmds = Vec::new();
+        let mut inverted = Vec::new();
+        for id in ids {
+            if e.id == "invert_colors" {
+                if let Some(s) = self.colors_inverted(id) {
+                    inverted.push((id, s));
+                    continue;
+                }
+            }
+            if let Some(c) = self.bitmap_fx_command(id, |list| list.push(e.clone())) {
+                cmds.push(c);
+            }
+        }
+        if !inverted.is_empty() {
+            cmds.push(tracedraw_core::Command::ReplaceShapes {
+                replacements: inverted,
+            });
+        }
         if cmds.is_empty() {
             return;
         }
         if let Err(err) = self.engine.run_batch(label, &cmds) {
             self.status = err.to_string();
         }
+    }
+
+    /// The vector object `id` with its colours inverted, when it holds no
+    /// picture, has no bitmap effects (those stay effects, in order) and
+    /// starts no blend.
+    fn colors_inverted(&self, id: tracedraw_core::ShapeId) -> Option<tracedraw_core::Shape> {
+        use tracedraw_core::document::ShapeKind;
+        fn plain(s: &tracedraw_core::Shape) -> bool {
+            s.raster_fx.is_none()
+                && match &s.kind {
+                    ShapeKind::Bitmap { .. } => false,
+                    ShapeKind::Group { children } => children.iter().all(plain),
+                    ShapeKind::ClipFrame { frame, contents } => {
+                        plain(frame) && contents.iter().all(plain)
+                    }
+                    _ => true,
+                }
+        }
+        let s = self.doc().find_shape(id)?;
+        // The start of a blend keeps its end's colours: an effect on it.
+        let blend = s
+            .effects
+            .iter()
+            .any(|e| matches!(e, tracedraw_core::live::Effect::Blend { .. }));
+        if blend || !plain(s) {
+            return None;
+        }
+        let mut s = s.clone();
+        crate::export::map_colors(&mut s, &|c: tracedraw_core::Color| {
+            let [r, g, b] = c.to_rgb8();
+            tracedraw_core::Color::rgb8(255 - r, 255 - g, 255 - b)
+        });
+        Some(s)
     }
 
     /// A picture (bitmap object) is selected.
@@ -786,9 +856,8 @@ impl crate::app::App {
         Some(v)
     }
 
-    /// Each frame: remake the picture of every object whose bitmap effects
-    /// were made from an earlier state of it (moved nodes, a new colour,
-    /// a scale), as part of the step that changed it.
+    /// When the drawing changes, remake stale vector bitmap effects as
+    /// part of the step that changed their source.
     pub fn sync_raster_fx(&mut self) {
         fn walk(s: &tracedraw_core::Shape, dpi: f64, out: &mut Vec<tracedraw_core::Shape>) {
             if let Some(fx) = &s.raster_fx {
@@ -820,9 +889,25 @@ impl crate::app::App {
             }
         }
         if !self.has_document() {
+            self.raster_fx_checked = None;
             return;
         }
         let dpi = vector_fx_dpi(&self.doc().metadata);
+        let auto_inflate = self.doc().metadata.auto_inflate_bitmaps();
+        let check = RasterFxCheck {
+            document: self.engine.instance(),
+            revision: self.engine.revision(),
+            dpi: dpi.to_bits(),
+            auto_inflate,
+        };
+        if self.raster_fx_checked == Some(check) {
+            return;
+        }
+        // Remember the revision inspected. An amendment can change a
+        // parent effect's source, which the next pass must still check.
+        self.raster_fx_checked = Some(check);
+        #[cfg(test)]
+        RASTER_FX_SCANS.with(|scans| scans.set(scans.get() + 1));
         let mut stale = Vec::new();
         for layer in self.doc().all_layers() {
             for s in &layer.shapes {
@@ -835,7 +920,7 @@ impl crate::app::App {
                 &s,
                 &self.doc().symbols,
                 fx.effects.clone(),
-                self.doc().metadata.auto_inflate_bitmaps(),
+                auto_inflate,
                 dpi,
             );
             let cmd = tracedraw_core::Command::SetRasterFx {
@@ -851,6 +936,7 @@ impl crate::app::App {
                 }),
             };
             if let Err(e) = self.engine.amend(&cmd) {
+                self.raster_fx_checked = None;
                 self.status = e.to_string();
             }
         }
@@ -866,6 +952,84 @@ mod tests {
         ImageBuffer::from_fn(24, 20, |x, y| {
             Rgba([(x * 10) as u8, (y * 12) as u8, ((x + y) * 5) as u8, 255])
         })
+    }
+
+    /// Local Equalization at its first settings turned a picture of even
+    /// colour near black, and darkened the even parts of a photo: what
+    /// its tiles clipped off their histograms was dropped whenever it
+    /// came to less than a pixel a level, which is always so for tiles
+    /// of 20 pixels. An even picture stays about as light as it was, and
+    /// a soft ramp keeps its light end.
+    #[test]
+    fn local_equalization_keeps_even_colour_as_light_as_it_was() {
+        let e = new_effect("local_equalization");
+        let mean = |i: &RgbaImage| {
+            i.pixels().map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum::<f64>()
+                / (i.width() * i.height() * 3) as f64
+        };
+        for level in [40u8, 128, 220] {
+            let even: RgbaImage = ImageBuffer::from_pixel(120, 80, Rgba([level, level, level, 255]));
+            let out = apply_effect(&even, &e);
+            assert!(
+                (mean(&out) - level as f64).abs() < 12.0,
+                "level {level} came out {}",
+                mean(&out)
+            );
+        }
+        // A ramp with a little grain, as a photo's sky has.
+        let ramp: RgbaImage = ImageBuffer::from_fn(200, 120, |x, y| {
+            let g = (60 + x / 2 + (x * 7 + y * 13) % 5) as u8;
+            Rgba([g, g, g, 255])
+        });
+        let out = apply_effect(&ramp, &e);
+        assert!(mean(&out) > mean(&ramp) - 25.0, "{} from {}", mean(&out), mean(&ramp));
+        let light = out.get_pixel(195, 60)[0];
+        assert!(light > 120, "the light end came out {light}");
+    }
+
+    /// What an effect shows does not depend on the colour kept under
+    /// fully transparent pixels. A cut-out whose clear part held green
+    /// or black came out of 45 of the effects (Median, Emboss, Find
+    /// Edges, Halftone, Crystallize, Mosaic and others) with that colour
+    /// drawn into its edge as a fringe. Every effect gives the same
+    /// picture whatever the clear pixels hold.
+    #[test]
+    fn the_colour_under_clear_pixels_does_not_show_in_any_effect() {
+        let cut_out = |hidden: [u8; 3]| -> RgbaImage {
+            ImageBuffer::from_fn(64, 48, |x, y| {
+                let hole = (20..44).contains(&x) && (14..34).contains(&y);
+                if hole || x >= 56 {
+                    Rgba([hidden[0], hidden[1], hidden[2], 0])
+                } else {
+                    Rgba([(40 + x * 3) as u8, (60 + y * 4) as u8, (200 - x * 2) as u8, 255])
+                }
+            })
+        };
+        let (a, b) = (cut_out([0, 255, 0]), cut_out([255, 0, 255]));
+        for s in catalog() {
+            let e = new_effect(s.id);
+            let (oa, ob) = (apply_effect(&a, &e), apply_effect(&b, &e));
+            for (x, y, p) in oa.enumerate_pixels() {
+                let q = ob.get_pixel(x, y);
+                assert_eq!(p[3], q[3], "{}: alpha at {x},{y}", s.id);
+                if p[3] > 0 {
+                    assert_eq!(p, q, "{}: colour at {x},{y}", s.id);
+                }
+            }
+        }
+        // Nothing clear, or nothing showing: the picture goes as it is.
+        assert!(util::shown_colour_under_clear(&img()).is_none());
+        let clear: RgbaImage = ImageBuffer::from_pixel(8, 8, Rgba([9, 9, 9, 0]));
+        assert!(util::shown_colour_under_clear(&clear).is_none());
+        // The nearest colour that shows goes under each clear pixel.
+        let two: RgbaImage = ImageBuffer::from_fn(9, 1, |x, _| match x {
+            0 => Rgba([200, 0, 0, 255]),
+            8 => Rgba([0, 0, 200, 255]),
+            _ => Rgba([7, 7, 7, 0]),
+        });
+        let f = util::shown_colour_under_clear(&two).expect("filled");
+        assert_eq!(*f.get_pixel(2, 0), Rgba([200, 0, 0, 0]));
+        assert_eq!(*f.get_pixel(6, 0), Rgba([0, 0, 200, 0]));
     }
 
     #[test]
@@ -956,6 +1120,56 @@ mod tests {
         apply_effect(src, &e)
     }
 
+    /// #4666: the photo settings of Image Adjustments each do what their
+    /// name says, and left at 0 change nothing.
+    #[test]
+    fn photo_adjustments_do_what_they_say() {
+        // A soft, hazy scene: a grey-lifted gradient with a little detail.
+        let src: RgbaImage = ImageBuffer::from_fn(120, 80, |x, y| {
+            let base = 90.0 + x as f32 * 0.6 + if (x / 3 + y / 3) % 2 == 0 { 6.0 } else { 0.0 };
+            let v = |k: f32| util::clamp8(base * k + 40.0);
+            Rgba([v(1.0), v(0.9), v(0.7), 255])
+        });
+        let at = |i: &RgbaImage, x: u32, y: u32| util::luma(i.get_pixel(x, y));
+        let zero = run(&src, "image_adjustments", &[("exposure", 0.0), ("clarity", 0.0)]);
+        assert_eq!(diff(&zero, &src), 0);
+        // Exposure: a stop more light brightens every pixel.
+        let ex = run(&src, "image_adjustments", &[("exposure", 50.0)]);
+        assert!(ex.pixels().zip(src.pixels()).all(|(a, b)| util::luma(a) + 0.5 >= util::luma(b)));
+        assert!(at(&ex, 60, 40) > at(&src, 60, 40) + 20.0);
+        // Vibrance lifts the weak colours more than saturation would
+        // lift them less: the pixel's spread of channels grows.
+        let spread = |p: &Rgba<u8>| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+        let vib = run(&src, "image_adjustments", &[("vibrance", 80.0)]);
+        assert!(spread(vib.get_pixel(60, 40)) > spread(src.get_pixel(60, 40)));
+        // Texture and clarity raise the local contrast of the detail.
+        let local = |i: &RgbaImage| (at(i, 60, 40) - at(i, 63, 40)).abs();
+        for k in ["texture", "clarity"] {
+            let more = run(&src, "image_adjustments", &[(k, 100.0)]);
+            assert!(local(&more) > local(&src) + 1.0, "{k}");
+            let less = run(&src, "image_adjustments", &[(k, -100.0)]);
+            assert!(local(&less) < local(&src), "{k}");
+        }
+        // Dehaze deepens the lifted darks and widens the range.
+        let range = |i: &RgbaImage| {
+            let l: Vec<f32> = i.pixels().map(util::luma).collect();
+            l.iter().cloned().fold(0.0, f32::max) - l.iter().cloned().fold(255.0, f32::min)
+        };
+        let clear = run(&src, "image_adjustments", &[("dehaze", 80.0)]);
+        assert!(range(&clear) > range(&src) + 10.0);
+        assert!(at(&clear, 0, 40) < at(&src, 0, 40));
+        let hazier = run(&src, "image_adjustments", &[("dehaze", -80.0)]);
+        assert!(range(&hazier) < range(&src));
+        // A dark vignette darkens the corners, not the middle.
+        let vig = run(&src, "image_adjustments", &[("vignette", -80.0)]);
+        assert!(at(&vig, 1, 1) < at(&src, 1, 1) - 20.0);
+        assert!((at(&vig, 60, 40) - at(&src, 60, 40)).abs() < 1.0);
+        // Grain adds fine noise to a flat area.
+        let flat: RgbaImage = ImageBuffer::from_pixel(40, 40, Rgba([128, 128, 128, 255]));
+        let g = run(&flat, "image_adjustments", &[("grain", 60.0)]);
+        assert!(variance(&g) > 4.0);
+    }
+
     #[test]
     fn neutral_settings_leave_the_image_alone() {
         let src = img();
@@ -973,6 +1187,45 @@ mod tests {
             let out = run(&src, id, &[]);
             assert!(diff(&src, &out) <= 1, "{id}: {}", diff(&src, &out));
         }
+    }
+
+    /// D#4341: Plastic and Etching visibly change a soft photo-like
+    /// picture at their first settings, and more depth shows more relief.
+    #[test]
+    fn plastic_and_etching_show_on_a_soft_picture() {
+        // A soft round shape over a gentle shading, as photos have.
+        let soft: RgbaImage = ImageBuffer::from_fn(64, 64, |x, y| {
+            let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+            let blob = (1.0 - (d / 20.0).min(1.0)).powf(0.7) * 90.0;
+            let v = (80.0 + x as f32 * 0.6 + blob) as u8;
+            Rgba([v, v.saturating_sub(10), v.saturating_sub(25), 255])
+        });
+        // Pixels changed by more than a few shades.
+        let changed = |a: &RgbaImage| {
+            a.pixels()
+                .zip(soft.pixels())
+                .filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > 12))
+                .count()
+        };
+        let plastic = run(&soft, "plastic", &[]);
+        assert!(changed(&plastic) > 64 * 64 / 10, "{}", changed(&plastic));
+        let flat = run(&soft, "plastic", &[("depth", 1.0), ("highlight", 1.0)]);
+        let deep = run(&soft, "plastic", &[("depth", 100.0)]);
+        assert!(changed(&deep) > changed(&flat));
+        // Etching: lit and shadowed sides of the shape differ clearly.
+        let etched = run(&soft, "etching", &[]);
+        let (l, r) = (etched.get_pixel(16, 32), etched.get_pixel(48, 32));
+        assert!((util::luma(l) - util::luma(r)).abs() > 5.0);
+        let spread = |i: &RgbaImage| {
+            let v: Vec<f32> = i.pixels().map(util::luma).collect();
+            v.iter().cloned().fold(0.0f32, f32::max) - v.iter().cloned().fold(255.0f32, f32::min)
+        };
+        assert!(spread(&etched) > 40.0, "{}", spread(&etched));
+        // A flat picture stays even (no relief to show), with no stray
+        // marks.
+        let even: RgbaImage = ImageBuffer::from_pixel(16, 16, Rgba([120, 120, 120, 255]));
+        let p = run(&even, "plastic", &[]);
+        assert!(p.pixels().all(|q| q == p.get_pixel(0, 0)));
     }
 
     #[test]
@@ -1141,6 +1394,64 @@ mod tests {
         );
     }
 
+    /// Found by running every effect with every setting changed: with
+    /// the samples left at black and white, the low and high targets of
+    /// Target Balance did nothing (the ends of the line won over them),
+    /// and the flips of Frame changed no frame.
+    #[test]
+    fn end_targets_and_frame_flips_do_something() {
+        let ramp: RgbaImage = ImageBuffer::from_fn(256, 1, |x, _| {
+            let v = x as u8;
+            Rgba([v, v, v, 255])
+        });
+        let out = run(
+            &ramp,
+            "target_balance",
+            &[
+                ("high_target", 0xC0C0C0 as f64),
+                ("low_target", 0x202020 as f64),
+            ],
+        );
+        assert_eq!(out.get_pixel(255, 0).0, [192, 192, 192, 255]);
+        assert_eq!(out.get_pixel(0, 0).0, [32, 32, 32, 255]);
+        // Samples away from the ends leave black and white where they are.
+        let out = run(
+            &ramp,
+            "target_balance",
+            &[
+                ("low_sample", 0x404040 as f64),
+                ("low_target", 0x202020 as f64),
+            ],
+        );
+        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(out.get_pixel(64, 0).0, [32, 32, 32, 255]);
+        assert_eq!(out.get_pixel(255, 0).0, [255, 255, 255, 255]);
+
+        let flat: RgbaImage = ImageBuffer::from_pixel(60, 40, Rgba([10, 20, 30, 255]));
+        let (w, h) = flat.dimensions();
+        for style in [2.0, 4.0] {
+            let plain = run(&flat, "frame", &[("frame_style", style)]);
+            let across = run(
+                &flat,
+                "frame",
+                &[("frame_style", style), ("flip_horizontal", 1.0)],
+            );
+            let down = run(
+                &flat,
+                "frame",
+                &[("frame_style", style), ("flip_vertical", 1.0)],
+            );
+            assert!(plain != across && plain != down, "style {style}");
+            // The same frame, mirrored about the picture's middle.
+            for y in 1..h {
+                for x in 1..w {
+                    assert_eq!(across.get_pixel(x, y), plain.get_pixel(w - x, y));
+                    assert_eq!(down.get_pixel(x, y), plain.get_pixel(x, h - y));
+                }
+            }
+        }
+    }
+
     #[test]
     fn previews_scale_pixel_sizes_only() {
         let mut e = new_effect("unsharp_mask");
@@ -1247,6 +1558,56 @@ mod tests {
         app.sync_raster_fx();
         let s = app.doc().find_shape(sq).expect("square");
         assert_eq!(s.raster_fx.as_ref().unwrap().source, s.raster_source());
+    }
+
+    /// The bitmap effects check runs once per drawing state, not on
+    /// every frame, and still follows an edit and its undo (#5910).
+    #[test]
+    fn the_bitmap_effects_check_runs_once_per_drawing_state() {
+        use tracedraw_core::document::ShapeKind;
+        use tracedraw_core::Rect;
+        let mut app = crate::app::App::headless();
+        let sq = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(40.0, 40.0, 60.0, 60.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("square");
+        let cmd = app
+            .bitmap_fx_command(sq, |v| {
+                let mut blur = new_effect("gaussian_blur");
+                blur.params.insert("radius".into(), 10.0);
+                v.push(blur);
+            })
+            .expect("blur");
+        app.run(cmd);
+        app.sync_raster_fx();
+        let state = (app.engine.instance(), app.engine.revision());
+        assert!(app.raster_fx_checked.is_some_and(|check| {
+            (check.document, check.revision) == state
+        }));
+        // An unchanged frame leaves the drawing alone.
+        let scans = RASTER_FX_SCANS.with(std::cell::Cell::get);
+        app.sync_raster_fx();
+        assert_eq!(RASTER_FX_SCANS.with(std::cell::Cell::get), scans);
+        assert_eq!(app.engine.revision(), state.1);
+        let fresh = |app: &crate::app::App| {
+            let s = app.doc().find_shape(sq).expect("square");
+            s.raster_fx.as_ref().unwrap().source == s.raster_source()
+        };
+        assert!(fresh(&app));
+        let mut moved = app.doc().find_shape(sq).expect("square").clone();
+        moved.transform = tracedraw_core::geometry::Affine::scale(0.5);
+        app.run(tracedraw_core::Command::ReplaceShapes {
+            replacements: vec![(sq, moved)],
+        });
+        assert!(!fresh(&app));
+        app.sync_raster_fx();
+        assert!(fresh(&app));
+        app.undo();
+        app.sync_raster_fx();
+        assert!(fresh(&app));
     }
 
     /// A Gaussian blur on a vector object spreads past the object's box
@@ -1414,6 +1775,61 @@ mod tests {
         [px.red(), px.green(), px.blue(), px.alpha()]
     }
 
+    /// #6144: an object with a bitmap Gaussian blur and a uniform
+    /// transparency in a merge mode mixes with what lies beneath it in
+    /// that mode: each mode its own colour, the blur kept. The picture
+    /// was made with the merge mode on nothing, so every mode looked like
+    /// Normal.
+    #[test]
+    fn a_blurred_pictures_merge_mode_mixes_with_the_backdrop() {
+        use tracedraw_core::geometry::Rect;
+        use tracedraw_core::live::MergeMode;
+        use tracedraw_core::{Color, Fill, ShapeKind};
+        let mut app = crate::app::App::headless();
+        let rect = |app: &mut crate::app::App, r: Rect, c: Color| {
+            let id = app
+                .new_shape(ShapeKind::Rect {
+                    rect: r,
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.select(vec![id]);
+            app.apply_fill(Fill::Solid(c));
+            app.apply_outline_color(None);
+            id
+        };
+        rect(&mut app, Rect::new(10.0, 10.0, 90.0, 90.0), Color::rgb8(120, 40, 30));
+        let top = rect(&mut app, Rect::new(30.0, 30.0, 70.0, 70.0), Color::rgb8(200, 120, 100));
+        let mut blur = super::new_effect("gaussian_blur");
+        blur.params.insert("radius".into(), 6.0);
+        app.add_bitmap_effect(blur);
+        let mut seen = Vec::new();
+        for merge in [MergeMode::Normal, MergeMode::Multiply, MergeMode::Add, MergeMode::Difference] {
+            app.select(vec![top]);
+            let set = crate::effects_ui::TransparencySettings {
+                kind: 0,
+                amount: 50.0,
+                merge,
+                target: 2,
+                ..Default::default()
+            };
+            use crate::mixed::TransparencyField as F;
+            app.patch_transparency(&set, &[F::Kind, F::Amount, F::Merge, F::Target]);
+            app.sync_raster_fx();
+            assert!(app.doc().find_shape(top).and_then(|s| s.picture()).is_some());
+            seen.push((merge, pixel_at(&app, 50.0, 50.0)));
+        }
+        for (i, (m, p)) in seen.iter().enumerate() {
+            for (n, q) in &seen[i + 1..] {
+                assert_ne!(p[..3], q[..3], "{m:?} and {n:?} look alike: {seen:?}");
+            }
+        }
+        // Multiply darkens the backdrop, Add lightens it.
+        let (normal, multiply, add) = (seen[0].1, seen[1].1, seen[2].1);
+        assert!(multiply[0] < normal[0] && add[0] > normal[0], "{seen:?}");
+    }
+
     #[test]
     fn imported_gaussian_blur_is_listed_editable_and_cached() {
         let (doc, _) = tracedraw_cdr::open_bytes(
@@ -1451,7 +1867,8 @@ mod tests {
     fn bitmap_effects_on_a_vector_object_draw_its_picture() {
         let (mut app, id) = red_rect_app();
         assert_eq!(pixel_at(&app, 40.0, 30.0)[..3], [220, 20, 20]);
-        app.add_bitmap_effect(new_effect("invert_colors"));
+        // Put on as an effect (Invert Colors itself recolours a vector).
+        app.edit_bitmap_effects(id, "Add Effect", |l| l.push(new_effect("invert_colors")));
         let s = app.doc().find_shape(id).expect("shape").clone();
         // Still a rectangle, drawn as its inverted picture.
         assert!(matches!(
@@ -1480,11 +1897,33 @@ mod tests {
         assert_eq!(pixel_at(&app, 40.0, 30.0)[..3], [220, 20, 20]);
     }
 
+    /// Invert Colors on a vector object inverts its colours and keeps it
+    /// sharp, in one step; on a picture it stays an effect (#5041).
+    #[test]
+    fn invert_colors_keeps_a_vector_object_vector() {
+        use tracedraw_core::{Color, Fill};
+        let (mut app, id) = red_rect_app();
+        let steps = app.engine.history_labels().0.len();
+        app.add_bitmap_effect(new_effect("invert_colors"));
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        let s = app.doc().find_shape(id).expect("shape").clone();
+        assert!(s.raster_fx.is_none(), "no picture of it");
+        assert!(matches!(
+            s.kind,
+            tracedraw_core::document::ShapeKind::Rect { .. }
+        ));
+        assert_eq!(s.fill, Fill::Solid(Color::rgb8(35, 235, 235)));
+        assert_eq!(pixel_at(&app, 40.0, 30.0)[..3], [35, 235, 235]);
+        app.undo();
+        assert_eq!(pixel_at(&app, 40.0, 30.0)[..3], [220, 20, 20]);
+    }
+
     #[test]
     fn the_picture_follows_the_object_and_flattens_to_a_bitmap() {
         use tracedraw_core::{geometry::Affine, Color, Command, Fill};
         let (mut app, id) = red_rect_app();
-        app.add_bitmap_effect(new_effect("invert_colors"));
+        // Put on as an effect (Invert Colors itself recolours a vector).
+        app.edit_bitmap_effects(id, "Add Effect", |l| l.push(new_effect("invert_colors")));
         let made = app.doc().find_shape(id).unwrap().raster_fx.clone().unwrap();
         // A move keeps the picture (it lives in the object's own space).
         app.run(Command::TransformShapes {
@@ -1587,6 +2026,27 @@ mod tests {
 
 #[cfg(test)]
 mod resolution_tests {
+    #[test]
+    fn vector_effect_scan_skips_view_only_changes_and_checks_a_new_drawing() {
+        let mut app = crate::app::App::headless();
+        let drawing = app.doc().clone();
+        app.engine = tracedraw_core::Engine::new(drawing.clone());
+        let revision = app.engine.revision();
+        let scans = || super::RASTER_FX_SCANS.with(std::cell::Cell::get);
+        let start = scans();
+        app.sync_raster_fx();
+        assert_eq!(scans(), start + 1);
+        app.view.zoom *= 2.0;
+        app.view.origin += egui::vec2(180.0, -60.0);
+        app.sync_raster_fx();
+        assert_eq!(scans(), start + 1);
+
+        app.engine = tracedraw_core::Engine::new(drawing);
+        assert_eq!(app.engine.revision(), revision);
+        app.sync_raster_fx();
+        assert_eq!(scans(), start + 2);
+    }
+
     /// Effects on vector objects are drawn at the drawing's rendering
     /// resolution, and made again when it changes (#382).
     #[test]
@@ -1618,6 +2078,15 @@ mod resolution_tests {
         let rev = app.engine.revision();
         app.sync_raster_fx();
         assert_eq!(app.engine.revision(), rev);
+        let scans = super::RASTER_FX_SCANS.with(std::cell::Cell::get);
+        app.sync_raster_fx();
+        assert_eq!(super::RASTER_FX_SCANS.with(std::cell::Cell::get), scans);
+        app.engine.undo().expect("undo resolution");
+        app.sync_raster_fx();
+        assert!((dpi_of(&app) - 300.0).abs() < 15.0);
+        app.engine.redo().expect("redo resolution");
+        app.sync_raster_fx();
+        assert!((dpi_of(&app) - 600.0).abs() < 30.0);
         assert!(super::needs_new_resolution(300.0, 600.0, 1e6));
         assert!(!super::needs_new_resolution(300.0, 1200.0, 2e6));
         assert!(!super::needs_new_resolution(590.0, 600.0, 1e6));

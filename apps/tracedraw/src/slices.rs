@@ -7,16 +7,17 @@
 //! - Divide into Triangles (the Polygon and Star bars, #4210): a selected
 //!   polygon or star becomes one triangle per side, each joining the side
 //!   to the centre, as curves with the look of the original.
-//! - Convert to Ellipse (Object menu, #4214): a closed curve that runs
-//!   round an ellipse, such as a circle drawn as many short lines, becomes
-//!   an ellipse object again.
+//! - Convert to Ellipse (Object menu, #4214, #5026): a closed curve that
+//!   runs round an ellipse, such as a circle drawn as many short lines,
+//!   becomes an ellipse object again; any other closed shape becomes the
+//!   ellipse that fills its box, and an open curve an open arc.
 //!
 //! Each command is one undo step; the pieces become the selection, the
 //! first one in the place of the original and the others right above it.
 
 use crate::app::App;
 use tracedraw_core::document::{EllipseArc, Shape, ShapeKind};
-use tracedraw_core::geometry::{BezPath, ParamCurve, PathEl, Point, Rect, Shape as _};
+use tracedraw_core::geometry::{BezPath, ParamCurve, ParamCurveArclen, PathEl, Point, Rect, Shape as _};
 use tracedraw_core::{Command, ShapeId};
 
 /// The most slices or triangles one object is divided into.
@@ -205,12 +206,112 @@ fn polygon_triangles(s: &Shape, _n: u32) -> Vec<ShapeKind> {
 }
 
 fn curve_ellipse(s: &Shape, _n: u32) -> Vec<ShapeKind> {
-    match &s.kind {
-        ShapeKind::Path { path, closed: true } => ellipse_of(path)
-            .map(|rect| vec![ShapeKind::Ellipse { rect, arc: None }])
-            .unwrap_or_default(),
-        _ => Vec::new(),
+    ellipse_for(&s.kind).map(|k| vec![k]).unwrap_or_default()
+}
+
+/// What Convert to Ellipse makes of a shape kind (#4214, #5026): a closed
+/// curve that runs round an ellipse becomes that ellipse; any other
+/// closed shape (a curve, rectangle, polygon or star, an arc or pie)
+/// the ellipse that fills its box; an open curve the open arc through
+/// its two ends and its middle (a straight line the half circle over
+/// it). `None` for a whole ellipse already, and for text, groups,
+/// pictures and the other kinds without an outline of their own.
+pub fn ellipse_for(kind: &ShapeKind) -> Option<ShapeKind> {
+    let whole = |rect: Rect| {
+        (rect.width() > 1e-9 && rect.height() > 1e-9 && rect.is_finite())
+            .then_some(ShapeKind::Ellipse { rect, arc: None })
+    };
+    match kind {
+        ShapeKind::Ellipse { arc: None, .. } => None,
+        ShapeKind::Ellipse { rect, arc: Some(_) } => whole(*rect),
+        ShapeKind::Rect { .. } | ShapeKind::Polygon { .. } => {
+            whole(Shape::new(ShapeId(0), kind.clone()).local_path().bounding_box())
+        }
+        ShapeKind::Path { path, closed } => {
+            if path.elements().iter().all(|e| matches!(e, PathEl::MoveTo(_) | PathEl::ClosePath)) {
+                return None;
+            }
+            let ends_meet = match (path.elements().first(), path.segments().last()) {
+                (Some(PathEl::MoveTo(a)), Some(seg)) => (seg.eval(1.0) - *a).hypot() < 1e-6,
+                _ => false,
+            };
+            if *closed || ends_meet {
+                whole(ellipse_of(path).unwrap_or_else(|| path.bounding_box()))
+            } else {
+                arc_through(path)
+            }
+        }
+        _ => None,
     }
+}
+
+/// The open arc that an open curve becomes: on the circle through its
+/// first point, the point halfway along it and its last point, running
+/// from one end to the other through the middle. A straight curve (the
+/// three points in a line) becomes the half circle that has it as its
+/// diameter, on the left of its direction.
+fn arc_through(path: &BezPath) -> Option<ShapeKind> {
+    let segs: Vec<_> = path.segments().collect();
+    let (first, last) = (segs.first()?.eval(0.0), segs.last()?.eval(1.0));
+    let lens: Vec<f64> = segs.iter().map(|s| s.arclen(1e-3)).collect();
+    let total: f64 = lens.iter().sum();
+    if !(total > 1e-9) || !total.is_finite() || (last - first).hypot() < 1e-9 {
+        return None;
+    }
+    // The point halfway along the curve.
+    let mut left = total / 2.0;
+    let mut mid = last;
+    for (s, l) in segs.iter().zip(&lens) {
+        if left <= *l {
+            let t = if *l > 1e-12 { s.inv_arclen(left, 1e-4) } else { 0.0 };
+            mid = s.eval(t);
+            break;
+        }
+        left -= l;
+    }
+    let (a, b) = (first, last);
+    let d = 2.0 * (a.x * (b.y - mid.y) + b.x * (mid.y - a.y) + mid.x * (a.y - b.y));
+    let chord = (b - a).hypot();
+    if d.abs() < 1e-6 * chord * chord {
+        // In a line: the half circle on the chord, to the left.
+        let c = a.midpoint(b);
+        let r = chord / 2.0;
+        let start = (a.y - c.y).atan2(a.x - c.x).to_degrees();
+        let rect = Rect::new(c.x - r, c.y - r, c.x + r, c.y + r);
+        let arc = EllipseArc {
+            start_deg: start + 180.0,
+            end_deg: start + 360.0,
+            pie: false,
+            inner: 0.0,
+        };
+        return Some(ShapeKind::Ellipse {
+            rect,
+            arc: Some(arc),
+        });
+    }
+    let sq = |p: Point| p.x * p.x + p.y * p.y;
+    let ux = (sq(a) * (b.y - mid.y) + sq(b) * (mid.y - a.y) + sq(mid) * (a.y - b.y)) / d;
+    let uy = (sq(a) * (mid.x - b.x) + sq(b) * (a.x - mid.x) + sq(mid) * (b.x - a.x)) / d;
+    let c = Point::new(ux, uy);
+    let r = (a - c).hypot();
+    if !(r > 1e-9) || !r.is_finite() {
+        return None;
+    }
+    let deg = |p: Point| (p.y - c.y).atan2(p.x - c.x).to_degrees();
+    let (sa, sb, sm) = (deg(a), deg(b), deg(mid));
+    // Counter-clockwise from the first end, the middle comes before the
+    // last end; otherwise the arc runs counter-clockwise from the last.
+    let ccw = (sm - sa).rem_euclid(360.0) < (sb - sa).rem_euclid(360.0);
+    let (start_deg, end_deg) = if ccw { (sa, sb) } else { (sb, sa) };
+    Some(ShapeKind::Ellipse {
+        rect: Rect::new(c.x - r, c.y - r, c.x + r, c.y + r),
+        arc: Some(EllipseArc {
+            start_deg,
+            end_deg,
+            pie: false,
+            inner: 0.0,
+        }),
+    })
 }
 
 impl App {
@@ -479,5 +580,77 @@ mod tests {
             ShapeKind::Ellipse { arc: None, .. }
         ));
         assert_eq!(app.selection, vec![id]);
+    }
+
+    /// #5026: Convert to Ellipse takes any closed shape to the ellipse
+    /// of its box, and an open curve to an open arc from end to end
+    /// through its middle; a straight line to the half circle over it.
+    #[test]
+    fn convert_to_ellipse_works_on_any_shape_and_arcs_open_curves() {
+        let rect = ShapeKind::Rect {
+            rect: Rect::new(0.0, 0.0, 40.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        };
+        match ellipse_for(&rect) {
+            Some(ShapeKind::Ellipse { rect: r, arc: None }) => {
+                assert_eq!(r, Rect::new(0.0, 0.0, 40.0, 20.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        let whole = ShapeKind::Ellipse {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            arc: None,
+        };
+        assert!(ellipse_for(&whole).is_none(), "already an ellipse");
+        let arc_of = |k: Option<ShapeKind>| -> (Rect, EllipseArc) {
+            match k {
+                Some(ShapeKind::Ellipse { rect, arc: Some(a) }) => {
+                    assert!(!a.pie);
+                    (rect, a)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        // A straight line: the half circle on it.
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((20.0, 0.0));
+        let (r, a) = arc_of(ellipse_for(&ShapeKind::Path {
+            path: line,
+            closed: false,
+        }));
+        assert_eq!(r, Rect::new(0.0, -10.0, 20.0, 10.0));
+        let path = tracedraw_core::geometry::ellipse_arc_path(r, a.start_deg, a.end_deg, false);
+        let ends = [
+            path.segments().next().expect("seg").eval(0.0),
+            path.segments().last().expect("seg").eval(1.0),
+        ];
+        for want in [Point::new(0.0, 0.0), Point::new(20.0, 0.0)] {
+            assert!(ends.iter().any(|e| (*e - want).hypot() < 1e-6), "{ends:?}");
+        }
+        // A bent line through (0,0), (10,5), (20,0): the arc through them.
+        let mut bent = BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.line_to((10.0, 5.0));
+        bent.line_to((20.0, 0.0));
+        let (r, a) = arc_of(ellipse_for(&ShapeKind::Path {
+            path: bent,
+            closed: false,
+        }));
+        let path = tracedraw_core::geometry::ellipse_arc_path(r, a.start_deg, a.end_deg, false);
+        let top = path.bounding_box();
+        assert!((top.y1 - 5.0).abs() < 0.05, "through the middle: {top:?}");
+        assert!(top.y0 > -0.05, "the short way round: {top:?}");
+        // From the menu: a rectangle becomes an ellipse in its place.
+        let mut app = App::headless();
+        let id = app.new_shape(rect).expect("rect");
+        app.select(vec![id]);
+        assert!(app.can_convert_to_ellipse());
+        assert_eq!(app.convert_to_ellipse(), 1);
+        assert!(matches!(
+            app.doc().find_shape(id).expect("e").kind,
+            ShapeKind::Ellipse { arc: None, .. }
+        ));
     }
 }

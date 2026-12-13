@@ -24,6 +24,8 @@ mod pointer;
 mod text_input;
 mod touch;
 
+pub(crate) use pointer::pinch::PointerGestures;
+
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
 pub use text_input::{TextInputState, ZwpTextInputV3Ext};
@@ -48,6 +50,9 @@ pub struct WinitSeatState {
 
     /// The relative pointer bound on the seat.
     relative_pointer: Option<ZwpRelativePointerV1>,
+
+    /// The touchpad pinch gesture bound to this seat's pointer.
+    pinch: Option<pointer::pinch::PinchGesture>,
 
     /// The keyboard bound on the seat.
     keyboard_state: Option<KeyboardState>,
@@ -132,6 +137,10 @@ impl SeatHandler for WinitState {
                     )
                 });
 
+                seat_state.pinch = self.pointer_gestures.as_ref().map(|gestures| {
+                    gestures.pinch(themed_pointer.pointer(), queue_handle)
+                });
+
                 let themed_pointer = Arc::new(themed_pointer);
 
                 // Register cursor surface.
@@ -184,6 +193,8 @@ impl SeatHandler for WinitState {
                 if let Some(relative_pointer) = seat_state.relative_pointer.take() {
                     relative_pointer.destroy();
                 }
+
+                seat_state.pinch = None;
 
                 if let Some(pointer) = seat_state.pointer.take() {
                     let pointer_data = pointer.pointer().winit_data();

@@ -230,6 +230,7 @@ pub fn for_key(key: &str) -> Option<Glyph> {
         "menu.object.objects" => ObjectsDocker,
         "menu.object.clip_frame_place_inside" | "menu.object.clip_frame" => ClipInside,
         "menu.object.clip_frame_extract" => ClipExtract,
+        "menu.object.clip_frame_extract_selected" => ClipExtract,
         "menu.object.clip_frame_edit" | "menu.object.symbol_edit" => ClipEdit,
         "menu.object.clip_frame_finish" | "menu.object.symbol_finish" => ClipFinish,
         "menu.object.insert_barcode" | "menu.object.insert" => Barcode,
@@ -701,7 +702,10 @@ pub fn draw(painter: &Painter, r: Rect, g: Glyph, color: Color32) {
             arrow((2.0, 1.5), (14.0, 1.5), thin);
             arrow((14.0, 1.5), (2.0, 1.5), thin);
         }
-        AlignLeft | AlignRight | AlignCenterH => {
+        // Align Centers Vertically lines the centres up on an upright
+        // line, with Left and Right; Horizontally on a level line, with
+        // Top and Bottom, as the Align panel's buttons show (D#4816).
+        AlignLeft | AlignRight | AlignCenterV => {
             let x = match g {
                 AlignLeft => 2.0,
                 AlignRight => 14.0,
@@ -718,7 +722,7 @@ pub fn draw(painter: &Painter, r: Rect, g: Glyph, color: Color32) {
             let (a, b) = place(6.0);
             blk(a, 9.5, b, 13.0, color);
         }
-        AlignTop | AlignBottom | AlignCenterV => {
+        AlignTop | AlignBottom | AlignCenterH => {
             let y = match g {
                 AlignTop => 2.0,
                 AlignBottom => 14.0,
@@ -1201,6 +1205,37 @@ pub fn draw(painter: &Painter, r: Rect, g: Glyph, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two Align Centers commands on a toolbar show the pictures of
+    /// what they do, as the Align panel's buttons: Vertically an upright
+    /// line, Horizontally a level one (D#4816).
+    #[test]
+    fn the_align_centers_pictures_are_not_swapped() {
+        let line_of = |key: &str| {
+            let ctx = crate::theme::ui_context();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let r = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
+                assert!(crate::ui::menus::draw_menu_picture(
+                    ui.painter(),
+                    r,
+                    key,
+                    Color32::GRAY
+                ));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::LineSegment { points, .. } => Some(*points),
+                    _ => None,
+                })
+                .expect("the line the centres meet on")
+        };
+        let v = line_of("menu.object.align_centers_v");
+        assert!((v[0].x - v[1].x).abs() < 0.01, "upright: {v:?}");
+        let h = line_of("menu.object.align_centers_h");
+        assert!((h[0].y - h[1].y).abs() < 0.01, "level: {h:?}");
+    }
 
     #[test]
     fn tracecut_has_its_own_picture() {

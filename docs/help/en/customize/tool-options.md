@@ -41,6 +41,9 @@ property bar of each tool.
   jump; the faster you turn the wheel, the shorter the glide. Off, each notch
   zooms at once.
 - [[options.light_zoom]]: [[options.light_zoom_tip]]
+- [[options.pan_reuse]]: [[options.pan_reuse_tip]]
+- [[options.sharpen_reduced]]: [[options.sharpen_reduced_tip]]
+- [[options.tiny_text_strips]]: [[options.tiny_text_strips_tip]]
 - [[options.wheel_zoom_step]] how much one notch zooms in or out, from 1 to 100
   percent (15 % at first).
 - [[options.pan_right_button]] [[options.zoom_out]] or the [[options.context_menu]] (at first).

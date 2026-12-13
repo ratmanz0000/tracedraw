@@ -1,7 +1,7 @@
 //! Files dropped on the window from the desktop or a file manager (or
 //! from the computer onto the page, in a browser). Let go over the
 //! drawing window of an open drawing, what File > Import reads goes into
-//! it, in the middle of the view; let go over the title, menus, toolbars
+//! it, centred at the pointer. Let go over the title, menus, toolbars
 //! or document tabs, the file opens in a tab of its own like File >
 //! Open (#1142). Without a drawing each file opens like File > Open,
 //! and a picture gets a new drawing. The place is known on every
@@ -12,7 +12,13 @@
 //! about. See `docs/behavior/drop-files.md`.
 
 use crate::app::{App, IMPORT_EXTENSIONS, OPEN_EXTENSIONS};
+use crate::import_place::Placement;
 use std::path::{Path, PathBuf};
+use tracedraw_core::geometry::Point;
+
+/// The room left between files dropped together side by side, mm
+/// (#5261).
+const DROP_ROW_GAP: f64 = 5.0;
 
 /// What a dropped file does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,8 +82,8 @@ impl App {
         if dropped.is_empty() || self.file_drag.late_drop(&dropped, now) {
             return;
         }
-        let on = self.drop_on(drop_pointer(ctx));
-        crate::files::take_dropped(ctx, self, move |app, path| app.drop_file(&path, on));
+        let (on, at) = self.drop_target(drop_pointer(ctx));
+        crate::files::take_dropped(ctx, self, move |app, path| app.drop_file(&path, on, at));
     }
 
     /// Files let go over the window whose drop never reached the program
@@ -87,9 +93,9 @@ impl App {
         let Some(p) = drop_pointer(ctx).filter(|p| ctx.content_rect().contains(*p)) else {
             return;
         };
-        let on = self.drop_on(Some(p));
+        let (on, at) = self.drop_target(Some(p));
         for path in files {
-            self.drop_file(path, on);
+            self.drop_file(path, on, at);
         }
     }
 
@@ -110,6 +116,15 @@ impl App {
             Some(_) => DropOn::Frame,
             None => DropOn::Unknown,
         }
+    }
+
+    /// Keep the point in page space in case the file is read on a later frame.
+    fn drop_target(&self, pointer: Option<egui::Pos2>) -> (DropOn, Option<Point>) {
+        let on = self.drop_on(pointer);
+        let at = pointer
+            .filter(|_| on == DropOn::Drawing)
+            .map(|p| self.view.to_page(p));
+        (on, at)
     }
 
     /// What dropping `path` on `on` does.
@@ -138,18 +153,39 @@ impl App {
     /// Open or import one dropped file. A .zip holding drawings or
     /// pictures (a .cdr a messaging app sent as `name.cdr.zip`) has them
     /// unpacked and each dropped in its turn (#3853).
-    pub fn drop_file(&mut self, path: &Path, on: DropOn) {
+    pub fn drop_file(&mut self, path: &Path, on: DropOn, at: Option<Point>) {
         let inside = unpack_drawings(path);
         if !inside.is_empty() {
             for p in &inside {
-                self.drop_file(p, on);
+                self.drop_file(p, on, at);
             }
             return;
         }
-        match self.dropped_kind(path, on) {
+        let kind = self.dropped_kind(path, on);
+        // A file dropped with one that is still asking how to read it
+        // waits for the answer, in its turn (#5883: two PDFs dropped
+        // together each asked, the second question took the first's
+        // place, and only one came in).
+        if kind == Dropped::Import && (self.import_busy() || !self.drop_queue.is_empty()) {
+            self.drop_queue.push_back((path.to_path_buf(), on, at));
+            return;
+        }
+        match kind {
             Dropped::Import => {
-                let at = self.view_center();
-                self.import_path_placed(path, Some(at));
+                if let Some(at) = at {
+                    let before = self.selection.clone();
+                    self.import_at_placement(path, Placement::Center(at));
+                    if self.settings.formats.drop_files_grouped {
+                        if let Some(w) = self.import_place_waiting.as_mut() {
+                            // Grouped once the question is answered.
+                            w.group_at = Some(at);
+                        } else if self.selection != before && !self.selection.is_empty() {
+                            self.group_and_line_up_drop(at);
+                        }
+                    }
+                } else {
+                    self.import_path_placed(path, Some(self.view_center()));
+                }
             }
             Dropped::Open => self.open_path(PathBuf::from(path)),
             Dropped::NewWithImport => {
@@ -168,6 +204,53 @@ impl App {
         }
     }
 
+    /// An import is asking a question (or waits for its place after one):
+    /// another file dropped now waits its turn.
+    fn import_busy(&self) -> bool {
+        self.import_question_path().is_some() || self.import_place_waiting.is_some()
+    }
+
+    /// Each frame: the next file dropped while an import was asking comes
+    /// in once nothing asks any more (#5883).
+    pub fn advance_drop_queue(&mut self) {
+        while !self.import_busy() && matches!(self.dialog, crate::ui::dialogs::Dialog::None) {
+            let Some((path, on, at)) = self.drop_queue.pop_front() else {
+                return;
+            };
+            self.drop_file(&path, on, at);
+        }
+    }
+
+    /// A file just dropped at `at` and imported, when Options asks
+    /// (#5261): its objects become one group, and a file dropped with
+    /// others goes right of the one before, level with the pointer. Part
+    /// of the import's own undo step.
+    pub(crate) fn group_and_line_up_drop(&mut self, at: Point) {
+        if self.selection.len() > 1 {
+            let shapes = self.selection.clone();
+            if self.engine.amend(&tracedraw_core::Command::Group { shapes: shapes.clone() }).is_ok() {
+                if let Some(g) = self.doc().top_level_of(shapes[0]) {
+                    self.selection = vec![g];
+                }
+            }
+        }
+        let Some(mut b) = self.selection_bounds() else {
+            return;
+        };
+        if let Some((from, next_x)) = self.drop_row.filter(|(p, _)| (*p - at).hypot() < 1e-9) {
+            let _ = from;
+            let d = tracedraw_core::geometry::Vec2::new(next_x - b.x0, at.y - b.center().y);
+            let cmd = tracedraw_core::Command::TransformShapes {
+                shapes: self.selection.clone(),
+                transform: tracedraw_core::geometry::Affine::translate(d),
+            };
+            if self.engine.amend(&cmd).is_ok() {
+                b = b + d;
+            }
+        }
+        self.drop_row = Some((at, b.x1 + DROP_ROW_GAP));
+    }
+
     /// Answer the question about files dropped with no known place:
     /// `Some(true)` imports them into the drawing, `Some(false)` opens
     /// each in a tab of its own, `None` drops them (#1142).
@@ -179,7 +262,7 @@ impl App {
             None => return,
         };
         for path in paths {
-            self.drop_file(&path, on);
+            self.drop_file(&path, on, None);
         }
     }
 
@@ -666,6 +749,106 @@ mod tests {
         (a - b).hypot() < 0.01
     }
 
+    /// #5261: with Options asking, each file dropped on the drawing is
+    /// one group, and files dropped together line up side by side from
+    /// the pointer, level with it; off, each is centred on the pointer.
+    #[test]
+    fn files_dropped_together_come_in_as_groups_side_by_side() {
+        let dir = dir("grouped");
+        let two = |name: &str, w: f64| {
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm" viewBox="0 0 200 200"><rect x="10" y="10" width="{w}" height="10" fill="red"/><rect x="10" y="30" width="10" height="10" fill="blue"/></svg>"#
+                ),
+            )
+            .expect("svg");
+            path
+        };
+        let (a, b) = (two("one.svg", 30.0), two("two.svg", 50.0));
+        let at = tracedraw_core::geometry::Point::new(60.0, 80.0);
+        let mut app = App::headless();
+        assert!(!app.settings.formats.drop_files_grouped);
+        app.drop_file(&a, DropOn::Drawing, Some(at));
+        app.drop_file(&b, DropOn::Drawing, Some(at));
+        // Off, both come in centred on the pointer, over each other.
+        let sel = app.selection_bounds().expect("second file");
+        assert!(close(sel.center(), at), "{sel:?}");
+
+        let mut app = App::headless();
+        app.settings.formats.drop_files_grouped = true;
+        app.drop_file(&a, DropOn::Drawing, Some(at));
+        app.drop_file(&b, DropOn::Drawing, Some(at));
+        let shapes: Vec<tracedraw_core::Shape> =
+            app.doc().all_layers().flat_map(|l| l.shapes.clone()).collect();
+        assert_eq!(shapes.len(), 2, "one group per file");
+        assert!(shapes.iter().all(|s| matches!(s.kind, tracedraw_core::ShapeKind::Group { .. })));
+        let (ba, bb) = (shapes[0].bounds(), shapes[1].bounds());
+        assert!(close(ba.center(), at), "{ba:?}");
+        assert!((bb.x0 - (ba.x1 + DROP_ROW_GAP)).abs() < 0.01, "{ba:?} {bb:?}");
+        assert!((bb.center().y - at.y).abs() < 0.01);
+        // One undo takes the second file away whole.
+        app.undo();
+        assert_eq!(shape_count(&app), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PDFs dropped together each ask how to read their text: the second
+    /// waits for the first answer and asks in its turn, and with Options
+    /// grouping dropped files both come in as groups side by side (#5883:
+    /// the second question took the first's place, only one file came in,
+    /// and it was not grouped).
+    #[test]
+    fn pdfs_dropped_together_each_ask_in_turn_and_come_in_grouped() {
+        use crate::ui::dialogs::Dialog;
+        let dir = dir("grouped-pdf");
+        let pdf = |name: &str, w: f64| {
+            let svg = dir.join(format!("{name}.svg"));
+            std::fs::write(
+                &svg,
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm" viewBox="0 0 200 200"><rect x="10" y="10" width="{w}" height="10" fill="red"/><rect x="10" y="30" width="10" height="10" fill="blue"/></svg>"#
+                ),
+            )
+            .expect("svg");
+            let mut source = App::headless();
+            source.import_path(&svg);
+            let path = dir.join(format!("{name}.pdf"));
+            std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(source.doc())).expect("pdf");
+            path
+        };
+        let (a, b) = (pdf("one", 30.0), pdf("two", 50.0));
+        let at = tracedraw_core::geometry::Point::new(60.0, 80.0);
+        let mut app = App::headless();
+        app.settings.formats.drop_files_grouped = true;
+        app.settings.formats.pdf_ask_text = true;
+        app.drop_file(&a, DropOn::Drawing, Some(at));
+        app.drop_file(&b, DropOn::Drawing, Some(at));
+        let answer = |app: &mut App, path: &Path| {
+            let Dialog::PdfText(st) = &app.dialog else {
+                panic!("asks: {:?}", app.dialog);
+            };
+            assert_eq!(st.path, path);
+            app.pdf_text_chosen = true;
+            app.dialog = Dialog::None;
+            app.import_pdf(path);
+            app.finish_waiting_import_placement();
+            app.advance_drop_queue();
+        };
+        answer(&mut app, &a);
+        answer(&mut app, &b);
+        assert!(app.drop_queue.is_empty());
+        let shapes: Vec<tracedraw_core::Shape> =
+            app.doc().all_layers().flat_map(|l| l.shapes.clone()).collect();
+        assert_eq!(shapes.len(), 2, "one group per file");
+        assert!(shapes.iter().all(|s| matches!(s.kind, tracedraw_core::ShapeKind::Group { .. })));
+        let (ba, bb) = (shapes[0].bounds(), shapes[1].bounds());
+        assert!(close(ba.center(), at), "{ba:?}");
+        assert!((bb.x0 - (ba.x1 + DROP_ROW_GAP)).abs() < 0.01, "{ba:?} {bb:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn what_a_drop_does_by_kind_and_place() {
         use DropOn::*;
@@ -746,6 +929,8 @@ mod tests {
         frame(&ctx, &mut app, vec![png(&dir)], false);
         assert_eq!(app.docs.len(), docs, "imported, no new tab");
         assert_eq!(shape_count(&app), 1);
+        let bounds = app.selection_bounds().expect("picture bounds");
+        assert!(close(bounds.center(), app.view_center()), "{bounds:?}");
         frame(&ctx, &mut app, vec![svg(&dir)], false);
         assert_eq!(app.docs.len(), docs, "asked first");
         assert_eq!(app.drop_question.len(), 1);
@@ -772,13 +957,22 @@ mod tests {
         let (ctx, mut app) = setup();
         let dir = dir("drag-place");
         let docs = app.docs.len();
-        let inside = app.canvas_rect.center();
-        // Dragged over the drawing, then let go there.
-        frame_at(&ctx, &mut app, Vec::new(), true, Some(inside));
+        let center = app.canvas_rect.center();
+        app.view.zoom_at(center, 2.0);
+        app.view.pan(egui::vec2(40.0, -30.0));
+        // Dragged over the drawing, then let go at a different point.
+        frame_at(&ctx, &mut app, Vec::new(), true, Some(center));
         assert_eq!(app.drop_on(drop_pointer(&ctx)), DropOn::Drawing);
+        let inside = center + egui::vec2(130.0, -75.0);
         frame_at(&ctx, &mut app, vec![svg(&dir)], false, Some(inside));
         assert_eq!(app.docs.len(), docs, "imported");
         assert_eq!(shape_count(&app), 1);
+        let bounds = app.selection_bounds().expect("import bounds");
+        assert!(app.view.to_screen(bounds.center()).distance(inside) < 0.1);
+        assert!((bounds.width() - 20.0).abs() < 0.01, "{bounds:?}");
+        assert!((bounds.height() - 20.0).abs() < 0.01, "{bounds:?}");
+        app.undo();
+        assert_eq!(shape_count(&app), 0, "one undo step");
         // Dragged over the menus, then let go there.
         frame_at(&ctx, &mut app, Vec::new(), true, Some(egui::pos2(5.0, 5.0)));
         assert_eq!(app.drop_on(drop_pointer(&ctx)), DropOn::Frame);
@@ -826,6 +1020,35 @@ mod tests {
         // One undo step takes it all back.
         app.undo();
         assert_eq!(shape_count(&app), 0);
+    }
+
+    #[test]
+    fn a_dropped_pdf_keeps_its_drop_point_while_asking_how_to_read_it() {
+        use crate::ui::dialogs::Dialog;
+
+        let (ctx, mut app) = setup();
+        let dir = dir("pdf");
+        let mut source = App::headless();
+        source.import_path(&svg(&dir));
+        let path = dir.join("square.pdf");
+        std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(source.doc())).expect("pdf");
+        app.settings.formats.pdf_ask_text = true;
+        let inside = app.canvas_rect.center() + egui::vec2(110.0, -70.0);
+        let at = app.view.to_page(inside);
+        frame_at(&ctx, &mut app, vec![path.clone()], false, Some(inside));
+        assert!(matches!(app.dialog, Dialog::PdfText(_)), "{:?}", app.dialog);
+        assert_eq!(shape_count(&app), 0, "waiting for the answer");
+
+        app.view.pan(egui::vec2(35.0, 25.0));
+        app.pdf_text_chosen = true;
+        app.dialog = Dialog::None;
+        app.import_pdf(&path);
+        frame(&ctx, &mut app, Vec::new(), false);
+        assert_eq!(shape_count(&app), 1, "{}", app.status);
+        let bounds = app.selection_bounds().expect("import bounds");
+        assert!(close(bounds.center(), at), "{bounds:?}");
+        app.undo();
+        assert_eq!(shape_count(&app), 0, "one undo step");
     }
 
     /// A `.tdraw` let go over the drawing window is imported into it like
@@ -1092,11 +1315,13 @@ mod tests {
         let (ctx, mut app) = setup();
         let dir = dir("lost");
         let file = svg(&dir);
-        let inside = app.canvas_rect.center();
+        let inside = app.canvas_rect.center() + egui::vec2(93.0, -54.0);
         frame_at(&ctx, &mut app, Vec::new(), false, Some(inside));
         let before = shape_count(&app);
         app.drop_lost(&ctx, std::slice::from_ref(&file));
         assert_eq!(shape_count(&app), before + 1, "imported into the drawing");
+        let bounds = app.selection_bounds().expect("import bounds");
+        assert!(app.view.to_screen(bounds.center()).distance(inside) < 0.1);
         frame_at(
             &ctx,
             &mut app,

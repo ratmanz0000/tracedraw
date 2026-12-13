@@ -42,6 +42,9 @@ pub enum ToolCursor {
     },
     Pipette,
     Bucket,
+    /// The paint bucket with a hollow square: the Color Eyedropper's
+    /// click would colour the outline (#5464).
+    BucketOutline,
     /// Turning the selection (rotate mode, corner handles).
     Rotate,
     /// Slanting the selection (rotate mode, side handles): sideways for
@@ -98,6 +101,10 @@ pub enum ToolCursor {
     /// small frame of text lines and the tab's down arrow beside it; a
     /// press starts flowing the text into another frame (#1986).
     FlowText,
+    /// The Shape Builder's cross hair with a minus in place of the plus
+    /// on its sign: a drag takes the parts away (Alt, or the Delete
+    /// mode), with the Options > Display choice on (#4934).
+    BuilderMinus,
 }
 
 /// What a curve tool's press would do besides drawing.
@@ -141,6 +148,34 @@ pub fn resize_icon(h: Handle) -> egui::CursorIcon {
     }
 }
 
+/// The system resize arrows for handle `which` of the Crop tool's area
+/// (0 to 7: corners and side middles, counterclockwise from the bottom
+/// left, the page's y up).
+pub fn crop_handle_icon(which: usize) -> egui::CursorIcon {
+    use egui::CursorIcon as C;
+    match which % 8 {
+        0 | 4 => C::ResizeNeSw,
+        2 | 6 => C::ResizeNwSe,
+        1 | 5 => C::ResizeVertical,
+        _ => C::ResizeHorizontal,
+    }
+}
+
+/// The Shape Builder's pointer `cursor` with the minus when a drag would
+/// take the parts away: Alt held (`alt`) against the Delete mode, with
+/// Options > Display > the minus choice on (#4934). Other pointers stay.
+pub fn with_builder_minus(app: &App, cursor: ToolCursor, alt: bool) -> ToolCursor {
+    let removes = alt != app.builder.delete_mode;
+    if app.settings.builder_minus_cursor
+        && removes
+        && cursor == ToolCursor::Badge(Tool::ShapeBuilder)
+    {
+        ToolCursor::BuilderMinus
+    } else {
+        cursor
+    }
+}
+
 /// The Pick tools' pointer for what is being dragged or what is under
 /// `pos` (screen); `None` for the tool's plain pointer.
 fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
@@ -174,10 +209,7 @@ fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
     let pos = pos?;
     // Node tracking: over a node of a selected curve, the Shape tool's
     // arrow with the node mark.
-    if app.settings.node_tracking
-        && !app.rotate_mode
-        && app.node_at(app.view.to_page(pos)).is_some()
-    {
+    if !app.rotate_mode && app.tracks_node_at(app.view.to_page(pos)) {
         return Some(ToolCursor::ShapeArrow(ShapeMark::Node));
     }
     if app.pivot_at(pos) || app.center_mark_at(pos) {
@@ -372,6 +404,16 @@ pub fn for_tool_with_ctrl(
     {
         return ToolCursor::TargetArrow;
     }
+    // Picking the object to copy from, when Options > Edit asks for the
+    // target arrow there too (#5174).
+    if app.settings.copy_target_pointer
+        && (app.pending_copy_properties
+            || app.pending_copy_effect.is_some()
+            || app.pending_copy_fill
+            || app.pending_copy_clip)
+    {
+        return ToolCursor::TargetArrow;
+    }
     // A frame's flow tab takes a press with any tool (#1986); the Pick
     // tool's handles come first, as they do for the press.
     if let Some(at) = pos.filter(|_| !primary_down && matches!(app.drag, Drag::None)) {
@@ -399,6 +441,19 @@ pub fn for_tool_with_ctrl(
             return ToolCursor::System(resize_icon(h));
         }
     }
+    // The Crop tool over a handle of its area (or dragging one): the
+    // resize arrows of the way it goes (#4918, #5833), unless Options >
+    // Display keeps the crosshair.
+    if app.tool == Tool::Crop && !app.settings.crop_handle_crosshair {
+        let which = match app.crop_drag {
+            Some(crate::crop_tool::CropDrag::Handle { which, .. }) => Some(which),
+            Some(_) => None,
+            None => pos.and_then(|s| app.crop_handle_at(app.view.to_page(s))),
+        };
+        if let Some(w) = which {
+            return ToolCursor::System(crop_handle_icon(w));
+        }
+    }
     match app.tool {
         Tool::Zoom if shift => ToolCursor::ZoomOut,
         Tool::Zoom => ToolCursor::ZoomIn,
@@ -406,11 +461,17 @@ pub fn for_tool_with_ctrl(
             closed: primary_down,
         },
         // Apply mode paints what was sampled: the bucket (Ctrl, and Shift
-        // with the attributes eyedropper, samples again: the pipette).
+        // with the attributes eyedropper, samples again: the pipette),
+        // marked where the colour goes to the outline (#5464).
         Tool::ColorEyedropper
             if app.eyedropper_apply && app.eyedropper_color.is_some() && !ctrl =>
         {
-            ToolCursor::Bucket
+            let page = pos.map(|s| app.view.to_page(s));
+            if app.applies_to_outline(page, shift) {
+                ToolCursor::BucketOutline
+            } else {
+                ToolCursor::Bucket
+            }
         }
         Tool::AttributesEyedropper
             if app.eyedropper_apply && app.eyedropper_attrs.is_some() && !shift && !ctrl =>
@@ -631,6 +692,20 @@ pub fn show(ctx: &egui::Context, cursor: ToolCursor, pos: Option<Pos2>) {
             return;
         }
     }
+    if let Some(p) = pos {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("tool_cursor"),
+        ));
+        paint(&painter, cursor, p);
+    }
+}
+
+/// Show `cursor` painted in the window at `pos`, never as a system
+/// pointer bitmap: it then moves with what else the frame paints (the
+/// lines to the window edges, #2996), a frame behind the mouse.
+pub fn show_painted(ctx: &egui::Context, cursor: ToolCursor, pos: Option<Pos2>) {
+    ctx.set_cursor_icon(egui::CursorIcon::None);
     if let Some(p) = pos {
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
@@ -918,7 +993,9 @@ pub fn system_icon(cursor: ToolCursor) -> egui::CursorIcon {
         ToolCursor::FlowText => C::Alias,
         ToolCursor::Pipette
         | ToolCursor::Bucket
+        | ToolCursor::BucketOutline
         | ToolCursor::Badge(_)
+        | ToolCursor::BuilderMinus
         | ToolCursor::CurveBadge(..)
         | ToolCursor::Cross
         | ToolCursor::PenNib(_)
@@ -940,6 +1017,10 @@ pub fn paint(painter: &Painter, cursor: ToolCursor, p: Pos2) {
         ToolCursor::Hand { closed } => hand(painter, p, closed),
         ToolCursor::Pipette => pipette(painter, p),
         ToolCursor::Bucket => bucket(painter, p),
+        ToolCursor::BucketOutline => {
+            bucket(painter, p);
+            outline_mark(painter, p);
+        }
         ToolCursor::Rotate => rotate_arrows(painter, p),
         ToolCursor::Skew { horizontal } => skew_arrows(painter, p, horizontal),
         ToolCursor::ShapeArrow(mark) => shape_arrow(painter, p, mark),
@@ -947,6 +1028,11 @@ pub fn paint(painter: &Painter, cursor: ToolCursor, p: Pos2) {
         ToolCursor::Badge(tool) => {
             cross_hair(painter, p);
             badge(painter, p, tool);
+        }
+        ToolCursor::BuilderMinus => {
+            cross_hair(painter, p);
+            badge(painter, p, Tool::ShapeBuilder);
+            builder_minus(painter, p);
         }
         ToolCursor::CurveBadge(tool, mark) => {
             cross_hair(painter, p);
@@ -1075,6 +1161,7 @@ pub fn has_cross_hair(cursor: ToolCursor) -> bool {
         cursor,
         ToolCursor::Cross
             | ToolCursor::Badge(_)
+            | ToolCursor::BuilderMinus
             | ToolCursor::CurveBadge(..)
             | ToolCursor::Nib { .. }
     )
@@ -1209,6 +1296,16 @@ fn badge(painter: &Painter, p: Pos2, tool: Tool) {
         Color32::from_white_alpha(200),
     );
     crate::ui::icons::draw_on(painter, r, tool, badge_ink(), Color32::WHITE);
+}
+
+/// The Shape Builder's sign with its plus (the top right of the icon,
+/// 16.5 to 21.5 of 24 across, 2 to 7 down) covered and a minus there.
+fn builder_minus(painter: &Painter, p: Pos2) {
+    let r = badge_rect(p);
+    let at = |x: f32, y: f32| r.min + Vec2::new(x, y) * (r.width() / 24.0);
+    let patch = Rect::from_min_max(at(15.0, 0.5), at(23.0, 8.5));
+    painter.rect_filled(patch, CornerRadius::same(1), HALO);
+    painter.line_segment([at(16.0, 4.5), at(22.0, 4.5)], Stroke::new(1.6, INK));
 }
 
 /// The outline of the arrow that picks a command's target object, its
@@ -1705,6 +1802,23 @@ fn pipette(painter: &Painter, tip: Pos2) {
     painter.circle_filled(tip, 1.4, INK);
 }
 
+/// A hollow square below and to the right of the hot spot `spot`: the
+/// outline is what gets painted.
+fn outline_mark(painter: &Painter, spot: Pos2) {
+    let o = spot + Vec2::new(5.0, 4.0);
+    let corners = [
+        o,
+        o + Vec2::new(9.0, 0.0),
+        o + Vec2::new(9.0, 9.0),
+        o + Vec2::new(0.0, 9.0),
+    ];
+    for (width, color) in [(4.0, HALO), (1.8, INK)] {
+        for (from, to) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            painter.line_segment([*from, *to], Stroke::new(width, color));
+        }
+    }
+}
+
 /// A tipped paint bucket pouring onto the hot spot.
 fn bucket(painter: &Painter, spot: Pos2) {
     // The bucket body, a slanted box above and to the right of the spot.
@@ -1810,6 +1924,7 @@ mod tests {
         for c in [
             ToolCursor::Pipette,
             ToolCursor::Bucket,
+            ToolCursor::BucketOutline,
             ToolCursor::Rotate,
             ToolCursor::Skew { horizontal: false },
             ToolCursor::TargetArrow,
@@ -2086,6 +2201,7 @@ mod tests {
             ToolCursor::Hand { closed: true },
             ToolCursor::Pipette,
             ToolCursor::Bucket,
+            ToolCursor::BucketOutline,
             ToolCursor::Rotate,
             ToolCursor::Skew { horizontal: true },
             ToolCursor::Skew { horizontal: false },
@@ -2331,6 +2447,53 @@ mod tests {
     }
 
     #[test]
+    fn crop_handles_show_resize_arrows_unless_the_crosshair_is_kept() {
+        use tracedraw_core::geometry::Rect as R;
+        let mut app = App::headless();
+        app.tool = Tool::Crop;
+        app.crop_area = Some(R::new(0.0, 0.0, 100.0, 50.0));
+        // The top right corner (page y up) and the right side's middle.
+        let corner = app.view.to_screen(tracedraw_core::geometry::Point::new(100.0, 50.0));
+        let side = app.view.to_screen(tracedraw_core::geometry::Point::new(100.0, 25.0));
+        app.settings.crop_handle_crosshair = true;
+        let off = for_tool(&app, false, false, false, Some(corner));
+        assert!(!matches!(off, ToolCursor::System(egui::CursorIcon::ResizeNeSw)));
+        app.settings.crop_handle_crosshair = false;
+        assert_eq!(
+            for_tool(&app, false, false, false, Some(corner)),
+            ToolCursor::System(egui::CursorIcon::ResizeNeSw)
+        );
+        assert_eq!(
+            for_tool(&app, false, false, false, Some(side)),
+            ToolCursor::System(egui::CursorIcon::ResizeHorizontal)
+        );
+        // Away from the handles: the tool's own pointer.
+        let inside = app.view.to_screen(tracedraw_core::geometry::Point::new(50.0, 25.0));
+        assert_eq!(for_tool(&app, false, false, false, Some(inside)), off);
+        assert_eq!(crop_handle_icon(2), egui::CursorIcon::ResizeNwSe);
+        assert_eq!(crop_handle_icon(5), egui::CursorIcon::ResizeVertical);
+    }
+
+    #[test]
+    fn the_shape_builder_shows_a_minus_only_with_the_option() {
+        let mut app = App::headless();
+        app.tool = Tool::ShapeBuilder;
+        let plain = for_tool(&app, false, false, false, None);
+        assert_eq!(plain, ToolCursor::Badge(Tool::ShapeBuilder));
+        // Off by default: Alt keeps the plus.
+        assert_eq!(with_builder_minus(&app, plain, true), plain);
+        app.settings.builder_minus_cursor = true;
+        assert_eq!(with_builder_minus(&app, plain, true), ToolCursor::BuilderMinus);
+        assert_eq!(with_builder_minus(&app, plain, false), plain);
+        // The Delete mode takes parts away without Alt; Alt merges them.
+        app.builder.delete_mode = true;
+        assert_eq!(with_builder_minus(&app, plain, false), ToolCursor::BuilderMinus);
+        assert_eq!(with_builder_minus(&app, plain, true), plain);
+        assert!(has_cross_hair(ToolCursor::BuilderMinus));
+        assert_eq!(system_icon(ToolCursor::BuilderMinus), egui::CursorIcon::Crosshair);
+    }
+
+    #[test]
     fn tools_get_their_cursors() {
         let mut app = App::headless();
         app.tool = Tool::Zoom;
@@ -2362,6 +2525,11 @@ mod tests {
         assert_eq!(
             for_tool(&app, false, false, false, None),
             ToolCursor::Bucket
+        );
+        // Shift colours the outline: the marked bucket (#5464).
+        assert_eq!(
+            for_tool(&app, true, false, false, None),
+            ToolCursor::BucketOutline
         );
         // Ctrl samples again in Apply mode: the pipette (#1302).
         assert_eq!(
@@ -2501,6 +2669,26 @@ mod tests {
             ToolCursor::TargetArrow
         );
         app.pending_clip_frame = false;
+        // Picking the object to copy properties from: the usual pointer,
+        // or the target arrow when Options > Edit asks for it (#5174).
+        app.pending_copy_properties = true;
+        assert_ne!(
+            for_tool(&app, false, false, false, Some(away)),
+            ToolCursor::TargetArrow
+        );
+        app.settings.copy_target_pointer = true;
+        assert_eq!(
+            for_tool(&app, false, false, false, Some(away)),
+            ToolCursor::TargetArrow
+        );
+        app.pending_copy_properties = false;
+        app.pending_copy_fill = true;
+        assert_eq!(
+            for_tool(&app, false, false, false, Some(away)),
+            ToolCursor::TargetArrow
+        );
+        app.pending_copy_fill = false;
+        app.settings.copy_target_pointer = false;
         let o = target_arrow_outline(tip);
         assert_eq!(o[0], tip);
         assert!(o.iter().all(|q| q.x <= tip.x));

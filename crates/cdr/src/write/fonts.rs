@@ -202,6 +202,44 @@ pub(crate) fn drawn_style(face: &FontFace) -> Option<(u16, bool)> {
     (written != asked || italic != face.italic).then_some((written, italic))
 }
 
+/// The text of `face` is bold and its font file holds a regular face of
+/// the family the text names (name ID 1 or typographic family, ID 16),
+/// lighter than 600, which TraceDraw thickens itself. Saved with Embed
+/// fonts, such text is written as the face embedded, regular: written
+/// bold beside the embedded regular face, the program that reads the
+/// files asked for a bold face neither the file nor the system has and
+/// reported it missing (#5830, "Daylove_DEMO" with only its regular
+/// face; saved without embedding it opened without asking). Not for
+/// variable fonts, nor for stand-ins of other families.
+pub(crate) fn thickened_regular(face: &FontFace) -> bool {
+    if !face.bold {
+        return false;
+    }
+    let Some(f) = face
+        .data
+        .as_deref()
+        .and_then(|d| ttf_parser::Face::parse(d, 0).ok())
+    else {
+        return false;
+    };
+    if !matches!(file_face(&f), Some((w, _)) if w < 600) {
+        return false;
+    }
+    let is = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    is(&english_name(&f, 1), &face.family) || is(&typographic_family(&f), &face.family)
+}
+
+/// The weight and slant text of `face` is written with, `None` when it
+/// keeps its own: [`drawn_style`], and with Embed fonts (`embed`) the
+/// regular face for bold TraceDraw thickens ([`thickened_regular`]).
+pub(crate) fn written_style(face: &FontFace, embed: bool) -> Option<(u16, bool)> {
+    if embed && thickened_regular(face) {
+        let italic = drawn_style(face).map_or(face.italic, |(_, it)| it);
+        return Some((400, italic));
+    }
+    drawn_style(face)
+}
+
 /// The text of `face` is italic and its font file holds an upright face
 /// of the family the text names (its family, name ID 1, or typographic
 /// family, ID 16, is the text's family or, for a family named with its
@@ -271,7 +309,7 @@ pub(crate) type FaceTech = std::collections::HashMap<(String, bool, bool), (u32,
 
 /// [`FaceTech`] of `faces`, each under its family and, when it is written
 /// as the family without its weight ([`split_family`]), under that too.
-pub(crate) fn face_tech(faces: &[FontFace]) -> FaceTech {
+pub(crate) fn face_tech(faces: &[FontFace], embed: bool) -> FaceTech {
     let mut out = FaceTech::new();
     for face in faces {
         let Some(f) = face
@@ -285,8 +323,8 @@ pub(crate) fn face_tech(faces: &[FontFace]) -> FaceTech {
         if let Some((head, _)) = split_family(&face.family, face.bold, faces) {
             out.entry((head, face.bold, written_italic(face)))
                 .or_insert_with(|| tech.clone());
-        } else if let Some((weight, italic)) = drawn_style(face) {
-            // Under the style the text is written with (#1733).
+        } else if let Some((weight, italic)) = written_style(face, embed) {
+            // Under the style the text is written with (#1733, #5830).
             out.entry((face.family.clone(), weight == 700, italic))
                 .or_insert_with(|| tech.clone());
         }
@@ -587,8 +625,9 @@ fn plan(
             if !inf.own {
                 inf.flags = inf.requested;
             }
-        } else if let Some((w, italic)) = drawn_style(face) {
-            // The text is written as the face its file holds (#1733).
+        } else if let Some((w, italic)) = written_style(face, embed) {
+            // The text is written as the face its file holds (#1733,
+            // #5830).
             inf.requested = weight_flags(w, italic);
         }
         if let Some(p) = out.iter_mut().find(|p| {

@@ -10,7 +10,7 @@ use tracedraw_core::{
     document::{Shape, ShapeKind},
     geometry::{Affine, BezPath, Point, Rect, Vec2},
     live::Effect,
-    Command, Fill, ShapeId, Stroke,
+    Command, Fill, LayerId, ShapeId, Stroke,
 };
 
 impl App {
@@ -190,6 +190,8 @@ impl App {
                 if response.drag_started_by(PointerButton::Primary) {
                     // Freehand from the bar, or the other way round with
                     // Alt held at the press (#1150).
+                    // Shift at the press: the box joins end nodes (#5029).
+                    self.segment_join_box = mods.shift && !mods.alt && !self.segment_freehand;
                     self.drag = if self.segment_freehand != mods.alt {
                         Drag::Freehand { points: vec![p] }
                     } else {
@@ -288,10 +290,13 @@ impl App {
             Tool::Extrude => self.extrude_input(response, p),
             Tool::Distort => self.distort_input(response, p),
             Tool::AreaFill => {
-                if response.clicked_by(PointerButton::Primary)
-                    && !(self.area_fill_live && self.live_paint_at(p))
-                {
-                    self.area_fill_at(p);
+                if response.clicked_by(PointerButton::Primary) {
+                    if self.area_fill_live && self.settings.live_fills_as_objects {
+                        // A live fill as an object of its own (#5064).
+                        self.live_area_at(p);
+                    } else if !(self.area_fill_live && self.live_paint_at(p)) {
+                        self.area_fill_at(p);
+                    }
                 }
             }
             Tool::MeshFill => self.mesh_tool_input(response, p),
@@ -535,6 +540,16 @@ impl App {
     /// selected) close off becomes a filled object, on a new layer of
     /// their own over the others, in one undo step. The number made.
     pub fn area_fill_all(&mut self) -> usize {
+        // With Live on, the areas become live fills of the lines' group,
+        // as a click makes them (#5068).
+        // With live fills as objects, each area is an object of its own
+        // that follows its lines (#5064).
+        let live_objects = self.area_fill_live && self.settings.live_fills_as_objects;
+        if self.area_fill_live && !live_objects {
+            if let Some(n) = self.live_paint_all() {
+                return n;
+            }
+        }
         let shapes: Vec<Shape> = if self.selection.is_empty() {
             self.doc()
                 .layers_for_page(self.page)
@@ -552,6 +567,13 @@ impl App {
         let edges = self.area_fill_outline_edges;
         let (mut parts, mut bands) = (Vec::new(), Vec::new());
         for s in &shapes {
+            // Live area objects are fills, not walls (#5064).
+            let kept = if live_objects { without_live_areas(s) } else { Some(s.clone()) };
+            let Some(s) = kept else { continue };
+            // A symbol instance's objects are walls as the symbol draws
+            // them; the bare instance knows only a placeholder box (#5162).
+            let drawn = self.with_symbols_drawn(&s);
+            let s = drawn.as_ref().unwrap_or(&s);
             area_fill_collect(s, Affine::IDENTITY, edges, &mut parts, &mut bands);
         }
         use tracedraw_core::shaping::{self, FillRule, Op};
@@ -596,6 +618,12 @@ impl App {
                 );
                 self.area_fill_style(&mut s);
                 s.name = Some("Area Fill".into());
+                if live_objects {
+                    if let Some(seed) = tracedraw_core::live_paint::point_inside(path) {
+                        s.name = Some("Live Fill".into());
+                        s.live_area = Some(tracedraw_core::LiveArea { seed, edges });
+                    }
+                }
                 cmds.push(Command::AddShape { layer, shape: s });
                 ids.push(id);
             }
@@ -633,6 +661,10 @@ impl App {
         let edges = self.area_fill_outline_edges;
         let (mut parts, mut bands) = (Vec::new(), Vec::new());
         for s in &shapes {
+            // A symbol instance's objects are walls as the symbol draws
+            // them; the bare instance knows only a placeholder box (#5162).
+            let drawn = self.with_symbols_drawn(s);
+            let s = drawn.as_ref().unwrap_or(s);
             area_fill_collect(s, Affine::IDENTITY, edges, &mut parts, &mut bands);
         }
         // A click on a drawn outline fills nothing, as on a thin one.
@@ -702,6 +734,203 @@ impl App {
         }
     }
 
+    /// Area Fill with Live on and Options > Edit > "Live fills as objects"
+    /// (#5064): the area the outlines close off around `p` becomes an
+    /// object of its own, listed in the Objects panel, the lines left as
+    /// they are (not grouped). It keeps the point clicked, and when the
+    /// outlines around it change it takes the new shape of their area
+    /// ([`App::refit_live_areas`]).
+    pub fn live_area_at(&mut self, p: Point) {
+        let edges = self.area_fill_outline_edges;
+        let (parts, bands) = self.live_area_walls(edges);
+        if edges && bands.iter().any(|b| kurbo::Shape::winding(b, p) != 0) {
+            return;
+        }
+        let path = match tracedraw_core::shaping::enclosed_visible_area(&parts, p) {
+            tracedraw_core::shaping::Enclosed::Area(path) => path,
+            tracedraw_core::shaping::Enclosed::Open => {
+                self.status = tr("status.area_fill_open");
+                return;
+            }
+            tracedraw_core::shaping::Enclosed::OnOutline => return,
+        };
+        if path.elements().is_empty() {
+            return;
+        }
+        let Some(layer) = self.active_layer() else {
+            return;
+        };
+        let id = self.engine.new_shape_id();
+        let mut s = Shape::new(id, ShapeKind::Path { path, closed: true });
+        self.area_fill_style(&mut s);
+        s.name = Some("Live Fill".into());
+        s.live_area = Some(tracedraw_core::LiveArea { seed: p, edges });
+        self.run(Command::AddShape { layer, shape: s });
+        self.select(vec![id]);
+    }
+
+    /// The walls of the live area objects (#5064): the outlines of what
+    /// shows on the page, the live area objects themselves left out, and
+    /// with `edges` the bands the outlines draw.
+    pub(crate) fn live_area_walls(&self, edges: bool) -> (Vec<(BezPath, bool)>, Vec<BezPath>) {
+        let shapes: Vec<Shape> = self
+            .doc()
+            .layers_for_page(self.page)
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| l.visible)
+            .flat_map(|l| l.shapes.iter().filter_map(without_live_areas))
+            .collect();
+        let (mut parts, mut bands) = (Vec::new(), Vec::new());
+        for s in &shapes {
+            let drawn = self.with_symbols_drawn(s);
+            let s = drawn.as_ref().unwrap_or(s);
+            area_fill_collect(s, Affine::IDENTITY, edges, &mut parts, &mut bands);
+        }
+        (parts, bands)
+    }
+
+    /// Live area objects follow their outlines whatever changed them:
+    /// once per change of the drawing, the new shapes joining the step
+    /// that made it. Changes made outside [`App::run`] (the property
+    /// bar's outline width, the Shape tool's nodes) left them as they
+    /// were until the lines were moved (#5435).
+    pub fn refresh_live_areas(&mut self) {
+        let revision = self.engine.revision();
+        if revision == self.live_areas_checked {
+            return;
+        }
+        if let Some(k) = self.refit_live_areas() {
+            if let Err(e) = self.engine.amend(&k) {
+                self.status = e.to_string();
+            }
+        }
+        self.live_areas_checked = self.engine.revision();
+    }
+
+    /// After a change, each live area object on the page whose outlines
+    /// moved takes the shape of the area they now close (#5064): the area
+    /// around its point, or, where a line crossed the point, the area
+    /// that covers most of what it filled. An area that opened leaves
+    /// the object as it was. The command to amend the step with.
+    pub(crate) fn refit_live_areas(&mut self) -> Option<Command> {
+        use std::hash::{Hash, Hasher};
+        use tracedraw_core::shaping::{self, Enclosed, FillRule, Op};
+        // The live area objects that show, each with its parent's
+        // transform.
+        fn walk(s: &Shape, parent: Affine, out: &mut Vec<(Shape, Affine)>) {
+            if !s.visible {
+                return;
+            }
+            if s.live_area.is_some() {
+                out.push((s.clone(), parent));
+            } else if let ShapeKind::Group { children } = &s.kind {
+                let t = parent * s.transform;
+                children.iter().for_each(|c| walk(c, t, out));
+            }
+        }
+        let mut lives = Vec::new();
+        for l in self.doc().layers_for_page(self.page).unwrap_or_default() {
+            if l.visible {
+                l.shapes.iter().for_each(|s| walk(s, Affine::IDENTITY, &mut lives));
+            }
+        }
+        if lives.is_empty() {
+            self.live_area_sig = None;
+            return None;
+        }
+        let with_edges = [false, true].map(|e| {
+            lives
+                .iter()
+                .any(|(s, _)| s.live_area.is_some_and(|a| a.edges == e))
+                .then(|| self.live_area_walls(e))
+        });
+        // Nothing an area depends on changed: the objects stay.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.page.hash(&mut h);
+        for (parts, bands) in with_edges.iter().flatten() {
+            for (path, covers) in parts {
+                covers.hash(&mut h);
+                hash_path(path, &mut h);
+            }
+            bands.iter().for_each(|b| hash_path(b, &mut h));
+        }
+        for (s, parent) in &lives {
+            s.id.hash(&mut h);
+            for c in (*parent * s.transform).as_coeffs() {
+                c.to_bits().hash(&mut h);
+            }
+        }
+        let sig = h.finish();
+        if self.live_area_sig == Some(sig) {
+            return None;
+        }
+        self.live_area_sig = Some(sig);
+        let area_around = |parts: &[(BezPath, bool)], bands: &[BezPath], q: Point| {
+            if bands.iter().any(|b| kurbo::Shape::winding(b, q) != 0) {
+                return None;
+            }
+            match shaping::enclosed_visible_area(parts, q) {
+                Enclosed::Area(a) if !a.elements().is_empty() => Some(a),
+                _ => None,
+            }
+        };
+        let mut out = Vec::new();
+        for (s, parent) in lives {
+            let Some(live) = s.live_area else { continue };
+            let Some((parts, bands)) = &with_edges[live.edges as usize] else {
+                continue;
+            };
+            let t = parent * s.transform;
+            let old = t * s.local_path();
+            let here = area_around(parts, bands, t * live.seed);
+            if here.as_ref().is_some_and(|a| same_path(a, &old)) {
+                continue;
+            }
+            // Of the areas over what it filled, the one covering most.
+            let shared = |a: &BezPath| {
+                shaping::filled_area(&shaping::overlay(a, &old, Op::Intersect), FillRule::NonZero)
+            };
+            let mut best = here.map(|a| (shared(&a), a));
+            let mut seen: Vec<BezPath> = best.iter().map(|(_, a)| a.clone()).collect();
+            for q in tracedraw_core::live_paint::uncovered_points(&old, bands)
+                .into_iter()
+                .take(80)
+            {
+                if seen.len() >= 8 {
+                    break;
+                }
+                if seen.iter().any(|a| kurbo::Shape::winding(a, q) != 0) {
+                    continue;
+                }
+                let Some(a) = area_around(parts, bands, q) else {
+                    continue;
+                };
+                let sh = shared(&a);
+                if best.as_ref().is_none_or(|(b, _)| sh > *b * 1.000_001) {
+                    best = Some((sh, a.clone()));
+                }
+                seen.push(a);
+            }
+            let Some((sh, area)) = best else { continue };
+            if sh <= 0.0 || same_path(&area, &old) {
+                continue;
+            }
+            let back = t.inverse();
+            let mut now = s.clone();
+            now.kind = ShapeKind::Path {
+                path: back * area.clone(),
+                closed: true,
+            };
+            let seed = tracedraw_core::live_paint::point_inside(&area)
+                .map(|q| back * q)
+                .unwrap_or(live.seed);
+            now.live_area = Some(tracedraw_core::LiveArea { seed, ..live });
+            out.push((s.id, now));
+        }
+        (!out.is_empty()).then_some(Command::ReplaceShapes { replacements: out })
+    }
+
     /// Smart Fill with Live on: paint the area the lines of a group close
     /// off around `p` as a live fill of the group (the selected group, or
     /// else the topmost one whose bounds hold `p`), in the bar's fill
@@ -726,20 +955,18 @@ impl App {
                 .cloned()
         });
         let (group, grouped) = match group {
-            Some(g) => (g, None),
+            // Lines beside the group that close the area with it join
+            // it, so the fill stops at them as without Live (#5067).
+            Some(g) => match self.live_group_widen(&g, p) {
+                Some((g, mark)) => (g, Some(mark)),
+                None => (g, None),
+            },
             None => match self.live_group_around(p) {
                 Some((g, mark)) => (g, Some(mark)),
                 None => return false,
             },
         };
-        let color = match self.area_fill_mode {
-            1 => Some(self.area_fill_color),
-            2 => None,
-            _ => match self.default_fill() {
-                Fill::Solid(c) => Some(c),
-                _ => Some(self.area_fill_color),
-            },
-        };
+        let color = self.live_fill_color();
         let mut effects = group.effects.clone();
         let mut fills = effects
             .iter()
@@ -757,13 +984,14 @@ impl App {
             .parent_transform(group.id)
             .unwrap_or(Affine::IDENTITY);
         let local = (parent * group.transform).inverse() * p;
-        if !tracedraw_core::live_paint::paint_at_with(&group, &mut fills, local, color, edges) {
+        let walls = self.symbols_drawn(&group);
+        if !tracedraw_core::live_paint::paint_at_with(&walls, &mut fills, local, color, edges) {
             if let Some(mark) = grouped {
                 // Nothing painted: the objects are not left grouped.
                 self.engine.end_group(mark, "Area Fill");
                 self.undo();
             }
-            return tracedraw_core::live_paint::region_at_with(&group, local, edges).is_some();
+            return tracedraw_core::live_paint::region_at_with(&walls, local, edges).is_some();
         }
         let live = Effect::LivePaint {
             fills,
@@ -789,32 +1017,252 @@ impl App {
         true
     }
 
+    /// Live Area Fill in a group whose lines close the area at `p` only
+    /// with lines beside it on its layer (#5067: after the first fill,
+    /// the next area out was made as a plain object and lost the line
+    /// widths' edges): those lines are put in the group, in an undo step
+    /// `live_paint_at` ends. None when no line needs to join.
+    fn live_group_widen(&mut self, group: &Shape, p: Point) -> Option<(Shape, Option<u64>)> {
+        let layer = self
+            .doc()
+            .layers_for_page(self.page)
+            .unwrap_or_default()
+            .iter()
+            .find(|l| l.shapes.iter().any(|s| s.id == group.id))
+            .filter(|l| l.visible && !l.locked)
+            .map(|l| (*l).clone())?;
+        let loose: Vec<Shape> = layer
+            .shapes
+            .iter()
+            .filter(|s| {
+                s.visible
+                    && !s.locked
+                    && !matches!(s.kind, ShapeKind::Group { .. })
+                    && s.effects.is_empty()
+            })
+            .cloned()
+            .collect();
+        if loose.is_empty() {
+            return None;
+        }
+        let mut kids = vec![group.clone()];
+        kids.extend(loose.iter().cloned());
+        let all = Shape::new(ShapeId(u64::MAX), ShapeKind::Group { children: kids });
+        let all = self.symbols_drawn(&all);
+        let edges = self.area_fill_outline_edges;
+        let area = tracedraw_core::live_paint::region_at_with(&all, p, edges)?;
+        let around = kurbo::Shape::bounding_box(&area).inflate(0.5, 0.5);
+        let mut walls = loose.clone();
+        walls.push(group.clone());
+        let walls: Vec<Shape> = walls.iter().map(|s| self.symbols_drawn(s)).collect();
+        let around = around.inflate(half_widths(&walls, edges), half_widths(&walls, edges));
+        let touches = |b: Rect| b.x0 <= around.x1 && b.x1 >= around.x0 && b.y0 <= around.y1 && b.y1 >= around.y0;
+        if !touches(self.drawn_box(group)) {
+            return None;
+        }
+        let members: Vec<ShapeId> = loose
+            .iter()
+            .filter(|s| touches(self.drawn_box(s)))
+            .map(|s| s.id)
+            .collect();
+        if members.is_empty() {
+            return None;
+        }
+        let mark = self.engine.begin_group();
+        self.run(Command::PlaceInGroup {
+            shapes: members,
+            group: group.id,
+        });
+        match self.doc().find_shape(group.id).cloned() {
+            Some(g) => Some((g, mark)),
+            None => {
+                self.engine.end_group(mark, "Area Fill");
+                self.undo();
+                None
+            }
+        }
+    }
+
+    /// `s` with its symbol instances drawn as their symbols' objects:
+    /// the walls a live fill stops at (#5162).
+    pub(crate) fn symbols_drawn(&self, s: &Shape) -> Shape {
+        self.with_symbols_drawn(s).unwrap_or_else(|| s.clone())
+    }
+
+    /// The box of what `s` draws on the page, symbol instances as their
+    /// symbols' objects (#5162).
+    fn drawn_box(&self, s: &Shape) -> Rect {
+        kurbo::Shape::bounding_box(&self.symbols_drawn(s).page_path())
+    }
+
+    /// The colour a live fill takes from the Area Fill bar; none with
+    /// the fill set to none.
+    fn live_fill_color(&self) -> Option<tracedraw_core::Color> {
+        match self.area_fill_mode {
+            1 => Some(self.area_fill_color),
+            2 => None,
+            _ => match self.default_fill() {
+                Fill::Solid(c) => Some(c),
+                _ => Some(self.area_fill_color),
+            },
+        }
+    }
+
+    /// Fill All Areas with Live on (#5068): every area the lines close
+    /// off becomes a live fill of their group: the selected group, or the
+    /// selected objects grouped, or with nothing selected the objects of
+    /// the active layer (else of the topmost layer that has lines). One
+    /// undo step. None when there is nothing to fill live (the bar's
+    /// fill set to none, or no lines), for the areas to be made as
+    /// objects instead.
+    fn live_paint_all(&mut self) -> Option<usize> {
+        let color = self.live_fill_color()?;
+        let is_group = |s: &Shape| matches!(s.kind, ShapeKind::Group { .. });
+        let mark = self.engine.begin_group();
+        let mut grouped = false;
+        let group = (|| {
+            if let [id] = self.selection[..] {
+                return self.doc().find_shape(id).filter(|s| is_group(s)).cloned();
+            }
+            if self.selection.is_empty() {
+                let active = self.active_layer();
+                let mut layers: Vec<(LayerId, Vec<ShapeId>, Option<ShapeId>)> = self
+                    .doc()
+                    .layers_for_page(self.page)
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .filter(|l| l.visible && !l.locked)
+                    .map(|l| {
+                        let usable = |s: &&Shape| s.visible && !s.locked;
+                        let plain = l
+                            .shapes
+                            .iter()
+                            .filter(usable)
+                            .filter(|s| !is_group(s) && s.effects.is_empty())
+                            .map(|s| s.id)
+                            .collect();
+                        let top = l.shapes.iter().rev().filter(usable).find(|s| is_group(s)).map(|s| s.id);
+                        (l.id, plain, top)
+                    })
+                    .collect();
+                layers.sort_by_key(|(id, _, _)| Some(*id) != active);
+                let (_, plain, top) = layers
+                    .into_iter()
+                    .find(|(_, plain, top)| plain.len() >= 2 || top.is_some())?;
+                if plain.len() < 2 {
+                    return self.doc().find_shape(top?).cloned();
+                }
+                self.select(plain);
+            }
+            let before = self.selection.clone();
+            self.group_selection();
+            grouped = self.selection.len() == 1 && self.selection != before;
+            match self.selection[..] {
+                [id] => self.doc().find_shape(id).filter(|s| is_group(s)).cloned(),
+                _ => None,
+            }
+        })();
+        let Some(group) = group else {
+            self.engine.end_group(mark, "Fill All Areas");
+            if grouped {
+                self.undo();
+            }
+            return None;
+        };
+        let mut effects = group.effects.clone();
+        let mut fills = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::LivePaint { fills, .. } => Some(fills.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let edges = self.area_fill_outline_edges;
+        let walls = self.symbols_drawn(&group);
+        let n = tracedraw_core::live_paint::paint_all(&walls, &mut fills, color, edges);
+        if n > 0 {
+            let live = Effect::LivePaint {
+                fills,
+                outline: self.area_fill_outline(),
+                edges,
+            };
+            match effects
+                .iter_mut()
+                .find(|e| matches!(e, Effect::LivePaint { .. }))
+            {
+                Some(e) => *e = live,
+                None => effects.insert(0, live),
+            }
+            self.run(Command::SetEffects {
+                shape: group.id,
+                effects,
+            });
+        }
+        self.engine.end_group(mark, "Fill All Areas");
+        if n == 0 {
+            // Nothing closed off: the objects are not left grouped.
+            if grouped {
+                self.undo();
+            }
+            self.status = tr("status.area_fill_none");
+            return Some(0);
+        }
+        self.select(vec![group.id]);
+        Some(n)
+    }
+
     /// Live Area Fill on lines not grouped (#4199): the objects of the
     /// active layer whose lines close round `p` are grouped, so the live
     /// fill follows them as they are edited. One Undo takes back the
     /// grouping with the fill. None when no area closes round `p`.
     fn live_group_around(&mut self, p: Point) -> Option<(Shape, Option<u64>)> {
-        let layer = self.active_layer()?;
-        let shapes: Vec<Shape> = self
+        // The active layer first, then the others from the top: lines on
+        // another layer than the active one take the live fill too, and
+        // it stays with them (#5070).
+        let active = self.active_layer();
+        let mut layers: Vec<(LayerId, Vec<Shape>)> = self
             .doc()
             .layers_for_page(self.page)
             .unwrap_or_default()
             .iter()
-            .filter(|l| l.id == layer && l.visible && !l.locked)
-            .flat_map(|l| l.shapes.iter())
-            .filter(|s| !matches!(s.kind, ShapeKind::Group { .. }) && s.effects.is_empty())
-            .cloned()
+            .rev()
+            .filter(|l| l.visible && !l.locked)
+            .map(|l| {
+                let shapes = l
+                    .shapes
+                    .iter()
+                    .filter(|s| {
+                        s.visible
+                            && !s.locked
+                            && !matches!(s.kind, ShapeKind::Group { .. })
+                            && s.effects.is_empty()
+                    })
+                    .cloned()
+                    .collect();
+                (l.id, shapes)
+            })
             .collect();
-        if shapes.len() < 2 {
-            return None;
-        }
-        let all = Shape::new(ShapeId(u64::MAX), ShapeKind::Group { children: shapes.clone() });
-        let area = tracedraw_core::live_paint::region_at(&all, p)?;
+        layers.sort_by_key(|(id, _)| Some(*id) != active);
+        let edges = self.area_fill_outline_edges;
+        let (shapes, area) = layers.into_iter().find_map(|(_, shapes)| {
+            if shapes.len() < 2 {
+                return None;
+            }
+            let all = Shape::new(ShapeId(u64::MAX), ShapeKind::Group { children: shapes.clone() });
+            let all = self.symbols_drawn(&all);
+            let area = tracedraw_core::live_paint::region_at_with(&all, p, edges)?;
+            Some((shapes, area))
+        })?;
         let around = kurbo::Shape::bounding_box(&area).inflate(0.5, 0.5);
+        // With the lines as wide as drawn, the area stops at their inner
+        // edges, half a width from their middles (#5067).
+        let drawn: Vec<Shape> = shapes.iter().map(|s| self.symbols_drawn(s)).collect();
+        let around = around.inflate(half_widths(&drawn, edges), half_widths(&drawn, edges));
         let members: Vec<ShapeId> = shapes
             .iter()
             .filter(|s| {
-                let b = kurbo::Shape::bounding_box(&s.page_path());
+                let b = self.drawn_box(s);
                 b.x0 <= around.x1 && b.x1 >= around.x0 && b.y0 <= around.y1 && b.y1 >= around.y0
             })
             .map(|s| s.id)
@@ -1377,6 +1825,28 @@ fn move_effect_node(effects: &mut [Effect], fill: &mut Fill, index: usize, d: Ve
 
 pub fn _unused(_: Rect) {}
 
+/// Half the widest outline among `shapes` (inside groups too) when the
+/// lines count as wide as drawn, else nothing.
+fn half_widths(shapes: &[Shape], edges: bool) -> f64 {
+    fn widest(shapes: &[Shape]) -> f64 {
+        shapes
+            .iter()
+            .map(|s| {
+                let own = s.stroke.as_ref().map_or(0.0, |st| st.width);
+                match &s.kind {
+                    ShapeKind::Group { children } => own.max(widest(children)),
+                    _ => own,
+                }
+            })
+            .fold(0.0, f64::max)
+    }
+    if edges {
+        widest(shapes) / 2.0
+    } else {
+        0.0
+    }
+}
+
 /// One drag step of the Free Transform tool: the affine that takes the
 /// selection from the pointer at `last` to the pointer at `p`, about the
 /// press point `center`. `first` is true for the first step of a drag.
@@ -1430,6 +1900,47 @@ pub fn free_transform_step(
             Affine::rotate_about(a1 - a0, center)
         }
     }
+}
+
+/// `s` without the live area objects in it (#5064): none when it is
+/// one, a group without those among its members.
+fn without_live_areas(s: &Shape) -> Option<Shape> {
+    if s.live_area.is_some() {
+        return None;
+    }
+    let mut s = s.clone();
+    if let ShapeKind::Group { children } = &mut s.kind {
+        *children = children.iter().filter_map(without_live_areas).collect();
+    }
+    Some(s)
+}
+
+/// Feeds the points of `path` into `h`.
+fn hash_path(path: &BezPath, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for el in path.elements() {
+        let pts: &[Point] = match el {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => std::slice::from_ref(p),
+            kurbo::PathEl::QuadTo(a, b) => &[*a, *b][..],
+            kurbo::PathEl::CurveTo(a, b, c) => &[*a, *b, *c][..],
+            kurbo::PathEl::ClosePath => &[],
+        };
+        std::mem::discriminant(el).hash(h);
+        for p in pts {
+            p.x.to_bits().hash(h);
+            p.y.to_bits().hash(h);
+        }
+    }
+}
+
+/// Two outlines alike to within a hair.
+fn same_path(a: &BezPath, b: &BezPath) -> bool {
+    let (a, b) = (a.elements(), b.elements());
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            std::mem::discriminant(x) == std::mem::discriminant(y)
+                && x.end_point().zip(y.end_point()).is_none_or(|(p, q)| p.distance(q) < 1e-6)
+        })
 }
 
 /// Area Fill's walls, bottom to top: each outline of `s` (under

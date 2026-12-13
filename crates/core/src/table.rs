@@ -5,7 +5,7 @@
 //! command, so all of it undoes as one step.
 
 use crate::document::{Table, TableCell, TextAlign, VerticalAlign};
-use crate::geometry::{BezPath, Point, Rect};
+use crate::geometry::{Affine, BezPath, Point, Rect};
 use crate::style::Stroke;
 use serde::{Deserialize, Serialize};
 
@@ -312,6 +312,71 @@ pub fn blank_cell(row: u32, col: u32) -> TableCell {
         align: TextAlign::Left,
         borders: CellBorders::default(),
         valign: VerticalAlign::Top,
+        graphic: None,
+    }
+}
+
+/// How a cell's graphic takes the room inside the cell's margins (#4919).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum CellFit {
+    /// As large as it fits, its proportions kept.
+    #[default]
+    Fit,
+    /// Stretched to fill the room.
+    Stretch,
+    /// At its own size (cut by nothing: it may stand out of the cell).
+    Original,
+}
+
+/// A picture or drawing that belongs to a table cell (#4919): it moves,
+/// scales and turns with the table and follows its cell when rows and
+/// columns change.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CellGraphic {
+    /// The object as it was put in, in its own place; only its box
+    /// matters, the cell decides where it is drawn.
+    pub shape: crate::Shape,
+    #[serde(default)]
+    pub fit: CellFit,
+}
+
+impl CellGraphic {
+    /// The object placed in `room` (the cell inside its margins, table
+    /// space) as `fit` and the alignments say. `None` when it has no size.
+    pub fn placed(&self, room: Rect, align: TextAlign, valign: VerticalAlign) -> Option<crate::Shape> {
+        let b = self.shape.bounds();
+        let (w, h) = (b.width(), b.height());
+        if !(w.is_finite() && h.is_finite() && w > 1e-9 && h > 1e-9) {
+            return None;
+        }
+        let (rw, rh) = (room.width().max(0.0), room.height().max(0.0));
+        let (sx, sy) = match self.fit {
+            CellFit::Fit => {
+                let k = (rw / w).min(rh / h);
+                (k, k)
+            }
+            CellFit::Stretch => (rw / w, rh / h),
+            CellFit::Original => (1.0, 1.0),
+        };
+        if !(sx > 1e-9 && sy > 1e-9) {
+            return None;
+        }
+        let (nw, nh) = (w * sx, h * sy);
+        let x = match align {
+            TextAlign::Center => room.x0 + (rw - nw) / 2.0,
+            TextAlign::Right => room.x1 - nw,
+            _ => room.x0,
+        };
+        // Table space has y up: the top is y1.
+        let y = match valign {
+            VerticalAlign::Center => room.y0 + (rh - nh) / 2.0,
+            VerticalAlign::Bottom => room.y0,
+            _ => room.y1 - nh,
+        };
+        let t = Affine::translate((x, y)) * Affine::scale_non_uniform(sx, sy) * Affine::translate((-b.x0, -b.y0));
+        let mut s = self.shape.clone();
+        s.transform_by(t);
+        Some(s)
     }
 }
 

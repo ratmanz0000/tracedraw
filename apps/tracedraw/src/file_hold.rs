@@ -10,6 +10,10 @@
 //! programs reading it go on as before. The hold ends when the drawing
 //! is closed or saved under another name, and with the process.
 //!
+//! Only TraceDraw's own files are held (#5541): a `.cdr`, an SVG or a
+//! PDF is there for other programs too, and a program that asks for a
+//! file to itself could not open one while its drawing was open here.
+//!
 //! Other systems have no such hold: a file deleted there stays readable
 //! by whoever has it open and the name is simply gone, so nothing is
 //! kept open.
@@ -44,6 +48,15 @@ pub fn hold(path: &Path) -> Option<Hold> {
 #[cfg(not(windows))]
 pub fn hold(_path: &Path) -> Option<Hold> {
     None
+}
+
+/// Whether a file at `path` is held while its drawing is open: only
+/// TraceDraw's own drawings and templates (`.tdraw`, `.tdt`). Files in
+/// formats other programs open too (`.cdr`, SVG, PDF) are left free for
+/// them (#5541).
+pub fn held_kind(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tdraw") || e.eq_ignore_ascii_case("tdt"))
 }
 
 /// A hold for tests on any system: the file open for reading, when it
@@ -152,6 +165,18 @@ mod tests {
         OPENED.fetch_add(1, Ordering::SeqCst);
         LIVE.fetch_add(1, Ordering::SeqCst);
         Some(Counted)
+    }
+
+    /// #5541: only TraceDraw's own files are held; a `.cdr`, an SVG or a
+    /// PDF stays free for the other programs that open it.
+    #[test]
+    fn only_own_drawings_are_held() {
+        for own in ["a.tdraw", "b.TDRAW", "c.tdt"] {
+            assert!(held_kind(Path::new(own)), "{own}");
+        }
+        for other in ["a.cdr", "b.svg", "c.pdf", "d.ai", "noext"] {
+            assert!(!held_kind(Path::new(other)), "{other}");
+        }
     }
 
     /// The holds follow the open drawings: one for each file, kept while

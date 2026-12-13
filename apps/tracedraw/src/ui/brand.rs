@@ -110,12 +110,11 @@ pub(crate) fn main_curve(r: Rect) -> [Pos2; 4] {
     ]
 }
 
-/// The faint curves on the right of `r`: two echoes and the main curve
-/// with a selected node at each of `nodes` (curve parameters 0 to 1).
-/// `scale` sizes the strokes and nodes.
-pub fn curves(painter: &Painter, r: Rect, scale: f32, nodes: &[f32]) {
+/// The two faint echoes of the main curve across the right part of `r`,
+/// each with its alpha.
+pub(crate) fn echo_curves(r: Rect) -> [([Pos2; 4], u8); 2] {
     let at = |x: f32, y: f32| Pos2::new(r.left() + x * r.width(), r.top() + y * r.height());
-    let echoes = [
+    [
         (
             [
                 at(0.68, 1.08),
@@ -134,7 +133,14 @@ pub fn curves(painter: &Painter, r: Rect, scale: f32, nodes: &[f32]) {
             ],
             40,
         ),
-    ];
+    ]
+}
+
+/// The faint curves on the right of `r`: two echoes and the main curve
+/// with a selected node at each of `nodes` (curve parameters 0 to 1).
+/// `scale` sizes the strokes and nodes.
+pub fn curves(painter: &Painter, r: Rect, scale: f32, nodes: &[f32]) {
+    let echoes = echo_curves(r);
     for (points, alpha) in echoes {
         painter.add(CubicBezierShape::from_points_stroke(
             points,

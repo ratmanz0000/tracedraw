@@ -458,6 +458,170 @@ impl Body {
         }
     }
 
+    /// Where the ray of sight along the body through `p` runs: its
+    /// place across the rays (the angle round the vanishing point, or the
+    /// place across the vector) and its unit direction away from the
+    /// object's front, with the point it starts from.
+    fn ray_frame(&self) -> Option<(Point, Vec2)> {
+        if self.kind.parallel() {
+            let len = self.vector.hypot();
+            (len > 1e-9).then(|| (Point::ZERO, self.vector / len))
+        } else {
+            Some((self.vanishing, Vec2::ZERO))
+        }
+    }
+
+    /// The order the side surfaces are drawn in, farthest first. Where
+    /// two surfaces cover the same place, the one nearer there is drawn
+    /// over the other, found along the lines of sight the body runs on
+    /// (to the vanishing point, or along the vector) through their front
+    /// edges; the rest keep the order of their mean depth. Sorted by mean
+    /// depth alone, a narrow face at a sharp point (a star's tip) and a
+    /// broad one beside it came out the wrong way round and the faces
+    /// overlapped (#4993).
+    fn drawing_order(&self, surfaces: &[(f64, Shape)], fronts: &[Vec<(Point, Point)>]) -> Vec<usize> {
+        let n = surfaces.len();
+        let mut by_key: Vec<usize> = (0..n).collect();
+        by_key.sort_by(|&a, &b| surfaces[b].0.partial_cmp(&surfaces[a].0).unwrap_or(std::cmp::Ordering::Equal));
+        let Some((origin, along)) = self.ray_frame() else {
+            return by_key;
+        };
+        let parallel = along != Vec2::ZERO;
+        let d = self.depth.clamp(0.0, 0.99);
+        if !(2..=400).contains(&n) || (!parallel && d <= 1e-9) {
+            return by_key;
+        }
+        // Across the rays: an angle round the vanishing point measured from
+        // the direction to the body's middle, or a place across the vector.
+        let mid = {
+            let all: Vec<Point> = fronts.iter().flatten().flat_map(|(a, b)| [*a, *b]).collect();
+            if all.is_empty() {
+                return by_key;
+            }
+            let sum = all.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2());
+            (sum / all.len() as f64).to_point()
+        };
+        let base = (mid - origin).atan2();
+        let across = |p: Point| -> f64 {
+            if parallel {
+                (p - origin).cross(along)
+            } else {
+                let mut a = (p - origin).atan2() - base;
+                while a > std::f64::consts::PI {
+                    a -= std::f64::consts::TAU;
+                }
+                while a < -std::f64::consts::PI {
+                    a += std::f64::consts::TAU;
+                }
+                a
+            }
+        };
+        // The ray through the place `u` across: a point on it and its
+        // direction.
+        let ray = |u: f64| -> (Point, Vec2) {
+            if parallel {
+                let side = Vec2::new(-along.y, along.x);
+                (origin - side * u, along)
+            } else {
+                let a = base + u;
+                (origin, Vec2::new(a.cos(), a.sin()))
+            }
+        };
+        // Where the ray meets the edge from `a` to `b`: how far along it.
+        let meet = |o: Point, dir: Vec2, a: Point, b: Point| -> Option<f64> {
+            let e = b - a;
+            let den = dir.cross(e);
+            if den.abs() < 1e-12 {
+                return None;
+            }
+            let w = a - o;
+            let s = w.cross(e) / den;
+            let t = w.cross(dir) / den;
+            (-1e-9..=1.0 + 1e-9).contains(&t).then_some(s)
+        };
+        let front = self.kind.front();
+        // How deep the point `s` along the ray lies on the face whose
+        // edge the ray meets `s0` along (0 at the object, 1 at the copy;
+        // turned round for a body in front, whose copy is the near face).
+        let depth_at = |o: Point, dir: Vec2, s0: f64, s: f64| -> Option<(f64, f64, f64)> {
+            let p = o + dir * s0;
+            let c = self.copy_of(p);
+            let s1 = (c - o).dot(dir);
+            if (s1 - s0).abs() < 1e-9 {
+                return None;
+            }
+            let t = (s - s0) / (s1 - s0);
+            Some((s0.min(s1), s0.max(s1), if front { 1.0 - t } else { t }))
+        };
+        // votes[a][b] > 0: a lies behind b where they overlap.
+        let mut behind = vec![vec![0.0f64; n]; n];
+        let spans: Vec<Vec<(f64, f64, Point, Point)>> = fronts
+            .iter()
+            .map(|f| {
+                f.iter()
+                    .map(|&(a, b)| {
+                        let (ua, ub) = (across(a), across(b));
+                        (ua.min(ub), ua.max(ub), a, b)
+                    })
+                    .collect()
+            })
+            .collect();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                for &(lo_a, hi_a, a0, a1) in &spans[i] {
+                    for &(lo_b, hi_b, b0, b1) in &spans[j] {
+                        let (lo, hi) = (lo_a.max(lo_b), hi_a.min(hi_b));
+                        if hi - lo <= 1e-9 {
+                            continue;
+                        }
+                        let (o, dir) = ray((lo + hi) / 2.0);
+                        let (Some(sa), Some(sb)) = (meet(o, dir, a0, a1), meet(o, dir, b0, b1)) else {
+                            continue;
+                        };
+                        let (Some((alo, ahi, _)), Some((blo, bhi, _))) =
+                            (depth_at(o, dir, sa, sa), depth_at(o, dir, sb, sb))
+                        else {
+                            continue;
+                        };
+                        let (lo_s, hi_s) = (alo.max(blo), ahi.min(bhi));
+                        if hi_s - lo_s <= 1e-9 {
+                            continue;
+                        }
+                        let s = (lo_s + hi_s) / 2.0;
+                        let (Some((_, _, da)), Some((_, _, db))) =
+                            (depth_at(o, dir, sa, s), depth_at(o, dir, sb, s))
+                        else {
+                            continue;
+                        };
+                        let w = hi - lo;
+                        if da > db + 1e-9 {
+                            behind[i][j] += w;
+                        } else if db > da + 1e-9 {
+                            behind[j][i] += w;
+                        }
+                    }
+                }
+            }
+        }
+        // Drawn farthest first: among the surfaces nothing still to draw
+        // lies behind, the deepest by mean depth; where the overlaps go
+        // round in a ring, the deepest left.
+        let mut done = vec![false; n];
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let free = by_key.iter().copied().find(|&c| {
+                !done[c]
+                    && (0..n).all(|o| done[o] || o == c || behind[o][c] <= behind[c][o])
+            });
+            let Some(c) = free.or_else(|| by_key.iter().copied().find(|&c| !done[c])) else {
+                break;
+            };
+            done[c] = true;
+            out.push(c);
+        }
+        out
+    }
+
     /// The face over the edge from `a` to `b` and how deep it lies, when
     /// it shows.
     #[allow(clippy::too_many_arguments)]
@@ -483,8 +647,13 @@ impl Body {
         }
         let run = a2.midpoint(b2) - a.midpoint(b);
         // Open subpaths show both sides.
-        if closed && sign * normal.dot(run) <= 0.0 {
-            return None;
+        if sign * normal.dot(run) <= 0.0 {
+            if closed {
+                return None;
+            }
+            // The other side of an open ribbon is what shows: lit as
+            // that side (#5156).
+            normal = -normal;
         }
         let lit =
             (0.55 + 0.45 * k * (normal.dot(light) + 1.0) / 2.0 + 0.45 * (1.0 - k)).clamp(0.2, 1.0);
@@ -689,6 +858,8 @@ impl Body {
         // drawn as a row of slats).
         let corner = 20f64.to_radians().cos();
         let mut surfaces: Vec<(f64, Shape)> = Vec::new();
+        // The front edges of each surface, for the order they are drawn in.
+        let mut fronts: Vec<Vec<(Point, Point)>> = Vec::new();
         // The sides turned away first (wire frames only), then the ones
         // that show.
         let passes: &[f64] = if wire { &[-1.0, 1.0] } else { &[1.0] };
@@ -720,6 +891,21 @@ impl Body {
                     })
                     .collect();
                 let dir = |i: usize| (pts[(i + 1) % n] - pts[i]).normalize();
+                // Which side of an open subpath's edge shows: where it turns
+                // over (a spiral's rim) the ribbon has an edge of its own,
+                // a silhouette, and the side before and after are surfaces
+                // of their own; one surface round a whole spiral crossed
+                // itself into rings of fill and drew no walls (#5156).
+                let facing = |i: usize| -> bool {
+                    let (a, b) = (pts[i], pts[(i + 1) % n]);
+                    let e = b - a;
+                    let mut normal = Vec2::new(e.y, -e.x);
+                    if !out_right {
+                        normal = -normal;
+                    }
+                    let run = self.copy_of(a).midpoint(self.copy_of(b)) - a.midpoint(b);
+                    sign * normal.dot(run) > 0.0
+                };
                 let starts = |i: usize| -> bool {
                     if shown[i].is_none() {
                         return false;
@@ -731,7 +917,11 @@ impl Body {
                     };
                     match prev {
                         None => true,
-                        Some(p) => shown[p].is_none() || dir(p).dot(dir(i)) < corner,
+                        Some(p) => {
+                            shown[p].is_none()
+                                || dir(p).dot(dir(i)) < corner
+                                || (!closed && facing(p) != facing(i))
+                        }
                     }
                 };
                 let runs: Vec<Vec<usize>> = match (0..edges).find(|&i| starts(i)) {
@@ -856,11 +1046,16 @@ impl Body {
                         closed: true,
                     };
                     surfaces.push((key, surface));
+                    fronts.push(run.iter().map(|&i| (pts[i], pts[(i + 1) % n])).collect());
                 }
             }
         }
-        surfaces.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let faces: Vec<Shape> = surfaces.into_iter().map(|(_, s)| s).collect();
+        let order = self.drawing_order(&surfaces, &fronts);
+        let mut surfaces: Vec<Option<Shape>> = surfaces.into_iter().map(|(_, s)| Some(s)).collect();
+        let faces: Vec<Shape> = order
+            .into_iter()
+            .filter_map(|i| surfaces.get_mut(i).and_then(Option::take))
+            .collect();
         // The copy: the far face, or the near face looking like the object.
         // The copy is the outline moved or scaled: its curves and nodes.
         let mut copy_path = BezPath::new();
@@ -937,6 +1132,53 @@ mod tests {
             bevel: 0.0,
             solid: Default::default(),
         }
+    }
+
+    /// #5156: an open spiral extrudes as a rolled ribbon: a surface for
+    /// each stretch between the rims where the ribbon turns over, each
+    /// with a silhouette line at its ends, none crossing itself. One
+    /// surface ran round the whole spiral, its fill crossed into rings
+    /// and no walls showed.
+    #[test]
+    fn an_open_spiral_extrudes_as_a_ribbon_with_walls() {
+        let mut path = BezPath::new();
+        let turns = 3.0;
+        let steps = 240;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64 * turns * std::f64::consts::TAU;
+            let r = 2.0 + 3.0 * t;
+            let p = Point::new(50.0 + r * t.cos(), 50.0 + r * t.sin());
+            if i == 0 {
+                path.move_to(p);
+            } else {
+                path.line_to(p);
+            }
+        }
+        let mut s = Shape::new(ShapeId(1), ShapeKind::Path { path, closed: false });
+        s.fill = Fill::Solid(Color::rgb8(0, 160, 60));
+        s.stroke = Some(crate::Stroke::hairline(Color::BLACK));
+        let f = body(ExtrudeKind::BackParallel).faces(&s);
+        // The far copy, then the sides: two a turn, give or take one at
+        // the ends.
+        let sides = &f.below[1..];
+        assert!(sides.len() >= 2 * turns as usize - 1, "{}", sides.len());
+        for side in sides {
+            let ShapeKind::Path { path, .. } = &side.kind else {
+                panic!("a path");
+            };
+            // A side's outline does not cross itself: its signed area is
+            // its whole area.
+            let signed = path.area().abs();
+            let whole = crate::shaping::filled_area(path, crate::shaping::FillRule::NonZero);
+            assert!((signed - whole).abs() < 0.05 * whole.max(1.0), "{signed} vs {whole}");
+            assert!(side.fill != Fill::None);
+        }
+        // As a wire frame, the silhouette lines join the front and back.
+        let mut wire = s.clone();
+        wire.fill = Fill::None;
+        let f = body(ExtrudeKind::BackParallel).faces(&wire);
+        assert!(f.below.len() >= 2 * turns as usize, "{}", f.below.len());
+        assert!(f.below.iter().all(|s| s.fill == Fill::None));
     }
 
     #[test]
@@ -1271,6 +1513,56 @@ mod tests {
         }
     }
 
+    /// #4993: a star welded onto a box, its body running to a vanishing
+    /// point up and to the right: where the side of a star's point and
+    /// the box's side cover the same place, the point's side, nearer
+    /// there, is drawn over the box's, not under it.
+    #[test]
+    fn the_nearer_side_is_drawn_over_where_sides_overlap() {
+        use kurbo::Shape as _;
+        let mut star = BezPath::new();
+        for k in 0..10 {
+            let r = if k % 2 == 0 { 28.0 } else { 11.0 };
+            let a = std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::PI / 5.0;
+            let p = Point::new(50.0 + r * a.cos(), 66.0 + r * a.sin());
+            if k == 0 {
+                star.move_to(p)
+            } else {
+                star.line_to(p)
+            }
+        }
+        star.close_path();
+        let mut rect = BezPath::new();
+        rect.move_to((38.0, 10.0));
+        rect.line_to((62.0, 10.0));
+        rect.line_to((62.0, 62.0));
+        rect.line_to((38.0, 62.0));
+        rect.close_path();
+        let path = crate::shaping::overlay(&star, &rect, crate::shaping::Op::Weld);
+        let mut shape = Shape::new(crate::ShapeId(1), ShapeKind::Path { path, closed: true });
+        shape.fill = Fill::Solid(Color::rgb8(255, 240, 0));
+        let mut b = body(ExtrudeKind::SmallBack);
+        b.vanishing = Point::new(98.0, 98.0);
+        b.depth = 0.2;
+        let faces = b.faces(&shape);
+        let path_of = |s: &Shape| match &s.kind {
+            ShapeKind::Path { path, .. } => path.clone(),
+            _ => BezPath::new(),
+        };
+        // (66, 30) lies on the box's side alone; (66, 52) where the side of
+        // the star's lower right point covers it.
+        let sides: Vec<BezPath> = faces.below.iter().skip(1).map(path_of).collect();
+        let box_side = sides
+            .iter()
+            .position(|p| p.contains(Point::new(66.0, 30.0)))
+            .expect("the box's side");
+        let top = sides
+            .iter()
+            .rposition(|p| p.contains(Point::new(66.0, 52.0)))
+            .expect("a side there");
+        assert_ne!(top, box_side, "the point's side is drawn over the box's");
+    }
+
     #[test]
     fn odd_values_give_no_faces() {
         let s = square(Fill::None);
@@ -1347,5 +1639,181 @@ mod tests {
                 && (b.x1 - 140.0).abs() < 1e-6,
             "{b:?}"
         );
+    }
+    /// Concave shapes (such as a star, square and circle welded together,
+    /// or a long slanted edge behind a protruding tooth) have side surfaces
+    /// that overlap on the page. For every extrusion type, where two filled
+    /// sides overlap, the farther one must be drawn before the nearer one
+    /// so back sides stay hidden behind nearer sides.
+    #[test]
+    fn overlapping_sides_draw_farther_before_nearer() {
+        let depth_at = |b: &Body, poly: &[Point], p: Point| -> Option<f64> {
+            let n = poly.len();
+            let d = b.depth.clamp(0.0, 0.99);
+            for i in 0..n {
+                let (ea, eb) = (poly[i], poly[(i + 1) % n]);
+                let e = eb - ea;
+                if b.kind.parallel() {
+                    let det = e.cross(b.vector);
+                    if det.abs() < 1e-9 {
+                        continue;
+                    }
+                    let r = p - ea;
+                    let u = r.cross(b.vector) / det;
+                    let t = e.cross(r) / det;
+                    if (-1e-6..=1.0 + 1e-6).contains(&u) && (0.01..0.99).contains(&t) {
+                        return Some(t);
+                    }
+                } else {
+                    let dv = p - b.vanishing;
+                    let lp = dv.hypot();
+                    if lp < 1e-9 || d <= 1e-9 {
+                        continue;
+                    }
+                    let dir = dv / lp;
+                    let p0 = ea - b.vanishing;
+                    let det = dir.cross(e);
+                    if det.abs() < 1e-9 {
+                        continue;
+                    }
+                    let s_seg = p0.cross(e) / det;
+                    let u = p0.cross(dir) / det;
+                    if (-1e-6..=1.0 + 1e-6).contains(&u) && s_seg > 1e-9 {
+                        let t = match b.kind {
+                            ExtrudeKind::SmallBack | ExtrudeKind::SmallFront => {
+                                (1.0 - lp / s_seg) / d
+                            }
+                            _ => (lp / s_seg - 1.0) / d,
+                        };
+                        if (0.01..0.99).contains(&t) {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // Star + square + circle welded into one outline, as Shape Builder does.
+        let star = crate::geometry::polygon_path(Rect::new(0.0, 10.0, 40.0, 50.0), 5, 0.5);
+        let rect = Rect::new(25.0, 15.0, 60.0, 45.0).to_path(0.01);
+        let circle = crate::geometry::ellipse_path(Rect::new(45.0, 5.0, 85.0, 45.0));
+        let welded = crate::shaping::overlay(
+            &crate::shaping::overlay(&star, &rect, crate::shaping::Op::Weld),
+            &circle,
+            crate::shaping::Op::Weld,
+        );
+        let combo = crate::shaping::onto_sources(&welded, &[&star, &rect, &circle]);
+
+        // Long slanted edge behind a short protruding tooth: the mean depth
+        // key alone misorders this pair even with the right sign.
+        let mut tooth = BezPath::new();
+        for (i, (x, y)) in [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (16.0, 10.0),
+            (16.0, 18.0),
+            (10.0, 18.0),
+            (10.0, 22.0),
+            (35.0, 100.0),
+            (20.0, 100.0),
+            (0.0, 20.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 0 {
+                tooth.move_to((x, y));
+            } else {
+                tooth.line_to((x, y));
+            }
+        }
+        tooth.close_path();
+
+        for (label, path) in [("combo", combo), ("tooth", tooth)] {
+            let mut s = square(Fill::Solid(Color::rgb8(40, 120, 200)));
+            s.stroke = Some(crate::Stroke::hairline(Color::BLACK));
+            s.kind = ShapeKind::Path { path, closed: true };
+            for kind in ExtrudeKind::ALL {
+                let mut b = body(kind);
+                b.vector = Vec2::new(25.0, 15.0);
+                b.vanishing = Point::new(140.0, 95.0);
+                b.depth = 0.45;
+                let f = b.faces(&s);
+                let sides: &[Shape] = if kind.front() {
+                    let keep = f.above.len().saturating_sub(1);
+                    &f.above[..keep]
+                } else {
+                    f.below.get(1..).unwrap_or(&[])
+                };
+                let polys: Vec<(BezPath, Vec<Point>, Rect)> = sides
+                    .iter()
+                    .map(|side| {
+                        let p = side.page_path();
+                        let pts = polylines(&p)
+                            .into_iter()
+                            .next()
+                            .map(|(v, _)| v)
+                            .unwrap_or_default();
+                        let bb = kurbo::Shape::bounding_box(&p);
+                        (p, pts, bb)
+                    })
+                    .collect();
+                let mut overlaps = 0usize;
+                for i in 0..polys.len() {
+                    for j in (i + 1)..polys.len() {
+                        let inter = polys[i].2.intersect(polys[j].2);
+                        if inter.width() <= 1e-6 || inter.height() <= 1e-6 {
+                            continue;
+                        }
+                        let mut diffs = Vec::new();
+                        for gx in 1..10 {
+                            for gy in 1..10 {
+                                let p = Point::new(
+                                    inter.x0 + inter.width() * gx as f64 / 10.0,
+                                    inter.y0 + inter.height() * gy as f64 / 10.0,
+                                );
+                                if !kurbo::Shape::contains(&polys[i].0, p)
+                                    || !kurbo::Shape::contains(&polys[j].0, p)
+                                {
+                                    continue;
+                                }
+                                let (Some(ti), Some(tj)) = (
+                                    depth_at(&b, &polys[i].1, p),
+                                    depth_at(&b, &polys[j].1, p),
+                                ) else {
+                                    continue;
+                                };
+                                let zi = if kind.front() { ti } else { -ti };
+                                let zj = if kind.front() { tj } else { -tj };
+                                diffs.push(zi - zj);
+                            }
+                        }
+                        if !diffs.is_empty() {
+                            overlaps += 1;
+                            let worst = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            assert!(
+                                worst <= 1e-3,
+                                "{label} {kind:?}: side {i} drawn before {j} is nearer by {worst}"
+                            );
+                        }
+                    }
+                }
+                assert!(overlaps >= 1, "{label} {kind:?}: expected overlapping side surfaces");
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_wrapping_piece_does_not_wrap_around_the_outline() {
+        let circle = crate::geometry::ellipse_path(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let (_, sources) = polylines_from(&circle);
+        let source = &sources[0];
+        // Passing wrap = false with b <= a must yield nothing instead of
+        // sweeping all the way around the back of the closed outline.
+        assert!(source.piece(1.5, 1.5, false).is_empty());
+        assert!(source.piece(1.5, 1.4, false).is_empty());
+        assert!(!source.piece(1.5, 1.4, true).is_empty());
     }
 }

@@ -110,3 +110,14 @@ is that name's ink.
 - `ui::palette::tests::swatches_carry_the_spot_and_overprint_marks`
 - `ui::palette::tests::the_overprint_ring_and_the_spot_dot_keep_apart`
 - `ui::status::tests::the_status_swatches_carry_the_spot_and_overprint_marks`
+
+## White underbase (#5584)
+
+Object > Shaping > White Underbase draws the outer edge of the selection
+(as Create Boundary), fills it with the spot ink **White** (made with a
+process stand-in of no ink when the drawing has none, reused after),
+with no outline and no overprint, pulled 0.3 mm inside the edge, and
+puts it behind the lowest selected object. One undo step; the new object
+is selected so its edge can be changed with Contour.
+
+Test: `underbase::tests::the_underbase_is_white_ink_behind_and_choked`.

@@ -389,6 +389,18 @@ impl ResampleState {
         self.paper = Some(paper);
     }
 
+    /// The paper the bitmap was last fitted to (mm), while its size is
+    /// still the one that fit gave: what the Fit to list shows (#4880).
+    /// A size typed or changed since then leaves no paper chosen.
+    pub fn fitted_paper(&self) -> Option<(f64, f64)> {
+        let paper = self.paper?;
+        let mut fitted = self.clone();
+        fitted.fit_paper(paper);
+        let close = |a: f64, b: f64| (a - b).abs() <= 0.01_f64.max(b.abs() * 1e-6);
+        (close(fitted.size_to.0, self.size_to.0) && close(fitted.size_to.1, self.size_to.1))
+            .then_some(paper)
+    }
+
     /// Memory of the new picture, bytes (4 per pixel).
     pub fn bytes(&self) -> u64 {
         self.w as u64 * self.h as u64 * 4
@@ -625,6 +637,18 @@ pub fn size_text(bytes: u64) -> String {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    /// #4880: the paper chosen under Fit to stays shown while the size is
+    /// the one it gave, and not after another size is typed.
+    #[test]
+    fn the_paper_fitted_to_stays_shown() {
+        let mut st = ResampleState::new((1000, 500), (100.0, 50.0));
+        assert_eq!(st.fitted_paper(), None);
+        st.fit_paper((210.0, 297.0));
+        assert_eq!(st.fitted_paper(), Some((210.0, 297.0)));
+        st.set_size_w(120.0);
+        assert_eq!(st.fitted_paper(), None);
+    }
 
     /// #4184: the settings kept from one opening come back at the next,
     /// the paper fitted to included.

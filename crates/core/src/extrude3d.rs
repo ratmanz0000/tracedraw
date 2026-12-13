@@ -552,8 +552,8 @@ pub(crate) fn faces(
     // Rings: (depth, the loop at that depth) for each subpath; the near
     // cap's ring is inset by the bevel.
     let near_u = if dir < 0.0 { 0.0 } else { len };
-    // Each face: (z key, flat key, shape).
-    let mut drawn: Vec<(f64, f64, Shape)> = Vec::new();
+    // Each face: (z key, flat key, outline flag, shape).
+    let mut drawn: Vec<(f64, f64, bool, Shape)> = Vec::new();
     let flat_key = |m: Point| -> f64 {
         let to_v = (m - body.vanishing).hypot();
         match body.kind {
@@ -755,6 +755,8 @@ pub(crate) fn faces(
             }
             for run in runs {
                 let mut z = 0.0;
+                let mut first_z: Option<f64> = None;
+                let mut same_z = true;
                 let mut fk = 0.0;
                 let mut first_edge = Vec::new();
                 let mut second_edge = Vec::new();
@@ -786,6 +788,11 @@ pub(crate) fn faces(
                         continue;
                     };
                     z += fz;
+                    match first_z {
+                        None => first_z = Some(*fz),
+                        Some(z0) if *fz != z0 => same_z = false,
+                        _ => {}
+                    }
                     fk += f;
                     let mut s = s.clone();
                     if let (Some(la), Some(lb)) = (joint(pos, false), joint(pos, true)) {
@@ -803,7 +810,7 @@ pub(crate) fn faces(
                             s.fill = fill;
                         }
                     }
-                    drawn.push((*fz, *f, s));
+                    drawn.push((*fz, *f, false, s));
                     // proj: back [a0, a1, b1, b0]; front [a0, b0, b1, a1].
                     let (a_near, a_far, b_near, b_far) = if dir < 0.0 {
                         (proj[0], proj[1], proj[3], proj[2])
@@ -828,8 +835,13 @@ pub(crate) fn faces(
                     o.fill = Fill::None;
                     o.stroke = Some(st.clone());
                     let cnt = run.len().max(1) as f64;
-                    // Just after its faces.
-                    drawn.push((z / cnt + 1e-9, fk / cnt - 1e-9, o));
+                    let oz = match first_z {
+                        Some(z0) if same_z => z0,
+                        _ => z / cnt,
+                    };
+                    // Just after its faces, without lifting z above nearer
+                    // walls on an unturned vanishing-point body.
+                    drawn.push((oz, fk / cnt, true, o));
                 }
             }
         }
@@ -901,7 +913,7 @@ pub(crate) fn faces(
             Some(_) => f64::NEG_INFINITY,
             None => far_z / cnt,
         };
-        drawn.push((far_key, f64::INFINITY, far));
+        drawn.push((far_key, f64::INFINITY, false, far));
     }
     let near_shows = !any_closed || near_area > 1e-12 || !turned;
     let mut near = shape.clone();
@@ -923,13 +935,15 @@ pub(crate) fn faces(
         path: near_curves.unwrap_or_else(|| cap_path(&near_loops)),
         closed: any_closed,
     };
-    // Far first: smaller z, then the larger flat key.
+    // Far first: smaller z, then the larger flat key, filled faces before
+    // outlines on a tie.
     drawn.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.2.cmp(&b.2))
     });
-    let faces: Vec<Shape> = drawn.into_iter().map(|(_, _, s)| s).collect();
+    let faces: Vec<Shape> = drawn.into_iter().map(|(_, _, _, s)| s).collect();
     if replace_main {
         // The object itself is the near cap (back bodies) or the far one
         // (front bodies), drawn here in its place among the faces.
@@ -1644,5 +1658,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// On an unturned vanishing-point body (raised light or bevel), all
+    /// side walls share one z key; each wall's outline must stay behind
+    /// nearer walls instead of lifting z above every filled wall.
+    #[test]
+    fn unturned_vanishing_outlines_stay_behind_nearer_walls() {
+        let pts: Vec<Point> = [
+            (0.0, 0.0),
+            (30.0, 0.0),
+            (30.0, 30.0),
+            (22.0, 30.0),
+            (22.0, 12.0),
+            (10.0, 12.0),
+            (10.0, 30.0),
+            (0.0, 30.0),
+        ]
+        .iter()
+        .map(|(x, y)| Point::new(*x, *y))
+        .collect();
+        let mut s = Shape::new(
+            ShapeId(1),
+            ShapeKind::Path {
+                path: poly(&pts, true),
+                closed: true,
+            },
+        );
+        s.fill = Fill::Solid(Color::rgb8(40, 120, 200));
+        s.stroke = Some(crate::Stroke::hairline(Color::BLACK));
+        let mut b = body(
+            ExtrudeKind::SmallBack,
+            Solid {
+                elevation: 30.0,
+                ..Default::default()
+            },
+            0.0,
+        );
+        b.vanishing = Point::new(80.0, 10.0);
+        b.depth = 0.5;
+        let f = b.faces(&s);
+        let back_outline = f
+            .below
+            .iter()
+            .position(|sh| {
+                let no_fill = sh.fill == Fill::None && sh.stroke.is_some();
+                no_fill && (sh.bounds().x0 - 10.0).abs() < 0.5
+            })
+            .expect("outline of the farther right-facing wall");
+        let front_wall = f
+            .below
+            .iter()
+            .position(|sh| sh.fill != Fill::None && (sh.bounds().x0 - 30.0).abs() < 0.5)
+            .expect("filled nearer right-facing wall");
+        assert!(
+            back_outline < front_wall,
+            "farther wall outline ({back_outline}) drew over nearer wall ({front_wall})"
+        );
     }
 }

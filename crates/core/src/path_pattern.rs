@@ -11,6 +11,21 @@
 //! the path at its distance along, moved across the path by its height
 //! along the normal there. Curves are cut into short pieces first, so a
 //! long straight side bends smoothly.
+//!
+//! Brush settings (#5233, shown when Options > Edit > Brush settings in
+//! Pattern Along Path is on) make the same effect work as the three
+//! usual brushes, each off at its default so older documents draw the
+//! same:
+//!
+//! - Stretched (art) brush: `end_length` keeps a share of the pattern at
+//!   each end at its own length while only the middle stretches, so a
+//!   tip or a serif keeps its shape on any path length.
+//! - Scattered brush: every copy gets its own random size, turn, spacing,
+//!   offset across the path and hue, up to the amounts asked, from
+//!   `seed`, so the same seed always scatters the same way.
+//! - Tiled (pattern) brush: `fit_sides` lays the pattern again from each
+//!   sharp corner of the path, so with stretched copies every side is
+//!   filled from corner to corner.
 
 use crate::document::{Shape, ShapeKind};
 use crate::geometry::{
@@ -83,6 +98,31 @@ pub struct PathPatternOptions {
     pub flip: bool,
     /// The pattern runs from the path's end to its start.
     pub reverse: bool,
+    /// Stretched brush: percent of the pattern's length at each end that
+    /// keeps its own length when the copy is stretched (0 to 49).
+    pub end_length: f64,
+    /// Scattered brush: each copy's size varies up to this percent.
+    pub size_jitter: f64,
+    /// Scattered brush: each copy turns up to this many degrees either way.
+    pub turn_jitter: f64,
+    /// Scattered brush: each copy moves along the path up to this percent
+    /// of a copy's length.
+    pub spacing_jitter: f64,
+    /// Scattered brush: each copy moves across the path up to this percent
+    /// of the pattern's height.
+    pub offset_jitter: f64,
+    /// Scattered brush: each copy's colours turn round the hue circle up
+    /// to this many degrees either way.
+    pub hue_jitter: f64,
+    /// Scattered brush: the seed of the random amounts.
+    pub seed: u32,
+    /// Tiled brush: the pattern is laid again from every sharp corner, so
+    /// each side is fitted on its own.
+    pub fit_sides: bool,
+    /// Each copy keeps its own shape (#5327): it is only moved and turned
+    /// to follow the path at its middle, never bent or stretched along
+    /// the curve. The width scales the copy as a whole. Off at first.
+    pub keep_shape: bool,
 }
 
 impl Default for PathPatternOptions {
@@ -98,7 +138,116 @@ impl Default for PathPatternOptions {
             show_path: false,
             flip: false,
             reverse: false,
+            end_length: 0.0,
+            size_jitter: 0.0,
+            turn_jitter: 0.0,
+            spacing_jitter: 0.0,
+            offset_jitter: 0.0,
+            hue_jitter: 0.0,
+            seed: 0,
+            fit_sides: false,
+            keep_shape: false,
         }
+    }
+}
+
+impl PathPatternOptions {
+    /// Any scattered brush amount is set.
+    pub fn scatters(&self) -> bool {
+        [
+            self.size_jitter,
+            self.turn_jitter,
+            self.spacing_jitter,
+            self.offset_jitter,
+            self.hue_jitter,
+        ]
+        .iter()
+        .any(|v| v.is_finite() && v.abs() > 1e-9)
+    }
+}
+
+/// A random number from -1 to 1 for copy `n`, amount `k` and `seed`
+/// (splitmix64), the same every time.
+fn jitter(seed: u32, n: usize, k: u64) -> f64 {
+    let mut z = (seed as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((n as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(k.wrapping_mul(0x94D0_49BB_1331_11EB));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+}
+
+/// The turn, in degrees, where a path counts as having a sharp corner for
+/// the tiled brush's sides.
+pub const SIDE_CORNER: f64 = 30.0;
+
+/// `segs` cut at every corner sharper than [`SIDE_CORNER`]: open runs from
+/// corner to corner (a closed path with no corner stays as it is).
+fn sides(segs: Vec<PathSeg>, closed: bool) -> Vec<(Vec<PathSeg>, bool)> {
+    let n = segs.len();
+    if n < 2 {
+        return vec![(segs, closed)];
+    }
+    let dir = |c: CubicBez, end: bool| -> Option<Vec2> {
+        let d = c.deriv();
+        let mut v = d.eval(if end { 1.0 } else { 0.0 }).to_vec2();
+        if v.hypot() < 1e-9 {
+            v = c.p3 - c.p0;
+        }
+        (v.hypot() > 1e-9).then(|| v / v.hypot())
+    };
+    let sharp = |a: PathSeg, b: PathSeg| -> bool {
+        match (dir(cubic_of(a), true), dir(cubic_of(b), false)) {
+            (Some(u), Some(v)) => u.dot(v).clamp(-1.0, 1.0).acos().to_degrees() > SIDE_CORNER,
+            _ => false,
+        }
+    };
+    // Corners before segment i (between i-1 and i).
+    let mut cuts: Vec<usize> = (1..n).filter(|&i| sharp(segs[i - 1], segs[i])).collect();
+    if closed && sharp(segs[n - 1], segs[0]) {
+        cuts.insert(0, 0);
+    }
+    if cuts.is_empty() {
+        return vec![(segs, closed)];
+    }
+    let order: Vec<PathSeg> = if closed {
+        let s0 = cuts[0];
+        segs[s0..].iter().chain(segs[..s0].iter()).copied().collect()
+    } else {
+        segs.clone()
+    };
+    let base = if closed { cuts[0] } else { 0 };
+    let mut bounds: Vec<usize> = cuts.iter().map(|&c| (c + n - base) % n).collect();
+    bounds.retain(|&b| b != 0);
+    bounds.push(n);
+    let mut out = Vec::new();
+    let mut from = 0;
+    for b in bounds {
+        if b > from {
+            out.push((order[from..b].to_vec(), false));
+        }
+        from = b;
+    }
+    out
+}
+
+/// Where a point `u` along a pattern `pw` long lands along its copy when
+/// the copy is stretched by `k`, with `e` at each end kept at its own
+/// length (the stretched brush), and the stretch of the middle.
+fn art_along(u: f64, pw: f64, k: f64, e: f64) -> f64 {
+    let len = pw * k;
+    if e <= 1e-9 || (k - 1.0).abs() < 1e-9 || len <= 2.0 * e || pw <= 2.0 * e {
+        return u * k;
+    }
+    let mid = (len - 2.0 * e) / (pw - 2.0 * e);
+    if u <= e {
+        u
+    } else if u >= pw - e {
+        len - (pw - u)
+    } else {
+        e + (u - e) * mid
     }
 }
 
@@ -407,17 +556,43 @@ pub fn lay(path: &BezPath, pattern: &Shape, o: &PathPatternOptions) -> Option<Ve
     let cy = b.center().y;
     let mut out: Vec<Shape> = Vec::new();
     let mut guard = 0usize;
+    let e = fin(o.end_length, 0.0).clamp(0.0, 49.0) / 100.0 * pw;
+    let scatter = o.scatters();
+    let amt = |v: f64, lim: f64| fin(v, 0.0).clamp(0.0, lim);
+    let (sj, tj, pj, oj, hj) = (
+        amt(o.size_jitter, 100.0) / 100.0,
+        amt(o.turn_jitter, 180.0).to_radians(),
+        amt(o.spacing_jitter, 100.0) / 100.0,
+        amt(o.offset_jitter, 500.0) / 100.0,
+        amt(o.hue_jitter, 180.0),
+    );
+    let c = b.center();
+    let mut runs: Vec<(Vec<PathSeg>, bool)> = Vec::new();
     for (segs, closed) in subpaths(path) {
         let segs = if o.reverse {
             segs.iter().rev().map(|s| s.reverse()).collect::<Vec<_>>()
         } else {
             segs
         };
+        if o.fit_sides {
+            runs.extend(sides(segs, closed));
+        } else {
+            runs.push((segs, closed));
+        }
+    }
+    let mut copy_n = 0usize;
+    for (segs, closed) in runs {
         let Some(track) = Track::new(&segs, closed) else {
             continue;
         };
         let (starts, k) = layout(o, track.length, closed, pw);
-        let step = (pw * k).min(track.length).max(1e-3) / 24.0 / k.max(1e-6);
+        let kmax = if e > 0.0 && pw > 2.0 * e && pw * k > 2.0 * e {
+            k.max((pw * k - 2.0 * e) / (pw - 2.0 * e))
+        } else {
+            k
+        };
+        let kmax = if scatter { kmax * (1.0 + sj) } else { kmax };
+        let step = (pw * k).min(track.length).max(1e-3) / 24.0 / kmax.max(1e-6);
         let cut: Vec<(Pieces, &Leaf)> =
             leaves.iter().map(|l| (finely_cut(&l.path, step), l)).collect();
         for s0 in starts {
@@ -425,9 +600,41 @@ pub fn lay(path: &BezPath, pattern: &Shape, o: &PathPatternOptions) -> Option<Ve
             if guard > MAX_COPIES {
                 break;
             }
+            let n = copy_n;
+            copy_n += 1;
+            let (sc, turn, shift, lift, hue) = if scatter {
+                (
+                    (1.0 + sj * jitter(o.seed, n, 1)).max(0.05),
+                    tj * jitter(o.seed, n, 2),
+                    pj * jitter(o.seed, n, 3) * pw * k,
+                    oj * jitter(o.seed, n, 4) * ph,
+                    hj * jitter(o.seed, n, 5),
+                )
+            } else {
+                (1.0, 0.0, 0.0, 0.0, 0.0)
+            };
+            let (sn, cs) = turn.sin_cos();
+            // Keep shape (#5327): the copy is moved and turned as a whole
+            // to the point of the path under its middle.
+            let rigid = o.keep_shape.then(|| {
+                let (q, n) = track.at(s0 + shift + art_along(c.x - b.x0, pw, k, e));
+                (q, n, Vec2::new(n.y, -n.x))
+            });
             let map = |p: Point| {
-                let along = s0 + (p.x - b.x0) * k;
-                let across = (p.y - cy) * wf * side + no;
+                if let Some((q, n, t)) = rigid {
+                    let d = (p - c) * sc * wf.abs();
+                    let d = Vec2::new(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+                    let across = (c.y - cy) * wf * side + no + lift;
+                    return q + t * d.x + n * (d.y * side + across);
+                }
+                let p = if scatter {
+                    let d = (p - c) * sc;
+                    c + Vec2::new(d.x * cs - d.y * sn, d.x * sn + d.y * cs)
+                } else {
+                    p
+                };
+                let along = s0 + shift + art_along(p.x - b.x0, pw, k, e);
+                let across = (p.y - cy) * wf * side + no + lift;
                 let (q, n) = track.at(along);
                 q + n * across
             };
@@ -449,6 +656,13 @@ pub fn lay(path: &BezPath, pattern: &Shape, o: &PathPatternOptions) -> Option<Ve
                     continue;
                 }
                 let mut s = leaf.shape.clone();
+                if hue.abs() > 1e-6 {
+                    let r = crate::recolor::Recolor {
+                        hue: hue as f32,
+                        ..Default::default()
+                    };
+                    crate::color_convert::map_shape_colors(&mut s, &|c| r.apply(c));
+                }
                 if matches!(s.kind, ShapeKind::Text { .. }) {
                     s.fill_rule = crate::shaping::FillRule::NonZero;
                 }
@@ -530,6 +744,124 @@ mod tests {
         parts.iter().map(|s| s.page_path().bounding_box()).collect()
     }
 
+    /// Stretched brush (#5233): with ends kept, a narrow piece at the
+    /// pattern's start keeps its width while the copy stretches.
+    #[test]
+    fn kept_ends_keep_their_length_when_the_copy_stretches() {
+        let path = line((0.0, 0.0), (50.0, 0.0)).page_path();
+        let mut tip = rect(0.0, 0.0, 2.0, 4.0);
+        tip.id = ShapeId(3);
+        let body = rect(0.0, 1.0, 10.0, 3.0);
+        let pat = Shape::new(
+            ShapeId(4),
+            ShapeKind::Group {
+                children: vec![tip, body],
+            },
+        );
+        let o = PathPatternOptions {
+            copies: PatternCopies::SingleStretched,
+            ..Default::default()
+        };
+        let plain = boxes(&lay(&path, &pat, &o).expect("laid"));
+        assert!((plain[0].width() - 10.0).abs() < 1e-6, "tip stretched x5: {:?}", plain[0]);
+        let kept = boxes(
+            &lay(
+                &path,
+                &pat,
+                &PathPatternOptions {
+                    end_length: 20.0,
+                    ..o
+                },
+            )
+            .expect("laid"),
+        );
+        assert!((kept[0].width() - 2.0).abs() < 1e-6, "tip kept: {:?}", kept[0]);
+        assert!((kept[1].width() - 50.0).abs() < 1e-6, "body fills: {:?}", kept[1]);
+        assert!((art_along(9.0, 10.0, 5.0, 2.0) - 49.0).abs() < 1e-9);
+        assert!((art_along(5.0, 10.0, 1.0, 2.0) - 5.0).abs() < 1e-9);
+    }
+
+    /// Scattered brush (#5233): sizes, turns and places vary per copy,
+    /// the same for the same seed, and none of it with the amounts at 0.
+    #[test]
+    fn scattered_copies_vary_and_the_seed_repeats_them() {
+        let path = line((0.0, 0.0), (100.0, 0.0)).page_path();
+        let pat = rect(0.0, 0.0, 10.0, 4.0);
+        let o = PathPatternOptions {
+            size_jitter: 50.0,
+            turn_jitter: 30.0,
+            offset_jitter: 100.0,
+            seed: 7,
+            ..Default::default()
+        };
+        assert!(o.scatters() && !PathPatternOptions::default().scatters());
+        let a = boxes(&lay(&path, &pat, &o).expect("laid"));
+        let b = boxes(&lay(&path, &pat, &o).expect("laid"));
+        assert_eq!(a, b, "same seed, same scatter");
+        let heights: Vec<f64> = a.iter().map(|r| r.height()).collect();
+        let lo = heights.iter().cloned().fold(f64::MAX, f64::min);
+        let hi = heights.iter().cloned().fold(0.0, f64::max);
+        assert!(hi - lo > 0.5, "copies differ: {heights:?}");
+        let c = boxes(&lay(&path, &pat, &PathPatternOptions { seed: 8, ..o }).expect("laid"));
+        assert_ne!(a, c, "another seed scatters otherwise");
+        assert!((0..200).all(|n| (-1.0..=1.0).contains(&jitter(3, n, 1))));
+    }
+
+    /// Scattered brush hue (#5233): copies take turned colours.
+    #[test]
+    fn scattered_hue_turns_each_copys_colours() {
+        let path = line((0.0, 0.0), (60.0, 0.0)).page_path();
+        let mut pat = rect(0.0, 0.0, 10.0, 4.0);
+        pat.fill = crate::style::Fill::Solid(crate::Color::rgb8(200, 40, 40));
+        let parts = lay(
+            &path,
+            &pat,
+            &PathPatternOptions {
+                hue_jitter: 120.0,
+                seed: 1,
+                ..Default::default()
+            },
+        )
+        .expect("laid");
+        let fills: Vec<_> = parts.iter().map(|s| s.fill.clone()).collect();
+        assert!(fills.iter().any(|f| *f != pat.fill), "{fills:?}");
+    }
+
+    /// Tiled brush (#5233): from each sharp corner the copies start
+    /// again, so the second side of an L has a copy starting at the
+    /// corner.
+    #[test]
+    fn fitted_sides_start_again_at_each_corner() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((25.0, 0.0));
+        p.line_to((25.0, 25.0));
+        let pat = rect(0.0, 0.0, 10.0, 2.0);
+        let starts_at_corner = |o: &PathPatternOptions| {
+            boxes(&lay(&p, &pat, o).expect("laid"))
+                .iter()
+                .any(|r| (r.y0).abs() < 1e-6 && (r.y1 - 10.0).abs() < 1e-6 && (r.center().x - 25.0).abs() < 1e-6)
+        };
+        let o = PathPatternOptions::default();
+        assert!(!starts_at_corner(&o));
+        assert!(starts_at_corner(&PathPatternOptions { fit_sides: true, ..o }));
+        // A square cut into four open sides; a circle-like closed path
+        // with no corner stays whole.
+        let mut sq = BezPath::new();
+        sq.move_to((0.0, 0.0));
+        sq.line_to((10.0, 0.0));
+        sq.line_to((10.0, 10.0));
+        sq.line_to((0.0, 10.0));
+        sq.close_path();
+        let (segs, closed) = subpaths(&sq).remove(0);
+        let s = sides(segs, closed);
+        assert_eq!(s.len(), 4);
+        assert!(s.iter().all(|(r, c)| r.len() == 1 && !c));
+        let circ = crate::geometry::Circle::new((0.0, 0.0), 10.0).to_path(0.01);
+        let (segs, closed) = subpaths(&circ).remove(0);
+        assert_eq!(sides(segs, closed).len(), 1);
+    }
+
     /// Along a straight line the copies sit end to end on it, the
     /// pattern's middle on the line; whole copies only.
     #[test]
@@ -605,6 +937,50 @@ mod tests {
             ..Default::default()
         });
         assert!((b[0].width() - 4.0).abs() < 1e-6, "{:?}", b[0]);
+    }
+
+    /// #5327: with "Keep each copy's shape" each copy is moved and turned
+    /// along the path but never bent: round a circle every copy keeps the
+    /// size of the pattern.
+    #[test]
+    fn kept_shapes_turn_round_a_circle_without_bending() {
+        // A 10 x 4 rectangle along a circle of radius 30: kept whole, each
+        // copy is still a rectangle of the same size, only turned.
+        let path = crate::geometry::ellipse_path(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let o = PathPatternOptions {
+            keep_shape: true,
+            ..Default::default()
+        };
+        let parts = lay(&path, &rect(0.0, 0.0, 10.0, 4.0), &o).expect("copies");
+        assert!(parts.len() > 10);
+        let side = |a: Point, b: Point| (b - a).hypot();
+        for s in &parts {
+            let ShapeKind::Path { path, .. } = &s.kind else {
+                panic!("a path");
+            };
+            let pts: Vec<Point> = path
+                .elements()
+                .iter()
+                .filter_map(|e| match e {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(*p),
+                    PathEl::CurveTo(_, _, p) => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            // The corners of the rectangle are among the points, and the
+            // pieces between them are straight: the longest distance is
+            // the diagonal of the 10 x 4 rectangle.
+            let mut far = 0.0f64;
+            for a in &pts {
+                for b in &pts {
+                    far = far.max(side(*a, *b));
+                }
+            }
+            assert!((far - (116.0f64).sqrt()).abs() < 1e-6, "kept size: {far}");
+        }
+        // Bent (the default), the outer edge of a copy is longer.
+        let bent = lay(&path, &rect(0.0, 0.0, 10.0, 4.0), &Default::default()).expect("copies");
+        assert_eq!(bent.len(), parts.len());
     }
 
     /// Round a circle the copies bend with it: every point of each copy

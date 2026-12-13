@@ -42,6 +42,34 @@ pub(crate) fn selection_document(app: &App) -> (Document, Rect) {
     (doc, bounds)
 }
 
+/// A document of one page holding `shapes` (page coordinates of
+/// `source`), the page sized to what they cover, outlines included: what
+/// a macro's export of the selection writes (#5134).
+pub(crate) fn shapes_document(source: &Document, shapes: Vec<Shape>) -> Document {
+    let bounds = shapes
+        .iter()
+        .map(|shape| {
+            let reach = outline_reach_within(shape, shape.transform);
+            shape.bounds().inflate(reach, reach)
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.1, 0.1));
+    let mut doc = selection_export_base(source, bounds);
+    doc.fonts = source.fonts.clone();
+    doc.metadata.fill_open_curves = source.metadata.fill_open_curves;
+    if let Some(layer) = doc
+        .pages
+        .first_mut()
+        .and_then(|page| page.layers.first_mut())
+    {
+        layer.shapes = shapes
+            .into_iter()
+            .map(|shape| move_to_crop_origin(shape, bounds))
+            .collect();
+    }
+    doc
+}
+
 /// A temporary document with each object cropped onto its own page.
 pub(crate) fn object_pages_document(app: &App, shapes: Vec<Shape>) -> Document {
     let mut doc = selection_export_base(app.doc(), app.page_rect());
@@ -154,6 +182,8 @@ pub(crate) fn export_document(app: &App, st: &ExportState) -> (Document, Rect) {
         area_document(app, area)
     } else if st.selection_only {
         selection_document(app)
+    } else if st.all_objects {
+        area_document(app, all_objects_bounds(app))
     } else {
         // Facing pages (#1972): each spread as one page, or each page
         // with what its facing page holds across the spine (and in the
@@ -184,7 +214,24 @@ pub(crate) fn export_document(app: &App, st: &ExportState) -> (Document, Rect) {
 
 /// `st` exports the spreads of facing pages as pages (#1972).
 pub(crate) fn exports_spreads(app: &App, st: &ExportState) -> bool {
-    st.spreads && !st.selection_only && app.engine.document().facing().is_some()
+    st.spreads && !st.selection_only && !st.all_objects && app.engine.document().facing().is_some()
+}
+
+/// The box that holds every shown object of the current page, those
+/// off the page too, outlines included (#5524); the page itself when it
+/// has none.
+pub(crate) fn all_objects_bounds(app: &App) -> Rect {
+    let doc = app.engine.document();
+    let mut out: Option<Rect> = None;
+    if let Ok(p) = doc.page(app.page) {
+        for l in p.layers.iter().filter(|l| l.visible) {
+            for s in l.shapes.iter().filter(|s| s.visible) {
+                let b = selection_shape_bounds(app, s);
+                out = Some(out.map_or(b, |o| o.union(b)));
+            }
+        }
+    }
+    out.unwrap_or_else(|| app.page_rect())
 }
 
 /// The indexes of the pages `st` exports from the drawing (#1382).
@@ -205,6 +252,48 @@ pub fn numbered_path(path: &Path, number: usize, ext: &str) -> std::path::PathBu
         .extension()
         .map_or(ext.to_string(), |e| e.to_string_lossy().to_string());
     path.with_file_name(format!("{stem}-{number}.{ext}"))
+}
+
+/// Where a page goes in an export that names each file with its page's
+/// name (#4674): "Cover.png" for a page named Cover, in the folder of
+/// `path`. A page without a name, or whose name is just its number
+/// ("Page 2"), keeps the numbered name; a name used already gets the
+/// page's number after it, so no file is written over another.
+pub fn page_named_path(
+    path: &Path,
+    name: &str,
+    number: usize,
+    ext: &str,
+    used: &mut std::collections::HashSet<String>,
+) -> std::path::PathBuf {
+    let ext = path
+        .extension()
+        .map_or(ext.to_string(), |e| e.to_string_lossy().to_string());
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    // "Page 2" on page 2: the name the page has from its number.
+    let numbered = clean.split_whitespace().count() == 2
+        && clean
+            .rsplit_once(' ')
+            .is_some_and(|(_, n)| n.parse::<usize>().is_ok_and(|n| n == number));
+    let plain = clean.is_empty() || numbered;
+    if plain {
+        return numbered_path(path, number, &ext);
+    }
+    let mut stem = clean.to_string();
+    if !used.insert(stem.to_lowercase()) {
+        stem = format!("{clean}-{number}");
+        used.insert(stem.to_lowercase());
+    }
+    path.with_file_name(format!("{stem}.{ext}"))
 }
 
 pub fn export(app: &mut App, path: &Path, st: &ExportState) -> Result<String, String> {
@@ -328,14 +417,33 @@ impl ExportWork {
         }
         let many = doc.pages.len() > 1;
         let mut written = Vec::with_capacity(doc.pages.len());
+        let mut used = std::collections::HashSet::new();
         for k in 0..doc.pages.len() {
-            let bytes = page_file(doc, k, ext, st, self.icc.as_deref())?;
-            let target = if many {
-                numbered_path(path, self.numbers.get(k).copied().unwrap_or(k + 1), ext)
+            // A format that holds every page, asked for a file a page
+            // (#4875): the drawing with that page alone.
+            let bytes = if st.one_file_can_hold_the_pages(ext) {
+                let mut one = doc.clone();
+                one.pages = doc.pages.get(k).cloned().into_iter().collect();
+                document_file_with(
+                    &one,
+                    ext,
+                    st,
+                    &self.title,
+                    self.profile.clone(),
+                    self.condition.clone(),
+                ).map(Some)?
+            } else {
+                None
+            };
+            let number = self.numbers.get(k).copied().unwrap_or(k + 1);
+            let target = if many && st.page_names {
+                page_named_path(path, &doc.pages[k].name, number, ext, &mut used)
+            } else if many {
+                numbered_path(path, number, ext)
             } else {
                 path.to_path_buf()
             };
-            written.push(write(&target, bytes)?);
+            written.push(match bytes { Some(bytes) => write(&target, bytes)?, None => write_page_file(doc, k, ext, st, self.icc.as_deref(), &target, self.keep_existing_files)? });
             done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(match (written.first(), written.last()) {
@@ -374,8 +482,9 @@ impl ExportWork {
             }
             let target = self.path.with_file_name(filename);
             self.doc.pages.push(page);
-            let result = page_file(&self.doc, 0, self.ext, &self.st, self.icc.as_deref())
-                .and_then(|bytes| write_export_file(&target, bytes, self.keep_existing_files));
+            let result = write_page_file(
+                &self.doc, 0, self.ext, &self.st, self.icc.as_deref(), &target, self.keep_existing_files,
+            );
             self.doc.pages.clear();
             match result {
                 Ok(_) => written += 1,
@@ -403,6 +512,43 @@ fn write_export_file(
         crate::files::write(path, bytes).map(|()| path.to_path_buf())
     }
     .map_err(|error| error.to_string())
+}
+
+fn write_page_file(
+    doc: &Document, k: usize, ext: &str, st: &ExportState, icc: Option<&[u8]>,
+    path: &Path, keep_existing: bool,
+) -> Result<std::path::PathBuf, String> {
+    if ext == "tif" && st.color_mode_for(ext) == ExportColorMode::Cmyk
+        && !crate::files::WEB && !crate::files::is_document_path(path)
+    {
+        let pid = doc.pages.get(k).ok_or("no page")?.id;
+        return crate::files::write_seekable_export(path, keep_existing, |file| {
+            write_cmyk_tiff_rows(file, doc, pid, st, icc).map_err(std::io::Error::other)
+        }).map_err(|error| error.to_string());
+    }
+    if matches!(ext, "png" | "tif") && st.color_mode_for(ext) != ExportColorMode::Cmyk
+        && !crate::files::WEB && !crate::files::is_document_path(path)
+    {
+        let page = doc.pages.get(k).ok_or("no page")?;
+        let fit = tracedraw_render::ViewTransform::whole_page(
+            page.size.width, page.size.height, st.render_dpi() / 25.4,
+        );
+        if u64::from(fit.0) * u64::from(fit.1) > STREAMED_PIXELS {
+            let plan = PngPlan {
+                mode: st.color_mode_for(ext), transparent: st.transparent && keeps_alpha(ext),
+                dpi: st.dpi, quality: if ext == "tif" { st.tiff_compression.min(3) as u8 } else { st.png_compression },
+            };
+            return crate::files::write_seekable_export(path, keep_existing, |file| {
+                write_streamed_picture(
+                    file, doc, page.id, fit, ext, plan, st.anti_alias, st.supersample_mode(),
+                    STRIP_PIXELS,
+                )
+                    .map_err(std::io::Error::other)
+            }).map_err(|error| error.to_string());
+        }
+    }
+    let bytes = page_file(doc, k, ext, st, icc)?;
+    write_export_file(path, bytes, keep_existing)
 }
 
 /// The PDF/X standard `st` asks of a file of format `ext`.
@@ -620,7 +766,7 @@ fn page_file(
         "ico" => {
             let page = doc.pages.get(k).ok_or("no page")?;
             let pm = render_ico(doc, page, st).ok_or("render failed")?;
-            encode_raster_with(&pm, ext, st.quality, st.webp_lossless)?
+            encode_raster_with(&pm, ext, st.quality, st.webp_lossless, st.tiff())?
         }
         _ => {
             let pid = doc.pages.get(k).ok_or("no page")?.id;
@@ -628,25 +774,39 @@ fn page_file(
                 // The inks of the page, as its separations print them
                 // (#1763).
                 ExportColorMode::Cmyk => {
-                    let (w, h, ink) = cmyk_pixels(doc, pid, st.render_dpi(), st.anti_alias)
-                        .ok_or("render failed")?;
+                    if ext == "tif" {
+                        let mut file = std::io::Cursor::new(Vec::new());
+                        write_cmyk_tiff_rows(&mut file, doc, pid, st, icc)?;
+                        return Ok(file.into_inner());
+                    }
+                    let (w, h, ink) =
+                        cmyk_pixels(doc, pid, st.render_dpi(), st.anti_alias, st.supersample_mode())
+                            .ok_or("render failed")?;
                     let bytes = if ext == "jpg" {
                         tracedraw_io::cmyk_bitmap::cmyk_jpeg(w, h, &ink, st.quality, st.dpi, icc)
+                    } else if ext == "tif" && st.transparent {
+                        // A see-through CMYK TIFF keeps its alpha (#6132):
+                        // the paper was written as no ink, opaque.
+                        let inks = with_alpha(doc, pid, st, (w, h), &ink)
+                            .ok_or("render failed")?;
+                        encode_tiff((w, h), &inks, TiffPixels::CmykA, st.dpi, st.tiff_compression, icc).ok()
                     } else {
-                        tracedraw_io::cmyk_bitmap::cmyk_tiff(w, h, &ink, st.dpi, icc)
+                        // One TIFF writer for every mode, compressed or
+                        // not, a BigTIFF past 4 GB (#4802, #5011).
+                        encode_tiff((w, h), &ink, TiffPixels::Cmyk, st.dpi, st.tiff_compression, icc).ok()
                     };
                     return bytes.ok_or_else(|| "CMYK encoding failed".to_string());
                 }
-                ExportColorMode::Gray if ext != "png" => {
-                    let pm = tracedraw_render::render_page_export_image_aa(
+                ExportColorMode::Gray if ext == "jpg" => {
+                    let pm = tracedraw_render::render_page_export_image_ssaa(
                         doc,
                         pid,
                         st.render_dpi(),
                         st.anti_alias,
+                        st.supersample_mode(),
                     )
                     .ok_or("render failed")?;
-                    let bytes =
-                        encode_gray(&on_white(&pm).ok_or("render failed")?, ext, st.quality)?;
+                    let bytes = encode_gray(&pm, ext, st.quality, st.tiff())?;
                     return Ok(record_dpi(bytes, ext, st.dpi));
                 }
                 // A PNG in grey, indexed or black and white is drawn as in
@@ -662,15 +822,21 @@ fn page_file(
             let pixels = u64::from(fit.0) * u64::from(fit.1);
             // A large picture is drawn and written a strip at a time, so
             // it is never whole in memory (#3039).
-            if matches!(ext, "png" | "tif") && pixels > STREAMED_PIXELS {
-                let transparent = st.transparent && ext == "png";
+            if ext == "tif" || ext == "png" && pixels > STREAMED_PIXELS {
+                let transparent = st.transparent && keeps_alpha(ext);
                 return streamed_picture(
                     doc,
                     pid,
                     fit,
                     ext,
-                    transparent,
-                    (st.dpi, st.anti_alias),
+                    PngPlan {
+                        mode: st.color_mode_for(ext),
+                        transparent,
+                        dpi: st.dpi,
+                        quality: if ext == "tif" { st.tiff_compression.min(3) as u8 } else { st.png_compression },
+                    },
+                    st.anti_alias,
+                    st.supersample_mode(),
                     STRIP_PIXELS,
                 );
             }
@@ -679,47 +845,42 @@ fn page_file(
             // to be drawn whole, and then the JPEG writer turned it down
             // for being wider than 65535 pixels (#3803).
             if fit.0.max(fit.1) > max_side(ext) || pixels > tracedraw_render::MAX_PIXELS {
-                return Err(too_large(fit.0, fit.1));
+                return Err(too_large(fit.0, fit.1, ext));
             }
-            let mut pm = tracedraw_render::render_page_export_image_aa(
-                doc,
-                pid,
-                st.render_dpi(),
-                st.anti_alias,
-            )
-            .ok_or("render failed")?;
-            if st.transparent && keeps_alpha(ext) {
-                // Re-render on a transparent background.
-                let p = doc.page(pid).map_err(|e| e.to_string())?;
-                let (w, h, view) = tracedraw_render::ViewTransform::whole_page(
-                    p.size.width,
-                    p.size.height,
-                    st.render_dpi() / 25.4,
-                );
-                pm = tracedraw_render::render_page(
+            let pm = if st.transparent && keeps_alpha(ext) {
+                tracedraw_render::render_page(
                     doc,
                     pid,
                     &tracedraw_render::RenderOptions {
-                        width: w,
-                        height: h,
-                        view,
-                        preview: None,
-                        wireframe: false,
+                        width: fit.0,
+                        height: fit.1,
+                        view: fit.2,
                         anti_alias: st.anti_alias,
+                        supersample: st.supersample_mode(),
                         ..tracedraw_render::RenderOptions::default()
                     },
                 )
-                .ok_or("render failed")?;
+            } else {
+                tracedraw_render::render_page_export_image_ssaa(
+                    doc,
+                    pid,
+                    st.render_dpi(),
+                    st.anti_alias,
+                    st.supersample_mode(),
+                )
+            }.ok_or("render failed")?;
+            if ext == "png" {
+                return encode_png_in_mode(&pm, PngPlan {
+                    mode: st.color_mode_for(ext),
+                    transparent: st.transparent,
+                    dpi: st.dpi,
+                    quality: st.png_compression,
+                });
             }
-            let bytes = match st.color_mode_for(ext) {
-                mode @ (ExportColorMode::Gray
-                | ExportColorMode::Paletted
-                | ExportColorMode::BlackWhite)
-                    if ext == "png" =>
-                {
-                    encode_png_in_mode(&pm, mode).ok_or("PNG encoding failed")?
-                }
-                _ => encode_raster_with(&pm, ext, st.quality, st.webp_lossless)?,
+            let bytes = if st.color_mode_for(ext) == ExportColorMode::Gray {
+                encode_gray(&pm, ext, st.quality, st.tiff())?
+            } else {
+                encode_raster_with(&pm, ext, st.quality, st.webp_lossless, st.tiff())?
             };
             // The file says its resolution, so it opens at the size
             // chosen in the dialog (#617).
@@ -728,21 +889,224 @@ fn page_file(
     })
 }
 
-/// A PNG of `pm` in a colour mode of its own (#4314): one channel of
-/// grey, a palette of at most 256 colours, or 1-bit black and white. A
-/// see-through background stays see-through.
-fn encode_png_in_mode(pm: &tiny_skia::Pixmap, mode: ExportColorMode) -> Option<Vec<u8>> {
-    let mut img = image::RgbaImage::new(pm.width(), pm.height());
-    for (out, p) in img.pixels_mut().zip(pm.pixels()) {
-        let c = p.demultiply();
-        *out = image::Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
+#[derive(Clone, Copy)]
+struct PngPlan {
+    mode: ExportColorMode,
+    transparent: bool,
+    dpi: f64,
+    quality: u8,
+}
+
+fn encode_png_in_mode(pm: &tiny_skia::Pixmap, plan: PngPlan) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_png_strips(&mut out, pm.width(), pm.height(), pm.height(), plan, &|_| Ok(pm))?;
+    Ok(out)
+}
+
+const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+fn rgba_pixel(pixel: tiny_skia::PremultipliedColorU8) -> [u8; 4] {
+    let c = pixel.demultiply();
+    [c.red(), c.green(), c.blue(), c.alpha()]
+}
+
+/// Use the identical encoder and row conversion for a whole pixmap
+/// and for a raster rendered in strips.
+fn write_png_strips<W: std::io::Write, P: std::borrow::Borrow<tiny_skia::Pixmap>>(
+    out: W,
+    w: u32,
+    h: u32,
+    rows: u32,
+    plan: PngPlan,
+    strip: &impl Fn(u32) -> Result<P, String>,
+) -> Result<(), String> {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use png::{BitDepth, ColorType};
+    let (color, depth) = match (plan.mode, plan.transparent) {
+        (ExportColorMode::Rgb, false) => (ColorType::Rgb, BitDepth::Eight),
+        (ExportColorMode::Rgb, true) => (ColorType::Rgba, BitDepth::Eight),
+        (ExportColorMode::Gray, false) => (ColorType::Grayscale, BitDepth::Eight),
+        (ExportColorMode::Gray | ExportColorMode::BlackWhite, true) => (ColorType::GrayscaleAlpha, BitDepth::Eight),
+        (ExportColorMode::BlackWhite, false) => (ColorType::Grayscale, BitDepth::One),
+        (ExportColorMode::Paletted, _) => (ColorType::Indexed, BitDepth::Eight),
+        (ExportColorMode::Cmyk, _) => return Err("PNG does not support CMYK pixels".into()),
+    };
+    if w == 0 || h == 0 || rows == 0 {
+        return Err("PNG dimensions are empty".into());
     }
-    match mode {
-        ExportColorMode::Gray => crate::bitmap_fx::encode_gray(&img),
-        ExportColorMode::Paletted => crate::bitmap_fx::encode_indexed_fitted(&img),
-        ExportColorMode::BlackWhite => crate::bitmap_fx::encode_bw(&img),
-        _ => None,
+    let mut palette: Vec<[u8; 4]> = Vec::new();
+    let mut index = HashMap::new();
+    let mut exact_index = true;
+    if color == ColorType::Indexed {
+        // A PNG has one palette before its pixels. The preliminary pass
+        // keeps an exact palette when possible and a bounded sample otherwise.
+        let stride = (u64::from(w) * u64::from(h)).div_ceil(16_384);
+        let mut sample = Vec::new();
+        let mut initial = Vec::new();
+        let mut soft_alpha = false;
+        let mut clear = false;
+        let mut y0 = 0u32;
+        while y0 < h {
+            let image = strip(y0)?;
+            let image = image.borrow();
+            if image.width() != w || image.height() != rows.min(h - y0) {
+                return Err("PNG strip has unexpected dimensions".into());
+            }
+            let start = u64::from(y0) * u64::from(w);
+            let offset = (stride - start % stride) % stride;
+            if let Ok(offset) = usize::try_from(offset) {
+                let step = usize::try_from(stride).unwrap_or(usize::MAX);
+                for p in image.pixels().iter().skip(offset).step_by(step) {
+                    let [r, g, b, a] = rgba_pixel(*p);
+                    if a != 0 { sample.push([r, g, b]); }
+                }
+            }
+            for p in image.pixels() {
+                let a = p.alpha();
+                clear |= a == 0;
+                soft_alpha |= a != 0 && a != 255;
+                if exact_index {
+                    let pixel = rgba_pixel(*p);
+                    if !index.contains_key(&pixel) {
+                        if palette.len() == 256 {
+                            exact_index = false;
+                            // Structured art can place its visible pixels
+                            // between every position of the regular sample.
+                            initial.extend(palette.iter().filter_map(|&[r, g, b, a]| {
+                                (a != 0).then_some([r, g, b])
+                            }));
+                            index.clear();
+                            palette.clear();
+                        } else {
+                            index.insert(pixel, palette.len() as u8);
+                            palette.push(pixel);
+                        }
+                    }
+                }
+            }
+            y0 = y0.saturating_add(rows);
+        }
+        if !exact_index {
+            sample.extend(initial);
+            let alpha_levels: &[u8] = if soft_alpha { &[64, 128, 192, 255] } else { &[255] };
+            if clear { palette.push([0, 0, 0, 0]); }
+            let count = ((256 - palette.len()) / alpha_levels.len()) as u32;
+            for [r, g, b] in crate::bitmap_modes::palette_from_sample(&sample, count, false) {
+                for &a in alpha_levels { palette.push([r, g, b, a]); }
+            }
+        }
     }
+    let mut enc = png::Encoder::new(out, w, h);
+    enc.set_color(color);
+    enc.set_depth(depth);
+    enc.set_compression(match plan.quality {
+        0..=33 => png::Compression::Fast,
+        34..=66 => png::Compression::Balanced,
+        _ => png::Compression::High,
+    });
+    let dpi = if plan.dpi.is_finite() && plan.dpi >= 1.0 { plan.dpi } else { 96.0 };
+    let per_metre = (dpi / 0.0254).round().min(f64::from(i32::MAX)) as u32;
+    enc.set_pixel_dims(Some(png::PixelDimensions { xppu: per_metre, yppu: per_metre, unit: png::Unit::Meter }));
+    // The renderer already transforms document working colours to sRGB.
+    // Tag those samples, not the document's unconverted working profile.
+    enc.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    if color == ColorType::Indexed {
+        if palette.is_empty() { return Err("PNG palette is empty".into()); }
+        enc.set_palette(palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>());
+        if let Some(last) = palette.iter().rposition(|c| c[3] != 255) {
+            enc.set_trns(palette[..=last].iter().map(|c| c[3]).collect::<Vec<_>>());
+        }
+    }
+    if plan.mode == ExportColorMode::BlackWhite && plan.transparent {
+        enc.add_text_chunk("TraceDraw color mode".into(), "BlackWhite".into()).map_err(|e| e.to_string())?;
+    }
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+    let mut row = Vec::new();
+    // Bound both memory and the number of nearest-colour searches on a
+    // photo: 5 bits per colour channel and 3 bits for opacity.
+    let mut nearest = if color == ColorType::Indexed && !exact_index {
+        vec![u16::MAX; 1 << 18]
+    } else {
+        Vec::new()
+    };
+    let clear_index = palette.iter().position(|c| c[3] == 0);
+    let mut y0 = 0u32;
+    while y0 < h {
+        let image = strip(y0)?;
+        let image = image.borrow();
+        if image.width() != w || image.height() != rows.min(h - y0) {
+            return Err("PNG strip has unexpected dimensions".into());
+        }
+        for (dy, pixels) in image.pixels().chunks_exact(w as usize).enumerate() {
+            row.clear();
+            if depth == BitDepth::One { row.resize((w as usize).div_ceil(8), 0); }
+            let y = y0 as usize + dy;
+            for (x, p) in pixels.iter().enumerate() {
+                let pixel @ [r, g, b, a] = rgba_pixel(*p);
+                let threshold = BAYER4[y % 4][x % 4];
+                if plan.mode == ExportColorMode::BlackWhite {
+                    let white = u16::from(gray_sample([r, g, b])) * 32 >= u16::from(2 * threshold + 1) * 255;
+                    if plan.transparent {
+                        row.extend_from_slice(&[if white { 255 } else { 0 }, a]);
+                    } else if white {
+                        row[x / 8] |= 0x80 >> (x % 8);
+                    }
+                } else {
+                    match color {
+                        ColorType::Rgb => row.extend_from_slice(&[r, g, b]),
+                        ColorType::Rgba => row.extend_from_slice(&pixel),
+                        ColorType::Grayscale => row.push(gray_sample([r, g, b])),
+                        ColorType::GrayscaleAlpha => row.extend_from_slice(&[gray_sample([r, g, b]), a]),
+                        ColorType::Indexed if exact_index => row.push(*index.get(&pixel)
+                            .ok_or("PNG palette samples changed between render passes")?),
+                        ColorType::Indexed => {
+                            let offset = (i32::from(threshold) * 2 - 15) * 2;
+                            let d = |v| (i32::from(v) + offset).clamp(0, 255) as u8;
+                            if a == 0 {
+                                row.push(clear_index.ok_or("PNG palette has no clear entry")? as u8);
+                                continue;
+                            }
+                            let [r5, g5, b5] = [d(r) >> 3, d(g) >> 3, d(b) >> 3];
+                            let a3 = a >> 5;
+                            let key = [r5, g5, b5].map(|v| (v << 3) | (v >> 2));
+                            let alpha = (a3 << 5) | (a3 << 2) | (a3 >> 1);
+                            let at = (usize::from(a3) << 15) | (usize::from(r5) << 10)
+                                | (usize::from(g5) << 5) | usize::from(b5);
+                            let i = if nearest[at] != u16::MAX { nearest[at] as u8 } else {
+                                let i = palette.iter().enumerate().min_by_key(|&(_, q)| {
+                                    let diff = |i: usize| (i32::from(key[i]) - i32::from(q[i])).pow(2);
+                                    if q[3] == 0 {
+                                        i32::MAX
+                                    } else {
+                                        diff(0) + diff(1) * 2 + diff(2)
+                                            + (i32::from(alpha) - i32::from(q[3])).pow(2) * 3
+                                    }
+                                }).map(|(i, _)| i as u8).ok_or("PNG palette is empty")?;
+                                nearest[at] = u16::from(i);
+                                i
+                            };
+                            row.push(i);
+                        }
+                    }
+                }
+            }
+            stream.write_all(&row).map_err(|e| e.to_string())?;
+        }
+        y0 = y0.saturating_add(rows);
+    }
+    stream.finish().map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
+}
+
+/// The pixels page `pid` takes at `dpi`.
+fn page_pixels(doc: &Document, pid: tracedraw_core::PageId, dpi: f64) -> u64 {
+    doc.page(pid).map_or(0, |p| {
+        let (w, h, _) =
+            tracedraw_render::ViewTransform::whole_page(p.size.width, p.size.height, dpi / 25.4);
+        u64::from(w) * u64::from(h)
+    })
 }
 
 /// Pages of more pixels than this are exported as PNG or TIFF a strip at
@@ -753,9 +1117,20 @@ const STREAMED_PIXELS: u64 = 1 << 26;
 /// (64 MB of RGBA).
 const STRIP_PIXELS: u64 = 1 << 24;
 
+/// When a picture of format `ext` whose longest side is `side` pixels at
+/// `dpi` is too large for the format, the highest resolution (whole dpi)
+/// at which it fits; `None` when it fits (#3039, #3803).
+pub(crate) fn most_dpi_for(ext: &str, side: u32, dpi: f64) -> Option<f64> {
+    let cap = max_side(ext);
+    if side <= cap || !(dpi.is_finite() && dpi > 0.0) {
+        return None;
+    }
+    Some((dpi * f64::from(cap) / f64::from(side)).floor().max(1.0))
+}
+
 /// The longest side, in pixels, a picture of format `ext` can have: JPEG
 /// and GIF store their sides in 16 bits, WebP in 14.
-fn max_side(ext: &str) -> u32 {
+pub(crate) fn max_side(ext: &str) -> u32 {
     match ext {
         "jpg" | "gif" => 65_535,
         "webp" => 16_383,
@@ -764,174 +1139,340 @@ fn max_side(ext: &str) -> u32 {
 }
 
 /// Why a picture of `w` x `h` pixels was not made.
-fn too_large(w: u32, h: u32) -> String {
-    format!(
-        "The picture ({w} x {h} pixels) is too large for this format: \
-         export it as PNG or TIFF, or at a lower resolution"
-    )
+fn too_large(w: u32, h: u32, ext: &str) -> String {
+    let advice = if matches!(ext, "png" | "tif") {
+        "lower the resolution or export a smaller area"
+    } else {
+        "export it as PNG or TIFF, or at a lower resolution"
+    };
+    format!("The picture ({w} x {h} pixels) is too large to render: {advice}")
+}
+
+/// The colours of an indexed picture of the page `pid` too large to be
+/// drawn whole (`w` x `h` pixels): the palette of the page drawn at most
+/// [`STREAMED_PIXELS`] / 16 pixels, as a page drawn whole is made
+/// indexed, 255 colours when one more is wanted for clear (#5009).
+fn streamed_palette(
+    doc: &Document,
+    pid: tracedraw_core::PageId,
+    (w, h): (u32, u32),
+    anti_alias: bool,
+    transparent: bool,
+) -> Option<Vec<[u8; 3]>> {
+    let p = doc.page(pid).ok()?;
+    let most = (STREAMED_PIXELS / 16) as f64;
+    let scale = (most / (f64::from(w) * f64::from(h))).sqrt().min(1.0);
+    let (sw, sh, view) = tracedraw_render::ViewTransform::whole_page(
+        p.size.width,
+        p.size.height,
+        f64::from(w) * scale / p.size.width.max(1e-9),
+    );
+    let small = tracedraw_render::render_page(
+        doc,
+        pid,
+        &tracedraw_render::RenderOptions {
+            width: sw,
+            height: sh,
+            view,
+            anti_alias,
+            ..Default::default()
+        },
+    )?;
+    let mut img = image::RgbaImage::new(sw, sh);
+    for (out, px) in img.pixels_mut().zip(small.pixels()) {
+        let c = px.demultiply();
+        // On white unless see-through, as the strips are.
+        let a = u32::from(c.alpha());
+        let on = |v: u8| ((u32::from(v) * a + 255 * (255 - a) + 127) / 255) as u8;
+        *out = if transparent {
+            image::Rgba([c.red(), c.green(), c.blue(), c.alpha()])
+        } else {
+            image::Rgba([on(c.red()), on(c.green()), on(c.blue()), 255])
+        };
+    }
+    let most = if transparent { 255 } else { 256 };
+    let settings = crate::bitmap_modes::PalettedSettings {
+        colors: most as u32,
+        dither: crate::bitmap_modes::Dither::None,
+        ..Default::default()
+    };
+    let mut palette = crate::bitmap_modes::build_palette(&img, &settings);
+    palette.truncate(most);
+    (!palette.is_empty()).then_some(palette)
+}
+
+/// The index of the colour of `palette` nearest `c`.
+fn nearest_index(palette: &[[u8; 3]], c: [u8; 3]) -> u8 {
+    palette
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, p)| {
+            (0..3)
+                .map(|k| (i32::from(p[k]) - i32::from(c[k])).pow(2))
+                .sum::<i32>()
+        })
+        .map_or(0, |(i, _)| i as u8)
 }
 
 /// The page `pid` as a PNG or TIFF (`ext`) file of `w` x `h` pixels drawn
 /// through `view`, saying it was made at `dpi`: drawn and encoded strips
 /// of at most `strip_pixels` pixels at a time, the same pixels as the page
-/// drawn whole, on white or (`transparent`, PNG only) on nothing. The
+/// drawn whole, on white or (`transparent`) on nothing. The
 /// page drawn whole took four times the picture's size in memory and
 /// failed above a billion pixels, so a banner of 180 ft exported at 50 or
 /// 72 dpi was not made (#3039). A TIFF of more than 4 GB is a BigTIFF.
+/// A PNG is written in its colour `mode` as a page drawn whole is: grey,
+/// indexed (the palette taken from the page drawn smaller) or 1-bit black
+/// and white, not in RGB whatever was chosen (#5009).
 fn streamed_picture(
+    doc: &Document,
+    pid: tracedraw_core::PageId,
+    fit: (u32, u32, tracedraw_render::ViewTransform),
+    ext: &str,
+    plan: PngPlan,
+    anti_alias: bool,
+    supersample: tracedraw_render::Supersample,
+    strip_pixels: u64,
+) -> Result<Vec<u8>, String> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    write_streamed_picture(
+        &mut file, doc, pid, fit, ext, plan, anti_alias, supersample, strip_pixels,
+    )?;
+    Ok(file.into_inner())
+}
+
+fn write_streamed_picture<W: std::io::Write + std::io::Seek>(
+    file: &mut W,
     doc: &Document,
     pid: tracedraw_core::PageId,
     (w, h, view): (u32, u32, tracedraw_render::ViewTransform),
     ext: &str,
-    transparent: bool,
-    (dpi, anti_alias): (f64, bool),
+    plan: PngPlan,
+    anti_alias: bool,
+    supersample: tracedraw_render::Supersample,
     strip_pixels: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("Invalid export dimensions".into());
+    }
     let opts = tracedraw_render::RenderOptions {
         width: w,
         height: h,
         view,
         anti_alias,
+        paper: !plan.transparent,
+        supersample,
         ..Default::default()
     };
+    let renderer = tracedraw_render::PageRowRenderer::new(doc, pid, &opts)
+        .ok_or_else(|| too_large(w, h, ext))?;
     // Whole multiples of 16 rows, as the coarse grid of procedural fills.
     let rows =
-        ((strip_pixels / u64::from(w)) / 16 * 16).clamp(16, u64::from(h).div_ceil(16) * 16) as u32;
-    let channels: usize = if transparent { 4 } else { 3 };
-    // Each strip's pixels, demultiplied, `channels` bytes each.
-    let strip = |y0: u32| -> Result<Vec<u8>, String> {
+        ((strip_pixels / u64::from(w)) / 16 * 16)
+            .clamp(16, (u64::from(h).div_ceil(16) * 16).min(u64::from(u32::MAX / 16 * 16))) as u32;
+    let strip = |y0: u32| -> Result<tiny_skia::Pixmap, String> {
         let band = rows.min(h - y0);
-        let objects = tracedraw_render::render_page_rows(doc, pid, &opts, y0, y0 + band)
-            .ok_or_else(|| too_large(w, h))?;
-        let pm = if transparent {
-            objects
-        } else {
-            let mut pm = tiny_skia::Pixmap::new(w, band).ok_or_else(|| too_large(w, h))?;
-            pm.fill(tiny_skia::Color::WHITE);
-            pm.draw_pixmap(
-                0,
-                0,
-                objects.as_ref(),
-                &Default::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
-            pm
-        };
-        let mut out = Vec::with_capacity(pm.pixels().len() * channels);
-        for p in pm.pixels() {
-            let d = p.demultiply();
-            out.extend_from_slice(&[d.red(), d.green(), d.blue(), d.alpha()][..channels]);
-        }
-        Ok(out)
+        let pm = renderer.rows(y0, y0 + band)
+            .ok_or_else(|| too_large(w, h, ext))?;
+        if plan.transparent { Ok(pm) } else { on_white(&pm).ok_or_else(|| too_large(w, h, ext)) }
     };
+    if ext == "png" {
+        return write_png_strips(file, w, h, rows, plan, &strip);
+    }
+    let dpi = plan.dpi;
     let dpi = if dpi.is_finite() && dpi >= 1.0 {
         dpi
     } else {
         96.0
     };
-    let mut file = std::io::Cursor::new(Vec::new());
-    if ext == "png" {
-        let mut enc = png::Encoder::new(&mut file, w, h);
-        enc.set_color(if transparent {
-            png::ColorType::Rgba
-        } else {
-            png::ColorType::Rgb
-        });
-        enc.set_depth(png::BitDepth::Eight);
-        let per_metre = (dpi / 0.0254).round().min(f64::from(i32::MAX)) as u32;
-        enc.set_pixel_dims(Some(png::PixelDimensions {
-            xppu: per_metre,
-            yppu: per_metre,
-            unit: png::Unit::Meter,
-        }));
-        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-        let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
-        let mut y0 = 0;
-        while y0 < h {
-            std::io::Write::write_all(&mut stream, &strip(y0)?).map_err(|e| e.to_string())?;
-            y0 += rows;
-        }
-        stream.finish().map_err(|e| e.to_string())?;
-        writer.finish().map_err(|e| e.to_string())?;
-    } else {
-        use tiff::encoder::{colortype, Rational, TiffEncoder, TiffKind};
-        fn write<K: TiffKind>(
-            mut enc: TiffEncoder<&mut std::io::Cursor<Vec<u8>>, K>,
-            (w, h, rows, dpi): (u32, u32, u32, f64),
-            strip: &dyn Fn(u32) -> Result<Vec<u8>, String>,
-        ) -> Result<(), String> {
-            let mut image = enc
-                .new_image::<colortype::RGB8>(w, h)
-                .map_err(|e| e.to_string())?;
-            image.resolution(
-                tiff::tags::ResolutionUnit::Inch,
-                Rational {
-                    n: (dpi * 100.0).round() as u32,
-                    d: 100,
-                },
-            );
-            image.rows_per_strip(rows).map_err(|e| e.to_string())?;
-            let mut y0 = 0;
-            while y0 < h {
-                image.write_strip(&strip(y0)?).map_err(|e| e.to_string())?;
-                y0 += rows;
+    use tiff::encoder::{colortype, TiffEncoder};
+        let dims = (w, h, rows, dpi, plan.transparent, plan.quality);
+        let gray = plan.mode == ExportColorMode::Gray;
+        let channels = (if gray { 1 } else { 3 }) + usize::from(plan.transparent);
+        let encoded_strip = |y| {
+            let pm = strip(y)?;
+            let mut bytes = Vec::with_capacity(pm.pixels().len() * channels);
+            for p in pm.pixels() {
+                let [r, g, b, a] = rgba_pixel(*p);
+                if gray { bytes.push(gray_sample([r, g, b])); }
+                else { bytes.extend_from_slice(&[r, g, b]); }
+                if plan.transparent { bytes.push(a); }
             }
-            image.finish().map_err(|e| e.to_string())
+            Ok(bytes)
+        };
+        // Classic TIFF counts both pixels and strip tables in 32 bits.
+        let bytes = (u64::from(w) * u64::from(h))
+            .saturating_mul(channels as u64)
+            // LZW can expand incompressible data. Leave room for it.
+            .saturating_mul(if plan.quality == 0 { 1 } else { 2 })
+            .saturating_add(u64::from(h.div_ceil(rows)) * 8);
+        match (gray, bytes > u64::from(u32::MAX) - (1 << 20)) {
+            (true, true) => write_tiff_strips::<_, _, colortype::Gray8>(TiffEncoder::new_big(file).map_err(|e| e.to_string())?, dims, None, &encoded_strip),
+            (false, true) => write_tiff_strips::<_, _, colortype::RGB8>(TiffEncoder::new_big(file).map_err(|e| e.to_string())?, dims, Some(srgb_tiff_profile()), &encoded_strip),
+            (true, false) => write_tiff_strips::<_, _, colortype::Gray8>(TiffEncoder::new(file).map_err(|e| e.to_string())?, dims, None, &encoded_strip),
+            (false, false) => write_tiff_strips::<_, _, colortype::RGB8>(TiffEncoder::new(file).map_err(|e| e.to_string())?, dims, Some(srgb_tiff_profile()), &encoded_strip),
         }
-        let dims = (w, h, rows, dpi);
-        // Classic TIFF counts its bytes in 32 bits.
-        if u64::from(w) * u64::from(h) * 3 > u64::from(u32::MAX) - (1 << 20) {
-            write(
-                TiffEncoder::new_big(&mut file).map_err(|e| e.to_string())?,
-                dims,
-                &strip,
-            )?;
-        } else {
-            write(
-                TiffEncoder::new(&mut file).map_err(|e| e.to_string())?,
-                dims,
-                &strip,
-            )?;
-        }
-    }
-    Ok(file.into_inner())
 }
 
-/// The output intent's profile for a PDF/X file: the CMYK profile picked
-/// under Colour Management, when there is one and it can be read.
+/// Matrix/TRC profile for the renderer's D50-adapted sRGB output.
+fn srgb_tiff_profile() -> &'static [u8] {
+    static PROFILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| {
+        let fixed = |v: f64| ((v * 65536.0).round() as i32).to_be_bytes();
+        let xyz = |values: [f64; 3]| {
+            let mut tag = b"XYZ \0\0\0\0".to_vec();
+            tag.extend(values.into_iter().flat_map(fixed));
+            tag
+        };
+        let mluc = |text: &str| {
+            let chars: Vec<_> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let mut tag = b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS".to_vec();
+            tag.extend((chars.len() as u32).to_be_bytes());
+            tag.extend(28u32.to_be_bytes());
+            tag.extend(chars);
+            tag
+        };
+        let mut trc = b"para\0\0\0\0\0\x03\0\0".to_vec();
+        trc.extend([2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045].into_iter().flat_map(fixed));
+        let tags = [
+            (*b"desc", mluc("TraceDraw sRGB")), (*b"cprt", mluc("TraceDraw generated profile")),
+            (*b"wtpt", xyz([0.9642, 1.0, 0.8249])),
+            (*b"rXYZ", xyz([0.436066, 0.222488, 0.013916])),
+            (*b"gXYZ", xyz([0.385147, 0.716873, 0.097076])),
+            (*b"bXYZ", xyz([0.143066, 0.060608, 0.714096])),
+            (*b"rTRC", trc.clone()), (*b"gTRC", trc.clone()), (*b"bTRC", trc),
+        ];
+        let mut profile = vec![0; 132 + 12 * tags.len()];
+        profile[8..12].copy_from_slice(&[4, 0x30, 0, 0]);
+        profile[12..24].copy_from_slice(b"mntrRGB XYZ ");
+        profile[24..36].copy_from_slice(&[0x07, 0xea, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        profile[36..40].copy_from_slice(b"acsp");
+        profile[64..68].copy_from_slice(&1u32.to_be_bytes());
+        for (part, v) in profile[68..80].chunks_exact_mut(4).zip([0.9642, 1.0, 0.8249]) {
+            part.copy_from_slice(&fixed(v));
+        }
+        profile[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+        for (i, (name, tag)) in tags.into_iter().enumerate() {
+            let entry = 132 + i * 12;
+            let offset = profile.len() as u32;
+            profile[entry..entry + 4].copy_from_slice(&name);
+            profile[entry + 4..entry + 8].copy_from_slice(&offset.to_be_bytes());
+            profile[entry + 8..entry + 12].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+            profile.extend(tag);
+            profile.resize(profile.len().next_multiple_of(4), 0);
+        }
+        let len = profile.len() as u32;
+        profile[..4].copy_from_slice(&len.to_be_bytes());
+        profile
+    })
+}
+
+#[test]
+fn rgb_tiff_profile_is_recognized() {
+    assert!(tracedraw_core::IccProfile::parse(srgb_tiff_profile()).is_ok());
+}
+
+use tiff::encoder::{colortype, Rational, TiffEncoder, TiffKind};
+fn write_tiff_strips<W: std::io::Write + std::io::Seek, K: TiffKind, C: colortype::ColorType<Inner = u8>>(
+    mut enc: TiffEncoder<W, K>,
+    (w, h, rows, dpi, alpha, compression): (u32, u32, u32, f64, bool, u8),
+    icc: Option<&[u8]>,
+    strip: &dyn Fn(u32) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    use tiff::encoder::compression::{CompressionAlgorithm, Compressor, Deflate, DeflateLevel, Lzw, Packbits};
+    use tiff::tags::Tag;
+    let (tag, mut compressor) = match compression {
+        0 => (1u16, Compressor::default()),
+        2 => (8, Compressor::Deflate(Deflate::with_level(DeflateLevel::Balanced))),
+        3 => (32773, Compressor::Packbits(Packbits {})),
+        _ => (5, Compressor::Lzw(Lzw {})),
+    };
+    // ImageEncoder::write_strip does not activate compression.
+    // Encode each strip here and let the directory writer record
+    // the offsets, with the correct width for TIFF or BigTIFF.
+    let mut dir = enc.image_directory().map_err(|e| e.to_string())?;
+    let mut offsets = Vec::new();
+    let mut counts = Vec::new();
+    let mut packed = Vec::new();
+    let mut y = 0;
+    while y < h {
+        let pixels = strip(y)?;
+        packed.clear();
+        let data = if tag == 1 { pixels.as_slice() } else {
+            compressor.write_to(&mut packed, &pixels).map_err(|e| e.to_string())?;
+            packed.as_slice()
+        };
+        let offset = dir.write_data(data).map_err(|e| e.to_string())?;
+        offsets.push(K::convert_offset(offset).map_err(|e| e.to_string())?);
+        counts.push(K::convert_offset(data.len() as u64).map_err(|e| e.to_string())?);
+        y = y.saturating_add(rows);
+    }
+    let mut bits = C::BITS_PER_SAMPLE.to_vec();
+    if alpha { bits.push(8); }
+    let dpi = Rational { n: (dpi * 100.0).round() as u32, d: 100 };
+    (|| -> tiff::TiffResult<()> {
+        dir.write_tag(Tag::ImageWidth, w)?;
+        dir.write_tag(Tag::ImageLength, h)?;
+        dir.write_tag(Tag::BitsPerSample, bits.as_slice())?;
+        dir.write_tag(Tag::Compression, tag)?;
+        dir.write_tag(Tag::PhotometricInterpretation, C::TIFF_VALUE.to_u16())?;
+        dir.write_tag(Tag::SamplesPerPixel, bits.len() as u16)?;
+        dir.write_tag(Tag::RowsPerStrip, rows)?;
+        dir.write_tag(Tag::StripOffsets, K::convert_slice(&offsets))?;
+        dir.write_tag(Tag::StripByteCounts, K::convert_slice(&counts))?;
+        dir.write_tag(Tag::XResolution, dpi.clone())?;
+        dir.write_tag(Tag::YResolution, dpi)?;
+        dir.write_tag(Tag::ResolutionUnit, 2u16)?;
+        if alpha { dir.write_tag(Tag::ExtraSamples, 2u16)?; }
+        if let Some(icc) = icc { dir.write_tag(Tag::IccProfile, icc)?; }
+        dir.finish()
+    })().map_err(|e| e.to_string())
+}
+
+/// The output intent's profile for a PDF/X file: the drawing's own CMYK
+/// profile when it carries one, else the one picked under Colour
+/// Management when the file is made for it; none when the drawing names
+/// another press, whose registered name then stands alone (#3829).
 pub(crate) fn pdfx_profile(app: &App, standard: tracedraw_io::pdf::PdfStandard) -> Option<Vec<u8>> {
     if standard == tracedraw_io::pdf::PdfStandard::None {
         return None;
     }
-    let p = app.settings.color.cmyk_profile_path.trim().to_string();
-    (!p.is_empty())
+    if let Some(p) = app.doc().cmyk_profile.as_ref() {
+        return Some(p.data.to_vec());
+    }
+    let c = &app.settings.color;
+    let p = c.cmyk_profile_path.trim().to_string();
+    (!p.is_empty() && drawing_output_condition(app) == c.cmyk_profile.trim())
         .then(|| crate::files::read(&p).ok())
         .flatten()
 }
 
+/// The name of the built-in CMYK conversion, which stands for no press.
+const GENERIC_CMYK: &str = "Generic CMYK (open)";
+
 /// The printing condition a PDF/X file is made for when none is typed
-/// (#3829): the CMYK profile embedded as its output intent, the one
-/// picked under Colour Management, else the drawing's own CMYK profile,
-/// the one its CMYK colours were chosen in (File > New's colour settings,
-/// or the profile a `.cdr` carries). It was "FOGRA39" whatever the
-/// drawing's profile.
+/// (#3829): the drawing's own CMYK profile, the one its CMYK colours
+/// were chosen in (the profile a `.cdr` carries or that Colour
+/// Management assigned, else File > New's colour settings), else the one
+/// picked under Colour Management. It was "FOGRA39" whatever the
+/// drawing's profile, and then the profile picked under Colour
+/// Management even for a drawing made for another press.
 pub(crate) fn drawing_output_condition(app: &App) -> String {
     let c = &app.settings.color;
     let picked = c.cmyk_profile.trim();
-    if !c.cmyk_profile_path.trim().is_empty() && !picked.is_empty() {
-        return picked.to_string();
-    }
     let doc = app.doc();
-    [
-        doc.cmyk_profile.as_ref().map(|p| p.name.trim()).unwrap_or(""),
-        doc.metadata.cmyk_profile.trim(),
-        picked,
-    ]
-    .into_iter()
-    .find(|n| !n.is_empty())
-    .unwrap_or("")
-    .to_string()
+    let carried = doc.cmyk_profile.as_ref().map(|p| p.name.trim()).unwrap_or("");
+    let named = doc.metadata.cmyk_profile.trim();
+    let named = if named == GENERIC_CMYK && !picked.is_empty() {
+        ""
+    } else {
+        named
+    };
+    [carried, named, picked]
+        .into_iter()
+        .find(|n| !n.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The output condition typed, else the one the drawing stands for
@@ -987,27 +1528,14 @@ pub(crate) fn cmyk_pixels(
     pid: tracedraw_core::PageId,
     dpi: f64,
     anti_alias: bool,
+    supersample: tracedraw_render::Supersample,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let mut one = if doc.master.iter().any(|l| l.page_range.is_some()) {
-        let index = doc.pages.iter().position(|p| p.id == pid)?;
-        doc.with_master_layers_on_pages(&[index])
-    } else {
-        let mut one = doc.clone();
-        one.pages.retain(|p| p.id == pid);
-        one
-    };
-    let mut page = one.page(pid).ok()?.clone();
-    for layer in page.layers.iter_mut() {
-        for s in layer.shapes.iter_mut() {
-            map_colors(s, &spot_as_cmyk);
-            crate::picture_plates::fit_pictures_to(s, dpi);
-        }
-    }
+    let (mut one, page) = prepare_cmyk_page(doc, pid, dpi)?;
     let mut out: Option<(u32, u32, Vec<u8>)> = None;
     for ink in 0..4 {
         *one.pages.first_mut()? = plate_page(&page, Plate::Process(ink));
-        let pm = on_white(&tracedraw_render::render_page_export_image_aa(
-            &one, pid, dpi, anti_alias,
+        let pm = on_white(&tracedraw_render::render_page_export_image_ssaa(
+            &one, pid, dpi, anti_alias, supersample,
         )?)?;
         let (w, h) = (pm.width(), pm.height());
         let (ow, oh, buf) =
@@ -1023,26 +1551,131 @@ pub(crate) fn cmyk_pixels(
     out
 }
 
-/// The grey of each pixel of an opaque `pm`, through the colour
-/// management's Grayscale conversion, each distinct colour once.
+fn prepare_cmyk_page(doc: &Document, pid: tracedraw_core::PageId, dpi: f64) -> Option<(Document, tracedraw_core::Page)> {
+    let one = if doc.master.iter().any(|l| l.page_range.is_some()) {
+        let index = doc.pages.iter().position(|p| p.id == pid)?;
+        doc.with_master_layers_on_pages(&[index])
+    } else {
+        let mut one = doc.clone();
+        one.pages.retain(|p| p.id == pid);
+        one
+    };
+    let mut page = one.page(pid).ok()?.clone();
+    for layer in page.layers.iter_mut() {
+        for s in layer.shapes.iter_mut() {
+            map_colors(s, &spot_as_cmyk);
+            crate::picture_plates::fit_pictures_to(s, dpi);
+        }
+    }
+    Some((one, page))
+}
+
+fn write_cmyk_tiff_rows<W: std::io::Write + std::io::Seek>(
+    file: &mut W, doc: &Document, pid: tracedraw_core::PageId,
+    st: &ExportState, icc: Option<&[u8]>,
+) -> Result<(), String> {
+    use tiff::encoder::{colortype::CMYK8, TiffEncoder};
+    let (plate_doc, page) = prepare_cmyk_page(doc, pid, st.render_dpi()).ok_or("no page")?;
+    let (w, h, view) = tracedraw_render::ViewTransform::whole_page(
+        page.size.width, page.size.height, st.render_dpi() / 25.4,
+    );
+    if w == 0 || h == 0 { return Err("Invalid export dimensions".into()); }
+    let opts = tracedraw_render::RenderOptions {
+        width: w,
+        height: h,
+        view,
+        paper: true,
+        anti_alias: st.anti_alias,
+        supersample: st.supersample_mode(),
+        ..Default::default()
+    };
+    let plates: [Document; 4] = std::array::from_fn(|ink| {
+        let mut doc = plate_doc.clone();
+        if let Some(p) = doc.pages.first_mut() { *p = plate_page(&page, Plate::Process(ink)); }
+        doc
+    });
+    let renderers: Vec<_> = plates.iter().map(|plate| {
+        tracedraw_render::PageRowRenderer::new(plate, pid, &opts)
+            .ok_or_else(|| too_large(w, h, "tif"))
+    }).collect::<Result<_, _>>()?;
+    let rows = (STRIP_PIXELS / u64::from(w) / 16 * 16).max(16).min(u64::from(h)) as u32;
+    let strip = |y: u32| {
+        let end = y.saturating_add(rows).min(h);
+        let len = usize::try_from(u64::from(w) * u64::from(end - y)).ok()
+            .and_then(|len| len.checked_mul(4)).ok_or_else(|| too_large(w, h, "tif"))?;
+        let mut ink = vec![0; len];
+        for (channel, renderer) in renderers.iter().enumerate() {
+            let pm = renderer.rows(y, end).ok_or_else(|| too_large(w, h, "tif"))?;
+            for (out, p) in ink.chunks_exact_mut(4).zip(pm.pixels()) {
+                out[channel] = p.alpha().saturating_sub(p.red());
+            }
+        }
+        Ok(ink)
+    };
+    let dpi = if st.dpi.is_finite() && st.dpi >= 1.0 { st.dpi } else { 96.0 };
+    let dims = (w, h, rows, dpi, false, st.tiff_compression.min(3) as u8);
+    let upper = (u64::from(w) * u64::from(h)).saturating_mul(8)
+        .saturating_add(u64::from(h.div_ceil(rows)) * 16);
+    if upper > u64::from(u32::MAX) - (1 << 20) {
+        write_tiff_strips::<_, _, CMYK8>(TiffEncoder::new_big(file).map_err(|e| e.to_string())?, dims, icc, &strip)
+    } else {
+        write_tiff_strips::<_, _, CMYK8>(TiffEncoder::new(file).map_err(|e| e.to_string())?, dims, icc, &strip)
+    }
+}
+
+/// Convert rendered sRGB to grey using linear-light luminance, then
+/// apply the sRGB transfer curve. The RGB working ICC transform has
+/// already been applied by the renderer and must not be applied twice.
+fn gray_sample(rgb: [u8; 3]) -> u8 {
+    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| {
+        let v = i as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }));
+    let [r, g, b] = rgb.map(|v| linear[usize::from(v)]);
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let g = if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+    (g * 255.0).round() as u8
+}
+
+/// The grey of each pixel of an opaque `pm`, in the same transfer
+/// curve as the grayscale PNG path.
 fn gray_pixels(pm: &tiny_skia::Pixmap) -> Vec<u8> {
-    let mut known: std::collections::HashMap<[u8; 3], u8> = std::collections::HashMap::new();
     pm.pixels()
         .iter()
-        .map(|p| {
-            let rgb = [p.red(), p.green(), p.blue()];
-            *known.entry(rgb).or_insert_with(|| {
-                match tracedraw_core::Color::rgb8(rgb[0], rgb[1], rgb[2]).convert_to("Grayscale") {
-                    tracedraw_core::Color::Gray { v } => (v.clamp(0.0, 1.0) * 255.0).round() as u8,
-                    _ => 0,
-                }
-            })
-        })
+        .map(|p| gray_sample([p.red(), p.green(), p.blue()]))
         .collect()
 }
 
+/// A rendered page as a grey TIFF with its alpha (#5011): each pixel's
+/// grey of its own colour, not of the colour over white.
+fn encode_gray_alpha(pm: &tiny_skia::Pixmap, tiff: (usize, f64)) -> Result<Vec<u8>, String> {
+    let (w, h) = (pm.width(), pm.height());
+    let mut flat = tiny_skia::Pixmap::new(w, h).ok_or("image buffer")?;
+    for (o, p) in flat.pixels_mut().iter_mut().zip(pm.pixels()) {
+        let d = p.demultiply();
+        *o = tiny_skia::ColorU8::from_rgba(d.red(), d.green(), d.blue(), 255).premultiply();
+    }
+    let grey = gray_pixels(&flat);
+    let data: Vec<u8> = grey
+        .iter()
+        .zip(pm.pixels())
+        .flat_map(|(g, p)| [*g, p.alpha()])
+        .collect();
+    encode_tiff((w, h), &data, TiffPixels::GrayA, tiff.1, tiff.0, None)
+}
+
 /// An opaque rendered page as a one-channel JPEG (at `quality`) or TIFF.
-fn encode_gray(pm: &tiny_skia::Pixmap, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
+fn encode_gray(
+    pm: &tiny_skia::Pixmap,
+    ext: &str,
+    quality: u8,
+    tiff: (usize, f64),
+) -> Result<Vec<u8>, String> {
+    if ext != "jpg" {
+        let (w, h) = (pm.width(), pm.height());
+        return encode_tiff((w, h), &gray_pixels(pm), TiffPixels::Gray, tiff.1, tiff.0, None);
+    }
     let img = image::GrayImage::from_raw(pm.width(), pm.height(), gray_pixels(pm))
         .ok_or("image buffer")?;
     let mut out = std::io::Cursor::new(Vec::new());
@@ -1155,7 +1788,226 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// True when the export format `ext` keeps transparency.
 pub fn keeps_alpha(ext: &str) -> bool {
-    matches!(ext, "png" | "webp" | "gif" | "ico" | "jxl")
+    matches!(ext, "png" | "webp" | "gif" | "ico" | "jxl" | "tif")
+}
+
+/// TIFF: how the pixels are compressed (#4802), an index: 0 none, 1 LZW,
+/// 2 ZIP (Deflate). Both are lossless and every TIFF reader of note
+/// reads them.
+pub const TIFF_COMPRESSIONS: usize = 4;
+
+/// The name of the TIFF compression `i` (see [`TIFF_COMPRESSIONS`]).
+pub fn tiff_compression_label(i: usize) -> String {
+    match i {
+        1 => "LZW".to_string(),
+        2 => "ZIP".to_string(),
+        3 => "PackBits".to_string(),
+        _ => crate::i18n::tr("dialog.tiff_compression_none"),
+    }
+}
+
+fn tiff_compression(i: usize) -> tiff::encoder::Compression {
+    use tiff::encoder::{Compression, DeflateLevel};
+    match i {
+        1 => Compression::Lzw,
+        2 => Compression::Deflate(DeflateLevel::Balanced),
+        3 => Compression::Packbits,
+        _ => Compression::Uncompressed,
+    }
+}
+
+/// The pixels a TIFF holds (#4802).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TiffPixels {
+    Gray,
+    /// Grey with its alpha (#5011).
+    GrayA,
+    Rgb,
+    Rgba,
+    /// Ink coverages, 0 = no ink.
+    Cmyk,
+    /// Ink coverages and an alpha: a see-through CMYK TIFF (#6132).
+    CmykA,
+}
+
+impl TiffPixels {
+    fn samples(self) -> u64 {
+        match self {
+            TiffPixels::Gray => 1,
+            TiffPixels::GrayA => 2,
+            TiffPixels::Rgb => 3,
+            TiffPixels::Rgba | TiffPixels::Cmyk => 4,
+            TiffPixels::CmykA => 5,
+        }
+    }
+}
+
+/// Grey and alpha, 8 bits each: the TIFF writer has no such colour type
+/// of its own (#5011). The alpha is marked unassociated where it is
+/// written.
+struct GrayA8;
+
+impl tiff::encoder::colortype::ColorType for GrayA8 {
+    type Inner = u8;
+    const TIFF_VALUE: tiff::tags::PhotometricInterpretation =
+        tiff::tags::PhotometricInterpretation::BlackIsZero;
+    const BITS_PER_SAMPLE: &'static [u16] = &[8, 8];
+    const SAMPLE_FORMAT: &'static [tiff::tags::SampleFormat] = &[tiff::tags::SampleFormat::Uint; 2];
+
+    fn horizontal_predict(row: &[u8], result: &mut Vec<u8>) {
+        let (start, rest) = row.split_at(row.len().min(2));
+        result.extend_from_slice(start);
+        result.extend(row.iter().zip(rest).map(|(prev, cur)| cur.wrapping_sub(*prev)));
+    }
+}
+
+/// Whether `bytes` of pixels need a BigTIFF: a classic TIFF counts its
+/// offsets in 32 bits, so a file of 4 GB or more cannot be one (#5011).
+fn needs_big_tiff(bytes: u64) -> bool {
+    bytes > u64::from(u32::MAX) - (16 << 20)
+}
+
+/// The resolution as the TIFF writer takes it, dots per inch.
+fn tiff_resolution(dpi: f64) -> tiff::encoder::Rational {
+    let dpi = if dpi.is_finite() && dpi >= 1.0 { dpi } else { 96.0 };
+    tiff::encoder::Rational {
+        n: (dpi * 100.0).round().min(f64::from(u32::MAX)) as u32,
+        d: 100,
+    }
+}
+
+/// `w` x `h` pixels of `kind` as a TIFF compressed with `compression`
+/// (an index, see [`TIFF_COMPRESSIONS`]), recording `dpi` and, for CMYK,
+/// carrying `icc` (#4802). Every colour mode goes through here, in strips
+/// the writer bounds, and pixels of 4 GB or more make a BigTIFF (#5011).
+fn encode_tiff(
+    (w, h): (u32, u32),
+    data: &[u8],
+    kind: TiffPixels,
+    dpi: f64,
+    compression: usize,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    use tiff::encoder::{colortype, TiffEncoder, TiffKind};
+    fn write<K: TiffKind, C: colortype::ColorType<Inner = u8>>(
+        enc: TiffEncoder<&mut std::io::Cursor<Vec<u8>>, K>,
+        (w, h): (u32, u32),
+        data: &[u8],
+        kind: TiffPixels,
+        (dpi, compression, icc): (f64, usize, Option<&[u8]>),
+    ) -> Result<(), String> {
+        let mut enc = enc.with_compression(tiff_compression(compression));
+        let mut image = enc.new_image::<C>(w, h).map_err(|e| e.to_string())?;
+        image.resolution(tiff::tags::ResolutionUnit::Inch, tiff_resolution(dpi));
+        let tag = |image: &mut tiff::encoder::ImageEncoder<_, C, K>,
+                   t: tiff::tags::Tag,
+                   v: &[u16]|
+         -> Result<(), String> {
+            image.encoder().write_tag(t, v).map_err(|e| e.to_string())
+        };
+        match kind {
+            // Unassociated alpha: the colours are each pixel's own.
+            TiffPixels::GrayA | TiffPixels::Rgba => {
+                tag(&mut image, tiff::tags::Tag::ExtraSamples, &[2])?
+            }
+            // InkSet 1: cyan, magenta, yellow and black.
+            TiffPixels::Cmyk => tag(&mut image, tiff::tags::Tag::Unknown(332), &[1])?,
+            TiffPixels::CmykA => {
+                tag(&mut image, tiff::tags::Tag::Unknown(332), &[1])?;
+                tag(&mut image, tiff::tags::Tag::ExtraSamples, &[2])?
+            }
+            _ => {}
+        }
+        if let (TiffPixels::Cmyk | TiffPixels::CmykA, Some(icc)) =
+            (kind, icc.filter(|i| !i.is_empty()))
+        {
+            image
+                .encoder()
+                .write_tag(tiff::tags::Tag::IccProfile, icc)
+                .map_err(|e| e.to_string())?;
+        }
+        image.write_data(data).map_err(|e| e.to_string())
+    }
+    let need = u64::from(w) * u64::from(h) * kind.samples();
+    if (data.len() as u64) < need {
+        return Err("TIFF pixels short".to_string());
+    }
+    let mut file = std::io::Cursor::new(Vec::new());
+    let o = (dpi, compression, icc);
+    macro_rules! go {
+        ($c:ty) => {
+            if needs_big_tiff(need) {
+                write::<_, $c>(
+                    TiffEncoder::new_big(&mut file).map_err(|e| e.to_string())?,
+                    (w, h),
+                    data,
+                    kind,
+                    o,
+                )
+            } else {
+                write::<_, $c>(
+                    TiffEncoder::new(&mut file).map_err(|e| e.to_string())?,
+                    (w, h),
+                    data,
+                    kind,
+                    o,
+                )
+            }
+        };
+    }
+    match kind {
+        TiffPixels::Gray => go!(colortype::Gray8),
+        TiffPixels::GrayA => go!(GrayA8),
+        TiffPixels::Rgb => go!(colortype::RGB8),
+        TiffPixels::Rgba => go!(colortype::RGBA8),
+        TiffPixels::Cmyk => go!(colortype::CMYK8),
+        TiffPixels::CmykA => go!(colortype::CMYKA8),
+    }?;
+    Ok(file.into_inner())
+}
+
+/// The inks of page `pid` (`ink`, 4 bytes a pixel, as [`cmyk_pixels`]
+/// gives them, the paper no ink) with an alpha: what the page covers,
+/// drawn on nothing. Each pixel's inks are its own, not thinned by how
+/// much of it is covered (unassociated alpha), as a see-through TIFF
+/// keeps them (#6132). None when the two pictures are not the same size.
+fn with_alpha(
+    doc: &Document,
+    pid: tracedraw_core::PageId,
+    st: &ExportState,
+    (w, h): (u32, u32),
+    ink: &[u8],
+) -> Option<Vec<u8>> {
+    let p = doc.page(pid).ok()?;
+    let (cw, ch, view) =
+        tracedraw_render::ViewTransform::whole_page(p.size.width, p.size.height, st.render_dpi() / 25.4);
+    if (cw, ch) != (w, h) {
+        return None;
+    }
+    let clear = tracedraw_render::render_page(
+        doc,
+        pid,
+        &tracedraw_render::RenderOptions {
+            width: w,
+            height: h,
+            view,
+            anti_alias: st.anti_alias,
+            ..tracedraw_render::RenderOptions::default()
+        },
+    )?;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 5);
+    for (px, c) in ink.chunks_exact(4).zip(clear.pixels()) {
+        let a = c.alpha();
+        for &v in px {
+            out.push(if a == 0 {
+                0
+            } else {
+                (u32::from(v) * 255 / u32::from(a)).min(255) as u8
+            });
+        }
+        out.push(a);
+    }
+    Some(out)
 }
 
 /// Fit the page into a square icon, preserving its proportions. Draw into
@@ -1200,6 +2052,7 @@ fn render_ico(
                 stretch_y: 1.0,
             },
             anti_alias: st.anti_alias,
+            supersample: st.supersample_mode(),
             ..RenderOptions::default()
         },
     )?;
@@ -1241,6 +2094,7 @@ pub fn preview(app: &App, st: &ExportState, max_px: u32) -> Option<tiny_skia::Pi
             view,
             preview: None,
             wireframe: false,
+            supersample: st.supersample_mode(),
             ..tracedraw_render::RenderOptions::default()
         },
     )?;
@@ -1332,49 +2186,129 @@ pub fn estimated_size(app: &App, st: &ExportState, preview: &tiny_skia::Pixmap) 
         "pdf" => estimated_pdf_size(app, st),
         "ai" => Some(tracedraw_io::pdf::document_to_pdf(&doc).len()),
         "ico" => Some(
-            encode_raster_with(preview, ext, st.quality, st.webp_lossless)
+            encode_raster_with(preview, ext, st.quality, st.webp_lossless, st.tiff())
                 .ok()?
                 .len()
                 * pages,
         ),
         "png" | "jpg" | "bmp" | "tif" | "webp" | "gif" | "psd" | "jxl" => {
-            let enc = if ext == "psd" { "tif" } else { ext };
-            let (w, h) = (preview.width(), preview.height());
-            let bytes = match st.color_mode_for(ext) {
-                ExportColorMode::Rgb => {
-                    encode_raster_with(preview, enc, st.quality, st.webp_lossless).ok()?
-                }
-                mode @ (ExportColorMode::Gray
-                | ExportColorMode::Paletted
-                | ExportColorMode::BlackWhite)
-                    if ext == "png" =>
-                {
-                    encode_png_in_mode(preview, mode)?
-                }
-                ExportColorMode::Gray => encode_gray(preview, ext, st.quality).ok()?,
-                ExportColorMode::Paletted | ExportColorMode::BlackWhite => {
-                    encode_raster_with(preview, enc, st.quality, st.webp_lossless).ok()?
-                }
-                ExportColorMode::Cmyk if ext == "jpg" => tracedraw_io::cmyk_bitmap::cmyk_jpeg(
-                    w,
-                    h,
-                    &ink_pixels(preview),
-                    st.quality,
-                    st.dpi,
-                    None,
-                )?,
-                ExportColorMode::Cmyk => {
-                    tracedraw_io::cmyk_bitmap::cmyk_tiff(w, h, &ink_pixels(preview), st.dpi, None)?
-                }
-            }
-            .len() as f64;
+
             let dpi = st.render_dpi();
             let full = (bounds.width() / 25.4 * dpi) * (bounds.height() / 25.4 * dpi);
-            let shown = (preview.width() as f64 * preview.height() as f64).max(1.0);
-            Some((bytes * full / shown * pages as f64) as usize)
+            let area = |pm: &tiny_skia::Pixmap| (pm.width() as f64 * pm.height() as f64).max(1.0);
+            // Rows of the picture drawn at its own resolution, encoded:
+            // a compressed picture does not grow with its pixel count, so
+            // the preview scaled by the pixel count gave three or four
+            // times the real size (#6152: about 1 MB shown for a 94 KB
+            // PNG, taken for a loss of quality).
+            let one = match sampled_raster_bytes(app, st, ext) {
+                Some(b) => b,
+                None => raster_bytes(st, ext, preview)? * full / area(preview),
+            };
+            Some((one * pages as f64) as usize)
         }
         _ => None,
     }
+}
+
+/// About the bytes the export of `st` as `ext` takes, from bands of
+/// rows across its first page drawn at the export's resolution and
+/// encoded as the export is, scaled to all its rows; `None` for a
+/// picture too wide to sample.
+fn sampled_raster_bytes(app: &App, st: &ExportState, ext: &str) -> Option<f64> {
+    /// The pixels drawn for the estimate, all bands together.
+    const SAMPLE: u64 = 1 << 20;
+    const BANDS: u32 = 8;
+    let (doc, _) = export_document(app, st);
+    let page = doc.pages.first()?;
+    let (w, h, view) = tracedraw_render::ViewTransform::whole_page(
+        page.size.width,
+        page.size.height,
+        st.render_dpi() / 25.4,
+    );
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let whole = u64::from(w) * u64::from(h);
+    let rows = (SAMPLE / u64::from(BANDS) / u64::from(w)).min(u64::from(h)) as u32;
+    if whole > SAMPLE && rows < 8 {
+        return None;
+    }
+    let opts = tracedraw_render::RenderOptions {
+        width: w,
+        height: h,
+        view,
+        anti_alias: st.anti_alias,
+        ..Default::default()
+    };
+    let band = |y0: u32, n: u32| -> Option<tiny_skia::Pixmap> {
+        let objects = tracedraw_render::render_page_rows(&doc, page.id, &opts, y0, y0 + n)?;
+        if st.transparent && keeps_alpha(ext) {
+            return Some(objects);
+        }
+        let mut pm = tiny_skia::Pixmap::new(w, n)?;
+        pm.fill(tiny_skia::Color::WHITE);
+        pm.draw_pixmap(
+            0,
+            0,
+            objects.as_ref(),
+            &Default::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        Some(pm)
+    };
+    if whole <= SAMPLE {
+        return raster_bytes(st, ext, &band(0, h)?);
+    }
+    // What a file holds whatever its pixels (its header).
+    let empty = raster_bytes(st, ext, &tiny_skia::Pixmap::new(8, 8)?)?;
+    let mut bytes = 0.0;
+    for i in 0..BANDS {
+        let y0 = ((u64::from(h - rows) * u64::from(i)) / u64::from(BANDS - 1)) as u32;
+        bytes += (raster_bytes(st, ext, &band(y0, rows)?)? - empty).max(0.0);
+    }
+    Some(empty + bytes * f64::from(h) / f64::from(rows * BANDS))
+}
+
+/// The bytes picture `pm` takes in format `ext` with the colour mode,
+/// quality and compression of `st`.
+fn raster_bytes(st: &ExportState, ext: &str, pm: &tiny_skia::Pixmap) -> Option<f64> {
+    let preview = pm;
+    let enc = if ext == "psd" { "tif" } else { ext };
+    let (w, h) = (preview.width(), preview.height());
+    let bytes = match st.color_mode_for(ext) {
+        mode if ext == "png" => encode_png_in_mode(preview, PngPlan {
+            mode,
+            transparent: st.transparent,
+            dpi: st.dpi,
+            quality: st.png_compression,
+        }).ok()?,
+        ExportColorMode::Rgb => {
+            encode_raster_with(preview, enc, st.quality, st.webp_lossless, st.tiff()).ok()?
+        }
+        ExportColorMode::Gray => encode_gray(preview, ext, st.quality, st.tiff()).ok()?,
+        ExportColorMode::Paletted | ExportColorMode::BlackWhite => {
+            encode_raster_with(preview, enc, st.quality, st.webp_lossless, st.tiff()).ok()?
+        }
+        ExportColorMode::Cmyk if ext == "jpg" => tracedraw_io::cmyk_bitmap::cmyk_jpeg(
+            w,
+            h,
+            &ink_pixels(preview),
+            st.quality,
+            st.dpi,
+            None,
+        )?,
+        ExportColorMode::Cmyk if st.tiff_compression != 0 => {
+            encode_tiff((w, h), &ink_pixels(preview), TiffPixels::Cmyk, st.dpi, st.tiff_compression, None)
+                .ok()?
+        }
+        ExportColorMode::Cmyk => {
+            tracedraw_io::cmyk_bitmap::cmyk_tiff(w, h, &ink_pixels(preview), st.dpi, None)?
+        }
+    }
+    .len();
+    Some(bytes as f64)
 }
 
 /// A byte count for people: "820 KB", "1.4 MB".
@@ -1413,7 +2347,7 @@ fn near_lossless(img: &mut image::RgbaImage, quality: u8) {
 /// Encode a rendered page in the bitmap format `ext` (WebP lossless).
 #[cfg(test)]
 fn encode_raster(pm: &tiny_skia::Pixmap, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
-    encode_raster_with(pm, ext, quality, true)
+    encode_raster_with(pm, ext, quality, true, (0, 0.0))
 }
 
 /// A WebP file with lossy compression at `quality` (1 to 100), alpha
@@ -1504,18 +2438,35 @@ pub fn encode_jxl(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
 
 /// Encode a rendered page in the bitmap format `ext`; WebP lossless
 /// (`lossless`, colours rounded below quality 100) or lossy at the
-/// quality (#592).
-fn encode_raster_with(
+/// quality (#592); TIFF with the compression and resolution of `tiff`
+/// (#4802), RGB when every pixel is opaque.
+pub(crate) fn encode_raster_with(
     pm: &tiny_skia::Pixmap,
     ext: &str,
     quality: u8,
     lossless: bool,
+    tiff: (usize, f64),
 ) -> Result<Vec<u8>, String> {
+    if ext == "png" {
+        return encode_png_in_mode(pm, PngPlan {
+            mode: ExportColorMode::Rgb,
+            transparent: pm.pixels().iter().any(|p| p.alpha() != 255),
+            dpi: 96.0,
+            quality: 50,
+        });
+    }
     let (w, h) = (pm.width(), pm.height());
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for p in pm.pixels() {
         let d = p.demultiply();
         rgba.extend_from_slice(&[d.red(), d.green(), d.blue(), d.alpha()]);
+    }
+    if ext == "tif" {
+        if rgba.chunks_exact(4).all(|p| p[3] == 255) {
+            let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            return encode_tiff((w, h), &rgb, TiffPixels::Rgb, tiff.1, tiff.0, None);
+        }
+        return encode_tiff((w, h), &rgba, TiffPixels::Rgba, tiff.1, tiff.0, None);
     }
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("image buffer")?;
     if ext == "jxl" {
@@ -2088,6 +3039,29 @@ fn windows_print_dpi(reported: Option<f64>) -> f64 {
     }
 }
 
+/// A printed strip as a PNG made quickly: its pixels without alpha (a
+/// sheet is drawn on white, so every pixel is opaque) and light
+/// compression, a fraction of the time and size of the default one, as
+/// the files are read once and removed (#5243).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn print_tile_png(pm: &tiny_skia::Pixmap) -> Option<Vec<u8>> {
+    let rgb: Vec<u8> = pm
+        .data()
+        .chunks_exact(4)
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let mut out = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut out, pm.width(), pm.height());
+        e.set_color(png::ColorType::Rgb);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_compression(png::Compression::Fast);
+        let mut w = e.write_header().ok()?;
+        w.write_image_data(&rgb).ok()?;
+    }
+    Some(out)
+}
+
 /// The most pixels drawn at once for a printed sheet (64 MB of RGBA).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const PRINT_TILE_PIXELS: u64 = 1 << 24;
@@ -2121,11 +3095,12 @@ fn sheet_tiles(
         },
         ..Default::default()
     };
+    let renderer = tracedraw_render::PageRowRenderer::new(doc, id, &opts)?;
     let mut tiles = Vec::new();
     let mut y0 = 0u32;
     while y0 < h {
         let band = rows.min(h - y0);
-        let objects = tracedraw_render::render_page_rows(doc, id, &opts, y0, y0 + band)?;
+        let objects = renderer.rows(y0, y0 + band)?;
         let mut strip = tiny_skia::Pixmap::new(w, band)?;
         strip.fill(tiny_skia::Color::WHITE);
         strip.draw_pixmap(
@@ -2140,7 +3115,7 @@ fn sheet_tiles(
             let part =
                 strip.clone_rect(tiny_skia::IntRect::from_xywh(x as i32, y as i32, cw, ch)?)?;
             tiles.push(crate::printers::Tile {
-                png: part.encode_png().ok()?,
+                png: print_tile_png(&part)?,
                 x: x as f64 / zoom,
                 y: (y0 + y) as f64 / zoom,
                 width: cw as f64 / zoom,
@@ -3171,6 +4146,8 @@ pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposi
             densitometer: st.densitometer,
             page_info: st.page_info,
             page_numbers: st.page_numbers,
+            fold_arrows: st.fold_arrows,
+            fold_arrows_inside: st.fold_arrows_inside,
         },
         crop: crate::imposition::CropStyle {
             length: st.crop_length,
@@ -3536,7 +4513,10 @@ impl App {
         // The name in its own script, accents and vowel marks included.
         let stem = crate::files::clean_file_name_for(title.trim_end_matches('*'), true);
         let stem = stem.trim_start_matches('.').trim();
-        let stem = if stem.is_empty() { "Graphic1" } else { stem };
+        if stem.is_empty() {
+            // The new drawing's name in the interface's language (#5519).
+            return format!("{}.pdf", App::untitled_name());
+        }
         format!("{stem}.pdf")
     }
 
@@ -4221,6 +5201,7 @@ impl PropertyFind {
             font: (self.set_font && !font.is_empty()).then(|| font.to_string()),
             font_chars: self.font_chars,
             western_digits: self.western_digits,
+            font_size: self.set_size.then_some(self.new_size),
         }
     }
 
@@ -4441,7 +5422,14 @@ mod tests {
             target: 0,
         });
         doc.pages[0].layers[0].shapes = vec![bg, top];
-        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true).expect("CMYK page");
+        let (w, h, ink) = cmyk_pixels(
+            &doc,
+            doc.pages[0].id,
+            25.4,
+            true,
+            tracedraw_render::Supersample::Off,
+        )
+        .expect("CMYK page");
         let at = |x: u32| {
             let i = ((h / 2) * w + x) as usize * 4;
             [ink[i], ink[i + 1]]
@@ -4668,6 +5656,28 @@ mod tests {
         assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"));
         assert!(text.contains("/OutputCondition (U.S. Web Coated \\(SWOP\\) v2)"));
         assert!(!text.contains("FOGRA39"));
+        // A CMYK profile picked under Colour Management for every
+        // drawing does not take the place of this drawing's own press,
+        // nor go in as its output intent (#3829, again in 0.51).
+        let icc = std::env::temp_dir().join("td-3829-fogra39.icc");
+        std::fs::write(&icc, b"not read for the condition").expect("icc");
+        app.settings.color.cmyk_profile = "Coated FOGRA39 (ISO 12647-2:2004)".into();
+        app.settings.color.cmyk_profile_path = icc.display().to_string();
+        assert_eq!(drawing_output_condition(&app), "U.S. Web Coated (SWOP) v2");
+        assert!(pdfx_profile(&app, tracedraw_io::pdf::PdfStandard::X1a).is_none());
+        let text = pdf(&app, &st);
+        assert!(text.contains("/OutputConditionIdentifier (CGATS TR 001)"));
+        assert!(!text.contains("FOGRA39"));
+        // A drawing with the built-in conversion is made for the picked one.
+        let plain = crate::new_document::NewDocSettings::default();
+        app.engine.replace(plain.build("Plain".into()));
+        assert_eq!(
+            drawing_output_condition(&app),
+            "Coated FOGRA39 (ISO 12647-2:2004)"
+        );
+        assert!(pdfx_profile(&app, tracedraw_io::pdf::PdfStandard::X1a).is_some());
+        app.settings.color.cmyk_profile_path.clear();
+        app.engine.replace(settings.build("Press".into()));
         let typed = ExportState {
             output_condition: "FOGRA51".into(),
             ..st
@@ -4677,6 +5687,33 @@ mod tests {
         assert!(crate::ui::publish_pdf::PublishPrefs::default()
             .output_condition
             .is_empty());
+    }
+
+    /// #5545: with the default colour settings (the built-in "Generic
+    /// CMYK (open)" conversion, no CMYK profile file), a PDF/X-1a file
+    /// still has an output intent a preflight takes: a registered press
+    /// or an embedded profile. A bare unregistered name made the file
+    /// fail as PDF/X-1a.
+    #[test]
+    fn a_pdfx_1a_export_with_default_colour_settings_is_valid() {
+        let mut app = App::headless();
+        app.settings.color = Default::default();
+        let plain = crate::new_document::NewDocSettings::default();
+        app.engine.replace(plain.build("Plain".into()));
+        let st = ExportState {
+            pdf_standard: 1,
+            ..ExportState::default()
+        };
+        let bytes = document_file(&app, app.doc(), "pdf", &st).expect("pdf");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(text.contains("/GTS_PDFXVersion (PDF/X-1a:2003)"));
+        let at = text.find("/OutputConditionIdentifier").expect("an output intent");
+        let intent = &text[at..at + text[at..].find(">>").expect("end")];
+        let registered = ["FOGRA", "CGATS TR"].iter().any(|r| intent.contains(r));
+        assert!(
+            registered || intent.contains("/DestOutputProfile"),
+            "neither a registered press nor a profile: {intent}"
+        );
     }
 
     fn range_export_drawing() -> (App, ShapeId) {
@@ -4784,7 +5821,14 @@ mod tests {
     fn range_layers_reach_cmyk_subpage_renders() {
         let (app, _) = range_export_drawing();
         let (w, h, pixels) =
-            cmyk_pixels(app.doc(), app.doc().pages[1].id, 25.4, true).expect("CMYK page");
+            cmyk_pixels(
+                app.doc(),
+                app.doc().pages[1].id,
+                25.4,
+                true,
+                tracedraw_render::Supersample::Off,
+            )
+            .expect("CMYK page");
         let pixel = ((h - 5) * w + 55) as usize * 4;
         assert!(pixels[pixel..pixel + 4].iter().any(|ink| *ink > 0));
     }
@@ -5144,6 +6188,7 @@ mod tests {
         assert_eq!(windows_print_dpi(Some(600.0)), 600.0);
         assert_eq!(windows_print_dpi(Some(1200.0)), 1200.0);
         assert_eq!(windows_print_dpi(Some(2400.0)), 1200.0);
+        assert_eq!(windows_print_dpi(Some(360.0)), 360.0);
         assert_eq!(windows_print_dpi(Some(150.0)), 300.0);
         assert_eq!(windows_print_dpi(None), 600.0);
         assert_eq!(windows_print_dpi(Some(f64::NAN)), 600.0);
@@ -5417,6 +6462,27 @@ mod tests {
         app.wait_for_exporting();
         assert!(app.exporting.is_none());
         assert!(std::fs::read(dir.join("c.pdf")).expect("pdf").starts_with(b"%PDF"));
+        // Asked for a file a page (#4875): three PDFs of one page each.
+        let apart = ExportState {
+            separate_pages: true,
+            ..pdf.clone()
+        };
+        assert_eq!(prepare_export(&mut app, &dir.join("d.pdf"), &apart).steps(), 3);
+        crate::ui::dialogs::write_export(&mut app, &dir.join("d.pdf"), &apart, false);
+        app.wait_for_exporting();
+        for name in ["d-1.pdf", "d-2.pdf", "d-3.pdf"] {
+            let bytes = std::fs::read(dir.join(name)).expect(name);
+            assert!(bytes.starts_with(b"%PDF"), "{name}");
+            let text = String::from_utf8_lossy(&bytes);
+            let pages = text.matches("/Type /Page").count() - text.matches("/Type /Pages").count();
+            let pages = if pages == 0 {
+                text.matches("/Type/Page").count() - text.matches("/Type/Pages").count()
+            } else {
+                pages
+            };
+            assert_eq!(pages, 1, "{name}");
+        }
+        assert!(!dir.join("d.pdf").exists());
         // An export that fails says so.
         crate::ui::dialogs::write_export(&mut app, &dir.join("no").join("x.pdf"), &pdf, false);
         app.wait_for_exporting();
@@ -5591,7 +6657,22 @@ mod tests {
     /// The pages an export takes: the current one, every page, or the
     /// list in its order (every page when it names none); the selection
     /// comes from the current page (#1382).
+    /// Files named with their pages' names (#4674): a name of its own
+    /// gives the file name, a page with none or with its number only
+    /// keeps the numbered name, and a name used twice gets the number.
     #[test]
+    fn page_named_paths_take_the_pages_names() {
+        let mut used = std::collections::HashSet::new();
+        let p = Path::new("/x/drawing.png");
+        let mut go = |name: &str, n: usize| page_named_path(p, name, n, "png", &mut used);
+        assert_eq!(go("Cover", 1), Path::new("/x/Cover.png"));
+        assert_eq!(go("", 2), Path::new("/x/drawing-2.png"));
+        assert_eq!(go("Page 3", 3), Path::new("/x/drawing-3.png"));
+        assert_eq!(go("Back/Inside", 4), Path::new("/x/Back_Inside.png"));
+        assert_eq!(go("cover", 5), Path::new("/x/cover-5.png"));
+    }
+
+#[test]
     fn export_page_choices_pick_pages() {
         let mut st = ExportState::default();
         assert_eq!(st.page_indexes(4, 2), vec![2]);
@@ -5760,6 +6841,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #6152: the size shown for a PNG or JPEG export is close to the
+    /// file's: it was the preview's bytes times the pixel count, three or
+    /// four times too much (about 1 MB shown for a 94 KB PNG), and the
+    /// small file was taken for a loss of quality. The file has the
+    /// resolution asked for.
+    #[test]
+    fn a_bitmap_exports_size_is_estimated_near_the_files() {
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Ellipse {
+            rect: Rect::new(10.0, 10.0, 100.0, 60.0),
+            arc: None,
+        });
+        for format in [2, 3] {
+            let st = ExportState {
+                format,
+                dpi: 300.0,
+                ..ExportState::default()
+            };
+            let (_, ext) = EXPORT_FORMATS[format];
+            let (doc, _) = export_document(&app, &st);
+            let file = page_file(&doc, 0, ext, &st, None).expect("a file");
+            let img = image::load_from_memory(&file).expect("a picture");
+            assert_eq!((img.width(), img.height()), (2481, 3508), "A4 at 300 dpi");
+            let pm = preview(&app, &st, 200).expect("preview");
+            let est = estimated_size(&app, &st, &pm).expect("estimate") as f64;
+            let real = file.len() as f64;
+            assert!((est / real - 1.0).abs() < 0.25, "{ext}: {est} for {real}");
+        }
+    }
+
     #[test]
     fn the_export_preview_shows_the_page_and_estimates_the_size() {
         let mut app = App::headless();
@@ -5792,6 +6903,90 @@ mod tests {
         };
         assert!(estimated_size(&app, &svg, &pm).is_some());
         assert!(keeps_alpha("png") && !keeps_alpha("jpg"));
+    }
+
+    /// A PNG too large to be drawn whole is written in the colour mode
+    /// chosen, as one drawn whole is: grey, indexed and 1-bit black and
+    /// white, on white or see-through, with the resolution, and much the
+    /// same pixels; not in RGB whatever the mode (#5009).
+    #[test]
+    fn a_png_written_a_strip_at_a_time_keeps_its_colour_mode() {
+        use tracedraw_core::{Color, Fill};
+        let mut app = App::headless();
+        let circle = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(20.0, 20.0, 120.0, 90.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.run(Command::SetFill {
+            shapes: vec![circle],
+            fill: Fill::Solid(Color::rgb8(220, 0, 30)),
+        });
+        let (doc, _) = export_document(&app, &ExportState::default());
+        let pid = doc.pages[0].id;
+        let kind = |png: &[u8]| {
+            let r = png::Decoder::new(std::io::Cursor::new(png.to_vec()))
+                .read_info()
+                .expect("png");
+            let i = r.info();
+            (i.color_type, i.bit_depth)
+        };
+        for mode in [
+            ExportColorMode::Gray,
+            ExportColorMode::Paletted,
+            ExportColorMode::BlackWhite,
+        ] {
+            for transparent in [false, true] {
+                let st = ExportState {
+                    format: 2,
+                    dpi: 30.0,
+                    transparent,
+                    color_mode: crate::ui::dialogs::EXPORT_COLOR_MODES
+                        .iter()
+                        .position(|m| *m == mode)
+                        .expect("mode"),
+                    ..ExportState::default()
+                };
+                assert_eq!(st.color_mode_for("png"), mode);
+                let whole = page_file(&doc, 0, "png", &st, None).expect("whole");
+                let p = doc.page(pid).unwrap();
+                let fit = tracedraw_render::ViewTransform::whole_page(
+                    p.size.width,
+                    p.size.height,
+                    st.render_dpi() / 25.4,
+                );
+                let strips = streamed_picture(
+                    &doc,
+                    pid,
+                    fit,
+                    "png",
+                    PngPlan { mode, transparent, dpi: st.dpi, quality: 0 },
+                    true,
+                    tracedraw_render::Supersample::Off,
+                    16,
+                )
+                .expect("strips");
+                let what = format!("{mode:?} transparent {transparent}");
+                let (wk, sk) = (kind(&whole), kind(&strips));
+                assert_ne!(sk.0, png::ColorType::Rgb, "{what}");
+                assert_ne!(sk.0, png::ColorType::Rgba, "{what}");
+                if !(transparent && mode == ExportColorMode::Gray) {
+                    assert_eq!(wk, sk, "{what}");
+                }
+                let a = image::load_from_memory(&whole).expect("a").to_rgba8();
+                let b = image::load_from_memory(&strips).expect("b").to_rgba8();
+                assert_eq!(a.dimensions(), b.dimensions(), "{what}");
+                let off = a
+                    .pixels()
+                    .zip(b.pixels())
+                    .filter(|(x, y)| x.0.iter().zip(y.0).any(|(u, v)| u.abs_diff(v) > 24))
+                    .count();
+                assert!(off * 50 < a.pixels().len(), "{what}: {off} pixels differ");
+                let (x, y) = crate::image_dpi::resolution(&strips).expect("dpi");
+                assert!((x - 30.0).abs() < 0.1 && (y - 30.0).abs() < 0.1, "{what}");
+            }
+        }
     }
 
     /// #3039: a page drawn and written a strip at a time is the same
@@ -5844,8 +7039,21 @@ mod tests {
             );
             // Strips of 16 rows: many of them, each blurred shadow drawn
             // across several.
-            let strips =
-                streamed_picture(&doc, pid, fit, ext, transparent, (st.dpi, true), 16).expect(ext);
+            let plan = PngPlan {
+                mode: st.color_mode_for(ext), transparent,
+                dpi: st.dpi, quality: st.png_compression,
+            };
+            let strips = streamed_picture(
+                &doc,
+                pid,
+                fit,
+                ext,
+                plan,
+                true,
+                tracedraw_render::Supersample::Off,
+                16,
+            )
+            .expect(ext);
             let a = image::load_from_memory(&whole).expect(ext).to_rgba8();
             let b = image::load_from_memory(&strips).expect(ext).to_rgba8();
             assert_eq!(a.dimensions(), (fit.0, fit.1), "{ext}");
@@ -5882,7 +7090,81 @@ mod tests {
                 assert!((x - 40.0).abs() < 0.1 && (y - 40.0).abs() < 0.1, "{x} {y}");
             }
         }
-        assert!(too_large(1, 2).contains("PNG or TIFF"));
+        assert!(too_large(1, 2, "jpg").contains("PNG or TIFF"));
+        assert!(!too_large(1, 2, "tif").contains("PNG or TIFF"));
+    }
+
+    #[test]
+    fn png_color_modes_and_dither_match_for_whole_and_stripped_encoding() {
+        use png::{BitDepth, ColorType};
+        use std::io::Cursor;
+        let mut pm = tiny_skia::Pixmap::new(257, 34).unwrap();
+        for (i, p) in pm.pixels_mut().iter_mut().enumerate() {
+            *p = tiny_skia::ColorU8::from_rgba(i as u8, (i / 16) as u8, 127, 255).premultiply();
+        }
+        for (mode, transparent, color, depth) in [
+            (ExportColorMode::Rgb, false, ColorType::Rgb, BitDepth::Eight),
+            (ExportColorMode::Rgb, true, ColorType::Rgba, BitDepth::Eight),
+            (ExportColorMode::Gray, false, ColorType::Grayscale, BitDepth::Eight),
+            (ExportColorMode::Gray, true, ColorType::GrayscaleAlpha, BitDepth::Eight),
+            (ExportColorMode::Paletted, false, ColorType::Indexed, BitDepth::Eight),
+            (ExportColorMode::BlackWhite, false, ColorType::Grayscale, BitDepth::One),
+            (ExportColorMode::BlackWhite, true, ColorType::GrayscaleAlpha, BitDepth::Eight),
+        ] {
+            let plan = PngPlan { mode, transparent, dpi: 144.0, quality: 50 };
+            let whole = encode_png_in_mode(&pm, plan).unwrap();
+            let mut strips = Vec::new();
+            write_png_strips(&mut strips, pm.width(), pm.height(), 3, plan, &|y| {
+                let rect = tiny_skia::IntRect::from_xywh(0, y as i32, pm.width(), (pm.height() - y).min(3))
+                    .ok_or("test rectangle")?;
+                pm.clone_rect(rect).ok_or_else(|| "test strip".to_string())
+            }).unwrap();
+            let info = png::Decoder::new(Cursor::new(&whole)).read_info().unwrap();
+            assert_eq!((info.info().color_type, info.info().bit_depth), (color, depth));
+            assert!(info.info().srgb.is_some());
+            assert_eq!(info.info().pixel_dims.unwrap().xppu, 5669);
+            let a = image::load_from_memory(&whole).unwrap().to_rgba8();
+            let b = image::load_from_memory(&strips).unwrap().to_rgba8();
+            assert!(a == b, "{mode:?} pixels differ");
+            if mode == ExportColorMode::Gray {
+                assert!(a.pixels().zip(gray_pixels(&pm)).all(|(p, gray)| p.0 == [gray, gray, gray, 255]));
+            }
+        }
+    }
+
+    #[test]
+    fn png_sparse_palette_preserves_visible_pixels() {
+        let mut pm = tiny_skia::Pixmap::new(256, 256).unwrap();
+        for i in 0..400 {
+            pm.pixels_mut()[i * 4 + 1] = tiny_skia::ColorU8::from_rgba(i as u8, (i / 2) as u8, 50, 255)
+                .premultiply();
+        }
+        let bytes = encode_png_in_mode(&pm, PngPlan {
+            mode: ExportColorMode::Paletted, transparent: true, dpi: 96.0, quality: 20,
+        }).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(image.pixels().filter(|p| p[3] == 255).count(), 400);
+        assert!(image.pixels().any(|p| p[3] != 0 && p[0] != 0));
+    }
+
+    #[test]
+    fn png_transparent_modes_preserve_alpha() {
+        let mut pm = tiny_skia::Pixmap::new(4, 1).unwrap();
+        let alphas = [0, 63, 174, 255];
+        for (p, a) in pm.pixels_mut().iter_mut().zip(alphas) {
+            *p = tiny_skia::ColorU8::from_rgba(220, 32, 12, a).premultiply();
+        }
+        for mode in [ExportColorMode::Rgb, ExportColorMode::Gray, ExportColorMode::Paletted, ExportColorMode::BlackWhite] {
+            let bytes = encode_png_in_mode(&pm, PngPlan {
+                mode, transparent: true, dpi: 96.0, quality: 80,
+            }).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert!(image.pixels().zip(alphas).all(|(p, a)| p[3] == a), "{mode:?}");
+            if mode == ExportColorMode::BlackWhite {
+                assert!(crate::bitmap_fx::png_is_black_white(&bytes));
+                assert!(image.pixels().all(|p| matches!(p[0], 0 | 255)));
+            }
+        }
     }
 
     /// A bitmap export records the resolution of the dialog, and the
@@ -5934,47 +7216,16 @@ mod tests {
     /// the fields of TIFF 6.0 (image width, strip offsets, rows per
     /// strip, samples per pixel); also the photometric interpretation.
     fn tiff_pixel(b: &[u8], x: usize, y: usize) -> (Vec<u8>, u32) {
-        let le16 = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as u32;
-        let le32 = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-        assert_eq!(&b[..4], b"II*\0");
-        let ifd = le32(4) as usize;
-        let field = |tag: u32| -> Vec<u32> {
-            for i in 0..le16(ifd) as usize {
-                let e = ifd + 2 + 12 * i;
-                if le16(e) == tag {
-                    let (kind, n) = (le16(e + 2), le32(e + 4) as usize);
-                    let size = if kind == 3 { 2 } else { 4 };
-                    let at = if size * n <= 4 {
-                        e + 8
-                    } else {
-                        le32(e + 8) as usize
-                    };
-                    return (0..n)
-                        .map(|k| {
-                            if size == 2 {
-                                le16(at + 2 * k)
-                            } else {
-                                le32(at + 4 * k)
-                            }
-                        })
-                        .collect();
-                }
-            }
-            panic!("no tag {tag}");
-        };
-        let (w, spp, rows) = (field(256)[0], field(277)[0], field(278)[0]);
-        let offsets = field(273);
-        let row = (w * spp) as usize;
-        let strip = y / rows as usize;
-        let at = offsets[strip] as usize + (y % rows as usize) * row + x * spp as usize;
-        (b[at..at + spp as usize].to_vec(), field(262)[0])
+        use tiff::{decoder::{Decoder, DecodingResult}, tags::Tag};
+        let mut dec = Decoder::new(std::io::Cursor::new(b)).unwrap();
+        let (w, _) = dec.dimensions().unwrap();
+        let channels = dec.get_tag_unsigned::<u16>(Tag::SamplesPerPixel).unwrap() as usize;
+        let photometric = dec.get_tag_unsigned::<u32>(Tag::PhotometricInterpretation).unwrap();
+        let DecodingResult::U8(pixels) = dec.read_image().unwrap() else { panic!("TIFF bytes"); };
+        let at = (y * w as usize + x) * channels;
+        (pixels[at..at + channels].to_vec(), photometric)
     }
 
-    /// File > Export to JPEG or TIFF in CMYK (#1763): a rectangle filled
-    /// with pure cyan comes out as cyan ink alone, the paper as no ink,
-    /// an RGB red through the colour management as magenta and yellow;
-    /// RGB exports are as before, Grayscale writes one channel, and the
-    /// drawing's CMYK profile goes into the files.
     #[test]
     fn cmyk_bitmap_exports_keep_the_inks() {
         use tracedraw_core::{Color, Fill};
@@ -6013,6 +7264,8 @@ mod tests {
             quality: 95,
             color_mode,
             transparent: false,
+            // The pixels are read straight from the strips below.
+            tiff_compression: 0,
             ..ExportState::default()
         };
         // Page coordinates run up from the bottom: the rectangles lie
@@ -7139,7 +8392,7 @@ mod tests {
             let (x, y) = ((i % 40) as u8, (i / 40) as u8);
             *p = tiny_skia::PremultipliedColorU8::from_rgba(x * 6, y * 8, 200, 255).expect("px");
         }
-        let bytes = encode_raster_with(&pm, "jxl", 80, false).expect("jxl");
+        let bytes = encode_raster_with(&pm, "jxl", 80, false, (0, 0.0)).expect("jxl");
         let back = crate::files::decode_picture(&bytes)
             .expect("reads")
             .to_rgba8();
@@ -7208,8 +8461,8 @@ mod tests {
                 .expect("pixel");
         }
         // Lossy: far smaller at a low quality, and still a WebP (#592).
-        let lossy = encode_raster_with(&pm, "webp", 10, false).expect("webp");
-        let lossy_high = encode_raster_with(&pm, "webp", 90, false).expect("webp");
+        let lossy = encode_raster_with(&pm, "webp", 10, false, (0, 0.0)).expect("webp");
+        let lossy_high = encode_raster_with(&pm, "webp", 90, false, (0, 0.0)).expect("webp");
         assert!(
             lossy.len() < lossy_high.len(),
             "{} vs {}",
@@ -7921,6 +9174,35 @@ mod tests {
         assert!((last - want).hypot() < 1e-6, "{last:?}, not {want:?}");
     }
 
+    /// #5524: "All objects, also off the page" exports a picture that
+    /// holds every shown object, the one off the page too.
+    #[test]
+    fn all_objects_reach_past_the_page() {
+        let mut app = App::headless();
+        let page = app.page_rect();
+        for r in [
+            Rect::new(10.0, 10.0, 40.0, 30.0),
+            Rect::new(page.x1 + 50.0, 20.0, page.x1 + 90.0, 60.0),
+        ] {
+            app.new_shape(ShapeKind::Rect {
+                rect: r,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("shape");
+        }
+        let st = ExportState {
+            all_objects: true,
+            ..ExportState::default()
+        };
+        let (doc, _) = export_document(&app, &st);
+        let size = doc.pages[0].size;
+        assert!(size.width >= page.x1 + 90.0 - 10.0 - 1e-6, "{size:?}");
+        assert!(size.width < page.x1 + 90.0, "sized to the objects, {size:?}");
+        assert_eq!(doc.pages[0].layers[0].shapes.len(), 2);
+        assert_eq!(st.page_indexes(3, 1), vec![1]);
+    }
+
     /// #4256: an EPS exported with Selected only holds the selected
     /// object alone, sized to it.
     #[test]
@@ -8478,5 +9760,193 @@ mod scratch_191 {
             }
         }
         std::fs::write(dir.join("report.txt"), report).unwrap();
+    }
+
+    /// #4802: TIFF exports take a compression (none, LZW, ZIP), record
+    /// their resolution, keep transparency when asked, and the CMYK and
+    /// grey ones compress too; every one reads back with its pixels.
+    #[test]
+    fn tiff_exports_compress_record_dpi_and_keep_transparency() {
+        use tiff::decoder::{Decoder, DecodingResult};
+        use tiff::tags::Tag;
+        use tracedraw_core::{Color, Document, Fill, Rect, Shape, ShapeKind, Size};
+        let mut doc = Document::new("Tiff", Size::new(10.0, 10.0));
+        let mut shape = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(1.0, 1.0, 4.0, 4.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        shape.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        shape.stroke = None;
+        doc.pages[0].layers[0].shapes.push(shape);
+        let read = |bytes: &[u8]| {
+            let mut dec = Decoder::new(std::io::Cursor::new(bytes.to_vec())).expect("a TIFF");
+            let method = dec.get_tag_u32(Tag::Compression).expect("compression");
+            let color = dec.colortype().expect("colour type");
+            let res = match dec.get_tag(Tag::XResolution) {
+                Ok(tiff::decoder::ifd::Value::Rational(n, d)) if d > 0 => f64::from(n) / f64::from(d),
+                _ => 0.0,
+            };
+            let (w, h) = dec.dimensions().expect("size");
+            let DecodingResult::U8(px) = dec.read_image().expect("pixels") else {
+                panic!("8 bits");
+            };
+            (method, color, res, (w, h), px)
+        };
+        let mut sizes = Vec::new();
+        for (c, method) in [(0, 1), (1, 5), (2, 8)] {
+            let st = super::ExportState {
+                dpi: 25.4,
+                transparent: false,
+                tiff_compression: c,
+                ..Default::default()
+            };
+            let tif = super::page_file(&doc, 0, "tif", &st, None).expect("tif");
+            sizes.push(tif.len());
+            let (m, color, res, (w, h), px) = read(&tif);
+            assert_eq!(m, method, "compression {c}");
+            assert_eq!(color, tiff::ColorType::RGB(8), "opaque: RGB");
+            assert!((res - 25.4).abs() < 0.01, "{res}");
+            assert_eq!((w, h), (10, 10));
+            // Row 7 from the top is inside the red square; row 0 is paper.
+            let at = |x: usize, y: usize| &px[(y * 10 + x) * 3..(y * 10 + x) * 3 + 3];
+            assert_eq!(at(2, 7), [255, 0, 0]);
+            assert_eq!(at(8, 1), [255, 255, 255]);
+        }
+        assert!(sizes[1] < sizes[0] && sizes[2] < sizes[0], "{sizes:?}");
+        // Transparent: RGBA, the paper see-through.
+        let st = super::ExportState {
+            dpi: 25.4,
+            transparent: true,
+            tiff_compression: 1,
+            ..Default::default()
+        };
+        let (_, color, _, _, px) = read(&super::page_file(&doc, 0, "tif", &st, None).expect("tif"));
+        assert_eq!(color, tiff::ColorType::RGBA(8));
+        assert_eq!(px[(1 * 10 + 8) * 4 + 3], 0, "paper is clear");
+        assert_eq!(px[(7 * 10 + 2) * 4 + 3], 255, "the square is opaque");
+        // CMYK and grey compress as well.
+        for (mode, want) in [(1, tiff::ColorType::CMYK(8)), (2, tiff::ColorType::Gray(8))] {
+            let st = super::ExportState {
+                dpi: 25.4,
+                transparent: false,
+                tiff_compression: 2,
+                color_mode: mode,
+                ..Default::default()
+            };
+            let (m, color, _, (w, h), _) = read(&super::page_file(&doc, 0, "tif", &st, None).expect("tif"));
+            assert_eq!((m, color, w, h), (8, want, 10, 10), "mode {mode}");
+        }
+        // #5011: uncompressed CMYK goes through the same writer, with its
+        // resolution; grey with transparency keeps its alpha.
+        let st = super::ExportState {
+            dpi: 25.4,
+            transparent: false,
+            tiff_compression: 0,
+            color_mode: 1,
+            ..Default::default()
+        };
+        let (m, color, res, _, _) = read(&super::page_file(&doc, 0, "tif", &st, None).expect("tif"));
+        assert_eq!((m, color), (1, tiff::ColorType::CMYK(8)));
+        assert!((res - 25.4).abs() < 0.01);
+        let st = super::ExportState {
+            dpi: 25.4,
+            transparent: true,
+            tiff_compression: 1,
+            color_mode: 2,
+            ..Default::default()
+        };
+        let grey_tif = super::page_file(&doc, 0, "tif", &st, None).expect("tif");
+        let (_, color, _, _, px) = read(&grey_tif);
+        // Grey and an alpha marked unassociated.
+        assert_eq!(color, tiff::ColorType::Multiband { bit_depth: 8, num_samples: 2 });
+        // TraceDraw reads it back see-through.
+        let back = crate::bitmap_file::read(&grey_tif).expect("read back");
+        assert_eq!(back.rgba.get_pixel(8, 1).0[3], 0);
+        assert_eq!(back.rgba.get_pixel(2, 7).0[3], 255);
+        assert_eq!(px[(10 + 8) * 2 + 1], 0, "paper is clear");
+        assert_eq!(px[(7 * 10 + 2) * 2 + 1], 255, "the square is opaque");
+        // Red's own grey, not red over white.
+        assert!(px[(7 * 10 + 2) * 2] < 200, "{}", px[(7 * 10 + 2) * 2]);
+        // #6132: CMYK with transparency keeps its alpha too, the paper
+        // clear and the square's inks its own.
+        let st = super::ExportState {
+            dpi: 25.4,
+            transparent: true,
+            tiff_compression: 1,
+            color_mode: 1,
+            ..Default::default()
+        };
+        let (_, color, res, (w, h), px) = read(&super::page_file(&doc, 0, "tif", &st, None).expect("tif"));
+        assert_eq!(color, tiff::ColorType::CMYKA(8));
+        assert!((res - 25.4).abs() < 0.01);
+        assert_eq!((w, h), (10, 10));
+        let at = |x: usize, y: usize| &px[(y * 10 + x) * 5..(y * 10 + x) * 5 + 5];
+        assert_eq!(at(8, 1)[4], 0, "paper is clear");
+        // Red: magenta and yellow, no cyan, opaque.
+        let red = at(2, 7);
+        assert_eq!(red[4], 255, "the square is opaque");
+        assert!(red[0] < 20 && red[1] > 200 && red[2] > 200, "{red:?}");
+    }
+
+    /// #5011: the strips of a large grey page come out grey, with alpha
+    /// when see-through, and 4 GB of pixels or more make a BigTIFF.
+    #[test]
+    fn large_grey_tiffs_are_streamed_grey_and_huge_ones_are_big_tiffs() {
+        use tracedraw_core::{Color, Document, Fill, Rect, Shape, ShapeKind, Size};
+        let mut doc = Document::new("Tiff", Size::new(40.0, 40.0));
+        let mut shape = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        shape.fill = Fill::Solid(Color::rgb8(0, 0, 0));
+        shape.stroke = None;
+        doc.pages[0].layers[0].shapes.push(shape);
+        let pid = doc.pages[0].id;
+        let fit = tracedraw_render::ViewTransform::whole_page(40.0, 40.0, 1.0);
+        for (mode, transparent, want) in [
+            (super::ExportColorMode::Rgb, false, tiff::ColorType::RGB(8)),
+            (super::ExportColorMode::Gray, false, tiff::ColorType::Gray(8)),
+            (super::ExportColorMode::Gray, true, tiff::ColorType::Multiband { bit_depth: 8, num_samples: 2 }),
+        ] {
+            let tif = super::streamed_picture(
+                &doc,
+                pid,
+                fit,
+                "tif",
+                super::PngPlan { mode, transparent, dpi: 25.4, quality: 2 },
+                true,
+                tracedraw_render::Supersample::Off,
+                40 * 16,
+            )
+            .expect("streamed");
+            let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(tif)).expect("tiff");
+            assert_eq!(dec.colortype().expect("type"), want);
+            let tiff::decoder::DecodingResult::U8(px) = dec.read_image().expect("px") else {
+                panic!("8 bits");
+            };
+            let per = match want {
+                tiff::ColorType::RGB(_) => 3,
+                _ if transparent => 2,
+                _ => 1,
+            };
+            // Bottom left black, top right paper.
+            assert_eq!(px[(39 * 40 + 1) * per], 0);
+            if transparent {
+                assert_eq!(px[(40 + 38) * 2 + 1], 0);
+            } else {
+                assert_eq!(px[(40 + 38) * per], 255);
+            }
+        }
+        assert!(!super::needs_big_tiff(1 << 31));
+        assert!(super::needs_big_tiff(u64::from(u32::MAX)));
+        assert!(super::needs_big_tiff(5 << 30));
     }
 }

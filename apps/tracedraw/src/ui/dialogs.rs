@@ -43,7 +43,9 @@ pub(crate) fn ico_size_combo(ui: &mut Ui, size: &mut u32, width: f32) -> egui::R
 /// The pixel size a raster export of `w_mm` by `h_mm` has at `dpi` (the
 /// renderer rounds up).
 pub fn export_pixels(w_mm: f64, h_mm: f64, dpi: f64) -> (u32, u32) {
-    let px = |mm: f64| (mm / 25.4 * dpi).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let px = |mm: f64| {
+        tracedraw_render::whole_pixels(mm / 25.4 * dpi).clamp(1.0, f64::from(u32::MAX)) as u32
+    };
     (px(w_mm), px(h_mm))
 }
 
@@ -77,14 +79,29 @@ pub struct ExportState {
     /// With facing pages: each spread of the chosen pages as one page as
     /// wide as both (#1972); else every page on its own.
     pub spreads: bool,
+    /// A format one file holds every page in (PDF, PostScript...): each
+    /// page to a file of its own instead, numbered (#4875).
+    pub separate_pages: bool,
+    /// One file per page: each file named with its page's name, where
+    /// the page has one, instead of the drawing's name and the page's
+    /// number (#4674).
+    pub page_names: bool,
     pub selection_only: bool,
+    /// Every shown object of the current page, those off the page too,
+    /// in a picture sized to fit them (#5524; the choice shows with
+    /// Options > Export `export_all_objects_choice`).
+    pub all_objects: bool,
     /// Plain PDF: convert process colours to CMYK for print.
     pub pdf_cmyk: bool,
     pub transparent: bool,
     /// Bitmaps: edges smoothed (on), or hard pixels all in or all out of
     /// a shape (#3807).
     pub anti_alias: bool,
+    /// Bitmaps: how much each side is drawn and averaged back down
+    /// (#5925): 0 once, 2 twice, 4 four times, while `anti_alias` is on.
+    pub supersample: u8,
     pub quality: u8,
+    pub png_compression: u8,
     pub web: bool,
     /// PDF: every text as curves, so the file needs no fonts (#1382).
     pub text_as_curves: bool,
@@ -120,6 +137,9 @@ pub struct ExportState {
     pub tags: String,
     /// WebP without loss (else lossy at the quality, #592).
     pub webp_lossless: bool,
+    /// TIFF: how the pixels are compressed, an index (0 none, 1 LZW,
+    /// 2 ZIP; #4802).
+    pub tiff_compression: usize,
     /// The export preset chosen (its name), empty for none (#547).
     pub preset: String,
     /// A name being typed for a new preset (false) or for renaming the
@@ -182,11 +202,16 @@ impl Default for ExportState {
             page_list: false,
             pages: String::new(),
             spreads: false,
+            separate_pages: false,
+            page_names: false,
             selection_only: false,
+            all_objects: false,
             pdf_cmyk: false,
             transparent: true,
             anti_alias: true,
+            supersample: 0,
             quality: 90,
+            png_compression: 50,
             web: false,
             text_as_curves: false,
             svg_text: 0,
@@ -206,6 +231,7 @@ impl Default for ExportState {
             title: String::new(),
             tags: String::new(),
             webp_lossless: false,
+            tiff_compression: 1,
             preset: String::new(),
             preset_name: None,
             preset_delete: None,
@@ -225,6 +251,45 @@ impl Default for ExportState {
             dxf_curves: 0,
             wmf_solid_dashes: false,
         }
+    }
+}
+
+impl ExportState {
+    pub(crate) fn set_selection_only(&mut self, selected: bool) {
+        self.selection_only = selected;
+        if selected {
+            self.all_objects = false;
+        }
+    }
+
+    fn set_all_objects(&mut self, all: bool) {
+        self.all_objects = all;
+        if all {
+            self.selection_only = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_scope_tests {
+    use super::ExportState;
+
+    #[test]
+    fn changing_the_export_scope_clears_the_other_choice() {
+        let mut st = ExportState::default();
+        st.set_selection_only(true);
+        st.set_all_objects(true);
+        assert!(!st.selection_only && st.all_objects);
+
+        st.set_selection_only(true);
+        assert!(st.selection_only && !st.all_objects);
+
+        st.set_selection_only(false);
+        assert!(!st.selection_only && !st.all_objects);
+
+        st.set_all_objects(true);
+        st.set_all_objects(false);
+        assert!(!st.selection_only && !st.all_objects);
     }
 }
 
@@ -282,6 +347,23 @@ impl ExportColorMode {
 }
 
 impl ExportState {
+    /// TIFF: the compression and the resolution the file records (#4802).
+    pub fn tiff(&self) -> (usize, f64) {
+        (self.tiff_compression, self.dpi)
+    }
+
+    /// How much a bitmap export is supersampled: the factor while
+    /// anti-aliasing is on, otherwise once.
+    pub fn supersample_mode(&self) -> tracedraw_render::Supersample {
+        if self.anti_alias {
+            tracedraw_render::Supersample::from_factor(self.supersample)
+        } else {
+            tracedraw_render::Supersample::Off
+        }
+    }
+}
+
+impl ExportState {
     /// The colour mode the export writes: the one chosen for JPEG and
     /// TIFF, RGB for every other format.
     pub fn color_mode_for(&self, ext: &str) -> ExportColorMode {
@@ -295,6 +377,51 @@ impl ExportState {
             ExportColorMode::Rgb
         }
     }
+}
+
+/// Supersample kept as 0 (once), 2 or 4: a dialog's 3 is twice
+/// ([`tracedraw_render::Supersample::from_factor`]), anything else once,
+/// 5 and more four times.
+pub(crate) fn supersample_factor(v: u8) -> u8 {
+    match v {
+        2 | 3 => 2,
+        4.. => 4,
+        _ => 0,
+    }
+}
+
+/// The 1x / 2x / 4x choice of how much a raster is supersampled, beside
+/// Anti-aliasing. The words are the ones already in every language
+/// (`opt_raster.standard`, `fxo.fine`, `opt_raster.best`); the factors
+/// themselves are `1x`, `2x` and `4x`.
+pub(crate) fn supersample_combo(ui: &mut Ui, supersample: &mut u8, salt: &str) {
+    *supersample = supersample_factor(*supersample);
+    let selected = match *supersample {
+        4 => "4x",
+        2 => "2x",
+        _ => "1x",
+    };
+    crate::ui::keynav::ComboBox::from_id_salt(salt)
+        .field_arrow()
+        .selected_text(selected)
+        .width(56.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                supersample,
+                0,
+                format!("{} (1x)", tr("opt_raster.standard")),
+            );
+            ui.selectable_value(
+                supersample,
+                2,
+                format!("{} (2x)", tr("fxo.fine")),
+            );
+            ui.selectable_value(
+                supersample,
+                4,
+                format!("{} (4x)", tr("opt_raster.best")),
+            );
+        });
 }
 
 /// The units a bitmap export's size is shown and typed in, with their
@@ -395,7 +522,7 @@ impl ExportState {
     /// current page (#1382).
     pub fn page_indexes(&self, count: usize, current: usize) -> Vec<usize> {
         let current = vec![current.min(count.saturating_sub(1))];
-        if self.selection_only || !self.all_pages {
+        if self.selection_only || self.all_objects || !self.all_pages {
             return current;
         }
         if self.page_list {
@@ -474,6 +601,13 @@ impl ExportState {
     /// [`Self::one_file_for_all_pages`] with the choices made: a classic
     /// AI file holds one page.
     pub fn one_file_holds_the_pages(&self, ext: &str) -> bool {
+        self.one_file_can_hold_the_pages(ext) && !self.separate_pages
+    }
+
+    /// Whether a file of `ext` can hold every page with the choices made
+    /// (a classic AI file holds one page), whether or not
+    /// [`Self::separate_pages`] asks for a file a page (#4875).
+    pub fn one_file_can_hold_the_pages(&self, ext: &str) -> bool {
         Self::one_file_for_all_pages(ext) && !(ext == "ai" && self.classic_ai())
     }
 
@@ -494,6 +628,17 @@ impl ExportState {
             web: true,
             ..Default::default()
         }
+    }
+    /// Export for Web for a drawing in `units` whose pixels are `dpi`
+    /// dots per inch: a drawing measured in pixels comes out at its own
+    /// resolution, so a 1280 by 720 px page is 1280 by 720 pixels; at
+    /// 96 dpi a page of 72 dpi pixels came out a third larger (#5766).
+    pub fn web_for(units: crate::app::Units, dpi: f64) -> Self {
+        let mut st = Self::web();
+        if units == crate::app::Units::Pixels && dpi.is_finite() && dpi > 0.0 {
+            st.dpi = dpi.clamp(MIN_EXPORT_DPI, 2400.0);
+        }
+        st
     }
     pub fn office() -> Self {
         ExportState {
@@ -728,6 +873,8 @@ pub struct PrintState {
     /// The booklet bound at the top, a spread's pages one above the
     /// other (#4515).
     pub booklet_top: bool,
+    /// The booklet read right to left (#5592).
+    pub booklet_rtl: bool,
     /// What the preflight found when the dialog opened.
     pub preflight: Option<Vec<crate::preflight::Issue>>,
     /// The dialog's tab: 0 General, 1 Color, 2 Composite, 3 Layout,
@@ -780,6 +927,11 @@ pub struct PrintState {
     /// The page information's text; empty = the drawing's name.
     pub info_text: String,
     pub page_numbers: bool,
+    /// Booklets: an arrow and the fold's number at each fold of the
+    /// sheet, outside the pages (#5052).
+    pub fold_arrows: bool,
+    /// The fold marks go on the pages, taking no room round them (#5245).
+    pub fold_arrows_inside: bool,
     /// PostScript language level of a PostScript file (2 or 3).
     pub ps_level: u8,
     /// Printing on a PostScript printer (Windows) sends it PostScript,
@@ -801,6 +953,9 @@ pub struct PrintState {
     pub tile_overlap: f64,
     /// Trim marks and each tile's name in the paper's margins.
     pub tile_marks: bool,
+    /// The tiles drawn on the page in the drawing window, where each
+    /// one's part of the poster falls (#4562).
+    pub show_tiles: bool,
     /// The printer's colour profile (a file's path) the composite
     /// output is converted to, and the intent; `None` prints the colours
     /// as they are (#3374).
@@ -928,9 +1083,12 @@ impl PrintState {
                 1 => 4,
                 2 => 8,
                 3 => 16,
+                4 => 32,
+                5 => 64,
                 _ => 2,
             },
             top_bound: self.booklet_top,
+            right_to_left: self.booklet_rtl,
         }
     }
 
@@ -956,6 +1114,24 @@ impl PrintState {
         } else {
             s
         })
+    }
+
+    /// The paper chosen in the printer's own settings (Properties) as the
+    /// sheet, when that printer is the one printed to: the Custom sheet of
+    /// its size, turned as chosen there (#5812).
+    pub fn take_printer_paper(&mut self, paper: &crate::printers::ChosenPaper) {
+        let ours = self.destination == 0 && self.printer.as_deref() == Some(paper.printer.as_str());
+        let (w, h) = (paper.size.width, paper.size.height);
+        if !ours || !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+            return;
+        }
+        self.sheet = CUSTOM_SHEET;
+        self.custom_sheet = Size::new(w.min(h), w.max(h));
+        match paper.landscape {
+            Some(true) => self.orientation = 2,
+            Some(false) => self.orientation = 1,
+            None => {}
+        }
     }
 
     /// The tiles' paper with Tile on: the Sheet field's size, or A4 when
@@ -1110,6 +1286,7 @@ impl Default for PrintState {
             creep: 0.0,
             booklet_gap: 0.0,
             booklet_top: false,
+            booklet_rtl: false,
             preflight: None,
             tab: 0,
             destination: 0,
@@ -1133,6 +1310,8 @@ impl Default for PrintState {
             bleed_limit: 4.0,
             info_text: String::new(),
             page_numbers: false,
+            fold_arrows: false,
+            fold_arrows_inside: false,
             ps_level: 2,
             ps_to_printer: false,
             screens: false,
@@ -1141,6 +1320,7 @@ impl Default for PrintState {
             tile: false,
             tile_overlap: 10.0,
             tile_marks: true,
+            show_tiles: false,
             output_profile: None,
             output_intent: tracedraw_core::icc::Intent::Perceptual,
             output_profiles: None,
@@ -1284,6 +1464,10 @@ pub struct PropertyFind {
     pub new_width: f64,
     pub set_font: bool,
     pub new_font: String,
+    /// The replaced text takes a new size too (#5597).
+    pub set_size: bool,
+    /// Points.
+    pub new_size: f64,
     /// The characters the new font goes to: all, numbers or letters
     /// (#2585).
     pub font_chars: tracedraw_core::find::CharClass,
@@ -1318,6 +1502,8 @@ impl Default for PropertyFind {
             new_width: 0.2,
             set_font: false,
             new_font: String::new(),
+            set_size: false,
+            new_size: 12.0,
             font_chars: Default::default(),
             western_digits: false,
             hits: Vec::new(),
@@ -1438,6 +1624,16 @@ pub use crate::ui::font_manager::FontManagerState;
 
 pub use crate::ui::palette_editor::PaletteEditorState;
 
+/// The answer to File > Revert's question (#5442): yes reads the saved
+/// drawing again, dropping the changes; no keeps them. The question goes
+/// either way.
+pub fn answer_revert(app: &mut App, yes: bool) {
+    app.dialog = Dialog::None;
+    if yes {
+        app.revert();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dialog {
     None,
@@ -1445,6 +1641,14 @@ pub enum Dialog {
     /// The window of a trace running off the interface thread
     /// (`ui/trace_progress.rs`); the trace itself is `App::trace_job`.
     Tracing,
+    /// Text > Curves to Text reading the curve (`curves_to_text.rs`);
+    /// the reading itself is `App::curves_job`.
+    CurvesToText,
+    /// How Text > Curves to Text went: done, or why not.
+    CurvesToTextResult {
+        ok: bool,
+        message: String,
+    },
     /// Edit Line Style: custom dash patterns.
     LineStyle(crate::ui::line_style::State),
     /// File > New From Template.
@@ -1502,10 +1706,16 @@ pub enum Dialog {
     FillWithCopies {
         gap_x: f64,
         gap_y: f64,
+        /// Honeycomb rows (#4962).
+        stagger: bool,
+        /// Room kept clear along the larger object's edge.
+        margin: f64,
     },
     /// Text > Text Height (#4094): the height of the text's capitals, in
     /// the drawing's units.
     TextHeight { height: f64 },
+    /// Text > Number in Sequence (D#4344).
+    NumberTexts(crate::number_texts::NumberTexts),
     /// Object > Outline Offset (#2622): the distance, in the drawing's
     /// units, and whether the new outline goes outside or inside.
     /// Bitmaps > Scale to Known Size (#4215).
@@ -1642,6 +1852,9 @@ pub enum Dialog {
     /// Reset every preference to the defaults? (F8 while TraceDraw
     /// starts, Options > Global.)
     ConfirmResetSettings,
+    /// File > Revert asks first: it drops every change since the drawing
+    /// was saved, and Undo cannot bring them back (#5442).
+    ConfirmRevert,
     /// TraceDraw stopped responding (this run, or the last one, which was
     /// ended) or the last run ended with an error: send the report?
     /// (hang_watch.rs)
@@ -1691,6 +1904,8 @@ pub enum Dialog {
     TableCount(crate::ui::table_bar::TableCountState),
     /// Table > Convert Text to Table: the column separator (#1276).
     TextToTable(crate::table::TextToTable),
+    /// Recover an editable table from an embedded workbook.
+    EmbeddedSpreadsheet(Box<crate::embedded_spreadsheet::Recovery>),
     CreateTable {
         rows: u32,
         cols: u32,
@@ -1709,6 +1924,8 @@ pub enum Dialog {
     AiSketch(crate::ai_photo::SketchState),
     /// Image > Remove Object with AI.
     AiRemove(crate::ai_photo::RemoveState),
+    /// Photo editor > Edit Selection with AI (`ai_photo.rs`, #4171).
+    AiEditArea(crate::ai_photo::EditAreaState),
     Barcode(BarcodeState),
     /// Object > Insert > Formula (#2183).
     Formula(crate::ui::formula_dialog::FormulaState),
@@ -1716,6 +1933,14 @@ pub enum Dialog {
     TransformEach(crate::ui::transform_each::TransformEach),
     /// Object > Insert > Light Flare.
     Flare(crate::ui::flare::Flare),
+    /// Object > Insert > Calendar (#4662).
+    Calendar(Box<crate::ui::calendar::Calendar>),
+    /// Object > Insert > Impact Lines (#4850).
+    Impact(crate::ui::impact::Impact),
+    /// File > Import as Contact Sheet (#4977).
+    ContactSheet(crate::ui::contact_sheet::ContactSheet),
+    /// Object > Clip Frame > Photo Collage (#4903).
+    Collage(crate::ui::collage::Collage),
     /// Object > Insert > Serial Numbers.
     Serials(Box<crate::ui::serials::Serials>),
     /// Object > Insert > Chart from Data.
@@ -1760,6 +1985,8 @@ pub enum Dialog {
     /// drawing uses?
     ConfirmResetPalette,
     NewDocument(crate::new_document::NewDocState),
+    /// The image editing mode's New Bitmap, Export Image and Batch boxes.
+    PixelFiles(Box<crate::ui::pixel_lotc::FilesDialog>),
     About,
     /// File > GitHub.
     GithubOpen(crate::github::GithubForm),
@@ -1775,8 +2002,6 @@ pub enum Dialog {
     /// settings or an auto-backup (#1414).
     StorageRefused(crate::storage_full::Refusal),
     TimeTracker(crate::ui::time_tracker::TrackerDialog),
-    /// Tools > Workflow; its state is `App::workflow`.
-    Workflow,
     Preflight(crate::ui::preflight_dialog::PreflightState),
     PublishPdf(Box<crate::ui::publish_pdf::PublishState>),
     PdfPassword(crate::ui::pdf_password::PdfPasswordState),
@@ -1920,11 +2145,16 @@ fn convert_fields(app: &App, ui: &mut Ui, o: &mut crate::bitmap_modes::ConvertOp
             "dialog.overprint_black",
             "dialog.convert_overprint_desc",
         ));
-    ui.checkbox(&mut o.anti_alias, tr("dialog.anti_aliasing"))
-        .rich_tip(crate::ui::tips::pair(
-            "dialog.anti_aliasing",
-            "dialog.convert_anti_alias_desc",
-        ));
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut o.anti_alias, tr("dialog.anti_aliasing"))
+            .rich_tip(crate::ui::tips::pair(
+                "dialog.anti_aliasing",
+                "dialog.convert_anti_alias_desc",
+            ));
+        ui.add_enabled_ui(o.anti_alias, |ui| {
+            supersample_combo(ui, &mut o.supersample, "convert_ss");
+        });
+    });
     // Black and white is 1-bit and has no alpha: the box shows off and
     // can't be ticked (#3204).
     let tip = crate::ui::tips::pair(
@@ -2338,6 +2568,8 @@ pub fn show(app: &mut App, ctx: &Context) {
     duplex_backs_prompt(app, ctx);
     // A large drawing being opened: how far it got, and Cancel (#2849).
     crate::opening::window(app, ctx);
+    // The pages of a PDF opened as pictures being made (#5126).
+    crate::ui::pdf_import_dialog::page_pictures_window(app, ctx);
     crate::saving::window(app, ctx);
     crate::exporting::window(app, ctx);
     crate::exporting::opening_notice(app, ctx);
@@ -2394,6 +2626,10 @@ pub fn show(app: &mut App, ctx: &Context) {
     if app.recolor_preview && !matches!(app.dialog, Dialog::Recolor(_)) {
         app.end_recolor_preview();
     }
+    // And for Bend with Pins' (#5184).
+    if app.pins_preview && !matches!(app.dialog, Dialog::Pins(_)) {
+        app.end_pins_preview();
+    }
     // The Trace dialog's live preview goes with the dialog.
     if !matches!(app.dialog, Dialog::Trace(_)) && app.trace_live.is_active() {
         app.trace_live.clear();
@@ -2401,6 +2637,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     // And for a bitmap effect's dialog: the effect leaves the drawing,
     // unless the Effects docker holds its settings now (#4253).
     crate::ui::fx_panel::watch(app);
+    crate::ui::fx_panel::window(app, ctx);
     if (app.fx_preview.shown.is_some() || app.fx_preview.busy())
         && !matches!(app.dialog, Dialog::Effect(_))
         && app.fx_panel.is_none()
@@ -2410,6 +2647,9 @@ pub fn show(app: &mut App, ctx: &Context) {
     // A trace running shows its window, whatever closed it.
     if app.trace_job.is_some() && matches!(app.dialog, Dialog::None) {
         app.dialog = Dialog::Tracing;
+    }
+    if app.curves_job.is_some() && matches!(app.dialog, Dialog::None) {
+        app.dialog = Dialog::CurvesToText;
     }
     let mut dialog = std::mem::replace(&mut app.dialog, Dialog::None);
     app.dialog_help = crate::help::dialog_topic(&dialog, app.options_page);
@@ -2433,14 +2673,29 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::None => {}
         Dialog::OptimizeRaster(st) => crate::ui::optimize_raster::dialog(app, ctx, st, &mut close),
         Dialog::Tracing => crate::ui::trace_progress::dialog(app, ctx, &mut close),
+        Dialog::CurvesToText => crate::curves_to_text::progress_window(app, ctx, &mut close),
+        Dialog::CurvesToTextResult { message, .. } => {
+            if crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Info,
+                message,
+                &[&tr("dialog.ok")],
+            )
+            .is_some()
+            {
+                close = true;
+            }
+        }
         Dialog::LineStyle(st) => crate::ui::line_style::dialog(app, ctx, st, &mut close),
         Dialog::BitmapBw(s) => crate::ui::bitmap_dialogs::bw_dialog(app, ctx, s, &mut close),
         Dialog::RemoveBackground(st) => {
             crate::ui::bitmap_dialogs::remove_background_dialog(app, ctx, st, &mut close)
         }
         Dialog::TimeTracker(st) => crate::ui::time_tracker::dialog(app, ctx, st, &mut close),
-        Dialog::Workflow => crate::ui::workflow::dialog(app, ctx, &mut close),
         Dialog::TableCount(st) => crate::ui::table_bar::count_dialog(app, ctx, st, &mut close),
+        Dialog::EmbeddedSpreadsheet(st) => {
+            crate::embedded_spreadsheet::dialog(app, ctx, st, &mut close)
+        }
         Dialog::Preflight(st) => crate::ui::preflight_dialog::dialog(app, ctx, st, &mut close),
         Dialog::PublishPdf(st) => crate::ui::publish_pdf::dialog(app, ctx, st, &mut close),
         Dialog::PdfPassword(st) => crate::ui::pdf_password::dialog(app, ctx, st, &mut close),
@@ -2693,7 +2948,12 @@ pub fn show(app: &mut App, ctx: &Context) {
                 });
             app.dialog_preview = preview;
         }
-        Dialog::FillWithCopies { gap_x, gap_y } => {
+        Dialog::FillWithCopies {
+            gap_x,
+            gap_y,
+            stagger,
+            margin,
+        } => {
             let u = app.units;
             let mut preview = app.dialog_preview;
             window(ctx, tr("dialog.fill_with_copies"))
@@ -2725,13 +2985,30 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 .rich_tip(crate::ui::tips::pair(label, desc));
                                 ui.end_row();
                             }
+                            ui.label(tr("dialog.fill_with_copies_margin"));
+                            ui.add(
+                                crate::ui::field::NumField::new(margin)
+                                    .range(0.0..=u.from_mm(1000.0))
+                                    .speed(0.1)
+                                    .suffix(format!(" {}", u.short())),
+                            )
+                            .rich_tip(crate::ui::tips::keyed("dialog.fill_with_copies_margin"));
+                            ui.end_row();
                         });
+                    ui.checkbox(stagger, tr("dialog.fill_with_copies_stagger"))
+                        .rich_tip(crate::ui::tips::keyed("dialog.fill_with_copies_stagger"));
                     ui.add_space(4.0);
                     ui.checkbox(&mut preview, tr("dialog.preview"))
                         .rich_tip(crate::ui::tips::pair("dialog.preview", "dialog.preview_desc"));
-                    // How many copies OK makes, counted as the gaps change.
+                    let l = crate::ops::CopiesLayout {
+                        gap_x: u.to_mm(*gap_x),
+                        gap_y: u.to_mm(*gap_y),
+                        stagger: *stagger,
+                        margin: u.to_mm(*margin),
+                    };
+                    // How many copies OK makes, counted as the settings change.
                     let n = app
-                        .fill_with_copies_plan(u.to_mm(*gap_x), u.to_mm(*gap_y))
+                        .fill_with_copies_layout_plan(&l)
                         .map_or(0, |(_, _, places)| places.len());
                     ui.weak(crate::i18n::trf(
                         "status.fill_with_copies",
@@ -2739,7 +3016,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                     ));
                     ui.add_space(4.0);
                     if ok_cancel(ui, &mut close) {
-                        app.fill_with_copies(u.to_mm(*gap_x), u.to_mm(*gap_y));
+                        app.fill_with_copies_layout(&l);
                     }
                 });
             app.dialog_preview = preview;
@@ -3072,8 +3349,23 @@ pub fn show(app: &mut App, ctx: &Context) {
                         "toolbar.lock_ratio",
                         "toolbar.lock_ratio_desc",
                     ));
+                // The size shown on the selection as it is typed (#3799).
+                let mut live = app.settings.object_size_live;
+                if ui
+                    .checkbox(&mut live, tr("dialog.object_size_live"))
+                    .rich_tip(crate::ui::tips::pair(
+                        "dialog.object_size_live",
+                        "dialog.object_size_live_tip",
+                    ))
+                    .changed()
+                {
+                    app.settings.object_size_live = live;
+                    app.save_settings();
+                }
                 if ok_cancel(ui, &mut close) {
-                    apply_object_size(app, *width, *height, *locked);
+                    object_size_ok(app, *width, *height, *locked);
+                } else if !close {
+                    object_size_live(app, *width, *height, live);
                 }
             });
         }
@@ -3262,6 +3554,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         }
         Dialog::EditFill(st) => crate::ui::edit_fill::dialog(app, ctx, st, &mut close),
         Dialog::TextHeight { height } => crate::text_height::dialog(app, ctx, height, &mut close),
+        Dialog::NumberTexts(st) => crate::number_texts::dialog(app, ctx, st, &mut close),
         Dialog::PdfText(st) => crate::ui::pdf_import_dialog::dialog(app, ctx, st, &mut close),
         Dialog::PdfPages(st) => crate::ui::pdf_pages::dialog(app, ctx, st, &mut close),
         Dialog::OldCdrVersion { version } => {
@@ -3611,6 +3904,22 @@ pub fn show(app: &mut App, ctx: &Context) {
                     }
                 }
                 Some(_) => close = true,
+                None => {}
+            }
+        }
+        Dialog::ConfirmRevert => {
+            let text = trf("dialog.revert_question", &[("name", &app.document_name())]);
+            let (revert, cancel) = (tr("menu.file.revert"), tr("dialog.cancel"));
+            match crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Question,
+                &text,
+                &[&revert, &cancel],
+            ) {
+                Some(pick) => {
+                    answer_revert(app, pick == 0);
+                    return;
+                }
                 None => {}
             }
         }
@@ -3983,6 +4292,10 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::Formula(st) => crate::ui::formula_dialog::dialog(app, ctx, st, &mut close),
         Dialog::TransformEach(st) => crate::ui::transform_each::dialog(app, ctx, st, &mut close),
         Dialog::Flare(st) => crate::ui::flare::dialog(app, ctx, st, &mut close),
+        Dialog::Calendar(st) => crate::ui::calendar::dialog(app, ctx, st, &mut close),
+        Dialog::Impact(st) => crate::ui::impact::dialog(app, ctx, st, &mut close),
+        Dialog::ContactSheet(st) => crate::ui::contact_sheet::dialog(app, ctx, st, &mut close),
+        Dialog::Collage(st) => crate::ui::collage::dialog(app, ctx, st, &mut close),
         Dialog::Serials(st) => crate::ui::serials::dialog(app, ctx, st, &mut close),
         Dialog::Chart(st) => crate::ui::chart_dialog::dialog(app, ctx, st, &mut close),
         Dialog::Pins(st) => crate::ui::pins_dialog::dialog(app, ctx, st, &mut close),
@@ -4179,12 +4492,25 @@ pub fn show(app: &mut App, ctx: &Context) {
                             papers.push((name.to_string(), *size));
                         }
                     }
+                    // The paper chosen shows in the list while the size
+                    // is still the one it gave (#4880).
+                    let same = |a: (f64, f64), b: (f64, f64)| {
+                        (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
+                    };
+                    let chosen = st.fitted_paper().and_then(|p| {
+                        papers
+                            .iter()
+                            .position(|(_, size)| same((size.width, size.height), p))
+                    });
+                    let shown = chosen
+                        .map(|i| papers[i].0.clone())
+                        .unwrap_or_else(|| tr("resample.fit_pick"));
                     crate::ui::keynav::ComboBox::from_id_salt("resample_fit")
-                        .selected_text(tr("resample.fit_pick"))
+                        .selected_text(shown)
                         .width(140.0)
                         .show_ui(ui, |ui| {
-                            for (name, size) in &papers {
-                                if ui.selectable_label(false, name).clicked() {
+                            for (i, (name, size)) in papers.iter().enumerate() {
+                                if ui.selectable_label(chosen == Some(i), name).clicked() {
                                     st.fit_paper((size.width, size.height));
                                 }
                             }
@@ -4349,6 +4675,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::AiTurn(st) => crate::ai_photo::turn_dialog(app, ctx, st, &mut close),
         Dialog::AiSketch(st) => crate::ai_photo::sketch_dialog(app, ctx, st, &mut close),
         Dialog::AiRemove(st) => crate::ai_photo::remove_dialog(app, ctx, st, &mut close),
+        Dialog::AiEditArea(st) => crate::ai_photo::edit_area_dialog(app, ctx, st, &mut close),
         Dialog::BorderGrommet(st) => border_grommet_dialog(app, ctx, st, &mut close),
         Dialog::ConvertColors(st) => crate::ui::convert_colors::dialog(app, ctx, st, &mut close),
         Dialog::Recolor(st) => crate::ui::recolor::dialog(app, ctx, st, &mut close),
@@ -4381,6 +4708,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::NewDocument(st) => {
             crate::new_document::new_document_dialog(app, ctx, st, &mut close)
         }
+        Dialog::PixelFiles(st) => crate::ui::pixel_lotc::dialog(app, ctx, st, &mut close),
         Dialog::PageNumberSettings => {
             window(ctx, tr("dialog.page_number_settings")).show(ctx, |ui| {
                 let pn = &mut app.page_numbers;
@@ -4527,9 +4855,11 @@ pub fn show(app: &mut App, ctx: &Context) {
         close = true;
     }
     if close {
+        end_object_size_preview(app);
         app.end_edit_fill_preview();
         app.end_outline_pen_preview();
         app.end_recolor_preview();
+        app.end_pins_preview();
     }
     // A closing dialog may have opened the next one (the next unsaved
     // drawing's question); keep that.
@@ -4766,6 +5096,55 @@ pub fn object_size_dialog(app: &App) -> Option<Dialog> {
         locked: app.scale_locked,
         fresh: true,
     })
+}
+
+thread_local! {
+    /// The size the Object Size box shows on the selection meanwhile
+    /// (#3799).
+    static OBJECT_SIZE_SHOWN: std::cell::Cell<Option<(f64, f64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// With "Show on the selection" ticked, the Object Size box's width and
+/// height go onto the selection as they are typed, as a preview that OK
+/// keeps as one step and Cancel takes back (#3799); unticked, the
+/// selection keeps its size until OK.
+pub fn object_size_live(app: &mut App, width: f64, height: f64, live: bool) {
+    let shown = OBJECT_SIZE_SHOWN.with(|c| c.get());
+    if !live {
+        end_object_size_preview(app);
+        return;
+    }
+    if shown == Some((width, height)) {
+        return;
+    }
+    end_object_size_preview(app);
+    app.engine.begin_preview();
+    // The lock stays as the bar has it until OK.
+    let locked = app.scale_locked;
+    apply_object_size(app, width, height, locked);
+    app.scale_locked = locked;
+    OBJECT_SIZE_SHOWN.with(|c| c.set(Some((width, height))));
+}
+
+/// Take back the size the Object Size box shows on the selection.
+pub fn end_object_size_preview(app: &mut App) {
+    if OBJECT_SIZE_SHOWN.with(|c| c.take()).is_some() {
+        app.engine.withdraw_preview();
+    }
+}
+
+/// The Object Size box's OK: what it shows kept as one step, else the
+/// size applied.
+pub fn object_size_ok(app: &mut App, width: f64, height: f64, locked: bool) {
+    if OBJECT_SIZE_SHOWN.with(|c| c.get()) == Some((width, height)) {
+        OBJECT_SIZE_SHOWN.with(|c| c.set(None));
+        app.engine.keep_preview();
+        app.scale_locked = locked;
+    } else {
+        end_object_size_preview(app);
+        apply_object_size(app, width, height, locked);
+    }
 }
 
 /// The Object Size dialog's OK: the selection stretched to `width` x
@@ -5390,7 +5769,9 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.format.hash(&mut h);
     st.transparent.hash(&mut h);
     st.anti_alias.hash(&mut h);
+    st.supersample.hash(&mut h);
     st.selection_only.hash(&mut h);
+    st.all_objects.hash(&mut h);
     st.all_pages.hash(&mut h);
     st.page_list.hash(&mut h);
     st.pages.hash(&mut h);
@@ -5399,10 +5780,13 @@ fn export_preview_key(app: &App, st: &ExportState) -> u64 {
     st.svg_text.hash(&mut h);
     st.ai_version.hash(&mut h);
     st.quality.hash(&mut h);
+    st.png_compression.hash(&mut h);
+    st.tiff_compression.hash(&mut h);
     st.dpi.to_bits().hash(&mut h);
     st.ico_size.hash(&mut h);
     st.scale_or_one().to_bits().hash(&mut h);
     st.webp_lossless.hash(&mut h);
+    st.tiff_compression.hash(&mut h);
     st.color_mode.hash(&mut h);
     format!("{:?}", st.plt_options()).hash(&mut h);
     if st.selection_only {
@@ -5717,6 +6101,8 @@ pub fn export_chosen_file(
 /// says the last options were used and how to see them, and a click on it
 /// opens Options > Global > File Formats, where the setting is.
 pub fn write_export(app: &mut App, path: &std::path::Path, st: &ExportState, last_options: bool) {
+    // Script > Record keeps the export (#5134).
+    app.note_recorded_line(&crate::scripting::export_script_line(path, st.selection_only));
     let work = crate::export::prepare_export(app, path, st);
     write_prepared_export(app, work, last_options);
 }
@@ -6121,11 +6507,16 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                             "dialog.transparent_background",
                             "dialog.export_transparent_desc",
                         ));
-                    ui.checkbox(&mut st.anti_alias, tr("dialog.anti_aliasing"))
-                        .rich_tip(crate::ui::tips::pair(
-                            "dialog.anti_aliasing",
-                            "dialog.export_anti_alias_desc",
-                        ));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut st.anti_alias, tr("dialog.anti_aliasing"))
+                            .rich_tip(crate::ui::tips::pair(
+                                "dialog.anti_aliasing",
+                                "dialog.export_anti_alias_desc",
+                            ));
+                        ui.add_enabled_ui(st.anti_alias, |ui| {
+                            supersample_combo(ui, &mut st.supersample, "export_ico_ss");
+                        });
+                    });
                 }
                 if raster {
                     ui.horizontal(|ui| {
@@ -6160,13 +6551,20 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         }
                     });
                     if st.format != 15 {
-                        ui.checkbox(&mut st.anti_alias, tr("dialog.anti_aliasing"))
-                            .rich_tip(crate::ui::tips::pair(
-                                "dialog.anti_aliasing",
-                                "dialog.export_anti_alias_desc",
-                            ));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut st.anti_alias, tr("dialog.anti_aliasing"))
+                                .rich_tip(crate::ui::tips::pair(
+                                    "dialog.anti_aliasing",
+                                    "dialog.export_anti_alias_desc",
+                                ));
+                            ui.add_enabled_ui(st.anti_alias, |ui| {
+                                supersample_combo(ui, &mut st.supersample, "export_ss");
+                            });
+                        });
                     }
-                    if st.format == 2 || st.format == 6 || st.format == 7 {
+                    if st.format == 2 || st.format == 6 || st.format == 7
+                        || ext == "tif" && st.color_mode_for(ext) != ExportColorMode::Cmyk
+                    {
                         ui.checkbox(&mut st.transparent, tr("dialog.transparent_background"))
                             .rich_tip(crate::ui::tips::pair(
                                 "dialog.transparent_background",
@@ -6177,12 +6575,54 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         ui.checkbox(&mut st.webp_lossless, tr("dialog.webp_lossless"))
                             .rich_tip(crate::ui::tips::keyed("dialog.webp_lossless"));
                     }
+                    if st.format == 5 {
+                        // TIFF compression (#4802).
+                        ui.horizontal(|ui| {
+                            ui.label(tr("dialog.tiff_compression"))
+                                .rich_tip(crate::ui::tips::keyed("dialog.tiff_compression"));
+                            crate::ui::keynav::ComboBox::from_id_salt("exp_tiff_compression")
+                                .selected_text(crate::export::tiff_compression_label(st.tiff_compression))
+                                .show_ui(ui, |ui| {
+                                    for i in 0..crate::export::TIFF_COMPRESSIONS {
+                                        ui.selectable_value(
+                                            &mut st.tiff_compression,
+                                            i,
+                                            crate::export::tiff_compression_label(i),
+                                        );
+                                    }
+                                });
+                        });
+                    }
                     if st.format == 3 || st.format == 6 {
                         ui.add(
                             crate::ui::Slider::new(&mut st.quality, 1..=100)
                                 .text(tr("dialog.quality")),
                         )
                         .rich_tip(crate::ui::tips::keyed("dialog.quality"));
+                    }
+                    if ext == "png" {
+                        let level = match st.png_compression {
+                            0..=33 => 0,
+                            34..=66 => 1,
+                            _ => 2,
+                        };
+                        let presets = [
+                            ("dialog.png_compression_fast", 20),
+                            ("opt_raster.standard", 50),
+                            ("opt_raster.best", 90),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.label(tr("opt_raster.compression"));
+                            crate::ui::keynav::ComboBox::from_id_salt("exp_png_compression")
+                                .selected_text(tr(presets[level].0))
+                                .show_ui(ui, |ui| {
+                                    for (i, (key, value)) in presets.into_iter().enumerate() {
+                                        if ui.selectable_label(i == level, tr(key)).clicked() && i != level {
+                                            st.png_compression = value;
+                                        }
+                                    }
+                                });
+                        });
                     }
                     if ExportColorMode::applies_to(ext) {
                         // RGB, CMYK inks for print or grey (#1763).
@@ -6290,6 +6730,21 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         ))
                         .color(Tokens::text_dim()),
                     );
+                    // Too many pixels a side for the format (#3039,
+                    // #3803): said here, before anything is drawn, with
+                    // the highest resolution that fits.
+                    if let Some(most) = crate::export::most_dpi_for(ext, pw.max(ph), st.dpi) {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            trf(
+                                "dialog.export_too_wide",
+                                &[
+                                    ("side", &crate::export::max_side(ext).to_string()),
+                                    ("dpi", &format!("{most:.0}")),
+                                ],
+                            ),
+                        );
+                    }
                 }
                 if !scripted && st.format == 0 {
                     ui.horizontal(|ui| {
@@ -6395,11 +6850,18 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                         .rich_tip(crate::ui::tips::keyed("dialog.wmf_solid_dashes"));
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut st.selection_only, tr("dialog.selected_only"))
+                    let mut selected = st.selection_only;
+                    if ui
+                        .checkbox(&mut selected, tr("dialog.selected_only"))
                         .rich_tip(crate::ui::tips::pair(
                             "dialog.selected_only",
                             "dialog.export_selected_desc",
-                        ));
+                        ))
+                        .changed()
+                    {
+                        st.set_selection_only(selected);
+                        ui.ctx().request_repaint();
+                    }
                     // Selected only from the start of every export with
                     // objects selected (#3208).
                     let mut always = app.settings.formats.export_selected_only;
@@ -6413,12 +6875,29 @@ fn export_dialog(app: &mut App, ctx: &Context, st: &mut ExportState, close: &mut
                     {
                         app.settings.formats.export_selected_only = always;
                         if always {
-                            st.selection_only = true;
+                            st.set_selection_only(true);
+                            ui.ctx().request_repaint();
                         }
                         app.settings.save();
                     }
                 });
-                if !st.selection_only {
+                if app.settings.export_all_objects_choice {
+                    let mut all = st.all_objects;
+                    if ui
+                        .checkbox(&mut all, tr("dialog.export_all_objects"))
+                        .rich_tip(crate::ui::tips::pair(
+                            "dialog.export_all_objects",
+                            "dialog.export_all_objects_tip",
+                        ))
+                        .changed()
+                    {
+                        st.set_all_objects(all);
+                        ui.ctx().request_repaint();
+                    }
+                } else {
+                    st.set_all_objects(false);
+                }
+                if !st.selection_only && !st.all_objects {
                     export_range_fields(app, ui, st);
                 }
                 if !scripted && export_keeps_properties(EXPORT_FORMATS[st.format].1) {
@@ -6763,6 +7242,14 @@ fn export_range_fields(app: &App, ui: &mut Ui, st: &mut ExportState) {
     let n = st.page_indexes(count, current).len();
     if n > 1 && st.script.is_none() {
         let ext = EXPORT_FORMATS[st.format.min(EXPORT_FORMATS.len() - 1)].1;
+        // A file a page for the formats that hold them all (#4875).
+        if st.one_file_can_hold_the_pages(ext) {
+            ui.checkbox(&mut st.separate_pages, tr("dialog.export_separate_pages"))
+                .rich_tip(pair(
+                    "dialog.export_separate_pages",
+                    "dialog.export_separate_pages_desc",
+                ));
+        }
         let key = if st.one_file_holds_the_pages(ext) {
             "dialog.export_pages_in_one_file"
         } else {
@@ -6771,6 +7258,10 @@ fn export_range_fields(app: &App, ui: &mut Ui, st: &mut ExportState) {
         ui.label(
             egui::RichText::new(trf(key, &[("count", &n.to_string())])).color(Tokens::text_dim()),
         );
+        if !st.one_file_holds_the_pages(ext) {
+            ui.checkbox(&mut st.page_names, tr("dialog.export_page_names"))
+                .rich_tip(pair("dialog.export_page_names", "dialog.export_page_names_desc"));
+        }
     }
 }
 
@@ -6794,6 +7285,9 @@ pub(crate) fn delete_page_range(from: usize, to: usize, through: bool, n: usize)
 /// A layout preset saved, deleted, written to or read from a file in
 /// the layout fields is done here (#1796).
 pub(crate) fn take_saved_sheet(app: &mut App, st: &mut PrintState) {
+    if let Some(paper) = crate::printers::take_chosen_paper() {
+        st.take_printer_paper(&paper);
+    }
     if let Some((name, size)) = st.sheet_to_save.take() {
         let list = &mut app.settings.printing.sheet_presets;
         list.retain(|(n, _)| *n != name);
@@ -6870,6 +7364,16 @@ pub(crate) fn load_layout(app: &mut App, p: &crate::prefs::LayoutPreset) {
 /// The layout presets' rows at the top of the layout fields (#1796): the
 /// list, "+" to keep the layout under a name, "-" to delete the chosen
 /// preset (asked first), and the layout written to or read from a file.
+/// The layout presets on their own, in a grid of their own: Print
+/// Preview's first tab shows them with the option to put its sections in
+/// tabs (#4531).
+pub(crate) fn layout_presets(app: &App, ui: &mut Ui, st: &mut PrintState) {
+    egui::Grid::new("print_layout_presets_tab")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| layout_preset_rows(app, ui, st));
+}
+
 fn layout_preset_rows(app: &App, ui: &mut Ui, st: &mut PrintState) {
     let presets = &app.settings.printing.layout_presets;
     // A preset whose settings were changed since is no longer chosen.
@@ -7123,9 +7627,13 @@ fn tile_rows(app: &App, ui: &mut Ui, st: &mut PrintState) {
     ui.checkbox(&mut st.tile_marks, tr("print.tile_marks"))
         .rich_tip(crate::ui::tips::keyed("print.tile_marks"));
     ui.end_row();
+    ui.label("");
+    ui.checkbox(&mut st.show_tiles, tr("print.tile_show"))
+        .rich_tip(crate::ui::tips::keyed("print.tile_show"));
+    ui.end_row();
 }
 
-/// The Pages per sheet menu beside the grid (#4735): 2 up to 108 up,
+/// The Pages per sheet menu beside the grid (#4735): 2 up to 128 up,
 /// each laid out as the grid that prints the pages largest on the sheet,
 /// and Most that fit, the grid that holds the most pages at their own
 /// size (the pages then keep their size).
@@ -7433,6 +7941,19 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
         let doc_pages = printed_page_sizes(app, st);
         let options = crate::export::print_layout(app, st, app.doc());
         let plan = crate::imposition::plan(&doc_pages, &options);
+        // Tiled, each sheet prints as tiles of the paper (#5746: the
+        // sketch showed one sheet and "Sheets: 1" whatever the tiles).
+        let tiling = st.tile.then(|| st.tiling());
+        let sheet_count: usize = match &tiling {
+            Some(t) => plan
+                .iter()
+                .map(|s| {
+                    let (nx, ny) = t.count(s.size);
+                    nx * ny
+                })
+                .sum(),
+            None => plan.len(),
+        };
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(220.0, 180.0), egui::Sense::hover());
             if let Some(sheet) = plan.first() {
@@ -7481,9 +8002,41 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                         );
                     }
                 }
+                // The tiles over the sheet, each with its name, as they
+                // print (overlapping by the overlap).
+                if let Some(t) = &tiling {
+                    let parts = crate::imposition::tile_parts(t, sheet.size);
+                    if parts.len() > 1 {
+                        for (part, name) in parts {
+                            let tile = egui::Rect::from_min_max(
+                                egui::pos2(
+                                    o.x + part.x0 as f32 * k,
+                                    o.y + h - part.y1 as f32 * k,
+                                ),
+                                egui::pos2(
+                                    o.x + part.x1 as f32 * k,
+                                    o.y + h - part.y0 as f32 * k,
+                                ),
+                            );
+                            p.rect_stroke(
+                                tile,
+                                0.0,
+                                egui::Stroke::new(1.0, Tokens::text_dim()),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                tile.left_top() + egui::vec2(3.0, 2.0),
+                                egui::Align2::LEFT_TOP,
+                                name,
+                                egui::FontId::proportional(9.0),
+                                Tokens::text_dim(),
+                            );
+                        }
+                    }
+                }
             }
             ui.label(
-                egui::RichText::new(trf("print.sheets", &[("n", &plan.len().to_string())]))
+                egui::RichText::new(trf("print.sheets", &[("n", &sheet_count.to_string())]))
                     .color(Tokens::text_dim()),
             );
             if st.layout_kind == 2 {
@@ -7541,16 +8094,38 @@ fn booklet_fields(ui: &mut Ui, st: &mut PrintState) {
         .num_columns(2)
         .spacing([8.0, 6.0])
         .show(ui, |ui| booklet_rows(ui, st));
+    // The fold arrows here too, beside the signature settings, not only
+    // on the Prepress tab (#5232).
+    ui.checkbox(&mut st.fold_arrows, tr("print.fold_arrows"))
+        .rich_tip(crate::ui::tips::pair("print.fold_arrows", "print.fold_arrows_tip"));
+    fold_arrows_inside_box(ui, st);
+}
+
+/// "On the pages" under Fold arrows (#5245): offered while the arrows
+/// are on.
+fn fold_arrows_inside_box(ui: &mut Ui, st: &mut PrintState) {
+    if st.fold_arrows {
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            ui.checkbox(&mut st.fold_arrows_inside, tr("print.fold_arrows_inside"))
+                .rich_tip(crate::ui::tips::pair(
+                    "print.fold_arrows_inside",
+                    "print.fold_arrows_inside_tip",
+                ));
+        });
+    }
 }
 
 fn booklet_rows(ui: &mut Ui, st: &mut PrintState) {
     // Pages on each side of the sheet: one fold, or a large sheet folded
-    // into a signature of 8, 16 or 32 pages (#3380, #4279).
+    // into a signature of 8 to 128 pages (#3380, #4279, #4877).
     let ups = [
         "print.booklet_up_2",
         "print.booklet_up_4",
         "print.booklet_up_8",
         "print.booklet_up_16",
+        "print.booklet_up_32",
+        "print.booklet_up_64",
     ];
     ui.label(tr("print.booklet_up"))
         .rich_tip(crate::ui::tips::keyed("print.booklet_up"));
@@ -7573,6 +8148,17 @@ fn booklet_rows(ui: &mut Ui, st: &mut PrintState) {
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
         ui.radio_value(&mut st.booklet_top, true, tr("print.booklet_bound_top"))
             .rich_tip(crate::ui::tips::keyed("print.booklet_bound"));
+    });
+    ui.end_row();
+    // Which way the pages turn: left to right, or right to left for
+    // Arabic, Hebrew and Urdu (#5592).
+    ui.label(tr("print.booklet_direction"))
+        .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut st.booklet_rtl, false, tr("print.booklet_ltr"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
+        ui.radio_value(&mut st.booklet_rtl, true, tr("print.booklet_rtl"))
+            .rich_tip(crate::ui::tips::keyed("print.booklet_direction"));
     });
     ui.end_row();
     if st.booklet_binding == 1 && st.booklet_up == 0 {
@@ -7711,6 +8297,7 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
         // Look again shortly while the list is read.
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
+    let preview_was = app.settings.printing.inline_preview;
     window(ctx, tr("dialog.print")).show(ctx, |ui| {
         let issues = if app.settings.printing.preflight {
             st.preflight
@@ -7752,23 +8339,33 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
             }
         });
         ui.separator();
-        egui::Frame::new().show(ui, |ui| {
-            ui.set_min_size(egui::vec2(560.0, 380.0));
-            ui.set_max_width(560.0);
-            match st.tab {
-                1 => print_tab_color(ui, st),
-                2 => print_tab_composite(ui, st),
-                3 => print_tab_layout(app, ui, st),
-                4 => print_tab_prepress(app, ui, st),
-                5 => print_tab_postscript(app, ui, st),
-                6 => print_tab_issues(app, ui, &issues, close),
-                _ => {
-                    if let Some(p) = print_tab_general(app, ui, st) {
-                        if let Err(e) = crate::printers::open_properties(&p) {
-                            app.status = e;
+        ui.horizontal_top(|ui| {
+            egui::Frame::new().show(ui, |ui| {
+                ui.set_min_size(egui::vec2(560.0, 380.0));
+                ui.set_max_width(560.0);
+                // Top down, as before the pane stood beside it.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| match st.tab {
+                    1 => print_tab_color(ui, st),
+                    2 => print_tab_composite(ui, st),
+                    3 => print_tab_layout(app, ui, st),
+                    4 => print_tab_prepress(app, ui, st),
+                    5 => print_tab_postscript(app, ui, st),
+                    6 => print_tab_issues(app, ui, &issues, close),
+                    _ => {
+                        if let Some(p) = print_tab_general(app, ui, st) {
+                            if let Err(e) = crate::printers::open_properties(&p) {
+                                app.status = e;
+                            }
                         }
                     }
-                }
+                });
+            });
+            // The sheets as they print, beside the settings (#4837).
+            if app.settings.printing.inline_preview {
+                // Space, not a separator: one stands as tall as the
+                // room the dialog may grow to.
+                ui.add_space(12.0);
+                crate::ui::print_preview::inline_preview(app, ui, st);
             }
         });
         ui.separator();
@@ -7782,7 +8379,22 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
                 .clicked()
             {
                 app.print_preview(Some(st.clone()));
+                if let Some(pv) = app.print_preview.as_mut() {
+                    pv.back_to_print = true;
+                }
                 *close = true;
+            }
+            // The preview beside the settings, on or off, kept for the
+            // next Print dialog (#4837).
+            if ui
+                .itoggle(&mut app.settings.printing.inline_preview, "print.inline_preview")
+                .rich_tip(crate::ui::tips::pair(
+                    "print.inline_preview",
+                    "print.inline_preview_desc",
+                ))
+                .changed()
+            {
+                app.settings.save();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -7838,6 +8450,24 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
                 }
             });
         });
+    });
+    if *close || !app.settings.printing.inline_preview {
+        app.print_inline = None;
+    }
+    // The preview pane turned off: the dialog fits the settings again
+    // instead of keeping the room the pane took (#5124).
+    if preview_was && !app.settings.printing.inline_preview {
+        crate::ui::chrome::forget_widest(ctx, tr("dialog.print"));
+    }
+    // The tiles on the page stay after the dialog closes, until turned
+    // off here (#4562).
+    app.print_tiles = (st.tile && st.show_tiles).then(|| {
+        let k = if st.fit_to_page {
+            1.0
+        } else {
+            st.scale / 100.0
+        };
+        (st.tiling(), k)
     });
 }
 
@@ -8331,6 +8961,10 @@ fn print_tab_prepress(app: &App, ui: &mut Ui, st: &mut PrintState) {
             print_group(ui, &tr("print.finishing"), |ui| {
                 ui.checkbox(&mut st.crop_marks, tr("print.crop_fold_marks"));
                 crop_mark_fields(ui, st);
+                // Which way and in what order a booklet's sheet folds (#5052).
+                ui.checkbox(&mut st.fold_arrows, tr("print.fold_arrows"))
+                    .rich_tip(crate::ui::tips::pair("print.fold_arrows", "print.fold_arrows_tip"));
+                fold_arrows_inside_box(ui, st);
             });
         });
         ui.vertical(|ui| {
@@ -10448,6 +11082,156 @@ pub(crate) mod tests {
         });
     }
 
+    /// #4837: the Print dialog's Preview pane button shows the sheets as
+    /// they print beside the settings, a sheet at a time, built again
+    /// when the drawing changes; turned off, the pane and its sheets go.
+    #[test]
+    fn the_print_dialog_shows_the_sheets_beside_its_settings() {
+        fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for c in shapes {
+                walk(&c.shape, &mut out);
+            }
+            out
+        }
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.add_page();
+        app.add_page();
+        app.dialog = Dialog::Print(PrintState::default());
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |app: &mut App, text: &str| {
+            let mut at = None;
+            for _ in 0..4 {
+                let shapes = run(app, Vec::new());
+                at = texts(&shapes).into_iter().find(|(t, _)| t == text);
+                if at.is_some() {
+                    break;
+                }
+            }
+            let at = at.unwrap_or_else(|| panic!("{text:?} is drawn")).1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(app, vec![egui::Event::PointerMoved(at)]);
+            run(app, vec![button(true)]);
+            run(app, vec![button(false)]);
+        };
+        let sheet = |n: usize| {
+            crate::i18n::trf(
+                "print.sheet_of",
+                &[("n", &n.to_string()), ("total", "3")],
+            )
+        };
+        assert!(!app.settings.printing.inline_preview);
+        run(&mut app, Vec::new());
+        assert!(app.print_inline.is_none(), "off: no pane");
+        click(&mut app, &tr("print.inline_preview"));
+        assert!(app.settings.printing.inline_preview, "the button turns it on");
+        let shapes = run(&mut app, Vec::new());
+        assert!(
+            texts(&shapes).iter().any(|(t, _)| *t == sheet(1)),
+            "a sheet per page, the first shown"
+        );
+        assert!(matches!(app.dialog, Dialog::Print(_)), "the dialog stays");
+        click(&mut app, ">");
+        assert_eq!(app.print_inline.as_ref().map(|p| p.sheet), Some(1));
+        let shapes = run(&mut app, Vec::new());
+        assert!(texts(&shapes).iter().any(|(t, _)| *t == sheet(2)));
+        // A page more: the sheets are built again.
+        app.add_page();
+        let shapes = run(&mut app, Vec::new());
+        let four = crate::i18n::trf("print.sheet_of", &[("n", "2"), ("total", "4")]);
+        assert!(texts(&shapes).iter().any(|(t, _)| *t == four), "rebuilt");
+        click(&mut app, &tr("print.inline_preview"));
+        assert!(!app.settings.printing.inline_preview);
+        run(&mut app, Vec::new());
+        assert!(app.print_inline.is_none(), "off again: the sheets go");
+    }
+
+    /// #4562: the Print dialog's tiles of a poster can show on the page
+    /// in the drawing window, named, and stay there after the dialog
+    /// closes until turned off in it.
+    #[test]
+    fn the_poster_tiles_show_on_the_page() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let run = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            texts
+        };
+        let mut st = PrintState::default();
+        st.tile = true;
+        st.fit_to_page = false;
+        st.scale = 300.0;
+        app.dialog = Dialog::Print(st.clone());
+        run(&mut app);
+        assert!(app.print_tiles.is_none(), "off unless asked");
+        st.show_tiles = true;
+        app.dialog = Dialog::Print(st.clone());
+        run(&mut app);
+        let (t, k) = app.print_tiles.expect("the tiles to show");
+        assert_eq!((t, k), (st.tiling(), 3.0));
+        app.dialog = Dialog::None;
+        let texts = run(&mut app);
+        assert!(texts.iter().any(|t| t == "A1") && texts.iter().any(|t| t == "B2"));
+        // Opened again, the box is still ticked; unticked, they go.
+        app.print();
+        let Dialog::Print(st) = &mut app.dialog else {
+            panic!("print dialog");
+        };
+        assert!(st.show_tiles);
+        st.show_tiles = false;
+        run(&mut app);
+        assert!(app.print_tiles.is_none());
+        app.dialog = Dialog::None;
+        let texts = run(&mut app);
+        assert!(!texts.iter().any(|t| t == "A1"));
+    }
+
     /// #3183: the Data Merge dialog's button that opens the docker reads
     /// Continue, as the merge is still to be made there.
     #[test]
@@ -10506,6 +11290,40 @@ pub(crate) mod tests {
         assert!((b.height() - 10.0).abs() < 0.5, "{b:?}");
         app.select(vec![]);
         assert!(object_size_dialog(&app).is_none());
+    }
+
+    /// #3799: with "Show on the selection" ticked the size typed goes
+    /// onto the selection at once; Cancel puts it back, OK keeps it as
+    /// one undo step. Off by default.
+    #[test]
+    fn object_size_box_shows_the_size_on_the_selection_when_ticked() {
+        assert!(!crate::settings::Settings::default().object_size_live);
+        let mut app = App::headless();
+        let id = app
+            .new_shape(tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 50.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rectangle");
+        app.select(vec![id]);
+        let steps = app.engine.history_labels().0.len();
+        let width = |app: &App| app.selection_bounds().expect("bounds").width();
+        object_size_live(&mut app, 80.0, 20.0, false);
+        assert!((width(&app) - 40.0).abs() < 0.5, "unticked: no change");
+        object_size_live(&mut app, 80.0, 20.0, true);
+        assert!((width(&app) - 80.0).abs() < 0.5, "ticked: shown at once");
+        object_size_live(&mut app, 60.0, 20.0, true);
+        assert!((width(&app) - 60.0).abs() < 0.5, "follows the typing");
+        end_object_size_preview(&mut app);
+        assert!((width(&app) - 40.0).abs() < 0.5, "Cancel puts it back");
+        assert_eq!(app.engine.history_labels().0.len(), steps);
+        object_size_live(&mut app, 70.0, 20.0, true);
+        object_size_ok(&mut app, 70.0, 20.0, false);
+        assert!((width(&app) - 70.0).abs() < 0.5);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1, "one step");
+        app.undo();
+        assert!((width(&app) - 40.0).abs() < 0.5);
     }
 
     /// The Object Size box opens with the Width box taking the keyboard,
@@ -10629,6 +11447,38 @@ pub(crate) mod tests {
         assert_eq!(dpi_for_pixels(f64::NAN, 32), None);
         assert_eq!(dpi_for_pixels(1.0, 1_000_000), Some(2400.0));
     }
+
+    /// #5766: a page of 1280 by 720 pixels of 72 dpi, kept in millimetres,
+    /// comes out 1280 by 720 at 72 dpi, not 1281 by 721; a size really a
+    /// little over a pixel still rounds up.
+    #[test]
+    fn a_page_measured_in_pixels_exports_at_its_pixel_size() {
+        let mm = |px: f64, dpi: f64| px * 25.4 / dpi;
+        for dpi in [72.0, 96.0, 150.0, 300.0] {
+            for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (1707.0, 961.0), (3.0, 7.0)] {
+                assert_eq!(
+                    export_pixels(mm(w, dpi), mm(h, dpi), dpi),
+                    (w as u32, h as u32),
+                    "{w}x{h} at {dpi}"
+                );
+                let (pw, ph, _) = tracedraw_render::ViewTransform::whole_page(
+                    mm(w, dpi),
+                    mm(h, dpi),
+                    dpi / 25.4,
+                );
+                assert_eq!((pw, ph), (w as u32, h as u32), "{w}x{h} at {dpi}");
+            }
+        }
+        assert_eq!(export_pixels(mm(1280.01, 72.0), 10.0, 72.0).0, 1281);
+        // Export for Web takes the drawing's own pixels when it is
+        // measured in them, 96 dpi otherwise.
+        use crate::app::Units;
+        assert_eq!(ExportState::web_for(Units::Pixels, 72.0).dpi, 72.0);
+        assert_eq!(ExportState::web_for(Units::Millimeters, 300.0).dpi, 96.0);
+        assert_eq!(ExportState::web_for(Units::Pixels, f64::NAN).dpi, 96.0);
+        let st = ExportState::web_for(Units::Pixels, 72.0);
+        assert_eq!(export_pixels(mm(1280.0, 72.0), mm(720.0, 72.0), st.render_dpi()), (1280, 720));
+    }
     use super::*;
 
     #[test]
@@ -10687,7 +11537,6 @@ pub(crate) mod tests {
                 horizontal: true,
                 vertical: false,
             },
-            Dialog::Workflow,
             Dialog::BitmapBw(Default::default()),
             Dialog::BitmapDuotone(Default::default()),
             Dialog::BitmapPaletted(Default::default()),
@@ -10754,6 +11603,7 @@ pub(crate) mod tests {
                 use_page_range: false,
                 page_range: "1".into(),
                 in_front: false,
+                color: None,
             }),
             Dialog::DocumentProperties(Box::default()),
             Dialog::OldCdrVersion { version: 9 },
@@ -10763,6 +11613,7 @@ pub(crate) mod tests {
                 reason: "content/riffData.cdr: Invalid checksum".into(),
             },
             Dialog::ConfirmResetSettings,
+            Dialog::ConfirmRevert,
             Dialog::Updates,
             Dialog::Benchmark,
             Dialog::Plugins,
@@ -10783,6 +11634,9 @@ pub(crate) mod tests {
                 height: 100.0,
             },
             Dialog::TextToTable(crate::table::TextToTable::detect("a, b")),
+            Dialog::EmbeddedSpreadsheet(Box::new(crate::embedded_spreadsheet::Recovery::sample(
+                app,
+            ))),
             Dialog::TableCount(crate::ui::table_bar::TableCountState {
                 kind: crate::ui::table_bar::TableCountKind::InsertRows,
                 count: 2,
@@ -10801,7 +11655,12 @@ pub(crate) mod tests {
             Dialog::Formula(Default::default()),
             Dialog::TransformEach(Default::default()),
             Dialog::Flare(Default::default()),
+            Dialog::Calendar(Default::default()),
+            Dialog::Impact(Default::default()),
+            Dialog::ContactSheet(Default::default()),
+            Dialog::Collage(Default::default()),
             Dialog::Serials(Default::default()),
+            Dialog::NumberTexts(Default::default()),
             Dialog::Chart(Default::default()),
             Dialog::Pins(Default::default()),
             Dialog::ConvertToBitmap(crate::bitmap_modes::ConvertOptions {
@@ -10853,6 +11712,7 @@ pub(crate) mod tests {
             Dialog::AiTurn(Default::default()),
             Dialog::AiSketch(Default::default()),
             Dialog::AiRemove(Default::default()),
+            Dialog::AiEditArea(Default::default()),
             Dialog::BorderGrommet(crate::border_grommet::BorderGrommetState::default()),
             Dialog::ColorManagement(Default::default()),
             Dialog::FontManager(FontManagerState::default()),
@@ -11866,6 +12726,8 @@ mod booklet_fields_tests {
         let has = |texts: &[(String, egui::Rect)], t: &str| texts.iter().any(|(x, _)| x == t);
         assert!(has(&texts, &tr("print.creep")), "saddle stitch: creep");
         assert!(!has(&texts, &tr("print.signature_sheets")));
+        // The fold arrows beside the signature settings (#5232).
+        assert!(has(&texts, &tr("print.fold_arrows")), "fold arrows");
         let summary = booklet_summary(6, &st.booklet());
         assert!(has(&texts, &summary), "{summary}");
         assert!(summary.contains('6') && summary.contains('2'), "{summary}");
@@ -11912,6 +12774,51 @@ mod booklet_fields_tests {
         let o = crate::export::print_layout(&app, &st, app.doc());
         assert_eq!(o.booklet.up, 16);
         assert_eq!(crate::imposition::booklet_info(6, &o.booklet).sheets, 1);
+        // 32 and 64 a side (#4877).
+        for (i, up, key) in [(4, 32, "print.booklet_up_32"), (5, 64, "print.booklet_up_64")] {
+            st.booklet_up = i;
+            let texts = run(&mut st, Vec::new());
+            assert!(has(&texts, &tr(key)), "{key}");
+            let o = crate::export::print_layout(&app, &st, app.doc());
+            assert_eq!(o.booklet.up, up);
+        }
+    }
+
+    /// #5746: tiled, the sketch counts the tiles that print, as many as
+    /// the print makes (it said "Sheets: 1" whatever the tiles), and
+    /// draws them with their names.
+    #[test]
+    fn the_sketch_counts_the_tiles_of_a_poster() {
+        let ctx = crate::theme::ui_context();
+        let app = App::headless();
+        let mut st = PrintState::default();
+        st.tile = true;
+        st.fit_to_page = false;
+        st.scale = 300.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| print_layout_fields(&app, ui, &mut st));
+        out.textures_delta.clear();
+        let shown: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let printed = crate::export::print_sheets(&app, &st).pages.len();
+        assert!(printed > 1, "{printed}");
+        assert!(
+            shown.contains(&trf("print.sheets", &[("n", &printed.to_string())])),
+            "{printed}: {shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "A1") && shown.iter().any(|t| t == "B2"), "{shown:?}");
     }
 
     /// The summary under the sketch counts the pages that print, not the
@@ -12623,8 +13530,9 @@ fn edit_text_box(
                     // does not move to the OK button (#3372).
                     .lock_focus(true)
                     // A white page: dark characters stay readable in the
-                    // dark theme.
-                    .background_color(egui::Color32::WHITE)
+                    // dark theme; mostly white or pale characters get a
+                    // dark grey one, or they could not be seen (#5449).
+                    .background_color(edit_text_paper(&shown, ink))
                     .layouter(&mut layouter),
             );
         });
@@ -12770,6 +13678,29 @@ fn span_ink(
         Some(tracedraw_core::Fill::Solid(c)) => *c,
         Some(_) => tracedraw_core::Color::BLACK,
         None => ink.unwrap_or(tracedraw_core::Color::BLACK),
+    }
+}
+
+/// The Edit Text box's background: white, or dark grey when most of the
+/// characters are so pale that they would not show on white (#5449).
+fn edit_text_paper(
+    spans: &[tracedraw_core::TextSpan],
+    ink: Option<tracedraw_core::Color>,
+) -> egui::Color32 {
+    let (mut pale, mut all) = (0usize, 0usize);
+    for sp in spans {
+        let n = sp.text.chars().filter(|c| !c.is_whitespace()).count();
+        let c = span_color(sp, ink);
+        let luma = 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+        if luma > 0.8 * 255.0 {
+            pale += n;
+        }
+        all += n;
+    }
+    if all > 0 && pale * 2 > all {
+        egui::Color32::from_gray(110)
+    } else {
+        egui::Color32::WHITE
     }
 }
 
@@ -13002,16 +13933,34 @@ pub(crate) fn page_look_editor(ui: &mut egui::Ui, look: &mut crate::settings::Pa
                     .rich_tip(tip("options.page_border_width"));
                     ui.end_row();
                 });
-            if ui
-                .add_enabled(
-                    !look.is_default(),
-                    crate::ui::btn_icons::Ib::new("options.page_look_reset"),
-                )
-                .rich_tip(tip("options.page_look_reset"))
-                .clicked()
-            {
-                *look = PageLook::default();
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !look.is_default(),
+                        crate::ui::btn_icons::Ib::new("options.page_look_reset"),
+                    )
+                    .rich_tip(tip("options.page_look_reset"))
+                    .clicked()
+                {
+                    *look = PageLook::default();
+                }
+                // A light, soft shadow in one click, one that reads as a
+                // shadow and not as a dark object behind the page (#5260).
+                let soft = PageLook::soft();
+                if ui
+                    .add_enabled(
+                        *look != soft,
+                        crate::ui::btn_icons::Ib::new("options.page_look_soft"),
+                    )
+                    .rich_tip(crate::ui::tips::pair(
+                        "options.page_look_soft",
+                        "options.page_look_soft_tip",
+                    ))
+                    .clicked()
+                {
+                    *look = soft;
+                }
+            });
         })
         .header_response
         .rich_tip(tip("options.page_look"));
@@ -13101,6 +14050,29 @@ mod edit_text_tests {
         assert_eq!(span_ink(&span, Some(cmyk)), cmyk);
         span.fill = Some(tracedraw_core::Fill::Solid(cmyk));
         assert_eq!(span_ink(&span, None), cmyk);
+    }
+
+    /// White or pale text shows on a dark grey box, so it can be read;
+    /// dark text, and text mostly dark, keeps the white one (#5449).
+    #[test]
+    fn white_text_gets_a_dark_edit_text_box() {
+        let white = Some(tracedraw_core::Fill::Solid(tracedraw_core::Color::WHITE));
+        let mut a = TextSpan::new("White words", "Sans", 12.0);
+        a.fill = white.clone();
+        assert_ne!(edit_text_paper(&[a.clone()], None), egui::Color32::WHITE);
+        // The text's own colour unset, the object's white ink.
+        let plain = TextSpan::new("White words", "Sans", 12.0);
+        assert_ne!(
+            edit_text_paper(&[plain.clone()], Some(tracedraw_core::Color::WHITE)),
+            egui::Color32::WHITE
+        );
+        assert_eq!(edit_text_paper(&[plain.clone()], None), egui::Color32::WHITE);
+        // Mostly black: white stays.
+        let black = TextSpan::new("a long black sentence", "Sans", 12.0);
+        let mut w = TextSpan::new("hi", "Sans", 12.0);
+        w.fill = white;
+        assert_eq!(edit_text_paper(&[black, w], None), egui::Color32::WHITE);
+        assert_eq!(edit_text_paper(&[], None), egui::Color32::WHITE);
     }
 
     /// Change Case in the box changes only the selected characters, each
@@ -13208,5 +14180,51 @@ mod edit_text_tests {
         };
         // The marks are drawn, never typed into the text.
         assert_eq!(text, "One two\tthree");
+    }
+}
+
+#[cfg(test)]
+mod printer_paper_tests {
+    use super::*;
+    use crate::printers::ChosenPaper;
+
+    /// The paper chosen in the printer's Properties becomes the sheet of
+    /// the print and its preview, for that printer only (#5812).
+    #[test]
+    fn the_printers_chosen_paper_becomes_the_sheet() {
+        let roll = ChosenPaper {
+            printer: "Plotter".into(),
+            size: Size::new(1067.0, 3000.0),
+            landscape: Some(false),
+        };
+        let mut other = PrintState {
+            printer: Some("Office".into()),
+            ..Default::default()
+        };
+        let before = (other.sheet, other.custom_sheet, other.orientation);
+        other.take_printer_paper(&roll);
+        assert_eq!((other.sheet, other.custom_sheet, other.orientation), before);
+
+        let mut st = PrintState {
+            printer: Some("Plotter".into()),
+            orientation: 2,
+            ..Default::default()
+        };
+        st.take_printer_paper(&roll);
+        assert_eq!(st.sheet, CUSTOM_SHEET);
+        assert_eq!(st.orientation, 1);
+        assert_eq!(
+            st.sheet_size_for(Size::new(210.0, 297.0)),
+            Some(Size::new(1067.0, 3000.0))
+        );
+
+        st.take_printer_paper(&ChosenPaper {
+            landscape: Some(true),
+            ..roll
+        });
+        assert_eq!(
+            st.sheet_size_for(Size::new(210.0, 297.0)),
+            Some(Size::new(3000.0, 1067.0))
+        );
     }
 }

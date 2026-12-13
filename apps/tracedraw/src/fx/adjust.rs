@@ -25,9 +25,16 @@ pub const EFFECTS: &[EffectSpec] = &[
             range("highlights", -100.0, 100.0, 0.0, 1.0),
             range("shadows", -100.0, 100.0, 0.0, 1.0),
             range("midtones", -100.0, 100.0, 0.0, 1.0),
+            range("exposure", -100.0, 100.0, 0.0, 1.0),
+            range("vibrance", -100.0, 100.0, 0.0, 1.0),
+            range("texture", -100.0, 100.0, 0.0, 1.0),
+            range("clarity", -100.0, 100.0, 0.0, 1.0),
+            range("dehaze", -100.0, 100.0, 0.0, 1.0),
+            range("vignette", -100.0, 100.0, 0.0, 1.0),
+            range("grain", 0.0, 100.0, 0.0, 1.0),
         ],
         apply: image_adjustments,
-        reach: no_reach,
+        reach: adjustments_reach,
     },
     EffectSpec {
         id: "contrast_enhancement",
@@ -288,7 +295,163 @@ pub fn auto_adjust(img: &RgbaImage, _: &P) -> RgbaImage {
 /// The Image Adjustments's corrections, in its order: black and white
 /// points, temperature and tint, saturation, brightness and contrast,
 /// then highlights, shadows and midtones.
+/// How far Image Adjustments looks around a pixel: the local contrast of
+/// Texture, Clarity and Dehaze (#4666); nothing without them.
+fn adjustments_reach(p: &P, w: u32, h: u32) -> u32 {
+    if p.f32("clarity") != 0.0 || p.f32("dehaze") != 0.0 {
+        (clarity_sigma(w, h) * 3.0).ceil() as u32
+    } else if p.f32("texture") != 0.0 {
+        (TEXTURE_SIGMA * 3.0).ceil() as u32
+    } else {
+        0
+    }
+}
+
+/// The spread of the fine detail Texture works on, pixels.
+const TEXTURE_SIGMA: f32 = 2.0;
+
+/// The spread of the larger shapes Clarity and Dehaze work on: a
+/// hundredth of the picture's larger side, at least 6 pixels.
+fn clarity_sigma(w: u32, h: u32) -> f32 {
+    (w.max(h) as f32 / 100.0).max(6.0)
+}
+
+/// Lightness, 0 to 1, of every pixel of `img`, as a picture for blurring.
+fn luma_image(img: &RgbaImage) -> RgbaImage {
+    map_px(img, |_, _, q| {
+        let l = clamp8(luma(q));
+        Rgba([l, l, l, q[3]])
+    })
+}
+
+/// sRGB level (0 to 1) to linear light, and back.
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn to_srgb(v: f32) -> f32 {
+    let v = v.max(0.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Image Adjustments: levels, colour balance, tone; then, when set
+/// (#4666), exposure in stops of light, vibrance (saturation that spares
+/// colours already strong), texture and clarity (local contrast of fine
+/// and of larger detail), dehaze (haze taken off by how light the darkest
+/// channel is around each pixel, or added back), a vignette and grain.
+/// Left at 0, the new settings change nothing.
 pub fn image_adjustments(img: &RgbaImage, p: &P) -> RgbaImage {
+    let out = tone_adjustments(img, p);
+    let (exposure, vibrance) = (p.f32("exposure") / 100.0, p.f32("vibrance") / 100.0);
+    let (texture, clarity, dehaze) = (
+        p.f32("texture") / 100.0,
+        p.f32("clarity") / 100.0,
+        p.f32("dehaze") / 100.0,
+    );
+    let (vignette, grain) = (p.f32("vignette") / 100.0, p.f32("grain") / 100.0);
+    if [exposure, vibrance, texture, clarity, dehaze, vignette, grain]
+        .iter()
+        .all(|v| *v == 0.0)
+    {
+        return out;
+    }
+    let (w, h) = out.dimensions();
+    let fine = (texture != 0.0).then(|| gaussian(&luma_image(&out), TEXTURE_SIGMA));
+    let broad = (clarity != 0.0).then(|| gaussian(&luma_image(&out), clarity_sigma(w, h)));
+    // Dehaze: the haze is the light the darkest channel shows around a
+    // pixel, against the brightest of the picture (the sky of a hazy
+    // view); each pixel is seen through that much of it.
+    let haze = (dehaze != 0.0).then(|| {
+        let dark = map_px(&out, |_, _, q| {
+            let m = q[0].min(q[1]).min(q[2]);
+            Rgba([m, m, m, q[3]])
+        });
+        let dark = gaussian(&dark, clarity_sigma(w, h));
+        let mut levels: Vec<u8> = out.pixels().filter(|q| q[3] > 0).map(|q| clamp8(luma(q))).collect();
+        levels.sort_unstable();
+        let air = levels
+            .get(levels.len().saturating_sub(1).saturating_sub(levels.len() / 1000))
+            .map_or(1.0, |v| (*v as f32 / 255.0).max(0.2));
+        (dark, air)
+    });
+    let stops = 2f32.powf(exposure * 2.0);
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    map_px(&out, |x, y, q| {
+        let mut c = [q[0] as f32 / 255.0, q[1] as f32 / 255.0, q[2] as f32 / 255.0];
+        if exposure != 0.0 {
+            for v in c.iter_mut() {
+                *v = to_srgb(to_linear(*v) * stops);
+            }
+        }
+        if let Some((dark, air)) = &haze {
+            let d = dark.get_pixel(x, y)[0] as f32 / 255.0;
+            if dehaze > 0.0 {
+                let t = (1.0 - 0.95 * dehaze * d / air).max(0.1);
+                for v in c.iter_mut() {
+                    *v = (*v - air) / t + air;
+                }
+            } else {
+                let k = -dehaze * 0.6;
+                for v in c.iter_mut() {
+                    *v += (air - *v) * k;
+                }
+            }
+        }
+        let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        let mut add = 0.0;
+        if let Some(f) = &fine {
+            add += texture * 1.5 * (l - f.get_pixel(x, y)[0] as f32 / 255.0);
+        }
+        if let Some(b) = &broad {
+            // Mostly in the middle tones, so lights and darks do not clip.
+            let mid = 1.0 - (2.0 * l - 1.0).abs();
+            add += clarity * (0.4 + 0.6 * mid) * (l - b.get_pixel(x, y)[0] as f32 / 255.0);
+        }
+        for v in c.iter_mut() {
+            *v += add;
+        }
+        if vibrance != 0.0 {
+            let max = c[0].max(c[1]).max(c[2]);
+            let min = c[0].min(c[1]).min(c[2]);
+            let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+            let k = if vibrance > 0.0 { vibrance * (1.0 - sat) } else { vibrance };
+            let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            for v in c.iter_mut() {
+                *v = l + (*v - l) * (1.0 + k);
+            }
+        }
+        if vignette != 0.0 {
+            let (dx, dy) = ((x as f32 + 0.5 - cx) / cx.max(1.0), (y as f32 + 0.5 - cy) / cy.max(1.0));
+            let r = (dx * dx + dy * dy).sqrt() / std::f32::consts::SQRT_2;
+            let t = smoothstep(0.35, 1.0, r);
+            for v in c.iter_mut() {
+                *v = if vignette < 0.0 {
+                    *v * (1.0 + vignette * t)
+                } else {
+                    *v + (1.0 - *v) * vignette * t
+                };
+            }
+        }
+        if grain != 0.0 {
+            let n = (hash01(x, y, 0x4666) + hash01(x, y, 0x6664) - 1.0) * grain * 0.25;
+            for v in c.iter_mut() {
+                *v += n;
+            }
+        }
+        px(c, q[3])
+    })
+}
+
+/// Levels, colour balance and tone of [`image_adjustments`].
+fn tone_adjustments(img: &RgbaImage, p: &P) -> RgbaImage {
     let (bp, wp) = (p.f32("black_point"), p.f32("white_point"));
     let (bp, wp) = (bp.min(wp - 1.0), wp.max(bp + 1.0));
     let temp = p.f32("temperature") / 100.0;
@@ -409,12 +572,16 @@ pub fn local_equalization(img: &RgbaImage, p: &P) -> RgbaImage {
                     *v = limit;
                 }
             }
-            let add = excess / 256;
-            let mut acc = 0u32;
+            // What was clipped off is shared out evenly over the levels,
+            // fractions and all: dropped (as it was while it was counted
+            // in whole pixels a level), a small tile of even colour lost
+            // most of its pixels and came out near black.
+            let add = excess as f32 / 256.0;
+            let mut acc = 0.0f32;
             let lut = &mut luts[(ty * nx + tx) as usize];
             for i in 0..256 {
-                acc += hist[i] + add;
-                lut[i] = clamp8(acc as f32 / n.max(1) as f32 * 255.0);
+                acc += hist[i] as f32 + add;
+                lut[i] = clamp8(acc / n.max(1) as f32 * 255.0);
             }
         }
     }
@@ -456,10 +623,14 @@ pub fn target_balance(img: &RgbaImage, p: &P) -> RgbaImage {
     ];
     let mut luts = [[0u8; 256]; 3];
     for (c, lut) in luts.iter_mut().enumerate() {
-        let mut pts: Vec<(f32, f32)> = vec![(0.0, 0.0), (255.0, 255.0)];
+        // The samples first: a sample at black or white takes the place
+        // of the line's own end there (a white sample sent to a grey
+        // target was dropped for the end, so the target did nothing).
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(5);
         for (s, t) in &pairs {
             pts.push((s[c] as f32, t[c] as f32));
         }
+        pts.extend([(0.0, 0.0), (255.0, 255.0)]);
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.5);
         let curve = crate::bitmap_modes::ToneCurve {

@@ -67,7 +67,12 @@ pub fn font_dir(scope: Scope, os: Os, var: &dyn Fn(&str) -> Option<String>) -> O
         ),
         (Os::MacOs, Scope::User) => var("HOME").map(|h| PathBuf::from(h).join("Library").join("Fonts")),
         (Os::MacOs, Scope::AllUsers) => Some(PathBuf::from("/Library/Fonts")),
-        (Os::Linux, Scope::User) => var("XDG_DATA_HOME")
+        // In the Flatpak, XDG_DATA_HOME is the app's own folder under
+        // ~/.var/app, which no other program reads: fonts installed there
+        // stayed TraceDraw's alone (#4937). The host's folder is used.
+        (Os::Linux, Scope::User) => var("FLATPAK_ID")
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| var("XDG_DATA_HOME"), |_| var("HOST_XDG_DATA_HOME"))
             .filter(|d| !d.is_empty())
             .map(PathBuf::from)
             .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
@@ -456,6 +461,16 @@ mod tests {
         );
         let xdg = env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/data")]);
         assert_eq!(font_dir(Scope::User, Os::Linux, &xdg), Some(PathBuf::from("/data/fonts")));
+        // #4937: in the Flatpak, the host's font folder, not the app's.
+        let flatpak = env(&[
+            ("HOME", "/home/me"),
+            ("XDG_DATA_HOME", "/home/me/.var/app/org.tracedraw.TraceDraw/data"),
+            ("FLATPAK_ID", "org.tracedraw.TraceDraw"),
+        ]);
+        assert_eq!(
+            font_dir(Scope::User, Os::Linux, &flatpak),
+            Some(PathBuf::from("/home/me/.local/share/fonts"))
+        );
         assert_eq!(
             font_dir(Scope::AllUsers, Os::Linux, &home),
             Some(PathBuf::from("/usr/local/share/fonts"))

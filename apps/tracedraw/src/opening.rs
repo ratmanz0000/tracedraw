@@ -25,6 +25,9 @@ pub enum OpenedFile {
     /// A `.cdr` the reader refused as damaged: the error, and why, for
     /// the window that offers to open it anyway (#4332).
     Damaged { message: String, why: String },
+    /// A PDF (or PDF-based AI file) read with the options given; `None`
+    /// when it needs a password the one given does not open (#5126).
+    Pdf(Option<Box<tracedraw_io::pdf_import::ImportedPdf>>),
 }
 
 /// What a finished read gives.
@@ -73,6 +76,41 @@ pub fn wants_background_from(path: &Path, from: u64) -> Option<u64> {
 }
 
 impl Opening {
+    /// A large PDF read on a worker thread with `options`: a file of tens
+    /// of megabytes held the window long enough for the system to call
+    /// the program not responding (#5126).
+    pub fn start_pdf(
+        path: PathBuf,
+        password: String,
+        size: u64,
+        options: tracedraw_io::pdf_import::ImportOptions,
+    ) -> Opening {
+        let done_bytes = Arc::new(AtomicU64::new(0));
+        let building = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (p, d, b, c, pw) = (
+            path.clone(),
+            done_bytes.clone(),
+            building.clone(),
+            cancel.clone(),
+            password.clone(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(read_pdf(&p, &pw, options, &d, &b, &c));
+        });
+        Opening {
+            path,
+            password,
+            size,
+            done_bytes,
+            building,
+            cancel,
+            started: web_time::Instant::now(),
+            rx,
+        }
+    }
+
     pub fn start(path: PathBuf, password: String, size: u64) -> Opening {
         let done_bytes = Arc::new(AtomicU64::new(0));
         let building = Arc::new(AtomicBool::new(false));
@@ -142,8 +180,15 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
         return;
     };
     let waited = job.started.elapsed();
-    if waited < WINDOW_AFTER {
-        ctx.request_repaint_after(WINDOW_AFTER - waited);
+    // Options > General > "Progress bar for every save and open" (#5781):
+    // the window shows at once, for a small file too.
+    let after = if app.settings.progress_every_file {
+        std::time::Duration::ZERO
+    } else {
+        WINDOW_AFTER
+    };
+    if waited < after {
+        ctx.request_repaint_after(after - waited);
         return;
     }
     let name = job
@@ -227,6 +272,34 @@ fn read_tdraw(
     Ok(OpenedFile::Tdraw(doc, version))
 }
 
+/// Read a PDF, counting its bytes in `done`, then parsing it with
+/// `options` (#5126).
+fn read_pdf(
+    path: &Path,
+    password: &str,
+    options: tracedraw_io::pdf_import::ImportOptions,
+    done: &Arc<AtomicU64>,
+    building: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+) -> OpenRead {
+    use tracedraw_io::pdf_import::ImportError;
+    let bytes = read_bytes(path, done, cancel).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    building.store(true, Ordering::Relaxed);
+    match tracedraw_io::pdf_import::parse_with_options(
+        &bytes,
+        &mut tracedraw_core::id::IdSource::default(),
+        password,
+        options,
+    ) {
+        Ok(pdf) => Ok(OpenedFile::Pdf(Some(Box::new(pdf)))),
+        Err(ImportError::NeedsPassword) => Ok(OpenedFile::Pdf(None)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Read a `.cdr` or `.cmx` file, counting its bytes in `done`, then
 /// parsing it (the bar then says the drawing is being built). The free
 /// RAM is told to the reader first, so a large picture is sampled.
@@ -236,7 +309,13 @@ fn read_cdr(
     building: &AtomicBool,
     cancel: &Arc<AtomicBool>,
 ) -> OpenRead {
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = crate::raster::edge_trace_enabled().then(web_time::Instant::now);
     let bytes = read_bytes(path, done, cancel).map_err(|e| e.to_string())?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(started) = started {
+        log::info!(target: "tracedraw::edge_trace", "cdr read bytes={} read_us={}", bytes.len(), started.elapsed().as_micros());
+    }
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -248,7 +327,9 @@ fn read_cdr(
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
         .to_string();
-    tracedraw_cdr::open_bytes(&bytes, &title)
+    #[cfg(not(target_arch = "wasm32"))]
+    let parse = crate::raster::edge_trace_enabled().then(web_time::Instant::now);
+    let result = tracedraw_cdr::open_bytes(&bytes, &title)
         .map(|(mut doc, report)| {
             // Clones saved by TraceDraw follow their masters again (#2879).
             crate::object_clone::rebase_clone_links(&mut doc);
@@ -260,7 +341,12 @@ fn read_cdr(
                 why: why.clone(),
             }),
             e => Err(e.to_string()),
-        })
+        });
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(parse) = parse {
+        log::info!(target: "tracedraw::edge_trace", "cdr import ready={} import_us={}", result.is_ok(), parse.elapsed().as_micros());
+    }
+    result
 }
 
 /// The machine's physical RAM in bytes; 0 when the OS will not say.
@@ -340,35 +426,40 @@ pub(crate) fn free_ram() -> u64 {
         let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         s.dw_length = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 {
-            s.ull_total_phys
+            s.ull_avail_phys
         } else {
             0
         }
     }
     #[cfg(not(windows))]
     {
-        // Linux: MemTotal of /proc/meminfo, in KiB.
+        // Linux reports available physical memory in KiB.
         #[cfg(target_os = "linux")]
         {
             let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    let kib: u64 = rest
-                        .trim()
-                        .trim_end_matches("kB")
-                        .trim()
-                        .parse()
-                        .unwrap_or(0);
-                    return kib.saturating_mul(1024);
-                }
-            }
-            0
+            available_from_meminfo(&text)
         }
         #[cfg(not(target_os = "linux"))]
         {
             0
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn available_from_meminfo(text: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(0, |kib| kib.saturating_mul(1024))
+}
+
+#[test]
+fn available_ram_uses_available_kib_only() {
+    assert_eq!(available_from_meminfo("MemTotal: 8192 kB\nMemFree: 128 kB\nMemAvailable: 512 kB"), 512 * 1024);
+    assert_eq!(available_from_meminfo("MemTotal: 8192 kB"), 0);
+    assert_eq!(available_from_meminfo("MemAvailable: unknown kB"), 0);
 }
 
 /// The bytes of `path`, counted in `done` and stopped when cancelled.
@@ -413,17 +504,13 @@ fn read_text(
 
 #[cfg(test)]
 mod tests {
-    /// #4845: Undo keeps room for a third of the machine's memory, at
-    /// least 1 GB: with 1 GB only, a drawing of half a million objects
-    /// kept its newest step alone, and Undo went back once.
     #[test]
-    fn undo_has_room_for_a_third_of_the_memory() {
+    fn undo_budget_is_bounded_by_physical_memory_and_a_ceiling() {
         let room = crate::app::undo_memory();
-        assert!(room >= crate::app::UNDO_MEMORY);
-        let total = super::total_ram();
-        if cfg!(target_pointer_width = "64") && total > 0 {
-            assert!(room as u64 >= total / 3, "{room} of {total}");
-        }
+        #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
+        assert_eq!(room, crate::app::UNDO_MEMORY);
+        #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
+        assert_eq!(room as u64, (super::total_ram() / 5).clamp(crate::app::UNDO_MEMORY as u64, 2 << 30));
     }
 
     use super::*;

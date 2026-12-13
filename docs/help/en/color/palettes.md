@@ -127,10 +127,20 @@ The [[docker.palettes]] panel lists the palettes you have in three sections,
   again), **Delete Palette** (palettes you opened
   or made; the file stays), **Move Up** and **Move Down**. You can also drag a
   palette to another place in its section.
+- **Import Palette Library...** (under **New Palette**, and in
+  **Window > Color Palettes**) adds palette files you already own, several at
+  once: color books (`.acb`), swatch files (`.ase`, `.aco`), `.cpl`, `.xml`
+  and `.gpl` palettes. TraceDraw keeps a copy in its own `palettes` folder (in
+  the settings folder), so they stay listed after a restart wherever the
+  originals were. Spot colors keep their names and stay spot inks, so they
+  print as named separations and are named in PDF. Deleting such a palette
+  removes its copy. Color books and `.cpl`, `.aco` and `.xml` files are read
+  only; use **Save As** in the palette editor to keep changes (as `.tdpal`,
+  `.gpl` or `.ase`).
 - Type in the filter box to list only the palettes whose name holds it.
 - The buttons by the filter box: [[menu.window.palette_open]] opens a palette
-  file (`.tdpal`, `.gpl`, `.ase` or `.aco`; opening the same file again does
-  not add a second copy); [[menu.window.palette_from_document]] and
+  file (`.tdpal`, `.gpl`, `.ase`, `.aco`, `.acb`, `.cpl` or `.xml`; opening the
+  same file again does not add a second copy); [[menu.window.palette_from_document]] and
   [[menu.window.palette_from_selection]] fill the document palette with the
   colors of the drawing or of the selection.
 - The document palette's colors show in its section; click one to fill the

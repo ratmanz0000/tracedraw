@@ -63,6 +63,33 @@ pub struct Request {
     pub enlarge: bool,
 }
 
+/// The whole picture's trace as the preview makes it: what changes the
+/// curves ([`Settings::traced_part`]), enlarged first when `enlarge`,
+/// before the Colors tab's colour edits; the second value is the
+/// centreline stroke width in pixels. `None` once `cancel` is set.
+pub fn trace_raw(
+    img: &RgbaImage,
+    s: &Settings,
+    enlarge: bool,
+    cancel: Option<&trace::Cancel>,
+) -> Option<(Vec<Traced>, f64)> {
+    crate::upscale::trace_unless(img, &s.traced_part(), enlarge, cancel)
+}
+
+/// The trace OK places when the preview's is not in (or for Repeat Last
+/// Trace and Automatic): [`trace_raw`] given the colour edits, so the
+/// curves placed are the ones the preview showed, colour for colour.
+pub fn trace_placed(
+    img: &RgbaImage,
+    s: &Settings,
+    enlarge: bool,
+    cancel: Option<&trace::Cancel>,
+) -> Option<(Vec<Traced>, f64)> {
+    let (mut traced, stroke_px) = trace_raw(img, s, enlarge, cancel)?;
+    trace::recolor(&mut traced, s);
+    Some((traced, stroke_px))
+}
+
 /// The key of the Colors tab's colour edits of `s`.
 pub fn look_key(s: &Settings) -> u64 {
     crate::ui::bitmap_preview::settings_key(&s.recolored)
@@ -596,9 +623,8 @@ fn run(req: Request, cancel: &AtomicBool, mut send: impl FnMut(Outcome), defer_f
     let settings = req.settings.traced_part();
     let stage = |img: &RgbaImage, stage: Stage, done: bool| -> Option<Outcome> {
         // Enlarged first when asked: the curves come back at the
-        // picture's own pixels.
-        let (raw, stroke_px) =
-            crate::upscale::trace_unless(img, &settings, req.enlarge, Some(cancel))?;
+        // picture's own pixels. The same call as OK's own trace.
+        let (raw, stroke_px) = trace_raw(img, &req.settings, req.enlarge, Some(cancel))?;
         outcome(
             &req,
             stage,
@@ -1056,6 +1082,149 @@ mod tests {
                 t0.elapsed() < Duration::from_secs(120),
                 "the trace still runs after the dialog closed"
             );
+        }
+    }
+
+    /// A drawing in three colours with soft edges, and a picture with a
+    /// photo's grain, both larger than the quick look's copy.
+    fn drawing_and_photo() -> [RgbaImage; 2] {
+        let drawing = RgbaImage::from_fn(300, 220, |x, y| {
+            let (fx, fy) = (x as f32, y as f32);
+            let d = ((fx - 100.0).powi(2) + (fy - 110.0).powi(2)).sqrt();
+            let red = (65.0 - d).clamp(0.0, 1.0);
+            let blue = if (180..280).contains(&x) && (40..180).contains(&y) {
+                1.0
+            } else {
+                0.0
+            };
+            let line = (3.0 - (fy - fx * 0.3 - 40.0).abs()).clamp(0.0, 1.0);
+            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let mut c = [250.0f32, 250.0, 245.0];
+            for (t, to) in [
+                (red, [220.0, 30.0, 30.0]),
+                (blue, [30.0, 60.0, 200.0]),
+                (line, [10.0, 10.0, 10.0]),
+            ] {
+                for k in 0..3 {
+                    c[k] = mix(c[k], to[k], t);
+                }
+            }
+            image::Rgba([c[0] as u8, c[1] as u8, c[2] as u8, 255])
+        });
+        let photo = RgbaImage::from_fn(260, 200, |x, y| {
+            let n = ((x * 7919) ^ (y * 104_729)).wrapping_mul(2_654_435_761) % 23;
+            let r = (x * 200 / 260) as u32 + n;
+            let g = (y * 180 / 200) as u32 + n;
+            let b = (((x + y) * 3) % 120) + 60 + n;
+            image::Rgba([r.min(255) as u8, g.min(255) as u8, b.min(255) as u8, 255])
+        });
+        [drawing, photo]
+    }
+
+    /// The whole picture's trace the preview shows is the one OK places
+    /// when it traces again (the preview's trace not in yet, Repeat Last
+    /// Trace): every preset, on a drawing and on a photo, with a colour
+    /// of the Colors tab edited, curve for curve and colour for colour.
+    #[test]
+    fn ok_places_the_trace_the_preview_shows() {
+        let cancel = AtomicBool::new(false);
+        for (n, img) in drawing_and_photo().into_iter().enumerate() {
+            for preset in trace::Preset::ALL {
+                // A colour of the trace drawn as another one: the dark
+                // line, or the darkest of a photo, traced in every preset.
+                let mut settings = preset.settings();
+                settings.recolored = vec![([10, 10, 10], [0, 170, 90])];
+                let mut req = request(img.clone(), 1);
+                req.settings = settings.clone();
+                let mut got = Vec::new();
+                run(req, &cancel, |o| got.push(o), false);
+                let shown = got.pop().expect("a trace");
+                assert_eq!(shown.stage, Stage::Full, "{preset:?}");
+                if let Some(t) = shown.raw.first() {
+                    settings.recolored = vec![(t.color.to_rgb8(), [0, 170, 90])];
+                }
+                let mut req = request(img.clone(), 1);
+                req.settings = settings.clone();
+                // Only the colours change: given to the trace on show.
+                let shown = outcome(
+                    &req,
+                    Stage::Full,
+                    shown.raw.clone(),
+                    shown.trace_size,
+                    shown.stroke_px,
+                    &cancel,
+                    true,
+                )
+                .expect("recoloured");
+                let (placed, stroke_px) =
+                    trace_placed(&img, &settings, false, None).expect("traced");
+                assert_eq!(
+                    placed.as_slice(),
+                    shown.traced.as_slice(),
+                    "picture {n}, {preset:?}: OK traces what the preview shows"
+                );
+                assert_eq!(stroke_px, shown.stroke_px, "picture {n}, {preset:?}");
+                assert!(
+                    placed.iter().any(|t| t.color.to_rgb8() == [0, 170, 90]),
+                    "picture {n}, {preset:?}: the edited colour"
+                );
+            }
+        }
+    }
+
+    /// OK in the dialog when its preview's trace is not in places the
+    /// curves the preview shows: the same paths, colours and stacking,
+    /// lines with the round ends and corners the preview draws them
+    /// with, grouped by colour without changing what lies over what.
+    #[test]
+    fn the_curves_placed_are_the_ones_previewed() {
+        use tracedraw_core::document::ShapeKind;
+        let cancel = AtomicBool::new(false);
+        let [drawing, _] = drawing_and_photo();
+        for preset in [
+            trace::Preset::Logo,
+            trace::Preset::Technical,
+            trace::Preset::Clipart,
+        ] {
+            let mut settings = preset.settings();
+            settings.group_by_color = true;
+            let mut req = request(drawing.clone(), 1);
+            req.settings = settings.clone();
+            let mut got = Vec::new();
+            run(req, &cancel, |o| got.push(o), false);
+            let shown = got.pop().expect("a trace");
+            let mut app = crate::app::App::headless();
+            app.settings.tracing.enlarge = false;
+            let bmp = app.place_image(drawing.clone(), None).expect("bitmap");
+            app.select(vec![bmp]);
+            app.trace_bitmaps_using(&settings, None);
+            let group = app.selection[0];
+            let ShapeKind::Group { children } = &app.doc().shape(group).expect("trace").1.kind
+            else {
+                panic!("a group");
+            };
+            // The curves bottom to top, out of the colour groups.
+            let mut flat = Vec::new();
+            for c in children {
+                match &c.kind {
+                    ShapeKind::Group { children } => flat.extend(children.iter().cloned()),
+                    _ => flat.push(c.clone()),
+                }
+            }
+            assert_eq!(flat.len(), shown.traced.len(), "{preset:?}");
+            for (s, t) in flat.iter().zip(shown.traced.iter()) {
+                let color = match (&s.fill, &s.stroke) {
+                    (tracedraw_core::Fill::Solid(c), _) => *c,
+                    (_, Some(st)) => st.color,
+                    _ => t.color,
+                };
+                assert_eq!(color.to_rgb8(), t.color.to_rgb8(), "{preset:?}");
+                if !t.closed {
+                    let st = s.stroke.as_ref().expect("a line");
+                    assert_eq!(st.cap, tracedraw_core::style::LineCap::Round);
+                    assert_eq!(st.join, tracedraw_core::style::LineJoin::Round);
+                }
+            }
         }
     }
 }

@@ -65,13 +65,60 @@ pub struct MessageAsKeyEvent {
 pub struct KeyEventBuilder {
     event_info: Mutex<Option<PartialKeyEventInfo>>,
     pending: PendingEventQueue<MessageAsKeyEvent>,
+    /// TraceDraw: the first half of a character outside the basic plane
+    /// that came in a `WM_CHAR` of no key press (see `orphan_char`).
+    orphan_high: Mutex<Option<u16>>,
 }
 impl Default for KeyEventBuilder {
     fn default() -> Self {
-        KeyEventBuilder { event_info: Mutex::new(None), pending: Default::default() }
+        KeyEventBuilder {
+            event_info: Mutex::new(None),
+            pending: Default::default(),
+            orphan_high: Mutex::new(None),
+        }
     }
 }
 impl KeyEventBuilder {
+    /// TraceDraw: the text event of a `WM_CHAR` that no key press came
+    /// before (#5889), its character `unit` (a UTF-16 unit, or a whole
+    /// character): a press of no key that types the character, so that
+    /// it reaches the application as text and as no shortcut. None for
+    /// the first half of a pair (kept for the second) and for control
+    /// characters.
+    fn orphan_char(&self, unit: u32) -> Option<KeyEvent> {
+        let mut high = self.orphan_high.lock().unwrap();
+        let ch = match unit {
+            0xd800..=0xdbff => {
+                *high = Some(unit as u16);
+                return None;
+            },
+            0xdc00..=0xdfff => {
+                let first = high.take()?;
+                char::decode_utf16([first, unit as u16]).next()?.ok()?
+            },
+            _ => {
+                *high = None;
+                char::from_u32(unit)?
+            },
+        };
+        if ch.is_control() {
+            return None;
+        }
+        let text = SmolStr::new(ch.to_string());
+        Some(KeyEvent {
+            physical_key: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            logical_key: Key::Unidentified(NativeKey::Unidentified),
+            text: Some(text.clone()),
+            location: KeyLocation::Standard,
+            state: ElementState::Pressed,
+            repeat: false,
+            platform_specific: KeyEventExtra {
+                text_with_all_modifiers: Some(text),
+                key_without_modifiers: Key::Unidentified(NativeKey::Unidentified),
+            },
+        })
+    }
+
     /// Call this function for every window message.
     /// Returns Some() if this window message completes a KeyEvent.
     /// Returns None otherwise.
@@ -168,11 +215,21 @@ impl KeyEventBuilder {
                 WM_CHAR | WM_SYSCHAR => {
                     let mut event_info = self.event_info.lock().unwrap();
                     if event_info.is_none() {
-                        trace!(
-                            "Received a CHAR message but no `event_info` was available. The \
-                             message is probably IME, returning."
-                        );
-                        return MatchResult::Nothing;
+                        // TraceDraw: a character no key press of this window
+                        // made (a typing program for fonts made before
+                        // Unicode posts some of the letters it types so)
+                        // is text all the same; it was dropped (#5889).
+                        drop(event_info);
+                        let Some(ev) = self.orphan_char(wparam as u32) else {
+                            trace!("Received a CHAR message but no `event_info` was available.");
+                            return MatchResult::Nothing;
+                        };
+                        *result = ProcResult::Value(0);
+                        let pending_token = self.pending.add_pending();
+                        return MatchResult::MessagesToDispatch(self.pending.complete_pending(
+                            pending_token,
+                            MessageAsKeyEvent { event: ev, is_synthetic: false },
+                        ));
                     }
                     let pending_token = self.pending.add_pending();
                     *result = ProcResult::Value(0);

@@ -19,6 +19,34 @@ pub const HANDLE_RADIUS: f32 = 90.0;
 const LABEL: &str = "Edit Symmetry";
 
 impl App {
+    /// The guidelines snapping takes on the page in use: the page's and
+    /// its master page's, and, while a symmetry is edited with its lines
+    /// shown, each mirror line as an angled guideline, so objects and
+    /// nodes snap to the lines too (#5092).
+    pub fn snap_guides_on_page(&self) -> tracedraw_core::Result<Vec<tracedraw_core::document::Guide>> {
+        let mut guides = self.doc().guides_on_page(self.page)?;
+        guides.extend(self.symmetry_snap_lines());
+        Ok(guides)
+    }
+
+    /// The mirror lines of the symmetry being edited as guidelines
+    /// (none when no symmetry is edited or its lines are hidden).
+    pub fn symmetry_snap_lines(&self) -> Vec<tracedraw_core::document::Guide> {
+        let Some((_, center, angle, lines)) = self.edited_symmetry() else {
+            return Vec::new();
+        };
+        if !self.settings.symmetry_show_lines || !(center.x.is_finite() && center.y.is_finite() && angle.is_finite()) {
+            return Vec::new();
+        }
+        let n = lines.clamp(1, tracedraw_core::live::SYMMETRY_MAX_LINES) as usize;
+        (0..n)
+            .map(|k| {
+                let a = (angle + 180.0 * k as f64 / n as f64).rem_euclid(180.0);
+                tracedraw_core::document::Guide::angled(center.x, center.y, a)
+            })
+            .collect()
+    }
+
     /// The symmetry being edited: the object, its centre, the first
     /// line's angle and the number of lines.
     pub fn edited_symmetry(&self) -> Option<(ShapeId, Point, f64, u8)> {

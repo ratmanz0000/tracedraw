@@ -356,6 +356,31 @@ pub fn page_navigator(app: &mut App, ui: &mut Ui) {
         if counter.double_clicked() && n > 1 {
             app.dialog = crate::ui::dialogs::Dialog::GoToPage { page: idx + 1 };
         }
+        // A click on it lists every page by name, to go to one in a long
+        // document (#5132).
+        if n > 1 {
+            let counter = counter.rich_tip(tr("status.page_list_tip"));
+            let names: Vec<String> = app.doc().pages.iter().map(|p| p.name.clone()).collect();
+            let mut go = None;
+            egui::Popup::menu(&counter).show(|ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        let label = if name.is_empty() {
+                            trf("status.page_n", &[("n", &(i + 1).to_string())])
+                        } else {
+                            format!("{}. {name}", i + 1)
+                        };
+                        if ui.add(egui::Button::selectable(i == idx, label)).clicked() {
+                            go = Some(i);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if let Some(i) = go {
+                app.goto_page(i);
+            }
+        }
         if nav_button(ui, Glyph::Next, &tr("status.next_page")) {
             app.goto_page(idx + 1);
         }
@@ -620,6 +645,9 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
     let mut pending_move: Option<(tracedraw_core::PageId, usize)> = None;
     let mut clicked = None;
     let mut double = None;
+    let multi = app.settings.page_tabs_multi_select;
+    let (shift, ctrl_click) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+    let picked_ids = if multi { app.picked_pages.clone() } else { Vec::new() };
     for &i in order.iter().skip(first) {
         let name = &names[i];
         let galley = ui
@@ -707,6 +735,12 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
         app.page_tab_rects.push((i, r.intersect(area)));
         let drop_target = app.page_tab_hover.is_some_and(|(j, _)| j == i);
         let selected = i == current;
+        let picked = !selected
+            && app
+                .doc()
+                .pages
+                .get(i)
+                .is_some_and(|p| picked_ids.contains(&p.id));
         let slant = SLANT;
         let shape = vec![
             Pos2::new(r.min.x, r.min.y),
@@ -718,7 +752,7 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
         // tab above the rulers is (#2049).
         let fill = if selected {
             crate::theme::Tokens::tab_active()
-        } else if resp.hovered() || drop_target {
+        } else if resp.hovered() || drop_target || picked {
             Tokens::tool_hover()
         } else {
             Tokens::panel_dark()
@@ -733,6 +767,13 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
         p.line_segment([shape[0], shape[3]], edge);
         p.line_segment([shape[3], shape[2]], edge);
         p.line_segment([shape[2], shape[1]], edge);
+        if picked {
+            // A page picked with the current one: marked along its top.
+            p.line_segment(
+                [shape[0], shape[1]],
+                Stroke::new(2.0, crate::theme::Tokens::tab_active()),
+            );
+        }
         p.galley(
             Pos2::new(
                 r.center().x - galley.size().x / 2.0,
@@ -806,9 +847,19 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
             .request_repaint_after(std::time::Duration::from_secs_f64(0.1));
     }
     if let Some((page, to)) = pending_move {
-        app.run(tracedraw_core::Command::MovePage { page, to });
-        app.page_tabs_followed = None;
+        if multi && app.picked_pages.len() > 1 && app.picked_pages.contains(&page) {
+            let ids: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+            let picked = app.picked_pages.clone();
+            let slot = group_drop_slot(&ids, &picked, page, to);
+            app.move_picked_pages(&picked, slot);
+        } else {
+            app.run(tracedraw_core::Command::MovePage { page, to });
+            app.page_tabs_followed = None;
+        }
     } else if let Some(i) = clicked {
+        if multi {
+            pick_page_tab(app, i, shift, ctrl_click);
+        }
         app.goto_page(i);
     }
     if let Some(i) = double {
@@ -821,6 +872,52 @@ fn page_tabs(app: &mut App, ui: &mut Ui, area: Rect) {
             .map(|p| p.name.clone())
             .unwrap_or_default();
         app.dialog = crate::ui::dialogs::Dialog::RenamePage { name };
+    }
+}
+
+/// A click on page tab `i` with the option to pick several pages on
+/// (#5507): Shift picks the pages from the current one to it, Ctrl adds
+/// or takes out its page, a plain click picks none.
+pub(crate) fn pick_page_tab(app: &mut App, i: usize, shift: bool, ctrl: bool) {
+    let ids: Vec<tracedraw_core::PageId> = app.doc().pages.iter().map(|p| p.id).collect();
+    let Some(&id) = ids.get(i) else {
+        return;
+    };
+    if shift {
+        let cur = ids.iter().position(|p| *p == app.page).unwrap_or(i);
+        let (a, b) = (cur.min(i), cur.max(i));
+        app.picked_pages = ids[a..=b].to_vec();
+    } else if ctrl {
+        if app.picked_pages.is_empty() {
+            app.picked_pages.push(app.page);
+        }
+        if let Some(k) = app.picked_pages.iter().position(|p| *p == id) {
+            app.picked_pages.remove(k);
+        } else {
+            app.picked_pages.push(id);
+        }
+    } else {
+        app.picked_pages.clear();
+    }
+}
+
+/// Where a group of picked pages lands when the tab of `page`, one of
+/// them, is dropped at place `to` among the other tabs (#5507): the
+/// number of unpicked pages before the page the tab was dropped in front
+/// of.
+pub(crate) fn group_drop_slot(
+    ids: &[tracedraw_core::PageId],
+    picked: &[tracedraw_core::PageId],
+    page: tracedraw_core::PageId,
+    to: usize,
+) -> usize {
+    let others: Vec<_> = ids.iter().copied().filter(|p| *p != page).collect();
+    match others.get(to) {
+        Some(&before) => {
+            let at = ids.iter().position(|p| *p == before).unwrap_or(ids.len());
+            ids[..at].iter().filter(|p| !picked.contains(p)).count()
+        }
+        None => ids.iter().filter(|p| !picked.contains(p)).count(),
     }
 }
 
@@ -920,6 +1017,12 @@ pub(crate) fn apply_page_tab_action(app: &mut App, action: PageTabAction) {
         PageTabAction::InsertAfter => app.insert_page(true),
         PageTabAction::Duplicate => app.dialog = Dialog::duplicate_page(),
         PageTabAction::DuplicateToNewDocument => app.duplicate_page_to_new_document(),
+        PageTabAction::Delete
+            if app.settings.page_tabs_multi_select && app.picked_pages.len() > 1 =>
+        {
+            let picked = app.picked_pages.clone();
+            app.delete_picked_pages(&picked);
+        }
         PageTabAction::Delete => {
             if app.doc().pages.len() > 1 {
                 app.delete_page();
@@ -1229,6 +1332,47 @@ mod tests {
         frame(&ctx, &mut app);
         assert!(drawn(&ctx, "vscroll"));
         assert_eq!(app.canvas_rect, with);
+    }
+
+    /// #5507: with the option on, Shift and Ctrl clicks on page tabs
+    /// pick several pages, which move together and are deleted together,
+    /// each in one undo step.
+    #[test]
+    fn picked_page_tabs_move_and_go_together() {
+        use super::{apply_page_tab_action, group_drop_slot, pick_page_tab, PageTabAction as A};
+        let mut app = App::headless();
+        app.settings.page_tabs_multi_select = true;
+        for _ in 0..4 {
+            app.insert_page(true);
+        }
+        let ids: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 5);
+        // Plain click on 1, Shift on 2, Ctrl on 4: pages 1, 2 and 4.
+        pick_page_tab(&mut app, 1, false, false);
+        app.goto_page(1);
+        pick_page_tab(&mut app, 2, true, false);
+        pick_page_tab(&mut app, 4, false, true);
+        assert_eq!(app.picked_pages, vec![ids[1], ids[2], ids[4]]);
+        // Page 2's tab dropped at the very front: all three go first.
+        let picked = app.picked_pages.clone();
+        let slot = group_drop_slot(&ids, &picked, ids[2], 0);
+        assert_eq!(slot, 0);
+        app.move_picked_pages(&picked, slot);
+        let now: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        assert_eq!(now, vec![ids[1], ids[2], ids[4], ids[0], ids[3]]);
+        app.undo();
+        let back: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        assert_eq!(back, ids, "one undo puts them back");
+        // Delete Page in the tab menu deletes all three.
+        apply_page_tab_action(&mut app, A::Delete);
+        let left: Vec<_> = app.doc().pages.iter().map(|p| p.id).collect();
+        assert_eq!(left, vec![ids[0], ids[3]]);
+        assert_eq!(app.page, ids[3]);
+        app.undo();
+        assert_eq!(app.doc().pages.len(), 5);
+        // A plain click picks none again.
+        pick_page_tab(&mut app, 0, false, false);
+        assert!(app.picked_pages.is_empty());
     }
 
     #[test]

@@ -10,7 +10,7 @@ Where the files are let go decides for every file let go together:
 
 | Let go over | The file | Result |
 |---|---|---|
-| the drawing window of the drawing shown | File > Import reads it (vector formats, `.cdr`, `.tdraw`, `.psd`/`.psb`, pictures, installed script filters) | imported into the active layer, selected, as one undo step, its middle at the middle of the drawing window |
+| the drawing window of the drawing shown | File > Import reads it (vector formats, `.cdr`, `.tdraw`, `.psd`/`.psb`, pictures, installed script filters) | imported into the active layer, selected, as one undo step, its middle at the release point |
 | the title, menus, toolbars, document tabs or dockers, with a drawing shown | File > Open reads it (`.cdr`, `.svg`, `.tdraw`...) | opened in a tab of its own, as File > Open (#1142) |
 | the same | a picture or a script filter's format | a new drawing with the file imported in the middle of its page |
 | anywhere, with no drawing shown (Welcome Screen or no drawing) | File > Open reads it | opened in a tab of its own, as File > Open, or its tab shown when it is open already (#645) |
@@ -41,7 +41,9 @@ outside the drawing window, so a drawing opens. Only local `file:`
 addresses are taken.
 
 Several files dropped on the Welcome Screen open side by side, one tab
-each. Imports go in the middle of the view, not under the pointer;
+each. An import into the drawing keeps its size and is centred at the
+drop point in page coordinates, using the current zoom and pan. If the
+pointer position is unknown, the import is centred in the view.
 File > Import's placement option (Options > Global > File Formats) is
 not used for drops.
 
@@ -103,13 +105,16 @@ The kept input now takes the latest list whole (#3058, patched eframe,
 
 The browser hands over the bytes, not a path: they are read in the
 background, kept under `/upload/<file name>` like a file picked in a
-dialog, and opened or imported on a later frame.
+dialog, and opened or imported on a later frame. An import into the
+drawing uses the page position from the drop frame.
 
 ## Checks
 
 - `drop_files::tests` drop real `.svg`, `.png` and unknown files through
-  egui's input: over the drawing window an import lands centred in the
-  view and one undo removes it; over the menus the `.svg` opens in a new
+  egui's input: over the drawing window an import lands centred at the
+  release point after zooming and panning. One undo removes it. A PDF
+  that asks how to read it keeps its drop point. Over the menus the
+  `.svg` opens in a new
   tab and the `.png` gets a new drawing; a drag's place reported as
   pointer moves decides between import and open
   (`the_place_of_a_drag_decides_on_every_platform`); with the pointer

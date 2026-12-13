@@ -1,7 +1,8 @@
 //! The Shelf docker (Window > Dockers > Shelf, or Add to Shelf on an
 //! object's menu): Add Selection, Place and Remove, then the items as
 //! tiles with a picture and a name. A click chooses an item; a double
-//! click places it in the middle of the view; dragging it onto the
+//! click places it in the middle of the view (Alt+double click where it
+//! was when it went on the Shelf, #4532); dragging it onto the
 //! drawing places it under the pointer, onto another tile moves it there.
 //! An item's menu (right click) places, renames and removes it.
 
@@ -301,7 +302,13 @@ fn tile(app: &mut App, ui: &mut Ui, uid: u64, name: &str, budget: &mut usize) ->
         app.shelf.selected = Some(uid);
     }
     if resp.double_clicked() {
-        app.shelf_place(uid, None);
+        // Alt+double click places it where it was when it went on the
+        // Shelf (#4532).
+        if ui.input(|i| i.modifiers.alt) {
+            app.shelf_place_original(uid);
+        } else {
+            app.shelf_place(uid, None);
+        }
     }
     if resp.drag_started() {
         app.shelf.dragging = Some(uid);
@@ -324,6 +331,11 @@ fn tile(app: &mut App, ui: &mut Ui, uid: u64, name: &str, budget: &mut usize) ->
                 "shelf.place" => {
                     if crate::ui::menus::item(ui, "shelf.place", "", true) {
                         app.shelf_place(uid, None);
+                    }
+                },
+                "shelf.place_original" => {
+                    if crate::ui::menus::item(ui, "shelf.place_original", "Alt+double click", true) {
+                        app.shelf_place_original(uid);
                     }
                 },
                 "shelf.rename" => {

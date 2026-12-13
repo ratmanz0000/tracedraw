@@ -248,6 +248,59 @@ impl App {
         }
     }
 
+    /// Store table `id`, edited to `t`, as one undo step; when it is a
+    /// part with a part after it, the rows past its first `keep` pass on
+    /// to the top of the next part, below its repeated header, so the
+    /// parts act as one table shown in two places (#4882). False when `id`
+    /// is not such a part (nothing is stored then).
+    pub fn table_store_passing_rows(&mut self, id: ShapeId, mut t: Table, keep: u32, label: &'static str) -> bool {
+        let Some(part) = self.doc().find_shape(id).and_then(Part::of) else {
+            return false;
+        };
+        let Some(next) = parts_of(self.doc(), &part.chain)
+            .into_iter()
+            .find(|f| f.part.index == part.index + 1 && f.shape.id != id)
+        else {
+            return false;
+        };
+        let ShapeKind::Table(nt) = &next.shape.kind else {
+            return false;
+        };
+        let rows = t.rows();
+        if keep == 0 || keep >= rows || !t.can_cut(keep) {
+            return false;
+        }
+        let over = t.take_rows(keep, rows);
+        let h = next.part.header.min(nt.rows());
+        let mut moved = if h > 0 {
+            let mut m = nt.take_rows(0, h);
+            m.append_rows(&over, 0);
+            m
+        } else {
+            over
+        };
+        if h < nt.rows() {
+            moved.append_rows(nt, h);
+        }
+        t = t.take_rows(0, keep);
+        t.refit();
+        moved.refit();
+        let cmds = vec![
+            Command::SetShapeKind {
+                shape: id,
+                kind: ShapeKind::Table(t),
+            },
+            Command::SetShapeKind {
+                shape: next.shape.id,
+                kind: ShapeKind::Table(moved),
+            },
+        ];
+        if let Err(e) = self.engine.run_batch(label, &cmds) {
+            self.status = e.to_string();
+        }
+        true
+    }
+
     /// Attach every part of the selected table back into one table where
     /// its first part is, each repeated header left out (#4691). One undo
     /// step.
@@ -561,6 +614,27 @@ mod tests {
         assert!(Part::of(app.doc().find_shape(id).unwrap()).is_none());
         app.undo();
         assert!(app.doc().find_shape(other).is_some());
+    }
+
+    /// A split leaves no extra header unless one is asked for (#4881),
+    /// and a row added to the first part pushes its last row on into the
+    /// second part, the first keeping its size (#4882).
+    #[test]
+    fn a_row_added_to_a_split_part_flows_on() {
+        let (mut app, id) = app_with(10);
+        app.table_edit = Some(crate::table::TableEdit::new(id, vec![(5, 0)], 0));
+        app.table_split_here();
+        let other = app.selection[0];
+        assert_eq!((table(&app, id).rows(), table(&app, other).rows()), (5, 5));
+        app.select(vec![id]);
+        app.table_edit = Some(crate::table::TableEdit::new(id, vec![(1, 0)], 0));
+        app.table_insert_rows(1, true);
+        let (a, b) = (table(&app, id), table(&app, other));
+        assert_eq!((a.rows(), b.rows()), (5, 6));
+        assert_eq!(text(&b, 0, 0), "4", "the first part's last row goes on");
+        assert_eq!(text(&b, 1, 0), "5");
+        app.undo();
+        assert_eq!((table(&app, id).rows(), table(&app, other).rows()), (5, 5));
     }
 
     /// A table too long for its page flows onto new pages at the top

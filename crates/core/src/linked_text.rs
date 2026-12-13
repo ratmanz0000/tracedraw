@@ -126,6 +126,18 @@ impl Document {
             .collect()
     }
 
+    /// Whether a text is fitted to the shape `id` and follows it when it
+    /// changes (#4904).
+    pub fn text_follows_path(&self, id: ShapeId) -> bool {
+        let mut found = false;
+        each_text(self, &mut |s| {
+            if let ShapeKind::Text { on_path: Some(tp), .. } = &s.kind {
+                found |= tp.source.is_some_and(|src| src.shape == id);
+            }
+        });
+        found
+    }
+
     /// Bring every link's texts to the same characters after a change
     /// from `before`: in each link whose texts differ, the text the change
     /// altered (the first in drawing order when several were) gives its

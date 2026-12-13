@@ -558,9 +558,54 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             tree(app, ui, menu.id, &mut state);
         });
+    macros_section(app, ui);
 
     ui.ctx()
         .data_mut(|data| data.insert_temp(state_id(), state));
+}
+
+/// The loaded macros, each with a check box that adds it at the end of
+/// the drawing's right-click menu (#5024, #4820); none ticked at first.
+fn macros_section(app: &mut App, ui: &mut Ui) {
+    ui.separator();
+    ui.label(tr("options.context_macros"))
+        .rich_tip(crate::ui::tips::pair("options.context_macros", "options.context_macros_tip"));
+    let all = crate::macros::all_macro_keys(&app.macros.projects);
+    if all.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr("options.context_macros_none"))
+                    .small()
+                    .color(Tokens::text_dim()),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("context_macros")
+        .auto_shrink([false, true])
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for (key, name, project) in all {
+                let mut on = app.settings.context_macros.contains(&key);
+                if ui
+                    .checkbox(&mut on, name)
+                    .rich_tip(project)
+                    .changed()
+                {
+                    set_context_macro(&mut app.settings.context_macros, &key, on);
+                }
+            }
+        });
+}
+
+/// Add the macro `key` to the right-click menu's list, or take it off.
+fn set_context_macro(list: &mut Vec<String>, key: &str, on: bool) {
+    list.retain(|k| k != key);
+    if on {
+        list.push(key.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +702,21 @@ mod tests {
             .find(|definition| definition.id == menu)
             .and_then(|definition| definition.items.first().copied())
             .expect("menu contains an item")
+    }
+
+    /// #5024: a macro ticked joins the right-click menu's list once, and
+    /// unticking takes it off; none at first.
+    #[test]
+    fn macros_join_and_leave_the_right_click_menu() {
+        let app = App::headless();
+        assert!(app.settings.context_macros.is_empty());
+        let mut list = Vec::new();
+        set_context_macro(&mut list, "menu.macro.P|M|A", true);
+        set_context_macro(&mut list, "menu.macro.P|M|A", true);
+        set_context_macro(&mut list, "menu.macro.P|M|B", true);
+        assert_eq!(list, vec!["menu.macro.P|M|A".to_string(), "menu.macro.P|M|B".to_string()]);
+        set_context_macro(&mut list, "menu.macro.P|M|A", false);
+        assert_eq!(list, vec!["menu.macro.P|M|B".to_string()]);
     }
 
     #[test]

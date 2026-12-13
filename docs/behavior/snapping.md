@@ -29,10 +29,11 @@ Alt+Q turns all snapping off and on.
 | Center | the centre of rectangles, ellipses, polygons, bitmaps and tables; the area centroid of closed curves; the middle of the box of any other object (a group, a text, an open curve, a clip frame; a symbol snaps by the objects it shows, their nodes, edges, midpoints and centres, and by the middle of its own box, #2135, `snap::tests::symbols_snap_by_what_they_show`) and of a selection of several objects for the Pick tool (#2004) | circle with a cross |
 | Text baseline | the nearest point of the baseline of a line of artistic or paragraph text | a T on a line |
 
-Groups and clip frames offer their contents' points. The line being drawn
-starts at the last node of the curve in progress (Bezier, Pen, Polyline,
-2-point line, B-spline) or at the last point a dimension or callout tool
-placed.
+Groups offer their members' points. A clip frame offers the points of
+its own shape. Its contents offer their points while they are open in
+Edit Contents. The line being drawn starts at the last node of the curve
+in progress (Bezier, Pen, Polyline, 2-point line, B-spline) or at the last
+point a dimension or callout tool placed.
 
 ## Which point wins
 
@@ -141,6 +142,11 @@ tool) snaps to other objects and also to what stays put of its own
 curve: its other nodes and the segments between two of them, with every
 mode (the nodes being dragged, where they started and the segments they
 bend are left out; with Ctrl the point kept on its axis snaps, #673).
+A curve inside a group or a symmetry being edited is left out of that
+object the same way: the object gives the other objects it holds, so the
+node takes an edge, a guideline or another object's node
+and the mark names it, instead of meeting itself at every step (#5681,
+`a_node_dragged_inside_a_symmetry_snaps_to_what_it_reaches`).
 That geometry is found once a drag, in pieces of at most 16 segments
 each with its bounds, and a move looks only at the pieces near the
 pointer, so a curve of thousands of nodes drags as fast as without it

@@ -330,7 +330,71 @@ pub fn make_paragraphs(
             i += 1;
             !gone[i - 1]
         });
+        // The lines left as artistic text, each one text.
+        join_line_pieces(&mut page.shapes, &mut widths.clone(), char_xs);
     }
+}
+
+/// Each line of artistic text the file drew in pieces (a producer starts
+/// a new piece where the language or the spelling marks change, at times
+/// in the middle of a word) made one text, the pieces' letters run on in
+/// it: drawn apart, each piece at its own place, a font a little wider or
+/// narrower than the file's, or a justified piece's spacing worked out
+/// for it alone, opened gaps (looking like spaces in the middle of the
+/// words) or overlaps where they met (#5905). A line with tabs, or one
+/// that starts with spaces, stays in its pieces. `widths` takes each
+/// joined line's length.
+pub(crate) fn join_line_pieces(
+    shapes: &mut Vec<Shape>,
+    widths: &mut HashMap<ShapeId, f64>,
+    char_xs: &HashMap<ShapeId, Vec<f64>>,
+) {
+    let lines = lines_of(shapes, widths, char_xs);
+    let mut gone = vec![false; shapes.len()];
+    for line in &lines {
+        if line.pieces.len() < 2 || !line.tabs.is_empty() || line.text().starts_with([' ', '\t']) {
+            continue;
+        }
+        let at = line.pieces[0];
+        // Spaces the first piece started with moved the line's start off
+        // the piece's own.
+        let c = shapes[at].transform.as_coeffs();
+        let det = c[0] * c[3] - c[1] * c[2];
+        if ((c[3] * c[4] - c[2] * c[5]) / det - line.u).abs() > 1e-6 {
+            continue;
+        }
+        // The paragraph look (a justified line's word spacing) of the
+        // piece with the most letters.
+        let main = line
+            .pieces
+            .iter()
+            .copied()
+            .max_by_key(|&i| match &shapes[i].kind {
+                ShapeKind::Text { spans, .. } => spans.iter().map(|s| s.text.chars().count()).sum(),
+                _ => 0,
+            })
+            .unwrap_or(at);
+        let main_para = match &shapes[main].kind {
+            ShapeKind::Text { para, .. } => Some(para.clone()),
+            _ => None,
+        };
+        let ShapeKind::Text { spans, para, .. } = &mut shapes[at].kind else {
+            continue;
+        };
+        *spans = line.spans.clone();
+        if let Some(p) = main_para {
+            *para = p;
+        }
+        widths.insert(shapes[at].id, line.right - line.u);
+        for &i in &line.pieces[1..] {
+            gone[i] = true;
+        }
+    }
+    let mut i = 0;
+    shapes.retain(|_| {
+        i += 1;
+        !gone[i - 1]
+    });
 }
 
 /// Lines the file draws under letters (a stroked straight line or a thin
@@ -679,11 +743,25 @@ fn trim_end_spans(spans: &mut Vec<TextSpan>) {
 /// Lines that follow one another in the page's objects, one under the
 /// other, gathered into blocks.
 fn blocks_of(lines: &[Line]) -> Vec<Block> {
+    let follows = |a: &Line, b: &Line| a.pieces.last().map(|i| i + 1) == b.pieces.first().copied();
     let mut blocks: Vec<Block> = Vec::new();
-    for line in lines {
+    for (k, line) in lines.iter().enumerate() {
         if let Some(b) = blocks.last_mut() {
-            let next_object = b.last().pieces.last().map(|i| i + 1) == line.pieces.first().copied();
-            if next_object && b.takes(line) {
+            // A line alone further above this one than this one is above
+            // the next, which go on alike: a paragraph of its own, with
+            // space after it (#5905: a paragraph's one line, joined to the
+            // next paragraph, set its spacing and left that one's lines
+            // apart).
+            let spaced_above = b.lines.len() == 1
+                && lines.get(k + 1).is_some_and(|next| {
+                    let em = line.em();
+                    let (above, below) = (b.last().w - line.w, line.w - next.w);
+                    follows(line, next)
+                        && same_kind(line, next)
+                        && below > 0.8 * em
+                        && above - below > (0.15 * em).max(0.5)
+                });
+            if follows(b.last(), line) && !spaced_above && b.takes(line) {
                 continue;
             }
         }
@@ -1032,6 +1110,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A paragraph of one line, with paragraph spacing after it, stays
+    /// apart from the next paragraph, whose lines make their own frame;
+    /// it ran into that paragraph's first line and left the rest apart
+    /// (#5905).
+    #[test]
+    fn a_one_line_paragraph_spaced_above_the_next_stays_apart() {
+        let (p, widths) = page(&[
+            ("The program is a leap in the world of graphic design", 20.0, 250.0, 80.0),
+            ("and vector graphics editing, combining power with", 20.0, 243.0, 79.5),
+            ("lightness. The software gives designers a suite of", 20.0, 238.0, 79.8),
+            ("tools.", 20.0, 233.0, 12.0),
+        ]);
+        let mut pages = vec![p];
+        make_paragraphs(&mut pages, &widths, &HashMap::new());
+        let t = texts(&pages[0]);
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert!(t[0].starts_with("The program") && t[0].trim_end().ends_with("design"), "{t:?}");
+        assert!(t[1].starts_with("and vector") && t[1].ends_with("tools."), "{t:?}");
+    }
+
+    /// The pieces a line is drawn in, cut in the middle of words, become
+    /// one text with the letters run on, also when the line stays apart
+    /// (#5905: drawn apart they showed gaps like spaces in the words); a
+    /// real gap between pieces is a space.
+    #[test]
+    fn a_line_drawn_in_pieces_becomes_one_text() {
+        let (mut p, mut widths) = page(&[
+            ("supporting CDR file", 20.0, 250.0, 37.5),
+            ("s across", 57.5, 250.0, 15.0),
+            ("versions", 74.5, 250.0, 16.0),
+        ]);
+        join_line_pieces(&mut p.shapes, &mut widths, &HashMap::new());
+        assert_eq!(texts(&p), vec!["supporting CDR files across versions".to_string()]);
+        assert!((widths[&p.shapes[0].id] - 70.5).abs() < 1e-9);
     }
 
     /// Three lines one under the other, lined up on the left, become one

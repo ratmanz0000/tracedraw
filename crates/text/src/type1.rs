@@ -1706,17 +1706,59 @@ pub fn convert_file(path: &std::path::Path) -> Option<Vec<u8>> {
     } else {
         (path.to_path_buf(), pfm_beside(path))
     };
-    let meta = std::fs::metadata(&pfb_path).ok()?;
-    if meta.len() > MAX_FONT_BYTES as u64 {
-        return None;
-    }
-    let pfb = std::fs::read(&pfb_path).ok()?;
-    let pfm = pfm_path.and_then(|p| std::fs::read(p).ok());
-    convert(&pfb, pfm.as_deref())
+    convert_paths(&pfb_path, pfm_path.as_deref())
 }
 
 /// The Type 1 fonts under `roots` (and their subfolders), converted.
+///
+/// Each folder is listed once and its `.pfm` files matched to the fonts
+/// by name (#4025: looking for each font's `.pfm` listed the folder
+/// again for every font, which in a folder of thousands of old fonts
+/// took minutes). The fonts are converted on all the processor's cores,
+/// and with [`set_cache_dir`] each converted font is kept on disk, so
+/// later starts read it instead of converting it again.
 pub fn fonts_under(roots: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
+    let pairs = type1_pairs_under(roots);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 16)
+        .min(pairs.len().max(1));
+    let cache = CACHE_DIR.get().cloned();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut found: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                tracedraw_core::workers::spawn_scoped(scope, || {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((pfb, pfm)) = pairs.get(i) else {
+                            break;
+                        };
+                        if let Some(font) = convert_cached(pfb, pfm.as_deref(), cache.as_deref()) {
+                            out.push((i, font));
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    });
+    // In the order the folders list them, whatever thread converted them.
+    found.sort_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, f)| f).collect()
+}
+
+/// The Type 1 fonts (`.pfb`/`.pfa`) under `roots`, each with the `.pfm`
+/// beside it (same name, any case) when there is one. Every folder is
+/// listed once.
+fn type1_pairs_under(
+    roots: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut stack: Vec<(std::path::PathBuf, usize)> =
@@ -1728,6 +1770,8 @@ pub fn fonts_under(roots: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let mut fonts = Vec::new();
+        let mut pfms: HashMap<String, std::path::PathBuf> = HashMap::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
@@ -1738,13 +1782,105 @@ pub fn fonts_under(roots: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
                     stack.push((path, depth + 1));
                 }
             } else if is_type1_path(&path) {
-                if let Some(font) = convert_file(&path) {
-                    out.push(font);
+                fonts.push(path);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pfm"))
+            {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    pfms.entry(stem.to_ascii_lowercase()).or_insert(path);
                 }
             }
         }
+        fonts.sort();
+        for font in fonts {
+            let pfm = font
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| pfms.get(&s.to_ascii_lowercase()).cloned());
+            out.push((font, pfm));
+        }
     }
     out
+}
+
+/// Where converted Type 1 fonts are kept between starts (see
+/// [`set_cache_dir`]).
+static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keep the Type 1 fonts [`fonts_under`] converts in `dir`, so the next
+/// start reads them instead of converting them again (#4025). Set once,
+/// before the fonts load; later calls are ignored.
+pub fn set_cache_dir(dir: std::path::PathBuf) {
+    let _ = CACHE_DIR.set(dir);
+}
+
+/// Bumped when the conversion changes, so fonts kept by an older one
+/// are converted again.
+const CONVERTER_VERSION: u32 = 1;
+
+/// What a kept conversion depends on: the files' paths, sizes and times.
+fn cache_key(pfb: &std::path::Path, pfm: Option<&std::path::Path>) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let stamp = |p: &std::path::Path| -> Option<(u64, u128)> {
+        let m = std::fs::metadata(p).ok()?;
+        let t = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some((m.len(), t))
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    CONVERTER_VERSION.hash(&mut h);
+    pfb.hash(&mut h);
+    stamp(pfb)?.hash(&mut h);
+    if let Some(pfm) = pfm {
+        pfm.hash(&mut h);
+        stamp(pfm).hash(&mut h);
+    }
+    Some(format!("{:016x}", h.finish()))
+}
+
+/// The font `pfb` (with `pfm`) converted: read from `cache` when an
+/// earlier start kept it, else converted and kept there. A font that
+/// does not convert is kept as an empty file, so it is not tried again.
+fn convert_cached(
+    pfb: &std::path::Path,
+    pfm: Option<&std::path::Path>,
+    cache: Option<&std::path::Path>,
+) -> Option<Vec<u8>> {
+    let kept = cache.and_then(|dir| Some(dir.join(format!("{}.otf", cache_key(pfb, pfm)?))));
+    if let Some(kept) = &kept {
+        if let Ok(data) = std::fs::read(kept) {
+            return (!data.is_empty()).then_some(data);
+        }
+    }
+    let font = convert_paths(pfb, pfm);
+    if let Some(kept) = &kept {
+        if let Some(dir) = kept.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Written beside and renamed, so a start that stops halfway
+        // never leaves a part of a font.
+        let part = kept.with_extension(format!("part{}", std::process::id()));
+        if std::fs::write(&part, font.as_deref().unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&part, kept);
+        }
+    }
+    font
+}
+
+/// The Type 1 font file `pfb` with the metrics file `pfm` converted.
+fn convert_paths(pfb: &std::path::Path, pfm: Option<&std::path::Path>) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(pfb).ok()?;
+    if meta.len() > MAX_FONT_BYTES as u64 {
+        return None;
+    }
+    let data = std::fs::read(pfb).ok()?;
+    let metrics = pfm.and_then(|p| std::fs::read(p).ok());
+    convert(&data, metrics.as_deref())
 }
 
 // ---------------------------------------------------------------------
@@ -2295,6 +2431,63 @@ mod tests {
         let mut db = fontdb::Database::new();
         assert_eq!(crate::load_type1_in(&mut db, std::slice::from_ref(&dir)), 1);
         assert_eq!(crate::load_type1_in(&mut db, std::slice::from_ref(&dir)), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4025: a folder of many old fonts is listed once, every font
+    /// keeps the name of its own .pfm, and a converted font kept on disk
+    /// is read back on the next start (a changed .pfm converts again; a
+    /// font that does not convert is not tried again).
+    #[test]
+    fn many_type1_fonts_load_with_their_pfm_and_are_kept_converted() {
+        let dir = std::env::temp_dir().join(format!("td-type1-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let pfm_named = |name: &str| {
+            let mut pfm = vec![0u8; 140];
+            pfm[0..2].copy_from_slice(&0x0100u16.to_le_bytes());
+            pfm[83..85].copy_from_slice(&400u16.to_le_bytes());
+            pfm[105..109].copy_from_slice(&120u32.to_le_bytes());
+            pfm[120..120 + name.len()].copy_from_slice(name.as_bytes());
+            pfm
+        };
+        let n = 60;
+        for i in 0..n {
+            std::fs::write(dir.join(format!("F{i:03}.PFB")), sample()).expect("pfb");
+            std::fs::write(dir.join(format!("f{i:03}.pfm")), pfm_named(&format!("Old {i:03}"))).expect("pfm");
+        }
+        let found = fonts_under(std::slice::from_ref(&dir));
+        assert_eq!(found.len(), n);
+        let family = |data: &[u8]| {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(data.to_vec());
+            let name = db.faces().next().map(|f| f.families[0].0.clone());
+            name
+        };
+        let mut names: Vec<String> = found.iter().filter_map(|f| family(f)).collect();
+        names.sort();
+        assert_eq!(names.len(), n);
+        assert_eq!(names[0], "Old 000");
+        assert_eq!(names[n - 1], format!("Old {:03}", n - 1));
+
+        // Kept on disk and read back.
+        let cache = dir.join("cache");
+        let (pfb, pfm) = (dir.join("F000.PFB"), dir.join("f000.pfm"));
+        let first = convert_cached(&pfb, Some(&pfm), Some(&cache)).expect("converted");
+        let kept: Vec<_> = std::fs::read_dir(&cache).expect("cache").flatten().map(|e| e.path()).collect();
+        assert_eq!(kept.len(), 1);
+        std::fs::write(&kept[0], b"kept").expect("mark");
+        assert_eq!(convert_cached(&pfb, Some(&pfm), Some(&cache)).as_deref(), Some(&b"kept"[..]));
+        // Another .pfm: converted again, under its own key.
+        std::fs::write(&pfm, pfm_named("Renamed Old")).expect("pfm");
+        let again = convert_cached(&pfb, Some(&pfm), Some(&cache)).expect("converted");
+        assert_eq!(family(&again).as_deref(), Some("Renamed Old"));
+        assert_ne!(again, first);
+        // A damaged font is kept as nothing.
+        let bad = dir.join("BAD.PFB");
+        std::fs::write(&bad, b"%!PS-AdobeFont-1.0 nothing more").expect("bad");
+        assert!(convert_cached(&bad, None, Some(&cache)).is_none());
+        assert!(convert_cached(&bad, None, Some(&cache)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
