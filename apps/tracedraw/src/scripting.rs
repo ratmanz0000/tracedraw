@@ -765,6 +765,9 @@ pub struct Plugin {
     /// Interactive tools shown in the Plugins menu.
     #[serde(default)]
     pub canvas_tools: Vec<PluginCanvasTool>,
+    /// Actions in the context menu of a layer, in declaration order.
+    #[serde(default)]
+    pub layer_commands: Vec<String>,
     /// Off: kept, but its commands are not in the menu.
     #[serde(default = "plugin_on")]
     pub enabled: bool,
@@ -793,6 +796,9 @@ const PLUGIN_COMMANDS: &str = "(Array.isArray(TraceDrawPlugin.commands) \
      ? TraceDrawPlugin.commands.filter(c => c && typeof c.run === 'function') \
      : (typeof TraceDrawPlugin.run === 'function' ? [TraceDrawPlugin] : []))";
 
+const PLUGIN_LAYER_COMMANDS: &str = "(Array.isArray(TraceDrawPlugin.layerCommands) \
+     ? TraceDrawPlugin.layerCommands.filter(c => c && typeof c.run === 'function') : [])";
+
 /// Check a plugin script and read what it says about itself: it runs
 /// against an empty drawing with the limits of AI Drawing scripts, and
 /// nothing it does is kept.
@@ -804,6 +810,7 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
          description: String(TraceDrawPlugin.description || ''),\
          version: String(TraceDrawPlugin.version || ''),\
          commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))),\
+         layerCommands: {PLUGIN_LAYER_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))),\
          canvasTools: {PLUGIN_CANVAS_TOOLS}.map((t, i) => ({{\
              name: String(t.name || ('Tool ' + (i + 1))).slice(0, 128),\
              pointerLabel: String(t.pointerLabel || '').slice(0, 128)}}))}})"
@@ -820,21 +827,25 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
     if name.is_empty() {
         return Err("TraceDrawPlugin has no name".into());
     }
-    let commands: Vec<String> = v["commands"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|c| c.as_str().unwrap_or("").trim().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let labels = |key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| c.as_str().unwrap_or("").trim().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let commands = labels("commands");
+    let layer_commands = labels("layerCommands");
     let canvas_tools: Vec<PluginCanvasTool> = v["canvasTools"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|tool| serde_json::from_value(tool.clone()).ok())
         .collect();
-    if commands.is_empty() && canvas_tools.is_empty() {
+    if commands.is_empty() && layer_commands.is_empty() && canvas_tools.is_empty() {
         return Err("TraceDrawPlugin has no command with run() or canvas tool with onClick()".into());
     }
     Ok(Plugin {
@@ -844,6 +855,7 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
         version: field("version"),
         commands,
         canvas_tools,
+        layer_commands,
         enabled: true,
         source: src.to_string(),
     })
@@ -858,12 +870,28 @@ pub fn plugin_call() -> String {
 /// user's own: its changes are one undo step named "Plugin", kept up to
 /// an error. Returns the printed lines.
 pub fn run_plugin(app: &mut App, plugin: &Plugin, index: usize) -> Result<Vec<String>, String> {
-    let call = plugin_call();
+    run_plugin_action(app, plugin, index, &plugin_call())
+}
+
+/// Pass the clicked layer as a regular scripting Layer, without activating it.
+pub(crate) fn plugin_layer_call(layer: LayerId) -> String {
+    format!(
+        "{PLUGIN_LAYER_COMMANDS}[Number(__input)].run(new Layer({}))",
+        layer.raw()
+    )
+}
+
+pub(crate) fn run_plugin_action(
+    app: &mut App,
+    plugin: &Plugin,
+    index: usize,
+    call: &str,
+) -> Result<Vec<String>, String> {
     let index = index.to_string();
     let Evaluated { inner, result, .. } = evaluate(
         host_for(app, Trust::User),
         &plugin.source,
-        Some(&call),
+        Some(call),
         Some(&index),
     )?;
     let output = inner.output;

@@ -53,6 +53,7 @@ struct Actions {
     /// The search text (lower case) while objects not matching it are
     /// left out of the rows drawn now (#4258); empty: all are listed.
     object_filter: String,
+    layer_plugin: Option<(LayerId, String, usize)>,
     /// Edit Across Layers turned on or off (#3276).
     across: Option<bool>,
     visible: Option<(LayerId, bool)>,
@@ -1400,6 +1401,7 @@ fn layer_rows(
             "docker.layer_to_master",
             "docker.move_to_page",
             "docker.layer_properties",
+            "menu.tools.plugins",
             "docker.collapse_layers",
             "docker.expand_layers",
             "docker.layers_start_collapsed",
@@ -1680,6 +1682,11 @@ fn layer_rows(
                     {
                         act.layer_props = Some(layer.id);
                         ui.close();
+                    }
+                }
+                "menu.tools.plugins" => {
+                    if let Some((name, index)) = crate::plugins::layer_menu_items(app, ui) {
+                        act.layer_plugin = Some((layer.id, name, index));
                     }
                 }
                 "docker.collapse_layers" | "docker.expand_layers" => {
@@ -5319,6 +5326,9 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     }
     if let Some(layer) = act.select_layer {
         select_layer_objects(app, layer);
+    }
+    if let Some((layer, name, index)) = act.layer_plugin {
+        app.run_plugin_layer_command(&name, index, layer);
     }
     if let Some((layer, what)) = act.layer_clip {
         match what {
