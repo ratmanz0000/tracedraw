@@ -653,6 +653,10 @@ fn postscript_weight(name: &str) -> Option<u16> {
     }
 }
 
+fn named_weight(face: &fontdb::FaceInfo) -> u16 {
+    postscript_weight(&face.post_script_name).unwrap_or(face.weight.0)
+}
+
 /// Among the faces of `family` that `found` ties with (the same style,
 /// stretch and weight), the one whose name says the weight nearest
 /// `target`. Some families mark their bold face with the regular weight
@@ -668,8 +672,7 @@ fn own_weight_face(
     let Some(face) = db.face(found) else {
         return found;
     };
-    let named = |f: &fontdb::FaceInfo| postscript_weight(&f.post_script_name).unwrap_or(f.weight.0);
-    let off = |f: &fontdb::FaceInfo| named(f).abs_diff(target);
+    let off = |f: &fontdb::FaceInfo| named_weight(f).abs_diff(target);
     let mut best = (off(face), found);
     for f in db.faces() {
         let alike = f.id != found
@@ -3436,29 +3439,25 @@ impl FontSystem {
         let source = fontdb::Source::Binary(font.data.clone());
         let mut probe = fontdb::Database::new();
         probe.load_font_source(source.clone());
-        // A face is new when no loaded face has its family, weight and
-        // style: a drawing brings the bold face of a family it also brings
-        // (or that is installed) in regular, and both serve its text.
-        let faces: Vec<(Vec<String>, fontdb::Weight, fontdb::Style)> = probe
-            .faces()
-            .map(|f| {
-                let names = f.families.iter().map(|(n, _)| n.clone()).collect();
-                (names, f.weight, f.style)
-            })
-            .collect();
         // Checked and loaded under one lock, so two documents bringing the
-        // same font load it once.
+        // same font load it once. Check the named weight too, since an
+        // embedded bold face can declare the same weight as regular (#6225).
         let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
-        let mut new: Vec<String> = faces
-            .iter()
-            .filter(|(names, weight, style)| {
-                !db.faces().any(|g| {
-                    g.weight == *weight
-                        && g.style == *style
-                        && g.families.iter().any(|(m, _)| names.contains(m))
+        let mut new: Vec<String> = probe
+            .faces()
+            .filter(|face| {
+                let named = named_weight(face);
+                !db.faces().any(|loaded| {
+                    loaded.weight == face.weight
+                        && loaded.style == face.style
+                        && loaded
+                            .families
+                            .iter()
+                            .any(|(name, _)| face.families.iter().any(|(other, _)| name == other))
+                        && named_weight(loaded) == named
                 })
             })
-            .flat_map(|(names, _, _)| names.iter().cloned())
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
             .collect();
         new.sort();
         new.dedup();
@@ -13377,6 +13376,41 @@ mod tests {
             f.face_for("Selawik", false, false)
         );
         assert!(!f.has_family("Missing SemiBold"));
+    }
+
+    #[test]
+    fn embedded_regular_face_loads_after_bold_with_the_same_declared_weight() {
+        let font = |legacy, postscript| {
+            named_face(
+                SELAWIK,
+                &[
+                    (1, legacy),
+                    (2, "Regular"),
+                    (6, postscript),
+                    (16, "Example Sans"),
+                ],
+                400,
+            )
+        };
+        let bold = font("Example Sans Bold", "ExampleSans-Bold");
+        let regular = font("Example Sans", "ExampleSans-Regular");
+        let embedded = [
+            DocumentFont::new("Example Sans Bold", bold.clone()),
+            DocumentFont::new("Example Sans", regular.clone()),
+        ];
+        for installed in [&[][..], &[bold.as_slice()][..], &[regular.as_slice()][..]] {
+            let fonts = system_with(installed);
+            fonts.add_document_fonts(&embedded);
+            assert!(
+                fonts.face_file("Example Sans", false, false).as_deref() == Some(&regular),
+                "regular text must use the regular face"
+            );
+            assert!(
+                fonts.face_file("Example Sans", true, false).as_deref() == Some(&bold),
+                "bold text must use the bold face"
+            );
+            assert!(fonts.add_document_fonts(&embedded).is_empty());
+        }
     }
 
     #[test]

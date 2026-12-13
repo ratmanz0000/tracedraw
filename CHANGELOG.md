@@ -18,6 +18,7 @@ full, row-by-row status.
 - Fix: a symbol library (`.csl`) saved as a library, not as a drawing, opens and imports: its symbols show in the Symbols panel. Its file header differs from a drawing's, so it was refused as not a `.cdr` file and nothing happened (#3207).
 - .cdr import: paragraph text placed inside an object (speech balloons) keeps its lines inside the object's outline, off its tail and round corners, as it opens in the program that made the file; it was laid out in the object's whole box and ran over the tail (discussion #5749).
 - Paragraph text: a word breaks after its hyphen (ANTI-|ADBLOCK) and at a soft hyphen, which then shows a hyphen at the end of the line; words broke only at spaces, so text with soft hyphens from imported files ran long or left short lines (discussion #5749).
+- Fix: opening a drawing with embedded fonts keeps its regular and bold faces when their declared weights are the same (#6225).
 - Fix: text set in a font family whose bold face says Bold only in its names, with the regular weight in its weight setting, is drawn with the family's regular face; regular text could come out bold (#6225).
 - Fix: Objects panel: a Ctrl+click that takes an object out of the selection leaves the layer drawn on as it was; it made that object's layer the one new objects go on (#6233).
 - Fix: Objects panel: a click that goes into a clip frame's contents (Place Inside Frame) starts a fresh Shift+click range there; the next Shift+click counted from the last row or from a row outside the frame (#6234).
