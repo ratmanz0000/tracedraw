@@ -1908,6 +1908,8 @@ impl App {
             Ok(headers) if headers.len() > 1 => {
                 let mark = self.engine.begin_group();
                 let result = (|| -> Result<(), String> {
+                    let start_page = self.page;
+                    let mut first = None;
                     for (i, (at, header)) in headers.into_iter().enumerate() {
                         bytes.get_mut(at..at + header.len()).ok_or("invalid TIFF frame header")?
                             .copy_from_slice(&header);
@@ -1943,6 +1945,11 @@ impl App {
                             self.engine.amend(&Command::SetPictureInks { shape: id, cmyk: true, inks: Some(Box::new(inks)) })
                                 .map_err(|e| e.to_string())?;
                         }
+                        first.get_or_insert(id);
+                    }
+                    // Open sizes the selected picture's page and drops an unused starter.
+                    if let Some(id) = first {
+                        self.page = start_page;
                         self.select(vec![id]);
                     }
                     Ok(())

@@ -8778,7 +8778,7 @@ impl Renderer<'_> {
             (ex.round() > f64::from(cap) || ey.round() > f64::from(cap));
         match p {
             tracedraw_core::Pattern::TwoColor { tile: kind, front, back, .. }
-                if past(quality_fills::TWO_COLOR_CELL_CAP) =>
+                if past(quality_fills::pattern_cell_cap(p)) =>
             {
                 if self.fill_two_color_direct(
                     *kind,
@@ -8794,7 +8794,7 @@ impl Renderer<'_> {
                 }
             }
             tracedraw_core::Pattern::Vector { shapes, tile: own, .. }
-                if past(quality_fills::VECTOR_CELL_CAP) =>
+                if past(quality_fills::pattern_cell_cap(p)) =>
             {
                 if self.fill_vector_direct(shapes, *own, &placement, tile, unit_to_screen, sk, rule)
                 {
@@ -9016,8 +9016,8 @@ impl Renderer<'_> {
                 }
                 let (cols, rows) = placement.cell_tiles();
                 // No sharper than the picture, no larger than the screen asks.
-                let tw = ((ex.round() as u32).min(iw.saturating_mul(cols))).clamp(1, 4096);
-                let th = ((ey.round() as u32).min(ih.saturating_mul(rows))).clamp(1, 4096);
+                let tw = ((ex.round() as u32).min(iw.saturating_mul(cols))).clamp(1, quality_fills::BITMAP_CELL_CAP);
+                let th = ((ey.round() as u32).min(ih.saturating_mul(rows))).clamp(1, quality_fills::BITMAP_CELL_CAP);
                 let key = ProceduralKey::Picture(format!(
                     "patb|{:x}|{placement:?}|{tile:?}|{level}|{tw}x{th}",
                     png.buffer_id()

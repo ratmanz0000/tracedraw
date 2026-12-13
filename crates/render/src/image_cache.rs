@@ -476,6 +476,7 @@ pub(crate) fn clear() {
 type ImageKey = (u64, u32);
 
 /// The picture of `png`, decoded once and then kept.
+#[cfg(test)]
 pub(crate) fn decode(png: &SharedBytes) -> Option<Arc<Pixmap>> {
     decode_in(png, budget(), None)
 }

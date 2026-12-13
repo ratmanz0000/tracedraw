@@ -5519,8 +5519,17 @@ fn visibility_batch(app: &mut App, mut commands: Vec<Command>, show: Vec<ShapeId
         [] => {}
         [command] => app.run(command.clone()),
         _ => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let before = app.engine.revision();
             if let Err(e) = app.engine.run_batch("Visibility", &commands) {
                 app.status = e.to_string();
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if before != app.engine.revision()
+                && commands.iter().any(|c| matches!(c, Command::SetLayerVisible { .. }))
+            {
+                app.raster.borrow_mut().retain_across_history(before, app.engine.revision());
             }
         }
     }

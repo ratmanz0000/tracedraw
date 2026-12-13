@@ -486,8 +486,10 @@ fn export_options(ui: &mut Ui, q: &mut QuickExportState, ext: &str, raster: bool
             }
             ui.checkbox(&mut q.export.anti_alias, tr("quick_export.smooth"))
                 .rich_tip(keyed("quick_export.smooth_desc"));
-            ui.add_enabled_ui(q.export.anti_alias, |ui| {
-                ui.set_max_width(60.0);
+            ui.allocate_ui(vec2(60.0, ROW_H), |ui| {
+                if !q.export.anti_alias {
+                    ui.disable();
+                }
                 supersample_combo(ui, &mut q.export.supersample, "quick_export_ss");
             });
         }
@@ -592,7 +594,7 @@ mod tests {
                     }
                     export_options(&mut page, &mut app.quick_export, ext, raster, true);
                     let button = export_button(&mut page, true).rect;
-                    assert!((button.center().x - rect.center().x).abs() < 1.0);
+                    assert!((button.center().x - rect.center().x).abs() < 1.0, "{ext}: {button:?} in {rect:?}, used {:?}", page.min_rect());
                     assert!(
                         button.width() < width,
                         "button fills the {width}-point panel"

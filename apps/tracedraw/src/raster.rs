@@ -7835,6 +7835,44 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn layer_visibility_keeps_canvas_until_replacement_is_ready() {
+        let ctx = Context::default();
+        let mut app = crate::app::App::headless();
+        let layer = app.doc().pages[0].layers[0].id;
+        let view = View::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0));
+        {
+            let mut raster = app.raster.borrow_mut();
+            raster.strict_sharp = true;
+            pass(&ctx, &mut raster, app.doc(), &view, rect, 0.0);
+            let revision = app.engine.revision();
+            raster.key.as_mut().expect("picture").revision = revision;
+            raster.requested_picture.as_mut().expect("request").revision = revision;
+            assert!(!raster.strict_frame(&view, 1.0, rect).0.is_empty());
+        }
+        for visible in [false, true] {
+            let before = app.engine.revision();
+            app.run(tracedraw_core::Command::SetLayerVisible { layer, visible });
+            assert_ne!(before, app.engine.revision());
+            let mut raster = app.raster.borrow_mut();
+            let base = raster.texture.as_ref().expect("previous picture").id();
+            let mut next = raster.requested_picture.clone().expect("request");
+            next.revision = app.engine.revision();
+            raster.requested_picture = Some(next.clone());
+            let (exact, fallback) = raster.strict_frame(&view, 1.0, rect);
+            assert!(exact.is_empty());
+            assert_eq!(fallback, vec![(base, rect)]);
+            let page_rect = raster.page_rect;
+            raster.take_picture(&ctx, ColorImage::filled([100, 80], egui::Color32::GREEN),
+                TextureOptions::LINEAR, next, page_rect);
+            let (exact, fallback) = raster.strict_frame(&view, 1.0, rect);
+            assert_eq!(exact.len(), 1);
+            assert!(fallback.is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn moving_keeps_the_base_then_the_last_complete_preview() {
         let ctx = Context::default();
         let doc = Document::new("move", Size::new(100.0, 50.0));

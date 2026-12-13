@@ -7722,10 +7722,17 @@ impl App {
         self.break_clone_links_for(&cmd);
         let keep = self.edited_lines_kept(std::slice::from_ref(&cmd));
         let live_groups = self.live_groups_moved_in(&cmd);
+        #[cfg(not(target_arch = "wasm32"))]
+        let visibility_revision = matches!(&cmd, Command::SetLayerVisible { .. })
+            .then(|| self.engine.revision());
         if let Err(e) = self.engine.run(&cmd) {
             self.status = format!("{}: {e}", cmd.label());
             self.repeat_refs.clear();
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(before) = visibility_revision.filter(|&r| r != self.engine.revision()) {
+            self.raster.borrow_mut().retain_across_history(before, self.engine.revision());
         }
         if let Some(k) = keep {
             if let Err(e) = self.engine.amend(&k) {

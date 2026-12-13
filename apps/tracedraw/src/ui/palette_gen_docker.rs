@@ -9,7 +9,7 @@
 
 use crate::app::App;
 use crate::i18n::tr;
-use crate::palette_gen::{chart_color, filtered, from_hsl, to_hsl, Rule, SwatchLabel, MAX_COLORS, MIN_COLORS};
+use crate::palette_gen::{chart_color, filtered, from_hsl, Rule, SwatchLabel, MAX_COLORS, MIN_COLORS};
 use crate::ui::field::NumField;
 use crate::ui::btn_icons::{IconUi, Ib};
 use crate::ui::docker_form::{row, section};

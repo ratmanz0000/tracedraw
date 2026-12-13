@@ -1097,7 +1097,7 @@ impl App {
                 self.set_linked_typing_with_correction(te.shape, spans, &corrected);
             } else {
                 self.set_edit_spans(spans);
-                self.set_edit_spans_as(corrected, "Edit Text", false);
+                self.set_edit_spans_as(corrected, AUTOCORRECT_STEP, false);
             }
             // Later typing starts a new step, so the correction remains
             // independently undoable.

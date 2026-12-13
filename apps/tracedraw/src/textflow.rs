@@ -731,7 +731,7 @@ impl App {
         };
         let cmds = self.flow_commands(&chain, all);
         if !cmds.is_empty() {
-            let _ = self.engine.run_batch("Edit Text", &cmds);
+            let _ = self.engine.run_batch(crate::text_editing::AUTOCORRECT_STEP, &cmds);
         }
     }
 
