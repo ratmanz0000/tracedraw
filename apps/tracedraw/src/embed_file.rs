@@ -1,10 +1,7 @@
-//! Insert Object > Embed File (#4491): any file (a spreadsheet, a text,
-//! a document of another program) kept inside the drawing. An object
-//! shows it, a box with the file's name; a double click on it (or Open
-//! Embedded File) writes the file out and opens it with the system's
-//! program for its kind, and saving it there puts the new file back in
-//! the drawing. The drawing keeps the file as it was last saved; what the
-//! other program shows is represented by a table preview for XLSX files.
+//! Embed File keeps the original bytes on a group. XLSX workbooks show
+//! a first-sheet preview and other files show a file name box. A double
+//! click opens the attachment in its system editor. Saving there updates
+//! the attachment and its generated workbook preview together.
 
 use std::path::{Path, PathBuf};
 
@@ -320,6 +317,7 @@ mod tests {
 
     #[test]
     fn embedded_xlsx_preview_updates_and_undo_restores_the_workbook() {
+        tracedraw_text::install();
         let mut app = App::headless();
         let book = |text: &str| tracedraw_io::xlsx::write_rows(
             &[vec![text.into(), "Qty".into()], vec!["Item".into(), "42".into()]], &[],
