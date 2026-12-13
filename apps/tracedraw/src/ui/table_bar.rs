@@ -10,7 +10,7 @@ use crate::theme::Tokens;
 use crate::ui::dialogs::{ok_cancel, window};
 use crate::ui::tips::RichTip;
 use egui::{Context, Ui};
-use tracedraw_core::{document::ShapeKind, BorderSet, CellMargins, Color, Command, Fill, Stroke};
+use tracedraw_core::{BorderSet, CellMargins, Color, Fill, Stroke};
 
 fn dim(ui: &mut Ui, key: &str) {
     ui.label(
@@ -44,17 +44,20 @@ fn length(ui: &mut Ui, app: &App, mm: f64, min_mm: f64) -> Option<f64> {
 /// The Table tool's bar, also shown for a table selected with the Pick
 /// tool (`drawing` false: without the drawing hint, #1680).
 pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
-    counts(app, ui);
-    vsep(ui);
+    let multiple = app.many_tables().is_some();
+    if !multiple {
+        counts(app, ui);
+        vsep(ui);
+    }
     let target = app.table_target_id();
     let cells = app.table_edit.is_some() && target.is_some();
     if cells {
         cell_size(app, ui);
         vsep(ui);
     }
-    background(app, ui, cells);
+    background(app, ui, cells, target);
     vsep(ui);
-    borders(app, ui, cells);
+    borders(app, ui, target.is_some());
     if target.is_some() {
         vsep(ui);
         ui.imenu_button_of_fields("table.options", |ui| table_options(app, ui))
@@ -72,7 +75,8 @@ pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
         .response
         .rich_tip(tr("table.templates_tip"));
         // The cells in the spreadsheet program (#4145).
-        if !crate::files::WEB
+        if !multiple
+            && !crate::files::WEB
             && ui
                 .add(crate::ui::btn_icons::Ib::with_text(
                     "table.edit_in_spreadsheet",
@@ -178,17 +182,13 @@ fn cell_size(app: &mut App, ui: &mut Ui) {
 
 /// The background: of the selected cells, else of the table's cells, else
 /// of the next table.
-fn background(app: &mut App, ui: &mut Ui, cells: bool) {
-    let selected = match app.selection.as_slice() {
-        [id] => app.table_ref(*id).map(|t| (*id, t)),
-        _ => None,
-    };
+fn background(app: &mut App, ui: &mut Ui, cells: bool, target: Option<tracedraw_core::ShapeId>) {
     let fill = if cells {
         app.table_active_fill().unwrap_or(Fill::None)
     } else {
-        selected
-            .as_ref()
-            .map(|(_, t)| t.cell_fill.clone())
+        target
+            .and_then(|id| app.table_ref(id))
+            .map(|t| t.cell_fill.clone())
             .unwrap_or_else(|| app.table_fill.clone())
     };
     dim(
@@ -225,24 +225,17 @@ fn background(app: &mut App, ui: &mut Ui, cells: bool) {
         app.table_set_cell_fill(Some(f));
         return;
     }
-    match selected {
-        Some((id, t)) => {
-            let mut t = t.clone();
-            t.cell_fill = f;
-            app.run(Command::SetShapeKind {
-                shape: id,
-                kind: ShapeKind::Table(t),
-            });
-        }
-        None => app.table_fill = f,
+    if target.is_some() {
+        app.table_set_background(f);
+    } else {
+        app.table_fill = f;
     }
 }
 
 /// Which borders, their width, colour and style.
-fn borders(app: &mut App, ui: &mut Ui, cells: bool) {
-    let selected = app.selected_table_counts();
+fn borders(app: &mut App, ui: &mut Ui, has_target: bool) {
     dim(ui, "toolbar.border");
-    if cells || selected.is_some() {
+    if has_target {
         let current = app.table_ui.border_set;
         crate::ui::keynav::ComboBox::from_id_salt("table_border_set")
             .width(130.0)
@@ -257,7 +250,7 @@ fn borders(app: &mut App, ui: &mut Ui, cells: bool) {
             .response
             .rich_tip(tr("table.border_choice_tip"));
     }
-    let shown = if cells || selected.is_some() {
+    let shown = if has_target {
         app.table_shown_border()
     } else {
         app.table_border.clone()
@@ -305,7 +298,7 @@ fn borders(app: &mut App, ui: &mut Ui, cells: bool) {
     if border == shown {
         return;
     }
-    if cells || selected.is_some() {
+    if has_target {
         app.table_apply_borders(border);
     } else {
         app.table_border = border;
@@ -395,7 +388,7 @@ fn table_options(app: &mut App, ui: &mut Ui) {
             ui.label(tr("table.round_which"));
             ui.vertical(|ui| {
                 for c in RoundChoice::ALL {
-                    if ui.radio(c == current, tr(c.key())).clicked() && c != current {
+                    if ui.radio(c == current, tr(c.key())).clicked() {
                         app.table_set_rounding(c, radius);
                     }
                 }
@@ -481,9 +474,6 @@ impl App {
     /// that touch get shared ones.
     pub fn table_set_rounding(&mut self, choice: RoundChoice, radius: f64) {
         use tracedraw_core::{RoundCorners as R, TableRounding};
-        let Some((id, _, mut t)) = self.table_target() else {
-            return;
-        };
         let radius = if radius.is_finite() {
             radius.clamp(0.0, tracedraw_core::table::MAX_TABLE_RADIUS)
         } else {
@@ -496,13 +486,16 @@ impl App {
             RoundChoice::Bottom => Some(R::Bottom),
             RoundChoice::CellsApart | RoundChoice::CellsTogether => Some(R::Cells),
         };
-        t.rounding = corners.map(|corners| TableRounding { radius, corners });
-        match choice {
-            RoundChoice::CellsApart if t.spacing.is_none() => t.spacing = Some([1.5, 1.5]),
-            RoundChoice::CellsTogether => t.spacing = None,
-            _ => {}
-        }
-        self.set_table_as(id, t, "Rounded Corners");
+        self.style_tables("Rounded Corners", |_, table| {
+            table.rounding = corners.map(|corners| TableRounding { radius, corners });
+            match choice {
+                RoundChoice::CellsApart if table.spacing.is_none() => {
+                    table.spacing = Some([1.5, 1.5]);
+                }
+                RoundChoice::CellsTogether => table.spacing = None,
+                _ => {}
+            }
+        });
     }
 }
 
@@ -634,7 +627,7 @@ pub fn count_dialog(app: &mut App, ctx: &Context, st: &mut TableCountState, clos
 mod tests {
     use super::*;
     use crate::ui::dialogs::Dialog;
-    use tracedraw_core::{geometry::Rect, Table};
+    use tracedraw_core::{geometry::Rect, ShapeKind, Table};
 
     fn frame(ctx: &Context, app: &mut App, enter: bool) {
         let mut input = egui::RawInput {
@@ -742,6 +735,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn several_tables_show_style_controls_without_row_and_column_counts() {
+        let mut app = App::headless();
+        app.tool = crate::tools::Tool::Pick;
+        let a = Table::new(Rect::new(0.0, 0.0, 40.0, 20.0), 2, 5, None);
+        let b = Table::new(Rect::new(50.0, 0.0, 90.0, 20.0), 3, 5, None);
+        let a = app.new_shape(ShapeKind::Table(a)).expect("first table");
+        let b = app.new_shape(ShapeKind::Table(b)).expect("second table");
+        app.select(vec![a, b]);
+        let texts = bar_texts(&mut app);
+        assert!(texts.contains(&tr("toolbar.border")), "{texts:?}");
+        assert!(!texts.contains(&tr("toolbar.rows")), "{texts:?}");
+        assert!(!texts.contains(&tr("toolbar.columns")), "{texts:?}");
+    }
+
     /// #3393: with cells selected the bar offers Merge, Unmerge and
     /// Split as on the Table menu, and Merge merges them.
     #[test]
@@ -819,7 +827,12 @@ mod tests {
     /// only be set with the arrows.
     #[test]
     fn a_click_in_a_table_option_field_keeps_the_menu_open() {
-        crate::i18n::set_language("en");
+        for language in ["en", "ru"] {
+            crate::i18n::with_thread_language(language, check_table_options_popup);
+        }
+    }
+
+    fn check_table_options_popup() {
         let mut app = App::headless();
         app.tool = crate::tools::Tool::Pick;
         let mut t = Table::new(Rect::new(0.0, 0.0, 40.0, 20.0), 2, 2, None);
@@ -830,7 +843,7 @@ mod tests {
         let id = app.new_shape(ShapeKind::Table(t)).unwrap();
         app.select(vec![id]);
         let ctx = crate::theme::ui_context();
-        let mut texts_of = |app: &mut App, events: Vec<egui::Event>| {
+        let texts_of = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))),
                 events,
@@ -857,13 +870,19 @@ mod tests {
             };
             vec![egui::Event::PointerMoved(p), button(true), button(false)]
         };
+        let options_label = tr("table.options");
+        let radius_label = tr("table.round_radius");
         let texts = texts_of(&mut app, vec![]);
-        let (_, p, sz) = texts.iter().find(|t| t.0 == "Options").cloned().expect("Options");
+        let (_, p, sz) = texts
+            .iter()
+            .find(|t| t.0 == options_label)
+            .cloned()
+            .expect("the localized Options button");
         texts_of(&mut app, click(p + sz / 2.0));
         let texts = texts_of(&mut app, vec![]);
         let (_, rp, rsz) = texts
             .iter()
-            .find(|t| t.0.starts_with("Radius"))
+            .find(|t| t.0 == radius_label)
             .cloned()
             .expect("the menu is open");
         let field = texts
@@ -875,11 +894,17 @@ mod tests {
         texts_of(&mut app, click(field));
         for _ in 0..2 {
             let after = texts_of(&mut app, vec![]);
-            assert!(after.iter().any(|t| t.0.starts_with("Radius")), "the menu stays open");
+            assert!(
+                after.iter().any(|t| t.0 == radius_label),
+                "the menu stays open"
+            );
         }
         // A click away from it closes it.
         texts_of(&mut app, click(egui::pos2(1500.0, 850.0)));
         let after = texts_of(&mut app, vec![]);
-        assert!(!after.iter().any(|t| t.0.starts_with("Radius")), "closed by a click outside");
+        assert!(
+            !after.iter().any(|t| t.0 == radius_label),
+            "closed by a click outside"
+        );
     }
 }

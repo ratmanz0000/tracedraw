@@ -563,7 +563,7 @@ impl Snap {
 
 /// Whether `s` is an open curve that cuts parts (#3814), not locked.
 fn open_curve(s: &Shape) -> bool {
-    !s.locked && matches!(s.kind, ShapeKind::Path { closed: false, .. })
+    !s.locked && s.kind.is_open_curve()
 }
 
 /// Whether the tool can cut `s`: a closed curve, rectangle, ellipse, pie
@@ -1959,11 +1959,12 @@ fn hatch(app: &App, painter: &Painter, part: &BezPath, color: Color32) {
     let mut k = (b.x0 - b.y1) - gap;
     let end = b.x1 - b.y0;
     let mut lines = 0;
+    let mut cuts = Vec::new();
     while k <= end && lines < 2000 {
         let a = Point::new(b.x0.max(b.y0 + k), b.y0.max(b.x0 - k));
         let z = Point::new(b.x1.min(b.y1 + k), b.y1.min(b.x1 - k));
         if (z - a).hypot() > 1e-9 {
-            for (s, e) in clip_line(part, a, z) {
+            for (s, e) in clip_line(part, b, a, z, &mut cuts) {
                 painter.line_segment([app.view.to_screen(s), app.view.to_screen(e)], stroke);
             }
         }
@@ -1975,22 +1976,31 @@ fn hatch(app: &App, painter: &Painter, part: &BezPath, color: Color32) {
     }
 }
 
-/// The pieces of the line from `a` to `z` inside `part`.
-fn clip_line(part: &BezPath, a: Point, z: Point) -> Vec<(Point, Point)> {
+/// Reuse the part's bounds and intersection buffer across all hatch lines.
+fn clip_line<'a>(
+    part: &'a BezPath,
+    bounds: tracedraw_core::geometry::Rect,
+    a: Point,
+    z: Point,
+    ts: &'a mut Vec<f64>,
+) -> impl Iterator<Item = (Point, Point)> + 'a {
     use tracedraw_core::geometry::Line;
     let line = Line::new(a, z);
-    let mut ts: Vec<f64> = vec![0.0, 1.0];
+    ts.clear();
+    ts.extend([0.0, 1.0]);
     for seg in part.segments() {
         for hit in seg.intersect_line(line) {
             ts.push(hit.line_t);
         }
     }
-    ts.sort_by(|x, y| x.total_cmp(y));
+    ts.sort_unstable_by(f64::total_cmp);
     ts.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
     ts.windows(2)
-        .filter(|w| inside(part, line.eval((w[0] + w[1]) / 2.0)))
-        .map(|w| (line.eval(w[0]), line.eval(w[1])))
-        .collect()
+        .filter(move |w| {
+            let mid = line.eval((w[0] + w[1]) / 2.0);
+            bounds.contains(mid) && part.winding(mid) % 2 != 0
+        })
+        .map(move |w| (line.eval(w[0]), line.eval(w[1])))
 }
 
 /// The lines of the angled grid `geom` across `r`, as guidelines: both
@@ -2066,6 +2076,128 @@ mod tests {
 
     fn area(p: &BezPath) -> f64 {
         tracedraw_core::shaping::filled_area(p, Default::default())
+    }
+
+    fn open_arc(id: ShapeId, x: f64, start_deg: f64, end_deg: f64) -> Shape {
+        Shape::new(id, ShapeKind::Ellipse {
+            rect: Rect::new(x - 10.0, 20.0, x + 10.0, 40.0),
+            arc: Some(tracedraw_core::document::EllipseArc {
+                start_deg, end_deg, pie: false, inner: 0.0,
+            }),
+        })
+    }
+
+    #[test]
+    fn open_ellipse_arcs_make_a_lens_in_either_order_and_undo() {
+        for use_page in [false, true] {
+            for reverse in [false, true] {
+                let mut app = App::headless();
+                let layer = app.active_layer().unwrap();
+                let a = app.engine.new_shape_id();
+                let b = app.engine.new_shape_id();
+                for shape in [open_arc(a, 30., 270., 90.), open_arc(b, 42., 90., 270.)] {
+                    app.run(Command::AddShape { layer, shape });
+                }
+                app.select(if reverse { vec![b, a] } else { vec![a, b] });
+                app.tool = Tool::ShapeBuilder;
+                app.builder.use_page = use_page;
+                assert_eq!(app.builder_open_lines().len(), 2);
+                assert!(app.builder_pieces().is_empty());
+                let p = Point::new(36., 30.);
+                let lens = app.builder_part_at(p).expect("bounded by both arcs");
+                let expected = 200. * 0.6_f64.acos() - 96.;
+                assert!((area(&lens) - expected).abs() < 0.2);
+                app.builder_take(p);
+                app.builder_finish(false);
+                let made = *app.builder.session_made.last().unwrap();
+                assert!((page_area(&app, made) - expected).abs() < 0.2);
+                app.engine.undo().unwrap();
+                assert!(app.doc().find_shape(made).is_none());
+                for id in [a, b] {
+                    assert!(matches!(app.doc().find_shape(id).unwrap().kind,
+                        ShapeKind::Ellipse { arc: Some(_), .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_arc_and_line_cut_a_half_disc_but_locked_arc_is_ignored() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let a = app.engine.new_shape_id();
+        let b = app.engine.new_shape_id();
+        let mut arc = open_arc(a, 30., 270., 90.);
+        arc.locked = true;
+        assert!(!open_curve(&arc) && !usable(&arc));
+        arc.locked = false;
+        arc.transform = Affine::translate((20., 10.));
+        app.run(Command::AddShape { layer, shape: arc });
+        let mut path = BezPath::new();
+        path.move_to((50., 30.));
+        path.line_to((50., 50.));
+        app.run(Command::AddShape { layer, shape: Shape::new(b, ShapeKind::Path {
+            path, closed: false,
+        }) });
+        app.select(vec![a, b]);
+        app.tool = Tool::ShapeBuilder;
+        let part = app.builder_part_at(Point::new(55., 40.)).unwrap();
+        assert!((area(&part) - 50. * std::f64::consts::PI).abs() < 0.2);
+    }
+
+    // #6267: a quadratic stored as a cubic can acquire a tiny leading
+    // coefficient when split. Test both the preview and the saved outline.
+    #[test]
+    fn elevated_quadratics_keep_hatching_inside_before_and_after_merge() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let mut ids = Vec::new();
+        for (a, q, b) in [
+            (Point::new(20., -66.), Point::new(-6., 45.), Point::new(69.3, -31.8)),
+            (Point::new(6.8, -58.3), Point::new(84., -100.), Point::new(58., -7.5)),
+        ] {
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.curve_to(a + (q - a) * (2. / 3.), b + (q - b) * (2. / 3.), b);
+            let id = app.engine.new_shape_id();
+            app.run(Command::AddShape { layer, shape: Shape::new(id, ShapeKind::Path {
+                path, closed: false,
+            }) });
+            ids.push(id);
+        }
+        app.select(ids);
+        app.tool = Tool::ShapeBuilder;
+        app.builder.use_page = false;
+        let p = Point::new(38., -37.);
+        let room = app.builder_part_at(p).unwrap();
+        app.builder_take(p);
+        app.builder_finish(false);
+        let made = *app.builder.session_made.last().unwrap();
+        let saved = app.doc().find_shape(made).unwrap().page_path();
+        assert!((area(&room) - area(&saved)).abs() < 0.5);
+        let distant = Affine::translate((100_000., 100_000.)) * &room;
+        for part in [&room, &saved, &distant] {
+            let b = part.bounding_box();
+            let mut cuts = Vec::new();
+            let mut count = 0;
+            let gap = 6. / 4.2;
+            let mut k = b.x0 - b.y1 - gap;
+            while k <= b.x1 - b.y0 {
+                let a = Point::new(b.x0.max(b.y0 + k), b.y0.max(b.x0 - k));
+                let z = Point::new(b.x1.min(b.y1 + k), b.y1.min(b.x1 - k));
+                // A diagonal through this convex lens has at most one span.
+                let mut spans = clip_line(part, b, a, z, &mut cuts);
+                if let Some((start, end)) = spans.next() {
+                    for i in 1..20 {
+                        assert!(inside(part, start.lerp(end, i as f64 / 20.)));
+                    }
+                    count += 1;
+                }
+                assert!(spans.next().is_none());
+                k += gap;
+            }
+            assert!(count > 40);
+        }
     }
 
     /// Two squares overlapping by half: three parts, each found under a

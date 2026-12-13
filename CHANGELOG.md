@@ -6,6 +6,10 @@ full, row-by-row status.
 
 ## Unreleased
 
+- Tables: the property bar and Table Styles apply to every selected table by default. Copy All Properties copies the appearance between tables, including calendar months in a group, and Insert Calendar offers a style for all months (#6119).
+- Fix: opening a drawing with embedded fonts keeps its regular and bold faces when their declared weights are the same (#6225).
+- Fix: text set in a font family whose bold face says Bold only in its names, with the regular weight in its weight setting, is drawn with the family's regular face; regular text could come out bold (#6225).
+
 ## 0.60.2 (2026-12-13)
 
 - Merging overlapping parts with a drag: pies (ellipses cut to a slice) make parts as other closed objects do; they were left out, so nothing was found over them (#6169).

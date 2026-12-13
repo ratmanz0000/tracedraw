@@ -4412,7 +4412,22 @@ fn draw_text_frames(app: &App, painter: &Painter, preview: Option<Affine>) {
     let handle = app.handle_size();
     let mut dashes = Vec::new();
     let seen = app.view.visible_page_rect(clip.expand(3.0 * handle + 24.0));
-    for f in app.shown_text_frames_in(preview, Some(seen)).iter() {
+    // Keep lazy overflow results across view changes. A freshly built
+    // visible list discards them and hashes every visible label again.
+    // Live geometry still uses the clipped, uncached path.
+    let frames = if preview.is_some() || app.symbol_edit.is_some() {
+        app.shown_text_frames_in(preview, Some(seen)).into()
+    } else {
+        app.shown_text_frames(None)
+    };
+    for f in frames.iter() {
+        let mut bounds = Rect::from_points(f.corners[0], f.corners[0]);
+        for p in &f.corners[1..] {
+            bounds = bounds.union_pt(*p);
+        }
+        if !bounds.overlaps(seen) {
+            continue;
+        }
         let pts = f.corners.map(|p| app.view.to_screen(p));
         if !pts.iter().all(|p| p.is_finite()) {
             continue;
@@ -7180,6 +7195,16 @@ mod tests {
         assert_eq!(app.any_flow_tab_at(far.center()), None);
         assert!(app.overflow_cache.borrow().is_empty());
         assert!(std::rc::Rc::ptr_eq(&cached, &app.shown_text_frames(None)));
+
+        // After leaving the viewport and returning, the frame itself
+        // remembers its overflow even if the content cache evicted it.
+        let visible = ERect::from_points(&cached[0].corners.map(|p| app.view.to_screen(p)));
+        assert!(!draw(&app, visible, None).is_empty());
+        assert!(!app.overflow_cache.borrow().is_empty());
+        app.overflow_cache.borrow_mut().clear();
+        assert!(draw(&app, far, None).is_empty());
+        assert!(!draw(&app, visible, None).is_empty());
+        assert!(app.overflow_cache.borrow().is_empty());
 
         app.select(vec![id]);
         let corners = app

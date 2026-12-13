@@ -1,6 +1,6 @@
 //! Independently compressed, premultiplied source blocks for large desktop bitmaps.
 
-use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use flate2::{Compression, bufread::DeflateDecoder, write::DeflateEncoder};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{File, OpenOptions},
@@ -44,7 +44,8 @@ impl Drop for Temporary {
     }
 }
 
-type DecodeSlot = Arc<OnceLock<Option<Arc<[u8]>>>>;
+// Keep the decoder's allocation when sharing a tile across windows.
+type DecodeSlot = Arc<OnceLock<Option<Arc<Vec<u8>>>>>;
 
 #[derive(Default)]
 struct DecodedCache {
@@ -361,7 +362,7 @@ impl Store {
         (!crate::is_cancelled(cancel)).then_some(())
     }
 
-    fn decoded_tile(&self, tile: usize, size: usize) -> Option<Arc<[u8]>> {
+    fn decoded_tile(&self, tile: usize, size: usize) -> Option<Arc<Vec<u8>>> {
         let (offset, len) = *self.index.lock().ok()?.tiles.get(tile)?;
         let slot = self.decoded.lock().ok()?.slot(tile, size);
         slot.get_or_init(|| {
@@ -373,7 +374,7 @@ impl Store {
             }
             let mut pixels = vec![0; size];
             DeflateDecoder::new(bytes.as_slice()).read_exact(&mut pixels).ok()?;
-            Some(pixels.into())
+            Some(Arc::new(pixels))
         }).clone()
     }
 
@@ -698,7 +699,7 @@ mod tests {
         let size = SIDE * SIDE * 4;
         let mut cache = DecodedCache::default();
         let first = cache.slot(0, size);
-        let pixels: Arc<[u8]> = vec![0; size].into();
+        let pixels = Arc::new(vec![0; size]);
         assert!(first.set(Some(Arc::clone(&pixels))).is_ok());
         assert!(Arc::ptr_eq(&first, &cache.slot(0, size)));
         for tile in 1..=MAX_DECODED / size {
@@ -755,6 +756,10 @@ mod tests {
         let mut reference = Pixmap::decode_png(&png).unwrap();
         for level in 0..=2 {
             let store = Store::build_complete(&png, 513, 259, level).unwrap();
+            let size = SIDE.min(reference.width() as usize) * SIDE.min(reference.height() as usize) * 4;
+            let first = store.decoded_tile(0, size).unwrap();
+            assert!(Arc::ptr_eq(&first, &store.decoded_tile(0, size).unwrap()));
+            assert_eq!(first.get(..4), reference.data().get(..4));
             let bounds = [0, 0, reference.width() as usize, reference.height() as usize];
             assert_eq!(store.window(bounds, None).unwrap().data(), reference.data());
             reference = crate::image_cache::halve(&reference).unwrap();

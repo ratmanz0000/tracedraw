@@ -176,6 +176,48 @@ impl FloatExt<f32> for f32 {
     }
 }
 
+/// Roots for Bézier queries that only use t in [0, 1]. Degree elevation
+/// and subdivision of a quadratic can leave a roundoff-sized cubic term.
+/// Dividing by it loses the small roots in the general cubic solver.
+/// Do not apply this shortcut to unbounded polynomial queries.
+pub(crate) fn solve_bezier_cubic(c0: f64, c1: f64, c2: f64, c3: f64) -> ArrayVec<f64, 3> {
+    let scale = c0.abs().max(c1.abs()).max(c2.abs());
+    if c3.abs() <= 64.0 * f64::EPSILON * scale {
+        return solve_quadratic(c0, c1, c2).iter().copied().collect();
+    }
+    // Translation far from the origin can leave a larger residual. Keep
+    // the actual cubic here, but avoid dividing by its leading term.
+    // Bracket each root between successive extrema on the segment.
+    if c3.abs() < 1e-6 * scale {
+        let f = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
+        let mut roots = ArrayVec::new();
+        let mut lo = 0.0;
+        let mut left = c0;
+        if left == 0.0 {
+            roots.push(lo);
+        }
+        for hi in solve_quadratic(c1, 2.0 * c2, 3.0 * c3)
+            .into_iter()
+            .filter(|&t| t > 0.0 && t < 1.0)
+            .chain(core::iter::once(1.0))
+        {
+            let right = f(hi);
+            if right == 0.0 {
+                roots.push(hi);
+            } else if (left < 0.0 && right > 0.0) || (left > 0.0 && right < 0.0) {
+                let sign = right.signum();
+                roots.push(solve_itp(
+                    |t| sign * f(t), lo, hi, 1e-13, 1, 0.2, sign * left, sign * right,
+                ));
+            }
+            lo = hi;
+            left = right;
+        }
+        return roots;
+    }
+    solve_cubic(c0, c1, c2, c3)
+}
+
 /// Find real roots of cubic equation.
 ///
 /// The implementation is not (yet) fully robust, but it does handle the case
@@ -968,6 +1010,32 @@ mod tests {
         roots.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for i in 0..expected.len() {
             assert!((roots[i] - expected[i]).abs() < epsilon);
+        }
+    }
+
+    #[test]
+    fn degree_elevated_quadratic_keeps_both_crossings() {
+        for scale in [1e-12, 1.0, 1e12] {
+            for sign in [-1.0, 1.0] {
+                let roots = solve_bezier_cubic(
+                    0.1875 * scale, -scale, scale, sign * 4.0 * f64::EPSILON * scale,
+                );
+                assert_eq!(roots.len(), 2);
+                for t in [0.25, 0.75] {
+                    assert!(roots.iter().any(|x| (x - t).abs() < 1e-12));
+                }
+            }
+        }
+        assert!(solve_bezier_cubic(-0.125, 0.0, 0.0, 1.0)
+            .iter().any(|x| (x - 0.5).abs() < 1e-12));
+        // A real, small cubic term must still move the roots.
+        for sign in [-1.0, 1.0] {
+            let d = sign * 1e-8;
+            let roots = solve_bezier_cubic(0.1875, -1.0, 1.0, d);
+            assert_eq!(roots.len(), 2);
+            for t in roots {
+                assert!((((d * t + 1.) * t - 1.) * t + 0.1875).abs() < 1e-12);
+            }
         }
     }
 

@@ -313,6 +313,10 @@ fn run_viewport_workload(workload: Workload) {
                 if is_4k && jobs == 0 {
                     assert_eq!(uploads, 0, "{name}: a resident texture was uploaded again");
                 }
+                if let Some(dir) = std::env::var_os("TRACEDRAW_CAPTURE_RGBA") {
+                    let bytes: Vec<u8> = composed.pixels.iter().flat_map(|p| p.to_array()).collect();
+                    std::fs::write(std::path::PathBuf::from(dir).join(format!("{name}.rgba")), bytes).unwrap();
+                }
                 return (Some(composed), jobs, pixels);
             }
             assert!(

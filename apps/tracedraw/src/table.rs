@@ -141,8 +141,17 @@ impl App {
     /// The table under page point `p`: the object a click hits, or the
     /// table under `p` inside the group it hits (#5559).
     pub fn table_under(&self, p: Point) -> Option<ShapeId> {
+        let id = self.hit_test(p)?;
+        if matches!(self.doc().find_shape(id)?.kind, ShapeKind::Table(_)) {
+            return Some(id);
+        }
+        self.table_in_shape(id, p)
+    }
+
+    /// The visible, unlocked table under a point within a group.
+    pub(crate) fn table_in_shape(&self, id: ShapeId, p: Point) -> Option<ShapeId> {
         fn walk(s: &Shape, above: Affine, p: Point) -> Option<ShapeId> {
-            if !s.visible {
+            if !s.visible || s.locked {
                 return None;
             }
             let tf = above * s.transform;
@@ -152,11 +161,7 @@ impl App {
                 _ => None,
             }
         }
-        let id = self.hit_test(p)?;
         let top = self.doc().find_shape(id)?;
-        if matches!(top.kind, ShapeKind::Table(_)) {
-            return Some(id);
-        }
         walk(top, self.doc().parent_transform(id)?, p)
     }
 
@@ -738,8 +743,7 @@ impl App {
     /// Caret segment and selection quads of the active cell, on the page.
     pub fn cell_caret_geometry(&self) -> Option<(Point, Point, Vec<[Point; 4]>)> {
         let e = self.table_edit.as_ref()?;
-        let transform =
-            self.doc().parent_transform(e.shape)? * self.doc().find_shape(e.shape)?.transform;
+        let transform = self.doc().parent_transform(e.shape)? * self.doc().find_shape(e.shape)?.transform;
         let tx = self.cell_text_shape()?;
         let (layout, to_page) = crate::text_editing::layout_of_text_shape(&tx, transform)?;
         crate::text_editing::caret_geometry(&layout, &to_page, e.caret, e.selection())
