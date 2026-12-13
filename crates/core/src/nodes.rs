@@ -2049,21 +2049,24 @@ fn reduce_where(path: &BezPath, tolerance: f64, removable: impl Fn(usize) -> boo
 /// Align the given nodes on a common x and/or y (their average).
 pub fn align_nodes(path: &BezPath, indices: &[usize], horizontal: bool, vertical: bool) -> BezPath {
     let ns = nodes(path);
-    let sel: Vec<&Node> = ns.iter().filter(|n| indices.contains(&n.index)).collect();
+    let chosen = crate::index_mask::IndexMask::lookup(path.elements().len(), indices);
+    let sel: Vec<&Node> = ns.iter().filter(|n| chosen(n.index)).collect();
     if sel.len() < 2 {
         return path.clone();
     }
     let cx = sel.iter().map(|n| n.pos.x).sum::<f64>() / sel.len() as f64;
     let cy = sel.iter().map(|n| n.pos.y).sum::<f64>() / sel.len() as f64;
-    let mut out = path.clone();
-    for n in sel {
-        let target = Point::new(
-            if vertical { cx } else { n.pos.x },
-            if horizontal { cy } else { n.pos.y },
-        );
-        out = move_node(&out, n.index, target - n.pos);
-    }
-    out
+    let deltas: Vec<_> = sel
+        .into_iter()
+        .map(|n| {
+            let target = Point::new(
+                if vertical { cx } else { n.pos.x },
+                if horizontal { cy } else { n.pos.y },
+            );
+            (n.index, target - n.pos)
+        })
+        .collect();
+    move_nodes(path, &deltas)
 }
 
 pub fn reverse(path: &BezPath) -> BezPath {
@@ -2260,7 +2263,8 @@ pub fn line_segments_where(
 /// The segments whose two end nodes are both among `indices`, as open
 /// subpaths: what the Shape tool copies.
 pub fn selected_segments(path: &BezPath, indices: &[usize]) -> BezPath {
-    segments_where(path, |i| indices.contains(&i))
+    let chosen = crate::index_mask::IndexMask::lookup(path.elements().len(), indices);
+    segments_where(path, chosen)
 }
 
 /// The segments whose two end nodes `keep` takes, as open subpaths (see
@@ -2292,9 +2296,8 @@ pub fn segments_where(path: &BezPath, keep: impl Fn(usize) -> bool) -> BezPath {
 /// The path without the segments `selected_segments` picks (the Shape
 /// tool's Cut): what is left becomes open subpaths.
 pub fn without_segments(path: &BezPath, indices: &[usize]) -> BezPath {
-    cut_segments(path, &|&(_, from, to, _)| {
-        indices.contains(&from) && indices.contains(&to)
-    })
+    let chosen = crate::index_mask::IndexMask::lookup(path.elements().len(), indices);
+    cut_segments(path, &|&(_, from, to, _)| chosen(from) && chosen(to))
 }
 
 /// The path without the one segment drawn by element `index` (a line, a
@@ -2704,6 +2707,30 @@ mod tests {
         }
         assert_eq!(segment_ending_at(&path, elements.len()), None);
         assert_eq!(segment_ending_at(&BezPath::new(), 1), None);
+    }
+
+    #[test]
+    fn large_node_selection_matches_direct_segment_and_alignment_rules() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        for i in 1..100 {
+            path.line_to((i as f64, i as f64));
+        }
+        let mut keys: Vec<usize> = (0..80).collect();
+        keys.extend([0, usize::MAX]);
+        assert_eq!(
+            selected_segments(&path, &keys),
+            segments_where(&path, |i| i < 80)
+        );
+        assert_eq!(
+            without_segments(&path, &keys),
+            cut_segments(&path, &|&(_, a, b, _)| a < 80 && b < 80)
+        );
+        let mut expected = path.clone();
+        for i in 0..80 {
+            expected = move_node(&expected, i, Vec2::new(0., 39.5 - i as f64));
+        }
+        assert_eq!(align_nodes(&path, &keys, true, false), expected);
     }
 
     /// #4929: moving many nodes at once gives what moving them one after

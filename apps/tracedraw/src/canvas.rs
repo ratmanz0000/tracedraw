@@ -6933,11 +6933,7 @@ pub fn draw_effect_nodes(app: &App, painter: &Painter) {
             }
         }
         // Every chosen mesh node shows filled (discussion #2387).
-        let chosen: Vec<usize> = app
-            .selected_mesh_nodes()
-            .filter(|(id, _)| *id == s.id)
-            .map(|(_, v)| v)
-            .unwrap_or_default();
+        let chosen = app.mesh_selection_mask(s.id);
         // Blur pins: a round handle each, with a thin ring as wide as
         // its blur radius.
         let pin_radii: Vec<f64> = s
@@ -6977,7 +6973,8 @@ pub fn draw_effect_nodes(app: &App, painter: &Painter) {
                 .map(|(id, k)| id == s.id && k == i)
                 .unwrap_or(false)
                 || app.selected_effect_node == Some((s.id, i))
-                || crate::mesh_tool::mesh_node_of(i).is_some_and(|k| chosen.contains(&k));
+                || crate::mesh_tool::mesh_node_of(i)
+                    .is_some_and(|k| chosen.is_some_and(|mask| mask.contains(k)));
             painter.rect_filled(r, 0.0, if selected { blue } else { egui::Color32::WHITE });
             painter.rect_stroke(
                 r,

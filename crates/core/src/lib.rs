@@ -36,6 +36,7 @@ pub mod join;
 pub mod linked_text;
 pub mod live;
 pub mod live_paint;
+pub mod index_mask;
 pub mod nodes;
 pub mod outline_fx;
 pub mod page_range;

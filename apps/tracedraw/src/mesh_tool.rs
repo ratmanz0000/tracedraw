@@ -57,6 +57,13 @@ pub fn mesh_node_of(index: usize) -> Option<usize> {
     index.checked_sub(MESH_NODE_BASE)
 }
 
+/// Preserve click order for editing and reuse membership while painting.
+#[derive(Clone, Debug)]
+pub struct MeshSelection {
+    ordered: Vec<usize>,
+    mask: tracedraw_core::index_mask::IndexMask,
+}
+
 impl App {
     /// The selected mesh node of a selected object: (object, node).
     pub fn selected_mesh_node(&self) -> Option<(ShapeId, usize)> {
@@ -81,29 +88,52 @@ impl App {
             _ => 0,
         };
         let mut out = vec![i];
-        if let Some((key, more)) = &self.mesh_more_nodes {
-            if *key == (id, MESH_NODE_BASE + i) {
-                for &k in more {
-                    if k < count && !out.contains(&k) {
-                        out.push(k);
-                    }
-                }
-            }
+        if let Some(selection) = self.mesh_selection(id) {
+            out.extend(
+                selection
+                    .ordered
+                    .iter()
+                    .copied()
+                    .filter(|&k| k != i && k < count),
+            );
         }
         Some((id, out))
+    }
+
+    fn mesh_selection(&self, id: ShapeId) -> Option<&MeshSelection> {
+        let (key, selection) = self.mesh_more_nodes.as_ref()?;
+        (key.0 == id && Some(*key) == self.selected_effect_node).then_some(selection)
+    }
+
+    pub(crate) fn mesh_selection_mask(
+        &self,
+        id: ShapeId,
+    ) -> Option<&tracedraw_core::index_mask::IndexMask> {
+        let selection = self.mesh_selection(id)?;
+        let (active, _) = self.selected_mesh_node()?;
+        (active == id).then_some(&selection.mask)
     }
 
     /// Choose the mesh nodes `nodes` of object `id`, the first the one
     /// the handles show on; none chooses no node.
     pub fn choose_mesh_nodes(&mut self, id: ShapeId, nodes: &[usize]) {
-        let Some((&first, more)) = nodes.split_first() else {
+        let Some(&first) = nodes.first() else {
             self.selected_effect_node = None;
             self.mesh_more_nodes = None;
             return;
         };
-        let key = (id, MESH_NODE_BASE + first);
+        let Some(index) = MESH_NODE_BASE.checked_add(first) else {
+            return;
+        };
+        let key = (id, index);
         self.selected_effect_node = Some(key);
-        self.mesh_more_nodes = Some((key, more.to_vec()));
+        let count = match self.doc().find_shape(id).map(|s| &s.fill) {
+            Some(Fill::Mesh(m)) => m.nodes.len(),
+            _ => 0,
+        };
+        let mut ordered = Vec::new();
+        let mask = tracedraw_core::index_mask::IndexMask::build(count, nodes, |i| ordered.push(i));
+        self.mesh_more_nodes = Some((key, MeshSelection { ordered, mask }));
     }
 
     /// Shift+click on mesh node `i` of object `id`: it joins the chosen
@@ -157,11 +187,8 @@ impl App {
             Some((sid, nodes)) if add && sid == id => nodes,
             _ => Vec::new(),
         };
-        for k in inside {
-            if !nodes.contains(&k) {
-                nodes.push(k);
-            }
-        }
+        // choose_mesh_nodes removes duplicates while preserving the active node.
+        nodes.extend(inside);
         self.choose_mesh_nodes(id, &nodes);
     }
 
@@ -696,6 +723,28 @@ mod tests {
         assert_eq!((mesh(&app, id).rows, mesh(&app, id).cols), (5, 3));
         app.clear_mesh();
         assert_eq!(app.doc().find_shape(id).expect("shape").fill, Fill::None);
+    }
+
+    #[test]
+    fn mesh_mask_keeps_the_active_node_and_tracks_changes() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        app.tool = crate::tools::Tool::MeshFill;
+        app.mesh_rows = 8;
+        app.mesh_cols = 8;
+        app.apply_mesh_fill(id);
+        let mut keys: Vec<_> = (0..40).rev().collect();
+        keys.extend([1, 39, usize::MAX]);
+        app.choose_mesh_nodes(id, &keys);
+        assert_eq!(
+            app.selected_mesh_nodes().unwrap().1,
+            (0..40).rev().collect::<Vec<_>>()
+        );
+        assert!(app.mesh_selection_mask(id).unwrap().contains(12));
+        app.toggle_mesh_node(id, 12);
+        assert!(!app.mesh_selection_mask(id).unwrap().contains(12));
+        app.choose_mesh_nodes(id, &[]);
+        assert!(app.mesh_selection_mask(id).is_none());
     }
 
     /// Ctrl+click on a palette colour with mesh nodes chosen mixes a

@@ -945,10 +945,22 @@ impl Table {
     }
 
     /// The cells across side `s` of a cell (anchors, without repeats).
-    fn neighbours(&self, cell: &TableCell, s: CellSide) -> Vec<(u32, u32)> {
+    fn neighbours(
+        &self,
+        cell: &TableCell,
+        s: CellSide,
+        grid: Option<&TablePaintGrid>,
+    ) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         let mut push = |r: u32, c: u32| {
-            if let Some(a) = self.anchor_of(r, c) {
+            let anchor = match grid {
+                Some(g) => g
+                    .owner(r, c)
+                    .and_then(|i| self.cells.get(i))
+                    .map(|a| (a.row, a.col)),
+                None => self.anchor_of(r, c),
+            };
+            if let Some(a) = anchor {
                 if !out.contains(&a) {
                     out.push(a);
                 }
@@ -977,33 +989,59 @@ impl Table {
     /// across it when that one had a setting of its own, so the shared
     /// line shows the new border.
     pub fn apply_borders(&mut self, selected: &[(u32, u32)], set: BorderSet, border: EdgeBorder) {
-        let mut changes: Vec<((u32, u32), CellSide)> = Vec::new();
-        for &(r, c) in selected {
-            let Some(cell) = self.cell_index(r, c).and_then(|i| self.cells.get(i)) else {
+        // Avoid a full owner grid for tiny or widely scattered selections.
+        let grid = (selected.len() > SMALL_SELECTION
+            && self.row_heights.len().saturating_mul(self.col_widths.len())
+                <= selected.len().saturating_mul(64))
+        .then(|| TablePaintGrid::new(self, &|| false))
+        .flatten();
+        self.apply_borders_with_grid(selected, set, border, grid.as_ref());
+    }
+
+    fn apply_borders_with_grid(
+        &mut self,
+        selected: &[(u32, u32)],
+        set: BorderSet,
+        border: EdgeBorder,
+        grid: Option<&TablePaintGrid>,
+    ) {
+        let index = |r, c| match grid {
+            Some(g) => g.owner(r, c).filter(|&i| {
+                self.cells
+                    .get(i)
+                    .is_some_and(|cell| (cell.row, cell.col) == (r, c))
+            }),
+            None => self.cell_index(r, c),
+        };
+        let indices: Vec<_> = selected.iter().filter_map(|&(r, c)| index(r, c)).collect();
+        let chosen = crate::index_mask::IndexMask::lookup(self.cells.len(), &indices);
+        let mut changes = Vec::new();
+        for &i in &indices {
+            let Some(cell) = self.cells.get(i) else {
                 continue;
             };
             for s in CellSide::ALL {
-                let across = self.neighbours(cell, s);
-                let outer = across.is_empty() || across.iter().any(|a| !selected.contains(a));
+                let across = self.neighbours(cell, s, grid);
+                let outer = across.is_empty()
+                    || across
+                        .iter()
+                        .any(|&(r, c)| !index(r, c).is_some_and(&chosen));
                 if !set.takes(s, outer) {
                     continue;
                 }
-                changes.push(((r, c), s));
-                for a in across {
-                    if !selected.contains(&a) {
-                        changes.push((a, s.opposite()));
+                changes.push((i, s));
+                for (r, c) in across {
+                    if let Some(j) = index(r, c).filter(|&j| !chosen(j)) {
+                        changes.push((j, s.opposite()));
                     }
                 }
             }
         }
-        for ((r, c), s) in changes {
-            let Some(i) = self.cell_index(r, c) else {
-                continue;
-            };
+        for (i, s) in changes {
             let Some(cell) = self.cells.get_mut(i) else {
                 continue;
             };
-            let own = selected.contains(&(r, c));
+            let own = chosen(i);
             let side = cell.borders.side_mut(s);
             if own || !side.is_table() {
                 *side = border.clone();
@@ -1768,6 +1806,24 @@ mod tests {
     }
 
     #[test]
+    fn indexed_border_edits_match_direct_neighbour_search() {
+        let mut t = grid(10, 10);
+        t.cells.retain(|c| !(c.row == 2 && c.col == 9));
+        let anchor = t.cell_index(2, 8).unwrap();
+        t.cells[anchor].col_span = 2;
+        t.cells.reverse();
+        let mut selected: Vec<_> = t.all_cells().into_iter().filter(|&(_, c)| c >= 4).collect();
+        selected.extend([(2, 9), (2, 8), (0, 10), (u32::MAX, 0)]);
+        for set in BorderSet::ALL {
+            let mut expected = t.clone();
+            expected.apply_borders_with_grid(&selected, set, EdgeBorder::None, None);
+            let mut actual = t.clone();
+            actual.apply_borders(&selected, set, EdgeBorder::None);
+            assert_eq!(actual, expected, "{set:?}");
+        }
+    }
+
+    #[test]
     fn each_border_choice_picks_its_sides() {
         let lens = |set: BorderSet| {
             let mut t = grid(3, 3);
@@ -2046,7 +2102,14 @@ impl TablePaintGrid {
     }
 
     fn owner(&self, row: u32, col: u32) -> Option<usize> {
-        let i = *self.owners.get(row as usize * self.cols + col as usize)?;
+        // A right-edge neighbour must not wrap into the following row.
+        if col as usize >= self.cols {
+            return None;
+        }
+        let offset = (row as usize)
+            .checked_mul(self.cols)?
+            .checked_add(col as usize)?;
+        let i = *self.owners.get(offset)?;
         (i != usize::MAX).then_some(i)
     }
 

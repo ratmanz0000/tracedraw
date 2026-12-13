@@ -2956,7 +2956,7 @@ pub struct App {
     /// (Shift+click, a marquee; discussion #2387): the node they go with
     /// and their numbers in its mesh. They count only while that node is
     /// still the one chosen.
-    pub mesh_more_nodes: Option<((ShapeId, usize), Vec<usize>)>,
+    pub mesh_more_nodes: Option<((ShapeId, usize), crate::mesh_tool::MeshSelection)>,
     /// More envelope nodes chosen with the one in `selected_effect_node`
     /// (Shift+click, a marquee; #3001): they move with it. They count
     /// only while that node is still the one chosen.
