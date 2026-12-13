@@ -192,10 +192,19 @@ fn prepare_paste_content(
     };
     if let (Some(rows), Some(html)) = (&html_rows, html) {
         if let Some(styled) = crate::html_table::parse(html).filter(|table| table.rows.len() == rows.len()) {
-            return Ok(PreparedPaste::StyledTable(Box::new(styled.to_table())));
+            let formatted = styled.rows.iter().flatten().any(|cell| {
+                cell.row_span > 1 || cell.col_span > 1 || cell.background.is_some()
+                    || cell.color.is_some() || cell.bold.is_some() || cell.italic.is_some()
+                    || cell.underline || cell.font.is_some() || cell.size_pt.is_some()
+                    || cell.align.is_some() || cell.valign.is_some() || cell.width_pt.is_some()
+            }) || styled.col_widths_pt.iter().any(Option::is_some)
+                || styled.row_heights_pt.iter().any(Option::is_some);
+            if formatted {
+                return Ok(PreparedPaste::StyledTable(Box::new(styled.to_table())));
+            }
         }
     }
-    if let Some(rows) = html_rows.or_else(|| content.cell_rows(spreadsheet)) {
+    if let Some(rows) = html_rows.or_else(|| (spreadsheet || html.is_some()).then(|| content.cell_rows(spreadsheet)).flatten()) {
         return Ok(PreparedPaste::Table(rows));
     }
     if content.files.is_empty() && content.vector.is_none() {
@@ -2121,7 +2130,13 @@ impl App {
             }
         }
         if let Some(rows) = content.cell_rows(false) {
-            self.paste_rows_as_table(&rows);
+            if let Some(table) = content.html.as_deref().and_then(crate::html_table::parse)
+                .filter(|table| table.rows.len() == rows.len())
+            {
+                self.paste_table(table.to_table());
+            } else {
+                self.paste_rows_as_table(&rows);
+            }
             return;
         }
         // Vector data a drawing program copied with a picture of it:
@@ -2196,6 +2211,11 @@ impl App {
             return;
         }
         if !content.files.is_empty() {
+            if let [path] = content.files.as_slice() {
+                if self.paste_workbook_file(path) {
+                    return;
+                }
+            }
             for path in &content.files {
                 self.import_path(path);
             }

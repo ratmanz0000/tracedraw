@@ -1058,6 +1058,14 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
         return;
     }
 
+    // Apply pending pen changes before the canvas reads the document.
+    if matches!(app.dialog, dialogs::Dialog::OutlinePen(_)) {
+        let mut dialog = std::mem::replace(&mut app.dialog, dialogs::Dialog::None);
+        if let dialogs::Dialog::OutlinePen(st) = &mut dialog {
+            app.preview_outline_pen(st);
+        }
+        app.dialog = dialog;
+    }
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ui, |ui| {

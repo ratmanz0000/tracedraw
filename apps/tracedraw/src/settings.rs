@@ -338,6 +338,10 @@ pub struct Settings {
     /// The Palette Generator's gallery of saved palettes (#4564).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub saved_palettes: Vec<crate::palette_gen::SavedPalette>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workbook_links: Vec<(String, PathBuf)>,
+    #[serde(default)]
+    pub paste_cells_as_workbook: bool,
     pub recent_files: Vec<PathBuf>,
     /// Options > General: how many documents the recent list keeps, 1 to
     /// `RECENT_DOCUMENTS_MAX` (#4608); the Welcome Screen shows them all,
@@ -3590,6 +3594,8 @@ impl Default for Settings {
             language: String::new(),
             interface_terms: Vec::new(),
             saved_palettes: Vec::new(),
+            workbook_links: Vec::new(),
+            paste_cells_as_workbook: false,
             recent_files: Vec::new(),
             recent_documents: default_recent_documents(),
             workspace: "default".into(),
@@ -4043,6 +4049,7 @@ impl Settings {
     pub fn reset_keeping_history(&self) -> Settings {
         Settings {
             saved_palettes: self.saved_palettes.clone(),
+            workbook_links: self.workbook_links.clone(),
             recent_files: self.recent_files.clone(),
             last_dir: self.last_dir.clone(),
             pattern_folder: self.pattern_folder.clone(),

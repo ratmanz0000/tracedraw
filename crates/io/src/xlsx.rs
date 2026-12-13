@@ -96,28 +96,63 @@ pub fn worksheet_names(bytes: &[u8]) -> Result<Vec<String>, String> {
 }
 
 /// Read a named worksheet's explicit, inclusive A1 range, with all blanks
-/// in place. General numbers and integer zero-padding are supported.
+/// in place. Common date, percentage and currency codes are supported.
 /// Return an error when a selected number has another display format,
 /// rather than silently returning its unformatted stored value.
 pub fn read_range(bytes: &[u8], sheet: &str, range: &str) -> Result<Vec<Vec<String>>, String> {
-    read_window(bytes, Some(sheet), CellRange::parse(range)?)
+    read_window(bytes, Some(sheet), Some(CellRange::parse(range)?), None)
 }
 
-/// Bounded first-sheet preview. Use cached numbers for display formats
-/// that explicit range recovery cannot reproduce.
-pub fn preview_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
-    let mut rows = read_window(bytes, None, CellRange::parse("A1:AF128")?)?;
-    let used = |row: &Vec<String>| row.iter().any(|s| !s.is_empty());
-    let end = rows.iter().rposition(used).ok_or("empty preview")?;
-    rows.truncate(end + 1);
-    let width = rows.iter().filter_map(|r| r.iter().rposition(|s| !s.is_empty())).max().unwrap_or(0) + 1;
-    for row in &mut rows {
-        row.truncate(width);
+mod display;
+/// Local capability for a workbook link. Documents never supply filesystem paths.
+pub fn link_key() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+
+mod chart;
+mod drawing;
+pub use drawing::Drawing;
+mod preview;
+pub use preview::{Preview, PreviewFont, PreviewStyle};
+
+/// Bounded first-sheet preview with the original grid and cell appearance.
+pub fn preview(bytes: &[u8]) -> Result<Preview, String> {
+    preview_selection(bytes, None, "")
+}
+
+/// A blank address follows the used area. An explicit range keeps blank edges.
+pub fn preview_selection(
+    bytes: &[u8],
+    sheet: Option<&str>,
+    address: &str,
+) -> Result<Preview, String> {
+    let mut layout = Preview::default();
+    let range = if address.trim().is_empty() {
+        None
+    } else {
+        Some(CellRange::parse(address)?)
+    };
+    let rows = read_window(bytes, sheet, range, Some(&mut layout))?;
+    if range.is_none() {
+        layout.finish(rows)?;
+    } else {
+        layout.rows = rows;
     }
-    Ok(rows)
+    Ok(layout)
 }
 
-fn read_window(bytes: &[u8], sheet: Option<&str>, range: CellRange) -> Result<Vec<Vec<String>>, String> {
+pub fn preview_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
+    Ok(preview(bytes)?.rows)
+}
+
+fn read_window(
+    bytes: &[u8],
+    sheet: Option<&str>,
+    range: Option<CellRange>,
+    mut layout: Option<&mut Preview>,
+) -> Result<Vec<Vec<String>>, String> {
     let mut zip = open_archive(bytes)?;
     let parts = workbook_parts(&mut zip)?;
     let path = parts
@@ -138,19 +173,46 @@ fn read_window(bytes: &[u8], sheet: Option<&str>, range: CellRange) -> Result<Ve
         Some(name) => Some(part(&mut zip, &name)?),
         None => optional_part(&mut zip, "xl/styles.xml")?,
     };
-    let styles = styles
-        .as_deref()
-        .map(NumberFormats::parse)
-        .transpose()?
+    let theme = if layout.is_some() {
+        let path = parts.theme.as_deref().unwrap_or("xl/theme/theme1.xml");
+        optional_part(&mut zip, path)?
+    } else {
+        None
+    };
+    let mut styles = if let Some(xml) = styles.as_deref() {
+        let doc = parse_range_xml(xml, "styles.xml")?;
+        let root = doc.root_element();
+        let formats = NumberFormats::parse(root)?;
+        if let Some(view) = layout.as_deref_mut() {
+            view.read_styles(root, theme.as_deref());
+        }
+        formats
+    } else {
+        NumberFormats::default()
+    };
+    styles.display_codes.mac_epoch = parts.mac_epoch;
+    let xml = part(&mut zip, path)?;
+    if let Some(view) = layout.as_deref_mut() {
+        view.drawings = drawing::load(
+            &mut zip,
+            path,
+            &xml,
+            range,
+            theme.as_deref(),
+            parts.mac_epoch,
+        )
         .unwrap_or_default();
-    range_rows(&part(&mut zip, path)?, &shared, &styles, range, sheet.is_none())
+    }
+    range_rows(&xml, &shared, &styles, range, layout)
 }
 
 #[derive(Default)]
 struct WorkbookParts {
+    mac_epoch: bool,
     sheets: Vec<(String, String)>,
     shared: Option<String>,
     styles: Option<String>,
+    theme: Option<String>,
 }
 
 fn workbook_parts(zip: &mut Archive<'_>) -> Result<WorkbookParts, String> {
@@ -160,6 +222,12 @@ fn workbook_parts(zip: &mut Archive<'_>) -> Result<WorkbookParts, String> {
     let rels = parse_range_xml(&rels, "workbook relationships")?;
     let mut by_id = HashMap::new();
     let mut out = WorkbookParts::default();
+    out.mac_epoch = workbook
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("workbookPr"))
+        .and_then(|n| n.attribute("date1904"))
+        .is_some_and(|v| matches!(v, "1" | "true"));
     for rel in rels
         .root_element()
         .children()
@@ -175,6 +243,7 @@ fn workbook_parts(zip: &mut Archive<'_>) -> Result<WorkbookParts, String> {
         let slot = match kind {
             Some("sharedStrings") => &mut out.shared,
             Some("styles") => &mut out.styles,
+            Some("theme") => &mut out.theme,
             _ => continue,
         };
         if slot.replace(workbook_target(rel)?).is_some() {
@@ -641,14 +710,13 @@ enum NumberFormat {
 
 #[derive(Default)]
 struct NumberFormats {
+    display_codes: display::DisplayCodes,
     cells: Vec<u32>,
     custom: HashMap<u32, NumberFormat>,
 }
 
 impl NumberFormats {
-    fn parse(xml: &str) -> Result<Self, String> {
-        let doc = parse_range_xml(xml, "styles.xml")?;
-        let root = doc.root_element();
+    fn parse(root: roxmltree::Node) -> Result<Self, String> {
         if !root.has_tag_name("styleSheet") {
             return Err("invalid spreadsheet styles part".into());
         }
@@ -663,6 +731,9 @@ impl NumberFormats {
                 let code = fmt
                     .attribute("formatCode")
                     .ok_or("number format without code")?;
+                if code.len() <= 512 {
+                    out.display_codes.custom.insert(id, code.to_owned());
+                }
                 if code.eq_ignore_ascii_case("General") {
                     out.custom.insert(id, NumberFormat::General);
                 } else if (1..=32).contains(&code.len()) && code.bytes().all(|b| b == b'0') {
@@ -705,6 +776,14 @@ impl NumberFormats {
         } else {
             *self.cells.get(style).ok_or("cell style not found")?
         };
+        let number = value
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or("invalid cell number")?;
+        if let Some(text) = self.display_codes.render(id, number) {
+            return Ok(text);
+        }
         let format = match id {
             0 => NumberFormat::General,
             1 => NumberFormat::Integer(1),
@@ -713,11 +792,6 @@ impl NumberFormats {
                 .get(&id)
                 .ok_or_else(|| format!("unsupported number format {id}"))?,
         };
-        let number = value
-            .parse::<f64>()
-            .ok()
-            .filter(|x| x.is_finite())
-            .ok_or("invalid cell number")?;
         match format {
             NumberFormat::General => Ok(number_text(value)),
             NumberFormat::Integer(pad) if number.fract() == 0.0 && number.abs() < 1e15 => {
@@ -777,12 +851,29 @@ fn range_column_styles(
     Ok(styles)
 }
 
+fn sheet_row(row: roxmltree::Node, next_row: usize) -> Result<usize, String> {
+    let index = match row.attribute("r") {
+        Some(r) => row_index(r).ok_or("invalid worksheet row reference")?,
+        None => {
+            let first = row
+                .children()
+                .filter(|n| n.has_tag_name("c"))
+                .find_map(|n| n.attribute("r"));
+            match first {
+                Some(r) => cell_address(r).ok_or("invalid worksheet cell reference")?.0,
+                None => next_row,
+            }
+        }
+    };
+    Ok(index)
+}
+
 fn range_rows(
     xml: &str,
     shared: &[String],
     formats: &NumberFormats,
-    range: CellRange,
-    preview: bool,
+    range: Option<CellRange>,
+    mut layout: Option<&mut Preview>,
 ) -> Result<Vec<Vec<String>>, String> {
     let doc = parse_range_xml(xml, "worksheet")?;
     let root = doc.root_element();
@@ -793,24 +884,21 @@ fn range_rows(
         .children()
         .find(|n| n.has_tag_name("sheetData"))
         .ok_or("worksheet has no cell data")?;
+    let range = match range {
+        Some(range) => range,
+        None => preview::used(data, layout.as_deref_mut().ok_or("missing preview")?)?,
+    };
     let mut rows = vec![vec![String::new(); range.width()]; range.height()];
     let columns = range_column_styles(root, range)?;
+    let preview = layout.is_some();
+    if let Some(view) = layout.as_deref_mut() {
+        view.drawings.retain_mut(|d| d.relative_to(range));
+        view.grid(root, range, &columns);
+    }
     let mut next_row = 0;
     let mut text_bytes = 0usize;
     for row in data.children().filter(|n| n.has_tag_name("row")) {
-        let index = match row.attribute("r") {
-            Some(r) => row_index(r).ok_or("invalid worksheet row reference")?,
-            None => {
-                let first = row
-                    .children()
-                    .filter(|n| n.has_tag_name("c"))
-                    .find_map(|n| n.attribute("r"));
-                match first {
-                    Some(r) => cell_address(r).ok_or("invalid worksheet cell reference")?.0,
-                    None => next_row,
-                }
-            }
-        };
+        let index = sheet_row(row, next_row)?;
         if index < next_row || index >= LAST_ROW {
             return Err("worksheet rows repeat or run backwards".into());
         }
@@ -823,6 +911,9 @@ fn range_rows(
             None | Some("0" | "false") => None,
             Some(_) => return Err("invalid worksheet row customFormat value".into()),
         };
+        if let Some(view) = layout.as_deref_mut() {
+            view.row(index - range.top, row, row_style);
+        }
         let mut next_col = 0;
         for cell in row.children().filter(|n| n.has_tag_name("c")) {
             let col = if let Some(r) = cell.attribute("r") {
@@ -842,6 +933,14 @@ fn range_rows(
                 continue;
             }
             let offset = col - range.left;
+            if let Some(view) = layout.as_deref_mut() {
+                if matches!(cell.attribute("t"), None | Some("n") | Some("d")) {
+                    view.numeric.insert((index - range.top, offset));
+                }
+                if let Some(style) = style_index(cell, "s")? {
+                    view.cell(index - range.top, offset, style);
+                }
+            }
             let decode = || {
                 let displayed = range_cell_text(cell, shared)?;
                 match displayed {
@@ -1040,23 +1139,91 @@ mod tests {
     }
 
     #[test]
-    fn workbook_preview_preserves_internal_gaps_and_bounds_sparse_sheets() {
-        let bytes = write_rows(&[
-            vec!["Title".into()],
-            vec!["".into(), "".into()],
-            vec!["".into(), "42".into()],
-        ], &[]).unwrap();
-        assert_eq!(preview_rows(&bytes).unwrap(), vec![
-            vec!["Title", ""], vec!["", ""], vec!["", "42"],
+    fn preview_keeps_styled_blanks_merges_and_sheet_dimensions() {
+        let bytes = package(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Prices" r:id="x"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="x" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/theme/theme1.xml",
+                r#"<theme><clrScheme><accent1><srgbClr val="336699"/></accent1></clrScheme></theme>"#,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<styleSheet><fonts><font/><font><name val="Arial"/><sz val="14"/><b/><i/><u val="double"/><strike/><color rgb="FF112233"/></font></fonts><fills><fill/><fill><patternFill patternType="solid"><fgColor theme="4"/></patternFill></fill></fills><cellXfs><xf/><xf fontId="1" fillId="1"/></cellXfs></styleSheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetFormatPr defaultRowHeight="15" defaultColWidth="9"/><cols><col min="2" max="3" width="17"/></cols><sheetData><row r="1" ht="28"><c r="A1" s="1" t="inlineStr"><is><t>Title</t></is></c></row><row r="3"><c r="B3" s="1"/></row></sheetData><mergeCells><mergeCell ref="A1:C2"/><mergeCell ref="B2:D3"/><mergeCell ref="bad"/></mergeCells></worksheet>"#,
+            ),
         ]);
+        let p = preview(&bytes).unwrap();
+        assert_eq!(p.rows[0][0], "Title");
+        assert_eq!(p.widths, [Some(9.0), Some(17.0), Some(17.0)]);
+        assert_eq!(p.heights_pt, [Some(28.0), Some(15.0), Some(15.0)]);
+        assert_eq!(p.merges, vec![[0, 0, 1, 2]]);
+        assert_eq!(p.indices[2][1], 1);
+        assert_eq!(p.styles[1].fill, Some([51, 102, 153]));
+        let font = &p.fonts[p.styles[1].font];
+        assert_eq!(font.color, Some([17, 34, 51]));
+        assert_eq!(font.size_pt, Some(14.0));
+        assert!(font.bold && font.italic && font.strike);
+        assert_eq!(font.underline, tracedraw_core::LineStyle::DoubleThin);
+    }
+
+    #[test]
+    fn workbook_preview_preserves_internal_gaps_and_bounds_sparse_sheets() {
+        let bytes = write_rows(
+            &[
+                vec!["Title".into()],
+                vec!["".into(), "".into()],
+                vec!["".into(), "42".into()],
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            preview_rows(&bytes).unwrap(),
+            vec![vec!["Title", ""], vec!["", ""], vec!["", "42"],]
+        );
         assert!(preview_rows(b"invalid").is_err());
         let mut wide = vec!["a".to_string(); 33];
         wide[31] = "last".into();
         let bytes = write_rows(&vec![wide; 129], &[]).unwrap();
         let preview = preview_rows(&bytes).unwrap();
-        assert_eq!(preview.len(), 128);
-        assert_eq!(preview[127].len(), 32);
+        assert_eq!(preview.len(), 129);
+        assert_eq!(preview[127].len(), 33);
         assert_eq!(preview[127][31], "last");
+        let bytes = write_rows(&vec![vec!["x".to_owned(); 40]; 513], &[]).unwrap();
+        let bounded = super::preview(&bytes).unwrap();
+        assert!(bounded.clipped);
+        assert!(bounded.rows.len() * bounded.widths.len() <= MAX_RANGE_CELLS);
+    }
+
+    #[test]
+    fn auto_range_finds_distant_cells_and_preserves_manual_edges() {
+        let book = two_sheets(
+            r#"<worksheet><cols><col min="35" max="35" width="19"/></cols><sheetData>
+            <row r="259" ht="25"><c r="AI259"><v>42</v></c></row>
+            <row r="261"><c r="AJ261"><v>7</v></c></row></sheetData>
+            <mergeCells><mergeCell ref="AI259:AJ259"/></mergeCells></worksheet>"#,
+        );
+        let auto = preview_selection(&book, Some("Данные"), "").unwrap();
+        assert_eq!(auto.rows.len(), 3);
+        assert_eq!(auto.rows[0][0], "42");
+        assert_eq!(auto.merges, [[0, 0, 0, 1]]);
+        assert_eq!(auto.widths[0], Some(19.0));
+        assert_eq!(auto.heights_pt[0], Some(25.0));
+        let manual = preview_selection(&book, Some("Данные"), "AH258:AK262").unwrap();
+        assert_eq!(manual.rows.len(), 5);
+        assert_eq!(manual.rows[1][1], "42");
+        assert_eq!(manual.rows[4].len(), 4);
+        assert!(preview_selection(&book, Some("Данные"), "A1:XFD1000").is_err());
     }
 
     fn two_sheets(second: &str) -> Vec<u8> {

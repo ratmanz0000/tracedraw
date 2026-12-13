@@ -774,7 +774,7 @@ fn page_file(
                 // The inks of the page, as its separations print them
                 // (#1763).
                 ExportColorMode::Cmyk => {
-                    if ext == "tif" {
+                    if ext == "tif" && !st.transparent {
                         let mut file = std::io::Cursor::new(Vec::new());
                         write_cmyk_tiff_rows(&mut file, doc, pid, st, icc)?;
                         return Ok(file.into_inner());

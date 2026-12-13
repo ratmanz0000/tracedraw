@@ -3856,7 +3856,7 @@ fn symbols(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::vertical()
         .id_salt("symbols_list")
         .max_height(list_height)
-        .auto_shrink([false, false])
+        .auto_shrink([false, app.doc().symbols.len() == 1])
         .show(ui, |ui| {
             if syms.is_empty() {
                 dim(ui, tr(if app.doc().symbols.is_empty() {
@@ -3879,7 +3879,15 @@ fn symbols(app: &mut App, ui: &mut Ui) {
                             symbol_picture(app, ui, &mut thumbs, drawing, i);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let uses = counts.get(i).copied().unwrap_or_default();
+                                if app.settings.symbols_four_lines {
+                                    ui.add_space(48.0);
+                                }
                                 dim(ui, uses.to_string());
+                                if app.doc().symbols.len() == 1 && !app.settings.symbols_four_lines
+                                    && editing.is_none() && source.is_none()
+                                {
+                                    symbol_insert(app, ui, i, None);
+                                }
                                 symbol_name_row(app, ui, i, name);
                             });
                         });
@@ -3917,7 +3925,20 @@ fn symbols(app: &mut App, ui: &mut Ui) {
         app.doc().symbols.get(i).map(|symbol| (i, symbol.name.clone()))
     }) {
         ui.data_mut(|data| data.insert_temp(selection_id, (index, name)));
-        symbol_actions(app, ui, index, editing, source.map(|(i, _)| i));
+        if app.doc().symbols.len() == 1 && app.settings.symbols_four_lines
+            && editing.is_none() && source.is_none()
+        {
+            ui.horizontal(|ui| {
+                symbol_insert(app, ui, index, None);
+                symbol_edit(app, ui, index, None);
+            });
+            ui.horizontal(|ui| {
+                symbol_duplicate(app, ui, index, None);
+                symbol_replace(app, ui, index, 1, None);
+            });
+        } else {
+            symbol_actions(app, ui, index, editing, source.map(|(i, _)| i));
+        }
     } else if source.is_some()
         && (ui.button(tr("dialog.cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)))
     {
@@ -3966,7 +3987,7 @@ fn symbol_name_row(app: &mut App, ui: &mut Ui, index: usize, name: &str) {
 fn symbol_actions(app: &mut App, ui: &mut Ui, index: usize, editing: Option<usize>, source: Option<usize>) {
     ui.horizontal_wrapped(|ui| {
         if let Some(source) = source {
-            if ui.add_enabled(source != index, egui::Button::new(tr("docker.replace_target")))
+            if ui.add_enabled(source != index, crate::ui::btn_icons::Ib::new("docker.replace_target"))
                 .rich_tip(tr("docker.replace_symbol_tip")).clicked()
             {
                 app.merge_symbols(source, index);
@@ -3978,24 +3999,24 @@ fn symbol_actions(app: &mut App, ui: &mut Ui, index: usize, editing: Option<usiz
             return;
         }
         if editing == Some(index) {
-            if ui.button(tr("clip.finish")).rich_tip(tr("menu.object.symbol_finish")).clicked() {
+            if ui.ibutton("clip.finish").rich_tip(tr("menu.object.symbol_finish")).clicked() {
                 app.finish_clip_frame_edit();
             }
-            if ui.button(tr("docker.cancel_symbol_edit")).rich_tip(tr("docker.cancel_symbol_edit_tip")).clicked() {
+            if ui.ibutton("docker.cancel_symbol_edit").rich_tip(tr("docker.cancel_symbol_edit_tip")).clicked() {
                 app.cancel_symbol_edit();
             }
             return;
         }
         let ready = app.clip_frame_edit.is_none();
-        if ui.button(tr("docker.insert")).rich_tip(tr("docker.insert_symbol_desc")).clicked() {
+        if app.doc().symbols.len() > 1 && ui.ibutton("docker.insert").rich_tip(tr("docker.insert_symbol_desc")).clicked() {
             app.insert_symbol_instance(index);
         }
-        if ui.add_enabled(ready, egui::Button::new(tr("docker.edit_symbol")))
+        if ui.add_enabled(ready, crate::ui::btn_icons::Ib::new("docker.edit_symbol"))
             .rich_tip(tr("docker.edit_symbol_desc")).clicked()
         {
             app.edit_symbol(index);
         }
-        if ui.add_enabled(ready && app.doc().symbols.len() > 1, egui::Button::new(tr("docker.replace_symbol")))
+        if ui.add_enabled(ready && app.doc().symbols.len() > 1, crate::ui::btn_icons::Ib::new("docker.replace_symbol"))
             .rich_tip(tr("docker.replace_symbol_tip")).clicked()
         {
             app.symbol_replace_source = Some(index);
@@ -4003,22 +4024,22 @@ fn symbol_actions(app: &mut App, ui: &mut Ui, index: usize, editing: Option<usiz
         }
         ui.add_enabled_ui(ready, |ui| {
             ui.menu_button("...", |ui| {
-                if ui.button(tr("docker.duplicate_symbol")).rich_tip(tr("docker.duplicate_symbol_tip")).clicked() {
+                if ui.ibutton("docker.duplicate_symbol").rich_tip(tr("docker.duplicate_symbol_tip")).clicked() {
                     app.duplicate_symbol(index);
                     ui.close();
                 }
                 let any_selected = app.selected_rc().iter().any(|shape| matches!(shape.kind, ShapeKind::SymbolInstance { .. }));
-                if ui.add_enabled(any_selected, egui::Button::new(tr("docker.symbol_revert_selected")))
+                if ui.add_enabled(any_selected, crate::ui::btn_icons::Ib::new("docker.symbol_revert_selected"))
                     .rich_tip(crate::ui::tips::keyed("docker.revert_to_objects")).clicked()
                 {
                     app.revert_symbol_instances();
                     ui.close();
                 }
-                if ui.button(tr("docker.symbol_revert_all")).rich_tip(tr("docker.revert_symbol_tip")).clicked() {
+                if ui.ibutton("docker.symbol_revert_all").rich_tip(tr("docker.revert_symbol_tip")).clicked() {
                     app.revert_symbol_instances_of(Some(index));
                     ui.close();
                 }
-                if ui.button(tr("docker.symbol_delete")).rich_tip(tr("docker.delete_symbol_tip")).clicked() {
+                if ui.ibutton("docker.symbol_delete").rich_tip(tr("docker.delete_symbol_tip")).clicked() {
                     app.delete_symbol(index);
                     ui.close();
                 }

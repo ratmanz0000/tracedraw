@@ -490,7 +490,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut State, close: &mut bo
                 if ui
                     .add_enabled(
                         fresh && result.bytes.len() < st.source.len(),
-                        egui::Button::new(tr("docker.apply")),
+                        crate::ui::btn_icons::Ib::new("docker.apply"),
                     )
                     .clicked()
                 {

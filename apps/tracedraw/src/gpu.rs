@@ -72,11 +72,14 @@ impl Mode {
     /// option says: the page is CPU tiny-skia, the window is glow.
     pub fn first(s: &crate::settings::Settings) -> Mode {
         #[cfg(any(feature = "gpu", target_os = "android"))]
-        if s.hardware_acceleration {
-            return Mode::Hardware;
+        {
+            if s.hardware_acceleration { Mode::Hardware } else { Mode::Software }
         }
-        let _ = s;
-        Mode::Gl
+        #[cfg(not(any(feature = "gpu", target_os = "android")))]
+        {
+            let _ = s;
+            Mode::Gl
+        }
     }
 
     /// The renderers tried in turn when `first` is the choice: OpenGL

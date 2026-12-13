@@ -1436,6 +1436,13 @@ mod tests {
         app.open_outline_pen();
         frame(&ctx, &mut app);
         assert!(stroke(&app).is_none(), "nothing changed yet");
+        // Start counting only after the asynchronous background is ready.
+        let start = std::time::Instant::now();
+        while app.raster.borrow().drawing() {
+            assert!(start.elapsed().as_secs() < 30, "background did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            frame(&ctx, &mut app);
+        }
         let renders = app.raster.borrow().render_count();
         {
             let crate::ui::dialogs::Dialog::OutlinePen(st) = &mut app.dialog else {

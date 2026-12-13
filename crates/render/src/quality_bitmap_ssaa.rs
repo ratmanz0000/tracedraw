@@ -776,6 +776,7 @@ pub(super) fn resample_transformed_bicubic(
 /// a number. Past the edge the kernel's outside taps are dropped and
 /// the rest renormalised, so the edge is the picture's own last
 /// pixel, not a fade to nothing.
+#[allow(clippy::too_many_arguments)]
 fn sample_mitchell_pair(
     src: &[u8],
     iw: i64,
@@ -836,9 +837,7 @@ fn sample_mitchell_pair(
     };
     let fine = one(src, iw, ih, sx, sy);
     let mixed = if use_coarse {
-        let Some(c) = coarse else {
-            return None;
-        };
+        let c = coarse?;
         // Both levels span the same bounds, including when the finer
         // level has an odd number of pixels.
         let cx = sx * cw as f64 / iw as f64;

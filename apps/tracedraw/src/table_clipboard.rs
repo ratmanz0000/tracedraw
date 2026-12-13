@@ -380,6 +380,13 @@ impl App {
 
     /// `t` pasted as a table centred on the page, selected.
     pub fn paste_table(&mut self, mut t: tracedraw_core::document::Table) {
+        if self.settings.paste_cells_as_workbook {
+            match tracedraw_io::xlsx::write_xlsx(&t) {
+                Ok(bytes) => { self.embed_file_bytes("Clipboard.xlsx", bytes); }
+                Err(e) => self.status = crate::i18n::trf("status.xlsx_insert_error", &[("e", &e)]),
+            }
+            return;
+        }
         let Some(layer) = self.active_layer() else {
             return;
         };

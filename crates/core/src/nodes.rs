@@ -288,39 +288,6 @@ pub fn move_node(path: &BezPath, index: usize, d: Vec2) -> BezPath {
     move_nodes(path, &[(index, d)])
 }
 
-/// Move a batch against the original topology, including closed seams.
-fn shift_node(els: &mut [PathEl], index: usize, twin: Option<usize>, d: Vec2) {
-    if let Some(el) = els.get_mut(index) {
-        *el = match *el {
-            PathEl::MoveTo(p) => PathEl::MoveTo(p + d),
-            PathEl::LineTo(p) => PathEl::LineTo(p + d),
-            PathEl::CurveTo(c1, c2, p) => PathEl::CurveTo(c1, c2 + d, p + d),
-            other => other,
-        };
-    }
-    if let Some(PathEl::CurveTo(c1, _, _)) = els.get_mut(index + 1) {
-        *c1 += d;
-    }
-    // The start of a closed subpath and the end of its last segment are one
-    // node: the other half moves too, with its handle.
-    if let Some(t) = twin {
-        if let Some(el) = els.get_mut(t) {
-            *el = match *el {
-                PathEl::MoveTo(p) => PathEl::MoveTo(p + d),
-                PathEl::LineTo(p) => PathEl::LineTo(p + d),
-                PathEl::CurveTo(c1, c2, p) => PathEl::CurveTo(c1, c2 + d, p + d),
-                other => other,
-            };
-        }
-        if t < index {
-            // `t` is the start: its outgoing handle moves as well.
-            if let Some(PathEl::CurveTo(c1, _, _)) = els.get_mut(t + 1) {
-                *c1 += d;
-            }
-        }
-    }
-}
-
 /// Move several nodes at once: each `(index, d)` moves node `index` (and
 /// its two handles) by `d`, as [`move_node`] one after another would, but
 /// the path is normalized and copied once and the closing twins are

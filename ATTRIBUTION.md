@@ -65,3 +65,12 @@ other than the ones a user loads. Test files that belong to someone else
 are never committed.
 
 Vendored kurbo 0.13.1, by the Kurbo Authors, is licensed under MIT or Apache-2.0. See vendor/kurbo/LICENSE-MIT and vendor/kurbo/LICENSE-APACHE.
+
+## Natural Earth country outlines
+
+The offline worksheet map preview uses [Natural Earth 1:110m Admin 0
+Countries](https://www.naturalearthdata.com/downloads/110m-cultural-vectors/110m-admin-0-countries/)
+version 5.1.1, [public domain](https://www.naturalearthdata.com/about/terms-of-use/).
+The derived countries.tsv stores country names, label coordinates and
+polygon rings rounded to 0.001 degrees. These generalised de facto
+boundaries are for illustration only.

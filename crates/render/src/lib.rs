@@ -963,10 +963,6 @@ fn shape_fill_rule(shape: &Shape, text_outline: bool) -> FillRule {
     }
 }
 
-/// A text outline kept by [`text_stroke_outline`]: the page path it was
-/// made from and the merged outline.
-
-
 /// The merged text outlines kept, by the hash of their page paths.
 #[derive(Default)]
 struct Merged {
@@ -3768,6 +3764,7 @@ fn render_page_whole_in(
     render_page_whole_with_backdrop(doc, page, opts, cancel, bounds, candidates, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_page_whole_with_backdrop(
     doc: &Document,
     page: PageId,
@@ -8566,7 +8563,7 @@ impl Renderer<'_> {
             return;
         }
         let grid_limit = quality_fills::shaped_grid_limit(self.flags.draft);
-        let scale = (grid_limit as f32 / bw.max(bh)).min(1.0);
+        let scale = (grid_limit / bw.max(bh)).min(1.0);
         let gw = (bw * scale).ceil() as u32 + 2;
         let gh = (bh * scale).ceil() as u32 + 2;
         let fine = !self.flags.draft && self.flags.anti_alias;
@@ -8778,7 +8775,7 @@ impl Renderer<'_> {
             (ex.round() > f64::from(cap) || ey.round() > f64::from(cap));
         match p {
             tracedraw_core::Pattern::TwoColor { tile: kind, front, back, .. }
-                if past(quality_fills::TWO_COLOR_CELL_CAP) =>
+                if past(quality_fills::pattern_cell_cap(p)) =>
             {
                 if self.fill_two_color_direct(
                     *kind,
@@ -8794,7 +8791,7 @@ impl Renderer<'_> {
                 }
             }
             tracedraw_core::Pattern::Vector { shapes, tile: own, .. }
-                if past(quality_fills::VECTOR_CELL_CAP) =>
+                if past(quality_fills::pattern_cell_cap(p)) =>
             {
                 if self.fill_vector_direct(shapes, *own, &placement, tile, unit_to_screen, sk, rule)
                 {
@@ -9016,8 +9013,8 @@ impl Renderer<'_> {
                 }
                 let (cols, rows) = placement.cell_tiles();
                 // No sharper than the picture, no larger than the screen asks.
-                let tw = ((ex.round() as u32).min(iw.saturating_mul(cols))).clamp(1, 4096);
-                let th = ((ey.round() as u32).min(ih.saturating_mul(rows))).clamp(1, 4096);
+                let tw = ((ex.round() as u32).min(iw.saturating_mul(cols))).clamp(1, quality_fills::BITMAP_CELL_CAP);
+                let th = ((ey.round() as u32).min(ih.saturating_mul(rows))).clamp(1, quality_fills::BITMAP_CELL_CAP);
                 let key = ProceduralKey::Picture(format!(
                     "patb|{:x}|{placement:?}|{tile:?}|{level}|{tw}x{th}",
                     png.buffer_id()
@@ -9174,6 +9171,7 @@ impl Renderer<'_> {
 
     /// Blend `layer` onto the target through a mask of `sk` on the
     /// `(rx, ry, rw, rh)` box the layer was built for.
+    #[allow(clippy::too_many_arguments)]
     fn draw_masked_layer(
         &mut self,
         mut layer: Pixmap,
@@ -11168,7 +11166,7 @@ const MESH_TRIANGLE_BATCH: usize = 1 << 17;
 /// The most pieces a cell's side is cut into is now
 /// [`quality_blur_mesh::mesh_chord`] (4 px a piece in draft, 2 px
 /// otherwise), with an adaptive cut of the cell into patches.
-
+///
 /// The box round a mesh's nodes and handles.
 fn mesh_bounds(m: &tracedraw_core::Mesh) -> Option<Rect> {
     m.nodes
@@ -11191,7 +11189,7 @@ struct MeshVertex {
 /// How many pieces the sides of a cell are cut into is decided in
 /// [`quality_blur_mesh::coons_cell_grids`], from the cell's own control
 /// polygon, so a column strip samples the same grid as the whole picture.
-
+///
 /// The triangles of the mesh `m` (its nodes taken through `to_raster`,
 /// which maps them to the pixels of a picture `w` x `h`), handed to
 /// `paint` in batches of at most `MESH_TRIANGLE_BATCH`: every cell as a

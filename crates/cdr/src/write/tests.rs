@@ -6032,10 +6032,14 @@ fn object_text_outline_is_written_in_character_styles() {
         assert!(artistic[0].contains(&inherited), "{v}: {}", artistic[0]);
         assert!(inherited.contains(r#""justification":"2""#), "{v}");
         assert!(inherited.contains(r#""color":"RGB255,USER,235,120,28"#), "{v}");
-        assert!(inherited.contains(r#""type":"0","width":"12000""#), "{v}");
+        // Version 19 adds the variable attributes between type and width.
+        let attrs = if v >= 19 { r#""variableAttributes":"0|0","# } else { "" };
+        let expected = format!(r#""type":"0",{attrs}"width":"12000""#);
+        assert!(inherited.contains(&expected), "{v}");
         assert!(artistic[0].contains(r#""width":"7500""#), "{v}");
         assert!(artistic[0].contains(r#""width":"0","tracedrawOutline":"none""#), "{v}");
-        assert!(paragraphs[0].contains(r#""type":"0","width":"762","tracedrawOutline":"inherit""#), "{v}");
+        let expected = format!(r#""type":"0",{attrs}"width":"762","tracedrawOutline":"inherit""#);
+        assert!(paragraphs[0].contains(&expected), "{v}");
 
         let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
         let shapes = &back.pages[0].layers[0].shapes;

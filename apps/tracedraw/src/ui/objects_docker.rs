@@ -668,6 +668,20 @@ fn row_of(ui: &mut Ui, look: Look, height: f32) -> (Rect, egui::Response) {
     (rect, resp)
 }
 
+// A fallback drawing destination is not a second selected row.
+fn highlighted_layer(app: &App) -> Option<LayerId> {
+    if guides_highlighted(app) {
+        return None;
+    }
+    app.active_layer().filter(|id| {
+        app.selected_layers.is_empty() || app.selected_layers.contains(id)
+    })
+}
+
+fn guides_highlighted(app: &App) -> bool {
+    !app.selected_guides.is_empty() && app.selected_layers.is_empty() && app.selection.is_empty()
+}
+
 /// The background of a row: selected, active, hovered or plain.
 fn paint_row(ui: &Ui, look: Look, rect: Rect, resp: &egui::Response) {
     let p = ui.painter();
@@ -1068,7 +1082,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
             return;
         }
         let index = doc.pages.iter().position(|p| p.id == app.page).unwrap_or(0);
-        let active = app.active_layer();
+        let active = highlighted_layer(app);
         ui.spacing_mut().item_spacing.y = 0.0;
         let all = app.settings.objects_all_pages;
         let needle = layer_needle(ui);
@@ -2398,7 +2412,7 @@ fn guides_row(
     let (rect, resp) = row(
         ui,
         Look::Layer {
-            active: chosen,
+            active: chosen && guides_highlighted(app),
             selected: false,
         },
     );
@@ -4056,7 +4070,7 @@ pub fn set_edit_across_layers(app: &mut App, on: bool) {
     app.settings.edit_across_layers = on;
     app.settings.save();
     if !on {
-        let active = app.active_layer();
+        let active = highlighted_layer(app);
         let keep: Vec<ShapeId> = app
             .selection
             .iter()
@@ -5519,8 +5533,17 @@ fn visibility_batch(app: &mut App, mut commands: Vec<Command>, show: Vec<ShapeId
         [] => {}
         [command] => app.run(command.clone()),
         _ => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let before = app.engine.revision();
             if let Err(e) = app.engine.run_batch("Visibility", &commands) {
                 app.status = e.to_string();
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if before != app.engine.revision()
+                && commands.iter().any(|c| matches!(c, Command::SetLayerVisible { .. }))
+            {
+                app.raster.borrow_mut().retain_across_history(before, app.engine.revision());
             }
         }
     }
@@ -6116,7 +6139,7 @@ pub(crate) mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 300.0))),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut act = Actions { thumb_size: 24.0, collect_range, ..Default::default() };
                 let h = (act.thumb_size + 6.0).max(ROW_H);
@@ -6133,6 +6156,7 @@ pub(crate) mod tests {
                 let (next_id, next_rect) = ui.allocate_space(Vec2::splat(10.0));
                 outcome = Some((act.row_order, act.object_rows, next_id, next_rect));
             });
+            output.textures_delta.clear();
             outcome.expect("rows are laid out")
         };
         for scroll in [0, 1500, 3490, 3505] {
@@ -7435,7 +7459,7 @@ pub(crate) mod tests {
         let a = app.new_shape(rect_kind()).expect("first");
         let b = app.new_shape(rect_kind()).expect("second");
         let c = app.new_shape(rect_kind()).expect("third");
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.selection = vec![a, b];
             let (first, _) = remember_selection(&app, ui);
             let (again, changed) = remember_selection(&app, ui);
@@ -7451,6 +7475,7 @@ pub(crate) mod tests {
             let (_, changed) = remember_selection(&app, ui);
             assert_eq!(scroll_target(&app, ui, changed), Some(c));
         });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -8131,23 +8156,23 @@ pub(crate) mod tests {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
         let first = app.new_shape(rect_kind()).expect("anchor");
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             apply(&mut app, ui, Actions { select: Some(first), ..Default::default() });
-        });
+        }).textures_delta.clear();
         let mut other = App::headless();
         let a = other.new_shape(rect_kind()).expect("same id");
         assert_eq!(a, first);
         let b = other.new_shape(rect_kind()).expect("target");
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             apply(&mut other, ui, Actions {
                 select: Some(b),
                 row_order: vec![a, b],
                 ..Default::default()
             });
             assert_eq!(other.selection, vec![b]);
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -8365,6 +8390,25 @@ pub(crate) mod tests {
         app.switch_document(source_tab);
         assert_eq!(app.doc().layer(low).expect("source layer").shapes.len(), 2);
         assert!(app.doc().layer(high).expect("source layer").shapes.is_empty());
+    }
+
+    #[test]
+    fn plain_layer_pick_does_not_highlight_guides_or_the_top_drawing_layer() {
+        let mut app = without_desktop();
+        let lower = app.doc().pages[0].layers[0].id;
+        new_layer(&mut app);
+        let top = app.picked_layer.expect("top");
+        let order = [top, lower];
+        for (visible, locked) in [(true, false), (false, false), (true, true)] {
+            app.run(Command::SetLayerVisible { layer: lower, visible });
+            app.run(Command::SetLayerLocked { layer: lower, locked });
+            select_layer_row(&mut app, top, &order, None, false, false);
+            select_layer_row(&mut app, lower, &order, Some(top), false, false);
+            assert_eq!(app.selected_layers, vec![lower]);
+            assert!(!guides_highlighted(&app));
+            assert_eq!(highlighted_layer(&app), (visible && !locked).then_some(lower));
+            assert_eq!(app.active_layer(), Some(if visible && !locked { lower } else { top }));
+        }
     }
 
     /// #3966: in the Objects docker a layer row takes the same clicks as

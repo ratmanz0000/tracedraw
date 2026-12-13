@@ -660,10 +660,10 @@ mod tests {
                 ..Default::default()
             };
             tile.send(([0, 0], pixels(0, 8, 6).into(), false)).unwrap();
-            let first = ctx.run_ui(RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
+            let first = crate::raster::test_frame(&ctx, RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
             assert_eq!(upload_pixels(&first), 48);
             let ask = |r: &mut Raster, view: &View, rect: Rect| {
-                ctx.run_ui(RawInput::default(), |_| {
+                crate::raster::test_frame(&ctx, RawInput::default(), |_| {
                     r.texture(
                         &ctx, &doc, page, view, rect, None, 0, false, false, true, false, None,
                         None,
@@ -716,7 +716,7 @@ mod tests {
         };
         let base = key((8, 6));
         let old = PageRect::new(0.0, 0.0, 8.0, 6.0);
-        let _ = ctx.run_ui(RawInput::default(), |_| {
+        let _ = crate::raster::test_frame(&ctx, RawInput::default(), |_| {
             raster.accept_picture(
                 &ctx,
                 pixels(0, 8, 6),
@@ -769,7 +769,7 @@ mod tests {
             tile.try_send(([14, 6], pixels(10, 2, 6).into(), false)).is_err(),
             "simulate a dropped tile"
         );
-        let first = ctx.run_ui(RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
+        let first = crate::raster::test_frame(&ctx, RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
         assert_eq!(upload_pixels(&first), 12, "only the first half of the edge");
         let current_job = raster.job.as_ref().expect("painting");
         assert!(
@@ -795,7 +795,7 @@ mod tests {
             true,
         )))
         .unwrap();
-        let last = ctx.run_ui(RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
+        let last = crate::raster::test_frame(&ctx, RawInput::default(), |_| assert!(raster.poll_job(&ctx)));
         assert_eq!(upload_pixels(&last), 12, "only the dropped tile at commit");
         let frame = raster.composite_pan.as_ref().expect("resident mosaic");
         assert!(frame.pieces.iter().any(|p| p.texture.id() == first_texture));
@@ -807,7 +807,7 @@ mod tests {
         }
         send.send(Some((JobPicture::PanViewportOnly, 0.2, true)))
             .unwrap();
-        let reserve = ctx.run_ui(RawInput::default(), |_| assert!(!raster.poll_job(&ctx)));
+        let reserve = crate::raster::test_frame(&ctx, RawInput::default(), |_| assert!(!raster.poll_job(&ctx)));
         assert_eq!(upload_pixels(&reserve), 0);
     }
 
@@ -822,7 +822,7 @@ mod tests {
             requested_picture: Some(key.clone()),
             ..Default::default()
         };
-        let _ = ctx.run_ui(RawInput::default(), |_| {
+        let _ = crate::raster::test_frame(&ctx, RawInput::default(), |_| {
             raster.accept_picture(
                 &ctx,
                 pixels(0, 64, 3),
@@ -847,7 +847,7 @@ mod tests {
             };
             let plan = Plan::new(&raster, &key, &opts, [0, 0, 64, 3]);
             assert_eq!(plan.holes, [[63, 0, 64, 3]]);
-            let out = ctx.run_ui(RawInput::default(), |_| {
+            let out = crate::raster::test_frame(&ctx, RawInput::default(), |_| {
                 raster
                     .commit_pan_parts(
                         &ctx,

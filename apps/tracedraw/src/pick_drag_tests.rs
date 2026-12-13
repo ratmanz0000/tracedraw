@@ -3808,9 +3808,10 @@ fn curve_nodes(app: &App, id: ShapeId) -> Option<usize> {
 fn click_node_menu_row(
     key: &str,
     fresh: impl Fn() -> (egui::Context, App, ShapeId),
-) -> (egui::Context, App, ShapeId, bool) {
+) -> (egui::Context, Box<App>, ShapeId, bool) {
     for t in 0..40 {
-        let (ctx, mut app, id) = fresh();
+        let (ctx, app, id) = fresh();
+        let mut app = Box::new(app);
         crate::ui::menus::replay::start(t);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3842,10 +3843,15 @@ fn click_node_menu_row(
 fn delete_by(
     route: DeleteRoute,
     fresh: impl Fn() -> (egui::Context, App, ShapeId),
-) -> (egui::Context, App, ShapeId) {
+) -> (egui::Context, Box<App>, ShapeId) {
+    // Keep debug temporaries for the menu driver off the keyboard path.
+    if matches!(route, DeleteRoute::NodeMenu) {
+        return delete_by_node_menu(fresh);
+    }
+    let (ctx, app, id) = fresh();
+    let mut app = Box::new(app);
     match route {
         DeleteRoute::DeleteKey | DeleteRoute::BackspaceKey => {
-            let (ctx, mut app, id) = fresh();
             let k = if route == DeleteRoute::DeleteKey {
                 egui::Key::Delete
             } else {
@@ -3861,19 +3867,22 @@ fn delete_by(
             (ctx, app, id)
         }
         DeleteRoute::EditMenu => {
-            let (ctx, mut app, id) = fresh();
             assert!(
                 crate::ui::menus::run_command(&mut app, &ctx, "menu.edit.delete"),
                 "Edit > Delete is enabled"
             );
             (ctx, app, id)
         }
-        DeleteRoute::NodeMenu => {
-            let (ctx, app, id, ran) = click_node_menu_row("context.node_delete", fresh);
-            assert!(ran, "the node menu's Delete is enabled");
-            (ctx, app, id)
-        }
+        DeleteRoute::NodeMenu => unreachable!(),
     }
+}
+
+fn delete_by_node_menu(
+    fresh: impl Fn() -> (egui::Context, App, ShapeId),
+) -> (egui::Context, Box<App>, ShapeId) {
+    let (ctx, app, id, ran) = click_node_menu_row("context.node_delete", fresh);
+    assert!(ran, "the node menu's Delete is enabled");
+    (ctx, app, id)
 }
 
 /// With the Shape tool and a node chosen, Delete by `route` takes that

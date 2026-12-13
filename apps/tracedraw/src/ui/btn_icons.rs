@@ -167,6 +167,19 @@ pub fn source(key: &str) -> Option<Src> {
 
 fn exact(key: &str) -> Option<Src> {
     Some(match key {
+        "gk42.reset" => Src::B(B::Reset),
+        "gk42.restore_points" => Src::B(B::Refresh),
+        "gk42.apply" => Src::B(B::Check),
+        "gk42.clear" => Src::B(B::Clear),
+        "gk42.cursor_display" => Src::B(B::Target),
+        "docker.more_settings" => Src::B(B::List),
+        "clip.finish" => Src::B(B::Check),
+        "docker.insert" => Src::B(B::Plus),
+        "docker.symbol_revert_all" => Src::B(B::Reset),
+        "docker.symbol_delete" => Src::B(B::Clear),
+        "docker.replace_target" => Src::B(B::Target),
+        "docker.replace_symbol" => Src::B(B::Swap),
+        "docker.symbol_revert_selected" => Src::B(B::Reset),
         "sprayer.replace" => Src::B(B::Swap),
         "menu.tools.replace_color" => Src::B(B::Swap),
         "menu.tools.convert_colors" => Src::B(B::Palette),
@@ -205,7 +218,7 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.tetradic" => Src::B(B::Harmony(5)),
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
         "palgen.generate" => Src::B(B::Dice),
-        "path_pattern.unlink" => Src::B(B::Plug),
+        "dialog.xlsx_unlink" | "path_pattern.unlink" => Src::B(B::Plug),
         "palgen.to_document" | "palgen.as_styles" | "palgen.insert_swatches" => Src::B(B::Palette),
         "palgen.add_palette" => Src::B(B::PaletteAdd),
         "palgen.base_from_selection" => Src::Tool(Tool::ColorEyedropper),

@@ -58,8 +58,8 @@ fn frame_at_revision(
     screen: Rect,
     view: &View,
     revision: u64,
-) -> egui::FullOutput {
-    ctx.run_ui(display_input(), |ui| {
+) -> crate::raster::TestFrame {
+    crate::raster::test_frame(&ctx, display_input(), |ui| {
         raster.texture(
             ui.ctx(),
             doc,
@@ -92,7 +92,7 @@ fn finish_cold_mosaic(
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let job = raster.job.as_mut().expect("cold worker");
-        let _ = ctx.run_ui(display_input(), |ui| job.take_bands(ui.ctx()));
+        let _ = crate::raster::test_frame(&ctx, display_input(), |ui| job.take_bands(ui.ctx()));
         if job.pan_parts.as_ref().is_some_and(|p| !p.is_empty()) {
             break;
         }

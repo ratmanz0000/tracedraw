@@ -2,12 +2,16 @@
 //! A cached picture does not identify the range that produced it.
 
 use crate::app::App;
+use crate::ui::tips::RichTip;
 use crate::i18n::{tr, trf};
 use tracedraw_core::{document::ShapeKind, geometry::Point, Command, PageId, ShapeId};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recovery {
     shape: ShapeId,
+    source: Option<std::path::PathBuf>,
+    linked: bool,
+    pending: Option<(String, tracedraw_core::SharedBytes)>,
     instance: u64,
     page: PageId,
     sheets: Vec<String>,
@@ -21,6 +25,9 @@ impl Recovery {
     pub(crate) fn sample(app: &App) -> Self {
         Self {
             shape: ShapeId(0),
+            source: None,
+            linked: false,
+            pending: None,
             instance: app.engine.instance(),
             page: app.page,
             sheets: vec!["First".into(), "Second".into()],
@@ -32,6 +39,28 @@ impl Recovery {
 }
 
 impl App {
+    /// Wait for confirmation before allocating an object or changing history.
+    pub(crate) fn choose_workbook_preview(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        sheets: Vec<String>,
+        source: Option<std::path::PathBuf>,
+    ) {
+        self.dialog = crate::ui::dialogs::Dialog::EmbeddedSpreadsheet(Box::new(Recovery {
+            shape: ShapeId(0),
+            source,
+            linked: false,
+            pending: Some((name, bytes.into())),
+            instance: self.engine.instance(),
+            page: self.page,
+            sheets,
+            selected: Some(0),
+            range: String::new(),
+            error: None,
+        }));
+    }
+
     /// The selected presentation of an embedded XLSX, not a recovered table.
     pub fn selected_embedded_spreadsheet(&self) -> Option<ShapeId> {
         let id = self.selected_embedded()?;
@@ -55,6 +84,9 @@ impl App {
                 let selected = (sheets.len() == 1).then_some(0);
                 self.dialog = crate::ui::dialogs::Dialog::EmbeddedSpreadsheet(Box::new(Recovery {
                     shape,
+                    source: None,
+                    linked: false,
+                    pending: None,
                     instance: self.engine.instance(),
                     page: self.page,
                     sheets,
@@ -113,9 +145,24 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut Recovery, close: &mut
         return;
     }
     let mut recover = false;
-    crate::ui::dialogs::window(ctx, tr("menu.object.embedded_recover_table")).show(ctx, |ui| {
+    let insert = st.pending.is_some();
+    let title = if insert {
+        "menu.object.insert_object_embed"
+    } else {
+        "menu.object.embedded_recover_table"
+    };
+    crate::ui::dialogs::window(ctx, tr(title)).show(ctx, |ui| {
         ui.set_min_width(360.0);
-        ui.label(tr("dialog.embedded_spreadsheet_note"));
+        if let Some((name, _)) = &st.pending {
+            ui.strong(name.as_str());
+            if let Some(path) = &st.source {
+                ui.checkbox(&mut st.linked, tr("dialog.xlsx_link"));
+                ui.label(path.display().to_string());
+            }
+            ui.label(tr("dialog.xlsx_insert_note"));
+        } else {
+            ui.label(tr("dialog.embedded_spreadsheet_note"));
+        }
         ui.horizontal(|ui| {
             let label = tr("dialog.embedded_spreadsheet_sheet");
             ui.label(&label);
@@ -131,21 +178,37 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut Recovery, close: &mut
                             st.error = None;
                         }
                     }
-                });
+                }).response.rich_tip(tr("dialog.embedded_spreadsheet_sheet"));
         });
         ui.horizontal(|ui| {
             ui.label(tr("dialog.embedded_spreadsheet_range"));
             if ui
-                .add(egui::TextEdit::singleline(&mut st.range).char_limit(32))
-                .changed()
+                .add(
+                    egui::TextEdit::singleline(&mut st.range)
+                        .char_limit(32)
+                        .hint_text(if insert {
+                            tr("dialog.xlsx_used_area")
+                        } else {
+                            String::new()
+                        }),
+                )
+                .rich_tip(tr("dialog.embedded_spreadsheet_range"))
+            .changed()
             {
                 st.error = None;
             }
         });
         if let Some(error) = &st.error {
-            ui.label(trf("status.embedded_spreadsheet_error", &[("e", error)]));
+            ui.label(trf(
+                if insert {
+                    "status.xlsx_insert_error"
+                } else {
+                    "status.embedded_spreadsheet_error"
+                },
+                &[("e", error)],
+            ));
         }
-        let ready = st.selected.is_some() && !st.range.trim().is_empty();
+        let ready = st.selected.is_some() && (insert || !st.range.trim().is_empty());
         if ready {
             recover = crate::ui::dialogs::ok_cancel(ui, close);
         } else if ui.button(tr("dialog.cancel")).clicked() {
@@ -157,7 +220,19 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, st: &mut Recovery, close: &mut
             *close = false;
             return;
         };
-        if let Err(error) = app.recover_embedded_spreadsheet(st.shape, worksheet, st.range.trim()) {
+        let result = if let Some((name, bytes)) = &st.pending {
+            app.insert_workbook(
+                name,
+                bytes.clone(),
+                worksheet,
+                st.range.trim(),
+                st.source.as_deref().filter(|_| st.linked),
+            )
+            .map(|_| ())
+        } else {
+            app.recover_embedded_spreadsheet(st.shape, worksheet, st.range.trim())
+        };
+        if let Err(error) = result {
             st.error = Some(error);
             *close = false;
         }

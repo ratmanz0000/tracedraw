@@ -1097,7 +1097,7 @@ impl App {
                 self.set_linked_typing_with_correction(te.shape, spans, &corrected);
             } else {
                 self.set_edit_spans(spans);
-                self.set_edit_spans_as(corrected, "Edit Text", false);
+                self.set_edit_spans_as(corrected, AUTOCORRECT_STEP, false);
             }
             // Later typing starts a new step, so the correction remains
             // independently undoable.
@@ -2816,9 +2816,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             assert!(app.text_command_keys(ui.ctx()));
-        });
+        }).textures_delta.clear();
         assert_eq!(app.edit_text(), "привет ");
         assert_eq!(app.text_edit.as_ref().map(|edit| edit.caret), Some(7));
 
@@ -4083,6 +4083,13 @@ mod tests {
         overlay_frame(&ctx, &mut app);
         // The page without the text, once.
         overlay_frame(&ctx, &mut app);
+        // Start counting only after the asynchronous background is ready.
+        let start = std::time::Instant::now();
+        while app.raster.borrow().drawing() {
+            assert!(start.elapsed().as_secs() < 30, "background did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            overlay_frame(&ctx, &mut app);
+        }
         let renders = app.raster.borrow().render_count();
         for ch in ["!", "?"] {
             app.text_insert(ch);

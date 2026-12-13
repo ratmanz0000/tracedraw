@@ -1908,6 +1908,8 @@ impl App {
             Ok(headers) if headers.len() > 1 => {
                 let mark = self.engine.begin_group();
                 let result = (|| -> Result<(), String> {
+                    let start_page = self.page;
+                    let mut first = None;
                     for (i, (at, header)) in headers.into_iter().enumerate() {
                         bytes.get_mut(at..at + header.len()).ok_or("invalid TIFF frame header")?
                             .copy_from_slice(&header);
@@ -1920,9 +1922,13 @@ impl App {
                         let size = tracedraw_core::geometry::Size::new(
                             f64::from(w) * 25.4 / dx, f64::from(h) * 25.4 / dy,
                         );
-                        let cmd = self.localized_page(size);
-                        self.run(cmd);
-                        self.page = self.doc().pages.last().ok_or("no page")?.id;
+                        // Import the first frame onto the current page. Only subsequent
+                        // frames append pages, all in the same undo group.
+                        if i != 0 {
+                            let cmd = self.localized_page(size);
+                            self.run(cmd);
+                            self.page = self.doc().pages.last().ok_or("no page")?.id;
+                        }
                         self.fit_pending = true;
                         let name = Some(format!("{} ({})", path.file_name().unwrap_or_default().to_string_lossy(), i + 1));
                         let id = if let Some(png) = crate::bitmap_file::encode_as(&picture.rgba, picture.mode) {
@@ -1939,6 +1945,11 @@ impl App {
                             self.engine.amend(&Command::SetPictureInks { shape: id, cmyk: true, inks: Some(Box::new(inks)) })
                                 .map_err(|e| e.to_string())?;
                         }
+                        first.get_or_insert(id);
+                    }
+                    // Open sizes the selected picture's page and drops an unused starter.
+                    if let Some(id) = first {
+                        self.page = start_page;
                         self.select(vec![id]);
                     }
                     Ok(())

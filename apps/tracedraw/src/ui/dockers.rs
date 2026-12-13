@@ -827,7 +827,7 @@ pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
         let size = fd.size;
         let place = std::mem::take(&mut fd.place);
         let mut window = egui::Window::new(tab_name_for(app, tab))
-            .id(egui::Id::new(("floating_docker", tab)))
+            .id(egui::Id::new(("floating_docker", tab.key())))
             .title_bar(false)
             .collapsible(false)
             .movable(false)
@@ -853,8 +853,8 @@ pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
         }
         let shown = window.show(ctx, |ui| {
             ui.set_min_size(ui.available_size());
-            search_strip(ui, tab);
             docker_title(app, ui, tab, DockerPlace::Floating);
+            search_strip(ui, tab);
             let content = ui.available_rect_before_wrap();
             let inner = content.shrink2(egui::vec2(8.0, 6.0));
             let mut page = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -1566,7 +1566,7 @@ fn search_strip(ui: &mut Ui, tab: DockerTab) -> f32 {
         return 0.0;
     }
     let room = ui.max_rect();
-    let bar = egui::Rect::from_min_size(room.min, egui::vec2(room.width(), SEARCH_H));
+    let bar = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(room.width(), SEARCH_H));
     let mut top = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(8.0, 3.0))));
     crate::ui::objects_docker::layer_search(&mut top);
     ui.advance_cursor_after_rect(bar);
@@ -1944,7 +1944,7 @@ fn outline_part_opacity_row(app: &mut App, ui: &mut Ui) {
         mixed |= opacity != old;
     }
     let mut opacity = old.unwrap_or(100.0);
-    let changed = ui.horizontal(|ui| {
+    let changed = ui.horizontal_wrapped(|ui| {
         ui.label(tr("docker.outline_opacity"));
         ui.add_enabled(
             enabled,
@@ -1952,7 +1952,7 @@ fn outline_part_opacity_row(app: &mut App, ui: &mut Ui) {
                 .range(0.0..=100.0)
                 .suffix(" %")
                 .mixed(mixed),
-        ).changed()
+        ).rich_tip(crate::ui::tips::keyed("docker.outline_opacity")).changed()
     }).inner;
     if changed {
         let changes = targets.iter().filter(|s| s.stroke.is_some()).map(|s| {
@@ -1976,12 +1976,12 @@ fn outline_object_opacity_row(app: &mut App, ui: &mut Ui) {
     let Some(first) = selected.first() else { return };
     let mut opacity = first.opacity * 100.0;
     let mixed = selected.iter().any(|s| (s.opacity - first.opacity).abs() > 1e-9);
-    let changed = ui.horizontal(|ui| {
+    let changed = ui.horizontal_wrapped(|ui| {
         ui.label(tr("docker.object_opacity"));
         ui.add(crate::ui::field::NumField::new(&mut opacity)
             .range(0.0..=100.0)
             .suffix(" %")
-            .mixed(mixed)).changed()
+            .mixed(mixed)).rich_tip(crate::ui::tips::keyed("docker.object_opacity")).changed()
     }).inner;
     if changed {
         app.run(Command::SetOpacity {
@@ -2387,6 +2387,18 @@ fn symbol_property_parts(app: &App) -> Vec<(tracedraw_core::ShapeId, usize, Stri
 }
 
 fn properties(app: &mut App, ui: &mut Ui) {
+    // Short panels have no usable body below the summary and section tabs.
+    // Scroll the header with the content there, keeping a single scroll area.
+    if ui.available_height() < 240.0 && !app.selection.is_empty() && app.symbol_edit_index().is_none() {
+        docker_scroll(ui, ("docker_scroll", DockerTab::Properties.key()), |ui| {
+            properties_panel(app, ui, true);
+        });
+    } else {
+        properties_panel(app, ui, false);
+    }
+}
+
+fn properties_panel(app: &mut App, ui: &mut Ui, scrolling_header: bool) {
     let cc = app.current_colors;
     ui.data_mut(|d| d.insert_temp(current_colors_id(), cc));
     if app.symbol_edit_index().is_some() {
@@ -2635,14 +2647,22 @@ fn properties(app: &mut App, ui: &mut Ui) {
         });
     });
     ui.separator();
-    let mut scroll = egui::ScrollArea::vertical().id_salt(("docker_scroll", DockerTab::Properties.key()));
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-    docker_scroll_area(ui, scroll, |ui| {
+    let content = |ui: &mut Ui| {
         let jump = jump.map(|i| if i == 0 { "fill" } else { "outline" });
+        ui.set_max_width(ui.available_width());
+        crate::ui::docker_form::begin_page(ui);
         properties_content(app, ui, (&shapes, text.as_ref()), sections, corners, jump);
-    });
+        crate::ui::docker_form::end_page(ui);
+    };
+    if scrolling_header {
+        content(ui);
+    } else {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("docker_scroll", DockerTab::Properties.key()));
+        if reset_scroll {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        docker_scroll_area(ui, scroll, content);
+    }
 }
 
 fn default_properties(app: &mut App, ui: &mut Ui) {
@@ -2772,7 +2792,7 @@ fn properties_content(
                         &mix,
                         &mut touched,
                         true,
-                        Some((controls, &mut pickers)),
+                        compact.then_some((controls, &mut pickers)),
                     );
                     let action = pickers.action;
                     let file = pickers.file.take();
@@ -2824,7 +2844,7 @@ fn properties_content(
                 if classic {
                     ui.separator();
                 }
-                if classic {
+                if classic || !compact {
                     object_opacity_row(app, ui, "outline");
                 } else {
                     if has {
@@ -2836,6 +2856,7 @@ fn properties_content(
                 // Overprint and the dialog's button on one row (#1200).
                 let row = |app: &mut App, ui: &mut Ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         overprint_row(app, ui, false);
                         if ui
                             .ibutton("docker.outline_pen_dialog")
@@ -2963,9 +2984,13 @@ fn properties_content(
                 if let Some(target) = text {
                     app.sync_text_defaults_from(target.id);
                     let single = shapes.len() == 1 && first.id == target.id;
-                    ui.push_id("prop_char", |ui| {
-                        crate::ui::text_docker::compact_properties(app, ui, target, single);
-                    });
+                    if app.settings.properties_text_everyday {
+                        text_everyday_first(app, ui, target);
+                    } else {
+                        ui.push_id("prop_char", |ui| {
+                            crate::ui::text_docker::compact_properties(app, ui, target, single);
+                        });
+                    }
                 }
             }
             "paragraph" | "frame" => {
@@ -3252,7 +3277,7 @@ fn summary_section(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape])
                     ui.label(egui::RichText::new(tr(key)).color(Tokens::text_dim()));
                 }
             }
-            ui.label(text);
+            ui.add(egui::Label::new(text).wrap());
         });
     };
     let u = &app.units;
@@ -6057,6 +6082,7 @@ fn outline_dash_picker(
     ui.horizontal(|ui| {
         prop_label(ui, "docker.dash");
         let (rect, response) = ui.allocate_exact_size(egui::vec2(90.0, 24.0), egui::Sense::click());
+        let response = response.rich_tip(crate::ui::tips::keyed("docker.dash"));
         crate::theme::paint_icon_button(ui.painter(), rect, response.hovered(), false);
         outline_dropdown_chrome(ui, rect);
         if !mix.has(StrokeField::Dash) {
@@ -6133,6 +6159,15 @@ fn outline_editor_mixed(
     live: bool,
     compact: Option<(OutlineControls, &mut PatternPickers<'_>)>,
 ) -> bool {
+    #[cfg(test)]
+    let trace_width = {
+        let edge = ui.max_rect().right();
+        move |ui: &Ui, row: &str| {
+            if ui.min_rect().right() > edge + 0.5 {
+                eprintln!("Outline overflow through {row}: {:?} beyond {edge}", ui.min_rect());
+            }
+        }
+    };
     let dense = compact.is_some();
     let controls = compact
         .as_ref()
@@ -6241,6 +6276,8 @@ fn outline_editor_mixed(
         *stroke = None;
     }
     if let Some(s) = stroke {
+        #[cfg(test)]
+        trace_width(ui, "paint");
         let width_mixed = mix.has(StrokeField::Width);
         if dense {
             ui.horizontal(|ui| {
@@ -6301,7 +6338,7 @@ fn outline_editor_mixed(
                             touched.push(StrokeField::Width);
                             changed = true;
                         }
-                    });
+                    }).response.rich_tip(crate::ui::tips::keyed("toolbar.outline_width"));
                 if let Some(unit) =
                     crate::ui::propbar::outline_unit_combo(ui, "outline_units_docker", u)
                 {
@@ -6375,6 +6412,8 @@ fn outline_editor_mixed(
         // The choices of a row are pictures, as in the Outline Pen
         // dialog, each named and described by its tip.
         use crate::ui::outline_pen::{pic_button_tipped, Pic};
+        #[cfg(test)]
+        trace_width(ui, "width");
         let choice_tip = |n: &str| {
             format!(
                 "{}\n{}. {}",
@@ -6413,8 +6452,10 @@ fn outline_editor_mixed(
                 }
             });
         }
+        #[cfg(test)]
+        trace_width(ui, "caps");
         if controls.corners {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 prop_label(ui, "docker.corners");
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let mixed = mix.has(StrokeField::Join);
@@ -6443,6 +6484,7 @@ fn outline_editor_mixed(
                 }
                 if s.join == tracedraw_core::LineJoin::Miter {
                     if !dense {
+                        ui.end_row();
                         ui.label(tr("docker.miter_limit"));
                     }
                     if ui
@@ -6464,11 +6506,20 @@ fn outline_editor_mixed(
                 }
             });
         }
+        #[cfg(test)]
+        trace_width(ui, "join");
         if controls.open {
-            if !dense {
+            if !dense || compact_outline(ui.ctx()) == Some(true) {
                 group_heading(ui, "docker.group_arrowheads");
             }
-            ui.horizontal_wrapped(|ui| {
+            // A localized arrow name and the editor button must fit as a pair.
+            // Give each end its own row in the full panel.
+            let layout = if dense {
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)
+            } else {
+                egui::Layout::top_down(egui::Align::Min)
+            };
+            ui.with_layout(layout, |ui| {
                 for (field, id, key) in [
                     (StrokeField::StartArrow, "Start", "docker.arrow_start"),
                     (StrokeField::EndArrow, "End", "docker.arrow_end"),
@@ -6476,7 +6527,10 @@ fn outline_editor_mixed(
                     let end = field == StrokeField::EndArrow;
                     // With Share attributes on the end follows the start.
                     let enabled = !end || !s.share_arrowheads;
-                    ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
                         if dense {
                             ui.label(tr(key));
                         }
@@ -6531,6 +6585,8 @@ fn outline_editor_mixed(
                 }
             }
         }
+        #[cfg(test)]
+        trace_width(ui, "arrows");
         if dense {
             changed |= outline_dash_picker(ui, s, lib, mix, touched);
         } else {
@@ -6614,6 +6670,8 @@ fn outline_editor_mixed(
                 crate::ui::line_style::request(ui);
             }
         });
+        #[cfg(test)]
+        trace_width(ui, "dashes");
         if controls.closed {
             if !dense {
                 group_heading(ui, "docker.group_position");
@@ -6672,6 +6730,8 @@ fn outline_editor_mixed(
         // common ones are found at a glance (#487): open at first when
         // one of them is set away from its default or differs between
         // the objects, so nothing set is hidden.
+        #[cfg(test)]
+        trace_width(ui, "position");
         let advanced_set = s.stretch != 1.0
             || s.nib_angle != 0.0
             || [StrokeField::Stretch, StrokeField::NibAngle]
@@ -6722,6 +6782,7 @@ fn outline_editor_mixed(
             });
         } else {
             let nib = |ui: &mut Ui| {
+                prop_label(ui, "docker.outline_nib");
                 // The calligraphic nib (#1200): stretch as a percentage,
                 // the angle, and the nib itself, dragged to turn and
                 // flatten it, as in the Outline Pen dialog.
@@ -8933,6 +8994,7 @@ pub(crate) mod tests {
         path.line_to((30.0, 0.0));
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.properties_compact = true;
         app.show_welcome = false;
         app.show_dockers = true;
         app.docker_tab = DockerTab::Properties;
@@ -8974,6 +9036,7 @@ pub(crate) mod tests {
     fn every_outline_option_is_in_the_properties_docker() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.properties_compact = true;
         app.show_welcome = false;
         app.settings.autocorrect.enabled = false;
         app.settings.properties_closed.clear();

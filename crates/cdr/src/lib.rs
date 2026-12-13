@@ -383,12 +383,12 @@ pub fn open_bytes_keeping(
     );
     doc_report.0.title = title.to_string();
     let palette_named = container::document_palette(bytes, &container);
-    doc_report.0.palette = palette_named.iter().map(|(_, c)| c.clone()).collect();
+    doc_report.0.palette = palette_named.iter().map(|(_, c)| *c).collect();
     for ink in &mut doc_report.0.inks {
-        if let Some((_, c)) = palette_named.iter().find(|(n, _)| n.eq_ignore_ascii_case(&ink.name)) {
-            if let tracedraw_core::Color::Cmyk { c, m, y, k } = c {
-                ink.cmyk = [*c, *m, *y, *k];
-            }
+        if let Some((_, tracedraw_core::Color::Cmyk { c, m, y, k })) =
+            palette_named.iter().find(|(n, _)| n.eq_ignore_ascii_case(&ink.name))
+        {
+            ink.cmyk = [*c, *m, *y, *k];
         }
     }
     // Spot library colours take what the file's page preview shows; a

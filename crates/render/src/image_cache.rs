@@ -476,6 +476,7 @@ pub(crate) fn clear() {
 type ImageKey = (u64, u32);
 
 /// The picture of `png`, decoded once and then kept.
+#[cfg(test)]
 pub(crate) fn decode(png: &SharedBytes) -> Option<Arc<Pixmap>> {
     decode_in(png, budget(), None)
 }
@@ -899,7 +900,7 @@ fn rgba16_row_at(
 ) -> Option<()> {
     if color == png::ColorType::Indexed { return None; }
     let stride = color.samples() * 2;
-    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || src.len() % stride != 0 {
+    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || !src.len().is_multiple_of(stride) {
         return None;
     }
     const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -1513,6 +1514,8 @@ fn cold_pyramid_widens_only_with_memory_headroom() {
 
 #[test]
 fn cold_pyramid_caches_exact_siblings_without_replacing_builders() {
+    // The cache eviction tests deliberately clear or shrink the shared cache.
+    let _kept = tests::CLEARING.write().unwrap_or_else(|e| e.into_inner());
     let (width, height) = (4001, 4001);
     let mut bytes = Vec::new();
     {
@@ -1940,7 +1943,7 @@ mod tests {
 
     /// Held by tests that count decodes, taken whole by the one that
     /// empties the cache, so it never empties it under them.
-    static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    pub(super) static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     /// #5513: the memory of the decoded pictures stayed taken after the
     /// last drawing closed; emptied, the cache holds none of them and the

@@ -1398,7 +1398,7 @@ pub(crate) fn compact_properties(app: &mut App, ui: &mut Ui, target: &Shape, sin
                         set_text_outline(app, (w > 0.0).then_some(w * 25.4 / 72.0), None);
                     }
                 }
-                custom = ui.button(tr("docker.more_settings")).clicked();
+                custom = ui.ibutton("docker.more_settings").clicked();
             })
             .response
             .rich_tip(tr("docker.text_outline_width_desc"));
@@ -1451,10 +1451,10 @@ pub(crate) fn compact_properties(app: &mut App, ui: &mut Ui, target: &Shape, sin
             });
             character_styles(app, ui, &span, Some(target), "compact_details");
             if single {
-                if ui.button(tr("menu.text.edit_text")).clicked() {
+                if ui.ibutton("menu.text.edit_text").clicked() {
                     app.open_edit_text_dialog();
                 }
-                if !app.editing_text() && ui.button(tr("docker.edit_with_text_tool")).clicked() {
+                if !app.editing_text() && ui.ibutton("docker.edit_with_text_tool").clicked() {
                     app.begin_text_edit(target.id);
                 }
                 if matches!(target.kind, ShapeKind::Text { frame: Some(_), .. }) {
