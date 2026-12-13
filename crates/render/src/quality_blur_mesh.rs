@@ -508,7 +508,7 @@ pub(super) fn coons_control_net(
 /// same mix of the four sides the renderer has always used. Shared
 /// edges of two pieces evaluate here at the same `u` and `v`, so they
 /// land on the same point bit for bit.
-pub(super) fn coons_at(
+fn coons_at(
     top: &CubicBez,
     bottom: &CubicBez,
     left: &CubicBez,
@@ -530,6 +530,53 @@ pub(super) fn coons_at(
         - d.to_vec2() * ((1.0 - u) * v)
         - e.to_vec2() * (u * v))
     .to_point()
+}
+
+// Cache the two horizontal boundary samples per column and evaluate the
+// vertical pair once per row. Keep the global fractions and arithmetic
+// order identical across neighbouring pieces.
+#[derive(Default)]
+struct GridSamples {
+    columns: Vec<(f64, Point, Point)>,
+    vertices: Vec<CellVertex>,
+}
+
+impl GridSamples {
+    fn emit(
+        &mut self,
+        [top, bottom, left, right]: [&CubicBez; 4],
+        (i0, j0): (usize, usize),
+        (ku, kv): (usize, usize),
+        (total_ku, total_kv): (usize, usize),
+        grid: &mut impl FnMut(&[CellVertex], usize, usize),
+    ) {
+        self.columns.clear();
+        self.columns.extend((0..=ku).map(|i| {
+            let u = (i0 + i) as f64 / total_ku as f64;
+            (u, top.eval(u), bottom.eval(u))
+        }));
+        self.vertices.clear();
+        self.vertices.reserve((ku + 1) * (kv + 1));
+        let (a, b, d, e) = (top.p0, top.p3, bottom.p0, bottom.p3);
+        for j in 0..=kv {
+            let v = (j0 + j) as f64 / total_kv as f64;
+            let l = left.eval(v);
+            let ri = right.eval(v);
+            for &(u, t, bo) in &self.columns {
+                let p = (t.to_vec2() * (1.0 - v)
+                    + bo.to_vec2() * v
+                    + l.to_vec2() * (1.0 - u)
+                    + ri.to_vec2() * u
+                    - a.to_vec2() * ((1.0 - u) * (1.0 - v))
+                    - b.to_vec2() * (u * (1.0 - v))
+                    - d.to_vec2() * ((1.0 - u) * v)
+                    - e.to_vec2() * (u * v))
+                .to_point();
+                self.vertices.push(CellVertex { x: p.x, y: p.y, u, v });
+            }
+        }
+        grid(&self.vertices, ku, kv);
+    }
 }
 
 /// One rectangle of the Coons patch in parameter space, with the
@@ -712,16 +759,23 @@ fn emit_uniform_grid(
 ) {
     let ku = finite_steps(u_span / chord).min(MESH_LEAF_MAX_SUBDIVISIONS);
     let kv = finite_steps(v_span / chord).min(MESH_LEAF_MAX_SUBDIVISIONS);
-    let mut out = Vec::with_capacity((ku + 1) * (kv + 1));
-    for j in 0..=kv {
-        let v = j as f64 / kv as f64;
-        for i in 0..=ku {
-            let u = i as f64 / ku as f64;
-            let p = coons_at(top, bottom, left, right, u, v);
-            out.push(CellVertex { x: p.x, y: p.y, u, v });
+    // For tiny cells the extra allocation costs more than the evaluations.
+    if ku <= 3 && kv <= 3 {
+        let mut out = Vec::with_capacity((ku + 1) * (kv + 1));
+        for j in 0..=kv {
+            let v = j as f64 / kv as f64;
+            for i in 0..=ku {
+                let u = i as f64 / ku as f64;
+                let p = coons_at(top, bottom, left, right, u, v);
+                out.push(CellVertex { x: p.x, y: p.y, u, v });
+            }
         }
+        grid(&out, ku, kv);
+        return;
     }
-    grid(&out, ku, kv);
+    GridSamples::default().emit(
+        [top, bottom, left, right], (0, 0), (ku, kv), (ku, kv), grid,
+    );
 }
 
 /// A positive whole number of steps from a pixel length over the
@@ -830,6 +884,7 @@ pub(super) fn coons_cell_grids(
         total_ku = ((total_ku as f64 * scale) as usize / tiles).max(1) * tiles;
         total_kv = ((total_kv as f64 * scale) as usize / tiles).max(1) * tiles;
     }
+    let mut samples = GridSamples::default();
     for leaf in &leaves {
         // A piece off the asked-for window is dropped; its neighbours
         // still sample on the same shared grid.
@@ -848,16 +903,13 @@ pub(super) fn coons_cell_grids(
         let j1 = (leaf.v1 * total_kv as f64).round() as usize;
         let ku = i1.saturating_sub(i0).clamp(1, total_ku);
         let kv = j1.saturating_sub(j0).clamp(1, total_kv);
-        let mut out = Vec::with_capacity((ku + 1) * (kv + 1));
-        for jj in 0..=kv {
-            let v = (j0 + jj) as f64 / total_kv as f64;
-            for ii in 0..=ku {
-                let u = (i0 + ii) as f64 / total_ku as f64;
-                let p = coons_at(&top, &bottom, &left, &right, u, v);
-                out.push(CellVertex { x: p.x, y: p.y, u, v });
-            }
-        }
-        grid(&out, ku, kv);
+        samples.emit(
+            [&top, &bottom, &left, &right],
+            (i0, j0),
+            (ku, kv),
+            (total_ku, total_kv),
+            &mut grid,
+        );
     }
 }
 
@@ -1192,6 +1244,66 @@ mod tests {
                 Point::new(790.0, 780.0),
             ),
         )
+    }
+
+    #[test]
+    #[ignore = "release timing comparison"]
+    fn coons_grid_times() {
+        use std::{hint::black_box, time::Instant};
+        let (top, bottom, left, right) = warped_cell();
+        for n in [2, 4, 8, 16, 64] {
+            let count = 2_000_000 / ((n + 1) * (n + 1));
+            let start = Instant::now();
+            for _ in 0..count {
+                let n = finite_steps(black_box(n as f64)).min(MESH_LEAF_MAX_SUBDIVISIONS);
+                let mut out = Vec::with_capacity((n + 1) * (n + 1));
+                for j in 0..=n {
+                    let v = j as f64 / n as f64;
+                    for i in 0..=n {
+                        let u = i as f64 / n as f64;
+                        let p = coons_at(&top, &bottom, &left, &right, u, v);
+                        out.push(CellVertex { x: p.x, y: p.y, u, v });
+                    }
+                }
+                black_box(out.as_slice());
+            }
+            let direct = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..count {
+                emit_uniform_grid(
+                    &top, &bottom, &left, &right, black_box(n as f64), n as f64, 1.0,
+                    &mut |out, _, _| { black_box(out); },
+                );
+            }
+            eprintln!("{n} subdivisions: {direct:?} -> {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn cached_grid_matches_direct_evaluation_bit_for_bit() {
+        let (top, bottom, left, right) = warped_cell();
+        let mut samples = GridSamples::default();
+        for (x, y, w, h) in [(0, 0, 64, 64), (9, 11, 31, 7), (15, 3, 1, 1)] {
+            let total = (x + w, y + h);
+            samples.emit(
+                [&top, &bottom, &left, &right],
+                (x, y),
+                (w, h),
+                total,
+                &mut |vertices, ku, kv| {
+                    assert_eq!((ku, kv), (w, h));
+                    assert_eq!(vertices.len(), (w + 1) * (h + 1));
+                    for (i, vertex) in vertices.iter().enumerate() {
+                        let u = (x + i % (w + 1)) as f64 / total.0 as f64;
+                        let v = (y + i / (w + 1)) as f64 / total.1 as f64;
+                        let p = coons_at(&top, &bottom, &left, &right, u, v);
+                        assert_eq!((vertex.u, vertex.v), (u, v));
+                        assert_eq!(vertex.x.to_bits(), p.x.to_bits());
+                        assert_eq!(vertex.y.to_bits(), p.y.to_bits());
+                    }
+                },
+            );
+        }
     }
 
     #[test]

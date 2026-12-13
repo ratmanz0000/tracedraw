@@ -204,27 +204,33 @@ impl Store {
             }
             Some(())
         };
-        let mut rgba = Vec::with_capacity(width * 4);
+        let mut rgba = vec![0; width * 4];
         for y in 0..height {
             let row = reader.next_row().ok()??;
-            rgba.clear();
             if depth == png::BitDepth::Sixteen {
-                rgba.resize(width * 4, 0);
                 super::image_cache::rgba16_row(row.data(), &mut rgba, color, y)?;
             } else {
-                for px in row.data().chunks_exact(color.samples()) {
-                    let (r, g, b, a) = match *px {
-                        [r, g, b, a] => (r, g, b, a),
-                        [r, g, b] => (r, g, b, 255),
-                        [v, a] => (v, v, v, a),
-                        [v] => (v, v, v, 255),
-                        _ => return None,
-                    };
-                    rgba.extend([premultiply(r, a), premultiply(g, a), premultiply(b, a), a]);
+                if row.data().len() != width * color.samples() {
+                    return None;
                 }
-            }
-            if rgba.len() != width * 4 {
-                return None;
+                let pixels = rgba.chunks_exact_mut(4);
+                if color == png::ColorType::Rgb {
+                    // Opaque RGB needs no premultiplication.
+                    for (src, dst) in row.data().chunks_exact(3).zip(pixels) {
+                        dst[..3].copy_from_slice(src);
+                        dst[3] = 255;
+                    }
+                } else {
+                    for (px, dst) in row.data().chunks_exact(color.samples()).zip(pixels) {
+                        let (r, g, b, a) = match *px {
+                            [r, g, b, a] => (r, g, b, a),
+                            [v, a] => (v, v, v, a),
+                            [v] => (v, v, v, 255),
+                            _ => return None,
+                        };
+                        dst.copy_from_slice(&[premultiply(r, a), premultiply(g, a), premultiply(b, a), a]);
+                    }
+                }
             }
             if let Some(row) = super::image_cache::mip_cascade(&rgba, &mut pending) {
                 emit(row)?;
@@ -735,6 +741,24 @@ mod tests {
         before.sort_unstable();
         after.sort_unstable();
         eprintln!("400 MP / 10 overlapping strips median: {:?} -> {:?}", before[7], after[7]);
+    }
+
+    #[test]
+    fn rgb_tiles_match_decoded_pixels_at_odd_edges_and_mips() {
+        let mut png = Vec::new();
+        let rgb: Vec<u8> = (0..513 * 259 * 3).map(|i| (i * 73) as u8).collect();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 513, 259);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let mut reference = Pixmap::decode_png(&png).unwrap();
+        for level in 0..=2 {
+            let store = Store::build_complete(&png, 513, 259, level).unwrap();
+            let bounds = [0, 0, reference.width() as usize, reference.height() as usize];
+            assert_eq!(store.window(bounds, None).unwrap().data(), reference.data());
+            reference = crate::image_cache::halve(&reference).unwrap();
+        }
     }
 
     #[test]
