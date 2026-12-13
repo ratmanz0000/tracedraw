@@ -1422,7 +1422,7 @@ impl Command {
                         ShapeKind::SymbolInstance { index } if *index == from => {
                             *index = to;
                             if let Some(placement) = placement {
-                                s.transform = s.transform * placement;
+                                s.transform *= placement;
                             }
                         }
                         ShapeKind::Group { children } => {

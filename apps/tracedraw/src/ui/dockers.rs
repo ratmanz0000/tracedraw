@@ -1944,7 +1944,7 @@ fn outline_part_opacity_row(app: &mut App, ui: &mut Ui) {
         mixed |= opacity != old;
     }
     let mut opacity = old.unwrap_or(100.0);
-    let changed = ui.horizontal(|ui| {
+    let changed = ui.horizontal_wrapped(|ui| {
         ui.label(tr("docker.outline_opacity"));
         ui.add_enabled(
             enabled,
@@ -1976,7 +1976,7 @@ fn outline_object_opacity_row(app: &mut App, ui: &mut Ui) {
     let Some(first) = selected.first() else { return };
     let mut opacity = first.opacity * 100.0;
     let mixed = selected.iter().any(|s| (s.opacity - first.opacity).abs() > 1e-9);
-    let changed = ui.horizontal(|ui| {
+    let changed = ui.horizontal_wrapped(|ui| {
         ui.label(tr("docker.object_opacity"));
         ui.add(crate::ui::field::NumField::new(&mut opacity)
             .range(0.0..=100.0)
@@ -2387,6 +2387,18 @@ fn symbol_property_parts(app: &App) -> Vec<(tracedraw_core::ShapeId, usize, Stri
 }
 
 fn properties(app: &mut App, ui: &mut Ui) {
+    // Short panels have no usable body below the summary and section tabs.
+    // Scroll the header with the content there, keeping a single scroll area.
+    if ui.available_height() < 240.0 && !app.selection.is_empty() && app.symbol_edit_index().is_none() {
+        docker_scroll(ui, ("docker_scroll", DockerTab::Properties.key()), |ui| {
+            properties_panel(app, ui, true);
+        });
+    } else {
+        properties_panel(app, ui, false);
+    }
+}
+
+fn properties_panel(app: &mut App, ui: &mut Ui, scrolling_header: bool) {
     let cc = app.current_colors;
     ui.data_mut(|d| d.insert_temp(current_colors_id(), cc));
     if app.symbol_edit_index().is_some() {
@@ -2635,33 +2647,22 @@ fn properties(app: &mut App, ui: &mut Ui) {
         });
     });
     ui.separator();
-    let mut scroll = egui::ScrollArea::vertical().id_salt(("docker_scroll", DockerTab::Properties.key()));
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-    // In a short panel every row may be covered by an interactive field.
-    // Route vertical touch motion to this scroll area even over those rows.
-    let finger = ui.input(|i| i.any_touches() && i.pointer.primary_down());
-    let inside = ui.rect_contains_pointer(ui.available_rect_before_wrap());
-    if finger {
-        scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
-            drag: egui::scroll_area::DragScroll::Never,
-            ..Default::default()
-        });
-    }
-    docker_scroll_area(ui, scroll, |ui| {
-        if finger && inside {
-            let dy = ui.input(|i| i.pointer.delta().y);
-            if dy != 0.0 {
-                ui.scroll_with_delta(egui::vec2(0.0, dy));
-            }
-        }
+    let content = |ui: &mut Ui| {
         let jump = jump.map(|i| if i == 0 { "fill" } else { "outline" });
         ui.set_max_width(ui.available_width());
         crate::ui::docker_form::begin_page(ui);
         properties_content(app, ui, (&shapes, text.as_ref()), sections, corners, jump);
         crate::ui::docker_form::end_page(ui);
-    });
+    };
+    if scrolling_header {
+        content(ui);
+    } else {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("docker_scroll", DockerTab::Properties.key()));
+        if reset_scroll {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        docker_scroll_area(ui, scroll, content);
+    }
 }
 
 fn default_properties(app: &mut App, ui: &mut Ui) {
@@ -6444,7 +6445,7 @@ fn outline_editor_mixed(
             });
         }
         if controls.corners {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 prop_label(ui, "docker.corners");
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let mixed = mix.has(StrokeField::Join);

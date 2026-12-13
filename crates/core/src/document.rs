@@ -1373,6 +1373,8 @@ fn axis_aligned(t: Affine) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+// Boxing variant payloads changes the public constructors used by every reader.
+#[allow(clippy::large_enum_variant)]
 pub enum ShapeKind {
     /// Rectangle in local space; `radius` rounds the corners (mm), or
     /// `corners` gives each corner its own size and the corner style.

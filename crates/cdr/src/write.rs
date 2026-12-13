@@ -4141,6 +4141,7 @@ fn outline_style_json(s: &Stroke) -> String {
 
 /// The style string of an object (versions 16+): its fill, outline and
 /// transparency.
+#[allow(clippy::too_many_arguments)]
 fn object_style_json(
     v: Ver,
     fill: &Fill,

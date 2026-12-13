@@ -900,7 +900,7 @@ fn rgba16_row_at(
 ) -> Option<()> {
     if color == png::ColorType::Indexed { return None; }
     let stride = color.samples() * 2;
-    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || src.len() % stride != 0 {
+    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || !src.len().is_multiple_of(stride) {
         return None;
     }
     const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];

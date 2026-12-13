@@ -351,10 +351,10 @@ fn upsample_u16(pm: &mut Pixmap, small: &[[u16; 4]], sw: usize, sh: usize, k: i3
                 );
                 let p = |xx: i64, yy: i64, c: usize| f64::from(sample16(small, sw, sh, xx, yy)[c]);
                 let mut v = [0.0_f64; 4];
-                for c in 0..4 {
+                for (c, channel) in v.iter_mut().enumerate() {
                     let top = p(x0, y0, c) * (1.0 - tx) + p(x1, y0, c) * tx;
                     let bottom = p(x0, y1, c) * (1.0 - tx) + p(x1, y1, c) * tx;
-                    v[c] = top * (1.0 - ty) + bottom * ty;
+                    *channel = top * (1.0 - ty) + bottom * ty;
                 }
                 let o = (y * w + x) * 4;
                 dst[o..o + 4].copy_from_slice(&dither_to_u8(v, x, y));
@@ -747,6 +747,7 @@ fn visible_leaves(root: CoonsPatch, window: MeshWindow, chord: f64) -> Vec<Coons
 
 /// A whole cell that needed no cut: the same even grid the renderer
 /// has always drawn, at the new chord.
+#[allow(clippy::too_many_arguments)]
 fn emit_uniform_grid(
     top: &CubicBez,
     bottom: &CubicBez,
@@ -847,7 +848,7 @@ pub(super) fn coons_cell_grids(
         emit_uniform_grid(&top, &bottom, &left, &right, u_span, v_span, chord, &mut grid);
         return;
     }
-    let depth = leaves.iter().map(|l| l.depth).max().unwrap_or(0) as u32;
+    let depth = leaves.iter().map(|l| l.depth).max().unwrap_or(0);
     let tiles = 1_usize << depth;
     // The most pixels a piece of this cell moves per step of `u` or
     // `v`, so the shared grid is fine enough for the worst piece.
@@ -935,6 +936,7 @@ fn quad_off_window(
 /// cell's own `(u, v)`, handed to `paint` in batches. Pieces off the
 /// picture are not sampled; neighbouring pieces share vertices bit
 /// for bit.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mesh_cell_triangles(
     top: CubicBez,
     bottom: CubicBez,

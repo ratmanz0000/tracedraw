@@ -4083,6 +4083,13 @@ mod tests {
         overlay_frame(&ctx, &mut app);
         // The page without the text, once.
         overlay_frame(&ctx, &mut app);
+        // Start counting only after the asynchronous background is ready.
+        let start = std::time::Instant::now();
+        while app.raster.borrow().drawing() {
+            assert!(start.elapsed().as_secs() < 30, "background did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            overlay_frame(&ctx, &mut app);
+        }
         let renders = app.raster.borrow().render_count();
         for ch in ["!", "?"] {
             app.text_insert(ch);

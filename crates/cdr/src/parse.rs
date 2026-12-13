@@ -8295,7 +8295,12 @@ fn decode_bitmap_inner(
                 if let Some((_, ((((r_band, c_band), m_band), y_band), k_band))) = first {
                     fill_band(0, r_band, Some([c_band, m_band, y_band, k_band]));
                 }
-                tasks.into_iter().fold(true, |ok, task| task.join().is_ok() && ok)
+                // Join every worker even if one has failed.
+                let mut ok = true;
+                for task in tasks {
+                    ok &= task.join().is_ok();
+                }
+                ok
             })
         } else {
             std::thread::scope(|scope| {
@@ -8312,7 +8317,12 @@ fn decode_bitmap_inner(
                 if let Some((_, r_band)) = first {
                     fill_band(0, r_band, None);
                 }
-                tasks.into_iter().fold(true, |ok, task| task.join().is_ok() && ok)
+                // Join every worker even if one has failed.
+                let mut ok = true;
+                for task in tasks {
+                    ok &= task.join().is_ok();
+                }
+                ok
             })
         };
         if !filled {
