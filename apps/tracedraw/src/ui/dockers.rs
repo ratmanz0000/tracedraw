@@ -2650,7 +2650,6 @@ fn properties_panel(app: &mut App, ui: &mut Ui, scrolling_header: bool) {
     let content = |ui: &mut Ui| {
         let jump = jump.map(|i| if i == 0 { "fill" } else { "outline" });
         ui.set_max_width(ui.available_width());
-        ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.min(4.0);
         crate::ui::docker_form::begin_page(ui);
         properties_content(app, ui, (&shapes, text.as_ref()), sections, corners, jump);
         crate::ui::docker_form::end_page(ui);
@@ -2717,8 +2716,6 @@ fn properties_content(
     let classic = app.settings.properties_classic;
     let ids: Vec<&str> = sections.iter().map(|(id, _, _)| *id).collect();
     let tab = classic::shown_tab(app, &ids);
-    #[cfg(test)]
-    let panel_right = ui.max_rect().right();
     let text_inline = !classic && ids.contains(&"character") && !app.settings.properties_closed.iter().any(|id| id == "character");
     for (id, key, _) in sections {
         if text_inline && matches!(id, "paragraph" | "frame") { continue; }
@@ -3014,10 +3011,6 @@ fn properties_content(
             }
             "summary" => summary_section(app, ui, shapes),
             _ => {}
-        }
-        #[cfg(test)]
-        if ui.min_rect().right() > panel_right + 0.5 {
-            eprintln!("Properties overflow through {id}: {:?} beyond {panel_right}", ui.min_rect());
         }
         ui.add_space(6.0);
     }
@@ -4026,13 +4019,7 @@ fn prop_label(ui: &mut Ui, key: &str) {
     let text = tr(key);
     let text = text.trim_end_matches([':', '\u{ff1a}']).to_owned();
     let before = ui.cursor().min.x;
-    ui.allocate_ui_with_layout(
-        egui::vec2(PROP_LABEL_W, ui.spacing().interact_size.y),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).color(Tokens::text_dim())).wrap());
-        },
-    );
+    ui.label(egui::RichText::new(text).color(Tokens::text_dim()));
     let used = ui.cursor().min.x - before;
     if used < PROP_LABEL_W {
         ui.add_space(PROP_LABEL_W - used);
@@ -6172,6 +6159,15 @@ fn outline_editor_mixed(
     live: bool,
     compact: Option<(OutlineControls, &mut PatternPickers<'_>)>,
 ) -> bool {
+    #[cfg(test)]
+    let trace_width = {
+        let edge = ui.max_rect().right();
+        move |ui: &Ui, row: &str| {
+            if ui.min_rect().right() > edge + 0.5 {
+                eprintln!("Outline overflow through {row}: {:?} beyond {edge}", ui.min_rect());
+            }
+        }
+    };
     let dense = compact.is_some();
     let controls = compact
         .as_ref()
@@ -6280,6 +6276,8 @@ fn outline_editor_mixed(
         *stroke = None;
     }
     if let Some(s) = stroke {
+        #[cfg(test)]
+        trace_width(ui, "paint");
         let width_mixed = mix.has(StrokeField::Width);
         if dense {
             ui.horizontal(|ui| {
@@ -6414,6 +6412,8 @@ fn outline_editor_mixed(
         // The choices of a row are pictures, as in the Outline Pen
         // dialog, each named and described by its tip.
         use crate::ui::outline_pen::{pic_button_tipped, Pic};
+        #[cfg(test)]
+        trace_width(ui, "width");
         let choice_tip = |n: &str| {
             format!(
                 "{}\n{}. {}",
@@ -6452,6 +6452,8 @@ fn outline_editor_mixed(
                 }
             });
         }
+        #[cfg(test)]
+        trace_width(ui, "caps");
         if controls.corners {
             ui.horizontal_wrapped(|ui| {
                 prop_label(ui, "docker.corners");
@@ -6482,6 +6484,7 @@ fn outline_editor_mixed(
                 }
                 if s.join == tracedraw_core::LineJoin::Miter {
                     if !dense {
+                        ui.end_row();
                         ui.label(tr("docker.miter_limit"));
                     }
                     if ui
@@ -6503,11 +6506,20 @@ fn outline_editor_mixed(
                 }
             });
         }
+        #[cfg(test)]
+        trace_width(ui, "join");
         if controls.open {
             if !dense || compact_outline(ui.ctx()) == Some(true) {
                 group_heading(ui, "docker.group_arrowheads");
             }
-            ui.horizontal_wrapped(|ui| {
+            // A localized arrow name and the editor button must fit as a pair.
+            // Give each end its own row in the full panel.
+            let layout = if dense {
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)
+            } else {
+                egui::Layout::top_down(egui::Align::Min)
+            };
+            ui.with_layout(layout, |ui| {
                 for (field, id, key) in [
                     (StrokeField::StartArrow, "Start", "docker.arrow_start"),
                     (StrokeField::EndArrow, "End", "docker.arrow_end"),
@@ -6515,7 +6527,10 @@ fn outline_editor_mixed(
                     let end = field == StrokeField::EndArrow;
                     // With Share attributes on the end follows the start.
                     let enabled = !end || !s.share_arrowheads;
-                    ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
                         if dense {
                             ui.label(tr(key));
                         }
@@ -6570,6 +6585,8 @@ fn outline_editor_mixed(
                 }
             }
         }
+        #[cfg(test)]
+        trace_width(ui, "arrows");
         if dense {
             changed |= outline_dash_picker(ui, s, lib, mix, touched);
         } else {
@@ -6653,6 +6670,8 @@ fn outline_editor_mixed(
                 crate::ui::line_style::request(ui);
             }
         });
+        #[cfg(test)]
+        trace_width(ui, "dashes");
         if controls.closed {
             if !dense {
                 group_heading(ui, "docker.group_position");
@@ -6711,6 +6730,8 @@ fn outline_editor_mixed(
         // common ones are found at a glance (#487): open at first when
         // one of them is set away from its default or differs between
         // the objects, so nothing set is hidden.
+        #[cfg(test)]
+        trace_width(ui, "position");
         let advanced_set = s.stretch != 1.0
             || s.nib_angle != 0.0
             || [StrokeField::Stretch, StrokeField::NibAngle]
