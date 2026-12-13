@@ -239,7 +239,7 @@ mod tests {
             parts.into_inner()
         };
         let mut pieces = Vec::new();
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        let _ = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {
             pieces.clear();
             for ([x, y], tile) in render(&doc) {
                 let [w, h] = tile.size.map(|v| v as u32);
@@ -274,7 +274,7 @@ mod tests {
             .paint(changed.clone(), page, &opts, [old, new], None, &cancel)
             .expect("damage patch");
         let mut update = Some(update);
-        let out = ctx.run_ui(egui::RawInput::default(), |_| {
+        let out = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {
             if let Some(update) = update.take() {
                 assert!(raster.accept_moved_parts(update, &request, CANVAS_FILTER));
             }

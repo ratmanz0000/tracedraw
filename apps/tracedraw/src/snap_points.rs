@@ -797,7 +797,11 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
                 if !index.map_or_else(|| path.bounding_box(), |i| i.bounds).inflate(tol, tol).contains(p) {
                     continue;
                 }
-                let nearby = || index.into_iter().flat_map(|i| &i.blocks).filter(|b| b.bounds.inflate(tol, tol).contains(p));
+                let nearby = || index.into_iter().flat_map(|i| &i.blocks).filter(|b| {
+                    // kurbo rectangles exclude the far edge. Target distances include it.
+                    let r = b.bounds.inflate(tol, tol);
+                    p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1
+                });
                 if modes.node && points {
                     let nodes = if index.is_some() { near_nodes(nearby().flat_map(|b| b.elements(path)), p, tol) } else { nodes_near(path, p, tol) };
                     for n in nodes {

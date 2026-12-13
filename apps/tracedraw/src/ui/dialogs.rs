@@ -421,7 +421,7 @@ pub(crate) fn supersample_combo(ui: &mut Ui, supersample: &mut u8, salt: &str) {
                 4,
                 format!("{} (4x)", tr("opt_raster.best")),
             );
-        });
+        }).response.rich_tip(crate::ui::tips::keyed("dialog.convert_anti_alias_desc"));
 }
 
 /// The units a bitmap export's size is shown and typed in, with their

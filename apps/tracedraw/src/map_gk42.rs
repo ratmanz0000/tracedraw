@@ -11,6 +11,7 @@
 //! the apply and reset buttons. See the module docs of
 //! `tracedraw_core::gk42` for the marker maths.
 
+use crate::ui::btn_icons::IconUi;
 use crate::app::App;
 use crate::i18n::{tr, trf};
 use crate::theme::Tokens;
@@ -737,7 +738,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         if on {
             capture = capture.fill(Tokens::tool_active());
         }
-        if ui.add(capture).clicked() {
+        if ui.add(capture).rich_tip(keyed(label)).clicked() {
             set_mode(app, !on);
         }
         if on {
@@ -750,10 +751,10 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             }
         }
     });
-    ui.menu_button(tr("gk42.cursor_display"), |ui| {
+    ui.imenu_button("gk42.cursor_display", |ui| {
         ui.checkbox(&mut app.map_gk42.show_cursor_square, tr("gk42.cursor_square"));
         ui.checkbox(&mut app.map_gk42.show_cursor_xy, tr("gk42.cursor_xy"));
-    });
+    }).response.rich_tip(keyed("gk42.cursor_display"));
     if let Some((t, _)) = &preview {
         if t.reverses_orientation() {
             ui.label(rt(tr("gk42.mirrored_hint")).color(Color32::from_rgb(226, 172, 83)));
@@ -847,7 +848,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     let can_apply = next_step(app) == 3 && draft_error.is_none();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr("gk42.reset"))
+            .ibutton("gk42.reset")
             .rich_tip(keyed("gk42.reset"))
             .clicked()
         {
@@ -856,9 +857,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             .add_enabled(
                 can_apply,
                 if can_apply {
-                    egui::Button::new(tr("gk42.apply")).fill(Tokens::tool_active())
+                    crate::ui::btn_icons::Ib::new("gk42.apply").selected(true)
                 } else {
-                    egui::Button::new(tr("gk42.apply"))
+                    crate::ui::btn_icons::Ib::new("gk42.apply")
                 },
             )
             .rich_tip_always(keyed("gk42.apply"))
@@ -885,12 +886,12 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
         let st = &mut app.map_gk42;
         if ui
-            .add_enabled(!st.picked.is_empty(), egui::Button::new(tr("gk42.clear")))
+            .add_enabled(!st.picked.is_empty(), crate::ui::btn_icons::Ib::new("gk42.clear"))
             .clicked()
         {
             st.cleared_points = std::mem::take(&mut st.picked);
         }
-        if !st.cleared_points.is_empty() && ui.button(tr("gk42.restore_points")).clicked() {
+        if !st.cleared_points.is_empty() && ui.ibutton("gk42.restore_points").clicked() {
             st.cleared_points.append(&mut st.picked);
             st.picked = std::mem::take(&mut st.cleared_points);
         }

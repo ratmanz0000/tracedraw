@@ -3919,13 +3919,21 @@ fn the_node_menus_delete_with_a_chosen_node_takes_the_node_not_the_object() {
 /// (#1982).
 #[test]
 fn delete_with_the_shape_tool_and_no_node_chosen_removes_the_object() {
-    for route in DELETE_ROUTES {
-        let (_, mut app, id) = delete_by(route, || a_curve_with_the_shape_tool(false));
-        assert_eq!(curve_nodes(&app, id), None, "{route:?}: the object went");
-        assert!(app.selection.is_empty(), "{route:?}");
-        app.undo();
-        assert_eq!(curve_nodes(&app, id), Some(4), "{route:?}: one undo step");
-    }
+    // Debug builds retain several large App temporaries across the delete routes.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            for route in DELETE_ROUTES {
+                let (_, mut app, id) = delete_by(route, || a_curve_with_the_shape_tool(false));
+                assert_eq!(curve_nodes(&app, id), None, "{route:?}: the object went");
+                assert!(app.selection.is_empty(), "{route:?}");
+                app.undo();
+                assert_eq!(curve_nodes(&app, id), Some(4), "{route:?}: one undo step");
+            }
+        })
+        .expect("start deletion test")
+        .join()
+        .expect("all deletion routes");
 }
 
 #[test]

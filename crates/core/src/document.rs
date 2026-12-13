@@ -5737,6 +5737,12 @@ impl Shape {
                 bg.stroke = None;
                 out.push(bg);
             }
+            if let Some(graphic) = cell.graphic.as_deref() {
+                if let Some(mut placed) = graphic.placed(t.inner_box(r), cell.align, cell.valign) {
+                    placed.id = placeholder;
+                    out.push(placed);
+                }
+            }
             if !cell.text.is_empty() {
                 let inner = t.inner_box(r);
                 let mut tx = Shape::new(

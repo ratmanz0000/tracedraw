@@ -5020,7 +5020,7 @@ impl Raster {
             let mut append = |old: &Key, area, texture: &TextureHandle| {
                 if usable_scale(old.zoom) && old.same_but_view(key, true) {
                     let at = view.rect_to_screen(area);
-                    if at.intersect(wanted).is_positive() {
+                    if at.intersect(wanted).is_positive() && !ordinary.contains(&(texture.id(), at)) {
                         ordinary.push((texture.id(), at));
                     }
                 }
@@ -7983,10 +7983,11 @@ mod tests {
             approximate: None, pan_parts: None, pan_viewport_ready: None,
             filter: CANVAS_FILTER, fine: false,
         });
-        let (_, changes) = pass_with_delta(&ctx, &mut raster, &doc, &view, rect, 1.);
+        let (_, mut changes) = pass_with_delta(&ctx, &mut raster, &doc, &view, rect, 1.);
         assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(raster.render_count(), before);
         assert!(changes.set.keys().all(|id| *id == TextureId::Managed(0)));
+        changes.clear();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8006,16 +8007,17 @@ mod tests {
             assert!(!raster.focus_entry_pieces(&view, rect).is_empty());
         }
         // Give the isolated renderer its own texture.
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::raster::test_frame(&ctx, egui::RawInput::default(), |ui| {
             let _ = raster.texture(ui.ctx(), &doc, page, &view, rect, None, 1,
                 false, false, false, false, Some((vec![], 0.5)), None);
         });
         let before = raster.render_count();
         raster.sync_group_focus(false, 1, page, 1);
-        let (_, changes) = pass_with_delta(&ctx, &mut raster, &doc, &view, rect, 1.);
+        let (_, mut changes) = pass_with_delta(&ctx, &mut raster, &doc, &view, rect, 1.);
         assert_eq!(raster.render_count(), before);
         assert!(raster.job.is_none());
         assert!(changes.set.keys().all(|id| *id == TextureId::Managed(0)));
+        changes.clear();
         assert_eq!(raster.strict_frame(&view, 1., rect).0, exact);
     }
 
@@ -8473,12 +8475,12 @@ mod tests {
         };
         let old = PageRect::new(0.0, 0.0, 8.0, 6.0);
         let next = PageRect::new(2.0, 0.0, 10.0, 6.0);
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        let _ = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {
             raster.accept_picture(&ctx, ColorImage::filled([8, 6], egui::Color32::GREEN),
                 TextureOptions::LINEAR, key.clone(), Some(old), None, true);
         });
         let base = raster.texture.as_ref().expect("base").id();
-        let out = ctx.run_ui(egui::RawInput::default(), |_| {
+        let out = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {
             let image = ColorImage::filled([8, 6], egui::Color32::GREEN);
             assert!(raster.accept_pan_viewport_shared(
                 &ctx, image, TextureOptions::LINEAR, &key, next, [0, 0, 6, 6], 1.0,
@@ -8580,7 +8582,7 @@ mod tests {
             pixels: pixels.clone(),
             patches: vec![patch()],
         };
-        let output = ctx.run_ui(egui::RawInput::default(), |_| {
+        let output = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {
             assert!(!raster.accept_moved_picture(result(TextureId::User(42)),
                 TextureOptions::LINEAR, requested.clone()));
             assert_eq!(raster.key.as_ref(), Some(&old));
@@ -8646,13 +8648,13 @@ mod tests {
         apply_move_patches(&mut image, &patches).expect("valid patches");
         let pixels = std::sync::Arc::new(image);
         // Drain the initial upload so the new deltas describe only this move.
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let _ = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {});
         assert!(raster.accept_moved_picture(
             MovedPicture { base, pixels: pixels.clone(), patches },
             CANVAS_FILTER,
             request.clone(),
         ));
-        let frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let frame = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {});
         let updates: Vec<_> = frame.textures_delta.set.get(&texture).expect("existing texture")
             .iter().map(|delta| delta.pos).collect();
         assert_eq!(updates, [Some([4, 8]), Some([38, 20])]);
@@ -9196,7 +9198,7 @@ mod tests {
         };
         let mut frame = || {
             let mut picture = None;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = crate::raster::test_frame(&ctx, egui::RawInput::default(), |ui| {
                 picture = raster.texture(ui.ctx(), &doc, page, &view, screen, None,
                     1, false, false, true, false, None, None);
             });
@@ -9528,7 +9530,7 @@ mod tests {
         let count = raster.render_count();
         raster.zoom_target = Some(a);
         for (display, backing) in [(&b, viewport.expand(8.0)), (&a, viewport)] {
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::raster::test_frame(&ctx, egui::RawInput::default(), |ui| {
                 assert!(raster.texture(ui.ctx(), &doc, page, display, backing, None, 1,
                     false, false, false, false, None, None).is_some());
                 let regions = raster.strict_regions(&a, 1.25, viewport);
@@ -9559,7 +9561,7 @@ mod tests {
         let mut done = false;
         for i in 0..400 {
             let input = egui::RawInput { time: Some(5.0 + f64::from(i) * 0.01), ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
+            let output = crate::raster::test_frame(&ctx, input, |ui| {
                 raster.texture(ui.ctx(), &doc, page, &pan, viewport, None, 1,
                     false, false, false, false, None, None);
                 done = raster.job.is_none() && regions_cover(viewport,
@@ -10432,7 +10434,7 @@ mod tests {
         let mut raster = Raster::default();
         let frame = |raster: &mut Raster, doc: &std::sync::Arc<Document>, revision, preview: Option<Affine>| {
             raster.snapshot = Some(doc.clone());
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = crate::raster::test_frame(&ctx, egui::RawInput::default(), |ui| {
                 raster.texture(ui.ctx(), doc, page, &view, rect,
                     preview.map(|t| (vec![id], t)), revision, false, false, false, false, None, None);
             });
@@ -11268,4 +11270,30 @@ fn transform_preview_stale_picture_does_not_hide_outline() {
     assert!(!raster.shows_transform(texture, page, 2, &[id], first));
     raster.picture_failed = true;
     assert!(!raster.shows_transform(texture, page, 1, &[id], first));
+}
+
+// Headless frames have no backend to consume the texture operations.
+// Keep them available for assertions, then acknowledge them on every exit.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+struct TestFrame(egui::FullOutput);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl std::ops::Deref for TestFrame {
+    type Target = egui::FullOutput;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Drop for TestFrame {
+    fn drop(&mut self) {
+        self.0.textures_delta.clear();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn test_frame(ctx: &egui::Context, input: egui::RawInput, paint: impl FnMut(&mut egui::Ui)) -> TestFrame {
+    TestFrame(ctx.run_ui(input, paint))
 }

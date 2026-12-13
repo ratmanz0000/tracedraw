@@ -1920,9 +1920,13 @@ impl App {
                         let size = tracedraw_core::geometry::Size::new(
                             f64::from(w) * 25.4 / dx, f64::from(h) * 25.4 / dy,
                         );
-                        let cmd = self.localized_page(size);
-                        self.run(cmd);
-                        self.page = self.doc().pages.last().ok_or("no page")?.id;
+                        // Import the first frame onto the current page. Only subsequent
+                        // frames append pages, all in the same undo group.
+                        if i != 0 {
+                            let cmd = self.localized_page(size);
+                            self.run(cmd);
+                            self.page = self.doc().pages.last().ok_or("no page")?.id;
+                        }
                         self.fit_pending = true;
                         let name = Some(format!("{} ({})", path.file_name().unwrap_or_default().to_string_lossy(), i + 1));
                         let id = if let Some(png) = crate::bitmap_file::encode_as(&picture.rgba, picture.mode) {

@@ -6116,7 +6116,7 @@ pub(crate) mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 300.0))),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut act = Actions { thumb_size: 24.0, collect_range, ..Default::default() };
                 let h = (act.thumb_size + 6.0).max(ROW_H);
@@ -6133,6 +6133,7 @@ pub(crate) mod tests {
                 let (next_id, next_rect) = ui.allocate_space(Vec2::splat(10.0));
                 outcome = Some((act.row_order, act.object_rows, next_id, next_rect));
             });
+            output.textures_delta.clear();
             outcome.expect("rows are laid out")
         };
         for scroll in [0, 1500, 3490, 3505] {
@@ -7435,7 +7436,7 @@ pub(crate) mod tests {
         let a = app.new_shape(rect_kind()).expect("first");
         let b = app.new_shape(rect_kind()).expect("second");
         let c = app.new_shape(rect_kind()).expect("third");
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.selection = vec![a, b];
             let (first, _) = remember_selection(&app, ui);
             let (again, changed) = remember_selection(&app, ui);
@@ -7451,6 +7452,7 @@ pub(crate) mod tests {
             let (_, changed) = remember_selection(&app, ui);
             assert_eq!(scroll_target(&app, ui, changed), Some(c));
         });
+        output.textures_delta.clear();
     }
 
     #[test]

@@ -649,7 +649,6 @@ fn perspective_shadow(
 /// A drop shadow record read (see `Ctx::drop_shadow_record`).
 enum CdrShadow {
     Outer(tracedraw_core::document::Shadow),
-    Inner(Box<tracedraw_core::live::Effect>),
     /// A record of kind 4 (versions 23 on): an inner shadow when its
     /// group stands before its object, a perspective shadow when it
     /// follows it (#5506), or a flat drop shadow there when the record's
@@ -5271,7 +5270,7 @@ impl<'a> Ctx<'a> {
                     opacity,
                     blur,
                     merge,
-                    spread: 0.0,
+                    spread: f64::from(self.reader_at(rec, 32).u32()?.min(100)) / 100.0,
                 }),
                 tracedraw_core::document::Shadow {
                     offset: cast,
@@ -5284,27 +5283,14 @@ impl<'a> Ctx<'a> {
                 },
             ));
         }
-        Some(if inner {
-            // Depth is a percentage. Map it to the native spread control.
-            let spread = f64::from(self.reader_at(rec, 32).u32()?.min(100)) / 100.0;
-            CdrShadow::Inner(Box::new(tracedraw_core::live::Effect::InnerShadow {
-                offset,
-                color,
-                opacity,
-                blur,
-                merge,
-                spread,
-            }))
-        } else {
-            CdrShadow::Outer(tracedraw_core::document::Shadow {
-                offset,
-                opacity,
-                blur,
-                color,
-                merge,
-                ..Default::default()
-            })
-        })
+        Some(CdrShadow::Outer(tracedraw_core::document::Shadow {
+            offset,
+            opacity,
+            blur,
+            color,
+            merge,
+            ..Default::default()
+        }))
     }
 
     /// The number (`spnd`) of the object a linked group is linked to in
@@ -6873,7 +6859,7 @@ impl<'a> Ctx<'a> {
                     sh.offset = carry(sh.offset);
                     s.shadow = Some(sh);
                 }
-                CdrShadow::Inner(mut effect) | CdrShadow::InnerOrPerspective(mut effect, _) => {
+                CdrShadow::InnerOrPerspective(mut effect, _) => {
                     if let tracedraw_core::live::Effect::InnerShadow { offset, .. } = effect.as_mut() {
                         *offset = carry(*offset);
                     }

@@ -1049,7 +1049,7 @@ impl App {
                 within(&path)
             }
         };
-        if (filled || self.settings.treat_all_filled) && inside() {
+        if close_open && (filled || self.settings.treat_all_filled) && inside() {
             return true;
         }
         crate::canvas::path_within(&path, p, (tol * 1.5).max(half + tol))

@@ -487,6 +487,7 @@ fn export_options(ui: &mut Ui, q: &mut QuickExportState, ext: &str, raster: bool
             ui.checkbox(&mut q.export.anti_alias, tr("quick_export.smooth"))
                 .rich_tip(keyed("quick_export.smooth_desc"));
             ui.add_enabled_ui(q.export.anti_alias, |ui| {
+                ui.set_max_width(60.0);
                 supersample_combo(ui, &mut q.export.supersample, "quick_export_ss");
             });
         }

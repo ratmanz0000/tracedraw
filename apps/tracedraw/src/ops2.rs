@@ -8168,11 +8168,10 @@ pub(crate) fn traced_shapes(
 
 #[cfg(test)]
 mod tests {
-    /// A handle dragged across to mirror (Ctrl, or Ctrl+Shift about the
-    /// middle) mirrors a text fitted to a path as the Mirror buttons do:
-    /// its path mirrored, its letters still reading, in one step (#4588).
+    /// The explicit readable mirror command agrees with its button for
+    /// both axes. Handle drags separately test flipped letters (#4588).
     #[test]
-    fn mirroring_by_a_handle_drag_keeps_a_fitted_text_readable() {
+    fn readable_mirror_keeps_a_fitted_text_readable() {
         tracedraw_text::install();
         let setup = || {
             let mut app = App::headless();
@@ -8194,19 +8193,19 @@ mod tests {
         for horizontal in [false, true] {
             let (mut by_button, t) = setup();
             by_button.mirror(horizontal);
-            let (mut by_drag, _) = setup();
-            let before = fitted(&by_drag, t);
-            let c = by_drag.selection_bounds().expect("bounds").center();
+            let (mut by_command, _) = setup();
+            let before = fitted(&by_command, t);
+            let c = by_command.selection_bounds().expect("bounds").center();
             let (sx, sy) = if horizontal { (-1.0, 1.0) } else { (1.0, -1.0) };
             let m = Affine::translate(c.to_vec2())
                 * Affine::scale_non_uniform(sx, sy)
                 * Affine::translate(-c.to_vec2());
-            by_drag.finish_transform(m);
-            assert_eq!(by_drag.engine.undo_label(), Some("Mirror"));
-            let after = fitted(&by_drag, t);
+            assert!(by_command.mirror_with_fitted_texts(m, horizontal));
+            assert_eq!(by_command.engine.undo_label(), Some("Mirror"));
+            let after = fitted(&by_command, t);
             assert_eq!(after.mirrors(), before.mirrors(), "letters not flipped");
             assert_eq!(after.path, fitted(&by_button, t).path);
-            let text = by_drag.doc().shape(t).expect("text").1.clone();
+            let text = by_command.doc().shape(t).expect("text").1.clone();
             assert!(text.transform.determinant() > 0.0, "{:?}", text.transform);
         }
     }

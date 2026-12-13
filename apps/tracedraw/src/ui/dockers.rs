@@ -827,7 +827,7 @@ pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
         let size = fd.size;
         let place = std::mem::take(&mut fd.place);
         let mut window = egui::Window::new(tab_name_for(app, tab))
-            .id(egui::Id::new(("floating_docker", tab)))
+            .id(egui::Id::new(("floating_docker", tab.key())))
             .title_bar(false)
             .collapsible(false)
             .movable(false)
@@ -1952,7 +1952,7 @@ fn outline_part_opacity_row(app: &mut App, ui: &mut Ui) {
                 .range(0.0..=100.0)
                 .suffix(" %")
                 .mixed(mixed),
-        ).changed()
+        ).rich_tip(crate::ui::tips::keyed("docker.outline_opacity")).changed()
     }).inner;
     if changed {
         let changes = targets.iter().filter(|s| s.stroke.is_some()).map(|s| {
@@ -1981,7 +1981,7 @@ fn outline_object_opacity_row(app: &mut App, ui: &mut Ui) {
         ui.add(crate::ui::field::NumField::new(&mut opacity)
             .range(0.0..=100.0)
             .suffix(" %")
-            .mixed(mixed)).changed()
+            .mixed(mixed)).rich_tip(crate::ui::tips::keyed("docker.object_opacity")).changed()
     }).inner;
     if changed {
         app.run(Command::SetOpacity {
@@ -2772,7 +2772,7 @@ fn properties_content(
                         &mix,
                         &mut touched,
                         true,
-                        Some((controls, &mut pickers)),
+                        compact.then_some((controls, &mut pickers)),
                     );
                     let action = pickers.action;
                     let file = pickers.file.take();
@@ -2824,7 +2824,7 @@ fn properties_content(
                 if classic {
                     ui.separator();
                 }
-                if classic {
+                if classic || !compact {
                     object_opacity_row(app, ui, "outline");
                 } else {
                     if has {
@@ -2963,9 +2963,13 @@ fn properties_content(
                 if let Some(target) = text {
                     app.sync_text_defaults_from(target.id);
                     let single = shapes.len() == 1 && first.id == target.id;
-                    ui.push_id("prop_char", |ui| {
-                        crate::ui::text_docker::compact_properties(app, ui, target, single);
-                    });
+                    if app.settings.properties_text_everyday {
+                        text_everyday_first(app, ui, target);
+                    } else {
+                        ui.push_id("prop_char", |ui| {
+                            crate::ui::text_docker::compact_properties(app, ui, target, single);
+                        });
+                    }
                 }
             }
             "paragraph" | "frame" => {
@@ -6057,6 +6061,7 @@ fn outline_dash_picker(
     ui.horizontal(|ui| {
         prop_label(ui, "docker.dash");
         let (rect, response) = ui.allocate_exact_size(egui::vec2(90.0, 24.0), egui::Sense::click());
+        let response = response.rich_tip(crate::ui::tips::keyed("docker.dash"));
         crate::theme::paint_icon_button(ui.painter(), rect, response.hovered(), false);
         outline_dropdown_chrome(ui, rect);
         if !mix.has(StrokeField::Dash) {
@@ -6301,7 +6306,7 @@ fn outline_editor_mixed(
                             touched.push(StrokeField::Width);
                             changed = true;
                         }
-                    });
+                    }).response.rich_tip(crate::ui::tips::keyed("toolbar.outline_width"));
                 if let Some(unit) =
                     crate::ui::propbar::outline_unit_combo(ui, "outline_units_docker", u)
                 {
@@ -6465,7 +6470,7 @@ fn outline_editor_mixed(
             });
         }
         if controls.open {
-            if !dense {
+            if !dense || compact_outline(ui.ctx()) == Some(true) {
                 group_heading(ui, "docker.group_arrowheads");
             }
             ui.horizontal_wrapped(|ui| {
@@ -8933,6 +8938,7 @@ pub(crate) mod tests {
         path.line_to((30.0, 0.0));
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.properties_compact = true;
         app.show_welcome = false;
         app.show_dockers = true;
         app.docker_tab = DockerTab::Properties;
@@ -8974,6 +8980,7 @@ pub(crate) mod tests {
     fn every_outline_option_is_in_the_properties_docker() {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
+        app.settings.properties_compact = true;
         app.show_welcome = false;
         app.settings.autocorrect.enabled = false;
         app.settings.properties_closed.clear();

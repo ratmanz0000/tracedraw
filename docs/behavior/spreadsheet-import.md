@@ -34,12 +34,28 @@ import), selected, one undo step.
 
 ## Embed a workbook on the canvas
 
-Object > Insert Object > Embed File shows the first worksheet of an XLSX
-as a table centred in the view. The preview covers A1:AF128 at most,
-trimming trailing blank rows and columns. It uses the normal table import
-layout and cached values. Unsupported number formats show stored numbers.
-It does not recalculate formulas or reproduce workbook styles.
-An empty or unreadable preview uses the file name box.
+Object > Insert Object > Embed File lets you pick a worksheet and an
+inclusive A1 range such as B3:F20. A blank range follows the used area
+on each refresh, including cells far from A1. An explicit range retains
+empty edges. The preview is limited to 512 rows, 256 columns and 16,384
+cells in total. An automatic preview that exceeds these limits displays
+a warning. Choose a smaller explicit range to view another area.
+The sheet name and range are stored with the preview in the drawing.
+
+The first cell of a merge supplies its text and
+appearance. Merges stop at the preview boundary. The preview reads cell
+font names, point sizes, bold, italic, underline, strikeout, text colours
+and solid fills. It resolves RGB, indexed and theme colours with tint.
+
+Row heights convert from points to millimetres. Column widths use the
+maximum digit width of the Normal font at 96 dpi. Missing fonts may change
+spacing. Hidden dimensions, patterned fills, rich text runs and conditional
+formatting are not reproduced. Formulas use cached values. Common date, percentage and currency formats use the
+stored numeric values. Serial dates respect the workbook's 1900 or 1904
+epoch. Month names are English and numeric separators are invariant.
+Unsupported preview formats show stored numbers. Select another sheet or
+range if automatic detection finds no cells. Unreadable attachments
+without a worksheet list retain the file name box.
 
 The complete workbook stays attached to the group in the drawing.
 On desktop, double-click the group to open the workbook. Saving in the
@@ -68,7 +84,7 @@ within the range. It does not import the preview's formatting. The
 workbook stays attached in the TraceDraw document (`.tdraw`), and Undo
 restores the preview in one step.
 Cancelling or entering an invalid range leaves the preview untouched.
-General numbers and integer zero padding are supported. A selected cell
+General numbers, integer zero padding and common dates, percentages and currencies are supported. A selected cell
 whose number format cannot be recovered leaves the preview unchanged.
 This is an import feature. Saving a `.cdr` does not write a spreadsheet
 OLE object.
@@ -90,3 +106,50 @@ workbook keeps its preview.
 and keeps the attached workbook, including empty cells at the edge of
 the range. An invalid range leaves the preview in place. Undo restores
 the preview.
+
+## Linked workbooks and paste
+
+On desktop, copy one XLSX file and press Ctrl+V or use Embed File.
+Choose a sheet and range, then optionally enable the source link. The
+drawing stores a snapshot and a random key. The path stays in local
+settings. A copy of the drawing on the same profile shares the link.
+The editor checks modification times once a second. A missing source
+leaves the snapshot in place. Opening a linked object opens its source.
+Unlink workbook keeps the current snapshot. Undo restores the link.
+
+Paste cells as an XLSX object is off by default. Enable it beside Embed
+File to wrap pasted table values and merges in a new workbook. Clipboard
+cells do not carry the source workbook, formulas or all formatting.
+
+## Chart and picture previews
+
+A picture or chart appears above the grid when its starting cell is in
+the selected range. Offsets and extents use 36,000 EMU per millimetre.
+The reader accepts embedded PNG and JPEG files. It prefers a supplied
+raster fallback in the same anchor to preserve the original appearance.
+External image links are ignored.
+
+The preview uses cached series values. It draws chart and axis titles,
+category labels, legend entries, and requested point values, names and
+percentages. Font substitution uses the normal text engine. Explicit
+colours, theme accents, solid fills, linear gradients on rectangular
+regions, marker shapes, line colours and widths are supported in part.
+
+The renderer covers columns and bars, lines, areas, pies, rings, radar,
+scatter, bubble, stock and common combinations on one scale. It also
+provides simplified previews for waterfall, funnel, treemap, sunburst,
+box plots, histograms and Pareto charts with cached extended chart data.
+Stacked bars and areas accumulate positive and negative values separately.
+Percent stacking divides by the total absolute value of the same sign.
+Box plots sample the sorted values at quarter intervals. Histograms use
+the stored bin width or count, defaulting to the square root of the sample
+count rounded up, with at most 64 bins.
+
+The output is a static 640 by 360 raster. Three-dimensional variants
+use flat projections, surfaces use a colour grid and split pies use one
+pie. Geographic maps require a supplied picture. Secondary scales, some
+chart styles, exact label placement, effects and formula recalculation
+are not reproduced. A missing cache can leave a chart without a preview.
+The attached workbook is retained. Limits per worksheet are 48 anchors,
+24 MiB of asset data and 16 million decoded pixels. Each chart uses up
+to 12 series, 512 points per series and 160 text labels.
