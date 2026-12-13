@@ -1309,11 +1309,6 @@ pub struct Settings {
     /// focus back (#5550). Off at first.
     #[serde(default)]
     pub watch_fonts: bool,
-    /// Options > Edit: with several tables selected (a calendar's months),
-    /// the table bar and Table Styles change them all at once (#5558).
-    /// Off at first.
-    #[serde(default)]
-    pub table_style_many: bool,
     /// Options > Edit: Combine keeps texts as text also when they are
     /// sized apart or carry the same effects (#5574). Off at first.
     #[serde(default)]
@@ -3775,7 +3770,6 @@ impl Default for Settings {
             more_arrowheads: false,
             butt_shapes: false,
             watch_fonts: false,
-            table_style_many: false,
             combine_text_loose: false,
             paste_equations: false,
             upscale_simple: false,

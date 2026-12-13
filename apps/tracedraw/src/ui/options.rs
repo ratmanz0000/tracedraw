@@ -2144,14 +2144,6 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
             "options.butt_shapes_tip",
         ));
     ui.checkbox(
-        &mut app.settings.table_style_many,
-        tr("options.table_style_many"),
-    )
-    .rich_tip(crate::ui::tips::pair(
-        "options.table_style_many",
-        "options.table_style_many_tip",
-    ));
-    ui.checkbox(
         &mut app.settings.combine_text_loose,
         tr("options.combine_text_loose"),
     )

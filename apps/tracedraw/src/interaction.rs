@@ -5280,7 +5280,7 @@ impl App {
                 self.drag_copy = false;
                 self.drop_frame = None;
                 if let (Some(action), Some(target)) = (action, target) {
-                    self.copy_style_onto(target, action);
+                    self.copy_style_onto(target, action, None);
                 }
                 self.end_page_drag_group();
             }

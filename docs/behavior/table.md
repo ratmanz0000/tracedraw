@@ -22,6 +22,11 @@
   object fields (X, Y, W, H), without the hint, so its rows, columns,
   fill and borders change without a change of tool (#1680,
   `ui::table_bar::tests::a_table_selected_with_the_pick_tool_shows_the_table_fields`).
+- With several tables selected, including the months in a calendar
+  group, the property bar and Table Styles apply fills, borders,
+  margins, spacing, rounding and ready styles to every selected table
+  in one undo step. The controls show the first table's values. Rows
+  and Columns are available when a single table is selected (#6119).
 - Drag on empty canvas: a table with equal row heights and column
   widths filling the rectangle (a drag smaller than 1 mm either way
   draws nothing). Cells have a 1 mm margin on every side.

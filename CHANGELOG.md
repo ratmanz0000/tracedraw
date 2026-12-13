@@ -6,6 +6,7 @@ full, row-by-row status.
 
 ## Unreleased
 
+- Tables: the property bar and Table Styles apply to every selected table by default. Copy All Properties copies the appearance between tables, including calendar months in a group, and Insert Calendar offers a style for all months (#6119).
 - Performance: in the Objects panel a Shift+click or Shift+Ctrl+click range over many thousand objects selects at once; each row of the range was checked against every object already picked, which froze the window for seconds (#6216).
 - Fix: Simplified Chinese: about 150 texts that still showed in English are translated, among them Options > Display "Crosshair over crop handles", Options > General "Show a progress bar for every save and open" and Customization > Appearance "Coloured tool icons", the Page Overview layouts, the Mockup panel and the shape generators (#6213).
 - Performance: a large object filled with a picture pattern that needs a repeat cell (mirrored, shifted, rotated or overlapping tiles) builds that cell once on first view; each band of the progressive render built the same cell again at the same time, four times over on four cores (#6212).

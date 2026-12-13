@@ -332,6 +332,12 @@ target as a mesh fill given to it directly lies. It stayed where the
 source was, outside the target (#2896,
 `drop_menu::tests::copy_all_properties_fits_a_mesh_fill_to_the_target`).
 
+Between tables, Copy All Properties also copies the default fill and
+border, margins, spacing, rounded corners, and the fill, borders and
+text colour and weight of corresponding cells. The destination keeps
+its text, grid and dimensions. For a calendar, Ctrl+click the source
+month, then right-drag it onto the destination month (#6119).
+
 The four items that act on the object under the pointer are dimmed when
 there is none. A right click without a drag opens the context menu. A
 right click or a right-button drag on a selected object keeps the

@@ -387,6 +387,31 @@ pub fn is_top(v: &VerticalAlign) -> bool {
 }
 
 impl Table {
+    /// Border shown for the first side in a whole-table border set.
+    pub fn whole_table_border(&self, set: BorderSet) -> Option<&Stroke> {
+        if set != BorderSet::All {
+            let rows = self.rows();
+            let cols = self.cols();
+            let edge = self.cells.iter().find_map(|cell| {
+                CellSide::ALL.into_iter().find_map(|side| {
+                    let outside = match side {
+                        CellSide::Top => cell.row == 0,
+                        CellSide::Left => cell.col == 0,
+                        CellSide::Bottom => cell.row.saturating_add(cell.row_span) == rows,
+                        CellSide::Right => cell.col.saturating_add(cell.col_span) == cols,
+                    };
+                    set.takes(side, outside).then_some(cell.borders.side(side))
+                })
+            });
+            match edge {
+                Some(EdgeBorder::Stroke(stroke)) => return Some(stroke),
+                Some(EdgeBorder::None) => return None,
+                _ => {}
+            }
+        }
+        self.border.as_ref()
+    }
+
     /// The cells' texts as rows (#4146, #4143): a merged cell's text in
     /// its first row and column, the grid positions it covers empty.
     pub fn text_rows(&self) -> Vec<Vec<String>> {

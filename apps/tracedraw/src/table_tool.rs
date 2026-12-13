@@ -106,20 +106,24 @@ impl App {
     /// The table being edited with the Table tool, else the selected one,
     /// with its transform.
     pub fn table_target(&self) -> Option<(ShapeId, Affine, Table)> {
-        let id = match &self.table_edit {
-            Some(e) => e.shape,
-            None => match self.selected_table() {
-                Some((id, _)) => id,
-                // Several tables selected (a calendar's months), with the
-                // option on: the first stands for them all (#5558).
-                None => *self.many_tables()?.first()?,
-            },
-        };
-        let s = self.table_shape(id)?;
-        match &s.kind {
-            ShapeKind::Table(t) => Some((id, s.transform, t.clone())),
-            _ => None,
+        let id = self.table_target_id()?;
+        let table = self.table_ref(id)?;
+        let transform = self.doc().parent_transform(id)? * self.doc().find_shape(id)?.transform;
+        Some((id, transform, table.clone()))
+    }
+
+    /// The table the controls read. For a whole-table selection with
+    /// several tables, the first one supplies the displayed values.
+    pub fn table_target_id(&self) -> Option<ShapeId> {
+        if let Some(edit) = &self.table_edit {
+            return self.table_ref(edit.shape).map(|_| edit.shape);
         }
+        if let [id] = self.selection.as_slice() {
+            if self.table_ref(*id).is_some() {
+                return Some(*id);
+            }
+        }
+        self.many_tables()?.first().copied()
     }
 
     /// The selected cells of table `id`, or every cell when none are.
@@ -130,15 +134,17 @@ impl App {
         }
     }
 
-    /// The tables a table style change goes to (#5558, Options > Edit,
-    /// off at first): two or more tables selected, also inside selected
-    /// groups (a calendar is a group of one table per month), while no
-    /// table is being edited with the Table tool. `None` otherwise.
-    pub fn many_tables(&self) -> Option<Vec<ShapeId>> {
-        if !self.settings.table_style_many || self.table_edit.is_some() {
+    /// Two or more selected tables, including tables in selected groups.
+    /// While editing cells, styling stays in that table. Collect the
+    /// selection once so the bars can read it on every frame.
+    pub fn many_tables(&self) -> Option<std::rc::Rc<Vec<ShapeId>>> {
+        if self.selection.is_empty() || self.table_edit.is_some() {
             return None;
         }
         fn walk(s: &tracedraw_core::Shape, out: &mut Vec<ShapeId>) {
+            if !s.visible || s.locked {
+                return;
+            }
             match &s.kind {
                 ShapeKind::Table(_) => out.push(s.id),
                 ShapeKind::Group { children } => {
@@ -149,47 +155,51 @@ impl App {
                 _ => {}
             }
         }
-        let mut out = Vec::new();
-        for id in &self.selection {
-            if let Some(s) = self.doc().find_shape(*id) {
-                walk(s, &mut out);
+        let tables = self.from_selection("selected_tables", |shapes| {
+            let mut out = Vec::new();
+            for shape in shapes {
+                walk(shape, &mut out);
             }
-        }
-        out.dedup();
-        (out.len() >= 2).then_some(out)
+            let mut seen = std::collections::HashSet::new();
+            out.retain(|id| seen.insert(*id));
+            out
+        });
+        (tables.len() >= 2).then_some(tables)
     }
 
-    /// Store an edited table as one labelled undo step. With several
-    /// tables selected and the option on (#5558), what changed in the
-    /// table's look goes to the other selected tables too, in the same
-    /// step.
-    pub fn set_table_as(&mut self, id: ShapeId, mut t: Table, label: &'static str) {
-        if let Some(ids) = self.many_tables().filter(|ids| ids.contains(&id)) {
-            if let Some(before) = self.table_of(id) {
-                let mut cmds = Vec::new();
-                for other in ids {
-                    let new = if other == id {
-                        t.clone()
-                    } else {
-                        let Some(mut o) = self.table_of(other) else {
-                            continue;
-                        };
-                        crate::table_tool::copy_table_look(&before, &t, &mut o);
-                        o
-                    };
-                    let mut new = new;
-                    new.refit();
-                    cmds.push(Command::SetShapeKind {
-                        shape: other,
-                        kind: ShapeKind::Table(new),
+    /// Apply a styling action to each table's own cells and geometry,
+    /// recording any changes together.
+    pub fn style_tables(&mut self, label: &'static str, edit: impl Fn(ShapeId, &mut Table)) {
+        let mut commands = Vec::new();
+        let mut collect = |id| {
+            if let Some(before) = self.table_ref(id) {
+                let mut table = before.clone();
+                edit(id, &mut table);
+                if table != *before {
+                    commands.push(Command::SetShapeKind {
+                        shape: id,
+                        kind: ShapeKind::Table(table),
                     });
                 }
-                if let Err(e) = self.engine.run_batch(label, &cmds) {
-                    self.status = e.to_string();
-                }
-                return;
             }
+        };
+        if let Some(tables) = self.many_tables() {
+            tables.iter().copied().for_each(collect);
+        } else if let Some(id) = self.table_target_id() {
+            collect(id);
         }
+        let result = match commands.as_slice() {
+            [] => return,
+            [command] => self.engine.run_with_label(command, label),
+            _ => self.engine.run_batch(label, &commands),
+        };
+        if let Err(e) = result {
+            self.status = e.to_string();
+        }
+    }
+
+    /// Store a single edited table as one labelled undo step.
+    pub fn set_table_as(&mut self, id: ShapeId, mut t: Table, label: &'static str) {
         t.refit();
         if let Err(e) = self.engine.run_with_label(
             &Command::SetShapeKind {
@@ -203,9 +213,12 @@ impl App {
     }
 
     pub(crate) fn table_of(&self, id: ShapeId) -> Option<Table> {
-        let s = self.table_shape(id)?;
-        match &s.kind {
-            ShapeKind::Table(t) => Some(t.clone()),
+        self.table_ref(id).cloned()
+    }
+
+    pub(crate) fn table_ref(&self, id: ShapeId) -> Option<&Table> {
+        match &self.doc().find_shape(id)?.kind {
+            ShapeKind::Table(t) => Some(t),
             _ => None,
         }
     }
@@ -969,33 +982,49 @@ impl App {
     /// Set the chosen borders (`table_ui.border_set`) of the selected
     /// cells, or of every cell, to `border` (`None`: no border).
     pub fn table_apply_borders(&mut self, border: Option<Stroke>) {
-        let Some((id, _, mut t)) = self.table_target() else {
-            return;
-        };
-        let whole = !self.table_edit.as_ref().is_some_and(|e| e.shape == id);
         let set = self.table_ui.border_set;
-        if whole && set == BorderSet::All {
-            // The whole table: its border, and no cell keeps its own.
-            t.border = border;
-            for c in t.cells.iter_mut() {
-                c.borders = Default::default();
+        let edit = self.table_edit.as_ref().map(|e| (e.shape, e.cells.clone()));
+        self.style_tables("Cell Borders", |id, table| {
+            let edit = edit.as_ref().filter(|(shape, _)| *shape == id);
+            if edit.is_none() && set == BorderSet::All {
+                // The whole table: its border, and no cell keeps its own.
+                table.border.clone_from(&border);
+                for cell in &mut table.cells {
+                    cell.borders = Default::default();
+                }
+            } else {
+                let cells = edit
+                    .map(|(_, cells)| cells.as_slice())
+                    .filter(|cells| !cells.is_empty());
+                let edge = match &border {
+                    Some(stroke) => EdgeBorder::Stroke(Box::new(stroke.clone())),
+                    None => EdgeBorder::None,
+                };
+                match cells {
+                    Some(cells) => table.apply_borders(cells, set, edge),
+                    None => table.apply_borders(&table.all_cells(), set, edge),
+                }
             }
-            self.set_table_as(id, t, "Cell Borders");
-            return;
-        }
-        let cells = self.table_selected_cells(id, &t);
-        let edge = match border {
-            Some(s) => EdgeBorder::Stroke(Box::new(s)),
-            None => EdgeBorder::None,
-        };
-        t.apply_borders(&cells, set, edge);
-        self.set_table_as(id, t, "Cell Borders");
+        });
+    }
+
+    /// The fill of cells without an individual background.
+    pub fn table_set_background(&mut self, fill: Fill) {
+        self.style_tables("Cell Fill", |_, table| table.cell_fill.clone_from(&fill));
     }
 
     /// The border the bar shows: the active cell's first chosen side with a
     /// setting of its own, else the table's.
     pub fn table_shown_border(&self) -> Option<Stroke> {
-        let (id, _, t) = self.table_target()?;
+        let id = self.table_target_id()?;
+        let t = self.table_ref(id)?;
+        let set = self.table_ui.border_set;
+        if self.table_edit.is_none() && set != BorderSet::All {
+            return self
+                .from_selection(set.key(), |_| t.whole_table_border(set).cloned())
+                .as_ref()
+                .clone();
+        }
         let own = self
             .table_edit
             .as_ref()
@@ -1018,9 +1047,6 @@ impl App {
 
     /// Margins of the table's cells.
     pub fn table_set_margins(&mut self, m: tracedraw_core::CellMargins) {
-        let Some((id, _, mut t)) = self.table_target() else {
-            return;
-        };
         let clean = |v: f64| {
             if v.is_finite() {
                 v.clamp(0.0, 100.0)
@@ -1034,17 +1060,13 @@ impl App {
             top: clean(m.top),
             bottom: clean(m.bottom),
         };
-        t.margins = Some(m);
-        self.set_table_as(id, t, "Cell Margins");
+        self.style_tables("Cell Margins", |_, table| table.margins = Some(m));
     }
 
     /// Separated borders with this horizontal and vertical spacing, or
     /// shared borders (`None`).
     pub fn table_set_spacing(&mut self, spacing: Option<[f64; 2]>) {
-        let Some((id, _, mut t)) = self.table_target() else {
-            return;
-        };
-        t.spacing = spacing.map(|[h, v]| {
+        let spacing = spacing.map(|[h, v]| {
             let clean = |v: f64| {
                 if v.is_finite() {
                     v.clamp(0.0, 100.0)
@@ -1054,7 +1076,7 @@ impl App {
             };
             [clean(h), clean(v)]
         });
-        self.set_table_as(id, t, "Cell Spacing");
+        self.style_tables("Cell Spacing", |_, table| table.spacing = spacing);
     }
 
     /// Restyle the text of the selected cells: the selected characters of
@@ -1898,65 +1920,29 @@ mod tests {
     }
 }
 
-/// Carry what changed in a table's look from `before` to `after` over to
-/// `other` (#5558): the table's border, cell fill, margins, separated
-/// borders and rounding where they changed, and the cells' borders and
-/// fills that changed, in the cell of the same row and column; a change
-/// every cell got alike goes to every cell of `other` (a month of six
-/// weeks gets it in its last row too). Text, sizes, rows and columns
-/// stay as they are.
-pub fn copy_table_look(before: &Table, after: &Table, other: &mut Table) {
-    if before.border != after.border {
-        other.border = after.border.clone();
-    }
-    if before.cell_fill != after.cell_fill {
-        other.cell_fill = after.cell_fill.clone();
-    }
-    if before.padding != after.padding {
-        other.padding = after.padding;
-    }
-    if before.margins != after.margins {
-        other.margins = after.margins;
-    }
-    if before.spacing != after.spacing {
-        other.spacing = after.spacing;
-    }
-    if before.rounding != after.rounding {
-        other.rounding = after.rounding;
-    }
-    let pairs: Vec<(&tracedraw_core::TableCell, &tracedraw_core::TableCell)> = before
+/// Give the destination the source's table defaults and the appearance
+/// of corresponding cells. Each table keeps its own contents and grid.
+pub fn copy_table_appearance(source: &Table, target: &mut Table) {
+    target.border.clone_from(&source.border);
+    target.cell_fill.clone_from(&source.cell_fill);
+    target.padding = source.padding;
+    target.margins = source.margins;
+    target.spacing = source.spacing;
+    target.rounding = source.rounding;
+    let cells: std::collections::HashMap<_, _> = source
         .cells
         .iter()
-        .filter_map(|b| {
-            let a = after
-                .cells
-                .iter()
-                .find(|a| a.row == b.row && a.col == b.col)?;
-            Some((b, a))
-        })
+        .map(|cell| ((cell.row, cell.col), cell))
         .collect();
-    let borders: Vec<_> = pairs.iter().filter(|(b, a)| b.borders != a.borders).collect();
-    let fills: Vec<_> = pairs.iter().filter(|(b, a)| b.fill != a.fill).collect();
-    let all = |changed: usize| changed == pairs.len() && changed > 0;
-    if all(borders.len()) && borders.iter().all(|(_, a)| a.borders == borders[0].1.borders) {
-        for c in other.cells.iter_mut() {
-            c.borders = borders[0].1.borders.clone();
-        }
-    } else {
-        for (_, a) in &borders {
-            if let Some(c) = other.cells.iter_mut().find(|c| c.row == a.row && c.col == a.col) {
-                c.borders = a.borders.clone();
-            }
-        }
-    }
-    if all(fills.len()) && fills.iter().all(|(_, a)| a.fill == fills[0].1.fill) {
-        for c in other.cells.iter_mut() {
-            c.fill = fills[0].1.fill.clone();
-        }
-    } else {
-        for (_, a) in &fills {
-            if let Some(c) = other.cells.iter_mut().find(|c| c.row == a.row && c.col == a.col) {
-                c.fill = a.fill.clone();
+    for cell in &mut target.cells {
+        if let Some(from) = cells.get(&(cell.row, cell.col)) {
+            cell.fill.clone_from(&from.fill);
+            cell.borders.clone_from(&from.borders);
+            if let Some(style) = from.text.first() {
+                for span in &mut cell.text {
+                    span.bold = style.bold;
+                    span.fill.clone_from(&style.fill);
+                }
             }
         }
     }
@@ -1968,19 +1954,15 @@ mod many_tables_tests {
     use crate::ui::calendar::Calendar;
 
     fn month_tables(app: &App) -> Vec<Table> {
-        let mut out = Vec::new();
-        for id in app.many_tables().unwrap_or_default() {
-            if let Some(ShapeKind::Table(t)) = app.doc().find_shape(id).map(|s| &s.kind) {
-                out.push(t.clone());
-            }
-        }
-        out
+        app.many_tables()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| app.table_of(*id))
+            .collect()
     }
 
-    /// #5558: a year calendar selected, with the option on, takes a table
-    /// style, a border and separated borders in all twelve months at
-    /// once, each in one undo step; with the option off nothing is a
-    /// table target.
+    /// A selected calendar takes table settings in every month by
+    /// default, with a single undo step for each edit (#6119).
     #[test]
     fn a_calendar_takes_table_settings_in_every_month() {
         let mut app = App::headless();
@@ -1990,9 +1972,6 @@ mod many_tables_tests {
             ..Default::default()
         };
         app.insert_calendar(&cal).expect("a calendar");
-        assert!(app.many_tables().is_none(), "off at first");
-        assert!(app.table_target().is_none());
-        app.settings.table_style_many = true;
         assert_eq!(app.many_tables().map(|v| v.len()), Some(12));
         assert!(app.table_target().is_some());
 
@@ -2003,6 +1982,18 @@ mod many_tables_tests {
         assert!(month_tables(&app).iter().all(|t| t.spacing == Some([1.0, 1.5])));
         app.engine.undo().expect("undo");
         assert!(month_tables(&app).iter().all(|t| t.spacing.is_none()), "one step");
+
+        let blue = Fill::Solid(tracedraw_core::Color::rgb8(0, 0, 255));
+        let row_counts: Vec<_> = month_tables(&app).iter().map(Table::rows).collect();
+        app.table_set_background(blue.clone());
+        assert!(month_tables(&app).iter().all(|t| t.cell_fill == blue));
+        assert_eq!(
+            month_tables(&app)
+                .iter()
+                .map(Table::rows)
+                .collect::<Vec<_>>(),
+            row_counts
+        );
 
         let tpl = &crate::table_templates::TEMPLATES[1];
         app.table_apply_template(tpl);
@@ -2018,16 +2009,37 @@ mod many_tables_tests {
     /// cell of a taller month; the text stays.
     #[test]
     fn a_change_in_every_cell_reaches_the_extra_row() {
-        let small = Table::new(tracedraw_core::geometry::Rect::new(0.0, 0.0, 70.0, 50.0), 5, 7, None);
-        let mut after = small.clone();
-        let edge = tracedraw_core::table::EdgeBorder::None;
-        let all = after.all_cells();
-        after.apply_borders(&all, BorderSet::All, edge);
-        let mut tall = Table::new(tracedraw_core::geometry::Rect::new(0.0, 0.0, 70.0, 60.0), 6, 7, None);
+        use tracedraw_core::geometry::Rect;
+        let mut app = App::headless();
+        let small = Table::new(Rect::new(0.0, 0.0, 70.0, 50.0), 5, 7, None);
+        let mut tall = Table::new(Rect::new(90.0, 0.0, 160.0, 60.0), 6, 7, None);
         tall.cells[40].text = vec![tracedraw_core::TextSpan::new("31", "Arial", 9.0)];
-        copy_table_look(&small, &after, &mut tall);
-        let want = &after.cells[0].borders;
-        assert!(tall.cells.iter().all(|c| &c.borders == want));
-        assert_eq!(tall.cells[40].text[0].text, "31");
+        tall.cells[40].borders.bottom = EdgeBorder::None;
+        let first = app.new_shape(ShapeKind::Table(small)).expect("first table");
+        let second = app.new_shape(ShapeKind::Table(tall)).expect("second table");
+        app.select(vec![first, second]);
+        // The first table already has default borders, while the second
+        // has a cell override that still needs to be cleared.
+        app.table_apply_borders(None);
+        let got = app.table_of(second).expect("second table");
+        assert!(got.cells.iter().all(|c| c.borders.is_default()));
+        assert_eq!(got.cells[40].text[0].text, "31");
+        // An outside border must follow each table's own bottom edge.
+        app.table_ui.border_set = BorderSet::Outside;
+        let outline = Stroke::hairline(tracedraw_core::Color::BLACK);
+        app.table_apply_borders(Some(outline.clone()));
+        assert_eq!(app.table_shown_border(), Some(outline.clone()));
+        let got = app.table_of(second).expect("second table");
+        let bottom = |row| {
+            got.cells
+                .iter()
+                .find(|c| c.row == row)
+                .unwrap()
+                .borders
+                .bottom
+                .clone()
+        };
+        assert_eq!(bottom(4), EdgeBorder::Table);
+        assert_eq!(bottom(5), EdgeBorder::Stroke(Box::new(outline)));
     }
 }
