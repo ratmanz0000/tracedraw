@@ -4,7 +4,7 @@
 //! Embedded File) writes the file out and opens it with the system's
 //! program for its kind, and saving it there puts the new file back in
 //! the drawing. The drawing keeps the file as it was last saved; what the
-//! other program shows is not drawn on the page.
+//! other program shows is represented by a table preview for XLSX files.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +51,21 @@ fn safe_name(name: &str) -> String {
     }
 }
 
+/// Keep the workbook on the parent group so opening and range recovery
+/// still target the original file. Only the child is a rendered table.
+fn workbook_preview(name: &str, bytes: &[u8], id: ShapeId, center: Point) -> Option<Shape> {
+    if !name.rsplit_once('.')?.1.eq_ignore_ascii_case("xlsx") {
+        return None;
+    }
+    let rows = tracedraw_io::xlsx::preview_rows(bytes).ok()?;
+    let mut table = crate::spreadsheet_import::table_of(&rows, center, 10.0);
+    table.rect = table.rect + (center - table.rect.center());
+    let mut child = Shape::new(id, ShapeKind::Table(table));
+    child.fill = Fill::None;
+    child.stroke = None;
+    Some(child)
+}
+
 impl App {
     /// Insert Object > Embed File: pick any file and keep it inside the
     /// drawing.
@@ -69,6 +84,44 @@ impl App {
         });
     }
 
+    fn attachment_children(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        rect_id: ShapeId,
+        c: Point,
+    ) -> Vec<Shape> {
+        if let Some(preview) = workbook_preview(name, bytes, rect_id, c) {
+            vec![preview]
+        } else {
+            let text_id = self.engine.new_shape_id();
+            let mut frame = Shape::new(
+                rect_id,
+                ShapeKind::Rect {
+                    rect: Rect::new(c.x - BOX_W / 2.0, c.y - BOX_H / 2.0, c.x + BOX_W / 2.0, c.y + BOX_H / 2.0),
+                    radius: 2.0,
+                    corners: None,
+                },
+            );
+            frame.fill = Fill::Solid(Color::rgb8(237, 242, 250));
+            let size_pt = 11.0;
+            let mut label = Shape::new(
+                text_id,
+                ShapeKind::Text {
+                    spans: vec![tracedraw_core::TextSpan::new(name, "Inter", size_pt)],
+                    origin: Point::new(c.x, c.y - size_pt / 72.0 * 25.4 * 0.35),
+                    frame: None,
+                    align: tracedraw_core::TextAlign::Center,
+                    para: Default::default(),
+                    on_path: None,
+                },
+            );
+            label.fill = Fill::Solid(Color::BLACK);
+            label.stroke = None;
+            vec![frame, label]
+        }
+    }
+
     /// Keep the file `name` with bytes `bytes` inside the drawing, shown
     /// by a new object at the middle of the view (one undo step); the
     /// object comes selected.
@@ -79,37 +132,13 @@ impl App {
         }
         let layer = self.active_layer()?;
         let c = self.view_center();
+        let c = if c.is_finite() { c } else { Point::ORIGIN };
         let id = self.engine.new_shape_id();
         let rect_id = self.engine.new_shape_id();
-        let text_id = self.engine.new_shape_id();
-        let mut frame = Shape::new(
-            rect_id,
-            ShapeKind::Rect {
-                rect: Rect::new(c.x - BOX_W / 2.0, c.y - BOX_H / 2.0, c.x + BOX_W / 2.0, c.y + BOX_H / 2.0),
-                radius: 2.0,
-                corners: None,
-            },
-        );
-        frame.fill = Fill::Solid(Color::rgb8(237, 242, 250));
-        let size_pt = 11.0;
-        let mut label = Shape::new(
-            text_id,
-            ShapeKind::Text {
-                spans: vec![tracedraw_core::TextSpan::new(name, "Inter", size_pt)],
-                origin: Point::new(c.x, c.y - size_pt / 72.0 * 25.4 * 0.35),
-                frame: None,
-                align: tracedraw_core::TextAlign::Center,
-                para: Default::default(),
-                on_path: None,
-            },
-        );
-        label.fill = Fill::Solid(Color::BLACK);
-        label.stroke = None;
+        let children = self.attachment_children(name, &bytes, rect_id, c);
         let mut group = Shape::new(
             id,
-            ShapeKind::Group {
-                children: vec![frame, label],
-            },
+            ShapeKind::Group { children },
         );
         group.fill = Fill::None;
         group.stroke = None;
@@ -237,12 +266,31 @@ impl App {
         if f.data == bytes {
             return false;
         }
-        f.data = bytes.into();
         let name = f.name.clone();
-        match self
-            .engine
-            .run_with_label(&Command::SetMetadata { metadata }, "Update Embedded File")
-        {
+        let mut commands = Vec::new();
+        // Only refresh our single-table preview. A recovered range is a
+        // top-level table and must not be overwritten with the first sheet.
+        let preview = self.doc().find_shape(id).and_then(|shape| {
+            let ShapeKind::Group { children } = &shape.kind else { return None };
+            let [child] = children.as_slice() else { return None };
+            let ShapeKind::Table(table) = &child.kind else { return None };
+            Some((child.id, child.transform, table.rect.center()))
+        });
+        if let Some((child, transform, center)) = preview {
+            if name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xlsx")) {
+                let mut children = self.attachment_children(&name, &bytes, child, center);
+                for item in &mut children {
+                    item.transform = transform;
+                }
+                commands.push(Command::SetShapeKind {
+                    shape: id,
+                    kind: ShapeKind::Group { children },
+                });
+            }
+        }
+        f.data = bytes.into();
+        commands.push(Command::SetMetadata { metadata });
+        match self.engine.run_batch("Update Embedded File", &commands) {
             Ok(_) => {
                 self.status = trf("status.embedded_updated", &[("name", &name)]);
                 true
@@ -269,6 +317,52 @@ fn open(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_xlsx_preview_updates_and_undo_restores_the_workbook() {
+        let mut app = App::headless();
+        let book = |text: &str| tracedraw_io::xlsx::write_rows(
+            &[vec![text.into(), "Qty".into()], vec!["Item".into(), "42".into()]], &[],
+        ).unwrap();
+        let original = book("Name");
+        let id = app.embed_file_bytes("prices.XLSX", original.clone()).unwrap();
+        let check = |app: &App, text: &str| {
+            let ShapeKind::Group { children } = &app.doc().find_shape(id).unwrap().kind else { panic!() };
+            let ShapeKind::Table(t) = &children[0].kind else { panic!() };
+            assert_eq!(t.text_rows(), vec![vec![text, "Qty"], vec!["Item", "42"]]);
+            assert!(t.rect.width() > 0.0 && t.rect.height() > 0.0);
+        };
+        check(&app, "Name");
+        let center = app.doc().find_shape(id).unwrap().local_bounds().center();
+        let options = tracedraw_render::RenderOptions {
+            width: 560,
+            height: 240,
+            view: tracedraw_render::ViewTransform {
+                zoom: 16.0,
+                origin_x: 280.0 - 16.0 * center.x,
+                origin_y: 120.0 + 16.0 * center.y,
+                stretch_y: 1.0,
+            },
+            ..Default::default()
+        };
+        let render = |app: &App| tracedraw_render::render_page(app.doc(), app.page, &options).unwrap();
+        let before = render(&app);
+        if let Some(path) = std::env::var_os("TRACEDRAW_XLSX_PREVIEW_PNG") {
+            before.save_png(path).unwrap();
+        }
+        assert_eq!(app.selected_embedded_spreadsheet(), Some(id));
+        assert!(app.update_embedded(id, book("Changed")));
+        check(&app, "Changed");
+        assert!(render(&app).data() != before.data());
+        app.undo();
+        check(&app, "Name");
+        assert_eq!(&app.embedded_file(id).unwrap().data[..], original.as_slice());
+        app.undo();
+        assert!(app.doc().find_shape(id).is_none());
+        let bad = app.embed_file_bytes("broken.xlsx", vec![0, 1]).unwrap();
+        assert!(matches!(&app.doc().find_shape(bad).unwrap().kind,
+            ShapeKind::Group { children } if children.len() == 2));
+    }
 
     #[test]
     fn an_embedded_file_is_kept_opened_and_saved_back() {

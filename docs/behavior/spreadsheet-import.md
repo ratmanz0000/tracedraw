@@ -32,6 +32,20 @@ The whole sheet as one table, 10 pt, at the top left margin of the
 page (or centred in the view, as Options > File Formats sets for every
 import), selected, one undo step.
 
+## Embed a workbook on the canvas
+
+Object > Insert Object > Embed File shows the first worksheet of an XLSX
+as a table centred in the view. The preview covers A1:AF128 at most,
+trimming trailing blank rows and columns. It uses the normal table import
+layout and cached values. Unsupported number formats show stored numbers.
+It does not recalculate formulas or reproduce workbook styles.
+An empty or unreadable preview uses the file name box.
+
+The complete workbook stays attached to the group in the drawing.
+On desktop, double-click the group to open the workbook. Saving in the
+external editor updates the table preview and attachment together.
+Use Recover Editable Table to select a different sheet or range.
+
 ## Recover a table from an embedded workbook
 
 When a `.cdr` object contains a recognised `.xlsx` workbook, TraceDraw
