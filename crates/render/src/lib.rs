@@ -5519,14 +5519,14 @@ impl Renderer<'_> {
         }
         #[cfg(test)]
         PATHS_DRAWN.with(|n| n.set(n.get() + 1));
-        let page_path = transform * local.as_ref();
-        let page_path = if self.flags.draft && matches!(shape.kind, ShapeKind::Path { .. })
+        let mut page_path = page_outline(local, transform);
+        if self.flags.draft && matches!(shape.kind, ShapeKind::Path { .. })
             && self.flags.draft_quality.quick_curves
         {
-            quick_curves::simplified(&page_path, self.screen).unwrap_or(page_path)
-        } else {
-            page_path
-        };
+            if let Some(simple) = quick_curves::simplified(&page_path, self.screen) {
+                page_path = std::borrow::Cow::Owned(simple);
+            }
+        }
         let Some(sk) = to_sk_path_in(self.screen, &page_path) else {
             return;
         };
@@ -5735,7 +5735,7 @@ impl Renderer<'_> {
                 .flatten()
                 .and_then(|outline| to_sk_path_transformed(&outline, self.screen).map(|sk| (outline, sk)));
             let (outline, outline_sk) = merged.as_ref()
-                .map_or((&page_path, &sk), |(outline, sk)| (outline, sk));
+                .map_or((page_path.as_ref(), &sk), |(outline, sk)| (outline, sk));
             self.draw_vector_outline(shape, stroke, transform, outline, outline_sk);
         }
         if behind {
@@ -12362,6 +12362,41 @@ fn headed_line(page_path: &BezPath, stroke: &Stroke, screen: Affine) -> Option<S
 /// pixels long (a rectangle typed 1,000 km tall ended the program, and
 /// a smaller one drew nothing). Far beyond any picture drawn.
 const MAX_REACH: f64 = (1u32 << 20) as f64;
+
+/// A path already in page space can feed both fill and stroke directly.
+fn page_outline(
+    local: std::borrow::Cow<'_, BezPath>,
+    transform: Affine,
+) -> std::borrow::Cow<'_, BezPath> {
+    if transform == Affine::IDENTITY {
+        local
+    } else {
+        std::borrow::Cow::Owned(transform * local.as_ref())
+    }
+}
+
+#[test]
+fn page_outline_keeps_identity_paths_and_maps_other_transforms() {
+    use std::borrow::Cow;
+    let mut path = BezPath::new();
+    path.move_to((0.25, -1.5));
+    path.curve_to((2.0, 9.0), (8.5, -3.25), (11.0, 2.0));
+    path.close_path();
+    let same = page_outline(Cow::Borrowed(&path), Affine::IDENTITY);
+    assert!(std::ptr::eq(same.as_ref(), &path));
+    let owned = path.clone();
+    let data = owned.elements().as_ptr();
+    let same = page_outline(Cow::Owned(owned), Affine::IDENTITY);
+    assert_eq!(same.elements().as_ptr(), data);
+    for transform in [
+        Affine::rotate(0.27),
+        Affine::scale_non_uniform(-3.0, 0.5),
+        Affine::translate((1e-10, -0.125)),
+    ] {
+        let mapped = page_outline(Cow::Borrowed(&path), transform);
+        assert_eq!(mapped.as_ref(), &(transform * &path));
+    }
+}
 
 /// Only shapes without an already stored path need to make a local outline.
 /// Keep the page-space and screen-space transforms separate for rounding.
