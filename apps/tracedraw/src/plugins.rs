@@ -81,7 +81,7 @@ impl App {
         match scripting::plugin_info(src) {
             Ok(mut p) => {
                 if expected.is_some_and(|name| name != p.name) {
-                    self.status = "Reload failed: the plugin name has changed".into();
+                    self.status = tr("status.plugin_name_changed");
                     return false;
                 }
                 p.source_path = path;
@@ -359,6 +359,10 @@ pub(crate) fn layer_menu_items(app: &App, ui: &mut egui::Ui) -> Option<(String, 
     action
 }
 
+fn has_plugin_menu_entry(p: &Plugin) -> bool {
+    p.enabled && (!p.commands.is_empty() || !p.canvas_tools.is_empty())
+}
+
 /// Tools > Plugins: each plugin that is on (its command, or a submenu of
 /// its commands), then the Plugin Manager, New Plugin and Install Plugin.
 pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
@@ -367,7 +371,7 @@ pub fn menu_items(app: &mut App, ui: &mut egui::Ui) {
         .settings
         .plugins
         .iter()
-        .filter(|p| p.enabled && !p.commands.is_empty())
+        .filter(|p| has_plugin_menu_entry(p))
         .cloned()
         .collect();
     for p in &plugins {
@@ -460,7 +464,7 @@ pub fn manager(app: &mut App, ctx: &egui::Context, close: &mut bool) {
                                         remove = Some(p.name.clone());
                                     }
                                     if let Some(path) = &p.source_path {
-                                        if ui.small_button("Reload from file").clicked() {
+                                        if ui.small_button(tr("dialog.plugins_reload")).clicked() {
                                             reload = Some((p.name.clone(), path.clone()));
                                         }
                                     }
@@ -617,6 +621,7 @@ mod tests {
     fn a_canvas_click_reaches_the_plugin_once_and_escape_releases_it() {
         let mut app = App::headless();
         assert!(app.install_plugin("const TraceDrawPlugin = { name: 'Tap', canvasTools: [{ name: 'Tap', onClick() { return 'picked'; } }] };"));
+        assert!(app.settings.plugins.iter().any(has_plugin_menu_entry));
         app.activate_plugin_canvas_tool("Tap", 0);
         let ctx = egui::Context::default();
         let pos = egui::pos2(42.0, 45.0);
@@ -644,6 +649,21 @@ mod tests {
         }]);
         click(&mut app);
         assert!(app.active_plugin_canvas_tool().is_none());
+    }
+
+    #[test]
+    fn reload_preserves_disabled_tools_and_rejects_a_different_plugin() {
+        let mut app = App::headless();
+        let src = "const TraceDrawPlugin = {name: 'Tap', canvasTools: [{onClick() {}}]};";
+        let path = std::path::PathBuf::from("tap.js");
+        assert!(app.install_plugin_source(src, Some(path.clone()), None));
+        app.set_plugin_enabled("Tap", false);
+        assert!(!app.install_plugin_source(&src.replace("Tap", "Other"), Some(path.clone()), Some("Tap")));
+        assert!(app.install_plugin_source(src, Some(path.clone()), Some("Tap")));
+        let plugin = app.settings.plugins.iter().find(|p| p.name == "Tap").unwrap();
+        assert_eq!(plugin.source_path.as_ref(), Some(&path));
+        assert!(!has_plugin_menu_entry(plugin));
+        assert!(!app.settings.plugins.iter().any(|p| p.name == "Other"));
     }
 
     #[test]
