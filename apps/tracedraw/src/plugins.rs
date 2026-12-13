@@ -171,8 +171,19 @@ impl App {
         else {
             return;
         };
+        let trace = log::log_enabled!(target: "tracedraw::plugin_input", log::Level::Debug);
+        if trace {
+            let line = format!("{} {}: dispatch click {} to tool {} on page {:?}", plugin.name, plugin.version, tool.points.len() + 1, tool.index, tool.page);
+            log::debug!(target: "tracedraw::plugin_input", "{line}");
+            self.scripts_output.push(line);
+        }
         match scripting::plugin_canvas_click(plugin, tool.index, point, &tool.points) {
             Ok(mark) => {
+                if trace {
+                    let line = format!("{}: click accepted, marker={}", plugin.name, mark.is_some());
+                    log::debug!(target: "tracedraw::plugin_input", "{line}");
+                    self.scripts_output.push(line);
+                }
                 tool.points.push(point);
                 if let Some(mark) = mark {
                     tool.markers.push((point, mark));
@@ -180,6 +191,7 @@ impl App {
             }
             Err(e) => {
                 self.status = trf("status.plugin_error", &[("name", &plugin.name), ("e", &e)]);
+                if trace { log::debug!(target: "tracedraw::plugin_input", "{}", self.status); self.scripts_output.push(self.status.clone()); }
                 self.plugin_canvas_tool = None;
             }
         }
@@ -519,6 +531,39 @@ mod tests {
         assert!(app.active_plugin_canvas_tool().is_none());
         app.activate_plugin_canvas_tool("Points", 0);
         app.set_plugin_enabled("Points", false);
+        assert!(app.active_plugin_canvas_tool().is_none());
+    }
+
+    #[test]
+    fn a_canvas_click_reaches_the_plugin_once_and_escape_releases_it() {
+        let mut app = App::headless();
+        assert!(app.install_plugin("const TraceDrawPlugin = { name: 'Tap', canvasTools: [{ name: 'Tap', onClick() { return 'picked'; } }] };"));
+        app.activate_plugin_canvas_tool("Tap", 0);
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(42.0, 45.0);
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.keyboard(&ctx);
+                let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+                app.canvas_input(&response, egui::Modifiers::NONE);
+            });
+            output.textures_delta.clear();
+        };
+        let click = |app: &mut App| {
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        frame(&mut app, vec![]);
+        click(&mut app);
+        assert_eq!(app.active_plugin_canvas_tool().unwrap().markers.len(), 1);
+        frame(&mut app, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        click(&mut app);
         assert!(app.active_plugin_canvas_tool().is_none());
     }
 
