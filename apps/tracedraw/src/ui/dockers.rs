@@ -2650,6 +2650,7 @@ fn properties_panel(app: &mut App, ui: &mut Ui, scrolling_header: bool) {
     let content = |ui: &mut Ui| {
         let jump = jump.map(|i| if i == 0 { "fill" } else { "outline" });
         ui.set_max_width(ui.available_width());
+        ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.min(4.0);
         crate::ui::docker_form::begin_page(ui);
         properties_content(app, ui, (&shapes, text.as_ref()), sections, corners, jump);
         crate::ui::docker_form::end_page(ui);
@@ -2716,6 +2717,8 @@ fn properties_content(
     let classic = app.settings.properties_classic;
     let ids: Vec<&str> = sections.iter().map(|(id, _, _)| *id).collect();
     let tab = classic::shown_tab(app, &ids);
+    #[cfg(test)]
+    let panel_right = ui.max_rect().right();
     let text_inline = !classic && ids.contains(&"character") && !app.settings.properties_closed.iter().any(|id| id == "character");
     for (id, key, _) in sections {
         if text_inline && matches!(id, "paragraph" | "frame") { continue; }
@@ -2856,6 +2859,7 @@ fn properties_content(
                 // Overprint and the dialog's button on one row (#1200).
                 let row = |app: &mut App, ui: &mut Ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         overprint_row(app, ui, false);
                         if ui
                             .ibutton("docker.outline_pen_dialog")
@@ -3010,6 +3014,10 @@ fn properties_content(
             }
             "summary" => summary_section(app, ui, shapes),
             _ => {}
+        }
+        #[cfg(test)]
+        if ui.min_rect().right() > panel_right + 0.5 {
+            eprintln!("Properties overflow through {id}: {:?} beyond {panel_right}", ui.min_rect());
         }
         ui.add_space(6.0);
     }
@@ -3276,7 +3284,7 @@ fn summary_section(app: &mut App, ui: &mut Ui, shapes: &[tracedraw_core::Shape])
                     ui.label(egui::RichText::new(tr(key)).color(Tokens::text_dim()));
                 }
             }
-            ui.label(text);
+            ui.add(egui::Label::new(text).wrap());
         });
     };
     let u = &app.units;

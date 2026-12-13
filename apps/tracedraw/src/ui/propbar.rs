@@ -4490,7 +4490,7 @@ fn wrap_side_key(side: tracedraw_core::WrapSide) -> &'static str {
 
 /// The text wrap offset field (property bar list and context menu).
 pub fn wrap_offset_field(app: &mut App, ui: &mut Ui, offset: f64) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut v = offset;
         if named(ui, &tr("context.wrap_offset"), |ui| {
             crate::ui::text_docker::length(ui, app, &mut v)
