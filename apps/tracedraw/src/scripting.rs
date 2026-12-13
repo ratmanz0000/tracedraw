@@ -760,11 +760,26 @@ pub struct Plugin {
     pub version: String,
     /// The names of its commands, in its order.
     pub commands: Vec<String>,
+    /// Interactive tools shown in the Plugins menu.
+    #[serde(default)]
+    pub canvas_tools: Vec<PluginCanvasTool>,
     /// Off: kept, but its commands are not in the menu.
     #[serde(default = "plugin_on")]
     pub enabled: bool,
     pub source: String,
 }
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCanvasTool {
+    pub name: String,
+    /// Screen-space text with optional {x} and {y} page-coordinate placeholders.
+    #[serde(default)]
+    pub pointer_label: String,
+}
+
+const PLUGIN_CANVAS_TOOLS: &str = "(Array.isArray(TraceDrawPlugin.canvasTools) \
+     ? TraceDrawPlugin.canvasTools.filter(t => t && typeof t.onClick === 'function') : [])";
 
 fn plugin_on() -> bool {
     true
@@ -786,7 +801,10 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
          name: String(TraceDrawPlugin.name || ''),\
          description: String(TraceDrawPlugin.description || ''),\
          version: String(TraceDrawPlugin.version || ''),\
-         commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1))))}})"
+         commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))),\
+         canvasTools: {PLUGIN_CANVAS_TOOLS}.map((t, i) => ({{\
+             name: String(t.name || ('Tool ' + (i + 1))).slice(0, 128),\
+             pointerLabel: String(t.pointerLabel || '').slice(0, 128)}}))}})"
     );
     let ev = evaluate(blank_host(doc, Trust::Untrusted), src, Some(&call), None)?;
     ev.result?;
@@ -808,14 +826,21 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
                 .collect()
         })
         .unwrap_or_default();
-    if commands.is_empty() {
-        return Err("TraceDrawPlugin has no command with a run() function".into());
+    let canvas_tools: Vec<PluginCanvasTool> = v["canvasTools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| serde_json::from_value(tool.clone()).ok())
+        .collect();
+    if commands.is_empty() && canvas_tools.is_empty() {
+        return Err("TraceDrawPlugin has no command with run() or canvas tool with onClick()".into());
     }
     Ok(Plugin {
         name,
         description: field("description"),
         version: field("version"),
         commands,
+        canvas_tools,
         enabled: true,
         source: src.to_string(),
     })
@@ -844,6 +869,26 @@ pub fn run_plugin(app: &mut App, plugin: &Plugin, index: usize) -> Result<Vec<St
     }
     apply(app, inner.commands, inner.selection, inner.page, "Plugin");
     result.map(|_| output)
+}
+
+/// A click is an overlay-only event. Reevaluate the installed declaration
+/// with bounded scripting limits. Never apply the temporary host's changes.
+pub(crate) fn plugin_canvas_click(
+    plugin: &Plugin,
+    index: usize,
+    point: Point,
+    previous: &[Point],
+) -> Result<Option<String>, String> {
+    let points: Vec<_> = previous.iter().map(|p| json!({ "x": p.x, "y": p.y })).collect();
+    let input = json!({ "x": point.x, "y": point.y, "points": points }).to_string();
+    let call = format!(
+        "(() => {{ const marker = {PLUGIN_CANVAS_TOOLS}[{index}].onClick(JSON.parse(__input)); \
+         return typeof marker === 'string' ? marker.slice(0, 128) : ''; }})()"
+    );
+    let doc = Document::new("Plugin tool", tracedraw_core::Size::new(210.0, 297.0));
+    let ev = evaluate(blank_host(doc, Trust::Untrusted), &plugin.source, Some(&call), Some(&input))?;
+    ev.result?;
+    Ok(ev.text.filter(|text| !text.is_empty()))
 }
 
 /// The names the object model for macros defines (globals, classes,
