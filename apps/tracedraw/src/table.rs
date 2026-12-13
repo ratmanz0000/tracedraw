@@ -338,10 +338,7 @@ impl App {
     /// Spans of the active cell.
     pub fn cell_spans(&self) -> Option<Vec<TextSpan>> {
         let e = self.table_edit.as_ref()?;
-        let s = self.table_shape(e.shape)?;
-        let ShapeKind::Table(t) = &s.kind else {
-            return None;
-        };
+        let t = self.table_ref(e.shape)?;
         let (r, c) = e.cells.first().copied()?;
         t.cells
             .iter()
@@ -418,7 +415,10 @@ impl App {
     /// Spans of the active cell with one span guaranteed (the default
     /// style when the cell is empty), for editing.
     fn cell_spans_for_edit(&self) -> Option<Vec<TextSpan>> {
-        let mut spans = self.cell_spans()?;
+        Some(self.with_cell_defaults(self.cell_spans()?))
+    }
+
+    fn with_cell_defaults(&self, mut spans: Vec<TextSpan>) -> Vec<TextSpan> {
         if spans.is_empty() {
             spans.push(TextSpan::new(
                 "",
@@ -426,7 +426,7 @@ impl App {
                 (self.text_size_pt / 2.0).max(8.0),
             ));
         }
-        Some(spans)
+        spans
     }
 
     /// Replace the active cell's spans; keystrokes collapse into one undo
@@ -701,18 +701,11 @@ impl App {
     /// table-local space.
     pub(crate) fn cell_text_shape(&self) -> Option<tracedraw_core::Shape> {
         let e = self.table_edit.as_ref()?;
-        let s = self.table_shape(e.shape)?;
-        let ShapeKind::Table(t) = &s.kind else {
-            return None;
-        };
+        let t = self.table_ref(e.shape)?;
         let (r, c) = e.cells.first().copied()?;
         let cell = t.cells.iter().find(|cell| cell.row == r && cell.col == c)?;
         let inner = t.cell_inner(cell);
-        let spans = if cell.text.is_empty() {
-            self.cell_spans_for_edit()?
-        } else {
-            cell.text.clone()
-        };
+        let spans = self.with_cell_defaults(cell.text.clone());
         Some(tracedraw_core::Shape::new(
             ShapeId(0),
             ShapeKind::Text {
@@ -745,9 +738,10 @@ impl App {
     /// Caret segment and selection quads of the active cell, on the page.
     pub fn cell_caret_geometry(&self) -> Option<(Point, Point, Vec<[Point; 4]>)> {
         let e = self.table_edit.as_ref()?;
-        let s = self.table_shape(e.shape)?;
+        let transform =
+            self.doc().parent_transform(e.shape)? * self.doc().find_shape(e.shape)?.transform;
         let tx = self.cell_text_shape()?;
-        let (layout, to_page) = crate::text_editing::layout_of_text_shape(&tx, s.transform)?;
+        let (layout, to_page) = crate::text_editing::layout_of_text_shape(&tx, transform)?;
         crate::text_editing::caret_geometry(&layout, &to_page, e.caret, e.selection())
     }
 

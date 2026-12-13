@@ -46,7 +46,7 @@ fn length(ui: &mut Ui, app: &App, mm: f64, min_mm: f64) -> Option<f64> {
 pub fn table_bar(app: &mut App, ui: &mut Ui, drawing: bool) {
     counts(app, ui);
     vsep(ui);
-    let target = app.table_target();
+    let target = app.table_target_id();
     let cells = app.table_edit.is_some() && target.is_some();
     if cells {
         cell_size(app, ui);
@@ -179,7 +179,10 @@ fn cell_size(app: &mut App, ui: &mut Ui) {
 /// The background: of the selected cells, else of the table's cells, else
 /// of the next table.
 fn background(app: &mut App, ui: &mut Ui, cells: bool) {
-    let selected = app.selected_table();
+    let selected = match app.selection.as_slice() {
+        [id] => app.table_ref(*id).map(|t| (*id, t)),
+        _ => None,
+    };
     let fill = if cells {
         app.table_active_fill().unwrap_or(Fill::None)
     } else {
@@ -223,7 +226,8 @@ fn background(app: &mut App, ui: &mut Ui, cells: bool) {
         return;
     }
     match selected {
-        Some((id, mut t)) => {
+        Some((id, t)) => {
+            let mut t = t.clone();
             t.cell_fill = f;
             app.run(Command::SetShapeKind {
                 shape: id,
@@ -236,7 +240,7 @@ fn background(app: &mut App, ui: &mut Ui, cells: bool) {
 
 /// Which borders, their width, colour and style.
 fn borders(app: &mut App, ui: &mut Ui, cells: bool) {
-    let selected = app.selected_table();
+    let selected = app.selected_table_counts();
     dim(ui, "toolbar.border");
     if cells || selected.is_some() {
         let current = app.table_ui.border_set;

@@ -386,6 +386,67 @@ pub fn is_top(v: &VerticalAlign) -> bool {
     *v == VerticalAlign::Top
 }
 
+// Keep tiny selections allocation-free. For larger selections, use one bit
+// per grid position only when it costs at most as much as the coordinates.
+const SMALL_SELECTION: usize = 32;
+
+enum CellSelection {
+    Dense { cols: usize, bits: Vec<u64> },
+    Sparse(std::collections::HashSet<(u32, u32)>),
+}
+
+impl CellSelection {
+    fn new(t: &Table, cells: &[(u32, u32)]) -> Self {
+        let cols = t.col_widths.len();
+        let rows = t.row_heights.len();
+        if let Some(size) = rows.checked_mul(cols).filter(|size| {
+            size.div_ceil(64) <= cells.len()
+                && cells
+                    .iter()
+                    .all(|&(r, c)| (r as usize) < rows && (c as usize) < cols)
+        }) {
+            let mut bits = vec![0; size.div_ceil(64)];
+            for &(r, c) in cells {
+                let i = r as usize * cols + c as usize;
+                if let Some(word) = bits.get_mut(i / 64) {
+                    *word |= 1 << (i % 64);
+                }
+            }
+            return Self::Dense { cols, bits };
+        }
+        Self::Sparse(cells.iter().copied().collect())
+    }
+
+    // Extents use the first matching anchor, like cell_index. Painting
+    // visits every matching cell, even if a file repeats an anchor.
+    fn matches(&mut self, cell: &TableCell, consume: bool) -> bool {
+        let key = (cell.row, cell.col);
+        match self {
+            Self::Sparse(set) if consume => set.remove(&key),
+            Self::Sparse(set) => set.contains(&key),
+            Self::Dense { cols, bits } => {
+                let col = cell.col as usize;
+                let Some(i) = (cell.row as usize)
+                    .checked_mul(*cols)
+                    .and_then(|i| i.checked_add(col))
+                    .filter(|_| col < *cols)
+                else {
+                    return false;
+                };
+                let Some(word) = bits.get_mut(i / 64) else {
+                    return false;
+                };
+                let mask = 1 << (i % 64);
+                let found = *word & mask != 0;
+                if consume {
+                    *word &= !mask;
+                }
+                found
+            }
+        }
+    }
+}
+
 impl Table {
     /// The cells' texts as rows (#4146, #4143): a merged cell's text in
     /// its first row and column, the grid positions it covers empty.
@@ -470,17 +531,52 @@ impl Table {
     /// First and last grid row and column the cells cover.
     pub fn span_of(&self, cells: &[(u32, u32)]) -> Option<(u32, u32, u32, u32)> {
         let mut out: Option<(u32, u32, u32, u32)> = None;
-        for &(r, c) in cells {
-            let Some(cell) = self.cell_index(r, c).and_then(|i| self.cells.get(i)) else {
-                continue;
-            };
+        let mut include = |cell: &TableCell| {
             let (r1, c1) = (cell.row + cell.row_span - 1, cell.col + cell.col_span - 1);
             out = Some(match out {
                 None => (cell.row, r1, cell.col, c1),
                 Some((a, b, x, y)) => (a.min(cell.row), b.max(r1), x.min(cell.col), y.max(c1)),
             });
+        };
+        if cells.len() <= SMALL_SELECTION {
+            for &(r, c) in cells {
+                if let Some(cell) = self.cell_index(r, c).and_then(|i| self.cells.get(i)) {
+                    include(cell);
+                }
+            }
+        } else {
+            let mut selection = CellSelection::new(self, cells);
+            self.cells
+                .iter()
+                .filter(|c| selection.matches(c, true))
+                .for_each(include);
         }
         out
+    }
+
+    /// Unspaced selection boxes in document order, including merged spans.
+    pub fn selected_cell_rects(&self, cells: &[(u32, u32)], mut visit: impl FnMut(Rect)) {
+        if cells.len() <= SMALL_SELECTION {
+            for cell in &self.cells {
+                if cells.contains(&(cell.row, cell.col)) {
+                    visit(self.cell_rect(cell));
+                }
+            }
+            return;
+        }
+        let mut selection = CellSelection::new(self, cells);
+        let axes = matches!(selection, CellSelection::Dense { .. }).then(|| {
+            (
+                offsets(&self.col_widths, self.rect.x0, 1.0),
+                offsets(&self.row_heights, self.rect.y1, -1.0),
+            )
+        });
+        for cell in &self.cells {
+            if selection.matches(cell, false) {
+                let rect = axes.as_ref().and_then(|(x, y)| grid_rect(x, y, cell));
+                visit(rect.unwrap_or_else(|| self.cell_rect(cell)));
+            }
+        }
     }
 
     /// The margins between a cell's edges and its text.
@@ -1403,6 +1499,42 @@ mod tests {
     use super::*;
     use crate::Color;
 
+    #[test]
+    fn selection_boxes_and_spans_match_direct_lookup() {
+        let mut t = grid(48, 48);
+        t.col_widths[1] = 3.125;
+        t.row_heights[2] = 8.6;
+        t.spacing = Some([2.0, 1.0]);
+        t.cells[0].col_span = 2;
+        t.cells.remove(1);
+        t.cells.reverse();
+        let all = t.all_cells();
+        for n in [0, 1, 30, 31, 64, all.len()] {
+            let mut selected = all[..n].to_vec();
+            if n > 1 {
+                selected.push((0, 0));
+                selected.push((0, 1));
+            }
+            let expected: Vec<_> = t
+                .cells
+                .iter()
+                .filter(|c| selected.contains(&(c.row, c.col)))
+                .map(|c| t.cell_rect(c))
+                .collect();
+            let mut actual = Vec::new();
+            t.selected_cell_rects(&selected, |r| actual.push(r));
+            assert_eq!(actual, expected);
+            let mut span = None;
+            for key in &selected {
+                if let Some((r, r1, c, c1)) = t.span_of(&[*key]) {
+                    let (a, b, x, y) = span.unwrap_or((r, r1, c, c1));
+                    span = Some((a.min(r), b.max(r1), x.min(c), y.max(c1)));
+                }
+            }
+            assert_eq!(t.span_of(&selected), span);
+        }
+    }
+
     fn grid(rows: u32, cols: u32) -> Table {
         Table::new(
             Rect::new(0.0, 0.0, cols as f64 * 10.0, rows as f64 * 10.0),
@@ -1866,6 +1998,25 @@ pub(crate) struct TablePaintGrid {
     y: Vec<f64>,
 }
 
+fn offsets(sizes: &[f64], origin: f64, sign: f64) -> Vec<f64> {
+    let mut sum = -0.0;
+    std::iter::once(origin + sign * sum)
+        .chain(sizes.iter().map(|&size| {
+            sum += size;
+            origin + sign * sum
+        }))
+        .collect()
+}
+
+fn grid_rect(x: &[f64], y: &[f64], c: &TableCell) -> Option<Rect> {
+    Some(Rect::new(
+        *x.get(c.col as usize)?,
+        *y.get(c.row.checked_add(c.row_span)? as usize)?,
+        *x.get(c.col.checked_add(c.col_span)? as usize)?,
+        *y.get(c.row as usize)?,
+    ))
+}
+
 impl TablePaintGrid {
     pub(crate) fn new(t: &Table, cancelled: &impl Fn() -> bool) -> Option<Self> {
         let (rows, cols) = (t.rows() as usize, t.cols() as usize);
@@ -1890,13 +2041,6 @@ impl TablePaintGrid {
                 }
             }
         }
-        let offsets = |sizes: &[f64], origin: f64, sign: f64| {
-            let mut sum = -0.0;
-            std::iter::once(origin + sign * sum).chain(sizes.iter().map(|&size| {
-                sum += size;
-                origin + sign * sum
-            })).collect()
-        };
         Some(Self { cols, owners, x: offsets(&t.col_widths, t.rect.x0, 1.0),
             y: offsets(&t.row_heights, t.rect.y1, -1.0) })
     }
@@ -1907,12 +2051,6 @@ impl TablePaintGrid {
     }
 
     pub(crate) fn cell_box(&self, t: &Table, c: &TableCell) -> Rect {
-        let get = || Some(Rect::new(
-            *self.x.get(c.col as usize)?,
-            *self.y.get((c.row + c.row_span) as usize)?,
-            *self.x.get((c.col + c.col_span) as usize)?,
-            *self.y.get(c.row as usize)?,
-        ));
-        t.space_cell_box(get().unwrap_or_else(|| t.cell_rect(c)))
+        t.space_cell_box(grid_rect(&self.x, &self.y, c).unwrap_or_else(|| t.cell_rect(c)))
     }
 }
