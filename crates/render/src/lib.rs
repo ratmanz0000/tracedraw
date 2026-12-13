@@ -7,6 +7,7 @@
 pub mod accel;
 pub mod bitmap_effects;
 mod bitmap_pattern;
+mod coverage_blocks;
 #[cfg(not(target_arch = "wasm32"))]
 mod bitmap_tiles;
 pub mod halftone;
@@ -6671,19 +6672,7 @@ impl Renderer<'_> {
             ) else {
                 continue;
             };
-            for ((d, s), &k) in dst.iter_mut().zip(src).zip(mask) {
-                match k {
-                    0 => {}
-                    255 => *d = *s,
-                    _ => {
-                        let k = u16::from(k);
-                        let old = 255 - k;
-                        for (d, &s) in d.iter_mut().zip(s) {
-                            *d = ((u16::from(*d) * old + u16::from(s) * k + 127) / 255) as u8;
-                        }
-                    }
-                }
-            }
+            coverage_blocks::composite(dst, src, mask);
         }
     }
 
@@ -9140,37 +9129,7 @@ impl Renderer<'_> {
             self.flags.anti_alias,
             Transform::from_translate(-(rx as f32), -(ry as f32)),
         );
-        let cover = mask.data();
-        if rw > 0 {
-            for (y, row) in layer.pixels_mut().chunks_exact_mut(rw as usize).enumerate() {
-                for (x, px) in row.iter_mut().enumerate() {
-                    let c = usize::min(y, rh as usize - 1) * rw as usize
-                        + usize::min(x, rw as usize - 1);
-                    match cover.get(c) {
-                        Some(255) => {}
-                        Some(&0) | None => {
-                            if let Some(np) =
-                                tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0)
-                            {
-                                *px = np;
-                            }
-                        }
-                        Some(&c) => {
-                            let a = (u32::from(px.alpha()) * u32::from(c) + 127) / 255;
-                            let mut rgba = [px.red(), px.green(), px.blue(), a as u8];
-                            for v in &mut rgba[..3] {
-                                *v = (*v as u32).min(a) as u8;
-                            }
-                            if let Some(np) = tiny_skia::PremultipliedColorU8::from_rgba(
-                                rgba[0], rgba[1], rgba[2], rgba[3],
-                            ) {
-                                *px = np;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        coverage_blocks::clip(layer.data_mut().as_chunks_mut::<4>().0, mask.data());
         let pp = tiny_skia::PixmapPaint::default();
         self.pixmap.draw_pixmap(
             rx as i32,
@@ -10180,27 +10139,14 @@ fn apply_gradient_dither(
     let coverage = mask.data().chunks_exact(mask.width() as usize);
     let pixels = pixmap.data_mut().chunks_exact_mut(stride);
     for (y, (coverage, row)) in coverage.zip(pixels).enumerate().skip(top as usize) {
-        let pixels = row.chunks_exact_mut(4);
-        for (x, (&cover, pixel)) in coverage.iter().zip(pixels).enumerate().skip(left as usize) {
-            if cover == 0 {
-                continue;
-            }
-            let [r, g, b, alpha] = pixel else { continue; };
-            let a = i32::from(*alpha);
-            if a == 0 {
-                continue;
-            }
-            // The hash must use the original target pixel even on a smaller mask.
-            let (px, py) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
-            let mut z = px.wrapping_mul(0x8DA6_B343) ^ py.wrapping_mul(0xD816_3841);
-            z ^= z >> 13;
-            z = z.wrapping_mul(0x9E37_79B1);
-            z ^= z >> 16;
-            let n = ((z & 0xFF) as i32 - 128) * 2 * i32::from(cover) / (128 * 255);
-            for channel in [r, g, b] {
-                *channel = (i32::from(*channel) + n).clamp(0, a) as u8;
-            }
-        }
+        let start = left as usize;
+        let (Some(mask), Some(dst)) = (
+            coverage.get(start..),
+            row.as_chunks_mut::<4>().0.get_mut(start..coverage.len()),
+        ) else {
+            continue;
+        };
+        coverage_blocks::dither(dst, mask, ox.wrapping_add(left as i32), oy.wrapping_add(y as i32));
     }
 }
 
