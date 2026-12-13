@@ -380,6 +380,9 @@ pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
     } else {
         // The crossings put into the cutters too, in order along them.
         on_cutter.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+        // Both traversals use (cutter, edge) order. Consume each crossing
+        // once, including multiple hits on the same edge.
+        let mut hits = on_cutter.into_iter().peekable();
         let lines: Vec<Vec<[f64; 2]>> = lines
             .iter()
             .enumerate()
@@ -387,7 +390,7 @@ pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
                 let mut out: Vec<[f64; 2]> = Vec::with_capacity(l.len());
                 for (i, p) in l.iter().enumerate() {
                     out.push(*p);
-                    for (_, _, _, q) in on_cutter.iter().filter(|c| c.0 == k && c.1 == i) {
+                    while let Some((_, _, _, q)) = hits.next_if(|c| c.0 == k && c.1 == i) {
                         if out.last() != Some(&[q.x, q.y]) {
                             out.push([q.x, q.y]);
                         }
@@ -5630,6 +5633,19 @@ mod tests {
         let circle = kurbo::Circle::new((0.0, 0.0), r).to_path(1e-4);
         let full = area(&circle);
         assert!((full - PI * r * r).abs() < 0.01, "{full}");
+        // Empty edge ranges, two hits on an edge and a missed cutter
+        // between two cuts must not advance the crossing cursor too far.
+        let mut cutters = [
+            line(&[(-40., 5.), (-30., 5.), (30., 5.)]),
+            line(&[(-40., 25.), (40., 25.)]),
+            line(&[(40., -5.), (30., -5.), (0., -5.), (-30., -5.)]),
+        ];
+        for _ in 0..2 {
+            let pieces = slice_open(&circle, &cutters);
+            assert_eq!(pieces.len(), 3);
+            assert!((total(&pieces) - full).abs() < 1e-3);
+            cutters.reverse();
+        }
         // A line through the centre: two halves, each keeping its arc.
         let halves = slice_open(&circle, &[line(&[(-30.0, 0.0), (30.0, 0.0)])]);
         assert_eq!(halves.len(), 2, "{halves:?}");

@@ -66,6 +66,66 @@ See [Marks](../examples/plugins/marks.js) for a standalone example.
 
 Tests: `plugins::tests`, `plugin_panel::tests`.
 
+## Interactive canvas tools
+
+A plugin can declare `canvasTools` alongside its regular commands or on
+its own. Choose the tool under **Tools > Plugins**. The pointer label
+accepts `{x}` and `{y}`, replaced with page coordinates in millimeters.
+A click calls `onClick(event)`, with `x`, `y`, and the previous clicks
+in `points`. Return a nonempty string to label a marker at that click.
+Return nothing to skip the marker.
+
+```javascript
+const TraceDrawPlugin = {
+  name: "Reference points",
+  canvasTools: [{
+    name: "Pick reference points",
+    pointerLabel: "X {x} mm, Y {y} mm",
+    onClick(event) {
+      if (event.points.length < 3) return String(event.points.length + 1);
+    }
+  }]
+};
+```
+
+Wheel zoom and middle-button pan remain available. Markers stay at the
+same page coordinates and the readout follows the pointer. Escape,
+choosing another tool, or disabling the plugin clears the session.
+The overlays are not artwork and are not saved or exported.
+
+Each click runs with a temporary scripting host. Document mutations
+and JavaScript globals do not persist between clicks. Use the event's
+previous points for session input. The host processes at most 64
+clicks per activation and limits marker and pointer text to 128 characters.
+
+## Layer context commands
+
+An installed plugin can also declare `layerCommands`. These commands appear
+under **Plugins** in a layer's context menu in the Objects panel. A plugin
+can declare both menu commands and layer actions, or just layer actions.
+
+```javascript
+const TraceDrawPlugin = {
+  name: "Layer tools",
+  layerCommands: [
+    {
+      name: "Count objects",
+      run(layer) {
+        print(layer.Name + ": " + layer.Shapes.Count);
+      }
+    }
+  ]
+};
+```
+
+The callback receives the clicked scripting `Layer`, even if a different
+layer is active or several layers are selected. Opening or using the
+command does not activate the clicked layer. Effects of the script
+follow the same undo and error behavior as regular plugin commands.
+Disabling the plugin removes the actions from the layer menu.
+
+Tests: `plugins::tests`.
+
 ## Window buttons (#2574)
 
 Options > General, "Minimize, Maximize and Close buttons on the menu bar"

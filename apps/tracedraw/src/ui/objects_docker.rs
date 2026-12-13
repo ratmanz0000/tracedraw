@@ -119,6 +119,7 @@ struct Actions {
     export_gk42: Option<LayerId>,
     /// Cut, copy or paste a whole layer's objects from its menu (#1992).
     layer_clip: Option<(LayerId, LayerClip)>,
+    layer_plugin: Option<(LayerId, String, usize)>,
     new_layer: bool,
     new_master: Option<MasterScope>,
     new_range: bool,
@@ -945,6 +946,13 @@ struct SeenSelection {
 
 const SEEN_SELECTION: &str = "objects_seen_selection";
 
+// In the all-pages tree a click on another page changes app.page
+// before the range is applied. Both rows still belong to the same list.
+fn range_anchor(app: &App, kind: &'static str) -> egui::Id {
+    let page = (!app.settings.objects_all_pages).then_some(app.page);
+    egui::Id::new((kind, app.engine.instance(), page))
+}
+
 fn remember_selection(app: &App, ui: &Ui) -> (SeenSelection, bool) {
     let key = egui::Id::new(SEEN_SELECTION);
     let source = (app.engine.instance(), app.page);
@@ -1638,14 +1646,23 @@ fn layer_rows(
         // With several layers picked, the commands act on them all (#3966).
         let aimed = target_layers(app, layer.id);
         let whole = app.settings.copy_whole_layers;
-        let has = aimed
-            .iter()
-            .any(|id| app.doc().layer(*id).is_ok_and(|l| whole || !l.shapes.is_empty()));
-        let cuttable = aimed.iter().any(|id| {
-            app.doc()
-                .layer(*id)
-                .is_ok_and(|l| !l.shapes.is_empty() && !l.locked)
+        let destination = if layer.page_range.is_some() {
+            range_destination(app, layer.id)
+        } else {
+            Some(elsewhere
+                .and_then(|id| app.doc().pages.iter().position(|p| p.id == id))
+                .unwrap_or_else(|| app.page_index()))
+        };
+        let has_objects = destination.is_some_and(|page| {
+            aimed.iter().any(|id| {
+                app.doc().layer(*id).is_ok_and(|l| layer_objects(app, l, page).next().is_some())
+            })
         });
+        let can_copy = if whole {
+            aimed.iter().any(|id| app.doc().layer(*id).is_ok_and(|l| !l.desktop))
+        } else {
+            has_objects
+        };
         let range_available = layer
             .page_range
             .as_ref()
@@ -1677,6 +1694,7 @@ fn layer_rows(
             "docker.layer_to_master",
             "docker.move_to_page",
             "docker.layer_properties",
+            "menu.tools.plugins",
             "docker.collapse_layers",
             "docker.expand_layers",
             "docker.layers_start_collapsed",
@@ -1710,7 +1728,7 @@ fn layer_rows(
                     if show_item(ui, "docker.select_layer_objects")
                         && ui
                             .add_enabled(
-                                has,
+                                has_objects,
                                 crate::ui::btn_icons::Ib::new("docker.select_layer_objects"),
                             )
                             .clicked()
@@ -1740,8 +1758,8 @@ fn layer_rows(
                         crate::ui::menus::sep(ui);
                     }
                     if let Some((what, _, on)) = [
-                        (LayerClip::Cut, "menu.edit.cut", cuttable),
-                        (LayerClip::Copy, "menu.edit.copy", has),
+                        (LayerClip::Cut, "menu.edit.cut", has_objects),
+                        (LayerClip::Copy, "menu.edit.copy", can_copy),
                         (LayerClip::Paste, "menu.edit.paste", can_paste),
                     ]
                     .into_iter()
@@ -1989,6 +2007,11 @@ fn layer_rows(
                     {
                         act.layer_props = Some(layer.id);
                         ui.close();
+                    }
+                }
+                "menu.tools.plugins" => {
+                    if let Some((name, index)) = crate::plugins::layer_menu_items(app, ui) {
+                        act.layer_plugin = Some((layer.id, name, index));
                     }
                 }
                 "docker.collapse_layers" | "docker.expand_layers" => {
@@ -3586,9 +3609,8 @@ pub fn create_range_layer(app: &mut App, state: &NewRangeLayer) -> bool {
     true
 }
 
-/// Picking a range layer takes the view to a page where it can be edited.
-fn activate_range_layer(app: &mut App, id: LayerId) -> bool {
-    let first = app
+fn range_destination(app: &App, id: LayerId) -> Option<usize> {
+    app
         .doc()
         .master
         .iter()
@@ -3604,7 +3626,12 @@ fn activate_range_layer(app: &mut App, id: LayerId) -> bool {
                     .enumerate()
                     .find_map(|(index, _)| range.contains(index).then_some(index))
             }
-        });
+        })
+}
+
+/// Picking a range layer takes the view to a page where it can be edited.
+fn activate_range_layer(app: &mut App, id: LayerId) -> bool {
+    let first = range_destination(app, id);
     if let Some(source) = app.active_layer() {
         app.prepare_layer_range_change(source);
     }
@@ -3780,6 +3807,30 @@ fn target_layers(app: &App, clicked: LayerId) -> Vec<LayerId> {
     }
 }
 
+/// Shared by the menu and its action. Stop at the first eligible shape
+/// when checking availability. A locked descendant also locks its container.
+fn layer_objects<'a>(app: &App, layer: &'a Layer, page: usize) -> impl Iterator<Item = ShapeId> + 'a {
+    fn unlocked(shape: &Shape) -> bool {
+        if shape.locked {
+            return false;
+        }
+        match &shape.kind {
+            ShapeKind::Group { children } => children.iter().all(unlocked),
+            ShapeKind::ClipFrame { frame, contents } => {
+                unlocked(frame) && contents.iter().all(unlocked)
+            }
+            _ => true,
+        }
+    }
+    let enabled = layer.visible && !layer.locked && app.doc().layer_shows_on(layer, page);
+    enabled
+        .then_some(layer)
+        .into_iter()
+        .flat_map(|l| &l.shapes)
+        .filter(|s| s.visible && unlocked(s))
+        .map(|s| s.id)
+}
+
 /// Select the objects of the aimed layers that can be (shown and not
 /// locked), in document order; the layer selection is let go. A layer
 /// with a page range first goes to a page it shows on; false when it
@@ -3800,12 +3851,8 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     let page = app.page_index();
     let mut ids: Vec<ShapeId> = Vec::new();
     for l in app.doc().all_layers() {
-        if aimed.contains(&l.id) && l.visible && !l.locked && !app.doc().layer_hidden_on(l, page) {
-            for s in &l.shapes {
-                if s.visible && !s.locked {
-                    ids.push(s.id);
-                }
-            }
+        if aimed.contains(&l.id) {
+            ids.extend(layer_objects(app, l, page));
         }
     }
     app.picked_layer = Some(layer);
@@ -5145,6 +5192,16 @@ fn clip_rows(app: &mut App, ids: &[ShapeId], frame: ShapeId) {
 /// contents, and the object is selected. False when `id` is in no
 /// PowerClip.
 fn select_clip_content(app: &mut App, id: ShapeId) -> bool {
+    if !enter_clip_content(app, id) {
+        return false;
+    }
+    if app.doc().shape(id).is_ok() {
+        app.select(vec![id]);
+    }
+    true
+}
+
+fn enter_clip_content(app: &mut App, id: ShapeId) -> bool {
     // Into each clip frame on the way to the object, outermost first: a
     // content of a clip frame inside another is reached through both
     // (#4110: only the innermost one was looked at, and editing it while
@@ -5174,13 +5231,7 @@ fn select_clip_content(app: &mut App, id: ShapeId) -> bool {
         }
         entered = true;
     }
-    if !entered {
-        return false;
-    }
-    if app.doc().shape(id).is_ok() {
-        app.select(vec![id]);
-    }
-    true
+    entered
 }
 
 /// An object row dragged along the list: a line shows where it goes. Let
@@ -5618,11 +5669,13 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
             app.objects_closed_pages.insert(page);
         }
     }
-    // A row of another page: its page first (the selection there is new,
-    // except a Ctrl/Shift layer click across pages keeps the picked layers).
+    // Keep the targets of a layer menu command across page navigation,
+    // just as for Ctrl/Shift clicks on layers of other pages.
     if let Some(page) = act.goto {
-        let keep_layers = act.pick.is_some()
-            && ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl);
+        let keep_layers = act.select_layer.is_some()
+            || matches!(act.layer_clip, Some((_, LayerClip::Cut | LayerClip::Copy)))
+            || (act.pick.is_some()
+                && ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl));
         let kept = keep_layers.then(|| app.selected_layers.clone());
         if let Some(i) = app.doc().pages.iter().position(|p| p.id == page) {
             app.goto_page(i);
@@ -5726,7 +5779,7 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
                     i.modifiers.command || i.modifiers.ctrl,
                 )
             });
-            let key = egui::Id::new(("objects_docker_layer_anchor", app.engine.instance(), app.page));
+            let key = range_anchor(app, "objects_docker_layer_anchor");
             let anchor: Option<LayerId> = ui.data(|d| d.get_temp(key));
             let anchor = select_layer_row(app, layer, &act.layer_order, anchor, shift, ctrl);
             ui.data_mut(|d| d.insert_temp(key, anchor));
@@ -5750,6 +5803,9 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
     }
     if let Some(layer) = act.select_layer {
         select_layer_objects(app, layer);
+    }
+    if let Some((layer, name, index)) = act.layer_plugin {
+        app.run_plugin_layer_command(&name, index, layer);
     }
     if let Some((layer, what)) = act.layer_clip {
         match what {
@@ -5804,21 +5860,48 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
             }
         }
     }
-    if let Some(id) = select.filter(|id| !select_clip_content(app, *id)) {
+    if let Some(id) = select {
         app.selected_layers.clear();
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
-        let key = egui::Id::new(("objects_docker_anchor", app.engine.instance(), app.page));
+        let key = range_anchor(app, "objects_docker_anchor");
         let anchor: Option<ShapeId> = ui.data(|d| d.get_temp(key));
-        let anchor = select_row(app, id, &act.row_order, anchor, shift, ctrl);
+        let anchor = pick_object_row(app, id, &act.row_order, anchor, shift, ctrl);
         ui.data_mut(|d| d.insert_temp(key, anchor));
         // A selection made in the list itself is in view already: the list
         // stays where it is scrolled, not jumping back to the first
         // selected row on a Ctrl+click (#3822).
         remember_selection(app, ui);
+    }
+}
+
+fn pick_object_row(
+    app: &mut App,
+    id: ShapeId,
+    rows: &[ShapeId],
+    anchor: Option<ShapeId>,
+    shift: bool,
+    ctrl: bool,
+) -> ShapeId {
+    // Entering a frame starts a new selection scope. The old rows and
+    // anchor belong to the parent. The first content starts the new range.
+    let anchor = if enter_clip_content(app, id) {
+        if app.doc().shape(id).is_err() {
+            return id;
+        }
+        // Edit Contents initially selects all siblings. Start the gesture
+        // with an empty selection so Ctrl adds just the clicked content.
+        app.select(Vec::new());
+        select_row(app, id, &[], None, shift, ctrl)
+    } else {
+        select_row(app, id, rows, anchor, shift, ctrl)
+    };
+    // Removing a row must not redirect the next drawing operation.
+    if app.selection.contains(&id) {
         if let Some(layer) = layer_holding(app, id) {
             app.picked_layer = Some(layer);
         }
     }
+    anchor
 }
 
 /// A click on the row of `layer` in the list whose layer rows are
@@ -6105,6 +6188,60 @@ pub(crate) mod tests {
         assert!(plan.hide.is_empty());
     }
 
+    #[test]
+    fn range_preserves_order_without_duplicates_or_locked_objects() {
+        let mut app = App::headless();
+        let [a, b, c, d, e] = std::array::from_fn(|_| app.new_shape(rect_kind()).expect("shape"));
+        app.run(Command::SetLocked {
+            shapes: vec![c],
+            locked: true,
+        });
+        app.select(vec![e, b]);
+        let rows = [a, b, c, a, d, e];
+        assert_eq!(select_row(&mut app, a, &rows, Some(d), true, true), d);
+        assert_eq!(app.selection, vec![e, b, a, d]);
+        select_row(&mut app, d, &rows, Some(a), true, false);
+        assert_eq!(app.selection, vec![a, b, d]);
+    }
+
+    #[test]
+    fn unchanged_rows_share_the_index_and_another_drawing_has_its_own_anchor() {
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("first");
+        let b = app.new_shape(rect_kind()).expect("second");
+        let c = app.new_shape(rect_kind()).expect("third");
+        app.settings.objects_all_pages = true;
+        let anchor = range_anchor(&app, "objects_docker_anchor");
+        let layer = range_anchor(&app, "objects_docker_layer_anchor");
+        let page = app.page;
+        app.page = PageId(page.raw() + 1);
+        assert_eq!(layer, range_anchor(&app, "objects_docker_layer_anchor"));
+        assert_eq!(anchor, range_anchor(&app, "objects_docker_anchor"));
+        app.settings.objects_all_pages = false;
+        let other = range_anchor(&app, "objects_docker_anchor");
+        app.page = page;
+        assert_ne!(other, range_anchor(&app, "objects_docker_anchor"));
+        app.settings.objects_all_pages = true;
+        let ctx = crate::theme::ui_context();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.selection = vec![a, b];
+            let (first, _) = remember_selection(&app, ui);
+            let (same, changed) = remember_selection(&app, ui);
+            assert!(!changed);
+            assert!(std::sync::Arc::ptr_eq(&first.selected, &same.selected));
+            assert!(std::sync::Arc::ptr_eq(&first.order, &same.order));
+            app.selection[1] = c;
+            let (updated, changed) = remember_selection(&app, ui);
+            assert!(changed && updated.selected.contains(&c) && !updated.selected.contains(&b));
+            app.selection.swap(0, 1);
+            assert!(remember_selection(&app, ui).1);
+        });
+        frame.textures_delta.clear();
+        app.engine = tracedraw_core::Engine::new(app.doc().clone());
+        assert_ne!(anchor, range_anchor(&app, "objects_docker_anchor"));
+        assert_ne!(layer, range_anchor(&app, "objects_docker_layer_anchor"));
+    }
+
     /// #5389: with the option on, Copy on a layer keeps the whole layer
     /// and Paste in another drawing brings it in as a new layer with its
     /// name, lock and objects, in one undo step.
@@ -6160,6 +6297,54 @@ pub(crate) mod tests {
         assert_eq!(app.selection, vec![e, b, a, d]);
         select_row(&mut app, d, &rows, Some(a), true, false);
         assert_eq!(app.selection, vec![a, b, d]);
+    }
+
+    #[test]
+    fn removing_a_row_keeps_the_drawing_layer() {
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("a");
+        let page = app.page;
+        app.run(Command::AddLayer {
+            page,
+            name: "Top".into(),
+        });
+        let top = app.doc().pages[0].layers[1].id;
+        app.picked_layer = Some(top);
+        let b = app.new_shape(rect_kind()).expect("b");
+        let rows = [b, a];
+        pick_object_row(&mut app, a, &rows, None, false, false);
+        assert_ne!(app.active_layer(), Some(top));
+        pick_object_row(&mut app, b, &rows, Some(a), false, true);
+        assert_eq!(app.active_layer(), Some(top));
+        pick_object_row(&mut app, a, &rows, Some(b), false, true);
+        assert_eq!(app.selection, [b]);
+        assert_eq!(app.active_layer(), Some(top));
+        pick_object_row(&mut app, b, &rows, Some(a), false, true);
+        assert!(app.selection.is_empty());
+        assert_eq!(app.active_layer(), Some(top));
+    }
+
+    #[test]
+    fn entering_clip_contents_starts_a_fresh_range() {
+        for (shift, ctrl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = App::headless();
+            let outside = app.new_shape(rect_kind()).expect("outside");
+            let a = app.new_shape(rect_kind()).expect("a");
+            let b = app.new_shape(rect_kind()).expect("b");
+            let c = app.new_shape(rect_kind()).expect("c");
+            let frame = app.new_shape(rect_kind()).expect("frame");
+            clip_rows(&mut app, &[a, b, c], frame);
+            app.select(vec![outside]);
+            let rows = [outside, frame, c, b, a];
+            let start = pick_object_row(&mut app, c, &rows, Some(outside), shift, ctrl);
+            assert_eq!(app.selection, [c]);
+            assert_eq!(start, c);
+            let contents = [c, b, a];
+            pick_object_row(&mut app, a, &contents, Some(start), true, false);
+            assert_eq!(app.selection, contents);
+            pick_object_row(&mut app, b, &contents, Some(start), false, true);
+            assert_eq!(app.selection, [c, a]);
+        }
     }
 
     #[test]
@@ -8006,6 +8191,78 @@ pub(crate) mod tests {
         app.selected_layers = vec![locked, hidden];
         assert!(!select_layer_objects(&mut app, locked));
         assert!(app.selection.is_empty());
+    }
+
+    #[test]
+    fn layer_cut_with_no_selectable_objects_leaves_guides_and_clipboard_alone() {
+        let mut app = App::headless();
+        let layer = app.active_layer().expect("layer");
+        let id = app.new_shape(rect_kind()).expect("shape");
+        app.select(vec![id]);
+        app.copy();
+        app.run(Command::SetLocked {
+            shapes: vec![id],
+            locked: true,
+        });
+        app.add_guide(tracedraw_core::document::Guide::vertical(10.0));
+        select_guide_row(&mut app, 0, false, false);
+        let before = app.doc().clone();
+        assert!(layer_objects(&app, app.doc().layer(layer).expect("layer"), app.page_index())
+            .next().is_none());
+        // Exercise dispatch even though the menu would disable this command.
+        with_ui(|ui| {
+            apply(&mut app, ui, Actions {
+                layer_clip: Some((layer, LayerClip::Cut)),
+                ..Default::default()
+            });
+        });
+        assert_eq!(app.doc(), &before);
+        assert_eq!(app.selected_guides, vec![0]);
+        let clipboard = app.clipboard.as_ref().expect("previous clipboard");
+        assert!(clipboard.guides.is_empty());
+        assert_eq!(clipboard.shapes[0].id, id);
+    }
+
+    #[test]
+    fn layer_selection_and_cut_skip_hidden_and_locked_layers_and_objects() {
+        let mut app = without_desktop();
+        let first = app.active_layer().expect("layer");
+        let shown = app.new_shape(rect_kind()).expect("eligible");
+        let hidden_shape = app.new_shape(rect_kind()).expect("hidden shape");
+        app.run(Command::SetVisible {
+            shapes: vec![hidden_shape],
+            visible: false,
+        });
+        let mut child = Shape::new(app.engine.new_shape_id(), rect_kind());
+        child.locked = true;
+        let group = app.new_shape(ShapeKind::Group { children: vec![child] }).expect("group");
+        new_layer(&mut app);
+        let locked = app.picked_layer.expect("second layer");
+        let on_locked = app.new_shape(rect_kind()).expect("locked layer object");
+        new_layer(&mut app);
+        let hidden = app.picked_layer.expect("third layer");
+        let on_hidden = app.new_shape(rect_kind()).expect("hidden layer object");
+        app.run(Command::SetLayerLocked { layer: locked, locked: true });
+        app.run(Command::SetLayerVisible { layer: hidden, visible: false });
+        app.selected_layers = vec![first, locked, hidden];
+        assert!(select_layer_objects(&mut app, first));
+        assert_eq!(app.selection, vec![shown]);
+        app.selected_layers = vec![first, locked, hidden];
+        let mut action = Some(Actions {
+            layer_clip: Some((first, LayerClip::Cut)),
+            ..Default::default()
+        });
+        with_ui(|ui| {
+            if let Some(act) = action.take() {
+                apply(&mut app, ui, act);
+            }
+        });
+        assert!(app.doc().find_shape(shown).is_none());
+        for kept in [hidden_shape, group, on_locked, on_hidden] {
+            assert!(app.doc().find_shape(kept).is_some());
+        }
+        app.undo();
+        assert!(app.doc().find_shape(shown).is_some());
     }
 
     /// A layer's menu copies or cuts its objects and pastes the

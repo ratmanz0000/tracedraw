@@ -40,6 +40,8 @@ pub struct Calendar {
     pub saturdays: bool,
     /// Lines round the cells.
     pub lines: bool,
+    /// The ready table style applied to every month, if chosen.
+    pub table_style: Option<&'static str>,
     /// Where the calendar goes and how big it is (D#5171).
     pub fit: CalendarFit,
     /// The text grows and shrinks with the day cell: `size_pt` is the
@@ -138,6 +140,7 @@ impl Default for Calendar {
             holiday: Color::rgb8(200, 30, 30),
             saturdays: false,
             lines: false,
+            table_style: None,
             fit: CalendarFit::CellSize,
             scale_text: false,
             holidays: String::new(),
@@ -300,6 +303,18 @@ pub fn month_table(c: &Calendar, m: u32, top_left: Point, with_year: bool) -> Ta
                     .then_some(c.holiday);
                 t.cells[i].text = vec![span(&d.to_string(), size, false, color)];
                 t.cells[i].align = TextAlign::Center;
+            }
+        }
+    }
+    if let Some(style) = crate::table_templates::TEMPLATES
+        .iter()
+        .find(|style| Some(style.key) == c.table_style)
+    {
+        (style.apply)(&mut t);
+        // Keep the chosen bold face and the calendar's bold labels.
+        for label in t.cells.iter_mut().filter(|label| c.bold || label.row < 2) {
+            for span in &mut label.text {
+                span.bold = true;
             }
         }
     }
@@ -594,7 +609,23 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut Calendar, close: &mut bool)
             .rich_tip(crate::ui::tips::keyed("calendar.saturdays"));
         ui.checkbox(&mut st.scale_text, tr("calendar.scale_text"))
             .rich_tip(crate::ui::tips::keyed("calendar.scale_text"));
-        ui.checkbox(&mut st.lines, tr("calendar.lines"))
+        ui.horizontal(|ui| {
+            ui.label(tr("menu.table.templates"));
+            crate::ui::keynav::ComboBox::from_id_salt("calendar_table_style")
+                .selected_text(tr(st.table_style.unwrap_or("toolbar.none")))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut st.table_style, None, tr("toolbar.none"));
+                    for style in crate::table_templates::TEMPLATES {
+                        ui.selectable_value(&mut st.table_style, Some(style.key), tr(style.key));
+                    }
+                })
+                .response
+                .rich_tip(tr("table.templates_tip"));
+        });
+        ui.add_enabled(
+            st.table_style.is_none(),
+            egui::Checkbox::new(&mut st.lines, tr("calendar.lines")),
+        )
             .rich_tip(crate::ui::tips::keyed("calendar.lines"));
         ui.add_space(6.0);
         if ok_cancel(ui, close) {
@@ -763,6 +794,44 @@ mod tests {
         app.undo();
         let after = app.doc().all_layers().map(|l| l.shapes.len()).sum::<usize>();
         assert_eq!(after, before, "one undo step");
+    }
+
+    #[test]
+    fn insert_calendar_applies_the_chosen_style_to_each_month() {
+        let mut app = App::headless();
+        let calendar = Calendar {
+            year: 2027,
+            table_style: Some("table.tpl_tiles"),
+            ..Default::default()
+        };
+        let id = app.insert_calendar(&calendar).expect("calendar");
+        let ShapeKind::Group { children } = &app.doc().find_shape(id).unwrap().kind else {
+            panic!("calendar group");
+        };
+        let months: Vec<_> = children
+            .iter()
+            .filter_map(|child| match &child.kind {
+                ShapeKind::Table(table) => Some(table),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(months.len(), 12);
+        for table in months {
+            assert_eq!(table.spacing, Some([1.5, 1.5]));
+            assert_eq!(
+                table.rounding.unwrap().corners,
+                tracedraw_core::RoundCorners::Cells
+            );
+            let header = table.cells.first().expect("month header");
+            assert_eq!(header.col_span, 7);
+            assert_eq!(header.text[0].fill, Some(Fill::Solid(Color::WHITE)));
+            assert!(table.cells.iter().any(|cell| cell.row >= 2
+                && cell
+                    .text
+                    .iter()
+                    .any(|span| span.fill == Some(Fill::Solid(calendar.holiday)))));
+        }
+        assert_eq!(app.last_calendar.table_style, calendar.table_style);
     }
 
     /// Fitted to the page, a calendar fills the page inside its margins

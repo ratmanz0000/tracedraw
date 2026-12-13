@@ -100,14 +100,31 @@ pub fn worksheet_names(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// Return an error when a selected number has another display format,
 /// rather than silently returning its unformatted stored value.
 pub fn read_range(bytes: &[u8], sheet: &str, range: &str) -> Result<Vec<Vec<String>>, String> {
-    let range = CellRange::parse(range)?;
+    read_window(bytes, Some(sheet), CellRange::parse(range)?)
+}
+
+/// Bounded first-sheet preview. Use cached numbers for display formats
+/// that explicit range recovery cannot reproduce.
+pub fn preview_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = read_window(bytes, None, CellRange::parse("A1:AF128")?)?;
+    let used = |row: &Vec<String>| row.iter().any(|s| !s.is_empty());
+    let end = rows.iter().rposition(used).ok_or("empty preview")?;
+    rows.truncate(end + 1);
+    let width = rows.iter().filter_map(|r| r.iter().rposition(|s| !s.is_empty())).max().unwrap_or(0) + 1;
+    for row in &mut rows {
+        row.truncate(width);
+    }
+    Ok(rows)
+}
+
+fn read_window(bytes: &[u8], sheet: Option<&str>, range: CellRange) -> Result<Vec<Vec<String>>, String> {
     let mut zip = open_archive(bytes)?;
     let parts = workbook_parts(&mut zip)?;
     let path = parts
         .sheets
         .iter()
-        .find_map(|(name, path)| (name == sheet).then_some(path))
-        .ok_or_else(|| format!("worksheet {sheet:?} not found"))?;
+        .find_map(|(name, path)| sheet.is_none_or(|wanted| wanted == name).then_some(path))
+        .ok_or_else(|| format!("worksheet {:?} not found", sheet.unwrap_or_default()))?;
     let shared = match parts.shared {
         Some(name) => Some(part(&mut zip, &name)?),
         None => optional_part(&mut zip, "xl/sharedStrings.xml")?,
@@ -126,7 +143,7 @@ pub fn read_range(bytes: &[u8], sheet: &str, range: &str) -> Result<Vec<Vec<Stri
         .map(NumberFormats::parse)
         .transpose()?
         .unwrap_or_default();
-    range_rows(&part(&mut zip, path)?, &shared, &styles, range)
+    range_rows(&part(&mut zip, path)?, &shared, &styles, range, sheet.is_none())
 }
 
 #[derive(Default)]
@@ -765,6 +782,7 @@ fn range_rows(
     shared: &[String],
     formats: &NumberFormats,
     range: CellRange,
+    preview: bool,
 ) -> Result<Vec<Vec<String>>, String> {
     let doc = parse_range_xml(xml, "worksheet")?;
     let root = doc.root_element();
@@ -833,7 +851,11 @@ fn range_rows(
                             .or(row_style)
                             .or(columns[offset])
                             .unwrap_or(0);
-                        formats.display(value, style).map(Cow::Owned)
+                        match formats.display(value, style) {
+                            Ok(text) => Ok(Cow::Owned(text)),
+                            Err(_) if preview => Ok(Cow::Owned(value.to_string())),
+                            Err(e) => Err(e),
+                        }
                     }
                 }
             };
@@ -1015,6 +1037,26 @@ mod tests {
             ("xl/worksheets/cards.xml", sheet),
             ("xl/sharedStrings.xml", shared),
         ])
+    }
+
+    #[test]
+    fn workbook_preview_preserves_internal_gaps_and_bounds_sparse_sheets() {
+        let bytes = write_rows(&[
+            vec!["Title".into()],
+            vec!["".into(), "".into()],
+            vec!["".into(), "42".into()],
+        ], &[]).unwrap();
+        assert_eq!(preview_rows(&bytes).unwrap(), vec![
+            vec!["Title", ""], vec!["", ""], vec!["", "42"],
+        ]);
+        assert!(preview_rows(b"invalid").is_err());
+        let mut wide = vec!["a".to_string(); 33];
+        wide[31] = "last".into();
+        let bytes = write_rows(&vec![wide; 129], &[]).unwrap();
+        let preview = preview_rows(&bytes).unwrap();
+        assert_eq!(preview.len(), 128);
+        assert_eq!(preview[127].len(), 32);
+        assert_eq!(preview[127][31], "last");
     }
 
     fn two_sheets(second: &str) -> Vec<u8> {

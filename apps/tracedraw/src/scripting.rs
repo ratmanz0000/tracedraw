@@ -755,6 +755,8 @@ impl ScriptFilter {
 /// command named after the plugin). See `behavior/plugins.md`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Plugin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<std::path::PathBuf>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -768,6 +770,9 @@ pub struct Plugin {
     pub localized_panel: bool,
     #[serde(default)]
     pub panel: Option<crate::plugin_panel::Panel>,
+    /// Actions in the context menu of a layer, in declaration order.
+    #[serde(default)]
+    pub layer_commands: Vec<String>,
     /// Off: kept, but its commands are not in the menu.
     #[serde(default = "plugin_on")]
     pub enabled: bool,
@@ -800,6 +805,9 @@ const PLUGIN_COMMANDS: &str = "(Array.isArray(TraceDrawPlugin.commands) \
      ? TraceDrawPlugin.commands.filter(c => c && typeof c.run === 'function') \
      : (typeof TraceDrawPlugin.run === 'function' ? [TraceDrawPlugin] : []))";
 
+const PLUGIN_LAYER_COMMANDS: &str = "(Array.isArray(TraceDrawPlugin.layerCommands) \
+     ? TraceDrawPlugin.layerCommands.filter(c => c && typeof c.run === 'function') : [])";
+
 /// Check a plugin script and read what it says about itself: it runs
 /// against an empty drawing with the limits of AI Drawing scripts, and
 /// nothing it does is kept.
@@ -810,7 +818,7 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
          name: String(TraceDrawPlugin.name || ''),\
          description: String(TraceDrawPlugin.description || ''),\
          version: String(TraceDrawPlugin.version || ''),\
-         localizedPanel: TraceDrawPlugin.localizedPanel === true, commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))), canvasTools: {PLUGIN_CANVAS_TOOLS}.map((t, i) => ({{name: String(t.name || ('Tool ' + (i + 1))).slice(0, 128), panelOnly: t.panelOnly === true, activateOnPanelOpen: t.activateOnPanelOpen === true, pointerLabel: String(t.pointerLabel || '').slice(0, 128)}})), panel: TraceDrawPlugin.panel}}, (key, value) => {{ if (key === 'controls' && Array.isArray(value) && value.some(c => c && c.type === 'button' && typeof c.run !== 'function')) throw new Error('Panel buttons need run()'); return value; }})"
+         localizedPanel: TraceDrawPlugin.localizedPanel === true, commands: {PLUGIN_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))), layerCommands: {PLUGIN_LAYER_COMMANDS}.map((c, i) => String(c.name || ('Command ' + (i + 1)))), canvasTools: {PLUGIN_CANVAS_TOOLS}.map((t, i) => ({{name: String(t.name || ('Tool ' + (i + 1))).slice(0, 128), panelOnly: t.panelOnly === true, activateOnPanelOpen: t.activateOnPanelOpen === true, pointerLabel: String(t.pointerLabel || '').slice(0, 128)}})), panel: TraceDrawPlugin.panel}}, (key, value) => {{ if (key === 'controls' && Array.isArray(value) && value.some(c => c && c.type === 'button' && typeof c.run !== 'function')) throw new Error('Panel buttons need run()'); return value; }})"
     );
     let ev = evaluate(blank_host(doc, Trust::Untrusted), src, Some(&call), None)?;
     ev.result?;
@@ -824,28 +832,34 @@ pub fn plugin_info(src: &str) -> Result<Plugin, String> {
     if name.is_empty() {
         return Err("TraceDrawPlugin has no name".into());
     }
-    let commands: Vec<String> = v["commands"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|c| c.as_str().unwrap_or("").trim().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let labels = |key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| c.as_str().unwrap_or("").trim().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let commands = labels("commands");
+    let layer_commands = labels("layerCommands");
     let canvas_tools: Vec<PluginCanvasTool> = serde_json::from_value(v["canvasTools"].clone()).map_err(|e| e.to_string())?;
     let panel: Option<crate::plugin_panel::Panel> =
         serde_json::from_value(v["panel"].clone()).map_err(|e| e.to_string())?;
     if let Some(panel) = &panel {
         panel.validate()?;
     }
-    if commands.is_empty() && panel.is_none() && canvas_tools.is_empty() {
+    if commands.is_empty() && layer_commands.is_empty() && panel.is_none() && canvas_tools.is_empty() {
         return Err("TraceDrawPlugin has no command, panel or canvas tool".into());
     }
     Ok(Plugin {
+        source_path: None,
         name,
         description: field("description"),
         version: field("version"),
         commands,
+        layer_commands,
         canvas_tools,
         localized_panel: v["localizedPanel"].as_bool().unwrap_or(false),
         panel,
@@ -863,12 +877,28 @@ pub fn plugin_call() -> String {
 /// user's own: its changes are one undo step named "Plugin", kept up to
 /// an error. Returns the printed lines.
 pub fn run_plugin(app: &mut App, plugin: &Plugin, index: usize) -> Result<Vec<String>, String> {
-    let call = plugin_call();
+    run_plugin_action(app, plugin, index, &plugin_call())
+}
+
+/// Pass the clicked layer as a regular scripting Layer, without activating it.
+pub(crate) fn plugin_layer_call(layer: LayerId) -> String {
+    format!(
+        "{PLUGIN_LAYER_COMMANDS}[Number(__input)].run(new Layer({}))",
+        layer.raw()
+    )
+}
+
+pub(crate) fn run_plugin_action(
+    app: &mut App,
+    plugin: &Plugin,
+    index: usize,
+    call: &str,
+) -> Result<Vec<String>, String> {
     let index = index.to_string();
     let Evaluated { inner, result, .. } = evaluate(
         host_for(app, Trust::User),
         &plugin.source,
-        Some(&call),
+        Some(call),
         Some(&index),
     )?;
     let output = inner.output;

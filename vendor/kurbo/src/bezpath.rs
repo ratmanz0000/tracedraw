@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 
 use crate::MAX_EXTREMA;
-use crate::common::{solve_cubic, solve_quadratic};
+use crate::common::{solve_bezier_cubic, solve_quadratic};
 use crate::{
     Affine, CubicBez, Line, Nearest, ParamCurve, ParamCurveArclen, ParamCurveArea,
     ParamCurveExtrema, ParamCurveNearest, Point, QuadBez, Rect, Shape, TranslateScale, Vec2,
@@ -1242,7 +1242,7 @@ impl PathSeg {
                 let c2 = dy * px2 - dx * py2;
                 let c3 = dy * px3 - dx * py3;
                 let invlen2 = (dx * dx + dy * dy).recip();
-                for t in solve_cubic(c0, c1, c2, c3) {
+                for t in solve_bezier_cubic(c0, c1, c2, c3) {
                     if (-EPSILON..=(1.0 + EPSILON)).contains(&t) {
                         let x = px0 + t * px1 + t * t * px2 + t * t * t * px3;
                         let y = py0 + t * py1 + t * t * py2 + t * t * t * py3;

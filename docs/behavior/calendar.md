@@ -11,14 +11,16 @@ tables (#4662):
   first, or any of the languages the program is translated into.
 - Day cell (8 mm, square), text size (9 pt) and font (Arial).
 - Sunday colour (red), and "Saturdays in the same colour".
-- Lines round the days: cell borders on or off.
+- Table Styles: choose a ready style to apply to every inserted month.
+  None uses the Lines round the days checkbox for the cell borders (#6119).
 
 Each month is one table: the month name merged across the top row (with
 the year when a single month is made), the day names, then one row per
 week. A whole year gets the year as a title above the months. OK puts
 the calendar in the middle of the page as one group named "Calendar",
-selected, in one undo step; ungroup it to edit a month as an ordinary
-table. The dialog keeps its settings for the next calendar
+selected, in one undo step. Apply the table controls to the whole group,
+or Ctrl+click one month to edit it as a table. The dialog keeps its
+settings for the next calendar
 (`ui::calendar::tests`). F1 opens the Tables help page.
 
 More settings, all empty or off at first (D#5623):

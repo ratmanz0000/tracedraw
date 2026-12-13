@@ -3557,6 +3557,13 @@ impl Raster {
             if preview.is_some() && part.is_none() && self.key.as_ref() != Some(&key) {
                 key = key.with_draft(draft);
             }
+            // A nested focus can change without changing the document
+            // revision. Discard the previous group's queued bands before polling.
+            if self.job.as_ref().is_some_and(|job| job.key.focus != key.focus) {
+                self.job = None;
+                self.progressive_page = None;
+                self.rested = None;
+            }
             self.requested_picture = Some(key.clone());
             part.map(|(region, pv)| (region, pv, patch_view))
         };
@@ -7954,6 +7961,32 @@ mod tests {
         let (exact, fallback) = raster.strict_frame(&view, 1.0, rect);
         assert!(!exact.is_empty() && fallback.is_empty());
         assert!(raster.move_frame.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_obsolete_focus_job_cannot_upload_over_the_ordinary_view() {
+        let ctx = Context::default();
+        let doc = Document::new("focus cancellation", Size::new(100., 50.));
+        let view = View::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 80.));
+        let mut raster = Raster { strict_sharp: true, ..Default::default() };
+        pass(&ctx, &mut raster, &doc, &view, rect, 0.);
+        let before = raster.render_count();
+        let mut key = raster.requested_picture.clone().expect("ordinary request");
+        key.focus = Some((vec![ShapeId(1)], 400));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        raster.job = Some(Job {
+            size: key.size, key, page_rect: Some(view.visible_page_rect(rect)), rx,
+            cancel: cancel.clone(), bands: None, incoming: None, arrived: Vec::new(),
+            approximate: None, pan_parts: None, pan_viewport_ready: None,
+            filter: CANVAS_FILTER, fine: false,
+        });
+        let (_, changes) = pass_with_delta(&ctx, &mut raster, &doc, &view, rect, 1.);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(raster.render_count(), before);
+        assert!(changes.set.keys().all(|id| *id == TextureId::Managed(0)));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

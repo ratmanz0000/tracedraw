@@ -177,6 +177,8 @@ pub struct Preview {
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct PageBounds {
+    #[cfg(not(target_arch = "wasm32"))]
+    index_contours: bool,
     boxes: std::collections::HashMap<ShapeId, Rect>,
     /// Keys for immutable text shapes in the layers that supplied the boxes.
     text_keys: std::collections::HashMap<usize, tracedraw_core::document::text_outline::PreparedKey>,
@@ -396,10 +398,22 @@ fn page_bounds_cache_in_view(
     visible: Option<Rect>,
     symbols: &[tracedraw_core::Symbol],
 ) -> Option<PageBounds> {
+    prepare_page_boxes(layers, cancel, visible, symbols, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_page_boxes(
+    layers: &[PaintLayer<'_>],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    visible: Option<Rect>,
+    symbols: &[tracedraw_core::Symbol],
+    pan: bool,
+) -> Option<PageBounds> {
     // Keep at most this many keys per prepared page. The font engine still
     // owns and budgets the actual glyph outlines.
     const TEXT_KEYS_KEPT: usize = 128 * 1024;
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         s: &Shape,
         parent: Affine,
@@ -408,6 +422,7 @@ fn page_bounds_cache_in_view(
         visible: Option<Rect>,
         symbols: &[tracedraw_core::Symbol],
         borrowed: bool,
+        pan_label: bool,
     ) -> Option<Reach> {
         if is_cancelled(cancel) {
             return None;
@@ -427,7 +442,14 @@ fn page_bounds_cache_in_view(
         if let Some(key) = text_key {
             map.text_keys.insert(shape_address(s), key);
         }
-        let b = cache_shape_box(s, parent, map, text_key);
+        // A top-level plain frame only needs a conservative culling box.
+        // Paint still obtains exact outlines on first use.
+        let b = if let Some(b) = pan_label.then(|| pan_text_box(s)).flatten() {
+            map.boxes.insert(s.id, b);
+            Some(b)
+        } else {
+            cache_shape_box(s, parent, map, text_key)
+        };
         if matches!(s.kind, ShapeKind::Table(_)) {
             map.tables.insert(shape_address(s), TablePlanSlot::default());
         }
@@ -436,20 +458,20 @@ fn page_bounds_cache_in_view(
             ShapeKind::Group { children } => {
                 let mut r = Reach::Nothing;
                 for c in children {
-                    r = r.union(walk(c, t, map, cancel, visible, symbols, borrowed)?);
+                    r = r.union(walk(c, t, map, cancel, visible, symbols, borrowed, false)?);
                 }
                 Some(r)
             }
             ShapeKind::ClipFrame { frame, contents } => {
                 // Nothing shows past the frame.
-                let r = walk(frame, t, map, cancel, visible, symbols, borrowed)?;
+                let r = walk(frame, t, map, cancel, visible, symbols, borrowed, false)?;
                 // Descendants can be measured lazily when they enter a
                 // later view. The frame still supplies the group's reach.
                 let offscreen = matches!((r, visible), (Reach::Inside(b), Some(v))
                     if disjoint(b, v));
                 if !offscreen {
                     for c in contents {
-                        walk(c, t, map, cancel, visible, symbols, borrowed)?;
+                        walk(c, t, map, cancel, visible, symbols, borrowed, false)?;
                     }
                 }
                 Some(r)
@@ -495,14 +517,14 @@ fn page_bounds_cache_in_view(
         }
         Some(reach)
     }
-    let mut map = PageBounds::default();
+    let mut map = PageBounds { index_contours: pan, ..Default::default() };
     for layer in layers {
         if !layer.visible { continue; }
         // An owned temporary layer may be rebuilt before the next frame.
         let borrowed = matches!(layer, std::borrow::Cow::Borrowed(_));
         let mut top = Vec::with_capacity(layer.shapes.len());
         for s in &layer.shapes {
-            let reach = walk(s, Affine::IDENTITY, &mut map, cancel, visible, symbols, borrowed)?;
+            let reach = walk(s, Affine::IDENTITY, &mut map, cancel, visible, symbols, borrowed, pan)?;
             let paint_reach = match reach {
                 Reach::Inside(rect) => Some(rect),
                 Reach::Nothing | Reach::Anywhere | Reach::Mask(_) => None,
@@ -522,6 +544,21 @@ fn page_bounds_cache_in_view(
         map.top.insert(layer.id, top);
     }
     Some(map)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pan_text_box(s: &Shape) -> Option<Rect> {
+    let ShapeKind::Text { para, .. } = &s.kind else { return None };
+    if !s.visible || !matches!(s.fill, Fill::Solid(_)) || s.stroke.is_some()
+        || !s.extra_strokes.is_empty() || !s.extra_fills.is_empty()
+        || s.shadow.is_some() || !s.effects.is_empty() || s.raster_fx.is_some()
+        || s.opacity_mask.is_some() || s.scale_grid.is_some() || para.frame_outline.is_some()
+        || para.frame_fill.is_some()
+    {
+        return None;
+    }
+    let b = s.transform.transform_rect_bbox(s.text_frame_envelope()?);
+    b.is_finite().then_some(b)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1427,6 +1464,7 @@ impl PanIndex {
         let mut entries = Vec::new();
         let mut symbol_bounds = SymbolDefinitionBounds::default();
         let mut flat_shadows = Vec::new();
+        let _contours = boxes.contours.as_ref().map(|cache| cache.enter());
         let mut always = Vec::new();
         let mut guarded = Vec::new();
         for (l, layer) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
@@ -2873,15 +2911,28 @@ fn simple_shadow_tile_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
         {
             return None;
         }
+        let mut base = Renderer::reach_of(s, Affine::IDENTITY, *boxes.get(&s.id)?)?;
+        let outline = plain_vector_outline_reach(s.stroke.as_ref())?;
         let effect_spread = match s.effects.as_slice() {
+            [Effect::Contour { steps: 1..=8, to_center: false, .. }]
+                if boxes.index_contours && boxes.contours.is_some() => {
+                // Include the actual fitted paths, including acute corners. The
+                // page scope shares these paths with subsequent tile paints.
+                let evaluated = tracedraw_core::live::evaluate(s);
+                for step in evaluated.below.iter().chain(&evaluated.above) {
+                    let b = Renderer::reach_of(step, Affine::IDENTITY, step.bounds())?;
+                    let pad = plain_vector_outline_reach(step.stroke.as_ref())?;
+                    base = base.union(b.inflate(pad, pad));
+                }
+                0.0
+            }
             [] | [Effect::Grain { .. }] => 0.0,
             [Effect::GaussianBlur { radius, pins }] if radius.is_finite() && pins.is_empty() => {
                 3.0 * radius.max(0.0)
             }
             _ => return None,
         };
-        let base = Renderer::reach_of(s, Affine::IDENTITY, *boxes.get(&s.id)?)?;
-        (sh, base, plain_vector_outline_reach(s.stroke.as_ref())?, effect_spread)
+        (sh, base, outline, effect_spread)
     };
     let body = base.inflate(outline, outline);
     if !body.is_finite() {
@@ -3140,8 +3191,13 @@ fn visit_pan_regions(
     };
     let local_reach = std::sync::OnceLock::new();
     let reach = prepared.map_or(&local_reach, |p| &p.reach);
+    let trace_setup = log::log_enabled!(target: "tracedraw::tile_cache", log::Level::Trace);
     if reach.get().is_none() {
+        let start = trace_setup.then(std::time::Instant::now);
         let _ = reach.set(page_reach_until(&layers, &doc.symbols, Some(cancel))?);
+        if let Some(start) = start {
+            log::trace!(target: "tracedraw::tile_cache", "page reach {:?}", start.elapsed());
+        }
     }
     let transient = preview.map(|_| stable_pan::Cache::default());
     let stable = transient.as_ref().or_else(|| prepared.and_then(|p| p.stable_pan.as_ref()));
@@ -3170,12 +3226,20 @@ fn visit_pan_regions(
     let bounds = prepared.map_or(&local_bounds, |p| &p.bounds);
     if bounds.get().is_none() {
         log::trace!(target: "tracedraw::tile_cache", "prepare page bounds for pan");
-        let _ = bounds.set(page_bounds_cache_in_view(&layers, Some(cancel), None, &doc.symbols)?);
+        let start = trace_setup.then(std::time::Instant::now);
+        let _ = bounds.set(prepare_page_boxes(&layers, Some(cancel), None, &doc.symbols, stable.is_some())?);
+        if let Some(start) = start {
+            log::trace!(target: "tracedraw::tile_cache", "page bounds {:?}", start.elapsed());
+        }
     }
     let boxes = bounds.get()?;
     let index = if let Some(p) = prepared {
         if p.pan_index.get().is_none() {
+            let start = trace_setup.then(std::time::Instant::now);
             let _ = p.pan_index.set(PanIndex::new(&layers, boxes, &doc.symbols, cancel)?);
+            if let Some(start) = start {
+                log::trace!(target: "tracedraw::tile_cache", "pan index {:?}", start.elapsed());
+            }
         }
         p.pan_index.get()
     } else {
@@ -17281,6 +17345,26 @@ mod tests {
         assert_ne!(full.data(), fast.data());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pan_plain_frame_envelope_tracks_transform_and_rejects_shadow() {
+        let mut text = Shape::new(ShapeId(1), ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new("A", "Any", 12.0)],
+            origin: tracedraw_core::Point::new(10.0, 10.0),
+            frame: Some(tracedraw_core::Size::new(60.0, 60.0)),
+            align: Default::default(),
+            para: Default::default(),
+            on_path: None,
+        });
+        text.transform = Affine::translate((81.0, 12.0)) * Affine::rotate(0.5);
+        text.fill = Fill::Solid(Color::BLACK);
+        text.stroke = None;
+        let b = pan_text_box(&text).unwrap();
+        assert_eq!(b.union(text.bounds()), b);
+        text.shadow = Some(Default::default());
+        assert!(pan_text_box(&text).is_none());
+    }
+
     #[test]
     fn transparent_text_frame_background_is_composited_once() {
         let mut text = Shape::new(ShapeId(1), ShapeKind::Text {
@@ -18729,6 +18813,31 @@ mod tests {
             east < 120 && (east as i32 - north as i32).abs() < 12,
             "{east} {north}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pan_contour_index_keeps_outer_steps_and_cast_shadow() {
+        let mut s = rect(1, Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+        s.stroke = None;
+        s.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::Vec2::new(50.0, 0.0),
+            opacity: 0.8, blur: 0.0, ..Default::default()
+        });
+        s.effects.push(tracedraw_core::live::Effect::Contour {
+            steps: 2, offset: 5.0, outside: true, to_center: false, both: false,
+            fill_to: Color::BLACK, outline_to: None, fill_end_to: None, color_blend: 0,
+            corners: None, accel_objects: 0.0, accel_colors: 0.0,
+        });
+        let (doc, page) = doc_with(vec![s]);
+        let layers = doc.layers_drawn_for_page(page).unwrap();
+        let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, true).unwrap();
+        let index = PanIndex::new(&layers, &boxes, &doc.symbols, &Default::default()).unwrap();
+        assert!(index.always.is_empty());
+        for (x, expected) in [(31.0, 1), (100.0, 1), (200.0, 0)] {
+            let v = Rect::new(x, 49.0, x + 1.0, 51.0);
+            assert_eq!(index.candidates(v, None, Some(v), &layers).len(), expected);
+        }
     }
 
     #[test]

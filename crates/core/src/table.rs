@@ -401,9 +401,7 @@ impl CellSelection {
         let rows = t.row_heights.len();
         if let Some(size) = rows.checked_mul(cols).filter(|size| {
             size.div_ceil(64) <= cells.len()
-                && cells
-                    .iter()
-                    .all(|&(r, c)| (r as usize) < rows && (c as usize) < cols)
+                && cells.iter().all(|&(r, c)| (r as usize) < rows && (c as usize) < cols)
         }) {
             let mut bits = vec![0; size.div_ceil(64)];
             for &(r, c) in cells {
@@ -426,8 +424,7 @@ impl CellSelection {
             Self::Sparse(set) => set.contains(&key),
             Self::Dense { cols, bits } => {
                 let col = cell.col as usize;
-                let Some(i) = (cell.row as usize)
-                    .checked_mul(*cols)
+                let Some(i) = (cell.row as usize).checked_mul(*cols)
                     .and_then(|i| i.checked_add(col))
                     .filter(|_| col < *cols)
                 else {
@@ -448,6 +445,31 @@ impl CellSelection {
 }
 
 impl Table {
+    /// Border shown for the first side in a whole-table border set.
+    pub fn whole_table_border(&self, set: BorderSet) -> Option<&Stroke> {
+        if set != BorderSet::All {
+            let rows = self.rows();
+            let cols = self.cols();
+            let edge = self.cells.iter().find_map(|cell| {
+                CellSide::ALL.into_iter().find_map(|side| {
+                    let outside = match side {
+                        CellSide::Top => cell.row == 0,
+                        CellSide::Left => cell.col == 0,
+                        CellSide::Bottom => cell.row.saturating_add(cell.row_span) == rows,
+                        CellSide::Right => cell.col.saturating_add(cell.col_span) == cols,
+                    };
+                    set.takes(side, outside).then_some(cell.borders.side(side))
+                })
+            });
+            match edge {
+                Some(EdgeBorder::Stroke(stroke)) => return Some(stroke),
+                Some(EdgeBorder::None) => return None,
+                _ => {}
+            }
+        }
+        self.border.as_ref()
+    }
+
     /// The cells' texts as rows (#4146, #4143): a merged cell's text in
     /// its first row and column, the grid positions it covers empty.
     pub fn text_rows(&self) -> Vec<Vec<String>> {
@@ -546,10 +568,7 @@ impl Table {
             }
         } else {
             let mut selection = CellSelection::new(self, cells);
-            self.cells
-                .iter()
-                .filter(|c| selection.matches(c, true))
-                .for_each(include);
+            self.cells.iter().filter(|c| selection.matches(c, true)).for_each(include);
         }
         out
     }
@@ -565,12 +584,10 @@ impl Table {
             return;
         }
         let mut selection = CellSelection::new(self, cells);
-        let axes = matches!(selection, CellSelection::Dense { .. }).then(|| {
-            (
-                offsets(&self.col_widths, self.rect.x0, 1.0),
-                offsets(&self.row_heights, self.rect.y1, -1.0),
-            )
-        });
+        let axes = matches!(selection, CellSelection::Dense { .. }).then(|| (
+            offsets(&self.col_widths, self.rect.x0, 1.0),
+            offsets(&self.row_heights, self.rect.y1, -1.0),
+        ));
         for cell in &self.cells {
             if selection.matches(cell, false) {
                 let rect = axes.as_ref().and_then(|(x, y)| grid_rect(x, y, cell));
@@ -1553,12 +1570,9 @@ mod tests {
                 selected.push((0, 0));
                 selected.push((0, 1));
             }
-            let expected: Vec<_> = t
-                .cells
-                .iter()
+            let expected: Vec<_> = t.cells.iter()
                 .filter(|c| selected.contains(&(c.row, c.col)))
-                .map(|c| t.cell_rect(c))
-                .collect();
+                .map(|c| t.cell_rect(c)).collect();
             let mut actual = Vec::new();
             t.selected_cell_rects(&selected, |r| actual.push(r));
             assert_eq!(actual, expected);
@@ -2056,12 +2070,10 @@ pub(crate) struct TablePaintGrid {
 
 fn offsets(sizes: &[f64], origin: f64, sign: f64) -> Vec<f64> {
     let mut sum = -0.0;
-    std::iter::once(origin + sign * sum)
-        .chain(sizes.iter().map(|&size| {
-            sum += size;
-            origin + sign * sum
-        }))
-        .collect()
+    std::iter::once(origin + sign * sum).chain(sizes.iter().map(|&size| {
+        sum += size;
+        origin + sign * sum
+    })).collect()
 }
 
 fn grid_rect(x: &[f64], y: &[f64], c: &TableCell) -> Option<Rect> {

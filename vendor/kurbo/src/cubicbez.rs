@@ -13,7 +13,7 @@ use arrayvec::ArrayVec;
 
 use crate::common::{
     GAUSS_LEGENDRE_COEFFS_8, GAUSS_LEGENDRE_COEFFS_8_HALF, GAUSS_LEGENDRE_COEFFS_16_HALF,
-    GAUSS_LEGENDRE_COEFFS_24_HALF, solve_cubic, solve_quadratic, solve_quartic,
+    GAUSS_LEGENDRE_COEFFS_24_HALF, solve_bezier_cubic, solve_quadratic, solve_quartic,
 };
 use crate::{
     Affine, Nearest, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveCurvature,
@@ -475,7 +475,7 @@ impl CubicBez {
         let b = 3.0 * (p2.y - 2.0 * p1.y + start.y);
         let c = 3.0 * (p1.y - start.y);
         let d = start.y - y;
-        for t in solve_cubic(d, c, b, a) {
+        for t in solve_bezier_cubic(d, c, b, a) {
             if (0.0..=1.0).contains(&t) {
                 return t;
             }

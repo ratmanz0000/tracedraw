@@ -274,12 +274,12 @@ impl App {
         if let Some(src) = self.right_drag_style.take() {
             let action = DropAction::for_right_drop(mods).unwrap_or(DropAction::CopyFill);
             if let Some(target) = self.hit_test(p) {
-                self.copy_style_from(&src, target, action);
+                self.copy_style_from(&src, target, action, Some(p));
             }
             return;
         }
         if let Some((action, target)) = self.right_drop_style(p, mods) {
-            self.copy_style_onto(target, action);
+            self.copy_style_onto(target, action, Some(p));
             return;
         }
         if let Some(offset) = drag.menu_offset(self.view.zoom, mods.command) {
@@ -332,7 +332,7 @@ impl App {
             DropAction::Copy => self.duplicate_by(menu.offset),
             DropAction::CopyFill | DropAction::CopyOutline | DropAction::CopyProperties => {
                 if let Some(target) = menu.target {
-                    self.copy_style_onto(target, action);
+                    self.copy_style_onto(target, action, Some(self.view.to_page(menu.screen)));
                 }
             }
             DropAction::CopyEffects => {
@@ -579,20 +579,21 @@ impl App {
     /// of the first selected object, one undo step. The right-button drop
     /// menu and a left-button move let go with Alt (Alt+Shift) held do
     /// this (discussion #2066). Other actions do nothing here.
-    pub fn copy_style_onto(&mut self, target: ShapeId, action: DropAction) {
+    pub fn copy_style_onto(&mut self, target: ShapeId, action: DropAction, at: Option<Point>) {
         let Some(first) = self.selected_shapes().first().cloned() else {
             return;
         };
-        self.copy_style_from(&first, target, action);
+        self.copy_style_from(&first, target, action, at);
     }
 
     /// `target` takes the fill, the outline or both (with the opacity)
     /// of `first`, by `action`, as one undo step.
-    pub fn copy_style_from(
+    fn copy_style_from(
         &mut self,
         first: &tracedraw_core::document::Shape,
         target: ShapeId,
         action: DropAction,
+        at: Option<Point>,
     ) {
         if first.id == target
             || !matches!(
@@ -602,16 +603,46 @@ impl App {
         {
             return;
         }
-        let Some(t) = self.doc().find_shape(target).cloned() else {
-            return;
-        };
         // Read from the object that shows the properties (a group's
         // frontmost object), as Copy Properties From does; a mesh fill,
         // whose nodes lie in its object's own space, is fitted to the
         // target's box, not left where the source is (#2896).
         let src = crate::copy_props::properties_source(first);
-        let targets = [t];
+        let target = if action == DropAction::CopyProperties
+            && matches!(first.kind, ShapeKind::Table(_))
+            && self
+                .doc()
+                .find_shape(target)
+                .is_some_and(|s| matches!(s.kind, ShapeKind::Group { .. }))
+        {
+            // A drop on a grouped calendar styles the month under the
+            // pointer, including when the two months share a group.
+            match at.and_then(|p| self.table_in_shape(target, p)) {
+                Some(id) => id,
+                None if self.doc().ancestors(src.id).contains(&target) => return,
+                None => target,
+            }
+        } else {
+            target
+        };
+        if matches!(src.kind, ShapeKind::Table(_)) && src.id == target {
+            return;
+        }
+        let Some(t) = self.doc().find_shape(target).cloned() else {
+            return;
+        };
         let mut cmds = Vec::new();
+        if let (DropAction::CopyProperties, ShapeKind::Table(source), ShapeKind::Table(dest)) =
+            (action, &src.kind, &t.kind)
+        {
+            let mut table = dest.clone();
+            crate::table_tool::copy_table_appearance(source, &mut table);
+            cmds.push(Command::SetShapeKind {
+                shape: target,
+                kind: ShapeKind::Table(table),
+            });
+        }
+        let targets = [t];
         if action != DropAction::CopyOutline {
             cmds.extend(crate::copy_props::fill_commands(
                 &crate::copy_props::shown_fill(&src),
@@ -984,6 +1015,57 @@ mod tests {
         let before = app.doc().clone();
         app.drop_action(none, DropAction::CopyProperties);
         assert_eq!(*app.doc(), before);
+    }
+
+    #[test]
+    fn copy_properties_between_grouped_calendar_months_keeps_the_dates() {
+        let mut app = App::headless();
+        let group = app
+            .insert_calendar(&crate::ui::calendar::Calendar {
+                year: 2027,
+                ..Default::default()
+            })
+            .expect("calendar");
+        let tables = app.many_tables().expect("months");
+        let (source, target) = (tables[0], tables[1]);
+        let mut style = app.table_of(source).expect("source");
+        (crate::table_templates::TEMPLATES[6].apply)(&mut style);
+        style.margins = Some(tracedraw_core::CellMargins::uniform(2.0));
+        app.set_table_as(source, style.clone(), "Table Style");
+        let before = app.table_of(target).expect("target");
+        app.select(vec![source]);
+        app.right_drag_released(
+            RightDrag {
+                start: style.rect.center(),
+                current: before.rect.center(),
+            },
+            egui::Modifiers::NONE,
+        );
+        let menu = app.drop_menu.expect("right-button drop menu");
+        assert_eq!(menu.target, Some(group));
+        app.drop_action(menu, DropAction::CopyProperties);
+
+        let after = app.table_of(target).expect("styled month");
+        assert_eq!(after.margins, style.margins);
+        assert_eq!(after.border, style.border);
+        assert_eq!(after.spacing, style.spacing);
+        assert_eq!(after.rounding, style.rounding);
+        assert_eq!(after.rect, before.rect);
+        assert_eq!(after.col_widths, before.col_widths);
+        assert_eq!(after.row_heights, before.row_heights);
+        assert_eq!(after.cells[0].fill, style.cells[0].fill);
+        assert_eq!(after.cells[0].text[0].fill, style.cells[0].text[0].fill);
+        for (old, new) in before.cells.iter().zip(&after.cells) {
+            assert_eq!(
+                old.text.iter().map(|span| &span.text).collect::<Vec<_>>(),
+                new.text.iter().map(|span| &span.text).collect::<Vec<_>>()
+            );
+        }
+        app.engine
+            .undo()
+            .expect("one undo for the copied properties");
+        assert_eq!(app.table_of(target), Some(before));
+        assert_eq!(app.table_of(source), Some(style));
     }
 
     /// Copy Effects Here gives the target the source's Layer Effects,
