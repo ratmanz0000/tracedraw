@@ -1514,6 +1514,8 @@ fn cold_pyramid_widens_only_with_memory_headroom() {
 
 #[test]
 fn cold_pyramid_caches_exact_siblings_without_replacing_builders() {
+    // The cache eviction tests deliberately clear or shrink the shared cache.
+    let _kept = tests::CLEARING.write().unwrap_or_else(|e| e.into_inner());
     let (width, height) = (4001, 4001);
     let mut bytes = Vec::new();
     {
@@ -1941,7 +1943,7 @@ mod tests {
 
     /// Held by tests that count decodes, taken whole by the one that
     /// empties the cache, so it never empties it under them.
-    static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    pub(super) static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     /// #5513: the memory of the decoded pictures stayed taken after the
     /// last drawing closed; emptied, the cache holds none of them and the

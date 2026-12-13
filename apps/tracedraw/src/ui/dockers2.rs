@@ -3856,7 +3856,7 @@ fn symbols(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::vertical()
         .id_salt("symbols_list")
         .max_height(list_height)
-        .auto_shrink([false, false])
+        .auto_shrink([false, app.doc().symbols.len() == 1])
         .show(ui, |ui| {
             if syms.is_empty() {
                 dim(ui, tr(if app.doc().symbols.is_empty() {
@@ -3879,6 +3879,9 @@ fn symbols(app: &mut App, ui: &mut Ui) {
                             symbol_picture(app, ui, &mut thumbs, drawing, i);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let uses = counts.get(i).copied().unwrap_or_default();
+                                if app.settings.symbols_four_lines {
+                                    ui.add_space(48.0);
+                                }
                                 dim(ui, uses.to_string());
                                 if app.doc().symbols.len() == 1 && !app.settings.symbols_four_lines
                                     && editing.is_none() && source.is_none()

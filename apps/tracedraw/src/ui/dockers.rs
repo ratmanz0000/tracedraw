@@ -2639,7 +2639,23 @@ fn properties(app: &mut App, ui: &mut Ui) {
     if reset_scroll {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    // In a short panel every row may be covered by an interactive field.
+    // Route vertical touch motion to this scroll area even over those rows.
+    let finger = ui.input(|i| i.any_touches() && i.pointer.primary_down());
+    let inside = ui.rect_contains_pointer(ui.available_rect_before_wrap());
+    if finger {
+        scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Never,
+            ..Default::default()
+        });
+    }
     docker_scroll_area(ui, scroll, |ui| {
+        if finger && inside {
+            let dy = ui.input(|i| i.pointer.delta().y);
+            if dy != 0.0 {
+                ui.scroll_with_delta(egui::vec2(0.0, dy));
+            }
+        }
         let jump = jump.map(|i| if i == 0 { "fill" } else { "outline" });
         ui.set_max_width(ui.available_width());
         crate::ui::docker_form::begin_page(ui);
@@ -4001,7 +4017,13 @@ fn prop_label(ui: &mut Ui, key: &str) {
     let text = tr(key);
     let text = text.trim_end_matches([':', '\u{ff1a}']).to_owned();
     let before = ui.cursor().min.x;
-    ui.label(egui::RichText::new(text).color(Tokens::text_dim()));
+    ui.allocate_ui_with_layout(
+        egui::vec2(PROP_LABEL_W, ui.spacing().interact_size.y),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).color(Tokens::text_dim())).wrap());
+        },
+    );
     let used = ui.cursor().min.x - before;
     if used < PROP_LABEL_W {
         ui.add_space(PROP_LABEL_W - used);

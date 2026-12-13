@@ -1565,6 +1565,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         )
     });
     let main_rendered = app.raster.borrow().render_count() != renders_before;
+    #[cfg(test)]
+    if app.text_edit.is_some() || app.outline_preview || matches!(app.dialog, crate::ui::dialogs::Dialog::OutlinePen(_)) {
+        eprintln!("canvas engine={} requested={revision} shown={:?} region={render_rect:?} renders={renders_before} changed={main_rendered} overlay={} pen={} drawing={}",
+            app.engine.revision(), app.raster.borrow().shown_revision(), text_bg.is_some(), app.outline_preview, app.raster.borrow().drawing());
+    }
     // SMOOTH_ZOOM_NO_BACKDROP: kept false so the small whole-page backdrop
     // (#2048) covers the paper around the screen texture while zooming out
     // or panning, instead of flashing white paper gaps.
