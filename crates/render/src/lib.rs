@@ -26,6 +26,8 @@ mod render_memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod pan_underlay;
 #[cfg(not(target_arch = "wasm32"))]
+mod paint_order;
+#[cfg(not(target_arch = "wasm32"))]
 mod road_strokes;
 #[cfg(not(target_arch = "wasm32"))]
 mod stroke_preview;
@@ -262,11 +264,17 @@ impl TablePaint {
         let pad = 1.0 + self.max_padding * a.hypot(b).max(c.hypot(d)).max(1.0);
         let r = transform.inverse().transform_rect_bbox(sight.inflate(pad, pad));
         if !r.is_finite() { return None; }
+        // None draws every child in its original order. Unindexed children
+        // are always included, so a view covering the tree needs no query.
+        let b = index.bounds;
+        if r.x0 <= b.x0 && b.x1 <= r.x1 && r.y0 <= b.y0 && b.y1 <= r.y1 {
+            return None;
+        }
         let mut hits = Vec::new();
         index.query(r, &mut hits);
         let mut ordered = self.always.clone();
         ordered.extend(hits.into_iter().map(|(_, i)| i));
-        ordered.sort_unstable();
+        paint_order::sort_children(&mut ordered, self.children.len());
         Some(ordered)
     }
 }
@@ -1366,6 +1374,7 @@ type PaintPosition = (usize, usize);
 
 #[cfg(not(target_arch = "wasm32"))]
 struct PanIndex {
+    layer_words: Vec<std::ops::Range<usize>>,
     root: Option<PanNode>,
     flat_shadows: Option<PanNode>,
     all_flat_shadows: Vec<PaintPosition>,
@@ -1452,6 +1461,7 @@ impl PanIndex {
         let all_flat_shadows = flat_shadows.iter().map(|&(_, pos)| pos).collect();
         let flat_shadows = PanNode::new(&mut flat_shadows);
         (!is_cancelled(Some(cancel))).then_some(Self {
+            layer_words: paint_order::layer_words(layers.iter().map(|l| l.shapes.len())),
             root,
             flat_shadows,
             all_flat_shadows,
@@ -1479,7 +1489,7 @@ impl PanIndex {
         found.extend(self.guarded.iter().filter_map(|&(r, position)| {
             (!mask_visible.is_some_and(|view| disjoint(r, view))).then_some(position)
         }));
-        found.sort_unstable();
+        paint_order::sort(&mut found, &self.layer_words);
         found.into_iter().filter_map(|(l,i)| layers.get(l)?.shapes.get(i)).collect()
     }
 }
@@ -4864,8 +4874,8 @@ impl Renderer<'_> {
         let selected = sight.and_then(|r| plan.visible_children(transform, r));
         #[cfg(target_arch = "wasm32")]
         let selected: Option<Vec<usize>> = None;
-        let indices = selected.iter().flatten().copied()
-            .chain((0..plan.children.len()).filter(|_| selected.is_none()));
+        let all = if selected.is_none() { plan.children.len() } else { 0 };
+        let indices = selected.iter().flatten().copied().chain(0..all);
         for i in indices {
             let Some((c, local)) = plan.children.get(i).zip(plan.local_boxes.get(i)) else {
                 continue;
@@ -13802,6 +13812,40 @@ mod tests {
         assert_eq!(page_reach(&doc, page), (true, 20.0));
         assert!(colour_preview_reach(&doc, page).0);
         assert!(colour_preview_padding(120.0 / 6.0, 1.0) >= 60);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dense_zoom_candidates_follow_document_order_with_hidden_shapes() {
+        let shapes = (0..1024)
+            .map(|i| {
+                let x = ((i * 137) % 1024) as f64;
+                let mut s = rect(i + 1, Rect::new(x, 0.0, x + 4.0, 10.0), Color::BLACK);
+                s.visible = i % 17 != 0;
+                s
+            })
+            .collect();
+        let (doc, page) = doc_with(shapes);
+        let layers = doc.layers_drawn_for_page(page).expect("layers");
+        let boxes = page_bounds_cache(&layers, None).expect("boxes");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let index = PanIndex::new(&layers, &boxes, &doc.symbols, &cancel).expect("index");
+        for right in [35.0, 590.0, 1200.0] {
+            let view = Rect::new(-10.0, -10.0, right, 30.0);
+            let found = index.candidates(view, None, None, &layers);
+            let expected: Vec<_> = layers
+                .iter()
+                .filter(|l| l.visible)
+                .flat_map(|l| l.shapes.iter())
+                .filter(|s| {
+                    s.visible
+                        && Renderer::reach(s, Affine::IDENTITY, Some(&boxes))
+                            .is_none_or(|r| !disjoint(r, view))
+                })
+                .map(|s| s.id)
+                .collect();
+            assert_eq!(found.iter().map(|s| s.id).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
