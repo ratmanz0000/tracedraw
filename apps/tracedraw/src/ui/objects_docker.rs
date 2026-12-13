@@ -100,7 +100,7 @@ struct Actions {
     /// The selection as a set: each row asks whether its object is
     /// selected, and asking the list for each of 50,000 selected objects
     /// took most of a second a frame.
-    selected: std::collections::HashSet<ShapeId>,
+    selected: std::sync::Arc<std::collections::HashSet<ShapeId>>,
     layer_drop_rows: Vec<(LayerId, Rect)>,
     /// Layer reorder targets, including layers that cannot take objects.
     layer_reorder_rows: Vec<(LayerId, Rect)>,
@@ -857,21 +857,37 @@ fn zoom_thumbs(app: &mut App, steps: i32) {
     );
 }
 
-/// The selection the list last showed (see [`scroll_target`]).
-const SEEN_SELECTION: &str = "objects_seen_selection";
+/// Selection changes need not change the document revision. Keep one
+/// ordered snapshot and its membership index for the visible drawing.
+#[derive(Clone)]
+struct SeenSelection {
+    source: (u64, PageId),
+    order: std::sync::Arc<[ShapeId]>,
+    selected: std::sync::Arc<std::collections::HashSet<ShapeId>>,
+}
 
-/// The object whose row the list scrolls to this frame: the first
-/// selected one, when the selection is not the one the list last showed
-/// (a pick on the page, a Select All, an undo), so a selection far down a
-/// long list comes into view (#1044).
-fn scroll_target(app: &App, ui: &Ui) -> Option<ShapeId> {
-    let seen = egui::Id::new(SEEN_SELECTION);
-    let changed = ui.data_mut(|d| {
-        let last = d.get_temp::<Vec<ShapeId>>(seen);
-        d.insert_temp(seen, app.selection.clone());
-        last.as_ref() != Some(&app.selection)
-    });
-    changed.then(|| app.selection.first().copied()).flatten()
+fn remember_selection(app: &App, ui: &Ui) -> (SeenSelection, bool) {
+    let key = egui::Id::new("objects_seen_selection");
+    let source = (app.engine.instance(), app.page);
+    if let Some(last) = ui.data(|d| d.get_temp::<SeenSelection>(key)) {
+        if last.source == source && last.order.as_ref() == app.selection.as_slice() {
+            return (last, false);
+        }
+    }
+    let seen = SeenSelection {
+        source,
+        order: std::sync::Arc::from(app.selection.as_slice()),
+        selected: std::sync::Arc::new(app.selection.iter().copied().collect()),
+    };
+    ui.data_mut(|d| d.insert_temp(key, seen.clone()));
+    (seen, true)
+}
+
+// In the all-pages tree a click on another page changes app.page
+// before the range is applied. Both rows still belong to the same list.
+fn range_anchor(app: &App, kind: &'static str) -> egui::Id {
+    let page = (!app.settings.objects_all_pages).then_some(app.page);
+    egui::Id::new((kind, app.engine.instance(), page))
 }
 
 /// A newly picked object inside groups or clip frames (a Ctrl+click on
@@ -916,7 +932,8 @@ pub(crate) fn note_new_layers(app: &mut App) {
 /// one), then the Master Page.
 pub fn objects(app: &mut App, ui: &mut Ui) {
     note_new_layers(app);
-    let scroll_to = scroll_target(app, ui);
+    let (seen, changed) = remember_selection(app, ui);
+    let scroll_to = app.selection.first().copied().filter(|_| changed);
     if scroll_to.is_some() {
         reveal_selection(app);
     }
@@ -925,7 +942,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
         thumbs: std::mem::take(&mut app.object_thumbs),
         thumb_size: crate::object_thumbs::clamp_size(app.settings.object_thumb_size),
         drawing: (app.engine.instance(), app.engine.revision()),
-        selected: app.selection.iter().copied().collect(),
+        selected: seen.selected,
         ..Default::default()
     };
     act.thumbs.begin_frame();
@@ -5305,14 +5322,14 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
                     i.modifiers.command || i.modifiers.ctrl,
                 )
             });
-            let key = egui::Id::new("objects_docker_layer_anchor");
+            let key = range_anchor(app, "objects_docker_layer_anchor");
             let anchor: Option<LayerId> = ui.data(|d| d.get_temp(key));
             let anchor = select_layer_row(app, layer, &act.layer_order, anchor, shift, ctrl);
             ui.data_mut(|d| d.insert_temp(key, anchor));
             // A pick made in the list itself is in view already: the list
             // stays where it is scrolled, not jumping to the first selected
             // object of a selection just let go (#3822).
-            ui.data_mut(|d| d.insert_temp(egui::Id::new(SEEN_SELECTION), app.selection.clone()));
+            remember_selection(app, ui);
         }
     }
     if act.new_layer {
@@ -5376,7 +5393,7 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
             }
         }
     }
-    let key = egui::Id::new("objects_docker_anchor");
+    let key = range_anchor(app, "objects_docker_anchor");
     if let Some(id) = select.filter(|id| select_clip_content(app, *id)) {
         // Into a clip frame's contents: a Shift+click there counts from
         // the content clicked, not from a row outside the frame or from
@@ -5393,7 +5410,7 @@ fn apply(app: &mut App, ui: &Ui, mut act: Actions) {
         // A selection made in the list itself is in view already: the list
         // stays where it is scrolled, not jumping back to the first
         // selected row on a Ctrl+click (#3822).
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(SEEN_SELECTION), app.selection.clone()));
+        remember_selection(app, ui);
         pick_clicked_rows_layer(app, id);
     }
 }
@@ -5518,7 +5535,9 @@ fn select_row(
         }
     }
 
-    let mut unavailable = app.locked_ids();
+    // App::select performs the document-wide lock check once, including
+    // nested objects. Only page-specific exclusions are needed here.
+    let mut unavailable = std::collections::HashSet::new();
     let index = app.page_index();
     for layer in &app.doc().master {
         if app.doc().layer_hidden_on(layer, index) {
@@ -5531,27 +5550,23 @@ fn select_row(
     if shift {
         let from = anchor.and_then(|a| rows.iter().position(|r| *r == a));
         let to = rows.iter().position(|r| *r == id);
-        let range: Vec<ShapeId> = match (from, to) {
-            (Some(a), Some(b)) => rows[a.min(b)..=a.max(b)].to_vec(),
-            _ => vec![id],
+        let range = match (from, to) {
+            (Some(a), Some(b)) => &rows[a.min(b)..=a.max(b)],
+            _ => std::slice::from_ref(&id),
         };
         let mut picked = if ctrl {
             app.selection.clone()
         } else {
-            Vec::new()
+            Vec::with_capacity(range.len())
         };
-        // A set of what is picked keeps a range of many thousand rows
-        // linear: `picked.contains` for each row was quadratic (#6216).
-        let mut seen: std::collections::HashSet<ShapeId> = picked.iter().copied().collect();
-        for r in range.into_iter().filter(free) {
-            if seen.insert(r) {
-                picked.push(r);
-            }
-        }
         picked.retain(free);
+        // Membership is independent of display order. The vector keeps
+        // the original Ctrl selection followed by new rows in tree order.
+        unavailable.reserve(range.len());
+        unavailable.extend(picked.iter().copied());
+        picked.extend(range.iter().copied().filter(|r| unavailable.insert(*r)));
         app.select(picked);
-        // The range keeps counting from where it started.
-        return anchor.filter(|a| rows.contains(a)).unwrap_or(id);
+        return from.and_then(|i| rows.get(i)).copied().unwrap_or(id);
     }
     if ctrl {
         let mut picked = app.selection.clone();
@@ -5573,6 +5588,60 @@ fn select_row(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn range_preserves_order_without_duplicates_or_locked_objects() {
+        let mut app = App::headless();
+        let [a, b, c, d, e] = std::array::from_fn(|_| app.new_shape(rect_kind()).expect("shape"));
+        app.run(Command::SetLocked {
+            shapes: vec![c],
+            locked: true,
+        });
+        app.select(vec![e, b]);
+        let rows = [a, b, c, a, d, e];
+        assert_eq!(select_row(&mut app, a, &rows, Some(d), true, true), d);
+        assert_eq!(app.selection, vec![e, b, a, d]);
+        select_row(&mut app, d, &rows, Some(a), true, false);
+        assert_eq!(app.selection, vec![a, b, d]);
+    }
+
+    #[test]
+    fn unchanged_rows_share_the_index_and_another_drawing_has_its_own_anchor() {
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("first");
+        let b = app.new_shape(rect_kind()).expect("second");
+        let c = app.new_shape(rect_kind()).expect("third");
+        app.settings.objects_all_pages = true;
+        let anchor = range_anchor(&app, "objects_docker_anchor");
+        let layer = range_anchor(&app, "objects_docker_layer_anchor");
+        let page = app.page;
+        app.page = PageId(page.raw() + 1);
+        assert_eq!(layer, range_anchor(&app, "objects_docker_layer_anchor"));
+        assert_eq!(anchor, range_anchor(&app, "objects_docker_anchor"));
+        app.settings.objects_all_pages = false;
+        let other = range_anchor(&app, "objects_docker_anchor");
+        app.page = page;
+        assert_ne!(other, range_anchor(&app, "objects_docker_anchor"));
+        app.settings.objects_all_pages = true;
+        let ctx = crate::theme::ui_context();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.selection = vec![a, b];
+            let (first, _) = remember_selection(&app, ui);
+            let (same, changed) = remember_selection(&app, ui);
+            assert!(!changed);
+            assert!(std::sync::Arc::ptr_eq(&first.selected, &same.selected));
+            assert!(std::sync::Arc::ptr_eq(&first.order, &same.order));
+            app.selection[1] = c;
+            let (updated, changed) = remember_selection(&app, ui);
+            assert!(changed && updated.selected.contains(&c) && !updated.selected.contains(&b));
+            app.selection.swap(0, 1);
+            assert!(remember_selection(&app, ui).1);
+        });
+        frame.textures_delta.clear();
+        app.engine = tracedraw_core::Engine::new(app.doc().clone());
+        assert_ne!(anchor, range_anchor(&app, "objects_docker_anchor"));
+        assert_ne!(layer, range_anchor(&app, "objects_docker_layer_anchor"));
+    }
 
     /// #5389: with the option on, Copy on a layer keeps the whole layer
     /// and Paste in another drawing brings it in as a new layer with its
