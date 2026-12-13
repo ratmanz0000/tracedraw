@@ -2088,7 +2088,16 @@ impl Raster {
         {
             self.draft_fills = None;
         }
-        self.levels.clear();
+        // The stashed front can cover only part of a tiled viewport.
+        // Keep its compatible tiles in the existing bounded cache across
+        // nested focus transitions. Invalidation drops the stash first.
+        if let Some(kept) = &self.focus_stash {
+            self.levels.retain(|level| {
+                level.exact_tiles && level.key.same_but_view(&kept.key, true)
+            });
+        } else {
+            self.levels.clear();
+        }
         self.proof = None;
         self.settle = None;
         self.zoom_step = None;
@@ -2352,6 +2361,16 @@ impl Raster {
             {
                 self.restore_pan_texture();
             }
+            // A focus change supersedes this job even at the same revision.
+            // Drop its queued bands before polling or returning to a kept view.
+            if self.job.as_ref().is_some_and(|job| job.key.focus != key.focus) {
+                self.job = None;
+            }
+            if self.key.as_ref().is_some_and(|old| old.focus != key.focus) {
+                self.settle = None;
+                self.zoom_step = None;
+                self.rested = None;
+            }
             self.requested_picture = Some(key.clone());
         }
         // The drawing of the picture shown, while it is the one asked for.
@@ -2389,6 +2408,13 @@ impl Raster {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.resident_tiles.clear();
+            // A tiled page can also have a whole, non-banded picture.
+            // Restore that exact key before trying a mosaic of exact tiles.
+            if tiled_viewport && self.key.as_ref().is_some_and(|old| old.focus.is_some())
+                && self.levels.iter().any(|l| l.key == key)
+            {
+                self.back_to_level(&key);
+            }
             if tiled_viewport
                 && key_view.zoom == view.zoom
                 && key_view.origin == view.origin
@@ -3220,7 +3246,7 @@ impl Raster {
         // A kept picture of a zoom nearer the view's, covering what the
         // window shows, is sharper than the last one scaled (#3894).
         if let (Some(cur), Some(cur_rect)) = (self.key.as_ref(), self.page_rect) {
-            if !self.levels.is_empty() && !self.follows_zoom {
+            if cur.focus.is_none() && !self.levels.is_empty() && !self.follows_zoom {
                 let a = view.to_page(screen.left_top());
                 let b = view.to_page(screen.right_bottom());
                 let visible = tracedraw_core::geometry::Rect::new(
@@ -3318,8 +3344,9 @@ impl Raster {
                 .key
                 .as_ref()
                 .is_some_and(|old| {
-                    (old.zoom != key.zoom || self.exact_front && old != &key)
-                        && old.same_but_view(&key, true)
+                    old.keep_during_focus(&key)
+                        || ((old.zoom != key.zoom || self.exact_front && old != &key)
+                            && old.same_but_view(&key, true))
                 });
         if keep || !self.levels.is_empty() {
             self.refresh_level_budget();
@@ -3354,8 +3381,9 @@ impl Raster {
         }
         self.exact_front = false;
         self.levels.retain(|level| {
-            (level.key.zoom != key.zoom || level.exact_tiles && level.key != key)
-                && level.key.same_but_view(&key, true)
+            level.key.keep_during_focus(&key)
+                || ((level.key.zoom != key.zoom || level.exact_tiles && level.key != key)
+                    && level.key.same_but_view(&key, true))
         });
         self.trim_levels();
         self.key = Some(key);
@@ -3453,6 +3481,9 @@ impl Raster {
     /// kept in its place (#3894). True when there was one.
     fn back_to_level(&mut self, key: &Key) -> bool {
         let same = |k: &Key| {
+            if key.viewport_grid.is_some() {
+                return k == key;
+            }
             k.same_but_view(key, false)
                 && (k.zoom / key.zoom - 1.0).abs() < 1e-6
                 && (k.offset - key.offset).length() < 0.01
@@ -3762,6 +3793,22 @@ impl Key {
 }
 
 impl Key {
+    /// Retention only. Focus changes the fade and may switch off the
+    /// viewport grid. Reuse still requires the ordinary key or exact tiles.
+    fn keep_during_focus(&self, next: &Key) -> bool {
+        self.focus.is_none()
+            && next.focus.is_some()
+            && self.preview.is_none()
+            && self.pixels.is_none()
+            && next.pixels.is_none()
+            && self.revision == next.revision
+            && self.page == next.page
+            && self.wireframe == next.wireframe
+            && self.simulate_overprints == next.simulate_overprints
+            && self.complex_effects == next.complex_effects
+            && self.proof == next.proof
+    }
+
     /// True when `other` shows the same drawing the same way, only from
     /// another place or at another zoom (the canvas the same size, unless
     /// `any_size`).
@@ -3785,6 +3832,139 @@ impl Key {
 mod tests {
 
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nested_focus_keeps_exact_tiles_but_an_edit_rejects_them() {
+        let ctx = Context::default();
+        let view = View::default();
+        let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 40.0));
+        let ordinary = Key {
+            viewport_grid: Some(1.25_f32.to_bits()),
+            revision: 1,
+            page: PageId(1),
+            zoom: view.zoom,
+            offset: view.origin.to_vec2(),
+            size: (80, 50),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: true,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let mut raster = Raster::default();
+        let show = |raster: &mut Raster, key| {
+            raster.take_picture(
+                &ctx, ColorImage::filled([80, 50], egui::Color32::WHITE),
+                TextureOptions::LINEAR, key, Some(view.visible_page_rect(window)), None,
+            );
+        };
+        show(&mut raster, ordinary.clone());
+        raster.exact_front = true;
+        let original = raster.texture.as_ref().expect("texture").id();
+        let mut focused = ordinary.clone();
+        focused.viewport_grid = None;
+        for id in [1, 2] {
+            focused.focus = Some((vec![ShapeId(id)], 400));
+            show(&mut raster, focused.clone());
+            assert_eq!(raster.levels.len(), 1);
+            assert!(raster.levels[0].exact_tiles);
+            assert_eq!(raster.levels[0].texture.id(), original);
+        }
+        let mut changed = ordinary.clone();
+        changed.revision += 1;
+        assert!(!raster.back_to_level(&changed));
+        assert!(raster.back_to_level(&ordinary));
+        assert!(raster.exact_front);
+        assert_eq!(raster.texture.as_ref().expect("return").id(), original);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn focus_stash_keeps_only_matching_ordinary_tiles() {
+        let ctx = Context::default();
+        let area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 16.0);
+        let key = Key {
+            viewport_grid: Some(1.25_f32.to_bits()),
+            revision: 1,
+            page: PageId(1),
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            size: (16, 16),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: true,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let image = || ColorImage::filled([16, 16], egui::Color32::WHITE);
+        let mut raster = Raster::default();
+        raster.take_picture(&ctx, image(), TextureOptions::NEAREST, key.clone(), Some(area), None);
+        for revision in [1, 2] {
+            let texture = ctx.load_texture("tile", image(), TextureOptions::NEAREST);
+            let mut tile = Level::new(Key { revision, ..key.clone() }, texture, area, true);
+            tile.exact_tiles = true;
+            raster.levels.push(tile);
+        }
+        let tile = raster.levels[0].texture.id();
+        raster.enter_focus();
+        raster.refocus();
+        raster.leave_focus();
+        assert_eq!(raster.levels.len(), 1);
+        assert_eq!(raster.levels[0].texture.id(), tile);
+        raster.enter_focus();
+        raster.invalidate();
+        raster.leave_focus();
+        assert!(raster.levels.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn leaving_focus_reuses_the_ordinary_texture_only_for_an_unchanged_page() {
+        use tracedraw_core::geometry::Size;
+        use tracedraw_core::{Shape, ShapeKind};
+
+        let ctx = Context::default();
+        let mut doc = Document::new("focus", Size::new(100.0, 80.0));
+        let page = doc.pages[0].id;
+        let group = doc.ids_mut().shape();
+        let child = Shape::new(doc.ids_mut().shape(), ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(1.0, 1.0, 8.0, 8.0),
+            radius: 0.0,
+            corners: None,
+        });
+        let shape = Shape::new(group, ShapeKind::Group { children: vec![child] });
+        let layer = doc.pages[0].layers[0].id;
+        doc.layer_mut(layer).expect("layer").shapes.push(shape);
+        let view = View::default();
+        let window = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0));
+        let mut raster = Raster::default();
+        let mut draw = |focus: bool, revision| {
+            // Keep this small fixture synchronous regardless of machine load.
+            raster.last_seconds = 0.0;
+            let mut id = None;
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                id = raster.texture(
+                    ui.ctx(), &doc, page, &view, window, None, revision,
+                    false, false, false, false, focus.then(|| (vec![group], 0.4)), None,
+                ).map(|p| p.0);
+            });
+            let uploads = frame.textures_delta.set.len();
+            frame.textures_delta.clear();
+            (id.expect("picture"), raster.render_count(), uploads)
+        };
+        let (ordinary, _, _) = draw(false, 1);
+        let (isolated, renders, _) = draw(true, 1);
+        assert_ne!(ordinary, isolated);
+        assert_eq!(draw(false, 1), (ordinary, renders, 0));
+        let (_, before, _) = draw(true, 1);
+        let (_, after, uploads) = draw(false, 2);
+        assert!(after > before && uploads > 0);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
