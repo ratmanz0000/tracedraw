@@ -4882,7 +4882,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
                 );
                 let embedded = app.selected_embedded();
                 if let Some(id) = embedded.filter(|&id| app.workbook_path(id).is_some()) {
-                    if ui.button(tr("dialog.xlsx_unlink")).clicked() {
+                    if ui.add(crate::ui::btn_icons::Ib::new("dialog.xlsx_unlink")).clicked() {
                         app.unlink_workbook(id);
                         ui.close();
                     }

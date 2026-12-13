@@ -1,4 +1,6 @@
 //! Static worksheet chart previews. Only cached data is read.
+mod geo;
+mod volume;
 use super::{
     display::DisplayCodes,
     parse_range_xml,
@@ -40,7 +42,9 @@ fn text(n: Node) -> String {
         .collect()
 }
 
+#[derive(Clone)]
 pub(super) struct Theme {
+    palette: Vec<Color>,
     colors: BTreeMap<String, Color>,
     family: String,
 }
@@ -70,9 +74,31 @@ impl Theme {
                 family = f.into();
             }
         }
-        Self { colors, family }
+        Self {
+            colors,
+            family,
+            palette: Vec::new(),
+        }
+    }
+    pub(super) fn with_palette(&self, xml: &str) -> Option<Self> {
+        let doc = parse_range_xml(xml, "chart colours").ok()?;
+        let mut next = self.clone();
+        next.palette = doc
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name("schemeClr") || n.has_tag_name("srgbClr"))
+            .take(32)
+            .filter_map(|n| self.resolve(n))
+            .collect();
+        (!next.palette.is_empty()).then_some(next)
     }
     fn accent(&self, i: usize) -> Color {
+        if let Some(c) = self.palette.get(i % self.palette.len().max(1)) {
+            return *c;
+        }
+        self.base_accent(i)
+    }
+    fn base_accent(&self, i: usize) -> Color {
         let fallback = match i % 6 {
             0 => [68, 114, 196],
             1 => [237, 125, 49],
@@ -93,6 +119,9 @@ impl Theme {
             child(n, "solidFill")?
         }
         .first_element_child()?;
+        self.resolve(node)
+    }
+    fn resolve(&self, node: Node) -> Option<Color> {
         let v = node.attribute("val")?;
         let mut c = if node.has_tag_name("schemeClr") {
             let key = match v {
@@ -110,7 +139,7 @@ impl Theme {
                     .parse::<usize>()
                     .ok()?
                     .checked_sub(1)
-                    .map(|i| self.accent(i)),
+                    .map(|i| self.base_accent(i)),
             })?
         } else {
             rgb(node.attribute("lastClr").unwrap_or(v))?
@@ -1324,8 +1353,15 @@ pub(super) fn render(xml: &str, theme: &Theme, mac: bool) -> Option<Vec<u8>> {
             let w = if vertical { 115. } else { 620. / slots as f32 };
             let x = x + if vertical { 0. } else { (i % slots) as f32 * w };
             let y = y + if vertical { i } else { i / slots } as f32 * 18.;
-            cv.rect((x, y + 4.), (x + 10., y + 14.), *c);
-            cv.label(legend, name, (x + 6. + w / 2., y + 9.), w - 18., 11.);
+            let key = x + (w * 0.5 - 37.).max(0.);
+            cv.rect((key, y + 4.), (key + 10., y + 14.), *c);
+            cv.label(
+                legend,
+                name,
+                (x + 6. + w / 2., y + 9.),
+                (w - 18.).min(63.),
+                11.,
+            );
         }
     }
     if area != root
@@ -1352,17 +1388,22 @@ pub(super) fn render(xml: &str, theme: &Theme, mac: bool) -> Option<Vec<u8>> {
         );
     } else {
         match first.kind {
+            "regionMap" | "geoMap" => geo::map(&mut cv, first, frame)?,
+            "pie3DChart" | "bar3DChart" | "line3DChart" | "area3DChart" | "surface3DChart" => {
+                volume::draw(&mut cv, chart, &series, frame, count)
+            }
             "sunburst" if !first.levels.is_empty() => {
                 hierarchy(&mut cv, first, frame.center(), radius)
             }
             _ if first.circular() => rings(&mut cv, &series, frame.center(), radius),
             "radarChart" => radar(&mut cv, &series, frame.center(), radius, count),
-            "treemap" | "funnel" | "boxWhisker" | "surfaceChart" | "surface3DChart" => {
+            "treemap" | "funnel" | "boxWhisker" | "surfaceChart" => {
                 extras(&mut cv, &series, frame, count)
             }
-            "barChart" | "bar3DChart" | "lineChart" | "line3DChart" | "areaChart"
-            | "area3DChart" | "scatterChart" | "bubbleChart" | "stockChart" | "clusteredColumn"
-            | "waterfall" | "paretoLine" => cartesian(&mut cv, &series, area, frame, count),
+            "barChart" | "lineChart" | "areaChart" | "scatterChart" | "bubbleChart"
+            | "stockChart" | "clusteredColumn" | "waterfall" | "paretoLine" => {
+                cartesian(&mut cv, &series, area, frame, count)
+            }
             _ => return None,
         }
     }
@@ -1497,6 +1538,40 @@ mod tests {
             );
             assert!(render(&xml.replace("id=\"7\"", "id=\"8\""), &theme, false).is_none());
         }
+    }
+
+    #[test]
+    fn chart_palette_keeps_explicit_theme_references() {
+        let base = Theme::new(None);
+        let custom = base
+            .with_palette(
+                r#"<colorStyle><srgbClr val="010203"/><schemeClr val="accent1"/></colorStyle>"#,
+            )
+            .unwrap();
+        assert_eq!(custom.accent(0), [1, 2, 3]);
+        assert_eq!(custom.accent(1), base.accent(0));
+    }
+    #[test]
+    fn camera_and_map_change_the_rendered_pixels() {
+        let theme = Theme::new(None);
+        let xml = format!(
+            r#"<chart><view3D><rotY val="20"/></view3D><plotArea><bar3DChart><ser><val>{CACHE}</val></ser></bar3DChart></plotArea></chart>"#
+        );
+        assert_ne!(
+            pixels(&xml, &theme).data(),
+            pixels(&xml.replace("20", "65"), &theme).data()
+        );
+        let map = r#"<chartSpace><chartData><data id="1"><strDim type="cat"><lvl><pt idx="0">Россия</pt><pt idx="1">CN</pt></lvl></strDim><numDim type="val"><lvl><pt idx="0">3</pt><pt idx="1">9</pt></lvl></numDim></data></chartData><chart><plotArea><series layoutId="regionMap"><dataId val="1"/></series></plotArea></chart></chartSpace>"#;
+        assert_ne!(
+            pixels(map, &theme).data(),
+            pixels(&map.replace("Россия", "Italy"), &theme).data()
+        );
+        assert!(render(
+            &map.replace("Россия", "?").replace("CN", "?"),
+            &theme,
+            false
+        )
+        .is_none());
     }
 
     #[test]

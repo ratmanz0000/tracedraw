@@ -145,9 +145,12 @@ Box plots sample the sorted values at quarter intervals. Histograms use
 the stored bin width or count, defaulting to the square root of the sample
 count rounded up, with at most 64 bins.
 
-The output is a static 640 by 360 raster. Three-dimensional variants
-use flat projections, surfaces use a colour grid and split pies use one
-pie. Geographic maps require a supplied picture. Secondary scales, some
+The output is a static 640 by 360 raster. Volume previews project shaded faces using the stored rotation, depth and
+perspective where available. Surface charts use a colour grid or a mesh.
+Split pies use one pie. Region maps match cached country names or ISO codes
+to 177 Natural Earth features offline. Regional and city maps need a
+supplied picture. Map projections and national boundaries can differ
+from the source. Secondary scales, some
 chart styles, exact label placement, effects and formula recalculation
 are not reproduced. A missing cache can leave a chart without a preview.
 The attached workbook is retained. Limits per worksheet are 48 anchors,

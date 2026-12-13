@@ -6605,10 +6605,10 @@ mod tests {
         let cached = raster.levels.last().unwrap();
         assert!(cached.pixels.is_none() && cached.pieces.is_empty());
         assert_eq!(cached.bytes, 3840 * 2160 * 4);
-        let _ = ctx.tex_manager().write().take_delta();
+        ctx.tex_manager().write().take_delta().clear();
 
         let count = raster.render_count();
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = test_frame(&ctx, egui::RawInput::default(), |ui| {
             assert!(raster.texture(ui.ctx(), &doc, page, &a, viewport, None, 1,
                 false, false, false, false, None, None).is_some());
             let regions = raster.strict_regions(&a, 1.0, viewport);

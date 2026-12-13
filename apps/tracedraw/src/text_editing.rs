@@ -2816,9 +2816,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             assert!(app.text_command_keys(ui.ctx()));
-        });
+        }).textures_delta.clear();
         assert_eq!(app.edit_text(), "привет ");
         assert_eq!(app.text_edit.as_ref().map(|edit| edit.caret), Some(7));
 

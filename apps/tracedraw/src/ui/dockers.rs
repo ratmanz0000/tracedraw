@@ -853,8 +853,8 @@ pub fn floating_dockers(app: &mut App, ctx: &egui::Context) {
         }
         let shown = window.show(ctx, |ui| {
             ui.set_min_size(ui.available_size());
-            search_strip(ui, tab);
             docker_title(app, ui, tab, DockerPlace::Floating);
+            search_strip(ui, tab);
             let content = ui.available_rect_before_wrap();
             let inner = content.shrink2(egui::vec2(8.0, 6.0));
             let mut page = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -1566,7 +1566,7 @@ fn search_strip(ui: &mut Ui, tab: DockerTab) -> f32 {
         return 0.0;
     }
     let room = ui.max_rect();
-    let bar = egui::Rect::from_min_size(room.min, egui::vec2(room.width(), SEARCH_H));
+    let bar = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(room.width(), SEARCH_H));
     let mut top = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(8.0, 3.0))));
     crate::ui::objects_docker::layer_search(&mut top);
     ui.advance_cursor_after_rect(bar);
@@ -2641,7 +2641,10 @@ fn properties(app: &mut App, ui: &mut Ui) {
     }
     docker_scroll_area(ui, scroll, |ui| {
         let jump = jump.map(|i| if i == 0 { "fill" } else { "outline" });
+        ui.set_max_width(ui.available_width());
+        crate::ui::docker_form::begin_page(ui);
         properties_content(app, ui, (&shapes, text.as_ref()), sections, corners, jump);
+        crate::ui::docker_form::end_page(ui);
     });
 }
 
@@ -6727,6 +6730,7 @@ fn outline_editor_mixed(
             });
         } else {
             let nib = |ui: &mut Ui| {
+                prop_label(ui, "docker.outline_nib");
                 // The calligraphic nib (#1200): stretch as a percentage,
                 // the angle, and the nib itself, dragged to turn and
                 // flatten it, as in the Outline Pen dialog.

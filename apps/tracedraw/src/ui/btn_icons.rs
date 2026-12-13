@@ -218,7 +218,7 @@ fn exact(key: &str) -> Option<Src> {
         "harmony.tetradic" => Src::B(B::Harmony(5)),
         "harmony.monochromatic" => Src::B(B::Harmony(0)),
         "palgen.generate" => Src::B(B::Dice),
-        "path_pattern.unlink" => Src::B(B::Plug),
+        "dialog.xlsx_unlink" | "path_pattern.unlink" => Src::B(B::Plug),
         "palgen.to_document" | "palgen.as_styles" | "palgen.insert_swatches" => Src::B(B::Palette),
         "palgen.add_palette" => Src::B(B::PaletteAdd),
         "palgen.base_from_selection" => Src::Tool(Tool::ColorEyedropper),

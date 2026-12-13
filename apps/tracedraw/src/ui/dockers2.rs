@@ -3880,6 +3880,11 @@ fn symbols(app: &mut App, ui: &mut Ui) {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let uses = counts.get(i).copied().unwrap_or_default();
                                 dim(ui, uses.to_string());
+                                if app.doc().symbols.len() == 1 && !app.settings.symbols_four_lines
+                                    && editing.is_none() && source.is_none()
+                                {
+                                    symbol_insert(app, ui, i, None);
+                                }
                                 symbol_name_row(app, ui, i, name);
                             });
                         });
@@ -3917,7 +3922,20 @@ fn symbols(app: &mut App, ui: &mut Ui) {
         app.doc().symbols.get(i).map(|symbol| (i, symbol.name.clone()))
     }) {
         ui.data_mut(|data| data.insert_temp(selection_id, (index, name)));
-        symbol_actions(app, ui, index, editing, source.map(|(i, _)| i));
+        if app.doc().symbols.len() == 1 && app.settings.symbols_four_lines
+            && editing.is_none() && source.is_none()
+        {
+            ui.horizontal(|ui| {
+                symbol_insert(app, ui, index, None);
+                symbol_edit(app, ui, index, None);
+            });
+            ui.horizontal(|ui| {
+                symbol_duplicate(app, ui, index, None);
+                symbol_replace(app, ui, index, 1, None);
+            });
+        } else {
+            symbol_actions(app, ui, index, editing, source.map(|(i, _)| i));
+        }
     } else if source.is_some()
         && (ui.button(tr("dialog.cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)))
     {
@@ -3987,7 +4005,7 @@ fn symbol_actions(app: &mut App, ui: &mut Ui, index: usize, editing: Option<usiz
             return;
         }
         let ready = app.clip_frame_edit.is_none();
-        if ui.ibutton("docker.insert").rich_tip(tr("docker.insert_symbol_desc")).clicked() {
+        if app.doc().symbols.len() > 1 && ui.ibutton("docker.insert").rich_tip(tr("docker.insert_symbol_desc")).clicked() {
             app.insert_symbol_instance(index);
         }
         if ui.add_enabled(ready, crate::ui::btn_icons::Ib::new("docker.edit_symbol"))

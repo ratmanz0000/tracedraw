@@ -191,12 +191,26 @@ pub(super) fn load(
                         }
                         let (width, height, png) = if is_chart {
                             pixels = pixels.checked_sub(640 * 360)?;
+                            let palette = rels(zip, path).and_then(|refs| {
+                                let name = refs.values().find(|p| {
+                                    p.rsplit('/').next().is_some_and(|f| {
+                                        f.starts_with("colors") && f.ends_with(".xml")
+                                    })
+                                })?;
+                                let mut raw = String::new();
+                                zip.by_name(name)
+                                    .ok()?
+                                    .take(131072)
+                                    .read_to_string(&mut raw)
+                                    .ok()?;
+                                theme.with_palette(&raw)
+                            });
                             (
                                 640,
                                 360,
                                 super::chart::render(
                                     &super::decode_xml_bytes(&bytes),
-                                    &theme,
+                                    palette.as_ref().unwrap_or(&theme),
                                     mac_epoch,
                                 )?,
                             )

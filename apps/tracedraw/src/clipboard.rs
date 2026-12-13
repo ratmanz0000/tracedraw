@@ -2130,7 +2130,13 @@ impl App {
             }
         }
         if let Some(rows) = content.cell_rows(false) {
-            self.paste_rows_as_table(&rows);
+            if let Some(table) = content.html.as_deref().and_then(crate::html_table::parse)
+                .filter(|table| table.rows.len() == rows.len())
+            {
+                self.paste_table(table.to_table());
+            } else {
+                self.paste_rows_as_table(&rows);
+            }
             return;
         }
         // Vector data a drawing program copied with a picture of it:

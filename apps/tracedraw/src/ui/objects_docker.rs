@@ -668,6 +668,20 @@ fn row_of(ui: &mut Ui, look: Look, height: f32) -> (Rect, egui::Response) {
     (rect, resp)
 }
 
+// A fallback drawing destination is not a second selected row.
+fn highlighted_layer(app: &App) -> Option<LayerId> {
+    if guides_highlighted(app) {
+        return None;
+    }
+    app.active_layer().filter(|id| {
+        app.selected_layers.is_empty() || app.selected_layers.contains(id)
+    })
+}
+
+fn guides_highlighted(app: &App) -> bool {
+    !app.selected_guides.is_empty() && app.selected_layers.is_empty() && app.selection.is_empty()
+}
+
 /// The background of a row: selected, active, hovered or plain.
 fn paint_row(ui: &Ui, look: Look, rect: Rect, resp: &egui::Response) {
     let p = ui.painter();
@@ -1068,7 +1082,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
             return;
         }
         let index = doc.pages.iter().position(|p| p.id == app.page).unwrap_or(0);
-        let active = app.active_layer();
+        let active = highlighted_layer(app);
         ui.spacing_mut().item_spacing.y = 0.0;
         let all = app.settings.objects_all_pages;
         let needle = layer_needle(ui);
@@ -2398,7 +2412,7 @@ fn guides_row(
     let (rect, resp) = row(
         ui,
         Look::Layer {
-            active: chosen,
+            active: chosen && guides_highlighted(app),
             selected: false,
         },
     );
@@ -4056,7 +4070,7 @@ pub fn set_edit_across_layers(app: &mut App, on: bool) {
     app.settings.edit_across_layers = on;
     app.settings.save();
     if !on {
-        let active = app.active_layer();
+        let active = highlighted_layer(app);
         let keep: Vec<ShapeId> = app
             .selection
             .iter()
@@ -8142,23 +8156,23 @@ pub(crate) mod tests {
         let ctx = crate::theme::ui_context();
         let mut app = App::headless();
         let first = app.new_shape(rect_kind()).expect("anchor");
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             apply(&mut app, ui, Actions { select: Some(first), ..Default::default() });
-        });
+        }).textures_delta.clear();
         let mut other = App::headless();
         let a = other.new_shape(rect_kind()).expect("same id");
         assert_eq!(a, first);
         let b = other.new_shape(rect_kind()).expect("target");
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             apply(&mut other, ui, Actions {
                 select: Some(b),
                 row_order: vec![a, b],
                 ..Default::default()
             });
             assert_eq!(other.selection, vec![b]);
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -8376,6 +8390,25 @@ pub(crate) mod tests {
         app.switch_document(source_tab);
         assert_eq!(app.doc().layer(low).expect("source layer").shapes.len(), 2);
         assert!(app.doc().layer(high).expect("source layer").shapes.is_empty());
+    }
+
+    #[test]
+    fn plain_layer_pick_does_not_highlight_guides_or_the_top_drawing_layer() {
+        let mut app = without_desktop();
+        let lower = app.doc().pages[0].layers[0].id;
+        new_layer(&mut app);
+        let top = app.picked_layer.expect("top");
+        let order = [top, lower];
+        for (visible, locked) in [(true, false), (false, false), (true, true)] {
+            app.run(Command::SetLayerVisible { layer: lower, visible });
+            app.run(Command::SetLayerLocked { layer: lower, locked });
+            select_layer_row(&mut app, top, &order, None, false, false);
+            select_layer_row(&mut app, lower, &order, Some(top), false, false);
+            assert_eq!(app.selected_layers, vec![lower]);
+            assert!(!guides_highlighted(&app));
+            assert_eq!(highlighted_layer(&app), (visible && !locked).then_some(lower));
+            assert_eq!(app.active_layer(), Some(if visible && !locked { lower } else { top }));
+        }
     }
 
     /// #3966: in the Objects docker a layer row takes the same clicks as

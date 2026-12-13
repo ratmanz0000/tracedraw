@@ -677,7 +677,7 @@ impl<N: Numeric> NumField<'_, N> {
         let spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing.x = 0.0;
         let under = bar.then(|| ui.painter().add(egui::Shape::Noop));
-        let v_margin = if tall_fields() { 2 } else { 1 };
+        let v_margin = if tall_fields() { 3 } else { 1 };
         let mut edit = TextEdit::singleline(&mut buf)
             .id(id)
             .margin(egui::Margin::symmetric(4, v_margin))

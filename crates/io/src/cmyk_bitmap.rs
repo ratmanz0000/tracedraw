@@ -656,7 +656,8 @@ mod tests {
 
     #[test]
     fn a_cmyk_tiff_holds_the_inks_as_they_are() {
-        let (w, h) = (300, 90);
+        // Cross the one MiB strip boundary with a partial last strip.
+        let (w, h) = (300, 900);
         let ink = pixels(w, h, |x, y| [x as u8, y as u8, 0, 255]);
         let icc = vec![1u8, 2, 3];
         let tif = cmyk_tiff(w, h, &ink, 150.0, Some(&icc)).expect("tiff");
