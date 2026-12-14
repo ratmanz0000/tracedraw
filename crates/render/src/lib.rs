@@ -3416,6 +3416,14 @@ fn render_page_in_bands_with_backdrop(
     let mut remaining = out.data_mut();
     let cpu = work_queue::admit(per_batch, cancel)?;
     let per_batch = cpu.count();
+    if backdrop.is_none() {
+        if let Some(lists) = shapes.as_deref() {
+            image_cache::batch::prepare(lists, &bands, opts, cancel, per_batch);
+            if is_cancelled(cancel) {
+                return None;
+            }
+        }
+    }
     for (batch_index, batch) in bands.chunks(per_batch).enumerate() {
         std::thread::scope(|sc| {
             let mut handles = Vec::with_capacity(batch.len());

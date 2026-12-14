@@ -16,6 +16,9 @@ use tracedraw_core::SharedBytes;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::Pixmap;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod batch;
+
 /// Bytes of decoded pixels kept for the whole program where the free
 /// memory of the machine cannot be read (the browser, Android, other
 /// systems).
