@@ -4,6 +4,10 @@
 mod anchors;
 mod backend;
 mod composite;
+#[cfg(feature = "wgpu30")]
+mod color_matrix;
+#[cfg(feature = "wgpu30")]
+pub use color_matrix::{ColorMatrix, MatrixPass};
 pub use composite::composite_over;
 mod clip;
 pub mod gpu_stroke;
@@ -20,6 +24,19 @@ pub use vello_common::{kurbo, peniko};
 pub use vello_common30::{kurbo, peniko};
 #[cfg(feature = "wgpu30")]
 pub use vello_gpu::Scene;
+/// Push a Gaussian filter in the scene's current coordinate space.
+/// A successful push must be paired with a single pop_layer.
+#[cfg(feature = "wgpu30")]
+pub fn push_gaussian(scene: &mut Scene, sigma: f32) -> bool {
+    use vello_common30::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return false;
+    }
+    scene.push_filter_layer(Filter::from_primitive(FilterPrimitive::gaussian_blur(
+        sigma, EdgeMode::default(),
+    )));
+    true
+}
 #[cfg(not(feature = "wgpu30"))]
 pub use vello_hybrid::Scene;
 use wgpu::{Device, Queue, Texture, TextureFormat, TextureUsages};
@@ -183,6 +200,17 @@ impl MapRenderer {
             h,
         })
     }
+    /// Release speculative textures and scratch allocations between frames.
+    /// The last anchor is an independent image and remains usable.
+    #[cfg(feature = "wgpu30")]
+    pub fn compact_idle(&mut self) {
+        self.neighborhood = None;
+        self.anchors.retain_current();
+        self.scene = Scene::new(self.w, self.h);
+        self.tiles.compact();
+        self.full.compact();
+    }
+
     pub fn invalidate(&mut self) {
         self.neighborhood = None;
         self.tiles.clear();

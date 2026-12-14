@@ -89,8 +89,7 @@ pub struct Cache {
 fn span(origin: i64, length: u32, side: i64) -> std::ops::RangeInclusive<i64> {
     (-origin).div_euclid(side)..=(i64::from(length) - 1 - origin).div_euclid(side)
 }
-// Keep one blit per tile. Trim any complete edge already restored by the
-// anchor. A diagonal corner can leave an L shape, so copy that tile whole.
+// Coarse bounds for scheduling. Split partial corners only at submission.
 fn copy_area(mut dest: Rect, skip: Option<Region>) -> Option<Rect> {
     let Some(r) = skip else { return Some(dest) };
     if r.damage.is_some_and(|a| a.intersect(dest).area() > 0.) {
@@ -112,6 +111,36 @@ fn copy_area(mut dest: Rect, skip: Option<Region>) -> Option<Rect> {
     }
     (dest.x0 < dest.x1 && dest.y0 < dest.y1).then_some(dest)
 }
+// Subtract the restored rectangle and add back only damaged pixels.
+// Keep each piece disjoint, including the corner of a diagonal pan.
+fn copy_pieces(dest: Rect, skip: Option<Region>, mut emit: impl FnMut(Rect)) {
+    let Some(region) = skip else {
+        return emit(dest);
+    };
+    let a = region.area.intersect(dest);
+    if a.area() <= 0. {
+        return emit(dest);
+    }
+    if dest.y0 < a.y0 {
+        emit(Rect::new(dest.x0, dest.y0, dest.x1, a.y0));
+    }
+    if dest.y1 > a.y1 {
+        emit(Rect::new(dest.x0, a.y1, dest.x1, dest.y1));
+    }
+    if dest.x0 < a.x0 {
+        emit(Rect::new(dest.x0, a.y0, a.x0, a.y1));
+    }
+    if dest.x1 > a.x1 {
+        emit(Rect::new(a.x1, a.y0, dest.x1, a.y1));
+    }
+    if let Some(d) = region.damage {
+        let dirty = Rect::new(d.x0.floor(), d.y0.floor(), d.x1.ceil(), d.y1.ceil()).intersect(a);
+        if dirty.area() > 0. {
+            emit(dirty);
+        }
+    }
+}
+
 // Keep GPU submission on the caller thread. A rendezvous channel lets each
 // worker start its next tile as soon as the previous scene is handed off.
 // At most one scene per worker plus the scene being submitted is live.
@@ -143,6 +172,12 @@ fn pipeline<K: Copy + Send + Sync, S: Send>(
     })
 }
 impl Cache {
+    #[cfg(feature = "wgpu30")]
+    pub fn compact(&mut self) {
+        self.clear();
+        self.renderer.compact();
+    }
+
     // Only the most recent completed ring is pinned at the current age.
     pub fn pack(
         &mut self,
@@ -281,7 +316,7 @@ impl Cache {
         self.age = self.age.wrapping_add(1);
         let mut hits = 0;
         let mut pending = Vec::new();
-        let mut copy = |key: Key, tex: &Texture, area: Rect| {
+        let mut blit = |key: Key, tex: &Texture, area: Rect| {
             if prefetch {
                 return;
             }
@@ -307,6 +342,9 @@ impl Cache {
                     depth_or_array_layers: 1,
                 },
             );
+        };
+        let mut copy = |key, tex: &Texture, area| {
+            copy_pieces(area, skip, |piece| blit(key, tex, piece));
         };
         let columns = guarded_span(ox, w, s, guard.x);
         for y in guarded_span(oy, h, s, guard.y) {
@@ -449,6 +487,33 @@ mod tests {
         assert_eq!(guarded_span(-206, 1379, 384, diagonal.x), -1..=4);
         assert_eq!(guarded_span(1227, 658, 384, diagonal.y), -5..=-2);
     }
+    #[test]
+    fn diagonal_copies_only_exposed_pixels_and_outward_rounded_damage() {
+        let screen = Rect::new(0., 0., 1379., 658.);
+        for x in [-53., 53.] {
+            for y in [-37., 37.] {
+                let area = screen.intersect(screen + crate::kurbo::Vec2::new(x, y));
+                let mut pieces = Vec::new();
+                copy_pieces(
+                    screen,
+                    Some(Region {
+                        area,
+                        damage: Some(Rect::new(60.2, 70., 61.1, 71.)),
+                    }),
+                    |r| pieces.push(r),
+                );
+                assert_eq!(pieces.len(), 3);
+                assert_eq!(
+                    pieces.iter().map(|r| r.area()).sum::<f64>(),
+                    screen.area() - area.area() + 2.
+                );
+                for (i, r) in pieces.iter().enumerate() {
+                    assert!(pieces.iter().take(i).all(|p| r.intersect(*p).area() == 0.));
+                }
+            }
+        }
+    }
+
     #[test]
     fn copied_edges_preserve_corners_and_damage() {
         let tile = Rect::new(0., 0., 384., 384.);

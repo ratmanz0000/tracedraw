@@ -1,5 +1,5 @@
-//! Immutable direct-display scene. Split only between complete layers, so
-//! unsupported paint never changes object order or disappears from the frame.
+//! Direct-display scene with a contiguous vector suffix and optional
+//! non-overlapping primitives from the adjacent effects layer.
 use super::{
     paper_pixels, shape_fill_rule, Affine, Document, Fill, FillRule, LCap, LJoin, PageId, PathEl,
     Rect, Shape, ShapeKind, Stroke,
@@ -15,14 +15,208 @@ use vello_extreme::{
 /// A complete page or a transparent suffix above a conventional underlay.
 /// Build off the input thread and discard on a document or font change.
 pub struct MapScene {
+    promoted: Option<Promotion>,
     paper: Option<Rect>,
     underlay: Option<Arc<Document>>,
     index: Index<'static>,
     styles: Vec<Style>,
 }
 
+/// Opaque full-page image below an independently compositable CPU layer.
+/// Keep the original underlay available for unsupported scales and devices.
+pub struct BitmapBase {
+    png: tracedraw_core::SharedBytes,
+    original: Option<(tracedraw_core::SharedBytes, Vec<vello_extreme::ColorMatrix>)>,
+    size: (u32, u32),
+    pub rect: Rect,
+    page: PageId,
+}
+
+fn independent(s: &Shape) -> bool {
+    use tracedraw_core::live::{Effect, MergeMode};
+    matches!(s.kind, ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. } | ShapeKind::Path { .. })
+        && matches!(s.fill, Fill::Solid(_) | Fill::None)
+        && !s.overprint_fill && !s.overprint_outline
+        && s.opacity_mask.is_none() && s.raster_fx.is_none()
+        && s.extra_fills.is_empty() && s.extra_strokes.is_empty()
+        && s.stroke.as_ref().is_none_or(|p| p.fill.is_none() && p.painterly.is_none())
+        // Black multiply and black source-over both attenuate by 1 - alpha.
+        && s.shadow.as_ref().is_none_or(|sh| sh.merge == MergeMode::Normal ||
+            (sh.merge == MergeMode::Multiply && sh.color == tracedraw_core::Color::BLACK))
+        && s.effects.iter().all(|fx| matches!(fx, Effect::Contour { .. } | Effect::GaussianBlur { .. } | Effect::Grain { .. }))
+}
+
+fn bitmap_matrices(
+    effects: &[tracedraw_core::BitmapEffect],
+) -> Option<Vec<vello_extreme::ColorMatrix>> {
+    use vello_extreme::{ColorMatrix, MatrixPass};
+    let mut matrices = Vec::new();
+    for fx in effects.iter().filter(|e| e.visible) {
+        if matrices.len() == MatrixPass::LIMIT || fx.params.values().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let matrix = match fx.id.as_str() {
+            "invert_colors" => ColorMatrix::INVERT,
+            "desaturate" => ColorMatrix::DESATURATE,
+            "channel_mixer" => {
+                let mut m = ColorMatrix::IDENTITY;
+                let mono = fx.params.get("monochrome").is_some_and(|v| *v != 0.);
+                let channels = ["red", "green", "blue"];
+                for (row, output) in m.0.iter_mut().zip(channels) {
+                    let output = if mono { "red" } else { output };
+                    for (value, input) in row.iter_mut().zip(channels) {
+                        let default = if output == input { 100. } else { 0. };
+                        let percent = fx
+                            .params
+                            .get(&format!("{output}_{input}"))
+                            .copied()
+                            .unwrap_or(default);
+                        *value = percent.clamp(-200., 200.).round() as f32 / 100.;
+                    }
+                }
+                m
+            }
+            _ => return None,
+        };
+        matrices.push(matrix);
+    }
+    (!matrices.is_empty()).then_some(matrices)
+}
+
+impl BitmapBase {
+    pub fn split(doc: &Document, page: PageId) -> Option<Self> {
+        Self::split_impl(doc, page, false)
+    }
+
+    pub fn split_filters(doc: &Document, page: PageId) -> Option<Self> {
+        Self::split_impl(doc, page, true)
+    }
+
+    fn split_impl(doc: &Document, page: PageId, filters: bool) -> Option<Self> {
+        let p = doc.page(page).ok()?;
+        if p.background.is_some() || !doc.master.is_empty() {
+            return None;
+        }
+        let (first, rest) = p.layers.split_first()?;
+        let [s] = first.shapes.as_slice() else {
+            return None;
+        };
+        let ShapeKind::Bitmap {
+            rect,
+            width_px,
+            height_px,
+            png,
+            fx,
+        } = &s.kind
+        else {
+            return None;
+        };
+        let original = if let Some(stack) = fx {
+            if !filters
+                || stack.rect != *rect
+                || stack.width_px != *width_px
+                || stack.height_px != *height_px
+                || !stack.png.starts_with(b"\x89PNG\r\n\x1a\n")
+                || stack.png.get(16..24)? != png.get(16..24)?
+                || !matches!(stack.png.get(24..26)?, [8, 2 | 6])
+            {
+                return None;
+            }
+            Some((stack.png.clone(), bitmap_matrices(&stack.effects)?))
+        } else {
+            None
+        };
+        if !first.visible
+            || !s.visible
+            || s.transform != Affine::IDENTITY
+            || *rect != p.rect()
+            || rect.width() <= 0.
+            || rect.height() <= 0.
+            || !rect.is_finite()
+            || s.opacity != 1.
+            || s.bitmap_alpha_fill
+            || s.stroke.is_some()
+            || s.shadow.is_some()
+            || s.opacity_mask.is_some()
+            || s.overprint_fill
+            || s.overprint_outline
+            || !s.extra_fills.is_empty()
+            || !s.extra_strokes.is_empty()
+            || !s.effects.is_empty()
+            || s.raster_fx.is_some()
+            || *width_px == 0
+            || *height_px == 0
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+            || !(png.get(24..26)? == [8, 2] || (original.is_some() && png.get(24..26)? == [8, 6]))
+            || png.get(16..20)? != width_px.to_be_bytes()
+            || png.get(20..24)? != height_px.to_be_bytes()
+            || rest
+                .iter()
+                .filter(|l| l.visible)
+                .flat_map(|l| &l.shapes)
+                .any(|s| s.visible && !independent(s))
+        {
+            return None;
+        }
+        Some(Self {
+            original,
+            png: png.clone(),
+            size: (*width_px, *height_px),
+            rect: *rect,
+            page,
+        })
+    }
+
+    /// Reuse the worker's private snapshot until both modes are needed.
+    pub fn set_cpu_bitmap(&self, lower: &mut Arc<Document>, visible: bool) -> Option<()> {
+        Arc::make_mut(lower)
+            .page_mut(self.page)
+            .ok()?
+            .layers
+            .first_mut()?
+            .visible = visible;
+        Some(())
+    }
+
+    pub fn level(&self, zoom: f64, limit: u32) -> Option<u32> {
+        let (w, h) = self.size;
+        let level = super::bitmap_level(Affine::scale_non_uniform(
+            zoom * self.rect.width() / f64::from(w),
+            zoom * self.rect.height() / f64::from(h),
+        ));
+        let div = 1u32.checked_shl(level)?;
+        let (w, h) = (w.div_ceil(div), h.div_ceil(div));
+        (w.max(h) <= limit && u64::from(w) * u64::from(h) <= 16 * 1024 * 1024).then_some(level)
+    }
+
+    pub fn matrices(&self, level: u32) -> Option<&[vello_extreme::ColorMatrix]> {
+        self.original
+            .as_ref()
+            .filter(|_| level == 0)
+            .map(|(_, chain)| chain.as_slice())
+    }
+
+    pub fn pixels(&self, level: u32, sharpen: bool) -> Option<Arc<tiny_skia::Pixmap>> {
+        // Clipping and rounding must precede mip reduction. Reduced levels
+        // use the document's already processed PNG, with no second filter.
+        let png = self
+            .original
+            .as_ref()
+            .filter(|_| level == 0)
+            .map_or(&self.png, |(src, _)| src);
+        let image = super::image_cache::decode_level_sharpened(png, level, sharpen, None)?;
+        // A truecolour PNG may still have a tRNS chunk.
+        image
+            .pixels()
+            .iter()
+            .all(|p| p.alpha() == 255)
+            .then_some(image)
+    }
+}
+
 struct Style {
     paint: Color,
+    pair: Option<(Color, bool, f32)>,
     pen: Option<Pen>,
     rule: Rule,
 }
@@ -45,14 +239,24 @@ fn simple_stroke(stroke: &Stroke) -> bool {
 }
 
 fn supported(s: &Shape) -> bool {
-    if !(0. ..=1.).contains(&s.opacity) || !s.transform.is_finite() || s.shadow.is_some()
-        || !s.effects.is_empty() || s.raster_fx.is_some() || s.opacity_mask.is_some()
-        || s.overprint_fill || s.overprint_outline || s.page_number.is_some() || s.toc.is_some()
-        || !s.extra_fills.is_empty() || !s.extra_strokes.is_empty()
+    if !(0. ..=1.).contains(&s.opacity)
+        || !s.transform.is_finite()
+        || s.shadow.is_some()
+        || !s.effects.is_empty()
+        || s.raster_fx.is_some()
+        || s.opacity_mask.is_some()
+        || s.overprint_fill
+        || s.overprint_outline
+        || s.page_number.is_some()
+        || s.toc.is_some()
+        || s.scale_grid.is_some()
+        || !s.extra_fills.is_empty()
+        || !s.extra_strokes.is_empty()
         || !matches!(s.fill, Fill::Solid(_) | Fill::None)
-        || s.stroke.as_ref().is_some_and(|p| !simple_stroke(p) || s.transform != Affine::IDENTITY)
-        // Keep isolated fill/stroke pairs, including behind-fill ordering, on the CPU.
-        || (s.stroke.is_some() && !matches!(s.fill, Fill::None))
+        || s.stroke
+            .as_ref()
+            .is_some_and(|p| !simple_stroke(p) || s.transform != Affine::IDENTITY)
+        || (s.stroke.is_some() && !matches!(s.fill, Fill::None) && s.kind.is_open_curve())
     {
         return false;
     }
@@ -111,6 +315,43 @@ fn page_geometry(s: &Shape, remaining: &mut usize) -> Option<BezPath> {
     if let ShapeKind::Path { path, .. } = &s.kind {
         return convert_path(path, remaining, |el| s.transform * el);
     }
+    // Extra segment joins change subpixel stroke coverage. Only refine fills.
+    if s.stroke.is_none() && matches!(s.kind, ShapeKind::Ellipse { arc: None, .. }) {
+        use tracedraw_core::geometry::{CubicBez, ParamCurve};
+        let path = s.page_path();
+        let extra = path
+            .elements()
+            .iter()
+            .filter(|el| matches!(el, PathEl::CurveTo(..)))
+            .count()
+            .checked_mul(3)?;
+        let count = path.elements().len().checked_add(extra)?;
+        *remaining = remaining.checked_sub(count)?;
+        let mut out = BezPath::with_capacity(count);
+        let mut from = None;
+        // Small ellipses lose coverage when entire quarters flatten to a
+        // chord. Exact subcurves preserve tangents at every zoom level.
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(p) => {
+                    out.move_to((p.x, p.y));
+                    from = Some(p);
+                }
+                PathEl::CurveTo(b, c, d) => {
+                    let curve = CubicBez::new(from?, b, c, d);
+                    for i in 0..4 {
+                        let t = f64::from(i) * 0.25;
+                        let q = curve.subsegment(t..t + 0.25);
+                        out.curve_to((q.p1.x, q.p1.y), (q.p2.x, q.p2.y), (q.p3.x, q.p3.y));
+                    }
+                    from = Some(d);
+                }
+                PathEl::ClosePath => out.close_path(),
+                _ => return None,
+            }
+        }
+        return Some(out);
+    }
     if let ShapeKind::Text {
         origin,
         on_path: None,
@@ -161,16 +402,276 @@ fn prepare(s: &Shape, fill_open: bool, remaining: &mut usize) -> Option<Option<(
             .with_miter_limit(p.miter_ratio())
     });
     let [r, g, b] = fill.or_else(|| stroke.map(|p| p.color))?.to_rgb8();
-    let paint = Color::from_rgba8(r, g, b, (s.opacity * 255.).round() as u8);
+    let pair = fill.zip(stroke).map(|(_, p)| {
+        let [r, g, b] = p.color.to_rgb8();
+        (
+            Color::from_rgba8(r, g, b, 255),
+            p.behind_fill,
+            s.opacity as f32,
+        )
+    });
+    let alpha = if pair.is_some() {
+        255
+    } else {
+        (s.opacity * 255.).round() as u8
+    };
+    let paint = Color::from_rgba8(r, g, b, alpha);
     let rule = match shape_fill_rule(s, false) {
         FillRule::Winding => Rule::NonZero,
         FillRule::EvenOdd => Rule::EvenOdd,
     };
-    Some(Some((cmd, Style { paint, pen, rule })))
+    Some(Some((
+        cmd,
+        Style {
+            paint,
+            pair,
+            pen,
+            rule,
+        },
+    )))
+}
+
+const MIN_MIXED_ZOOM: f64 = 1.25;
+
+struct Promotion {
+    layer: usize,
+    blur: f64,
+    filters: std::collections::HashMap<usize, Gaussian>,
+    radius: f64,
+    selected: Vec<bool>,
+    commands: usize,
+}
+
+struct Gaussian {
+    radius: f64,
+    cast: Option<(Transform, Color)>,
+}
+
+fn small_gaussian(s: &Shape) -> Option<f64> {
+    let [tracedraw_core::live::Effect::GaussianBlur { radius, pins }] = s.effects.as_slice() else {
+        return None;
+    };
+    (pins.is_empty()
+        && radius.is_finite()
+        && *radius > 0.
+        && *radius <= 0.5
+        && s.opacity == 1.
+        && s.stroke.is_none()
+        && matches!(s.fill, Fill::Solid(_))
+        && s.page_number.is_none()
+        && s.toc.is_none()
+        && s.scale_grid.is_none()
+        && s.shadow.is_none_or(|sh| {
+            sh.perspective.is_none()
+                && (0.0..=1.0).contains(&sh.opacity)
+                && (0.0..=0.4).contains(&sh.blur)
+        }))
+    .then_some(*radius)
+}
+
+// Bound paint in document space at the smallest supported scale. Half a
+// pixel on each side prevents moving two paints that cover the same sample.
+fn footprint(s: &Shape) -> Option<Rect> {
+    use tracedraw_core::live::Effect;
+    if !independent(s)
+        || s.transform != Affine::IDENTITY
+        || s.effects.len() > 1
+        || s.stroke.as_ref().is_some_and(|st| !simple_stroke(st))
+    {
+        return None;
+    }
+    let b = match &s.kind {
+        ShapeKind::Rect {
+            rect,
+            corners: None,
+            ..
+        }
+        | ShapeKind::Ellipse { rect, arc: None } => *rect,
+        ShapeKind::Polygon {
+            complex: None,
+            twist: 0.,
+            bend: 0.,
+            ..
+        } => s.bounds(),
+        _ => return None,
+    };
+    let pixel = 1. / MIN_MIXED_ZOOM;
+    let pad = 0.5 * pixel
+        + s.stroke.as_ref().map_or(0., |st| {
+            let miter = if matches!(st.join, LJoin::Miter) {
+                st.miter_ratio()
+            } else {
+                1.
+            };
+            0.5 * st.width.max(pixel) * miter
+        });
+    let extra = match s.effects.first() {
+        None | Some(Effect::Grain { .. }) => 0.,
+        Some(Effect::GaussianBlur { radius, pins }) if pins.is_empty() => {
+            4. * radius.abs() + 2. * pixel
+        }
+        Some(Effect::Contour {
+            steps,
+            offset,
+            to_center: false,
+            corners: None,
+            ..
+        }) if matches!(s.kind, ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. }) => {
+            4. * f64::from(*steps) * offset.abs() + 2. * pixel
+        }
+        Some(Effect::Contour {
+            steps,
+            offset,
+            to_center: false,
+            corners: None,
+            ..
+        }) => 16. * f64::from(*steps) * offset.abs() + 2. * pixel,
+        _ => return None,
+    };
+    let b = b.inflate(pad + extra, pad + extra);
+    let b = if let Some(sh) = &s.shadow {
+        if sh.perspective.is_some() || !sh.blur.is_finite() || !sh.offset.is_finite() {
+            return None;
+        }
+        b.union(sh.bounds(b).inflate(2. * pixel, 2. * pixel))
+    } else {
+        b
+    };
+    (b.is_finite() && b.width() > 0. && b.height() > 0.).then_some(b)
+}
+
+fn linear_cast(sh: &tracedraw_core::Shadow) -> bool {
+    use tracedraw_core::shadow::{FeatherDirection, FeatherEdges};
+    sh.feather_direction == FeatherDirection::Middle
+        && sh.feather_edges == FeatherEdges::Linear
+        && (0.0..=1.5).contains(&sh.blur)
+}
+
+fn flat_cast(s: &Shape, filters: bool) -> bool {
+    let Some(sh) = s.shadow else { return false };
+    // The overlap grid already checks the transform, blend mode and
+    // complete cast footprint. Keep isolated opacity and outlines on CPU.
+    s.opacity == 1.
+        && s.stroke.is_none()
+        && matches!(s.fill, Fill::Solid(_))
+        && s.effects.is_empty()
+        && sh.perspective.is_none()
+        && (0.0..=1.0).contains(&sh.opacity)
+        && ((0.0..=0.4).contains(&sh.blur) || (filters && linear_cast(&sh)))
+        && s.page_number.is_none()
+        && s.toc.is_none()
+        && s.scale_grid.is_none()
+}
+
+// Each overlay draws a second coverage mask. Folding its color into the
+// base fill would give the wrong alpha on partially covered edge pixels.
+fn overlay_chain(s: &Shape) -> bool {
+    !s.effects.is_empty()
+        && s.effects.len() <= 8
+        && s.shadow.is_none()
+        && s.stroke.is_none()
+        && matches!(s.fill, Fill::Solid(_))
+        && s.effects
+            .iter()
+            .all(|fx| matches!(fx, tracedraw_core::live::Effect::ColorOverlay { .. }))
+}
+
+fn candidates(shapes: &[Shape], shadows: bool, filters: bool) -> Option<Vec<bool>> {
+    use std::collections::HashMap;
+    let mut blocked: HashMap<(i32, i32), Vec<Rect>> = HashMap::new();
+    let mut selected = vec![false; shapes.len()];
+    let mut budget = 4_000_000usize;
+    for (s, take) in shapes
+        .iter()
+        .zip(&mut selected)
+        .rev()
+        .filter(|(s, _)| s.visible)
+    {
+        let overlays = filters && overlay_chain(s);
+        let mut b = if overlays {
+            let mut plain = s.clone();
+            plain.effects.clear();
+            if !supported(&plain) {
+                return None;
+            }
+            footprint(&plain)?
+        } else {
+            footprint(s)?
+        };
+        if filters
+            && (small_gaussian(s).is_some()
+                || s.shadow
+                    .is_some_and(|sh| sh.blur > 0.4 && linear_cast(&sh) && flat_cast(s, true)))
+        {
+            // Include the kernel on both ends of the translation. A cast
+            // outside a tile can still contribute samples inside the tile.
+            let source = s.bounds();
+            let shifted = s.shadow.map_or(source, |sh| source + sh.offset);
+            let guard = 6. / MIN_MIXED_ZOOM;
+            b = b.union(source.union(shifted).inflate(guard, guard));
+        }
+        let cell = |x: f64| (x / 8.).floor() as i32;
+        let (x0, x1, y0, y1) = (cell(b.x0), cell(b.x1), cell(b.y0), cell(b.y1));
+        if x1.checked_sub(x0)? > 8 || y1.checked_sub(y0)? > 8 {
+            return None;
+        }
+        let cells = || (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y)));
+        let mut eligible = overlays
+            || supported(s)
+            || (shadows && flat_cast(s, filters))
+            || (filters && small_gaussian(s).is_some());
+        if eligible {
+            for key in cells() {
+                if let Some(list) = blocked.get(&key) {
+                    budget = budget.checked_sub(list.len())?;
+                    if list
+                        .iter()
+                        .any(|a| a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0)
+                    {
+                        eligible = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if eligible {
+            *take = true;
+        } else {
+            // Also block earlier shapes below a retained neighbour.
+            for key in cells() {
+                budget = budget.checked_sub(1)?;
+                blocked.entry(key).or_default().push(b);
+            }
+        }
+    }
+    Some(selected)
 }
 
 impl MapScene {
     pub fn new(doc: &Document, page: PageId) -> Option<Self> {
+        // Enable standalone matrix bitmaps without moving any mixed layers.
+        Self::build(doc, page, false, false, true)
+    }
+
+    pub fn mixed(doc: &Document, page: PageId) -> Option<Self> {
+        Self::build(doc, page, true, false, false)
+    }
+
+    pub fn mixed_shadows(doc: &Document, page: PageId) -> Option<Self> {
+        Self::build(doc, page, true, true, false)
+    }
+
+    pub fn mixed_filters(doc: &Document, page: PageId) -> Option<Self> {
+        Self::build(doc, page, true, true, true)
+    }
+
+    fn build(
+        doc: &Document,
+        page: PageId,
+        mixed: bool,
+        shadows: bool,
+        enable_filters: bool,
+    ) -> Option<Self> {
         let p = doc.page(page).ok()?;
         let rect = p.rect();
         if !rect.is_finite() || rect.width() <= 0. || rect.height() <= 0. {
@@ -187,6 +688,98 @@ impl MapScene {
         let mut commands = Vec::new();
         let mut styles = Vec::new();
         let mut remaining = 16_000_000usize;
+        let mut promoted = None;
+        if let Some(layer) = start.checked_sub(1).filter(|_| mixed) {
+            let shapes = &p.layers.get(layer)?.shapes;
+            if let Some(selected) = candidates(shapes, shadows, enable_filters) {
+                let mut filters = std::collections::HashMap::new();
+                let mut radius = 0.0_f64;
+                let mut blur = 0.0_f64;
+                for (s, _) in shapes.iter().zip(&selected).filter(|(_, take)| **take) {
+                    if overlay_chain(s) {
+                        let evaluated = tracedraw_core::live::evaluate(s);
+                        for part in std::iter::once(&evaluated.main).chain(&evaluated.above) {
+                            if let Some((cmd, style)) = prepare(part, true, &mut remaining)? {
+                                commands.push(cmd);
+                                styles.push(style);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(r) = small_gaussian(s) {
+                        let (cmd, style) = prepare(s, true, &mut remaining)??;
+                        let cast = s.shadow.map(|sh| {
+                            blur = blur.max(sh.blur);
+                            let [red, green, blue] = sh.color.to_rgb8();
+                            (
+                                Transform::translate((sh.offset.x, sh.offset.y)),
+                                Color::from_rgba8(
+                                    red,
+                                    green,
+                                    blue,
+                                    (sh.opacity * 255.).round() as u8,
+                                ),
+                            )
+                        });
+                        let offset = s
+                            .shadow
+                            .map_or(0., |sh| sh.offset.x.abs().max(sh.offset.y.abs()));
+                        // The query uses twice the command width as its guard.
+                        // Include the translated cast and the filter kernel.
+                        let pad = offset + 6. / MIN_MIXED_ZOOM;
+                        radius = radius.max(r);
+                        filters.insert(commands.len(), Gaussian { radius: r, cast });
+                        commands.push(Cmd::new(cmd.path().clone(), pad / 2.)?);
+                        styles.push(style);
+                        continue;
+                    }
+                    if let Some(sh) = s.shadow {
+                        // A separate command lets the index find a cast even
+                        // when its source lies entirely outside the view.
+                        let mut cast = s.clone();
+                        cast.shadow = None;
+                        cast.transform = sh.silhouette_transform(s.bounds()) * s.transform;
+                        cast.fill = Fill::Solid(sh.color);
+                        cast.opacity = sh.opacity;
+                        let (mut cmd, style) = prepare(&cast, true, &mut remaining)??;
+                        if enable_filters && linear_cast(&sh) && sh.blur > 0.4 {
+                            // Feathering uses half the nominal blur radius.
+                            // Only the cast enters this layer, never the body.
+                            let r = sh.blur / 2.;
+                            radius = radius.max(r);
+                            filters.insert(
+                                commands.len(),
+                                Gaussian {
+                                    radius: r,
+                                    cast: None,
+                                },
+                            );
+                            cmd = Cmd::new(cmd.path().clone(), 3. / MIN_MIXED_ZOOM)?;
+                        } else {
+                            blur = blur.max(sh.blur);
+                        }
+                        styles.push(style);
+                        commands.push(cmd);
+                    }
+                    if let Some((cmd, style)) =
+                        prepare(s, doc.metadata.fill_open_curves, &mut remaining)?
+                    {
+                        styles.push(style);
+                        commands.push(cmd);
+                    }
+                }
+                if !commands.is_empty() {
+                    promoted = Some(Promotion {
+                        layer,
+                        blur,
+                        filters,
+                        radius,
+                        selected,
+                        commands: commands.len(),
+                    });
+                }
+            }
+        }
         for s in suffix
             .iter()
             .filter(|l| l.visible)
@@ -198,7 +791,12 @@ impl MapScene {
                 commands.push(cmd);
             }
         }
-        if commands.is_empty() {
+        // A filtered bitmap can be the only visible object. Its resident
+        // texture is presented below an empty, transparent vector surface.
+        if commands.is_empty()
+            && !(enable_filters
+                && BitmapBase::split_filters(doc, page).is_some_and(|base| base.original.is_some()))
+        {
             return None;
         }
         let mut underlay = start != 0 || p.background.is_some();
@@ -220,6 +818,7 @@ impl MapScene {
             None
         };
         Some(Self {
+            promoted,
             paper: underlay.is_none().then_some(rect),
             underlay,
             index: Index::from_shared(commands.into()),
@@ -231,8 +830,48 @@ impl MapScene {
         self.underlay.as_ref()
     }
 
+    pub fn take_underlay(&mut self) -> Option<Arc<Document>> {
+        self.underlay.take()
+    }
+
+    pub fn promoted_count(&self, zoom: f64) -> usize {
+        self.promoted
+            .as_ref()
+            // Restore the original snapshot if a plain cast needs a blur
+            // or a filter exceeds the measured one-pixel box radius.
+            .filter(|p| {
+                zoom >= MIN_MIXED_ZOOM
+                    && (p.blur * zoom / 2.).round() == 0.
+                    && (p.radius * zoom).round() <= 1.
+            })
+            .map_or(0, |p| p.commands)
+    }
+
+    pub fn reduced_underlay(&self, doc: &Document, page: PageId) -> Option<Arc<Document>> {
+        let p = self.promoted.as_ref()?;
+        let mut copy = doc.clone();
+        let layer = copy.page_mut(page).ok()?.layers.get_mut(p.layer)?;
+        if layer.shapes.len() != p.selected.len() {
+            return None;
+        }
+        let mut selected = p.selected.iter();
+        layer
+            .shapes
+            .retain(|_| !selected.next().copied().unwrap_or(false));
+        Some(Arc::new(copy))
+    }
+
     /// Camera coordinates are local to each render target, including padded tiles.
     pub fn draw(&self, scene: &mut Scene, w: u16, h: u16, c: Camera) {
+        self.draw_range(scene, w, h, c, self.promoted_count(c.zoom) > 0);
+    }
+
+    /// Original contiguous suffix, paired with the unmodified CPU underlay.
+    pub fn draw_suffix(&self, scene: &mut Scene, w: u16, h: u16, c: Camera) {
+        self.draw_range(scene, w, h, c, false);
+    }
+
+    fn draw_range(&self, scene: &mut Scene, w: u16, h: u16, c: Camera, mixed: bool) {
         let z = c.zoom;
         if let Some(paper) = self.paper {
             let screen = Affine::new([z, 0., 0., -z, c.x, c.y]);
@@ -249,7 +888,8 @@ impl MapScene {
                 scene.fill_path(&Bounds::new(at.x0, at.y0, at.x1, at.y1).to_path(0.1));
             }
         }
-        scene.set_transform(Transform::new([z, 0., 0., -z, c.x, c.y]));
+        let screen = Transform::new([z, 0., 0., -z, c.x, c.y]);
+        scene.set_transform(screen);
         // Two pixels for the largest miter of a device hairline, plus AA.
         let view = Bounds::new(
             (-c.x - 4.) / z,
@@ -257,7 +897,12 @@ impl MapScene {
             (f64::from(w) - c.x + 4.) / z,
             (c.y + 4.) / z,
         );
-        for id in self.index.query(view) {
+        let first = self
+            .promoted
+            .as_ref()
+            .filter(|_| !mixed)
+            .map_or(0, |p| p.commands);
+        for id in self.index.query_from(view, first) {
             let (Some(cmd), Some(style)) = (self.index.commands().get(id), self.styles.get(id))
             else {
                 continue;
@@ -267,6 +912,31 @@ impl MapScene {
             if b.x1 < view.x0 || b.x0 > view.x1 || b.y1 < view.y0 || b.y0 > view.y1 {
                 continue;
             }
+            if let Some(filter) = self
+                .promoted
+                .as_ref()
+                .filter(|p| id < p.commands && !p.filters.is_empty())
+                .and_then(|p| p.filters.get(&id))
+            {
+                // Three discrete box passes have variance r * (r + 1).
+                // Filter the composited silhouette and body together.
+                let r = (filter.radius * z).round();
+                let pushed = r > 0.
+                    && vello_extreme::push_gaussian(scene, ((r * (r + 1.)).sqrt() / z) as f32);
+                scene.set_fill_rule(style.rule);
+                if let Some((offset, color)) = filter.cast {
+                    scene.set_transform(screen * offset);
+                    scene.set_paint(color);
+                    scene.fill_path(cmd.path());
+                    scene.set_transform(screen);
+                }
+                scene.set_paint(style.paint);
+                scene.fill_path(cmd.path());
+                if pushed {
+                    scene.pop_layer();
+                }
+                continue;
+            }
             scene.set_paint(style.paint);
             if let Some(pen) = &style.pen {
                 let mut stroke = pen.clone();
@@ -274,7 +944,27 @@ impl MapScene {
                     stroke.width = 1. / z;
                 }
                 scene.set_stroke(stroke);
-                scene.stroke_path(cmd.path());
+                if let Some((ink, behind, opacity)) = style.pair {
+                    // Isolate the pair so overlapping paint gets opacity once.
+                    if opacity < 1. {
+                        scene.push_opacity_layer(opacity);
+                    }
+                    scene.set_fill_rule(style.rule);
+                    if !behind {
+                        scene.fill_path(cmd.path());
+                    }
+                    scene.set_paint(ink);
+                    scene.stroke_path(cmd.path());
+                    if behind {
+                        scene.set_paint(style.paint);
+                        scene.fill_path(cmd.path());
+                    }
+                    if opacity < 1. {
+                        scene.pop_layer();
+                    }
+                } else {
+                    scene.stroke_path(cmd.path());
+                }
             } else {
                 scene.set_fill_rule(style.rule);
                 scene.fill_path(cmd.path());
@@ -322,6 +1012,119 @@ mod tests {
     }
 
     #[test]
+    fn ellipse_subdivision_preserves_endpoints_and_counts_segments() {
+        let mut s = square(1, 70);
+        s.kind = ShapeKind::Ellipse {
+            rect: Rect::new(1., 2., 4., 6.),
+            arc: None,
+        };
+        let original = s.page_path();
+        let mut budget = 512;
+        let path = page_geometry(&s, &mut budget).unwrap();
+        let mut ends = path.elements().iter().filter_map(|el| match el {
+            vello_extreme::kurbo::PathEl::CurveTo(_, _, p) => Some(*p),
+            _ => None,
+        });
+        for el in original.elements() {
+            if let PathEl::CurveTo(_, _, p) = el {
+                let end = ends.nth(3).unwrap();
+                assert!((end.x - p.x).abs() < 1e-12 && (end.y - p.y).abs() < 1e-12);
+            }
+        }
+        assert!(ends.next().is_none());
+        assert_eq!(budget + path.elements().len(), 512);
+        assert!(page_geometry(&s, &mut (path.elements().len() - 1)).is_none());
+    }
+
+    #[test]
+    fn matrix_bitmap_uses_original_only_at_native_resolution() {
+        use tracedraw_core::{BitmapEffect, BitmapFxStack};
+        let png = |r: u8| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[r, 0, 0, 255].repeat(4))
+                .unwrap();
+            tracedraw_core::SharedBytes::from(bytes)
+        };
+        let mut doc = Document::new("mapped", Size::new(2., 2.));
+        let page = doc.pages[0].id;
+        let rect = doc.pages[0].rect();
+        let mut fx = BitmapEffect {
+            id: "channel_mixer".into(),
+            params: Default::default(),
+            visible: true,
+        };
+        fx.params.insert("red_red".into(), 50.);
+        let mut hidden = fx.clone();
+        hidden.visible = false;
+        hidden.id = "noise".into();
+        let mut shape = Shape::new(
+            ShapeId(100),
+            ShapeKind::Bitmap {
+                rect,
+                width_px: 2,
+                height_px: 2,
+                png: png(50),
+                fx: Some(Box::new(BitmapFxStack {
+                    rect,
+                    width_px: 2,
+                    height_px: 2,
+                    png: png(100),
+                    effects: vec![hidden, fx],
+                })),
+            },
+        );
+        shape.stroke = None;
+        doc.pages[0].layers[0].shapes.push(shape);
+        assert!(BitmapBase::split(&doc, page).is_none());
+        let base = BitmapBase::split_filters(&doc, page).unwrap();
+        assert!(MapScene::new(&doc, page).unwrap().underlay().is_some());
+        assert!(MapScene::mixed_filters(&doc, page)
+            .unwrap()
+            .underlay()
+            .is_some());
+        assert_eq!(base.matrices(0).unwrap()[0].0[0][0], 0.5);
+        assert_eq!(base.pixels(0, false).unwrap().data()[0], 100);
+        assert!(base.matrices(1).is_none());
+        assert_eq!(base.pixels(1, false).unwrap().data()[0], 50);
+        if let ShapeKind::Bitmap {
+            fx: Some(stack), ..
+        } = &mut doc.pages[0].layers[0].shapes[0].kind
+        {
+            stack.effects[0].visible = true;
+        }
+        assert!(BitmapBase::split_filters(&doc, page).is_none());
+    }
+
+    #[test]
+    fn bitmap_budget_and_compositing_boundaries() {
+        let base = BitmapBase {
+            original: None,
+            size: (12000, 12000),
+            rect: Rect::new(0., 0., 1200., 1200.),
+            png: Vec::<u8>::new().into(),
+            page: PageId(1),
+        };
+        assert_eq!(base.level(1.489, 4096), Some(2));
+        assert_eq!(base.level(0.7, 4096), Some(3));
+        assert_eq!(base.level(1.489, 2048), None);
+        assert_eq!(base.level(4., 16384), None);
+        let mut shape = square(7, 80);
+        shape.shadow = Some(tracedraw_core::Shadow::default());
+        assert!(independent(&shape));
+        shape.shadow.as_mut().unwrap().color = Ink::rgb8(16, 24, 32);
+        assert!(!independent(&shape));
+        shape.shadow.as_mut().unwrap().merge = tracedraw_core::live::MergeMode::Normal;
+        assert!(independent(&shape));
+        shape.overprint_fill = true;
+        assert!(!independent(&shape));
+    }
+
+    #[test]
     fn page_order_and_unsupported_top_are_atomic() {
         fn shareable<T: Send + Sync>() {}
         shareable::<MapScene>();
@@ -349,7 +1152,153 @@ mod tests {
         assert!(!lower.pages[0].layers[1].visible);
         assert!(doc.pages[0].layers[1].visible);
         doc.pages[0].layers[1].shapes[0].stroke = Some(Stroke::default());
+        let paired = MapScene::new(&doc, id).unwrap();
+        let (_, behind, opacity) = paired.styles[0].pair.unwrap();
+        assert!(!behind);
+        assert_eq!(opacity, 0.5);
+        doc.pages[0].layers[1].shapes[0]
+            .stroke
+            .as_mut()
+            .unwrap()
+            .behind_fill = true;
+        assert!(MapScene::new(&doc, id).unwrap().styles[0].pair.unwrap().1);
+        doc.pages[0].layers[1].shapes[0]
+            .stroke
+            .as_mut()
+            .unwrap()
+            .dash = vec![1., 1.];
         assert!(MapScene::new(&doc, id).is_none());
+    }
+
+    #[test]
+    fn overlay_chain_preserves_painter_order_and_opacity() {
+        let mut doc = Document::new("overlay", Size::new(80., 40.));
+        let id = doc.pages[0].id;
+        let mut shape = square(1, 100);
+        for red in [170, 240] {
+            shape
+                .effects
+                .push(tracedraw_core::live::Effect::ColorOverlay {
+                    color: Ink::rgb8(red, 0, 0),
+                    opacity: 0.5,
+                });
+        }
+        doc.pages[0].layers[0].shapes.push(shape);
+        let scene = MapScene::mixed_filters(&doc, id).unwrap();
+        assert_eq!(scene.promoted_count(1.5), 3);
+        assert_eq!(scene.styles[1].paint, Color::from_rgba8(170, 0, 0, 64));
+        assert_eq!(scene.styles[2].paint, Color::from_rgba8(240, 0, 0, 64));
+    }
+
+    #[test]
+    fn soft_cast_filters_only_linear_middle_feathering() {
+        let mut doc = Document::new("cast", Size::new(80., 40.));
+        let id = doc.pages[0].id;
+        let mut s = square(1, 100);
+        s.opacity = 1.;
+        s.shadow = Some(Default::default());
+        doc.pages[0].layers[0].shapes.push(s);
+        let scene = MapScene::mixed_filters(&doc, id).unwrap();
+        assert_eq!(scene.promoted_count(1.5), 2);
+        assert_eq!(scene.promoted_count(2.), 0);
+        let filters = &scene.promoted.as_ref().unwrap().filters;
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters.get(&0).unwrap().radius, 0.75);
+        doc.pages[0].layers[0].shapes[0]
+            .shadow
+            .as_mut()
+            .unwrap()
+            .feather_direction = tracedraw_core::shadow::FeatherDirection::Outside;
+        assert!(MapScene::mixed_filters(&doc, id).is_none());
+    }
+
+    #[test]
+    fn gaussian_scope_keeps_body_and_cast_together() {
+        let mut doc = Document::new("filter", Size::new(80., 40.));
+        let id = doc.pages[0].id;
+        let mut s = square(1, 100);
+        s.opacity = 1.;
+        s.shadow = Some(tracedraw_core::Shadow {
+            blur: 0.2,
+            ..Default::default()
+        });
+        s.effects.push(tracedraw_core::live::Effect::GaussianBlur {
+            radius: 0.4,
+            pins: Vec::new(),
+        });
+        doc.pages[0].layers[0].shapes.push(s);
+        let scene = MapScene::mixed_filters(&doc, id).unwrap();
+        assert_eq!(scene.promoted_count(2.), 1);
+        assert_eq!(scene.promoted_count(4.), 0);
+        let mut target = Scene::new(160, 80);
+        scene.draw(
+            &mut target,
+            160,
+            80,
+            Camera {
+                zoom: 2.,
+                x: 0.,
+                y: 60.,
+            },
+        );
+        assert!(scene
+            .reduced_underlay(scene.underlay().unwrap(), id)
+            .unwrap()
+            .pages[0]
+            .layers[0]
+            .shapes
+            .is_empty());
+    }
+
+    #[test]
+    fn flat_cast_switches_back_before_first_blur_pass() {
+        let mut doc = Document::new("casts", Size::new(120., 40.));
+        let id = doc.pages[0].id;
+        let mut s = square(1, 80);
+        s.opacity = 1.;
+        s.shadow = Some(tracedraw_core::Shadow {
+            blur: 0.25,
+            ..Default::default()
+        });
+        doc.pages[0].layers[0].shapes.push(s);
+        let scene = MapScene::mixed_shadows(&doc, id).unwrap();
+        assert_eq!(scene.promoted_count(3.999), 2);
+        assert_eq!(scene.promoted_count(4.), 0);
+        assert_eq!(scene.promoted_count(1.), 0);
+        assert_eq!(scene.underlay().unwrap().pages[0].layers[0].shapes.len(), 1);
+    }
+
+    #[test]
+    fn mixed_order_keeps_transitive_overlaps_and_reverts_for_small_scales() {
+        let mut doc = Document::new("map", Size::new(120., 40.));
+        let id = doc.pages[0].id;
+        let mut shapes = Vec::new();
+        for (i, x) in [0., 9., 18., 60.].into_iter().enumerate() {
+            let mut s = square(i as u64 + 1, 80);
+            if let ShapeKind::Rect { rect, .. } = &mut s.kind {
+                rect.x0 += x;
+                rect.x1 += x;
+            }
+            if i == 2 {
+                s.shadow = Some(Default::default());
+            }
+            shapes.push(s);
+        }
+        doc.pages[0].layers[0].shapes = shapes;
+        let mixed = MapScene::mixed(&doc, id).unwrap();
+        assert_eq!(mixed.promoted_count(1.5), 1);
+        assert_eq!(mixed.promoted_count(0.7), 0);
+        let lower = mixed.underlay().unwrap();
+        let reduced = mixed.reduced_underlay(lower, id).unwrap();
+        assert_eq!(lower.pages[0].layers[0].shapes.len(), 4);
+        assert_eq!(
+            reduced.pages[0].layers[0]
+                .shapes
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![ShapeId(1), ShapeId(2), ShapeId(3)]
+        );
     }
 
     #[test]
@@ -368,6 +1317,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![true, true, false, false]
         );
+        let base = BitmapBase::split(lower, page.id).unwrap();
+        assert_eq!(base.level(1.489, 4096), Some(2));
+        assert!(lower.pages[0].layers[0].visible);
+        let mut overlay = lower.clone();
+        base.set_cpu_bitmap(&mut overlay, false).unwrap();
+        assert!(!overlay.pages[0].layers[0].visible);
+        assert!(overlay.pages[0].layers[1].visible);
+        assert!(lower.pages[0].layers[0].visible);
         assert!(page.layers.iter().all(|l| l.visible));
         assert_eq!(split.styles.len(), 80_100);
         assert_eq!(split.styles.iter().filter(|s| s.pen.is_some()).count(), 100);

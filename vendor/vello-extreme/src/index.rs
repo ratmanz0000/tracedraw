@@ -188,33 +188,46 @@ impl<'a> Index<'a> {
     }
     /// Caller supplies at least the antialias guard in world units. Stroke padding is indexed.
     pub fn query(&self, view: Rect) -> Vec<usize> {
-        if !view.is_finite()
-            || view.x0 > view.x1
-            || view.y0 > view.y1
-            || !overlaps(self.bounds, view)
+        self.query_from(view, 0).collect()
+    }
+    /// Stream candidates in painter order, excluding a prefix already
+    /// handled by another layer. No second array of command ids is needed.
+    pub fn query_from(&self, view: Rect, first: usize) -> impl Iterator<Item = usize> + use<> {
+        let start = first / 64;
+        let mut mask = Vec::new();
+        if first < self.commands().len()
+            && view.is_finite()
+            && view.x0 <= view.x1
+            && view.y0 <= view.y1
+            && overlaps(self.bounds, view)
         {
-            return Vec::new();
-        }
-        let mut mask = vec![0u64; self.words];
-        for grid in &self.grids {
-            let [x, y, u, v] = grid.span(self.bounds, view);
-            for j in y..=v {
-                for cell in &grid.cells[j * grid.side + x..=j * grid.side + u] {
-                    for &(word, bits) in cell {
-                        mask[word] |= bits;
+            mask.resize(self.words.saturating_sub(start), 0u64);
+            for grid in &self.grids {
+                let [x, y, u, v] = grid.span(self.bounds, view);
+                for j in y..=v {
+                    for cell in &grid.cells[j * grid.side + x..=j * grid.side + u] {
+                        for &(word, bits) in cell {
+                            if word >= start {
+                                mask[word - start] |= bits;
+                            }
+                        }
                     }
                 }
             }
-        }
-        let count: usize = mask.iter().map(|b| b.count_ones() as usize).sum();
-        let mut out = Vec::with_capacity(count);
-        for (i, mut bits) in mask.into_iter().enumerate() {
-            while bits != 0 {
-                out.push(64 * i + bits.trailing_zeros() as usize);
-                bits &= bits - 1;
+            if let Some(word) = mask.first_mut() {
+                *word &= u64::MAX << (first % 64);
             }
         }
-        out
+        mask.into_iter().enumerate().flat_map(move |(i, mut bits)| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let id = (i + start) * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(id)
+            })
+        })
     }
     /// Retain complete blocks at the edges plus four adjacent segments for joins.
     /// Pointer identity only selects a matching immutable source, never dereferenced.
@@ -310,6 +323,25 @@ mod tests {
         let p = idx.clip(0, &cmds[0].path, q).unwrap();
         assert_eq!(p.elements().len(), 41);
         assert!(p.elements().contains(&cmds[0].path.elements()[1001]));
+    }
+}
+
+#[test]
+fn streaming_skips_partial_and_whole_words() {
+    let cmds: Vec<_> = (0..135)
+        .map(|_| {
+            let mut path = BezPath::new();
+            path.move_to((0., 0.));
+            path.line_to((1., 1.));
+            Cmd::new(path, 0.).unwrap()
+        })
+        .collect();
+    let idx = Index::new(&cmds);
+    for start in [0, 1, 63, 64, 65, 134, 135, usize::MAX] {
+        assert!(
+            idx.query_from(Rect::new(-1., -1., 2., 2.), start)
+                .eq(start..135)
+        );
     }
 }
 

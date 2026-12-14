@@ -20,6 +20,15 @@ The comparison below uses the **Hybrid** renderer in the [Linebender Vello repos
 | Navigation | Predict a bounded camera step or prepare tiles in every direction. A completed neighborhood can be packed into one texture so a covered pan needs one GPU copy. A cache-only request leaves the target untouched on a miss. | [MapRenderer](src/lib.rs) and [texture packing](src/tiles.rs) |
 | Continuous zoom | Optional retained scale levels and bilinear previews let a host display a temporary image while an exact view is pending. | [Preview and zoom pyramid](src/levels.rs) |
 
+### Color matrices on wgpu 30
+
+The Windows hardware canvas with `vello-draft` can apply up to eight
+visible inversion, desaturation and channel mixer stages to a supported
+opaque page-sized PNG. The shader runs at the original resolution.
+Reduced levels use the filtered image. Unsupported scenes keep the CPU
+renderer. Set `TRACEDRAW_EXTREME_MATRIX=0` before starting TraceDraw to
+disable this path independently of experimental mixed rendering.
+
 ### What remains upstream
 
 The [Hybrid Scene](https://docs.rs/vello_hybrid/0.2.0/vello_hybrid/struct.Scene.html) still processes the submitted paths on the CPU. The upstream [stroke and fill implementation](https://docs.rs/vello_hybrid/0.2.0/src/vello_hybrid/scene.rs.html) generates sparse strips. Hybrid's GPU renderer and shaders still handle drawing, coverage, blending and compositing. The original path rasterization algorithms, shader code, paint model and graphics drivers are unchanged.

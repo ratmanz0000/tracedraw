@@ -5102,6 +5102,7 @@ dependencies = [
  "lru",
  "png",
  "pollster 0.4.0",
+ "rayon",
  "tiny-skia",
  "tracedraw-core",
  "vello-extreme",

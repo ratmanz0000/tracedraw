@@ -2,6 +2,284 @@ use super::*;
 use eframe::egui_wgpu::{Renderer, ScreenDescriptor};
 use std::time::Instant;
 
+#[path = "../../../../tools/vello-extreme-bench/composite.rs"]
+mod composite;
+
+#[test]
+#[ignore = "Hardware and TRACEDRAW_EXTREME_BACKEND required"]
+fn fill_stroke_order() {
+    use tracedraw_core::{Color, Fill, Rect, Shape, ShapeId, ShapeKind, Size, Stroke};
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = match std::env::var("TRACEDRAW_EXTREME_BACKEND").unwrap().as_str() {
+        "gl" => wgpu::Backends::GL,
+        "vulkan" => wgpu::Backends::VULKAN,
+        _ => panic!(),
+    };
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut doc = Document::new("pair", Size::new(64., 64.));
+    let page = doc.pages[0].id;
+    let mut square = Shape::new(
+        ShapeId(100),
+        ShapeKind::Rect {
+            rect: Rect::new(16., 16., 48., 48.),
+            radius: 0.,
+            corners: None,
+        },
+    );
+    square.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+    square.stroke = Some(Stroke::new(Color::rgb8(0, 0, 255), 8.));
+    square.opacity = 0.5;
+    doc.pages[0].layers[0].shapes.push(square);
+    for behind in [false, true] {
+        doc.pages[0].layers[0].shapes[0]
+            .stroke
+            .as_mut()
+            .unwrap()
+            .behind_fill = behind;
+        let scene = MapScene::new(&doc, page).unwrap();
+        assert!(scene.underlay().is_none());
+        let Worker {
+            mut renderer,
+            targets,
+            scene,
+            ..
+        } = Worker::new(d.clone(), q.clone(), 64, 64, scene).unwrap();
+        let c = Camera {
+            zoom: 1.,
+            x: 0.,
+            y: 64.,
+        };
+        renderer
+            .render(&d, &q, &targets[0], c, |s, w, h, c| scene.draw(s, w, h, c))
+            .unwrap();
+        let bytes = pixels(&d, &q, &targets[0]);
+        let sample = |x: usize| &bytes[(32 * 64 + x) * 4..(32 * 64 + x + 1) * 4];
+        let red = sample(32);
+        let blue = sample(14);
+        assert!(red[0] > red[2] && blue[2] > blue[0]);
+        assert!(red[1].abs_diff(128) <= 1 && blue[1].abs_diff(128) <= 1);
+        assert_eq!(sample(18), if behind { red } else { blue });
+    }
+}
+
+#[test]
+#[ignore = "Hardware and TRACEDRAW_EXTREME_BACKEND required"]
+fn color_matrix_pixels() {
+    use tracedraw_render::extreme::{ColorMatrix, MatrixPass};
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = match std::env::var("TRACEDRAW_EXTREME_BACKEND").unwrap().as_str() {
+        "gl" => wgpu::Backends::GL,
+        "vulkan" => wgpu::Backends::VULKAN,
+        _ => panic!(),
+    };
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    eprintln!("matrix hardware {:?}", adapter.get_info());
+    assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let size = wgpu::Extent3d {
+        width: 3,
+        height: 2,
+        depth_or_array_layers: 1,
+    };
+    let src = d.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        sample_count: 1,
+        mip_level_count: 1,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let original = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0, 64, 32, 0, 128, 230, 60, 90,
+        255,
+    ];
+    q.write_texture(
+        src.as_image_copy(),
+        &original,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(12),
+            rows_per_image: None,
+        },
+        size,
+    );
+    let pass = MatrixPass::new(&d);
+    let run = |chain: &[ColorMatrix]| pixels(&d, &q, &pass.apply(&d, &q, &src, chain).unwrap());
+    assert_eq!(run(&[ColorMatrix::IDENTITY]), original);
+    assert_eq!(
+        run(&[ColorMatrix::INVERT]),
+        [
+            0, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0, 255, 0, 0, 0, 0, 64, 96, 128, 128, 25,
+            195, 165, 255
+        ]
+    );
+    assert_eq!(
+        &run(&[ColorMatrix::DESATURATE])[..12],
+        &[76, 76, 76, 255, 150, 150, 150, 255, 29, 29, 29, 255]
+    );
+    let mut mixer = ColorMatrix::IDENTITY;
+    mixer.0[0] = [0., 0., 2., 0., 0.];
+    let result = run(&[mixer, ColorMatrix::INVERT]);
+    assert_eq!(&result[20..], &[75, 195, 165, 255]);
+    assert_eq!(&result[8..12], &[0, 255, 0, 255]);
+    let mut alpha = ColorMatrix::IDENTITY;
+    alpha.0[3][3] = 0.5;
+    assert_eq!(&run(&[alpha])[..4], &[128, 0, 0, 128]);
+    assert_eq!(run(&[ColorMatrix::INVERT; 8]), original);
+
+    // Exercise the desktop snapshot path. The saved result is already
+    // inverted, so using it as the GPU source would invert twice.
+    use tracedraw_core::{BitmapEffect, BitmapFxStack, Shape, ShapeId, ShapeKind, Size};
+    let png = |red| {
+        let color = if red == 40 {
+            [red, 127, 128, 255]
+        } else {
+            [red, 128, 127, 255]
+        };
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba(color));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        tracedraw_core::SharedBytes::from(bytes.into_inner())
+    };
+    let mut doc = Document::new("matrix", Size::new(2., 2.));
+    let page = doc.pages[0].id;
+    let rect = doc.pages[0].rect();
+    let mut shape = Shape::new(
+        ShapeId(102),
+        ShapeKind::Bitmap {
+            rect,
+            width_px: 2,
+            height_px: 2,
+            png: png(215),
+            fx: Some(Box::new(BitmapFxStack {
+                rect,
+                width_px: 2,
+                height_px: 2,
+                png: png(40),
+                effects: vec![BitmapEffect {
+                    id: "invert_colors".into(),
+                    params: Default::default(),
+                    visible: true,
+                }],
+            })),
+        },
+    );
+    shape.stroke = None;
+    doc.pages[0].layers[0].shapes.push(shape);
+    let mut scene = MapScene::mixed_filters(&doc, page).unwrap();
+    let mut lower = scene.take_underlay().unwrap();
+    let base = BitmapBase::split_filters(&lower, page).unwrap();
+    let mut cache = Vec::new();
+    let first = resident_image(&base, &d, &q, 1., &mut cache).unwrap();
+    assert_eq!(
+        pixels(&d, &q, &first.texture),
+        [215, 128, 127, 255].repeat(4)
+    );
+    base.set_cpu_bitmap(&mut lower, false).unwrap();
+    assert!(!lower.pages[0].layers[0].visible);
+    let second = resident_image(&base, &d, &q, 1.2, &mut cache).unwrap();
+    assert_eq!(first.texture, second.texture);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+#[ignore = "Hardware and TRACEDRAW_EXTREME_BACKEND required"]
+fn gaussian_halo() {
+    use tracedraw_core::{Color, Fill, Rect, Shape, ShapeId, ShapeKind, Size};
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = match std::env::var("TRACEDRAW_EXTREME_BACKEND").unwrap().as_str() {
+        "gl" => wgpu::Backends::GL,
+        "vulkan" => wgpu::Backends::VULKAN,
+        _ => panic!(),
+    };
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut doc = Document::new("soft edge", Size::new(32., 32.));
+    let page = doc.pages[0].id;
+    let mut square = Shape::new(
+        ShapeId(101),
+        ShapeKind::Rect {
+            rect: Rect::new(8., 8., 24., 24.),
+            radius: 0.,
+            corners: None,
+        },
+    );
+    square.stroke = None;
+    square.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+    square
+        .effects
+        .push(tracedraw_core::live::Effect::GaussianBlur {
+            radius: 0.5,
+            pins: Vec::new(),
+        });
+    doc.pages[0].layers[0].shapes.push(square);
+    let scene = MapScene::mixed_filters(&doc, page).unwrap();
+    let Worker {
+        mut renderer,
+        targets,
+        scene,
+        ..
+    } = Worker::new(d.clone(), q.clone(), 64, 64, scene).unwrap();
+    let c = Camera {
+        zoom: 2.,
+        x: 0.,
+        y: 64.,
+    };
+    renderer
+        .render(&d, &q, &targets[0], c, |s, w, h, c| scene.draw(s, w, h, c))
+        .unwrap();
+    let bytes = pixels(&d, &q, &targets[0]);
+    let alpha = |x: usize| bytes[(32 * 64 + x) * 4 + 3];
+    let ramp: Vec<_> = (10..22).map(alpha).collect();
+    eprintln!("halo,{ramp:?}");
+    assert_eq!(alpha(5), 0);
+    assert_eq!(alpha(32), 255);
+    assert!(alpha(14) > 0 && alpha(15) < alpha(16) && alpha(16) < 255);
+    assert!(ramp.windows(2).all(|pair| pair[0] <= pair[1]));
+
+    let body = &mut doc.pages[0].layers[0].shapes[0];
+    body.effects.clear();
+    body.shadow = Some(tracedraw_core::Shadow {
+        offset: tracedraw_core::geometry::Vec2::new(4., 0.),
+        blur: 1.,
+        ..Default::default()
+    });
+    let scene = MapScene::mixed_filters(&doc, page).unwrap();
+    let Worker {
+        mut renderer,
+        targets,
+        scene,
+        ..
+    } = Worker::new(d.clone(), q.clone(), 64, 64, scene).unwrap();
+    renderer
+        .render(&d, &q, &targets[0], c, |s, w, h, c| scene.draw(s, w, h, c))
+        .unwrap();
+    let bytes = pixels(&d, &q, &targets[0]);
+    let alpha = |x: usize| bytes[(32 * 64 + x) * 4 + 3];
+    assert_eq!(alpha(15), 0);
+    assert_eq!(alpha(16), 255);
+    assert!(alpha(51).abs_diff(128) <= 1);
+    assert!(alpha(55) > alpha(56) && alpha(56) > 0);
+    assert_eq!(alpha(63), 0);
+    renderer.compact_idle();
+    let work = renderer
+        .render(&d, &q, &targets[1], c, |s, w, h, c| scene.draw(s, w, h, c))
+        .unwrap();
+    assert_eq!(work, Work::Restored);
+    assert_eq!(pixels(&d, &q, &targets[1]), bytes);
+    renderer.invalidate();
+    renderer
+        .render(&d, &q, &targets[0], c, |s, w, h, c| scene.draw(s, w, h, c))
+        .unwrap();
+    assert_eq!(pixels(&d, &q, &targets[0]), bytes);
+}
+
 fn pixels(d: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture) -> Vec<u8> {
     let row = t.width() * 4;
     let stride = row.next_multiple_of(256);
@@ -36,6 +314,16 @@ fn pixels(d: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture) -> Vec<u8> {
 }
 
 fn present(d: &wgpu::Device, q: &wgpu::Queue, p: &mut Renderer, id: TextureId, t: &wgpu::Texture) {
+    present_layers(d, q, p, &[(id, None)], t)
+}
+
+fn present_layers(
+    d: &wgpu::Device,
+    q: &wgpu::Queue,
+    p: &mut Renderer,
+    layers: &[(TextureId, Option<egui::Rect>)],
+    t: &wgpu::Texture,
+) {
     let screen = ScreenDescriptor {
         size_in_pixels: [t.width(), t.height()],
         pixels_per_point: 1.,
@@ -44,16 +332,21 @@ fn present(d: &wgpu::Device, q: &wgpu::Queue, p: &mut Renderer, id: TextureId, t
         egui::Pos2::ZERO,
         egui::vec2(t.width() as f32, t.height() as f32),
     );
-    let mut mesh = egui::Mesh::with_texture(id);
-    mesh.add_rect_with_uv(
-        rect,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-        egui::Color32::WHITE,
-    );
-    let jobs = [egui::ClippedPrimitive {
-        clip_rect: rect,
-        primitive: egui::epaint::Primitive::Mesh(mesh),
-    }];
+    let jobs: Vec<_> = layers
+        .iter()
+        .map(|&(id, area)| {
+            let mut mesh = egui::Mesh::with_texture(id);
+            mesh.add_rect_with_uv(
+                area.unwrap_or(rect),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+            egui::ClippedPrimitive {
+                clip_rect: rect,
+                primitive: egui::epaint::Primitive::Mesh(mesh),
+            }
+        })
+        .collect();
     let mut enc = d.create_command_encoder(&Default::default());
     let cmds = p.update_buffers(d, q, &mut enc, &jobs, &screen);
     let view = t.create_view(&Default::default());
@@ -214,7 +507,8 @@ fn map_presentation() {
     install(&ctx, &state);
     let mut canvas = Canvas::default();
     let mut ids = Vec::new();
-    for c in [home, views[1], home] {
+    let mut bases = Vec::new();
+    for c in [home, views[1], home, Camera { zoom: 0.7, ..home }, home] {
         let view = ViewTransform {
             zoom: c.zoom,
             origin_x: c.x,
@@ -226,6 +520,11 @@ fn map_presentation() {
             if let Some((id, actual)) = canvas.texture(&ctx, &doc, page, 1, 1379, 658, view) {
                 if camera(actual) == c {
                     ids.push(id);
+                    if d.limits().max_texture_dimension_2d >= 3000 {
+                        let (base, _) = canvas.0.as_ref().unwrap().bitmap.as_ref().unwrap();
+                        bases.push(base.texture.clone());
+                        assert!(!canvas.underlay().unwrap().pages[0].layers[0].visible);
+                    }
                     present(&d, &q, &mut state.renderer.write(), id, &output);
                     break;
                 }
@@ -237,5 +536,11 @@ fn map_presentation() {
     assert!(canvas.underlay().is_some());
     assert_ne!(ids[0], ids[1]);
     assert_eq!(ids[0], ids[2]);
+    if !bases.is_empty() {
+        assert_eq!(bases[0], bases[1]);
+        assert_eq!(bases[0], bases[2]);
+        assert_ne!(bases[2], bases[3]);
+        assert_eq!(bases[0], bases[4]);
+    }
     assert!(expected == pixels(&d, &q, &output));
 }

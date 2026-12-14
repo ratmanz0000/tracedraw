@@ -17,6 +17,13 @@ pub(crate) struct Raster {
 }
 
 impl Raster {
+    #[cfg(feature = "wgpu30")]
+    pub(crate) fn compact(&mut self) {
+        if let Some((renderer, resources)) = self.state.as_mut() {
+            renderer.reset_and_shrink(resources);
+        }
+    }
+
     pub(crate) fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
         #[cfg(feature = "wgpu30")]
         {

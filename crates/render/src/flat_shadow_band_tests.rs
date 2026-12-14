@@ -29,8 +29,7 @@ fn indexed_bands_cull_distant_flat_shadows_and_keep_a_visible_cast() {
     };
     let visible_cast = shadowed(1, -230.0);
     let mut distant = shadowed(2, 15.0);
-    // Grain is compatible with the flat shadow index, but the per-band
-    // fallback includes objects with this effect in every band.
+    // Grain stays within the cast reach even without a pan index.
     distant.effects.push(Effect::Grain {
         amount: 0.3,
         size: 0.13,
@@ -73,12 +72,16 @@ fn indexed_bands_cull_distant_flat_shadows_and_keep_a_visible_cast() {
     let unindexed = plan(None);
     assert!(unindexed
         .iter()
-        .all(|band| band.iter().any(|shape| shape.id == ShapeId(2))));
+        .flatten()
+        .all(|shape| shape.id == ShapeId(1)));
+    assert!(unindexed[0].iter().any(|shape| shape.id == ShapeId(1)));
     let indexed = plan(Some(&index));
     assert!(indexed.iter().flatten().all(|shape| shape.id == ShapeId(1)));
     assert!(indexed[0].iter().any(|shape| shape.id == ShapeId(1)));
 
-    for ((_, _, start, end), candidates) in bands.into_iter().zip(indexed) {
+    for ((_, _, start, end), (candidates, direct)) in
+        bands.into_iter().zip(indexed.into_iter().zip(unindexed))
+    {
         let mut band = opts.clone();
         band.height = end - start;
         band.view.origin_y -= f64::from(start);
@@ -97,6 +100,7 @@ fn indexed_bands_cull_distant_flat_shadows_and_keep_a_visible_cast() {
         };
         let actual = render(Some(&candidates));
         assert_eq!(actual.data(), render(None).data());
+        assert_eq!(actual.data(), render(Some(&direct)).data());
         if start == 0 {
             assert!(actual.pixel(40, 23).expect("shadow pixel").alpha() > 0);
         }

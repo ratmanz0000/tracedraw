@@ -5,6 +5,8 @@
 
 #![allow(clippy::field_reassign_with_default)]
 pub mod accel;
+#[cfg(not(target_arch = "wasm32"))]
+mod shadow_tiles;
 pub mod bitmap_effects;
 mod bitmap_pattern;
 mod coverage_blocks;
@@ -2896,6 +2898,11 @@ fn polygon_shadow_band_reach(s: &Shape, boxes: &PageBounds, opts: &RenderOptions
 /// query supplies the remaining pixel-space allowance at the current zoom.
 #[cfg(not(target_arch = "wasm32"))]
 fn simple_shadow_tile_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
+    simple_shadow_reach(s, boxes, boxes.index_contours)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn simple_shadow_reach(s: &Shape, boxes: &PageBounds, contours: bool) -> Option<Rect> {
     use tracedraw_core::live::Effect;
 
     let (sh, base, outline, effect_spread) = if let Some((sh, base, outline)) = polygon_shadow_parts(s, boxes) {
@@ -2918,7 +2925,7 @@ fn simple_shadow_tile_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
         let outline = plain_vector_outline_reach(s.stroke.as_ref())?;
         let effect_spread = match s.effects.as_slice() {
             [Effect::Contour { steps: 1..=8, to_center: false, .. }]
-                if boxes.index_contours && boxes.contours.is_some() => {
+                if contours && boxes.contours.is_some() => {
                 // Include the actual fitted paths, including acute corners. The
                 // page scope shares these paths with subsequent tile paints.
                 let evaluated = tracedraw_core::live::evaluate(s);
@@ -3425,42 +3432,36 @@ fn render_page_in_bands_with_backdrop(
         }
     }
     for (batch_index, batch) in bands.chunks(per_batch).enumerate() {
-        std::thread::scope(|sc| {
-            let mut handles = Vec::with_capacity(batch.len());
-            for (index, &(y0, y1, ry0, ry1)) in batch.iter().enumerate() {
-                let i = batch_index * per_batch + index;
-                let (dst, rest) = std::mem::take(&mut remaining).split_at_mut((y1 - y0) as usize * row);
-                remaining = rest;
-                let mut o = opts.clone();
-                o.height = ry1 - ry0;
-                o.view.origin_y = opts.view.origin_y - ry0 as f64;
-                let layers = layers.as_slice();
-                let implicit_drag = backdrop.is_none() && o.preview.as_ref().is_some_and(|p| p.scene.is_some());
-                let candidates = shapes.as_ref().filter(|_| !implicit_drag).map(|lists| lists[i].as_slice());
-                let lease = &lease;
+        let mut tasks = Vec::with_capacity(batch.len());
+        for (index, &(y0, y1, ry0, ry1)) in batch.iter().enumerate() {
+            let i = batch_index * per_batch + index;
+            let (dst, rest) = std::mem::take(&mut remaining).split_at_mut((y1 - y0) as usize * row);
+            remaining = rest;
+            let mut o = opts.clone();
+            o.height = ry1 - ry0;
+            o.view.origin_y = opts.view.origin_y - ry0 as f64;
+            let layers = layers.as_slice();
+            let implicit_drag = backdrop.is_none() && o.preview.as_ref().is_some_and(|p| p.scene.is_some());
+            let candidates = shapes.as_ref().filter(|_| !implicit_drag).map(|lists| lists[i].as_slice());
+            let lease = &lease;
+            #[cfg(test)]
+            let scratch = SCRATCH_COUNT.with(|slot| slot.borrow().clone());
+            tasks.push(move || {
                 #[cfg(test)]
-                let scratch = SCRATCH_COUNT.with(|slot| slot.borrow().clone());
-                handles.push(tracedraw_core::workers::spawn_scoped(sc, move || {
-                    #[cfg(test)]
-                    let _scratch = ScratchScope::enter(scratch);
-                    let part = image_cache::with_frame_image(lease, || {
-                        let band = backdrop.map(|(cache, cut, pos)| (cache, cut, (ry0, ry1), Some(pos)));
-                        render_page_whole_seeded(
-                            doc, page, &o, cancel, Some(boxes), candidates, Some(layers), band,
-                            PaintSurface::Reserved, false, None,
-                        )
-                    })?;
-                    let start = (y0 - ry0) as usize * row;
-                    dst.copy_from_slice(part.data().get(start..start + dst.len())?);
-                    Some(())
-                }));
-            }
-            let mut success = true;
-            for handle in handles {
-                success &= handle.join().ok().flatten().is_some();
-            }
-            success.then_some(())
-        })?;
+                let _scratch = ScratchScope::enter(scratch);
+                let part = image_cache::with_frame_image(lease, || {
+                    let band = backdrop.map(|(cache, cut, pos)| (cache, cut, (ry0, ry1), Some(pos)));
+                    render_page_whole_seeded(
+                        doc, page, &o, cancel, Some(boxes), candidates, Some(layers), band,
+                        PaintSurface::Reserved, false, None,
+                    )
+                })?;
+                let start = (y0 - ry0) as usize * row;
+                dst.copy_from_slice(part.data().get(start..start + dst.len())?);
+                Some(())
+            });
+        }
+        work_queue::batch(tasks)?;
     }
     Some(out)
 }
@@ -3679,6 +3680,15 @@ fn band_shapes<'a>(
         {
             plain_lens_output(shape, Some(boxes))
                 .or_else(|| polygon_shadow_band_reach(shape, boxes, opts))
+                .or_else(|| {
+                    if shape.effects.is_empty() || opts.wireframe || opts.focus.is_some() {
+                        return None;
+                    }
+                    // Only constant-time bounds here. Fitting contours on the
+                    // critical path costs more than the saved band visits.
+                    let reach = simple_shadow_reach(shape, boxes, false)?;
+                    flat_shadow_tile_view(opts.view, 0.0, reach)
+                })
                 .or_else(|| {
                     let shadow = plain_shadow_output(shape, Some(boxes), opts)?;
                     Renderer::reach(shape, Affine::IDENTITY, Some(boxes)).map(|base| base.union(shadow))
@@ -6799,6 +6809,17 @@ impl Renderer<'_> {
             return;
         };
         let _screen = accel::on_screen(self.flags.draft);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.flags.draft && shape.stroke.is_none() && sh.perspective.is_none()
+            && page_path.elements().len() <= 32 && layer.data().len() <= 1024
+            && to_sk_path(page_path).is_some()
+        {
+            if let Some(path) = to_sk_path_in(screen * sh.silhouette_transform(b), page_path) {
+                shadow_tiles::paint(&mut layer, path, sh, self.zoom, rule, self.flags.anti_alias);
+                self.merge_shadow(sh, &layer, layer_at);
+                return;
+            }
+        }
         if !shadow_layer(
             &mut layer,
             sh,
@@ -14817,6 +14838,44 @@ mod tests {
         assert!(bounds.placed(&first, &symbols, None, None).is_none());
         assert!(bounds.placed(&second, &symbols, None, None).is_none());
         assert_eq!(bounds.0.len(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blurred_shadow_bands_preserve_cast_from_outside_view() {
+        let mut shape = rect(612, Rect::new(180., 15., 195., 28.), Color::BLACK);
+        shape.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(-150., 0.),
+            blur: 2.1,
+            ..Default::default()
+        });
+        shape.effects.push(tracedraw_core::live::Effect::GaussianBlur {
+            radius: 1.6, pins: Vec::new(),
+        });
+        let (doc, page) = doc_with(vec![shape]);
+        let opts = RenderOptions {
+            width: 160, height: 160, paper: false,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 160., stretch_y: 1. },
+            ..Default::default()
+        };
+        let layers = doc.layers_drawn_for_page(page).unwrap();
+        let boxes = page_bounds_cache(&layers, None).unwrap();
+        let bands = [(0, 80, 0, 80), (80, 160, 80, 160)];
+        let lists = band_shapes(&doc.symbols, &layers, &opts, &bands, &boxes, None, None, None)
+            .unwrap().unwrap();
+        assert!(lists[0].is_empty());
+        assert_eq!(lists[1].len(), 1);
+        for ((_, _, start, end), candidates) in bands.into_iter().zip(&lists) {
+            let mut band = opts.clone();
+            band.height = end - start;
+            band.view.origin_y -= f64::from(start);
+            let paint = |list: Option<&[&Shape]>| render_page_whole_with_backdrop(
+                &doc, page, &band, None, Some(&boxes), list, Some(&layers), None,
+            ).unwrap();
+            let reference = paint(None);
+            assert_eq!(reference.data().iter().any(|&v| v != 0), start == 80);
+            assert_eq!(paint(Some(candidates)).data(), reference.data());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

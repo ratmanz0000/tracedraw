@@ -4,10 +4,13 @@ use super::{
 };
 use crate::extreme_gpu;
 use egui::{pos2, vec2, Color32, Painter};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+mod layers;
+use layers::Layers;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Source {
+    sampling: (bool, bool),
     instance: u64,
     page: PageId,
     revision: u64,
@@ -17,7 +20,7 @@ struct Source {
 pub(super) struct Direct {
     source: Source,
     canvas: extreme_gpu::Canvas,
-    background: Option<(Weak<Document>, Raster)>,
+    background: Layers<Document, Raster>,
     pub(super) shown_zoom: Option<f32>,
 }
 
@@ -69,12 +72,24 @@ fn project(view: &View, screen: Rect, ppp: f32, actual: ViewTransform) -> Rect {
     Rect::from_min_size(screen.min + offset / ppp, screen.size() * ratio as f32)
 }
 
+fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry::Rect) -> Rect {
+    let c = camera(view, screen, ppp);
+    let at = |x: f64, y: f64| {
+        screen.min
+            + vec2(
+                (c.origin_x + x * c.zoom) as f32,
+                (c.origin_y - y * c.zoom) as f32,
+            ) / ppp
+    };
+    Rect::from_min_max(at(r.x0, r.y1), at(r.x1, r.y0))
+}
+
 impl Direct {
     fn new(source: Source) -> Self {
         Self {
             source,
             canvas: Default::default(),
-            background: None,
+            background: Layers::default(),
             shown_zoom: None,
         }
     }
@@ -121,21 +136,55 @@ impl Direct {
             camera(target, screen, ppp),
         )?;
         let mut background = Vec::new();
+        let bitmap = self.canvas.bitmap();
+        if let Some((id, bounds)) = bitmap {
+            let at = bitmap_rect(view, screen, ppp, bounds);
+            if !at.is_finite() || !at.is_positive() {
+                return None;
+            }
+            background.push(Piece {
+                id,
+                at,
+                uv: Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+                clip: rect,
+            });
+        }
         if let Some(base) = self.canvas.underlay() {
             // Keep the lower layers' worker, pan cache and snapshot separate
             // from the full CPU fallback, even when the revision is identical.
-            let weak = Arc::downgrade(base);
-            if self
-                .background
-                .as_ref()
-                .is_some_and(|(old, _)| !old.ptr_eq(&weak))
-            {
-                self.background = None;
-            }
-            let (_, raster) = self
-                .background
-                .get_or_insert_with(|| (weak, Raster::default()));
+            #[cfg(not(test))]
+            let retain = super::retained_texture_budget(ctx) >= super::RetentionBudget::Separate;
+            #[cfg(test)]
+            let retain = true;
+            let raster = self.background.select(base, retain, |old| {
+                // Keep one complete front texture and its immutable geometry.
+                // Never park a partial pan or a still-running zoom.
+                let geometry = old.progressive_page.take();
+                if old.picture_failed
+                    || old.job.is_some()
+                    || old.composite_pan.is_some()
+                    || !old.pan_fragments.is_empty()
+                    || old.key.is_none()
+                    || old.texture.as_ref().is_none_or(|t| {
+                        let [w, h] = t.size();
+                        w.saturating_mul(h) > 8 * 1024 * 1024
+                    })
+                {
+                    // A zoom may interrupt painting after the contour paths
+                    // are ready. Retain the page, never its incomplete pixels.
+                    let Some(page) = geometry else { return false };
+                    *old = Raster::default();
+                    old.progressive_page = Some(page);
+                    return true;
+                }
+                old.cancel_pending();
+                old.progressive_page = geometry;
+                old.pan_ahead = None;
+                old.levels.clear();
+                true
+            });
             raster.main_viewport = Some(rect);
+            raster.transparent_base = bitmap.is_some();
             raster.snapshot = Some(Arc::clone(base));
             raster.pan_reuse = owner.pan_reuse;
             raster.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
@@ -191,7 +240,7 @@ impl Direct {
                 }
             }
         } else {
-            self.background = None;
+            self.background = Layers::default();
         }
         let at = project(view, screen, ppp, actual);
         Some((
@@ -224,6 +273,10 @@ impl Raster {
         eligible: bool,
     ) -> Option<Frame> {
         let source = Source {
+            sampling: (
+                tracedraw_render::smooth_bitmaps(),
+                tracedraw_render::sharpen_reduced(),
+            ),
             instance,
             page,
             revision,
@@ -289,8 +342,22 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_and_vectors_use_one_snapped_camera() {
+        let view = View {
+            origin: pos2(13.25, 29.75),
+            zoom: 2.,
+        };
+        let screen = Rect::from_min_size(pos2(10., 20.), vec2(100., 50.));
+        let r = tracedraw_core::geometry::Rect::new(-1., -3., 9., 5.);
+        let at = bitmap_rect(&view, screen, 2., r);
+        assert_eq!(at.min, pos2(11.5, 20.));
+        assert_eq!(at.max, pos2(31.5, 36.));
+    }
+
+    #[test]
     fn leaving_direct_mode_drops_the_previous_picture() {
         let source = Source {
+            sampling: (true, false),
             instance: 1,
             page: PageId(1),
             revision: 2,

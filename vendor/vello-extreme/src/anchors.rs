@@ -35,6 +35,12 @@ fn score(area: Rect, damage: Option<Rect>) -> u64 {
     (area.area() - lost) as u64
 }
 impl Anchors {
+    #[cfg(feature = "wgpu30")]
+    pub fn retain_current(&mut self) {
+        let old = self.list.len().saturating_sub(1);
+        self.list.drain(..old);
+    }
+
     pub fn current(&self) -> Option<&Texture> {
         self.list.last().map(|a| &a.tex)
     }

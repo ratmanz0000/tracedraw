@@ -8,6 +8,61 @@ use std::time::Duration;
 
 static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
+// Share a bounded worker set across successive frames. Admission remains
+// outside the pool, so a waiting render never occupies a worker slot.
+#[cfg(all(feature = "vello-draft", target_os = "windows"))]
+fn pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        if limit() < 2
+            || std::env::var_os("TRACEDRAW_RASTER_POOL").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(limit())
+            .thread_name(|n| format!("raster-{n}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+    .filter(|p| p.current_thread_index().is_none())
+}
+
+pub(super) fn batch<F: FnOnce() -> Option<()> + Send>(tasks: Vec<F>) -> Option<()> {
+    #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+    if let Some(pool) = pool() {
+        let ok = AtomicBool::new(true);
+        let success = &ok;
+        pool.in_place_scope(|scope| {
+            for task in tasks {
+                scope.spawn(move |_| {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        success.store(false, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        return ok.load(Ordering::Relaxed).then_some(());
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|task| tracedraw_core::workers::spawn_scoped(scope, task))
+            .collect();
+        let mut success = true;
+        for handle in handles {
+            success &= handle.join().ok().flatten().is_some();
+        }
+        success.then_some(())
+    })
+}
+
 pub(super) fn limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -119,30 +174,23 @@ pub(super) fn run<T: Send>(
     }
     let next = AtomicUsize::new(inline_jobs);
     let failed = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let mut started = false;
-        for _ in 0..slots.count() {
-            let (next, failed, paint, tx) = (&next, &failed, &paint, tx.clone());
-            started |= std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    while !super::is_cancelled(Some(cancel)) && !failed.load(Ordering::Relaxed) {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= jobs {
-                            break;
-                        }
-                        let Some(value) = paint(index) else {
-                            failed.store(true, Ordering::Relaxed);
-                            break;
-                        };
-                        if super::is_cancelled(Some(cancel)) || tx.send(value).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .is_ok();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker = |tx: std::sync::mpsc::SyncSender<T>| {
+        while !super::is_cancelled(Some(cancel)) && !failed.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= jobs {
+                break;
+            }
+            let Some(value) = paint(index) else {
+                failed.store(true, Ordering::Relaxed);
+                break;
+            };
+            if super::is_cancelled(Some(cancel)) || tx.send(value).is_err() {
+                break;
+            }
         }
-        drop(tx);
+    };
+    let receive = |started: bool| {
         if !started {
             return run_inline(inline_jobs..jobs, cancel, &paint, &mut ready);
         }
@@ -159,6 +207,28 @@ pub(super) fn run<T: Send>(
         }
         drop(rx);
         (delivered == jobs && !super::is_cancelled(Some(cancel))).then_some(())
+    };
+    #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+    if let Some(pool) = pool() {
+        return pool.in_place_scope(|scope| {
+            for _ in 0..slots.count().min(jobs - inline_jobs) {
+                let tx = tx.clone();
+                scope.spawn(move |_| worker(tx));
+            }
+            drop(tx);
+            receive(true)
+        });
+    }
+    std::thread::scope(|scope| {
+        let mut started = false;
+        for _ in 0..slots.count() {
+            let tx = tx.clone();
+            started |= std::thread::Builder::new()
+                .spawn_scoped(scope, move || worker(tx))
+                .is_ok();
+        }
+        drop(tx);
+        receive(started)
     })
 }
 
@@ -234,6 +304,24 @@ fn windows_physical_cores() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_finish_all_destinations_and_report_failure() {
+        let done = AtomicUsize::new(0);
+        for fail in [true, false] {
+            let jobs = (0..2)
+                .map(|i| {
+                    let count = &done;
+                    move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        (!fail || i == 0).then_some(())
+                    }
+                })
+                .collect();
+            assert_eq!(batch(jobs).is_none(), fail);
+        }
+        assert_eq!(done.load(Ordering::Relaxed), 4);
+    }
 
     #[test]
     fn nested_rows_run_inline_when_the_queue_is_busy_and_stop_on_cancel() {

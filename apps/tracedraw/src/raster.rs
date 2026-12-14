@@ -726,6 +726,8 @@ struct FocusCover {
 
 #[derive(Default)]
 pub struct Raster {
+    // The isolated effects pass is composited over a separate GPU image.
+    transparent_base: bool,
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
     extreme: Option<Box<extreme::Direct>>,
     // The normal canvas and the isolated group must never write to the
@@ -1740,22 +1742,24 @@ struct Key {
 /// Pixel-affecting display options in effect for this particular picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewQuality {
+    transparent_base: bool,
     smooth_bitmaps: bool,
     draft: tracedraw_render::DraftQuality,
 }
 
 impl Default for ViewQuality {
     fn default() -> Self {
-        Self { smooth_bitmaps: true, draft: tracedraw_render::DraftQuality::default() }
+        Self { transparent_base: false, smooth_bitmaps: true, draft: tracedraw_render::DraftQuality::default() }
     }
 }
 
 impl ViewQuality {
-    fn current(draft: bool, wireframe: bool) -> Self {
+    fn current(draft: bool, wireframe: bool, transparent_base: bool) -> Self {
         if wireframe {
             return Self::default();
         }
         Self {
+            transparent_base,
             smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
             draft: if draft {
                 tracedraw_render::DraftQuality::current()
@@ -2237,7 +2241,7 @@ impl Raster {
             draft: key.draft,
             draft_quality: Some(key.quality.draft),
             focus: None,
-            paper: true,
+            paper: !key.quality.transparent_base,
             smooth_bitmaps: key.quality.smooth_bitmaps,
             supersample: tracedraw_render::Supersample::Off,
         };
@@ -2380,7 +2384,7 @@ impl Raster {
                 draft: key.draft,
                 draft_quality: Some(key.quality.draft),
                 focus: None,
-                paper: true,
+                paper: !key.quality.transparent_base,
                 smooth_bitmaps: key.quality.smooth_bitmaps,
                 ..Default::default()
             })
@@ -2509,7 +2513,7 @@ impl Raster {
                 draft: key.draft,
                 draft_quality: Some(key.quality.draft),
                 focus: None,
-                paper: true,
+                paper: !key.quality.transparent_base,
                 smooth_bitmaps: key.quality.smooth_bitmaps,
                 ..Default::default()
             })
@@ -2944,7 +2948,7 @@ impl Raster {
             draft: key.draft,
             draft_quality: Some(key.quality.draft),
             focus: None,
-            paper: true,
+            paper: !key.quality.transparent_base,
             smooth_bitmaps: key.quality.smooth_bitmaps,
             ..Default::default()
         };
@@ -3364,7 +3368,7 @@ impl Raster {
             offset: view.origin - rect.min,
             size: (w, h),
             draft,
-            quality: ViewQuality::current(draft, false),
+            quality: ViewQuality::current(draft, false, self.transparent_base),
             preview: None,
             wireframe: false,
             simulate_overprints: false,
@@ -3487,7 +3491,7 @@ impl Raster {
             offset: key_view.origin - rect.min,
             size: (w, h),
             draft,
-            quality: ViewQuality::current(draft, wireframe),
+            quality: ViewQuality::current(draft, wireframe, self.transparent_base),
             preview: preview
                 .as_ref()
                 .map(|(s, t)| (s.iter().copied().collect(), t.as_coeffs())),
@@ -3520,7 +3524,7 @@ impl Raster {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(job) = self.job.as_ref().filter(|job| {
-            job.key.quality != ViewQuality::current(job.key.draft, job.key.wireframe)
+            job.key.quality != ViewQuality::current(job.key.draft, job.key.wireframe, self.transparent_base)
         }) {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4046,7 +4050,7 @@ impl Raster {
             draft: key.draft,
             draft_quality: Some(key.quality.draft),
             focus,
-            paper: true,
+            paper: !key.quality.transparent_base,
             smooth_bitmaps: key.quality.smooth_bitmaps,
             ..Default::default()
         };
@@ -4544,7 +4548,7 @@ impl Raster {
         complex_effects: bool,
         proof: bool,
     ) -> Option<(TextureId, Rect)> {
-        let quality = ViewQuality::current(true, wireframe);
+        let quality = ViewQuality::current(true, wireframe, self.transparent_base);
         if self.backdrop_job.as_ref().is_some_and(|job| job.key.quality != quality) {
             self.backdrop_job = None;
         }
@@ -4635,7 +4639,7 @@ impl Raster {
                         draft: true,
                         draft_quality: Some(key.quality.draft),
                         focus: None,
-                        paper: true,
+                        paper: !key.quality.transparent_base,
                         smooth_bitmaps: key.quality.smooth_bitmaps,
                         ..Default::default()
                     };
@@ -6493,7 +6497,7 @@ fn sub_view(
 impl Key {
     fn with_draft(mut self, draft: bool) -> Self {
         self.draft = draft;
-        self.quality = ViewQuality::current(draft, self.wireframe);
+        self.quality = ViewQuality::current(draft, self.wireframe, self.quality.transparent_base);
         self
     }
 

@@ -2,7 +2,7 @@ name: Maps Windows x86-64
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/matrix-windows-14]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   desktop:
-    if: github.repository == 'ratmanz0000/tracedraw' && github.ref == 'refs/heads/main'
+    if: github.repository == 'ratmanz0000/tracedraw' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/matrix-windows-14')
     runs-on: windows-2022
     timeout-minutes: 120
     permissions:
@@ -32,7 +32,7 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - name: Build the GPU-enabled desktop application
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p tracedraw --bin tracedraw -j 2
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p tracedraw --bin tracedraw --features vello-draft -j 2
       - name: Check machine type and archive contents
         shell: pwsh
         run: |
@@ -60,7 +60,15 @@ jobs:
           }
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
           "Experimental unsigned Windows x86-64 build. Extract and run tracedraw.exe.`n`nSource commit $env:GITHUB_SHA`n`nZIP SHA-256: $hash" | Set-Content notes.md
+      - name: Upload the verified executable as a ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraceDraw-maps-windows-x86_64
+          path: target/x86_64-pc-windows-msvc/release/tracedraw.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Publish the single-EXE ZIP
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
