@@ -16,6 +16,7 @@ pub mod halftone;
 mod drag_dest;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod edge_profile;
+mod effect_scratch;
 mod image_cache;
 #[cfg(target_arch = "x86_64")]
 mod opacity_blit;
@@ -188,6 +189,10 @@ pub struct Preview {
 struct PageBounds {
     #[cfg(not(target_arch = "wasm32"))]
     index_contours: bool,
+    // Only immutable top-level shapes, keyed by address like the contour cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    contour_casts: std::collections::HashMap<usize, std::sync::OnceLock<Option<Rect>>>,
+
     boxes: std::collections::HashMap<ShapeId, Rect>,
     /// Keys for immutable text shapes in the layers that supplied the boxes.
     text_keys: std::collections::HashMap<usize, tracedraw_core::document::text_outline::PreparedKey>,
@@ -534,6 +539,12 @@ fn prepare_page_boxes(
         let mut top = Vec::with_capacity(layer.shapes.len());
         for s in &layer.shapes {
             let reach = walk(s, Affine::IDENTITY, &mut map, cancel, visible, symbols, borrowed, pan)?;
+            if borrowed && s.visible && s.shadow.is_some() && map.contour_casts.len() < 4096
+                && matches!(s.effects.as_slice(),
+                    [tracedraw_core::live::Effect::Contour { steps: 1..=8, to_center: false, .. }])
+            {
+                map.contour_casts.entry(shape_address(s)).or_default();
+            }
             let paint_reach = match reach {
                 Reach::Inside(rect) => Some(rect),
                 Reach::Nothing | Reach::Anywhere | Reach::Mask(_) => None,
@@ -2603,19 +2614,73 @@ fn grain_noise(u: f64, v: f64, seed: u32, channel: u32) -> f64 {
     top + (bottom - top) * fy
 }
 
+// Preserve device-space rasterization. Only trim fully transparent prefixes
+// after drawing, before the pointwise filter or source-over pass.
+#[cfg(test)]
+static TRIM_PASSES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+fn trim_layer(layer: &mut Pixmap, pass: u8) -> Option<(u32, u32)> {
+    #[cfg(test)]
+    if TRIM_PASSES.load(std::sync::atomic::Ordering::Relaxed) & pass == 0 {
+        return Some((0, 0));
+    }
+    #[cfg(not(test))]
+    let _ = pass;
+    let (w, h) = (layer.width(), layer.height());
+    if layer.data().len() < effect_scratch::MIN || w > 8191 || h > 8191 {
+        return Some((0, 0));
+    }
+    let stride = w as usize * 4;
+    let mut left = stride;
+    let mut top = h;
+    for (row, data) in layer.data().chunks_exact(stride).enumerate() {
+        let prefix = data.get(..left)?;
+        let mut chunks = prefix.chunks_exact(128);
+        let clear = chunks.by_ref().take_while(|block| **block == [0; 128]).count() * 128;
+        if clear < left && (left - clear >= 128
+            || data.get(clear..left)?.iter().any(|&v| v != 0))
+        {
+            left = clear;
+            top = top.min(row as u32);
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    if top == h {
+        return None;
+    }
+    let x = (left / 4) as u32;
+    if (w - x) * (h - top) > w * h / 2 {
+        return Some((0, 0));
+    }
+    let cut = tiny_skia::IntRect::from_xywh(x as i32, top as i32, w - x, h - top);
+    if let Some(cropped) = cut.and_then(|rect| layer.clone_rect(rect)) {
+        let old = std::mem::replace(layer, cropped);
+        effect_scratch::recycle(old, left, top);
+        return Some((x, top));
+    }
+    Some((0, 0))
+}
+
 /// Grain over the drawn pixels of `layer` (premultiplied); `to_page`
 /// takes a pixel of the layer to the page, so the grain stays where it
 /// is on the page as the view moves.
-fn apply_grain(layer: &mut Pixmap, to_page: Affine, g: Grain) {
+fn apply_grain(layer: &mut Pixmap, to_page: Affine, g: Grain, offset: (u32, u32)) {
     let w = layer.width() as usize;
     let [a, b, c, d, e, f] = to_page.as_coeffs();
     // Grain cells per layer pixel along x, and the start of each row.
     let (du, dv) = (a / g.size, b / g.size);
     let strength = g.amount * 0.5;
     for (row, px) in layer.data_mut().chunks_exact_mut(w * 4).enumerate() {
-        let (x0, y0) = (0.5, row as f64 + 0.5);
+        let (x0, y0) = (0.5, row as f64 + f64::from(offset.1) + 0.5);
         let mut u = (a * x0 + c * y0 + e) / g.size;
         let mut v = (b * x0 + d * y0 + f) / g.size;
+        // Match the rounding of the original row even at noise cell edges.
+        for _ in 0..offset.0 {
+            u += du;
+            v += dv;
+        }
         for p in px.chunks_exact_mut(4) {
             let alpha = p[3];
             if alpha > 0 {
@@ -2898,11 +2963,26 @@ fn polygon_shadow_band_reach(s: &Shape, boxes: &PageBounds, opts: &RenderOptions
 /// query supplies the remaining pixel-space allowance at the current zoom.
 #[cfg(not(target_arch = "wasm32"))]
 fn simple_shadow_tile_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
-    simple_shadow_reach(s, boxes, boxes.index_contours)
+    if s.shadow.is_none() { return None; }
+    if let Some(result) = boxes.contour_casts.get(&shape_address(s)).and_then(|slot| slot.get()) {
+        return *result;
+    }
+    compute_shadow_reach(s, boxes, boxes.index_contours, None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn simple_shadow_reach(s: &Shape, boxes: &PageBounds, contours: bool) -> Option<Rect> {
+fn band_shadow_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
+    if let Some(slot) = boxes.contour_casts.get(&shape_address(s)) {
+        return slot.get().copied().flatten();
+    }
+    compute_shadow_reach(s, boxes, false, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_shadow_reach(
+    s: &Shape, boxes: &PageBounds, contours: bool,
+    painted: Option<&tracedraw_core::live::Evaluated>,
+) -> Option<Rect> {
     use tracedraw_core::live::Effect;
 
     let (sh, base, outline, effect_spread) = if let Some((sh, base, outline)) = polygon_shadow_parts(s, boxes) {
@@ -2928,7 +3008,13 @@ fn simple_shadow_reach(s: &Shape, boxes: &PageBounds, contours: bool) -> Option<
                 if contours && boxes.contours.is_some() => {
                 // Include the actual fitted paths, including acute corners. The
                 // page scope shares these paths with subsequent tile paints.
-                let evaluated = tracedraw_core::live::evaluate(s);
+                let fitted;
+                let evaluated = if let Some(ev) = painted {
+                    ev
+                } else {
+                    fitted = tracedraw_core::live::evaluate(s);
+                    &fitted
+                };
                 for step in evaluated.below.iter().chain(&evaluated.above) {
                     let b = Renderer::reach_of(step, Affine::IDENTITY, step.bounds())?;
                     let pad = plain_vector_outline_reach(step.stroke.as_ref())?;
@@ -3686,7 +3772,7 @@ fn band_shapes<'a>(
                     }
                     // Only constant-time bounds here. Fitting contours on the
                     // critical path costs more than the saved band visits.
-                    let reach = simple_shadow_reach(shape, boxes, false)?;
+                    let reach = band_shadow_reach(shape, boxes)?;
                     flat_shadow_tile_view(opts.view, 0.0, reach)
                 })
                 .or_else(|| {
@@ -3970,6 +4056,11 @@ fn render_page_whole_seeded(
             #[cfg(all(test, feature = "vello-draft", target_os = "windows"))]
             let extreme = r.flags.draft && backdrop.is_none() && opts.preview.is_none()
                 && opts.focus.is_none() && vello_draft::enabled();
+            // A sibling band may have learned the contour extent since planning.
+            #[cfg(not(target_arch = "wasm32"))]
+            let cast_view = bounds.filter(|b| !b.contour_casts.is_empty()
+                && !opts.wireframe && opts.focus.is_none() && opts.preview.is_none())
+                .and_then(|b| Some((&b.contour_casts, flat_shadow_tile_view(opts.view, 0.0, visible)?)));
             let mut remaining = candidates;
             while let Some((shape, rest)) = remaining.split_first() {
                 if is_cancelled(cancel) {
@@ -3988,8 +4079,18 @@ fn render_page_whole_seeded(
                     remaining = tail;
                     continue;
                 }
-                r.draw_shape(shape, Affine::IDENTITY);
                 remaining = rest;
+                #[cfg(not(target_arch = "wasm32"))]
+                if shape.shadow.is_some() && !shape.effects.is_empty() {
+                    if let Some((casts, view)) = cast_view {
+                        if casts.get(&shape_address(shape)).and_then(|slot| slot.get())
+                            .is_some_and(|reach| reach.is_some_and(|r| disjoint(r, view)))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                r.draw_shape(shape, Affine::IDENTITY);
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
@@ -5094,6 +5195,16 @@ impl Renderer<'_> {
         if !shape.effects.is_empty() {
             self.draw_text_decorations(shape, parent);
             let ev = tracedraw_core::live::evaluate_with(shape, self.symbols);
+            // Learn the exact page-space extent during paint. Never fit a
+            // contour just to plan a zoom, or use a partial raster as a bound.
+            #[cfg(not(target_arch = "wasm32"))]
+            if parent == Affine::IDENTITY && shape.shadow.is_some() {
+                if let Some(boxes) = self.bounds {
+                    if let Some(slot) = boxes.contour_casts.get(&shape_address(shape)) {
+                        slot.get_or_init(|| compute_shadow_reach(shape, boxes, true, Some(&ev)));
+                    }
+                }
+            }
             // What the effects draw keeps the object's id (a symmetry's
             // mirrored copies, a warped outline), while the shared box
             // cache holds the object's own box under that id: a band of
@@ -6263,6 +6374,8 @@ impl Renderer<'_> {
         let scratch = if overprint {
             tiny_skia::IntRect::from_xywh(x as i32, y as i32, w, h)
                 .and_then(|region| self.pixmap.clone_rect(region))
+        } else if shape.shadow.is_some() {
+            effect_scratch::layer(w, h)
         } else {
             Pixmap::new(w, h)
         };
@@ -6302,6 +6415,11 @@ impl Renderer<'_> {
             {
                 return;
             }
+            let (dx, dy) = if shape.shadow.is_some() {
+                let Some(delta) = trim_layer(&mut layer, 1) else { return };
+                delta
+            } else { (0, 0) };
+            let (x, y) = (x + dx, y + dy);
             let paint = tiny_skia::PixmapPaint {
                 opacity,
                 ..Default::default()
@@ -7300,7 +7418,12 @@ impl Renderer<'_> {
             return;
         }
         note_scratch(w, h);
-        let Some(mut layer) = Pixmap::new(w, h) else {
+        let scratch = if px == 0 && shape.shadow.is_some() {
+            effect_scratch::layer(w, h)
+        } else {
+            Pixmap::new(w, h)
+        };
+        let Some(mut layer) = scratch else {
             self.draw_shape(shape, parent);
             return;
         };
@@ -7333,9 +7456,14 @@ impl Renderer<'_> {
             }
             _ => {}
         }
+        let offset = if px == 0 && shape.shadow.is_some() {
+            let Some(delta) = trim_layer(&mut layer, 2) else { return };
+            delta
+        } else { (0, 0) };
         if let Some(g) = grain {
-            apply_grain(&mut layer, to_layer.inverse(), g);
+            apply_grain(&mut layer, to_layer.inverse(), g, offset);
         }
+        let (x, y) = (x + offset.0, y + offset.1);
         composite_layer(
             self.pixmap,
             &layer,
