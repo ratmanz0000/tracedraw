@@ -266,6 +266,12 @@ pub(super) fn unfilter(tbpp: BytesPerPixel, previous: &[u8], current: &mut [u8])
                 super::simd::paeth_unfilter_3bpp(current, previous);
                 return;
             }
+            // Sample the previous row before choosing the RGB predictor.
+            // A flat border alone should not trigger the shortcut.
+            if previous.len() >= 768 && flat_rgb_row(previous) {
+                unfilter_flat_rgb(previous, current);
+                return;
+            }
             const BPP: usize = 3;
             let mut a_bpp = [0; BPP];
             let mut c_bpp = [0; BPP];
@@ -375,9 +381,73 @@ pub(super) fn unfilter(tbpp: BytesPerPixel, previous: &[u8], current: &mut [u8])
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn flat_rgb_row(row: &[u8]) -> bool {
+    let stride = row.len() / (32 * 3) * 3;
+    let mut repeats = 0u32;
+    for i in 0..32 {
+        let pos = i * stride;
+        repeats |= u32::from(row[pos..pos + 3] == row[pos + 3..pos + 6]) << i;
+        if i == 7 && repeats.count_ones() < 2 {
+            return false;
+        }
+    }
+    repeats.count_ones() >= 26
+}
+
+// Equal upper and upper-left pixels make the Paeth predictor equal
+// to the left pixel. Each channel still wraps independently.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn unfilter_flat_rgb(previous: &[u8], current: &mut [u8]) {
+    let mut left = [0u8; 3];
+    let mut corner = [0u8; 3];
+    for (c, p) in current.chunks_exact_mut(3).zip(previous.chunks_exact(3)) {
+        if p == corner {
+            for i in 0..3 {
+                c[i] = c[i].wrapping_add(left[i]);
+            }
+        } else {
+            for i in 0..3 {
+                c[i] = c[i].wrapping_add(filter_paeth_stbi(
+                    left[i] as i16,
+                    p[i] as i16,
+                    corner[i] as i16,
+                ));
+            }
+        }
+        left.copy_from_slice(c);
+        corner.copy_from_slice(p);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_rows_with_flat_runs_and_boundaries() {
+        for width in [1usize, 255, 256, 257, 512, 1488, 3840] {
+            for period in [1, 2, 32, 257, 4096] {
+                let above: Vec<u8> = (0..width * 3)
+                    .map(|i| ((i / 3 / period) * 53 + i % 3 * 89) as u8)
+                    .collect();
+                let mut row: Vec<u8> = (0..width * 3).map(|i| (i * 139) as u8).collect();
+                let mut expected = row.clone();
+                for i in 0..row.len() {
+                    let (left, corner) = if i < 3 {
+                        (0, 0)
+                    } else {
+                        (expected[i - 3], above[i - 3])
+                    };
+                    expected[i] = expected[i].wrapping_add(filter_paeth(left, above[i], corner));
+                }
+                unfilter(BytesPerPixel::Three, &above, &mut row);
+                assert_eq!(row, expected);
+            }
+        }
+    }
 
     #[test]
     #[ignore] // takes ~20s without optimizations

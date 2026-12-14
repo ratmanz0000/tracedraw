@@ -5,6 +5,9 @@ Modified src/decompress.rs to expand repeated matches by doubling, specialize
 four-byte runs, and retain fixed-width short copies. E4 also changes Huffman
 lookup scheduling, reuses shifted bits, and verifies a predicted bit offset
 before consuming any speculative result. Includes boundary tests.
+E5 uses two 64-bit sample masks and one speculative lookup at bit 16.
+The prediction requires a verified boundary. Partial output windows now
+include queued runs in the Adler-32 checksum before returning.
 The test-only miniz_oxide dependency is updated to 0.8.9.
 Original licenses apply. Upstream README follows.
 

@@ -455,16 +455,17 @@ impl Decompressor {
         compression.eof_code = codes[256];
         compression.eof_mask = (1 << code_lengths[256]) - 1;
         compression.eof_bits = code_lengths[256];
-        // Sample 111 of 4096 slots once per dynamic block. An odd stride
-        // spans all low-bit prefixes. The threshold is a heuristic for tables
-        // rich in eight-bit entries, never a condition for correctness.
-        compression.predict_bit_16 = compression
-            .litlen_table
-            .iter()
-            .step_by(37)
-            .filter(|e| **e as u8 == 8 && **e & LITERAL_ENTRY != 0)
-            .count()
-            >= 40;
+        // Preserve E4's sampling positions and threshold. Build a mask
+        // per group so bit counts can be combined without per-hit branches.
+        let mut coverage = 0;
+        for group in compression.litlen_table.chunks(64 * 37) {
+            let mut hits = 0u64;
+            for (i, &entry) in group.iter().step_by(37).enumerate() {
+                hits |= u64::from(entry as u8 == 8 && entry & LITERAL_ENTRY != 0) << i;
+            }
+            coverage += hits.count_ones();
+        }
+        compression.predict_bit_16 = coverage >= 40;
 
         // Build the distance code table.
         let lengths = &code_lengths[288..320];
@@ -902,6 +903,16 @@ impl Decompressor {
         Ok(output_index)
     }
 
+    // A pending run that fills an entire output window bypasses the
+    // normal checksum update. Keep this uncommon path out of the main loop.
+    #[inline(never)]
+    fn partial_run(&mut self, bytes: &[u8]) -> (usize, usize) {
+        if !self.ignore_adler32 {
+            self.checksum.write(bytes);
+        }
+        (0, bytes.len())
+    }
+
     /// Decompresses a chunk of data.
     ///
     /// Returns the number of bytes read from `input` and the number of bytes written to `output`,
@@ -942,7 +953,7 @@ impl Decompressor {
             output_index += n;
             if n < len {
                 self.queued_rle = Some((data, len - n));
-                return Ok((0, n));
+                return Ok(self.partial_run(&output[output_position..output_index]));
             }
         }
         if let Some((dist, len)) = self.queued_backref.take() {
@@ -951,7 +962,7 @@ impl Decompressor {
             output_index += n;
             if n < len {
                 self.queued_backref = Some((dist, len - n));
-                return Ok((0, n));
+                return Ok(self.partial_run(&output[output_position..output_index]));
             }
         }
 
@@ -1237,6 +1248,58 @@ mod tests {
         assert!(!table.predict_bit_16);
         Decompressor::build_tables(288, &FIXED_CODE_LENGTHS, table).unwrap();
         assert!(table.predict_bit_16);
+    }
+
+    #[test]
+    fn two_lane_streams_match_at_output_boundaries() {
+        // Exercise small output windows and matches after
+        // literals so that a speculative non-literal cannot advance the reader.
+        for width in [1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 65] {
+            let raw: Vec<u8> = (0..4096)
+                .map(|i| ((i % width) * 71 + i / 513) as u8)
+                .collect();
+            let stream = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 3);
+            let mut dec = Decompressor::new();
+            let mut out = vec![0; raw.len() + 1];
+            let mut pos = 0;
+            let mut input = 0;
+            while !dec.is_done() {
+                let end = (pos + width).min(out.len());
+                let (used, written) = dec
+                    .read(&stream[input..], &mut out[..end], pos, true)
+                    .unwrap();
+                assert!(used + written > 0 || dec.is_done());
+                input += used;
+                pos += written;
+            }
+            assert_eq!(pos, raw.len());
+            assert_eq!(&out[..pos], raw);
+        }
+    }
+
+    #[test]
+    fn corrupt_checksum_after_fragmented_runs() {
+        for pattern in [vec![7u8], vec![1, 2, 3, 4]] {
+            let raw = pattern.repeat(1024);
+            let mut stream = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 3);
+            *stream.last_mut().unwrap() ^= 1;
+            let mut dec = Decompressor::new();
+            let mut out = vec![0; raw.len() + 1];
+            let (mut pos, mut input) = (0, 0);
+            loop {
+                let end = (pos + 5).min(out.len());
+                match dec.read(&stream[input..], &mut out[..end], pos, true) {
+                    Err(DecompressionError::WrongChecksum) => break,
+                    Ok((used, written)) => {
+                        assert!(used + written > 0);
+                        pos += written;
+                        input += used;
+                    }
+                    other => panic!("Unexpected result {other:?}"),
+                }
+            }
+            assert_eq!(&out[..raw.len()], raw);
+        }
     }
 
     #[test]
