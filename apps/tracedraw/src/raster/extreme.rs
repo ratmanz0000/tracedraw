@@ -5,6 +5,7 @@ use super::{
 use crate::extreme_gpu;
 use egui::{pos2, vec2, Color32, Painter};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 mod layers;
 use layers::Layers;
 
@@ -22,11 +23,13 @@ pub(super) struct Direct {
     canvas: extreme_gpu::Canvas,
     background: Layers<Document, Raster>,
     pub(super) shown_zoom: Option<f32>,
+    startup: Option<Instant>,
+    waiting_for_underlay: bool,
 }
 
 pub(crate) struct Frame {
     background: Vec<Piece>,
-    top: TextureId,
+    top: Option<TextureId>,
     at: Rect,
 }
 
@@ -46,7 +49,17 @@ impl Frame {
                 .image(piece.id, piece.at, piece.uv, Color32::WHITE);
         }
         let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
-        painter.image(self.top, self.at, full, Color32::WHITE);
+        if let Some(top) = self.top {
+            painter.image(top, self.at, full, Color32::WHITE);
+        } else {
+            // The worker is still preparing its first scene. Do not start
+            // another renderer just to display a loading indication.
+            let center = viewport.center();
+            let angle = painter.ctx().input(|i| i.time as f32 * 5.);
+            let ink = Color32::from_gray(130);
+            painter.circle_stroke(center, 9., egui::Stroke::new(1., ink));
+            painter.circle_filled(center + egui::Vec2::angled(angle) * 9., 3., ink);
+        }
     }
 }
 
@@ -91,7 +104,21 @@ impl Direct {
             canvas: Default::default(),
             background: Layers::default(),
             shown_zoom: None,
+            startup: Some(Instant::now()),
+            waiting_for_underlay: false,
         }
+    }
+
+    // Only reserve a cold canvas. Existing pictures, edits and CPU jobs
+    // keep their normal fallback. A stuck adapter must not block the page.
+    fn reserve_startup(&self, owner: &Raster, now: Instant) -> bool {
+        // The deadline guards scene/device setup only. Once CPU work has
+        // started, even a very slow underlay owns the turn until it finishes.
+        self.startup.is_some_and(|start| {
+            self.waiting_for_underlay || now.duration_since(start) < Duration::from_secs(15)
+        }) && owner.texture.is_none()
+            && owner.job.is_none()
+            && owner.key.is_none()
     }
 
     fn frame(
@@ -101,7 +128,8 @@ impl Direct {
         view: &View,
         rect: Rect,
         owner: &Raster,
-    ) -> Option<(Frame, f32)> {
+        cold: bool,
+    ) -> Option<(Frame, Option<f32>)> {
         let ppp = ctx.pixels_per_point();
         let screen = whole_device_pixels(rect, ppp);
         let size = screen.size() * ppp;
@@ -126,7 +154,7 @@ impl Direct {
             complex_effects,
             ..
         } = self.source;
-        let (top, actual) = self.canvas.texture(
+        let gpu = self.canvas.texture(
             ctx,
             doc,
             page,
@@ -134,7 +162,21 @@ impl Direct {
             width,
             height,
             camera(target, screen, ppp),
-        )?;
+        );
+        let Some((top, actual)) = gpu else {
+            if cold && !self.waiting_for_underlay && self.canvas.awaiting_first() {
+                ctx.request_repaint_after(Duration::from_millis(80));
+                return Some((
+                    Frame {
+                        background: Vec::new(),
+                        top: None,
+                        at: screen,
+                    },
+                    None,
+                ));
+            }
+            return None;
+        };
         let mut background = Vec::new();
         let bitmap = self.canvas.bitmap();
         if let Some((id, bounds)) = bitmap {
@@ -185,6 +227,7 @@ impl Direct {
             });
             raster.main_viewport = Some(rect);
             raster.transparent_base = bitmap.is_some();
+            raster.extreme_underlay = true;
             raster.snapshot = Some(Arc::clone(base));
             raster.pan_reuse = owner.pan_reuse;
             raster.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
@@ -206,6 +249,28 @@ impl Direct {
                 None,
             );
             raster.snapshot = None;
+            // A separate raster owns the lower layers. Starting a full
+            // document render here would compete for the same worker turn
+            // and paint the entire map twice. Display the GPU layers until
+            // the underlay arrives, without marking this revision complete.
+            if cold && picture.is_none() && !raster.picture_failed && raster.job.is_some() {
+                if !self.waiting_for_underlay && super::edge_trace_enabled() {
+                    log::info!(target: "tracedraw::edge_trace",
+                        "extreme underlay pending ms={} revision={revision} zoom={:.4} bitmap={}",
+                        super::edge_trace_ms(), view.zoom, bitmap.is_some());
+                }
+                self.waiting_for_underlay = true;
+                ctx.request_repaint_after(Duration::from_millis(250));
+                let at = project(view, screen, ppp, actual);
+                return Some((
+                    Frame {
+                        background,
+                        top: Some(top),
+                        at,
+                    },
+                    None,
+                ));
+            }
             let (tex, at) = picture?;
             if raster.picture_failed || raster.shown_revision() != Some(revision) {
                 return None;
@@ -246,10 +311,10 @@ impl Direct {
         Some((
             Frame {
                 background,
-                top,
+                top: Some(top),
                 at,
             },
-            actual.zoom as f32 / ppp,
+            Some(actual.zoom as f32 / ppp),
         ))
     }
 }
@@ -295,8 +360,20 @@ impl Raster {
         let mut direct = previous
             .filter(|d| d.source == source)
             .unwrap_or_else(|| Box::new(Direct::new(source)));
-        let frame = direct.frame(ctx, doc, view, rect, self);
-        let zoom = frame.as_ref().map(|(_, zoom)| *zoom);
+        let cold = direct.reserve_startup(self, Instant::now());
+        let frame = direct.frame(ctx, doc, view, rect, self, cold);
+        let zoom = frame.as_ref().and_then(|(_, zoom)| *zoom);
+        if frame.is_none() || zoom.is_some() {
+            if let Some(start) = direct.startup.take() {
+                if super::edge_trace_enabled() {
+                    let result = if frame.is_none() { "fallback" } else { "ready" };
+                    log::info!(target: "tracedraw::edge_trace",
+                        "extreme startup {result} ms={} revision={revision} elapsed_ms={} underlay={}",
+                        super::edge_trace_ms(), start.elapsed().as_millis(), direct.waiting_for_underlay);
+                }
+            }
+            direct.waiting_for_underlay = false;
+        }
         if zoom.is_some() {
             if direct.shown_zoom.is_none() {
                 // Discard the complete CPU image once both layers are ready.
@@ -352,6 +429,34 @@ mod tests {
         let at = bitmap_rect(&view, screen, 2., r);
         assert_eq!(at.min, pos2(11.5, 20.));
         assert_eq!(at.max, pos2(31.5, 36.));
+    }
+
+    #[test]
+    fn cold_scene_reservation_expires_and_never_replaces_a_cpu_picture() {
+        let mut direct = Direct::new(Source {
+            sampling: (true, false),
+            instance: 1,
+            page: PageId(1),
+            revision: 2,
+            complex_effects: false,
+        });
+        let start = Instant::now();
+        direct.startup = Some(start);
+        let mut owner = Raster::default();
+        assert!(direct.reserve_startup(&owner, start));
+        assert!(!direct.reserve_startup(&owner, start + Duration::from_secs(15)));
+        direct.waiting_for_underlay = true;
+        assert!(direct.reserve_startup(&owner, start + Duration::from_secs(25)));
+        owner.texture = Some(Context::default().load_texture(
+            "existing",
+            egui::ColorImage::filled([1, 1], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        ));
+        assert!(!direct.reserve_startup(&owner, start));
+        owner.texture = None;
+        direct.startup = None;
+        assert!(!direct.reserve_startup(&owner, start));
+        assert!(!direct.canvas.awaiting_first());
     }
 
     #[test]

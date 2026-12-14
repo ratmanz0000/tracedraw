@@ -726,6 +726,10 @@ struct FocusCover {
 
 #[derive(Default)]
 pub struct Raster {
+    // Vello's immutable CPU underlay has its own texture cache. It may
+    // contain opaque paper even when there is no separate GPU bitmap.
+    #[cfg(not(target_arch = "wasm32"))]
+    extreme_underlay: bool,
     // The isolated effects pass is composited over a separate GPU image.
     transparent_base: bool,
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
@@ -3692,6 +3696,24 @@ impl Raster {
             sharp_region(old, requested, area, view, ppp, cover).map(|at| (tex.id(), at))
         };
         #[cfg(not(target_arch = "wasm32"))]
+        if self.extreme_underlay && !self.awaiting_page && !self.picture_failed
+            && zoom_target.is_none() && !key.draft && self.composite_pan.is_none()
+        {
+            if let Some(picture) = self.main_viewport.and_then(|viewport| {
+                self.resident_underlay(&key, view, ppp, viewport)
+            }) {
+                // The texture already covers this pan at device resolution.
+                // A worker for a previous camera must not replace it later.
+                if let Some(job) = self.job.take() {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.settle = None;
+                self.zoom_step = None;
+                self.rested = rested.or_else(|| Some(ctx.input(|i| i.time)));
+                return Some(picture);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.awaiting_page && self.strict_sharp && key.preview.is_none()
             && key.focus.is_none() && window.is_none()
         {
@@ -5732,6 +5754,19 @@ impl Raster {
                     // its texture handles alone. Pressure can arrive while
                     // rendering the new zoom, so keep that return available
                     // even when the rest of the cache must go.
+                    if self.extreme_underlay {
+                        // Plain underlay renders never produce a committed
+                        // mosaic. Keep the last two complete GPU pictures
+                        // for A -> B -> C -> B -> A, within the same cap.
+                        self.levels.retain(|level| !level.key.draft
+                            && level.other_textures().next().is_none()
+                            && level.texture.size() == [level.key.size.0 as usize, level.key.size.1 as usize]);
+                        for level in &mut self.levels {
+                            level.discard_cpu_pixels();
+                        }
+                        trim_kept_levels(&mut self.levels, 2, KEPT_TEXTURE_BYTES / 2);
+                        return;
+                    }
                     self.levels.retain(|level| level.committed_viewport);
                     let older = self.levels.len().saturating_sub(1);
                     self.levels.drain(..older);
@@ -5800,6 +5835,28 @@ impl Raster {
         self.levels.clear();
     }
 
+    /// A pan can land inside the margin of a previous zoom. Require the
+    /// same device grid and full coverage, without stretching the texture
+    /// or claiming it was rendered at the new origin.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resident_underlay(&mut self, key: &Key, view: &View, ppp: f32, viewport: Rect) -> Option<(TextureId, Rect)> {
+        if let (Some(old), Some(area), Some(texture)) = (&self.key, self.page_rect, &self.texture) {
+            if let Some(at) = sharp_region(old, key, area, view, ppp, viewport) {
+                return Some((texture.id(), at));
+            }
+        }
+        let (index, at) = self.levels.iter().enumerate().rev().find_map(|(i, level)| {
+            if level.other_textures().next().is_some() {
+                return None;
+            }
+            sharp_region(&level.key, key, level.page_rect, view, ppp, viewport).map(|at| (i, at))
+        })?;
+        let level = self.levels.remove(index);
+        let original = level.key.clone();
+        self.restore_level(level, &original);
+        Some((self.texture.as_ref()?.id(), at))
+    }
+
     /// A kept picture of exactly the view asked for (the view came back
     /// to a zoom it showed): made the picture shown, the one it replaces
     /// kept in its place (#3894). True when there was one.
@@ -5815,6 +5872,11 @@ impl Raster {
             return false;
         };
         let level = self.levels.remove(i);
+        self.restore_level(level, key);
+        true
+    }
+
+    fn restore_level(&mut self, level: Level, key: &Key) {
         if let (Some(t), Some(k), Some(r)) = (self.texture.take(), self.key.take(), self.page_rect)
         {
             if !self.picture_failed && k.same_cache_family(key, true) {
@@ -5830,7 +5892,12 @@ impl Raster {
         self.page_rect = Some(level.page_rect);
         self.key = Some(key.clone());
         self.shown_fine = false;
-        true
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.extreme_underlay {
+            self.option_pan_pixels = None;
+            self.move_seed = None;
+            self.pan_texture = Default::default();
+        }
     }
 
     /// Whether `page` at `revision` has a fill a quick picture works out
@@ -6641,6 +6708,63 @@ mod tests {
         });
         assert!(output.textures_delta.set.is_empty());
         assert_eq!(raster.render_count(), count);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn underlay_returns_to_two_sharp_zooms_and_pans_without_upload_under_pressure() {
+        let ctx = Context::default();
+        let doc = Document::new("underlay", Size::new(100.0, 50.0));
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster {
+            extreme_underlay: true,
+            transparent_base: true,
+            main_viewport: Some(viewport),
+            margin: 12,
+            ..Default::default()
+        };
+        let a = View { zoom: 1.0, origin: egui::pos2(0.0, 64.0) };
+        let b = View { zoom: 2.0, ..a };
+        let c = View { zoom: 3.0, ..a };
+        let (first, _) = pass(&ctx, &mut raster, &doc, &a, viewport, 0.0);
+        let base = raster.key.clone().expect("initial underlay");
+        let render = |raster: &mut Raster, view: &View| {
+            raster.take_picture(
+                &ctx,
+                ColorImage::filled([88, 88], egui::Color32::TRANSPARENT),
+                TextureOptions::LINEAR,
+                Key { zoom: view.zoom, ..base.clone() },
+                Some(view.visible_page_rect(viewport.expand(12.0))),
+            );
+            raster.texture.as_ref().unwrap().id()
+        };
+        let second = render(&mut raster, &b);
+        render(&mut raster, &c);
+        // Drain the uploads of the two simulated worker results.
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        raster.retention_budget = RetentionBudget::Critical;
+        raster.trim_retained_textures();
+        assert_eq!(raster.levels.len(), 2);
+        assert!(raster.levels.iter().all(|level| level.pixels.is_none()));
+        let count = raster.render_count();
+        let shifted = View { origin: b.origin + egui::vec2(4.0, -3.0), ..b };
+        for (view, id, time) in [(shifted, second, 3.0), (b, second, 4.0), (a, first, 5.0)] {
+            let ((shown, at), delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, time);
+            assert_eq!(shown, id);
+            assert!(at.contains_rect(viewport));
+            assert!(delta.set.is_empty());
+            assert_eq!(raster.render_count(), count);
+        }
+        let key = raster.key.clone().unwrap();
+        let beyond = View { origin: a.origin + egui::vec2(13.0, 0.0), ..a };
+        assert!(raster.resident_underlay(&key, &beyond, 1.0, viewport).is_none());
+        let changed = Key { revision: key.revision + 1, ..key };
+        assert!(raster.resident_underlay(&changed, &a, 1.0, viewport).is_none());
+        for level in &mut raster.levels {
+            level.bytes = 32 << 20;
+        }
+        raster.trim_retained_textures();
+        assert_eq!(raster.levels.len(), 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

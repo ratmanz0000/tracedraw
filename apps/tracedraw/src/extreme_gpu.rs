@@ -398,6 +398,10 @@ impl Session {
 pub(crate) struct Canvas(Option<Session>);
 
 impl Canvas {
+    pub(crate) fn awaiting_first(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
+    }
+
     pub(crate) fn bitmap(&self) -> Option<(TextureId, tracedraw_core::geometry::Rect)> {
         let (r, id) = self.0.as_ref()?.bitmap.as_ref()?;
         Some((*id, r.rect))
