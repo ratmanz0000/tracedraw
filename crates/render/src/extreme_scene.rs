@@ -650,19 +650,29 @@ fn candidates(shapes: &[Shape], shadows: bool, filters: bool) -> Option<Vec<bool
 impl MapScene {
     pub fn new(doc: &Document, page: PageId) -> Option<Self> {
         // Enable standalone matrix bitmaps without moving any mixed layers.
-        Self::build(doc, page, false, false, true)
+        Self::new_with_underlay(doc, page, |_| {})
+    }
+
+    /// Publish the isolated lower layers before preparing the vector paths.
+    /// The preview is provisional until the complete scene succeeds.
+    pub fn new_with_underlay(
+        doc: &Document,
+        page: PageId,
+        prepare: impl FnOnce(&mut Arc<Document>),
+    ) -> Option<Self> {
+        Self::build(doc, page, false, false, true, prepare)
     }
 
     pub fn mixed(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, false, false)
+        Self::build(doc, page, true, false, false, |_| {})
     }
 
     pub fn mixed_shadows(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, true, false)
+        Self::build(doc, page, true, true, false, |_| {})
     }
 
     pub fn mixed_filters(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, true, true)
+        Self::build(doc, page, true, true, true, |_| {})
     }
 
     fn build(
@@ -671,6 +681,7 @@ impl MapScene {
         mixed: bool,
         shadows: bool,
         enable_filters: bool,
+        on_underlay: impl FnOnce(&mut Arc<Document>),
     ) -> Option<Self> {
         let p = doc.page(page).ok()?;
         let rect = p.rect();
@@ -780,23 +791,13 @@ impl MapScene {
                 }
             }
         }
-        for s in suffix
-            .iter()
-            .filter(|l| l.visible)
-            .flat_map(|l| l.shapes.iter())
-            .filter(|s| s.visible)
-        {
-            if let Some((cmd, style)) = prepare(s, doc.metadata.fill_open_curves, &mut remaining)? {
-                styles.push(style);
-                commands.push(cmd);
-            }
-        }
-        // A filtered bitmap can be the only visible object. Its resident
-        // texture is presented below an empty, transparent vector surface.
-        if commands.is_empty()
-            && !(enable_filters
-                && BitmapBase::split_filters(doc, page).is_some_and(|base| base.original.is_some()))
-        {
+        // A CPU-only page must fall back before copying its entire document.
+        let has_matrix = || enable_filters
+            && BitmapBase::split_filters(doc, page).is_some_and(|base| base.original.is_some());
+        let visible_suffix = suffix.iter().filter(|l| l.visible)
+            .flat_map(|l| l.shapes.iter()).filter(|s| s.visible);
+        let empty_suffix = visible_suffix.clone().next().is_none();
+        if commands.is_empty() && empty_suffix && !has_matrix() {
             return None;
         }
         let mut underlay = start != 0 || p.background.is_some();
@@ -813,10 +814,30 @@ impl MapScene {
             for layer in lower.page_mut(page).ok()?.layers.get_mut(start..)? {
                 layer.visible = false;
             }
-            Some(Arc::new(lower))
+            // Only the isolated bitmap path proves that the visible lower
+            // shapes have no cross-layer dependencies. Keep layer indices
+            // stable, but release the private copies of GPU paths and text
+            // before preparing their outlines from the original document.
+            if start > 0 && start < p.layers.len() && BitmapBase::split_filters(&lower, page).is_some() {
+                for layer in lower.page_mut(page).ok()?.layers.get_mut(start..)? {
+                    layer.shapes = Vec::new();
+                }
+            }
+            let mut snapshot = Arc::new(lower);
+            on_underlay(&mut snapshot);
+            Some(snapshot)
         } else {
             None
         };
+        for s in visible_suffix {
+            if let Some((cmd, style)) = prepare(s, doc.metadata.fill_open_curves, &mut remaining)? {
+                styles.push(style);
+                commands.push(cmd);
+            }
+        }
+        if commands.is_empty() && !empty_suffix && !has_matrix() {
+            return None;
+        }
         Some(Self {
             promoted,
             paper: underlay.is_none().then_some(rect),
@@ -1083,6 +1104,15 @@ mod tests {
         assert!(BitmapBase::split(&doc, page).is_none());
         let base = BitmapBase::split_filters(&doc, page).unwrap();
         assert!(MapScene::new(&doc, page).unwrap().underlay().is_some());
+        let mut preview = None;
+        let scene = MapScene::new_with_underlay(&doc, page, |snapshot| {
+            assert!(preview.is_none());
+            base.set_cpu_bitmap(snapshot, false).unwrap();
+            preview = Some(Arc::clone(snapshot));
+        }).unwrap();
+        assert!(Arc::ptr_eq(scene.underlay().unwrap(), &preview.unwrap()));
+        assert!(!scene.underlay().unwrap().pages[0].layers[0].visible);
+        assert!(doc.pages[0].layers[0].visible);
         assert!(MapScene::mixed_filters(&doc, page)
             .unwrap()
             .underlay()
@@ -1091,6 +1121,16 @@ mod tests {
         assert_eq!(base.pixels(0, false).unwrap().data()[0], 100);
         assert!(base.matrices(1).is_none());
         assert_eq!(base.pixels(1, false).unwrap().data()[0], 50);
+        let mut top = Layer::new(doc.ids_mut().layer(), "vectors");
+        top.shapes.push(square(101, 20));
+        doc.pages[0].layers.push(top);
+        let with_vectors = MapScene::new_with_underlay(&doc, page, |lower| {
+            assert!(lower.pages[0].layers[1].shapes.is_empty());
+            assert!(!lower.pages[0].layers[1].visible);
+        }).unwrap();
+        assert_eq!(with_vectors.styles.len(), 1);
+        assert_eq!(doc.pages[0].layers[1].shapes.len(), 1);
+        doc.pages[0].layers.pop();
         if let ShapeKind::Bitmap {
             fx: Some(stack), ..
         } = &mut doc.pages[0].layers[0].shapes[0].kind

@@ -39,9 +39,9 @@ fn camera(view: ViewTransform) -> Camera {
 
 struct Ready {
     bitmap: Option<Resident>,
-    texture: wgpu::Texture,
-    view: ViewTransform,
-    slot: usize,
+    // The first notification can carry just the immutable underlay and
+    // its matching bitmap. It never acknowledges a camera request.
+    top: Option<(wgpu::Texture, ViewTransform, usize)>,
     underlay: Option<Arc<Document>>,
 }
 
@@ -50,6 +50,20 @@ struct Resident {
     texture: wgpu::Texture,
     rect: tracedraw_core::geometry::Rect,
     key: (u32, bool),
+}
+
+// A page fit, a detail view and a second fit can use three different mips.
+// Keep the existing two-level policy for large images. The idle pressure
+// handler can still reclaim every image except the one on screen.
+fn keep_small_mips(total_pixels: u64) -> bool {
+    total_pixels <= (48 << 20) / 4
+}
+
+#[cfg(test)]
+#[test]
+fn three_map_mips_fit_only_within_the_small_texture_budget() {
+    assert!(keep_small_mips(750 * 750 + 1500 * 1500 + 3000 * 3000));
+    assert!(!keep_small_mips(4096 * 4096 + 2048 * 2048 + 1024 * 1024));
 }
 
 fn resident_image(
@@ -107,11 +121,97 @@ fn resident_image(
         rect: base.rect,
         key,
     };
-    if cache.len() >= 2 {
+    cache.push(entry.clone());
+    if cache.len() > 3 {
         cache.remove(0);
     }
-    cache.push(entry.clone());
+    if cache.len() == 3 {
+        let pixels = cache.iter().map(|r| {
+            u64::from(r.texture.width()) * u64::from(r.texture.height())
+        }).sum();
+        if !keep_small_mips(pixels) {
+            cache.remove(0);
+        }
+    }
     Some(entry)
+}
+
+struct PreparedBase {
+    base: Option<BitmapBase>,
+    images: Vec<Resident>,
+    separated: bool,
+}
+
+impl PreparedBase {
+    fn new(lower: Option<&Document>, page: PageId) -> Self {
+        let base = lower.and_then(|doc| {
+            if std::env::var_os("TRACEDRAW_EXTREME_MATRIX").as_deref()
+                != Some(std::ffi::OsStr::new("0"))
+            {
+                BitmapBase::split_filters(doc, page)
+            } else {
+                BitmapBase::split(doc, page)
+            }
+        });
+        Self {
+            base,
+            images: Vec::new(),
+            separated: false,
+        }
+    }
+
+    fn publish(
+        &mut self,
+        lower: &mut Arc<Document>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        zoom: f64,
+    ) -> Ready {
+        // Decide bitmap visibility before sharing the snapshot. The worker
+        // keeps this exact Arc and resident cache, even if a later zoom
+        // requires switching back to an embedded CPU bitmap.
+        let bitmap = self
+            .base
+            .as_ref()
+            .filter(|_| tracedraw_render::smooth_bitmaps())
+            .and_then(|base| {
+                let bitmap = resident_image(base, device, queue, zoom, &mut self.images)?;
+                base.set_cpu_bitmap(lower, false)?;
+                Some(bitmap)
+            });
+        self.separated = bitmap.is_some();
+        Ready {
+            top: None,
+            bitmap,
+            underlay: Some(Arc::clone(lower)),
+        }
+    }
+}
+
+/// Preserve the early preview's identity when the first completed camera
+/// switches sides of the resident bitmap limit. Either mode may arrive first.
+fn select_bitmap_mode(
+    lower: &mut Option<Arc<Document>>,
+    alternate: &mut Option<Arc<Document>>,
+    base: Option<&BitmapBase>,
+    separated: &mut bool,
+    requested: bool,
+) -> Option<()> {
+    if *separated == requested {
+        return Some(());
+    }
+    if alternate.is_some() {
+        std::mem::swap(lower, alternate);
+    } else {
+        let snapshot = lower.as_mut()?;
+        // If no one has seen this snapshot yet we can update it in place.
+        if Arc::strong_count(snapshot) > 1 || Arc::weak_count(snapshot) > 0 {
+            *alternate = Some(Arc::clone(snapshot));
+        }
+        base?.set_cpu_bitmap(snapshot, !requested)?;
+    }
+    *separated = requested;
+    Some(())
 }
 
 struct Worker {
@@ -165,25 +265,20 @@ impl Worker {
         ctx: &Context,
         requests: mpsc::Receiver<ViewTransform>,
         replies: mpsc::Sender<Ready>,
+        prepared: Option<PreparedBase>,
     ) {
         let mut slot = 0;
         let mut anchor = None;
         let mut idle = None;
         let mut lower = self.scene.take_underlay();
-        let base = lower.as_deref().and_then(|doc| {
-            if std::env::var_os("TRACEDRAW_EXTREME_MATRIX").as_deref()
-                != Some(std::ffi::OsStr::new("0"))
-            {
-                BitmapBase::split_filters(doc, page)
-            } else {
-                BitmapBase::split(doc, page)
-            }
-        });
+        let PreparedBase {
+            base,
+            mut images,
+            mut separated,
+        } = prepared.unwrap_or_else(|| PreparedBase::new(lower.as_deref(), page));
         let mut alternate = None;
-        let mut separated = false;
         // Keep both the original and reduced snapshots stable across zooms.
         let mut reduced = [None, None];
-        let mut images = Vec::new();
         let mut compacted = false;
         let mut pressure_check = None;
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
@@ -249,23 +344,16 @@ impl Worker {
                 .and_then(|base| {
                     resident_image(base, &self.device, &self.queue, c.zoom, &mut images)
                 });
-            if separated != bitmap.is_some() {
-                if alternate.is_some() {
-                    std::mem::swap(&mut lower, &mut alternate);
-                } else {
-                    let (Some(base), Some(snapshot)) = (&base, &mut lower) else {
-                        break;
-                    };
-                    // The initial snapshot is unique. Preserve it only when
-                    // switching modes after an earlier frame was published.
-                    if Arc::strong_count(snapshot) > 1 || Arc::weak_count(snapshot) > 0 {
-                        alternate = Some(snapshot.clone());
-                    }
-                    if base.set_cpu_bitmap(snapshot, bitmap.is_none()).is_none() {
-                        break;
-                    }
-                }
-                separated = bitmap.is_some();
+            if select_bitmap_mode(
+                &mut lower,
+                &mut alternate,
+                base.as_ref(),
+                &mut separated,
+                bitmap.is_some(),
+            )
+            .is_none()
+            {
+                break;
             }
             let underlay = if self.scene.promoted_count(c.zoom) > 0 {
                 let Some(entry) = reduced.get_mut(usize::from(separated)) else {
@@ -298,9 +386,7 @@ impl Worker {
             if replies
                 .send(Ready {
                     bitmap,
-                    texture: t.clone(),
-                    view,
-                    slot,
+                    top: Some((t.clone(), view, slot)),
                     underlay,
                 })
                 .is_err()
@@ -347,44 +433,52 @@ impl Session {
         if self.failed {
             return None;
         }
-        match self.replies.try_recv() {
-            Ok(frame) => {
-                self.pending = false;
-                if self.bitmap.as_ref().map(|(r, _)| &r.texture)
-                    != frame.bitmap.as_ref().map(|r| &r.texture)
-                {
-                    let mut painter = self.state.renderer.write();
-                    if let Some((_, id)) = self.bitmap.take() {
-                        painter.free_texture(&id);
+        loop {
+            match self.replies.try_recv() {
+                Ok(frame) => {
+                    if self.bitmap.as_ref().map(|(r, _)| &r.texture)
+                        != frame.bitmap.as_ref().map(|r| &r.texture)
+                    {
+                        let mut painter = self.state.renderer.write();
+                        if let Some((_, id)) = self.bitmap.take() {
+                            painter.free_texture(&id);
+                        }
+                        self.bitmap = frame.bitmap.map(|r| {
+                            let v = r.texture.create_view(&Default::default());
+                            let id = painter.register_native_texture(
+                                &self.state.device,
+                                &v,
+                                wgpu::FilterMode::Linear,
+                            );
+                            (r, id)
+                        });
                     }
-                    self.bitmap = frame.bitmap.map(|r| {
-                        let v = r.texture.create_view(&Default::default());
-                        let id = painter.register_native_texture(
+                    self.underlay = frame.underlay;
+                    let Some((texture, actual, slot)) = frame.top else {
+                        // The scene is still being built. Consume the completed
+                        // frame in this pass if it already followed its preview.
+                        continue;
+                    };
+                    self.pending = false;
+                    let id = self.ids.get_mut(slot)?.get_or_insert_with(|| {
+                        let v = texture.create_view(&Default::default());
+                        self.state.renderer.write().register_native_texture(
                             &self.state.device,
                             &v,
                             wgpu::FilterMode::Linear,
-                        );
-                        (r, id)
+                        )
                     });
+                    self.front = Some((*id, actual));
+                    break;
                 }
-                let id = self.ids.get_mut(frame.slot)?.get_or_insert_with(|| {
-                    let v = frame.texture.create_view(&Default::default());
-                    self.state.renderer.write().register_native_texture(
-                        &self.state.device,
-                        &v,
-                        wgpu::FilterMode::Linear,
-                    )
-                });
-                self.underlay = frame.underlay;
-                self.front = Some((*id, frame.view));
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.failed = true;
+                    self.front = None;
+                    self.underlay = None;
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.failed = true;
-                self.front = None;
-                self.underlay = None;
-                return None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
         }
         if !self.pending && self.front.is_none_or(|(_, v)| camera(v) != camera(view)) {
             self.requests.send(view).ok()?;
@@ -394,12 +488,57 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
+    use tracedraw_core::{Shape, ShapeId, ShapeKind, Size};
+    let mut doc = Document::new("base", Size::new(2., 2.));
+    let page = doc.pages[0].id;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(2, 2)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let mut shape = Shape::new(
+        ShapeId(101),
+        ShapeKind::Bitmap {
+            rect: doc.pages[0].rect(),
+            width_px: 2,
+            height_px: 2,
+            png: bytes.into_inner().into(),
+            fx: None,
+        },
+    );
+    shape.stroke = None;
+    doc.pages[0].layers[0].shapes.push(shape);
+    let base = BitmapBase::split(&doc, page).unwrap();
+    for early in [true, false] {
+        let mut snapshot = Arc::new(doc.clone());
+        base.set_cpu_bitmap(&mut snapshot, !early).unwrap();
+        let mut lower = Some(snapshot.clone());
+        let mut alternate = None;
+        let mut mode = early;
+        for target in [early, !early, early] {
+            select_bitmap_mode(&mut lower, &mut alternate, Some(&base), &mut mode, target).unwrap();
+            let current = lower.as_ref().unwrap();
+            assert_eq!(Arc::ptr_eq(current, &snapshot), early == target);
+            assert_eq!(current.pages[0].layers[0].visible, !target);
+            assert_eq!(snapshot.pages[0].layers[0].visible, !early);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Canvas(Option<Session>);
 
 impl Canvas {
+    pub(crate) fn failed(&self) -> bool {
+        self.0.as_ref().is_some_and(|session| session.failed)
+    }
+
     pub(crate) fn awaiting_first(&self) -> bool {
-        self.0.as_ref().is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
+        self.0
+            .as_ref()
+            .is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
     }
 
     pub(crate) fn bitmap(&self) -> Option<(TextureId, tracedraw_core::geometry::Rect)> {
@@ -462,6 +601,9 @@ impl Canvas {
                     if active.strong_count() == 0 {
                         return;
                     }
+                    let trace = crate::raster::edge_trace_enabled();
+                    let started = std::time::Instant::now();
+                    let mut prepared = None;
                     let worker = source
                         .upgrade()
                         .and_then(|doc| {
@@ -482,14 +624,34 @@ impl Canvas {
                                     MapScene::mixed(&doc, page)
                                 }
                             } else {
-                                MapScene::new(&doc, page)
+                                MapScene::new_with_underlay(&doc, page, |lower| {
+                                    if active.strong_count() == 0 {
+                                        return;
+                                    }
+                                    let mut state = PreparedBase::new(Some(lower.as_ref()), page);
+                                    let early = state.publish(lower, &device, &queue, view.zoom);
+                                    if trace {
+                                        log::info!(target: "tracedraw::edge_trace",
+                                            "extreme early base revision={revision} elapsed_ms={} bitmap={}",
+                                            started.elapsed().as_millis(), early.bitmap.is_some());
+                                    }
+                                    prepared = Some(state);
+                                    if tx.send(early).is_ok() {
+                                        ctx.request_repaint();
+                                    }
+                                })
                             }
                         })
                         .filter(|_| active.strong_count() != 0)
                         .and_then(|s| Worker::new(device, queue, width, height, s));
                     drop(guard);
                     if let Some(worker) = worker {
-                        worker.run(page, &ctx, rx, tx);
+                        if trace {
+                            log::info!(target: "tracedraw::edge_trace",
+                                "extreme scene prepared revision={revision} elapsed_ms={}",
+                                started.elapsed().as_millis());
+                        }
+                        worker.run(page, &ctx, rx, tx, prepared);
                     } else {
                         drop(tx);
                     }

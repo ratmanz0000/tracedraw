@@ -25,6 +25,8 @@ pub(super) struct Direct {
     pub(super) shown_zoom: Option<f32>,
     startup: Option<Instant>,
     waiting_for_underlay: bool,
+    base_ready: Option<Instant>,
+    cpu_only: bool,
 }
 
 pub(crate) struct Frame {
@@ -106,6 +108,8 @@ impl Direct {
             shown_zoom: None,
             startup: Some(Instant::now()),
             waiting_for_underlay: false,
+            base_ready: None,
+            cpu_only: false,
         }
     }
 
@@ -115,7 +119,13 @@ impl Direct {
         // The deadline guards scene/device setup only. Once CPU work has
         // started, even a very slow underlay owns the turn until it finishes.
         self.startup.is_some_and(|start| {
-            self.waiting_for_underlay || now.duration_since(start) < Duration::from_secs(15)
+            if let Some(base) = self.base_ready {
+                // A completed background is visible. Only a stalled top
+                // layer can now force the full CPU fallback.
+                now.duration_since(base) < Duration::from_secs(15)
+            } else {
+                self.waiting_for_underlay || now.duration_since(start) < Duration::from_secs(15)
+            }
         }) && owner.texture.is_none()
             && owner.job.is_none()
             && owner.key.is_none()
@@ -163,20 +173,14 @@ impl Direct {
             height,
             camera(target, screen, ppp),
         );
-        let Some((top, actual)) = gpu else {
-            if cold && !self.waiting_for_underlay && self.canvas.awaiting_first() {
-                ctx.request_repaint_after(Duration::from_millis(80));
-                return Some((
-                    Frame {
-                        background: Vec::new(),
-                        top: None,
-                        at: screen,
-                    },
-                    None,
-                ));
+        if gpu.is_none() {
+            if !cold || !self.canvas.awaiting_first() {
+                return None;
             }
-            return None;
-        };
+            // An early base can already rasterize and become visible before
+            // the worker finishes converting text and indexing the suffix.
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         let mut background = Vec::new();
         let bitmap = self.canvas.bitmap();
         if let Some((id, bounds)) = bitmap {
@@ -251,22 +255,27 @@ impl Direct {
             raster.snapshot = None;
             // A separate raster owns the lower layers. Starting a full
             // document render here would compete for the same worker turn
-            // and paint the entire map twice. Display the GPU layers until
-            // the underlay arrives, without marking this revision complete.
-            if cold && picture.is_none() && !raster.picture_failed && raster.job.is_some() {
+            // and paint the entire map twice. Wait for a worker turn even
+            // when another page briefly occupies the CPU worker pool.
+            if cold
+                && picture.is_none()
+                && !raster.picture_failed
+                && (raster.job.is_some() || self.canvas.awaiting_first())
+            {
                 if !self.waiting_for_underlay && super::edge_trace_enabled() {
                     log::info!(target: "tracedraw::edge_trace",
                         "extreme underlay pending ms={} revision={revision} zoom={:.4} bitmap={}",
                         super::edge_trace_ms(), view.zoom, bitmap.is_some());
                 }
-                self.waiting_for_underlay = true;
+                self.waiting_for_underlay = raster.job.is_some();
                 ctx.request_repaint_after(Duration::from_millis(250));
-                let at = project(view, screen, ppp, actual);
+                // No partial canvas is a completed revision. Keep a loading
+                // indication even if the GPU layer happens to finish first.
                 return Some((
                     Frame {
                         background,
-                        top: Some(top),
-                        at,
+                        top: None,
+                        at: screen,
                     },
                     None,
                 ));
@@ -307,6 +316,24 @@ impl Direct {
         } else {
             self.background = Layers::default();
         }
+        let Some((top, actual)) = gpu else {
+            if self.canvas.underlay().is_some() && self.base_ready.is_none() {
+                self.base_ready = Some(Instant::now());
+                if super::edge_trace_enabled() {
+                    log::info!(target: "tracedraw::edge_trace",
+                        "extreme early base visible ms={} revision={revision} zoom={:.4}",
+                        super::edge_trace_ms(), view.zoom);
+                }
+            }
+            return Some((
+                Frame {
+                    background,
+                    top: None,
+                    at: screen,
+                },
+                None,
+            ));
+        };
         let at = project(view, screen, ppp, actual);
         Some((
             Frame {
@@ -360,11 +387,27 @@ impl Raster {
         let mut direct = previous
             .filter(|d| d.source == source)
             .unwrap_or_else(|| Box::new(Direct::new(source)));
+        if direct.cpu_only {
+            self.extreme = Some(direct);
+            return None;
+        }
         let cold = direct.reserve_startup(self, Instant::now());
         let frame = direct.frame(ctx, doc, view, rect, self, cold);
         let zoom = frame.as_ref().and_then(|(_, zoom)| *zoom);
         if frame.is_none() || zoom.is_some() {
             if let Some(start) = direct.startup.take() {
+                if frame.is_none()
+                    && (direct.canvas.failed()
+                        || (direct.canvas.awaiting_first()
+                            && self.texture.is_none()
+                            && self.job.is_none()))
+                {
+                    // Once a cold start falls back, late GPU results must
+                    // not start a second CPU render of the same document.
+                    direct.cpu_only = true;
+                    direct.canvas = extreme_gpu::Canvas::default();
+                    direct.background = Layers::default();
+                }
                 if super::edge_trace_enabled() {
                     let result = if frame.is_none() { "fallback" } else { "ready" };
                     log::info!(target: "tracedraw::edge_trace",
@@ -447,6 +490,10 @@ mod tests {
         assert!(!direct.reserve_startup(&owner, start + Duration::from_secs(15)));
         direct.waiting_for_underlay = true;
         assert!(direct.reserve_startup(&owner, start + Duration::from_secs(25)));
+        direct.base_ready = Some(start + Duration::from_secs(25));
+        assert!(direct.reserve_startup(&owner, start + Duration::from_secs(26)));
+        assert!(!direct.reserve_startup(&owner, start + Duration::from_secs(40)));
+        direct.base_ready = None;
         owner.texture = Some(Context::default().load_texture(
             "existing",
             egui::ColorImage::filled([1, 1], Color32::WHITE),
