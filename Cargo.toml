@@ -76,6 +76,7 @@ opt-level = 2
 # OpenGL 2.1 driver gets a compatibility context, #616); see
 # vendor/README.md. Drop it when moving to egui 0.37 or later.
 [patch.crates-io]
+tiff = { path = "vendor/tiff-extreme" }
 kurbo = { path = "vendor/kurbo" }
 eframe = { path = "vendor/eframe" }
 # winit 0.30.13 reporting a graphics tablet's pen pressure on X11 and

@@ -544,3 +544,9 @@ BezPath shares its element vector across snapshots and detaches on mutation. Its
 ## vello-extreme
 
 MIT, https://github.com/ratmanz0000/vello-extreme at 45d924f0e with local changes for wgpu 30 and GPU strokes. Used by the optional Windows vello-draft feature. See vello-extreme/LICENSE.
+
+## TIFF Extreme 0.11.3E
+
+MIT, https://github.com/ratmanz0000/tiff-extreme at 7c80f917f2a6eee8f2b30a1f00a375fb19c68e26.
+The workspace patch selects tiff 0.11.3 for both the app and image.
+See [source notes](tiff-extreme/README.md) and [license](tiff-extreme/LICENSE).
