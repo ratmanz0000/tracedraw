@@ -5312,6 +5312,11 @@ impl Raster {
         let _ = stable_pan;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.extreme_underlay {
+                // Keep the old complete texture before a same-scale worker
+                // result can overwrite it. A wrapped texture needs its UVs.
+                self.park_underlay_pan(&key, page_rect);
+            }
             if self.cache_pan_regions && self.fixed_pan_sheet {
                 self.restore_pan_texture();
             } else {
@@ -5326,7 +5331,7 @@ impl Raster {
             self.composite_pan = None;
             if self.cache_pan_regions && self.fixed_pan_sheet && page_rect.is_some() {
                 self.stash_pan_region(&key);
-            } else {
+            } else if !self.extreme_underlay {
                 self.pan_regions.clear();
             }
         }
@@ -5749,7 +5754,9 @@ impl Raster {
                 RetentionBudget::Critical => {
                     self.zoom_bands = None;
                     self.pan_fragments.clear();
-                    self.pan_regions.clear();
+                    if !self.extreme_underlay {
+                        self.pan_regions.clear();
+                    }
                     // The immediately previous viewport can be shown using
                     // its texture handles alone. Pressure can arrive while
                     // rendering the new zoom, so keep that return available
@@ -5765,6 +5772,7 @@ impl Raster {
                             level.discard_cpu_pixels();
                         }
                         trim_kept_levels(&mut self.levels, 2, KEPT_TEXTURE_BYTES / 2);
+                        self.trim_underlay_pan(KEPT_TEXTURE_BYTES / 2);
                         return;
                     }
                     self.levels.retain(|level| level.committed_viewport);
@@ -5791,6 +5799,9 @@ impl Raster {
                         }
                     }
                 }
+            }
+            if self.extreme_underlay {
+                self.trim_underlay_pan(max_bytes);
             }
             let mut bytes: u128 = self.levels.iter().chain(&self.pan_regions)
                 .map(|level| u128::from(level.bytes))
@@ -5835,6 +5846,39 @@ impl Raster {
         self.levels.clear();
     }
 
+    /// Reserve a single GPU-only return for a large same-scale pan. Never
+    /// retain a partial mosaic, a ring with shifted UVs or a draft as a
+    /// complete viewport. The ordinary fixed-sheet cache is not active here.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn park_underlay_pan(&mut self, next: &Key, next_area: Option<tracedraw_core::geometry::Rect>) {
+        const MAX_PAN_BYTES: usize = 16 << 20;
+        self.pan_regions.clear();
+        let (Some(old), Some(texture), Some(area)) = (&self.key, &self.texture, self.page_rect) else {
+            return;
+        };
+        if self.picture_failed || self.composite_pan.is_some() || self.pan_texture.matches(texture.id())
+            || next_area.is_none() || Some(area) == next_area || old.draft
+            || old.zoom != next.zoom || !old.same_but_view(next, true)
+            || texture.size() != [old.size.0 as usize, old.size.1 as usize]
+            || texture.byte_size() > MAX_PAN_BYTES
+        {
+            return;
+        }
+        if let (Some(key), Some(texture)) = (self.key.take(), self.texture.take()) {
+            let parked = self.parked_texture(key, texture, area);
+            self.pan_regions.push(parked);
+        }
+    }
+
+    /// Zoom returns have priority over the optional pan return, including
+    /// when pressure drops the shared budget just before the next frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trim_underlay_pan(&mut self, budget: u64) {
+        let available = self.levels.iter().fold(budget, |left, level| left.saturating_sub(level.bytes));
+        let slots = (ZOOM_PICTURES_KEPT + PAN_PICTURES_KEPT).saturating_sub(self.levels.len());
+        trim_kept_levels(&mut self.pan_regions, slots.min(1), available);
+    }
+
     /// A pan can land inside the margin of a previous zoom. Require the
     /// same device grid and full coverage, without stretching the texture
     /// or claiming it was rendered at the new origin.
@@ -5844,6 +5888,25 @@ impl Raster {
             if let Some(at) = sharp_region(old, key, area, view, ppp, viewport) {
                 return Some((texture.id(), at));
             }
+        }
+        if let Some(at) = self.pan_regions.last().and_then(|level| {
+            if self.key.as_ref()?.zoom != key.zoom {
+                return None;
+            }
+            sharp_region(&level.key, key, level.page_rect, view, ppp, viewport)
+        }) {
+            let level = self.pan_regions.pop()?;
+            self.park_underlay_pan(&level.key, Some(level.page_rect));
+            // An oversized or wrapped outgoing pan is not a zoom level.
+            self.key = None;
+            self.texture = None;
+            let original = level.key.clone();
+            self.restore_level(level, &original);
+            if edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "underlay pan resident ms={} zoom={:.4}", edge_trace_ms(), key.zoom);
+            }
+            return Some((self.texture.as_ref()?.id(), at));
         }
         let (index, at) = self.levels.iter().enumerate().rev().find_map(|(i, level)| {
             if level.other_textures().next().is_some() {
@@ -6741,7 +6804,7 @@ mod tests {
         let second = render(&mut raster, &b);
         render(&mut raster, &c);
         // Drain the uploads of the two simulated worker results.
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         raster.retention_budget = RetentionBudget::Critical;
         raster.trim_retained_textures();
         assert_eq!(raster.levels.len(), 2);
@@ -6749,10 +6812,12 @@ mod tests {
         let count = raster.render_count();
         let shifted = View { origin: b.origin + egui::vec2(4.0, -3.0), ..b };
         for (view, id, time) in [(shifted, second, 3.0), (b, second, 4.0), (a, first, 5.0)] {
-            let ((shown, at), delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, time);
+            let ((shown, at), mut delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, time);
+            let no_upload = delta.set.is_empty();
+            delta.clear();
             assert_eq!(shown, id);
             assert!(at.contains_rect(viewport));
-            assert!(delta.set.is_empty());
+            assert!(no_upload);
             assert_eq!(raster.render_count(), count);
         }
         let key = raster.key.clone().unwrap();
@@ -6765,6 +6830,71 @@ mod tests {
         }
         raster.trim_retained_textures();
         assert_eq!(raster.levels.len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn large_underlay_pan_swaps_complete_textures_and_preserves_zoom_returns() {
+        let ctx = Context::default();
+        let doc = Document::new("underlay pan", Size::new(1200.0, 1200.0));
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let mut raster = Raster {
+            extreme_underlay: true,
+            transparent_base: true,
+            pan_reuse: true,
+            main_viewport: Some(viewport),
+            margin: 30,
+            ..Default::default()
+        };
+        let initial = View { zoom: 0.5, origin: egui::pos2(0.0, 180.0) };
+        let (overview, _) = pass(&ctx, &mut raster, &doc, &initial, viewport, 0.0);
+        let base = raster.key.clone().unwrap();
+        let origin = View { zoom: 1.0, ..initial };
+        // The measured pan moves 198 by 189 device pixels, well beyond
+        // the 30 pixel margin. A worker delivers a complete shifted image.
+        let away = View { origin: origin.origin + egui::vec2(-198.0, 189.0), ..origin };
+        let render = |raster: &mut Raster, view: &View| {
+            raster.accept_picture(
+                &ctx,
+                ColorImage::filled([380, 240], egui::Color32::TRANSPARENT),
+                TextureOptions::LINEAR,
+                Key { zoom: view.zoom, offset: view.origin - viewport.min, ..base.clone() },
+                Some(view.visible_page_rect(viewport.expand(30.0))),
+                None,
+                false,
+            );
+            raster.texture.as_ref().unwrap().id()
+        };
+        let first = render(&mut raster, &origin);
+        let shifted = render(&mut raster, &away);
+        assert_ne!(first, shifted);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let count = raster.render_count();
+        for (budget, view, id) in [
+            (RetentionBudget::Reduced, origin, first),
+            (RetentionBudget::Critical, away, shifted),
+            (RetentionBudget::Separate, origin, first),
+        ] {
+            raster.retention_budget = budget;
+            raster.trim_retained_textures();
+            assert_eq!(raster.pan_regions.len(), 1);
+            assert!(raster.pan_regions[0].pixels.is_none());
+            assert_eq!(raster.levels.len(), 1);
+            assert_eq!(raster.levels[0].texture.id(), overview);
+            let ((shown, at), mut delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, 1.0);
+            let no_upload = delta.set.is_empty();
+            delta.clear();
+            assert_eq!(shown, id);
+            assert!(at.contains_rect(viewport));
+            assert!(no_upload);
+            assert!(raster.job.is_none());
+            assert_eq!(raster.render_count(), count);
+        }
+        raster.retention_budget = RetentionBudget::Reduced;
+        raster.levels[0].bytes = KEPT_TEXTURE_BYTES / 2;
+        raster.trim_retained_textures();
+        assert!(raster.pan_regions.is_empty());
+        assert_eq!(raster.levels[0].texture.id(), overview);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
