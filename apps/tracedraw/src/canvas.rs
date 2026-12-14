@@ -6725,6 +6725,7 @@ pub(crate) struct MeshGridCache {
     selection: Option<std::rc::Rc<Vec<tracedraw_core::document::Shape>>>,
     zoom: f32,
     grids: std::collections::HashMap<tracedraw_core::ShapeId, Vec<MeshGridEdge>>,
+    batches: std::collections::HashMap<tracedraw_core::ShapeId, kurbo::CubicBatch>,
 }
 
 struct MeshGridEdge {
@@ -6748,6 +6749,7 @@ impl MeshGridCache {
                 .iter()
                 .any(|s| s.id == *id && matches!(s.fill, tracedraw_core::Fill::Mesh(_)))
         });
+        self.batches.retain(|id, _| self.grids.contains_key(id));
         let view = View {
             zoom: view.zoom,
             origin: Pos2::ZERO,
@@ -6758,20 +6760,24 @@ impl MeshGridCache {
             };
             if mesh.nodes.is_empty() {
                 self.grids.remove(&shape.id);
+                self.batches.remove(&shape.id);
                 continue;
             }
             let edges = self.grids.entry(shape.id).or_default();
+            let mut changed = false;
             let mut index = 0;
             let mut update_edge = |r, c, across| {
                 let Some(curve) = mesh.edge(r, c, across).map(|e| shape.transform * e) else {
                     return;
                 };
                 if let Some(edge) = edges.get_mut(index) {
+                    changed |= edge.curve != curve;
                     if zoom_changed || edge.curve != curve {
                         edge.points = mesh_edge_points(curve, &view);
                         edge.curve = curve;
                     }
                 } else {
+                    changed = true;
                     edges.push(MeshGridEdge {
                         curve,
                         points: mesh_edge_points(curve, &view),
@@ -6789,7 +6795,19 @@ impl MeshGridCache {
                     update_edge(r, c, false);
                 }
             }
+            changed |= edges.len() != index;
             edges.truncate(index);
+            // Page-space bounds survive pans and zooms. Keep the direct
+            // path for small grids and invalid imported coordinates.
+            if changed {
+                self.batches.remove(&shape.id);
+                if edges.len() >= 64 {
+                    let curves: Vec<_> = edges.iter().map(|edge| edge.curve).collect();
+                    if let Some(batch) = kurbo::CubicBatch::new(&curves) {
+                        self.batches.insert(shape.id, batch);
+                    }
+                }
+            }
         }
         self.zoom = view.zoom;
         self.selection = Some(shapes.clone());
@@ -6801,13 +6819,29 @@ impl MeshGridCache {
         };
         let offset = origin.to_vec2();
         let stroke = EStroke::new(1.0, color);
-        for edge in edges {
+        let draw_edge = |edge: &MeshGridEdge| {
             if let [a, b] = edge.points.as_slice() {
                 painter.line_segment([*a + offset, *b + offset], stroke);
             } else if !edge.points.is_empty() {
                 let points = edge.points.iter().map(|p| *p + offset).collect();
                 painter.add(egui::Shape::line(points, stroke));
             }
+        };
+        if let Some(batch) = self.batches.get(&id).filter(|_| self.zoom.is_finite() && self.zoom > 0.0) {
+            let view = View { zoom: self.zoom, origin };
+            let clip = painter.clip_rect();
+            // Allow for antialiasing, stroke width and f32 screen rounding.
+            let pad = 2.0 + 8.0 * f32::EPSILON * (origin.x.abs() + origin.y.abs()
+                + clip.min.x.abs() + clip.min.y.abs() + clip.max.x.abs() + clip.max.y.abs());
+            let clip = clip.expand(pad);
+            let area = kurbo::Rect::from_points(view.to_page(clip.min), view.to_page(clip.max));
+            for index in batch.visible_indices(area) {
+                if let Some(edge) = edges.get(index) {
+                    draw_edge(edge);
+                }
+            }
+        } else {
+            edges.iter().for_each(draw_edge);
         }
     }
 }
@@ -7969,6 +8003,33 @@ mod tests {
         for zoom in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert!(mesh_edge_points(edge, &View { zoom, ..view }).is_empty());
         }
+    }
+
+    #[test]
+    fn mesh_batches_reuse_page_bounds_and_drop_stale_edges() {
+        use tracedraw_core::{Fill, Mesh, Shape, ShapeId};
+        let rect = Rect::new(0., 0., 100., 100.);
+        let id = ShapeId(41);
+        let mut shape = Shape::new(id, ShapeKind::Rect { rect, radius: 0., corners: None });
+        shape.fill = Fill::Mesh(Mesh::new(rect, 8, 8, Color::WHITE));
+        let shapes = std::rc::Rc::new(vec![shape]);
+        let mut cache = MeshGridCache::default();
+        let mut view = View::default();
+        cache.update(&shapes, &view);
+        let batch = &cache.batches[&id];
+        let ptr = batch.bounds().as_ptr();
+        assert_eq!(batch.bounds().len(), cache.grids[&id].len());
+        assert_eq!(batch.visible_indices(rect).count(), batch.bounds().len());
+        assert_eq!(batch.visible_indices(Rect::new(-20., -20., -10., -10.)).count(), 0);
+        view.zoom *= 2.;
+        cache.update(&shapes, &view);
+        assert_eq!(ptr, cache.batches[&id].bounds().as_ptr());
+        let mut moved = shapes.as_ref().clone();
+        moved[0].transform = kurbo::Affine::translate((200., 0.));
+        cache.update(&std::rc::Rc::new(moved), &view);
+        assert_eq!(cache.batches[&id].visible_indices(rect).count(), 0);
+        cache.update(&std::rc::Rc::new(Vec::new()), &view);
+        assert!(cache.batches.is_empty());
     }
 
     #[test]

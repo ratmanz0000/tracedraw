@@ -64,6 +64,56 @@ pub fn length(path: &BezPath) -> f64 {
         .sum()
 }
 
+/// Measure long cubic runs in bounded batches. Preserve the original
+/// accumulation order, including lines that close a contour.
+fn length_and_bounds(path: &BezPath) -> (f64, Rect) {
+    use tracedraw_core::geometry::{CubicBatch, PathSeg};
+
+    let scalar = || (length(path), path.bounding_box());
+    if path.elements().len() < 64
+        || !path.elements().iter().take(64).any(|el| matches!(el, PathEl::CurveTo(..)))
+    {
+        return scalar();
+    }
+    let mut total = 0.0;
+    let mut bounds: Option<Rect> = None;
+    let mut add = |len: f64, rect: Rect| {
+        if len.is_finite() {
+            total += len;
+        }
+        bounds = Some(bounds.map_or(rect, |b| b.union(rect)));
+    };
+    let mut segments = path.segments().peekable();
+    let mut curves = Vec::with_capacity(128);
+    while let Some(seg) = segments.next() {
+        let PathSeg::Cubic(first) = seg else {
+            add(seg.arclen(ARCLEN_ACCURACY), seg.bounding_box());
+            continue;
+        };
+        curves.clear();
+        curves.push(first);
+        while curves.len() < 128 {
+            let Some(PathSeg::Cubic(c)) = segments.peek() else { break };
+            curves.push(*c);
+            segments.next();
+        }
+        if curves.len() < 16 {
+            for c in &curves {
+                add(c.arclen(ARCLEN_ACCURACY), c.bounding_box());
+            }
+            continue;
+        }
+        let Some(batch) = CubicBatch::with_lengths(&curves, ARCLEN_ACCURACY) else {
+            return scalar();
+        };
+        let Some(lengths) = batch.lengths() else { return scalar() };
+        for (&len, &rect) in lengths.iter().zip(batch.bounds()) {
+            add(len, rect);
+        }
+    }
+    (total, bounds.unwrap_or_default())
+}
+
 /// Measure one object given by its outlines (see [`crate::outlines`]).
 pub fn measure_object(paths: &[BezPath]) -> Measurement {
     let mut m = Measurement {
@@ -72,13 +122,13 @@ pub fn measure_object(paths: &[BezPath]) -> Measurement {
     };
     // Every path of the object is a piece of its own (a group's members).
     for path in paths {
-        m.length += length(path);
+        let (path_length, bb) = length_and_bounds(path);
+        m.length += path_length;
         m.nodes += path
             .elements()
             .iter()
             .filter(|e| !matches!(e, PathEl::ClosePath))
             .count();
-        let bb = path.bounding_box();
         if bb.x0.is_finite() && bb.y0.is_finite() {
             m.bbox = Some(m.bbox.map_or(bb, |b| b.union(bb)));
         }
@@ -142,6 +192,22 @@ fn probe_point(p: &BezPath) -> Point {
 mod tests {
     use super::*;
     use tracedraw_core::geometry::{Circle, Rect};
+
+    #[test]
+    fn cubic_batches_match_scalar_measurement_across_subpaths() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        for i in 0..259 {
+            let x = f64::from(i);
+            path.curve_to((x, 2.), (x + 0.5, -3.), (x + 1., 0.));
+        }
+        path.close_path();
+        path.move_to((-1., 2.));
+        path.quad_to((3., 5.), (4., 2.));
+        let (len, rect) = length_and_bounds(&path);
+        assert_eq!(len, length(&path));
+        assert_eq!(rect, path.bounding_box());
+    }
 
     fn square(x: f64, y: f64, s: f64) -> BezPath {
         Rect::new(x, y, x + s, y + s).to_path(0.01)

@@ -179,6 +179,83 @@ pub struct MinDistance {
 }
 
 impl BezPath {
+    /// Prepare repeated winding queries on a snapshot of this path.
+    ///
+    /// Splits at extrema once. For larger paths, each horizontal band has
+    /// one candidate mask per 64 monotone pieces. The returned function
+    /// owns its data and keeps the old geometry if the path is edited.
+    /// Use [`Shape::winding`] instead for a single query.
+    ///
+    /// ```
+    /// use kurbo::{Point, Rect, Shape};
+    /// let path = Rect::new(0., 0., 2., 2.).to_path(0.1);
+    /// let query = path.prepare_winding();
+    /// assert_ne!(query(Point::new(1., 1.)), 0);
+    /// assert_eq!(query(Point::new(3., 1.)), 0);
+    /// ```
+    pub fn prepare_winding(&self) -> impl Fn(Point) -> i32 + use<> {
+        let mut pieces = Vec::new();
+        let mut finite = true;
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for segment in self.segments() {
+            for range in segment.extrema_ranges() {
+                let piece = segment.subsegment(range);
+                let (a, b) = (piece.start().y, piece.end().y);
+                finite &= a.is_finite() && b.is_finite();
+                if a == b {
+                    continue;
+                }
+                low = low.min(a).min(b);
+                high = high.max(a).max(b);
+                pieces.push(piece);
+            }
+        }
+        let blocks = pieces.len().div_ceil(64);
+        let bands = pieces.len().div_ceil(8).clamp(1, 64);
+        let height = high - low;
+        let indexed = finite && bands > 1 && height.is_finite() && height > 0.0;
+        let band = move |y: f64| {
+            (((y - low) / height * bands as f64) as usize).min(bands - 1)
+        };
+        let mut masks = Vec::new();
+        if indexed {
+            masks.resize(blocks * bands, 0_u64);
+            for (i, piece) in pieces.iter().enumerate() {
+                let a = band(piece.start().y);
+                let b = band(piece.end().y);
+                // Include both boundary bands. winding_inner resolves endpoint ties.
+                for row in a.min(b)..=a.max(b) {
+                    if let Some(mask) = masks.get_mut(row * blocks + i / 64) {
+                        *mask |= 1_u64 << (i % 64);
+                    }
+                }
+            }
+        }
+        move |p: Point| {
+            if finite && (p.y < low || p.y >= high) {
+                return 0;
+            }
+            if !indexed || !p.y.is_finite() {
+                return pieces.iter().map(|s| s.winding_inner(p)).sum();
+            }
+            let offset = band(p.y) * blocks;
+            let mut winding = 0;
+            let row = masks.iter().skip(offset).take(blocks);
+            for (block, &bits) in row.enumerate() {
+                let mut candidates = bits;
+                while candidates != 0 {
+                    let i = block * 64 + candidates.trailing_zeros() as usize;
+                    if let Some(piece) = pieces.get(i) {
+                        winding += piece.winding_inner(p);
+                    }
+                    candidates &= candidates - 1;
+                }
+            }
+            winding
+        }
+    }
+
     /// Create a new path.
     #[inline(always)]
     pub fn new() -> BezPath {
@@ -555,6 +632,52 @@ impl Extend<PathEl> for BezPath {
 /// Proportion of tolerance budget that goes to cubic to quadratic conversion.
 const TO_QUAD_TOL: f64 = 0.1;
 
+// Project controls onto the chord. Ordered projections prevent backtracking.
+// The perpendicular deviation is a Bernstein combination with zero endpoints.
+// Interior weights sum to at most 1/2 (quad) or 3/4 (cubic).
+#[inline]
+fn chord_fits<const CUBIC: bool>(a: Point, b: Point, c: Point, d: Point, tol: f64) -> bool {
+    let chord = d - a;
+    let len2 = chord.hypot2();
+    let limit = len2.sqrt() * tol * if CUBIC { 4.0 / 3.0 } else { 2.0 };
+    if !(len2 >= f64::MIN_POSITIVE && limit > f64::MIN_POSITIVE && limit.is_finite()) {
+        return false;
+    }
+    let u = b - a;
+    let v = c - a;
+    let first = u.dot(chord);
+    let last = if CUBIC { v.dot(chord) } else { first };
+    if !(first >= 0.0 && first <= last && last <= len2) {
+        return false;
+    }
+    let cross = |p: Vec2| {
+        let x = chord.x * p.y;
+        let y = chord.y * p.x;
+        (x - y, x.abs() + y.abs())
+    };
+    let (x, sx) = cross(u);
+    let (y, sy) = if CUBIC { cross(v) } else { (x, sx) };
+    let margin = 32.0 * f64::EPSILON * (sx + sy + limit);
+    // Decompose the two interior weights into their sum and difference.
+    // After normalizing by 3/4, the respective factors are bounded by
+    // 1/2 and 1/(3 sqrt(3)). Round the latter upwards.
+    (x.abs() < limit - margin && y.abs() < limit - margin)
+        || (CUBIC && 0.5 * (x + y).abs() + 0.19246 * (x - y).abs() < limit - margin)
+}
+
+// Halve short cubics until each chord meets the tolerance. The caller
+// bounds the fourth-level interpolation error via the second derivative.
+fn flatten_short(c: CubicBez, tol: f64, depth: u8, emit: &mut impl FnMut(PathEl)) {
+    let (l, r) = c.subdivide();
+    for half in [l, r] {
+        if depth == 1 || chord_fits::<true>(half.p0, half.p1, half.p2, half.p3, tol) {
+            emit(PathEl::LineTo(half.p3));
+        } else {
+            flatten_short(half, tol, depth - 1, emit);
+        }
+    }
+}
+
 /// Flatten the path, invoking the callback repeatedly.
 ///
 /// Flattening is the action of approximating a curve with a succession of line segments.
@@ -610,6 +733,10 @@ const TO_QUAD_TOL: f64 = 0.1;
 /// path. Because the result is made of polylines, these will be straight-line
 /// path elements only, no curves.
 ///
+/// Nearly straight curves can emit a single chord. Short cubics with
+/// bounded second differences use at most four levels of midpoint subdivision.
+/// Other curves use the algorithm below.
+///
 /// This algorithm is based on the blog post [Flattening quadratic Béziers]
 /// but with some refinements. For one, there is a more careful approximation
 /// at cusps. For two, the algorithm is extended to work with cubic Béziers
@@ -640,6 +767,11 @@ pub fn flatten(
             }
             PathEl::QuadTo(p1, p2) => {
                 if let Some(p0) = last_pt {
+                    if chord_fits::<false>(p0, p1, p1, p2, tolerance) {
+                        callback(PathEl::LineTo(p2));
+                        last_pt = Some(p2);
+                        continue;
+                    }
                     let q = QuadBez::new(p0, p1, p2);
                     let params = q.estimate_subdiv(sqrt_tol);
                     let n = ((0.5 * params.val / sqrt_tol).ceil() as usize).max(1);
@@ -656,8 +788,33 @@ pub fn flatten(
             }
             PathEl::CurveTo(p1, p2, p3) => {
                 if let Some(p0) = last_pt {
+                    if chord_fits::<true>(p0, p1, p2, p3, tolerance) {
+                        callback(PathEl::LineTo(p3));
+                        last_pt = Some(p3);
+                        continue;
+                    }
                     let c = CubicBez::new(p0, p1, p2, p3);
 
+                    // Linear interpolation error on a parameter interval of width h
+                    // is bounded by h^2 max|B''| / 8. For a cubic, B'' is a
+                    // linear interpolation of six times the second differences.
+                    let first = p1 - p0;
+                    let mid = p2 - p1;
+                    let last = p3 - p2;
+                    // At depth four, 0.75 * 320 / 256 leaves 6.25% slack.
+                    // Avoid subdivision at offsets too large for this tolerance.
+                    let bound = tolerance * 320.0;
+                    if bound > 0.0
+                        && (bound * bound).is_finite()
+                        && p0.x.abs() + p0.y.abs() + first.x.abs() + first.y.abs()
+                            < tolerance * 1e12
+                        && (mid - first).hypot2() < bound * bound
+                        && (last - mid).hypot2() < bound * bound
+                    {
+                        flatten_short(c, tolerance, 4, &mut callback);
+                        last_pt = Some(p3);
+                        continue;
+                    }
                     // Subdivide into quadratics, and estimate the number of
                     // subdivisions required for each, summing to arrive at an
                     // estimate for the number of subdivisions for the cubic.
@@ -954,12 +1111,24 @@ impl<I: Iterator<Item = PathEl>> Segments<I> {
     pub(crate) fn bounding_box(self) -> Rect {
         let mut bbox: Option<Rect> = None;
         for seg in self {
-            let seg_bb = ParamCurveExtrema::bounding_box(&seg);
-            if let Some(bb) = bbox {
-                bbox = Some(bb.union(seg_bb));
-            } else {
-                bbox = Some(seg_bb);
+            // A Bezier stays inside the convex hull of its control points.
+            // Include both endpoints because a MoveTo can start a new subpath.
+            let endpoints = Rect::from_points(seg.start(), seg.end());
+            let mut bounds = bbox.map_or(endpoints, |b| b.union(endpoints));
+            let inside = |p: Point| {
+                p.x >= bounds.x0 && p.x <= bounds.x1 && p.y >= bounds.y0 && p.y <= bounds.y1
+            };
+            let contained = match seg {
+                PathSeg::Line(_) => true,
+                PathSeg::Quad(q) => inside(q.p1),
+                PathSeg::Cubic(c) => inside(c.p1) && inside(c.p2),
+            };
+            if !contained {
+                for t in seg.extrema() {
+                    bounds = bounds.union_pt(seg.eval(t));
+                }
             }
+            bbox = Some(bounds);
         }
         bbox.unwrap_or_default()
     }
@@ -1152,6 +1321,46 @@ impl PathSeg {
     ///
     /// Cast a ray to the left and count intersections.
     fn winding(&self, p: Point) -> i32 {
+        // A line has no internal extrema. Keep the original endpoint
+        // evaluation, including its rounding on translated coordinates.
+        let (a, b, c, d) = match *self {
+            PathSeg::Line(_) => return self.subsegment(0.0..1.0).winding_inner(p),
+            PathSeg::Quad(q) => (q.p0, q.p1, q.p1, q.p2),
+            PathSeg::Cubic(q) => (q.p0, q.p1, q.p2, q.p3),
+        };
+        // A horizontal ray cannot meet a curve beyond its control hull.
+        // Keep queries close to a boundary on the original solver.
+        let pad = (a.y.abs() + b.y.abs() + c.y.abs() + d.y.abs())
+            * (32.0 * f64::EPSILON) + f64::MIN_POSITIVE;
+        let lo = p.y - pad;
+        let hi = p.y + pad;
+        if (lo > a.y && lo > b.y && lo > c.y && lo > d.y)
+            || (hi < a.y && hi < b.y && hi < c.y && hi < d.y)
+        {
+            return 0;
+        }
+        self.winding_candidate(p)
+    }
+
+    fn winding_candidate(&self, p: Point) -> i32 {
+        let (a, b, c, d) = match *self {
+            PathSeg::Line(_) => return self.subsegment(0.0..1.0).winding_inner(p),
+            PathSeg::Quad(q) => (q.p0, q.p1, q.p1, q.p2),
+            PathSeg::Cubic(q) => (q.p0, q.p1, q.p2, q.p3),
+        };
+        // Entirely left of the curve: no hit. Entirely right: successive
+        // monotone pieces cancel at shared endpoints, leaving only the
+        // signed contribution of the two original endpoints.
+        let pad_x = (a.x.abs() + b.x.abs() + c.x.abs() + d.x.abs())
+            * (64.0 * f64::EPSILON) + f64::MIN_POSITIVE;
+        let left = p.x + pad_x;
+        if left < a.x && left < b.x && left < c.x && left < d.x {
+            return 0;
+        }
+        let right = p.x - pad_x;
+        if right > a.x && right > b.x && right > c.x && right > d.x && self.is_finite() && p.is_finite() {
+            return i32::from(p.y >= d.y) - i32::from(p.y >= a.y);
+        }
         self.extrema_ranges()
             .into_iter()
             .map(|range| self.subsegment(range).winding_inner(p))
@@ -1241,8 +1450,24 @@ impl PathSeg {
                 let c1 = dy * px1 - dx * py1;
                 let c2 = dy * px2 - dx * py2;
                 let c3 = dy * px3 - dx * py3;
+                // In Bernstein form the signed distance lies in the convex hull
+                // of these four coefficients. The solver also accepts t just
+                // outside [0, 1]. Bound that extra variation by EPSILON times
+                // a derivative bound, with slack for rounding and tiny inputs.
+                let end = ((c3 + c2) + c1) + c0;
+                if c0 * end > 0.0 {
+                    let b1 = c0 + c1 * (1.0 / 3.0);
+                    let b2 = c0 + c1 * (2.0 / 3.0) + c2 * (1.0 / 3.0);
+                    let margin = 4.0 * EPSILON * (c1.abs() + c2.abs() + c3.abs())
+                        + f64::MIN_POSITIVE;
+                    if (c0 > margin && end > margin && b1 > margin && b2 > margin)
+                        || (c0 < -margin && end < -margin && b1 < -margin && b2 < -margin)
+                    {
+                        return result;
+                    }
+                }
                 let invlen2 = (dx * dx + dy * dy).recip();
-                for t in solve_bezier_cubic(c0, c1, c2, c3) {
+                let mut record = |t: f64| {
                     if (-EPSILON..=(1.0 + EPSILON)).contains(&t) {
                         let x = px0 + t * px1 + t * t * px2 + t * t * t * px3;
                         let y = py0 + t * py1 + t * t * py2 + t * t * t * py3;
@@ -1250,6 +1475,15 @@ impl PathSeg {
                         if (0.0..=1.0).contains(&u) {
                             result.push(LineIntersection::new(u, t));
                         }
+                    }
+                };
+                if c3 == 0.0 {
+                    for t in solve_quadratic(c0, c1, c2) {
+                        record(t);
+                    }
+                } else {
+                    for t in solve_bezier_cubic(c0, c1, c2, c3) {
+                        record(t);
                     }
                 }
             }
@@ -1645,6 +1879,80 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn bounds_match_segment_extrema_across_subpaths() {
+        let mut p = BezPath::new();
+        assert_eq!(p.bounding_box(), Rect::default());
+        p.move_to((0., 0.));
+        p.line_to((10., 10.));
+        p.quad_to((3., 4.), (5., 2.));
+        p.curve_to((0., 10.), (10., 0.), (0., 0.));
+        p.close_path();
+        assert_eq!(p.bounding_box(), Rect::new(0., 0., 10., 10.));
+        p.move_to((-40., 30.));
+        p.quad_to((20., -70.), (0., 0.));
+        p.curve_to((-90., 12.), (23., 140.), (0., 0.));
+        p.line_to((0., 0.));
+        let reference = p
+            .segments()
+            .map(|s| ParamCurveExtrema::bounding_box(&s))
+            .reduce(|a, b| a.union(b))
+            .unwrap();
+        assert_eq!(p.bounding_box(), reference);
+    }
+
+    #[test]
+    fn chord_bound_keeps_reversals_and_tolerance() {
+        let a = Point::ZERO;
+        let b = Point::new(3., 0.2);
+        let c = Point::new(7., -0.2);
+        let d = Point::new(10., 0.);
+        assert!(chord_fits::<true>(a, b, c, d, 0.1));
+        assert!(chord_fits::<true>(d, c, b, a, 0.1));
+        assert!(!chord_fits::<true>(a, c, b, d, 0.1));
+        assert!(!chord_fits::<true>(a, b, c, a, 0.1));
+        assert!(!chord_fits::<false>(a, b, b, d, 0.099));
+        assert!(chord_fits::<false>(a, b, b, d, 0.101));
+        assert!(!chord_fits::<true>(a, b, c, d, f64::NAN));
+    }
+
+    #[test]
+    fn adaptive_short_cubics_preserve_endpoints_and_deviation() {
+        for (b, c) in [
+            ((2., 3.), (7., -2.)),
+            ((-2., 0.), (12., 0.)),
+            ((3., 0.14), (7., 0.14)),
+            ((2., 6.), (-1., 4.)),
+        ] {
+            let curve = CubicBez::new((0., 0.), b, c, (10., 0.));
+            let mut points = Vec::new();
+            let mut closed = false;
+            flatten(
+                [
+                    PathEl::MoveTo(curve.p0),
+                    PathEl::CurveTo(curve.p1, curve.p2, curve.p3),
+                    PathEl::ClosePath,
+                ],
+                0.1,
+                |el| match el {
+                    PathEl::LineTo(p) | PathEl::MoveTo(p) => points.push(p),
+                    PathEl::ClosePath => closed = true,
+                    _ => unreachable!(),
+                },
+            );
+            assert!(closed);
+            assert_eq!(points.first(), Some(&curve.p0));
+            assert_eq!(points.last(), Some(&curve.p3));
+            assert!((3..=17).contains(&points.len()));
+            for i in 0..=512 {
+                let p = curve.eval(f64::from(i) / 512.);
+                assert!(points.windows(2).any(|w| {
+                    Line::new(w[0], w[1]).nearest(p, 1e-10).distance_sq <= 0.01
+                }));
+            }
+        }
+    }
+
     fn assert_approx_eq(x: f64, y: f64) {
         assert!((x - y).abs() < 1e-8, "{x} != {y}");
     }
@@ -1706,6 +2014,27 @@ mod tests {
 
         let h_line = Line::new((0.0, 0.0), (100.0, 0.0));
         assert_eq!(PathSeg::Quad(q).intersect_line(h_line).len(), 2);
+    }
+
+    #[test]
+    fn cubic_line_hull_keeps_tangencies_and_endpoint_slack() {
+        let line = Line::new((-1., 0.), (2., 0.));
+        let curve = |a, b, c, d| {
+            PathSeg::Cubic(CubicBez::new((0., a), (0.2, b), (0.8, c), (1., d)))
+        };
+        let tangent = curve(3., -1., -1., 3.).intersect_line(line);
+        assert_eq!(tangent.len(), 1);
+        assert_approx_eq(tangent[0].segment_t, 0.5);
+        for sign in [-1., 1.] {
+            let near = sign * 1e-10;
+            let start = curve(near, sign, 2. * sign, 4. * sign).intersect_line(line);
+            let end = curve(4. * sign, 2. * sign, sign, near).intersect_line(line);
+            assert_eq!(start.len(), 1);
+            assert_eq!(end.len(), 1);
+            assert!(start[0].segment_t < 0.);
+            assert!(end[0].segment_t > 1.);
+            assert!(curve(sign, 2. * sign, sign, 4. * sign).intersect_line(line).is_empty());
+        }
     }
 
     #[test]
@@ -2211,6 +2540,62 @@ mod tests {
         assert_eq!(path.current_position(), Some(Point::new(0., 10.)));
         path.close_path();
         assert_eq!(path.current_position(), None);
+    }
+
+    #[test]
+    fn winding_masks_match_unfiltered_segments() {
+        for count in [0, 1, 8, 9, 63, 64, 65, 127, 129, 513] {
+            let mut path = BezPath::new();
+            path.move_to((0., 0.));
+            for i in 0..count {
+                let y = f64::from(i % 31);
+                match i % 4 {
+                    0 => path.line_to((2., y)),
+                    1 => path.quad_to((-2., y + 2.), (0., y)),
+                    2 => path.curve_to((3., y + 1.), (-4., y - 1.), (1., y)),
+                    _ => path.line_to((-1., y)),
+                }
+            }
+            path.close_path();
+            let query = path.prepare_winding();
+            for j in -2..=64 {
+                for x in [-5., -1., 0., 1., 2., 5.] {
+                    let p = Point::new(x, f64::from(j) * 0.5);
+                    let reference: i32 = path.segments().map(|s| {
+                        s.extrema_ranges().into_iter()
+                            .map(|r| s.subsegment(r).winding_inner(p)).sum::<i32>()
+                    }).sum();
+                    assert_eq!(path.winding(p), reference);
+                    assert_eq!(query(p), reference);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn winding_snapshot_keeps_holes_and_signed_multiplicity() {
+        let mut path = BezPath::new();
+        for _ in 0..2 {
+            path.move_to((0., 0.));
+            path.line_to((4., 0.));
+            path.line_to((4., 4.));
+            path.line_to((0., 4.));
+            path.close_path();
+        }
+        let twice = path.prepare_winding();
+        path.move_to((1., 1.));
+        path.line_to((1., 3.));
+        path.line_to((3., 3.));
+        path.line_to((3., 1.));
+        path.close_path();
+        let once = path.prepare_winding();
+        let p = Point::new(2., 2.);
+        assert_eq!(twice(p).abs(), 2);
+        assert_eq!(once(p).abs(), 1);
+        assert_eq!(twice(p), 2 * once(p));
+        assert_eq!(once(Point::new(2., 4.)), 0);
+        assert_eq!(once(Point::new(2., 0.)), twice(p));
+        assert_eq!(BezPath::new().prepare_winding()(p), 0);
     }
 
     // Regression test for #531

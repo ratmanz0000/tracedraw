@@ -229,3 +229,40 @@ unused_qualifications = "warn"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(nightly)"]
+
+
+[[example]]
+name = "bounds_extreme"
+path = "examples/bounds_extreme.rs"
+
+[[example]]
+name = "affine_extreme"
+path = "examples/affine_extreme.rs"
+
+[[example]]
+name = "intersect_extreme"
+path = "examples/intersect_extreme.rs"
+
+[[example]]
+name = "nearest_extreme"
+path = "examples/nearest_extreme.rs"
+
+[[example]]
+name = "flatten_extreme"
+path = "examples/flatten_extreme.rs"
+
+[[example]]
+name = "flatten_accuracy"
+path = "examples/flatten_accuracy.rs"
+
+[[example]]
+name = "winding_extreme"
+path = "examples/winding_extreme.rs"
+
+[[example]]
+name = "arclen_extreme"
+path = "examples/arclen_extreme.rs"
+
+[[example]]
+name="cubic_batch"
+path="examples/cubic_batch.rs"

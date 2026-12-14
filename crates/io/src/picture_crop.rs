@@ -167,6 +167,8 @@ pub fn mask_picture(
     // The share of each pixel inside the outline, rows from the top.
     let (px, py) = (rect.width() / f64::from(w), rect.height() / f64::from(h));
     let n = MASK_SAMPLES;
+    // All subpixel samples use the same outline and nonzero fill rule.
+    let winding = outline.prepare_winding();
     let mut cover = vec![0u8; (w as usize) * (h as usize)];
     let mut all = true;
     for y in 0..h {
@@ -178,7 +180,7 @@ pub fn mask_picture(
                         rect.x0 + (f64::from(x) + (f64::from(i) + 0.5) / f64::from(n)) * px,
                         rect.y1 - (f64::from(y) + (f64::from(j) + 0.5) / f64::from(n)) * py,
                     );
-                    if outline.winding(p) != 0 {
+                    if winding(p) != 0 {
                         inside += 1;
                     }
                 }
@@ -433,6 +435,24 @@ mod tests {
         );
         s.stroke = None;
         s
+    }
+
+    #[test]
+    fn prepared_mask_keeps_nonzero_winding_across_blocks() {
+        let mut outline = tracedraw_core::geometry::BezPath::new();
+        for _ in 0..40 {
+            outline.move_to((0., 0.));
+            outline.line_to((20., 0.));
+            outline.line_to((20., 20.));
+            outline.line_to((0., 20.));
+            outline.close_path();
+        }
+        let (kind, _) = mask_picture(&picture(1), &outline).expect("partial mask");
+        let ShapeKind::Bitmap { png, .. } = kind else { panic!("bitmap") };
+        let pixels = image::load_from_memory(png.as_slice()).unwrap().to_rgba8();
+        for (x, _, pixel) in pixels.enumerate_pixels() {
+            assert_eq!(pixel.0[3], if x < 2 { 255 } else { 0 });
+        }
     }
 
     /// The pixels outside an outline go see-through, a pixel half inside

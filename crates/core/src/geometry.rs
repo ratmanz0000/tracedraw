@@ -2,7 +2,7 @@
 //! shares one set of types, and add the few helpers the editor needs.
 
 pub use kurbo::{
-    Affine, Arc, BezPath, Circle, CubicBez, Ellipse, Line, ParamCurve, ParamCurveArclen,
+    Affine, Arc, BezPath, Circle, CubicBatch, CubicBez, Ellipse, Line, ParamCurve, ParamCurveArclen,
     ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Point, Rect, RoundedRect, Shape, Size,
     Vec2,
 };

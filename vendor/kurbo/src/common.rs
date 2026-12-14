@@ -180,42 +180,51 @@ impl FloatExt<f32> for f32 {
 /// and subdivision of a quadratic can leave a roundoff-sized cubic term.
 /// Dividing by it loses the small roots in the general cubic solver.
 /// Do not apply this shortcut to unbounded polynomial queries.
+#[inline]
 pub(crate) fn solve_bezier_cubic(c0: f64, c1: f64, c2: f64, c3: f64) -> ArrayVec<f64, 3> {
+    if c3 == 0.0 {
+        return solve_quadratic(c0, c1, c2).into_iter().collect();
+    }
     let scale = c0.abs().max(c1.abs()).max(c2.abs());
+    if c3.abs() < 1e-6 * scale {
+        return solve_small_leading_term(c0, c1, c2, c3, scale);
+    }
+    solve_cubic(c0, c1, c2, c3)
+}
+
+#[cold]
+fn solve_small_leading_term(c0: f64, c1: f64, c2: f64, c3: f64, scale: f64) -> ArrayVec<f64, 3> {
     if c3.abs() <= 64.0 * f64::EPSILON * scale {
-        return solve_quadratic(c0, c1, c2).iter().copied().collect();
+        return solve_quadratic(c0, c1, c2).into_iter().collect();
     }
     // Translation far from the origin can leave a larger residual. Keep
     // the actual cubic here, but avoid dividing by its leading term.
     // Bracket each root between successive extrema on the segment.
-    if c3.abs() < 1e-6 * scale {
-        let f = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
-        let mut roots = ArrayVec::new();
-        let mut lo = 0.0;
-        let mut left = c0;
-        if left == 0.0 {
-            roots.push(lo);
-        }
-        for hi in solve_quadratic(c1, 2.0 * c2, 3.0 * c3)
-            .into_iter()
-            .filter(|&t| t > 0.0 && t < 1.0)
-            .chain(core::iter::once(1.0))
-        {
-            let right = f(hi);
-            if right == 0.0 {
-                roots.push(hi);
-            } else if (left < 0.0 && right > 0.0) || (left > 0.0 && right < 0.0) {
-                let sign = right.signum();
-                roots.push(solve_itp(
-                    |t| sign * f(t), lo, hi, 1e-13, 1, 0.2, sign * left, sign * right,
-                ));
-            }
-            lo = hi;
-            left = right;
-        }
-        return roots;
+    let f = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
+    let mut roots = ArrayVec::new();
+    let mut lo = 0.0;
+    let mut left = c0;
+    if left == 0.0 {
+        roots.push(lo);
     }
-    solve_cubic(c0, c1, c2, c3)
+    for hi in solve_quadratic(c1, 2.0 * c2, 3.0 * c3)
+        .into_iter()
+        .filter(|&t| t > 0.0 && t < 1.0)
+        .chain(core::iter::once(1.0))
+    {
+        let right = f(hi);
+        if right == 0.0 {
+            roots.push(hi);
+        } else if (left < 0.0 && right > 0.0) || (left > 0.0 && right < 0.0) {
+            let sign = right.signum();
+            roots.push(solve_itp(
+                |t| sign * f(t), lo, hi, 1e-13, 1, 0.2, sign * left, sign * right,
+            ));
+        }
+        lo = hi;
+        left = right;
+    }
+    roots
 }
 
 /// Find real roots of cubic equation.
@@ -1010,6 +1019,17 @@ mod tests {
         roots.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for i in 0..expected.len() {
             assert!((roots[i] - expected[i]).abs() < epsilon);
+        }
+    }
+
+    #[test]
+    fn exact_degree_drop_and_small_cubic_residual() {
+        let roots = solve_bezier_cubic(0.25, -1.0, 1.0, 0.0);
+        assert_eq!(roots.as_slice(), &[0.5]);
+        let roots = solve_bezier_cubic(0.1875, -1.0, 1.0, 1e-9);
+        assert_eq!(roots.len(), 2);
+        for t in roots {
+            assert!((((1e-9 * t + 1.0) * t - 1.0) * t + 0.1875).abs() < 1e-11);
         }
     }
 

@@ -12,7 +12,7 @@ use crate::{Line, QuadSpline, Vec2};
 use arrayvec::ArrayVec;
 
 use crate::common::{
-    GAUSS_LEGENDRE_COEFFS_8, GAUSS_LEGENDRE_COEFFS_8_HALF, GAUSS_LEGENDRE_COEFFS_16_HALF,
+    GAUSS_LEGENDRE_COEFFS_8_HALF, GAUSS_LEGENDRE_COEFFS_16_HALF,
     GAUSS_LEGENDRE_COEFFS_24_HALF, solve_bezier_cubic, solve_quadratic, solve_quartic,
 };
 use crate::{
@@ -625,12 +625,68 @@ fn arclen_quadrature_core(coeffs: &[(f64, f64)], dm: Vec2, dm1: Vec2, dm2: Vec2)
         .sum::<f64>()
 }
 
+// Total variation along a single axis. Split at the derivative roots
+// so a reversal adds distance instead of cancelling the previous leg.
+// Work in coordinates relative to the start to avoid large offsets.
+fn axis_arclen(a: f64, b: f64, c: f64, end: f64) -> f64 {
+    if (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0) {
+        return end.abs();
+    }
+    // Normalize extreme scales before forming the derivative coefficients.
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    if scale.is_finite() && scale > 0.0 && !(1e-150..=1e150).contains(&scale) {
+        return scale * axis_arclen(a / scale, b / scale, c / scale, end / scale);
+    }
+    let slope = b - a;
+    let bend = (c - b) - slope;
+    let mut length = 0.0;
+    let mut previous = 0.0;
+    for t in solve_quadratic(a, 2.0 * slope, bend) {
+        if t > 0.0 && t < 1.0 {
+            let position = t * (3.0 * a + t * (3.0 * slope + t * bend));
+            length += (position - previous).abs();
+            previous = position;
+        }
+    }
+    length + (end - previous).abs()
+}
+
+#[inline(never)]
+fn stationary_length(dm1: Vec2, dm2: Vec2, accuracy: f64) -> Option<f64> {
+    // With u = 2t - 1, the derivative is 3 (dm + dm1 u + dm2 u^2).
+    // At a symmetric stationary midpoint the length reduces to
+    // 3 integral_0^1 u sqrt(A + B u^2) du, where A = |dm1|^2 and
+    // B = |dm2|^2. Factor the difference of cubes to avoid cancellation.
+    if dm1.dot(dm2) == 0.0 {
+        let a = dm1.hypot2();
+        let b = dm2.hypot2();
+        let lo = a.sqrt();
+        let hi = (a + b).sqrt();
+        if a + b >= f64::MIN_POSITIVE && hi * (64.0 * f64::EPSILON) < accuracy {
+            return Some(hi + lo * (lo / (hi + lo)));
+        }
+    }
+    None
+}
+
 fn arclen_rec(c: &CubicBez, accuracy: f64, depth: usize) -> f64 {
+    arclen_step(c, accuracy, depth, c.edge_vectors())
+}
+
+fn arclen_step(c: &CubicBez, accuracy: f64, depth: usize, edges: [Vec2; 3]) -> f64 {
     let d03 = c.p3 - c.p0;
-    let d01 = c.p1 - c.p0;
-    let d12 = c.p2 - c.p1;
-    let d23 = c.p3 - c.p2;
-    let lp_lc = d01.hypot() + d12.hypot() + d23.hypot() - d03.hypot();
+    let [d01, d12, d23] = edges;
+    let chord = d03.hypot();
+    let polygon = d01.hypot() + d12.hypot() + d23.hypot();
+    let lp_lc = polygon - chord;
+    // The curve length lies between the chord and the control polygon.
+    // Leave room for rounding when their lengths nearly agree.
+    if lp_lc + 16.0 * f64::EPSILON * polygon < accuracy * 0.25
+        && lp_lc >= 0.0
+        && lp_lc <= polygon * 1e-7
+    {
+        return chord + lp_lc * 0.5;
+    }
     let dd1 = d12 - d01;
     let dd2 = d23 - d12;
     // It might be faster to do direct multiplies, the data dependencies would be shorter.
@@ -639,19 +695,31 @@ fn arclen_rec(c: &CubicBez, accuracy: f64, depth: usize) -> f64 {
     let dm1 = 0.5 * (dd2 + dd1); // second derivative at midpoint
     let dm2 = 0.25 * (dd2 - dd1); // 0.5 * (third derivative at midpoint)
 
-    let est = GAUSS_LEGENDRE_COEFFS_8
-        .iter()
-        .map(|&(wi, xi)| {
-            wi * {
-                let d_norm2 = (dm + dm1 * xi + dm2 * (xi * xi)).hypot2();
-                let dd_norm2 = (dm1 + dm2 * (2.0 * xi)).hypot2();
-                dd_norm2 / d_norm2
-            }
-        })
-        .sum::<f64>();
+    if dm.x == 0.0 && dm.y == 0.0 {
+        if let Some(length) = stationary_length(dm1, dm2, accuracy) {
+            return length;
+        }
+    }
+
+    // The error estimate and the eight-point rule share the same nodes.
+    // Pair symmetric nodes and reuse squared speeds if this rule suffices.
+    let mut speeds = [(0.0, 0.0); 4];
+    let mut est = 0.0;
+    for (&(weight, x), pair) in GAUSS_LEGENDRE_COEFFS_8_HALF.iter().zip(&mut speeds) {
+        let even = dm + dm2 * (x * x);
+        let odd = dm1 * x;
+        let slope = dm2 * (2.0 * x);
+        *pair = ((even - odd).hypot2(), (even + odd).hypot2());
+        est += weight * ((dm1 - slope).hypot2() / pair.0);
+        est += weight * ((dm1 + slope).hypot2() / pair.1);
+    }
     let est_gauss8_error = (est.powi(3) * 2.5e-6).min(3e-2) * lp_lc;
     if est_gauss8_error < accuracy {
-        return arclen_quadrature_core(GAUSS_LEGENDRE_COEFFS_8_HALF, dm, dm1, dm2);
+        return GAUSS_LEGENDRE_COEFFS_8_HALF
+            .iter()
+            .zip(speeds)
+            .map(|(&(w, _), (a, b))| (1.5 * w) * (a.sqrt() + b.sqrt()))
+            .sum();
     }
     let est_gauss16_error = (est.powi(6) * 1.5e-11).min(9e-3) * lp_lc;
     if est_gauss16_error < accuracy {
@@ -671,7 +739,27 @@ impl ParamCurveArclen for CubicBez {
     /// This is an adaptive subdivision approach using Legendre-Gauss quadrature
     /// in the base case, and an error estimate to decide when to subdivide.
     fn arclen(&self, accuracy: f64) -> f64 {
-        arclen_rec(self, accuracy, 0)
+        self.length_from_edges(accuracy, self.edge_vectors())
+    }
+}
+
+impl CubicBez {
+    #[inline]
+    pub(crate) fn edge_vectors(&self) -> [Vec2; 3] {
+        [self.p1 - self.p0, self.p2 - self.p1, self.p3 - self.p2]
+    }
+
+    #[inline]
+    pub(crate) fn length_from_edges(&self, accuracy: f64, edges: [Vec2; 3]) -> f64 {
+        let (a, b, c, d) = (self.p0, self.p1, self.p2, self.p3);
+        let [first, mid, last] = edges;
+        if a.y == b.y && b.y == c.y && c.y == d.y {
+            return axis_arclen(first.x, mid.x, last.x, d.x - a.x);
+        }
+        if a.x == b.x && b.x == c.x && c.x == d.x {
+            return axis_arclen(first.y, mid.y, last.y, d.y - a.y);
+        }
+        arclen_step(self, accuracy, 0, edges)
     }
 }
 
@@ -699,6 +787,33 @@ impl ParamCurveNearest for CubicBez {
                 *r_best = Some(r);
                 *t_best = t;
             }
+        }
+
+        // An endpoint is the unique projection onto the control hull if
+        // every other vertex is strictly behind its supporting plane.
+        // Use a conservative dot-product margin. Ties, cancellation and
+        // subnormal values fall through to the polynomial solver.
+        #[inline]
+        fn behind(v: Vec2, edge: Vec2) -> bool {
+            let x = v.x * edge.x;
+            let y = v.y * edge.y;
+            x + y > (x.abs() + y.abs()) * (16.0 * f64::EPSILON) + f64::MIN_POSITIVE
+        }
+
+        let start = self.p0 - p;
+        let end = self.p3 - p;
+        let chord = self.p3 - self.p0;
+        if behind(start, chord)
+            && behind(start, self.p1 - self.p0)
+            && behind(start, self.p2 - self.p0)
+        {
+            return Nearest { t: 0.0, distance_sq: start.hypot2() };
+        }
+        if behind(end, -chord)
+            && behind(end, self.p2 - self.p3)
+            && behind(end, self.p1 - self.p3)
+        {
+            return Nearest { t: 1.0, distance_sq: end.hypot2() };
         }
 
         let mut r_best = None;
@@ -742,6 +857,13 @@ impl ParamCurveCurvature for CubicBez {}
 
 impl ParamCurveExtrema for CubicBez {
     fn extrema(&self) -> ArrayVec<f64, MAX_EXTREMA> {
+        Self::extrema_from_edges(self.edge_vectors())
+    }
+}
+
+impl CubicBez {
+    #[inline]
+    pub(crate) fn extrema_from_edges(edges: [Vec2; 3]) -> ArrayVec<f64, MAX_EXTREMA> {
         fn one_coord(result: &mut ArrayVec<f64, MAX_EXTREMA>, d0: f64, d1: f64, d2: f64) {
             let a = d0 - 2.0 * d1 + d2;
             let b = 2.0 * (d1 - d0);
@@ -754,9 +876,7 @@ impl ParamCurveExtrema for CubicBez {
             }
         }
         let mut result = ArrayVec::new();
-        let d0 = self.p1 - self.p0;
-        let d1 = self.p2 - self.p1;
-        let d2 = self.p3 - self.p2;
+        let [d0, d1, d2] = edges;
         one_coord(&mut result, d0.x, d1.x, d2.x);
         one_coord(&mut result, d0.y, d1.y, d2.y);
         result.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -837,6 +957,26 @@ mod tests {
     };
 
     #[test]
+    fn nearest_endpoint_and_support_plane_boundaries() {
+        let c = CubicBez::new((0., 0.), (1., 2.), (2., -2.), (3., 0.));
+        for (p, t) in [(Point::new(-1., 0.), 0.), (Point::new(4., 0.), 1.)] {
+            let n = c.nearest(p, 1e-9);
+            assert_eq!(n.t, t);
+            assert_eq!(n.distance_sq, 1.);
+        }
+        let mid = c.nearest(Point::new(1.5, 0.), 1e-9);
+        assert!((mid.t - 0.5).abs() < 1e-8);
+        let looped = CubicBez::new((0., 0.), (1., 2.), (-1., 2.), (0., 0.));
+        let n = looped.nearest(Point::new(0., 2.), 1e-9);
+        assert!((n.t - 0.5).abs() < 1e-8);
+        assert!((n.distance_sq - 0.25).abs() < 1e-8);
+        // A chord alone would select the start, but a control point doubles back.
+        let back = CubicBez::new((0., 0.), (-2., 0.), (2., 1.), (3., 0.));
+        let n = back.nearest(Point::new(-0.4, 0.), 1e-9);
+        assert!(n.t > 0. && n.distance_sq < 0.16);
+    }
+
+    #[test]
     fn cubicbez_deriv() {
         // y = x^2
         let c = CubicBez::new(
@@ -856,6 +996,54 @@ mod tests {
             let d_approx = (p1 - p) * delta.recip();
             let d = deriv.eval(t).to_vec2();
             assert!((d - d_approx).hypot() < delta * 2.0);
+        }
+    }
+
+    #[test]
+    fn stationary_midpoint_length() {
+        let expected = 2.0 * 2.0_f64.sqrt() - 1.0;
+        for (x, y) in [(1.0_f64, 0.), (0., -1.), (3., 4.)] {
+            let c = CubicBez::new((0., 0.), (x - y, y + x), (-y, x), (x, y));
+            assert!((c.arclen(1e-10) - expected * x.hypot(y)).abs() < 1e-10);
+        }
+        let skewed = CubicBez::new((0., 0.), (1., 1.), (0.01, 1.), (1., 0.));
+        let (l, r) = skewed.subdivide();
+        let reference = l.arclen(1e-12) + r.arclen(1e-12);
+        assert!((skewed.arclen(1e-8) - reference).abs() < 1e-8);
+    }
+
+    #[test]
+    fn axis_length_counts_each_reversal() {
+        let origin = 1e12;
+        let vertical = CubicBez::new(
+            (4., origin),
+            (4., origin + 1.),
+            (4., origin + 1.),
+            (4., origin),
+        );
+        assert!((vertical.arclen(1e-12) - 1.5).abs() < 1e-12);
+        for scale in [1e-305_f64, 1.0, -1.0, 1e307] {
+            let c = CubicBez::new((0., 4.), (scale, 4.), (-scale, 4.), (0., 4.));
+            let length = c.arclen(1e-12) / scale.abs();
+            assert!((length - 2.0 / 3.0_f64.sqrt()).abs() < 1e-12);
+        }
+        let p = (1., 1.);
+        assert_eq!(CubicBez::new(p, p, p, p).arclen(1e-9), 0.);
+    }
+
+    #[test]
+    fn length_bounds_and_reversal() {
+        for h in [1e-5, 0.01, 1., 10.] {
+            let c = CubicBez::new((0., 0.), (0., h), (h, h), (h, 0.));
+            let reversed = CubicBez::new(c.p3, c.p2, c.p1, c.p0);
+            let flat = CubicBez::new((0., 0.), (0.25, h), (0.75, -h), (1., 0.));
+            for tol in [1e-4, 1e-8, 1e-11] {
+                assert!((c.arclen(tol) - 2. * h).abs() < tol);
+                assert!((reversed.arclen(tol) - 2. * h).abs() < tol);
+                let length = flat.arclen(tol);
+                assert!(length >= 1.);
+                assert!((length - flat.arclen(1e-13)).abs() <= tol);
+            }
         }
     }
 

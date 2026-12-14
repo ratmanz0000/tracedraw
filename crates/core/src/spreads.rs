@@ -371,17 +371,27 @@ impl Document {
             };
             let mut copies = Vec::new();
             for layer in src.layers.iter().filter(|l| l.visible && l.printable) {
-                for s in layer.shapes.iter().filter(|s| s.visible) {
-                    let b = s.visual_bounds();
-                    let moved = t.transform_rect_bbox(b);
-                    if moved.x0 < reach.x1
-                        && moved.x1 > reach.x0
-                        && moved.y0 < reach.y1
-                        && moved.y1 > reach.y0
-                    {
-                        let mut c = s.clone();
-                        shift(&mut c, t);
-                        copies.push(c);
+                // Pack only visible bounds and preserve layer order.
+                let mut bounds = [Rect::ZERO; 64];
+                for group in layer.shapes.chunks(bounds.len()) {
+                    let visible = group.iter().filter(|s| s.visible);
+                    let mut count = 0;
+                    for (slot, shape) in bounds.iter_mut().zip(visible.clone()) {
+                        *slot = shape.visual_bounds();
+                        count += 1;
+                    }
+                    let Some(active) = bounds.get_mut(..count) else { continue };
+                    t.transform_rect_bboxes(active);
+                    for (s, moved) in visible.zip(active) {
+                        if moved.x0 < reach.x1
+                            && moved.x1 > reach.x0
+                            && moved.y0 < reach.y1
+                            && moved.y1 > reach.y0
+                        {
+                            let mut c = s.clone();
+                            shift(&mut c, t);
+                            copies.push(c);
+                        }
                     }
                 }
             }
@@ -1326,6 +1336,20 @@ mod tests {
         s.stroke = None;
         doc.pages[1].layers[0].shapes.push(s);
         (doc, sid)
+    }
+
+    #[test]
+    fn spread_overhang_batches_skip_hidden_shapes_and_keep_the_tail() {
+        let (mut doc, _) = facing_doc();
+        let source = doc.pages[1].layers[0].shapes[0].clone();
+        for i in 1..=64 {
+            let mut s = source.clone();
+            s.id = doc.ids_mut().shape();
+            s.visible = i % 2 == 0;
+            doc.pages[1].layers[0].shapes.push(s);
+        }
+        let out = doc.with_spread_overhangs(0.0);
+        assert_eq!(out.pages[2].layers[0].shapes.len(), 33);
     }
 
     /// The right page exported alone carries the part of the left

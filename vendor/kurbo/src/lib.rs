@@ -124,6 +124,7 @@ mod bezpath;
 mod circle;
 pub mod common;
 mod cubicbez;
+mod cubic_batch;
 mod ellipse;
 mod expand;
 mod fit;
@@ -159,6 +160,7 @@ pub use crate::bezpath::{
     segments,
 };
 pub use crate::circle::{Circle, CirclePathIter, CircleSegment};
+pub use crate::cubic_batch::CubicBatch;
 pub use crate::cubicbez::{CubicBez, CubicBezIter, CuspType, cubics_to_quadratic_splines};
 pub use crate::ellipse::Ellipse;
 pub use crate::expand::{Diagonal2, expand_path, expand_path_signed};

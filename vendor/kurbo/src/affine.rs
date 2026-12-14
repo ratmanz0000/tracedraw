@@ -435,6 +435,43 @@ impl Affine {
         ])
     }
 
+    /// Transform a slice of bounding rectangles in place with one matrix.
+    ///
+    /// The returned bounds match [`Affine::transform_rect_bbox`] for each input.
+    /// Use this when many objects share a view transform.
+    pub fn transform_rect_bboxes(self, rects: &mut [Rect]) {
+        let [a, b, c, d, e, f] = self.0;
+        if self.is_finite() {
+            for r in rects {
+                if r.x0 <= r.x1 && r.y0 <= r.y1 {
+                    // Choose the endpoint for each term from the sign of its
+                    // coefficient. Keep the scalar order of operations.
+                    let (x0, x1) = if a < 0.0 { (r.x1, r.x0) } else { (r.x0, r.x1) };
+                    let (y0, y1) = if c < 0.0 { (r.y1, r.y0) } else { (r.y0, r.y1) };
+                    let (u0, u1) = if b < 0.0 { (r.x1, r.x0) } else { (r.x0, r.x1) };
+                    let (v0, v1) = if d < 0.0 { (r.y1, r.y0) } else { (r.y0, r.y1) };
+                    let result = Rect::new(
+                        a * x0 + c * y0 + e,
+                        b * u0 + d * v0 + f,
+                        a * x1 + c * y1 + e,
+                        b * u1 + d * v1 + f,
+                    );
+                    *r = if result.x0 <= result.x1 && result.y0 <= result.y1 {
+                        result
+                    } else {
+                        self.transform_rect_bbox(*r)
+                    };
+                } else {
+                    *r = self.transform_rect_bbox(*r);
+                }
+            }
+        } else {
+            for r in rects {
+                *r = self.transform_rect_bbox(*r);
+            }
+        }
+    }
+
     /// Compute the bounding box of a transformed rectangle.
     ///
     /// Returns the minimal `Rect` that encloses the given `Rect` after affine transformation.
@@ -671,6 +708,55 @@ impl From<mint::ColumnMatrix2x3<f64>> for Affine {
 mod tests {
     use crate::{Affine, Point, Vec2};
     use std::f64::consts::PI;
+
+    #[test]
+    fn batch_bounds_match_corners() {
+        use crate::Rect;
+        let mut seed = 29_u64;
+        let mut sample = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            f64::from((seed >> 32) as u32) / 2147483648.0 - 1.0
+        };
+        for _ in 0..512 {
+            let m = Affine::new(core::array::from_fn(|_| sample()));
+            let mut rects = [Rect::default(); 128];
+            for r in &mut rects {
+                *r = Rect::from_points((sample(), sample()), (sample(), sample()));
+            }
+            let expected = rects.map(|r| m.transform_rect_bbox(r));
+            m.transform_rect_bboxes(&mut rects);
+            assert_eq!(rects, expected);
+        }
+    }
+
+    #[test]
+    fn batch_bounds_special_inputs() {
+        use crate::Rect;
+        for m in [
+            Affine::IDENTITY,
+            Affine::scale(0.0),
+            Affine::new([-2., 0., 0., 3., 2., -1.]),
+            Affine::new([2., 1., -3., 4., -1., 2.]),
+            Affine::scale(f64::NAN),
+            Affine::scale(f64::INFINITY),
+        ] {
+            m.transform_rect_bboxes(&mut []);
+            let mut rects = [
+                Rect::new(3., 1., -2., -3.),
+                Rect::new(1., 2., 1., 2.),
+                Rect::new(-f64::MAX, -f64::MAX, f64::MAX, f64::MAX),
+                Rect::new(0., 1., f64::INFINITY, 2.),
+                Rect::new(f64::NAN, 1., 3., 4.),
+            ];
+            let expected = rects.map(|r| m.transform_rect_bbox(r));
+            m.transform_rect_bboxes(&mut rects);
+            for (r, e) in rects.into_iter().zip(expected) {
+                for (x, y) in [(r.x0, e.x0), (r.y0, e.y0), (r.x1, e.x1), (r.y1, e.y1)] {
+                    assert!(x == y || (x.is_nan() && y.is_nan()));
+                }
+            }
+        }
+    }
 
     fn assert_near(p0: Point, p1: Point) {
         assert!((p1 - p0).hypot() < 1e-9, "{p0:?} != {p1:?}");
