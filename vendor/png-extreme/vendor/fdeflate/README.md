@@ -2,7 +2,9 @@
 
 Based on [fdeflate 0.3.7](https://github.com/image-rs/fdeflate/tree/c365c7e6ffa81feb2e1fb762eed7299f05c9b0ca).
 Modified src/decompress.rs to expand repeated matches by doubling, specialize
-four-byte runs, and retain fixed-width short copies. Includes boundary tests.
+four-byte runs, and retain fixed-width short copies. E4 also changes Huffman
+lookup scheduling, reuses shifted bits, and verifies a predicted bit offset
+before consuming any speculative result. Includes boundary tests.
 The test-only miniz_oxide dependency is updated to 0.8.9.
 Original licenses apply. Upstream README follows.
 

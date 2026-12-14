@@ -73,6 +73,7 @@ struct CompressedBlock {
     eof_code: u16,
     eof_mask: u16,
     eof_bits: u8,
+    predict_bit_16: bool,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -158,6 +159,7 @@ impl Decompressor {
                 eof_code: 0,
                 eof_mask: 0,
                 eof_bits: 0,
+                predict_bit_16: false,
             },
             header: BlockHeader {
                 hlit: 0,
@@ -272,6 +274,7 @@ impl Decompressor {
                         chunk.copy_from_slice(&FIXED_DIST_TABLE);
                     }
                     self.compression.eof_bits = 7;
+                    self.compression.predict_bit_16 = true;
                     self.compression.eof_code = 0;
                     self.compression.eof_mask = 0x7f;
                 }
@@ -452,6 +455,16 @@ impl Decompressor {
         compression.eof_code = codes[256];
         compression.eof_mask = (1 << code_lengths[256]) - 1;
         compression.eof_bits = code_lengths[256];
+        // Sample 111 of 4096 slots once per dynamic block. An odd stride
+        // spans all low-bit prefixes. The threshold is a heuristic for tables
+        // rich in eight-bit entries, never a condition for correctness.
+        compression.predict_bit_16 = compression
+            .litlen_table
+            .iter()
+            .step_by(37)
+            .filter(|e| **e as u8 == 8 && **e & LITERAL_ENTRY != 0)
+            .count()
+            >= 40;
 
         // Build the distance code table.
         let lengths = &code_lengths[288..320];
@@ -475,7 +488,7 @@ impl Decompressor {
         Ok(())
     }
 
-    fn read_compressed(
+    fn read_compressed<const PREDICT: bool>(
         &mut self,
         remaining_input: &mut &[u8],
         output: &mut [u8],
@@ -504,36 +517,50 @@ impl Decompressor {
             let mut bits;
             let mut litlen_code_bits = litlen_entry as u8;
             if litlen_entry & LITERAL_ENTRY != 0 {
-                let litlen_entry2 = self.compression.litlen_table
-                    [(self.buffer >> litlen_code_bits & 0xfff) as usize];
+                // Issue an independent read while the second index is pending.
+                // Only the verified offset below may affect the output.
+                let guess = if PREDICT {
+                    self.compression.litlen_table[((self.buffer >> 16) & 0xfff) as usize]
+                } else {
+                    0
+                };
+                let after_one = self.buffer >> litlen_code_bits;
+                let litlen_entry2 = self.compression.litlen_table[(after_one & 0xfff) as usize];
                 let litlen_code_bits2 = litlen_entry2 as u8;
-                let litlen_entry3 = self.compression.litlen_table
-                    [(self.buffer >> (litlen_code_bits + litlen_code_bits2) & 0xfff) as usize];
-                let litlen_code_bits3 = litlen_entry3 as u8;
-                let litlen_entry4 = self.compression.litlen_table[(self.buffer
-                    >> (litlen_code_bits + litlen_code_bits2 + litlen_code_bits3)
-                    & 0xfff)
-                    as usize];
-
                 let advance_output_bytes = ((litlen_entry & 0xf00) >> 8) as usize;
                 output[output_index] = (litlen_entry >> 16) as u8;
                 output[output_index + 1] = (litlen_entry >> 24) as u8;
                 output_index += advance_output_bytes;
 
                 if litlen_entry2 & LITERAL_ENTRY != 0 {
+                    let after_two = after_one >> litlen_code_bits2;
+                    let litlen_entry3 = if PREDICT && litlen_code_bits + litlen_code_bits2 == 16 {
+                        guess
+                    } else {
+                        self.compression.litlen_table[(after_two & 0xfff) as usize]
+                    };
+                    let litlen_code_bits3 = litlen_entry3 as u8;
                     let advance_output_bytes2 = ((litlen_entry2 & 0xf00) >> 8) as usize;
                     output[output_index] = (litlen_entry2 >> 16) as u8;
                     output[output_index + 1] = (litlen_entry2 >> 24) as u8;
                     output_index += advance_output_bytes2;
 
                     if litlen_entry3 & LITERAL_ENTRY != 0 {
+                        let after_three = after_two >> litlen_code_bits3;
+                        let litlen_entry4 =
+                            self.compression.litlen_table[(after_three & 0xfff) as usize];
                         let advance_output_bytes3 = ((litlen_entry3 & 0xf00) >> 8) as usize;
                         output[output_index] = (litlen_entry3 >> 16) as u8;
                         output[output_index + 1] = (litlen_entry3 >> 24) as u8;
                         output_index += advance_output_bytes3;
 
                         litlen_entry = litlen_entry4;
-                        self.consume_bits(litlen_code_bits + litlen_code_bits2 + litlen_code_bits3);
+                        // Reuse the shifted bits instead of shifting the original again.
+                        debug_assert!(
+                            self.nbits >= litlen_code_bits + litlen_code_bits2 + litlen_code_bits3
+                        );
+                        self.buffer = after_three;
+                        self.nbits -= litlen_code_bits + litlen_code_bits2 + litlen_code_bits3;
                         self.fill_buffer(remaining_input);
                         continue;
                     } else {
@@ -962,8 +989,11 @@ impl Decompressor {
                     self.read_code_lengths(&mut remaining_input)?;
                 }
                 State::CompressedData => {
-                    output_index =
-                        self.read_compressed(&mut remaining_input, output, output_index)?
+                    output_index = if self.compression.predict_bit_16 {
+                        self.read_compressed::<true>(&mut remaining_input, output, output_index)?
+                    } else {
+                        self.read_compressed::<false>(&mut remaining_input, output, output_index)?
+                    }
                 }
                 State::UncompressedData => {
                     // Drain any bytes from our buffer.
@@ -1186,11 +1216,62 @@ mod tests {
             eof_code: 0,
             eof_mask: 0,
             eof_bits: 0,
+            predict_bit_16: false,
         };
         Decompressor::build_tables(288, &FIXED_CODE_LENGTHS, &mut compression).unwrap();
 
         assert_eq!(compression.litlen_table[..512], FIXED_LITLEN_TABLE);
         assert_eq!(compression.dist_table[..32], FIXED_DIST_TABLE);
+    }
+
+    #[test]
+    fn prediction_changes_with_huffman_tree() {
+        let mut decoder = Decompressor::new();
+        let table = &mut decoder.compression;
+        Decompressor::build_tables(288, &FIXED_CODE_LENGTHS, table).unwrap();
+        assert!(table.predict_bit_16);
+        let mut sparse = [0u8; 320];
+        sparse[65] = 1;
+        sparse[256] = 1;
+        Decompressor::build_tables(257, &sparse, table).unwrap();
+        assert!(!table.predict_bit_16);
+        Decompressor::build_tables(288, &FIXED_CODE_LENGTHS, table).unwrap();
+        assert!(table.predict_bit_16);
+    }
+
+    #[test]
+    fn literal_boundaries_and_truncated_trailer() {
+        // A final fixed block with alternating eight and nine bit codes.
+        let raw: Vec<u8> = (0..1024)
+            .map(|i| [1, 2, 3, 143, 144, 255, 17, 19][i % 8])
+            .collect();
+        let mut bits = vec![1u8, 1, 0];
+        for &v in &raw {
+            let (code, width) = if v < 144 {
+                (48 + u16::from(v), 8)
+            } else {
+                (400 + u16::from(v) - 144, 9)
+            };
+            for k in (0..width).rev() {
+                bits.push(((code >> k) & 1) as u8);
+            }
+        }
+        bits.extend([0; 7]);
+        let mut stream = vec![0x78, 0x01];
+        for chunk in bits.chunks(8) {
+            stream.push(chunk.iter().enumerate().fold(0, |v, (k, b)| v | (*b << k)));
+        }
+        stream.extend(simd_adler32::adler32(&raw.as_slice()).to_be_bytes());
+        assert_eq!(decompress_to_vec(&stream).unwrap(), raw);
+        for step in [1, 2, 7, 8, 9, 13, 31, 64] {
+            assert_eq!(
+                decompress_by_chunks(&stream, std::iter::repeat(step), false).unwrap(),
+                raw
+            );
+        }
+        for cut in 1..=16 {
+            assert!(decompress_to_vec(&stream[..stream.len() - cut]).is_err());
+        }
     }
 
     #[test]
