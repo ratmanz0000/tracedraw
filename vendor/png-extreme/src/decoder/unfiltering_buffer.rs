@@ -245,7 +245,20 @@ impl UnfilteringBuffer {
         }
     }
 
-    fn curr_row_filter(&self) -> Result<RowFilter, DecodingError> {
+    // The output slice is separate from the inflater's history. The worker
+    // reconstructs the row there without mutating any lookback bytes.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn take_filtered(&mut self, dst: &mut [u8]) -> Result<RowFilter, DecodingError> {
+        let filter = self.curr_row_filter()?;
+        let start = self.current_start + 1;
+        dst.copy_from_slice(&self.data_stream[start..start + dst.len()]);
+        self.reset_prev_row();
+        self.current_start = start + dst.len();
+        self.debug_assert_invariants();
+        Ok(filter)
+    }
+
+    pub(super) fn curr_row_filter(&self) -> Result<RowFilter, DecodingError> {
         let filter = self.data_stream[self.current_start];
         RowFilter::from_u8(filter).ok_or(DecodingError::Format(
             FormatErrorInner::UnknownFilterMethod(filter).into(),

@@ -1,5 +1,7 @@
 mod interlace_info;
+mod parallel;
 mod preview;
+pub use parallel::{decode_batch, DecodeJob};
 mod read_decoder;
 pub(crate) mod stream;
 pub(crate) mod transform;
@@ -419,7 +421,23 @@ impl<R: BufRead + Seek> Reader<R> {
     ///
     /// Output lines will be written in row-major, packed matrix with width and height of the read
     /// frame (or subframe), all samples are in big endian byte order where this matters.
+    ///
+    /// On native multicore systems a large static frame may overlap inflation
+    /// and row reconstruction. Use [Self::next_frame_serial] to opt out.
     pub fn next_frame(&mut self, buf: &mut [u8]) -> Result<OutputInfo, DecodingError> {
+        self.next_frame_inner(buf, true)
+    }
+
+    /// Decode as in [Self::next_frame] without starting a worker thread.
+    pub fn next_frame_serial(&mut self, buf: &mut [u8]) -> Result<OutputInfo, DecodingError> {
+        self.next_frame_inner(buf, false)
+    }
+
+    fn next_frame_inner(
+        &mut self,
+        buf: &mut [u8],
+        _pipeline: bool,
+    ) -> Result<OutputInfo, DecodingError> {
         if self.remaining_frames == 0 {
             return Err(DecodingError::Parameter(
                 ParameterErrorKind::PolledAfterEndOfImage.into(),
@@ -478,6 +496,20 @@ impl<R: BufRead + Seek> Reader<R> {
                 .map(|info| info.line_number())
                 .unwrap_or(self.subframe.height);
 
+            #[cfg(not(target_family = "wasm"))]
+            if _pipeline
+                && already_done_rows == 0
+                && self.passthrough
+                && self.info().animation_control.is_none()
+                && self.info().frame_control.is_none()
+                && required_len >= 2 * 1024 * 1024
+                && output_info.height >= 64
+                && output_info.line_size >= 512
+            {
+                self.first_rows_and_pipeline(&mut buf[..required_len], output_info.line_size)?;
+                self.finish_decoding()?;
+                return Ok(output_info);
+            }
             for row in buf
                 .chunks_exact_mut(output_info.line_size)
                 .take(self.subframe.height as usize)
@@ -735,6 +767,22 @@ impl<R: BufRead + Seek> Reader<R> {
 
     /// Unfilter the next raw interlaced row into `self.unfiltering_buffer`.
     fn next_raw_interlaced_row(&mut self, rowlen: usize) -> Result<(), DecodingError> {
+        let in_place = self.prepare_row(rowlen)?;
+        self.unfilter_prepared(rowlen, in_place)
+    }
+
+    fn unfilter_prepared(&mut self, rowlen: usize, in_place: bool) -> Result<(), DecodingError> {
+        if in_place {
+            self.unfiltering_buffer
+                .unfilter_curr_row_in_place(rowlen, self.bpp)
+        } else {
+            self.unfiltering_buffer
+                .unfilter_curr_row_using_scratch_buffer(rowlen, self.bpp)
+        }
+    }
+
+    // False means the final row is readable but still in DEFLATE history.
+    fn prepare_row(&mut self, rowlen: usize) -> Result<bool, DecodingError> {
         // Read image data until we have at least one full row (but possibly more than one).
         while self.unfiltering_buffer.mutable_len_of_curr_row() < rowlen {
             if self.subframe.consumed_and_flushed {
@@ -754,16 +802,13 @@ impl<R: BufRead + Seek> Reader<R> {
                     if e.kind() == std::io::ErrorKind::UnexpectedEof
                         && self.unfiltering_buffer.readable_len_of_curr_row() >= rowlen =>
                 {
-                    return self
-                        .unfiltering_buffer
-                        .unfilter_curr_row_using_scratch_buffer(rowlen, self.bpp);
+                    return Ok(false);
                 }
                 Err(other_error) => return Err(other_error),
             }
         }
 
-        self.unfiltering_buffer
-            .unfilter_curr_row_in_place(rowlen, self.bpp)
+        Ok(true)
     }
 }
 
