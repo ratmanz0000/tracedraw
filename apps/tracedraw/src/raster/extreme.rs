@@ -77,6 +77,11 @@ fn camera(view: &View, rect: Rect, ppp: f32) -> ViewTransform {
 
 // Each worker can return an older view. Reproject its picture into the
 // same snapped screen coordinates as the other layer, including at high DPI.
+fn project_front(view: &View, screen: Rect, ppp: f32, actual: ViewTransform, size: (u32, u32)) -> Rect {
+    let source = Rect::from_min_size(screen.min, vec2(size.0 as f32, size.1 as f32) / ppp);
+    project(view, source, ppp, actual)
+}
+
 fn project(view: &View, screen: Rect, ppp: f32, actual: ViewTransform) -> Rect {
     let now = camera(view, screen, ppp);
     let ratio = now.zoom / actual.zoom;
@@ -334,7 +339,10 @@ impl Direct {
                 None,
             ));
         };
-        let at = project(view, screen, ppp, actual);
+        // Keep the previous frame at its native pixel size while the
+        // worker reallocates the two targets for a resized window.
+        let (w, h) = self.canvas.front_size().unwrap_or((width, height));
+        let at = project_front(view, screen, ppp, actual, (w, h));
         Some((
             Frame {
                 background,
@@ -454,6 +462,9 @@ mod tests {
         };
         let actual = camera(&view, rect, 2.);
         assert_eq!(project(&view, rect, 2., actual), rect);
+        let larger = Rect::from_min_size(rect.min, vec2(600., 400.));
+        assert_eq!(project_front(&view, larger, 2., actual, (800, 600)), rect);
+        assert_eq!(project_front(&view, larger, 2., actual, (1200, 800)), larger);
         view.zoom = 8.;
         view.origin += vec2(3., -5.);
         let at = project(&view, rect, 2., actual);

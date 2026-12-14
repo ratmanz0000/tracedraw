@@ -214,6 +214,8 @@ fn select_bitmap_mode(
     Some(())
 }
 
+type RenderRequest = (ViewTransform, (u32, u32));
+
 struct Worker {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -230,7 +232,19 @@ impl Worker {
         height: u32,
         scene: MapScene,
     ) -> Option<Self> {
-        let targets = std::array::from_fn(|_| {
+        let targets = Self::make_targets(&device, width, height);
+        let renderer = MapRenderer::new(&device, targets.first()?).ok()?;
+        Some(Self {
+            device,
+            queue,
+            targets,
+            renderer,
+            scene,
+        })
+    }
+
+    fn make_targets(device: &wgpu::Device, width: u32, height: u32) -> [wgpu::Texture; 2] {
+        std::array::from_fn(|_| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Vello Extreme canvas"),
                 size: wgpu::Extent3d {
@@ -248,14 +262,6 @@ impl Worker {
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             })
-        });
-        let renderer = MapRenderer::new(&device, targets.first()?).ok()?;
-        Some(Self {
-            device,
-            queue,
-            targets,
-            renderer,
-            scene,
         })
     }
 
@@ -263,7 +269,7 @@ impl Worker {
         mut self,
         page: PageId,
         ctx: &Context,
-        requests: mpsc::Receiver<ViewTransform>,
+        requests: mpsc::Receiver<RenderRequest>,
         replies: mpsc::Sender<Ready>,
         prepared: Option<PreparedBase>,
     ) {
@@ -285,7 +291,7 @@ impl Worker {
         loop {
             // A new drag takes priority over speculative work. Never wait for
             // completion on the UI thread or submit a backlog of camera moves.
-            let view = if let Some((base, motion)) = idle {
+            let (view, size) = if let Some((base, motion)) = idle {
                 match requests.recv_timeout(Duration::from_millis(60)) {
                     Ok(view) => view,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -334,6 +340,21 @@ impl Worker {
             } else {
                 break;
             };
+            // A resize invalidates screen-space caches only. Retain the
+            // text outlines, world-space index, lower layers and bitmap mips.
+            if self.targets.first().is_some_and(|t| (t.width(), t.height()) != size) {
+                let targets = Self::make_targets(&self.device, size.0, size.1);
+                let Some(renderer) = targets.first().and_then(|t| MapRenderer::new(&self.device, t).ok()) else {
+                    break;
+                };
+                self.targets = targets;
+                self.renderer = renderer;
+                anchor = None;
+                slot = 0;
+                if crate::raster::edge_trace_enabled() {
+                    log::info!(target: "tracedraw::edge_trace", "extreme resize retained scene size={size:?}");
+                }
+            }
             let Some(t) = self.targets.get(slot) else {
                 break;
             };
@@ -407,7 +428,7 @@ struct Session {
     revision: u64,
     size: (u32, u32),
     state: RenderState,
-    requests: mpsc::Sender<ViewTransform>,
+    requests: mpsc::Sender<RenderRequest>,
     replies: mpsc::Receiver<Ready>,
     ids: [Option<TextureId>; 2],
     front: Option<(TextureId, ViewTransform)>,
@@ -429,7 +450,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn frame(&mut self, view: ViewTransform) -> Option<(TextureId, ViewTransform)> {
+    fn frame(&mut self, view: ViewTransform, size: (u32, u32)) -> Option<(TextureId, ViewTransform)> {
         if self.failed {
             return None;
         }
@@ -460,6 +481,16 @@ impl Session {
                         continue;
                     };
                     self.pending = false;
+                    let received = (texture.width(), texture.height());
+                    if received != self.size {
+                        let mut painter = self.state.renderer.write();
+                        for id in &mut self.ids {
+                            if let Some(old) = id.take() {
+                                painter.free_texture(&old);
+                            }
+                        }
+                        self.size = received;
+                    }
                     let id = self.ids.get_mut(slot)?.get_or_insert_with(|| {
                         let v = texture.create_view(&Default::default());
                         self.state.renderer.write().register_native_texture(
@@ -480,8 +511,8 @@ impl Session {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if !self.pending && self.front.is_none_or(|(_, v)| camera(v) != camera(view)) {
-            self.requests.send(view).ok()?;
+        if !self.pending && (size != self.size || self.front.is_none_or(|(_, v)| camera(v) != camera(view))) {
+            self.requests.send((view, size)).ok()?;
             self.pending = true;
         }
         self.front
@@ -535,6 +566,10 @@ impl Canvas {
         self.0.as_ref().is_some_and(|session| session.failed)
     }
 
+    pub(crate) fn front_size(&self) -> Option<(u32, u32)> {
+        self.0.as_ref().filter(|s| s.front.is_some()).map(|s| s.size)
+    }
+
     pub(crate) fn awaiting_first(&self) -> bool {
         self.0
             .as_ref()
@@ -579,7 +614,6 @@ impl Canvas {
             s.page != page
                 || s.revision != revision
                 || !Weak::ptr_eq(&s.doc, &weak)
-                || s.size != (width, height)
                 || s.state.device != state.device
         }) {
             self.0 = None;
@@ -675,6 +709,6 @@ impl Canvas {
                 failed: false,
             });
         }
-        self.0.as_mut()?.frame(view)
+        self.0.as_mut()?.frame(view, (width, height))
     }
 }

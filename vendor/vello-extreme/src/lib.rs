@@ -47,7 +47,7 @@ pub use wgpu30 as wgpu;
 
 /// Immutable geometry for ordered spatial queries. Keep paint data in the same order.
 pub struct Cmd {
-    path: kurbo::BezPath,
+    path: std::sync::Arc<kurbo::BezPath>,
     bbox: kurbo::Rect,
     stroke: f64,
 }
@@ -55,6 +55,11 @@ impl Cmd {
     /// The index pads the control box by twice the stroke width.
     /// Reject non-finite controls and widths.
     pub fn new(path: kurbo::BezPath, stroke: f64) -> Option<Self> {
+        Self::from_shared(std::sync::Arc::new(path), stroke)
+    }
+
+    /// Validate an existing immutable outline without copying its elements.
+    pub fn from_shared(path: std::sync::Arc<kurbo::BezPath>, stroke: f64) -> Option<Self> {
         let bbox = path.control_box();
         if !path.is_finite()
             || !stroke.is_finite()
@@ -65,6 +70,17 @@ impl Cmd {
         }
         Some(Self { path, bbox, stroke })
     }
+    /// Index an instance in page coordinates. The caller applies the same
+    /// translation when filling the local path. Stroke blocks use page paths.
+    pub fn translated_fill(&self, offset: kurbo::Vec2) -> Option<Self> {
+        let bbox = self.bbox + offset;
+        (self.stroke == 0. && bbox.is_finite()).then(|| Self {
+            path: self.path.clone(),
+            bbox,
+            stroke: 0.,
+        })
+    }
+
     pub fn path(&self) -> &kurbo::BezPath {
         &self.path
     }

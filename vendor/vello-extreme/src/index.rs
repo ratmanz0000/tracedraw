@@ -283,7 +283,7 @@ mod tests {
                 };
                 Cmd {
                     bbox,
-                    path: BezPath::new(),
+                    path: Arc::new(BezPath::new()),
                     stroke: 1.,
                 }
             })
@@ -315,7 +315,7 @@ mod tests {
         }
         let cmds = [Cmd {
             bbox: path.control_box(),
-            path,
+            path: Arc::new(path),
             stroke: 1.,
         }];
         let idx = Index::new(&cmds);

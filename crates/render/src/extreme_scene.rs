@@ -215,6 +215,7 @@ impl BitmapBase {
 }
 
 struct Style {
+    shift: vello_extreme::kurbo::Vec2,
     paint: Color,
     pair: Option<(Color, bool, f32)>,
     pen: Option<Pen>,
@@ -370,7 +371,35 @@ fn page_geometry(s: &Shape, remaining: &mut usize) -> Option<BezPath> {
     convert_path(&s.page_path(), remaining, |el| el)
 }
 
+#[derive(Default)]
+struct Instances(std::collections::HashMap<usize, Cmd>);
+
+impl Instances {
+    fn place(&mut self, path: Arc<BezPath>, shift: vello_extreme::kurbo::Vec2) -> Option<Cmd> {
+        // Each entry retains the Arc, so its address cannot be recycled
+        // during this build. No text or font state survives a new scene.
+        let id = Arc::as_ptr(&path) as usize;
+        if let Some(cmd) = self.0.get(&id) {
+            return cmd.translated_fill(shift);
+        }
+        let cmd = Cmd::from_shared(path, 0.)?;
+        let placed = cmd.translated_fill(shift)?;
+        self.0.insert(id, cmd);
+        Some(placed)
+    }
+}
+
 fn prepare(s: &Shape, fill_open: bool, remaining: &mut usize) -> Option<Option<(Cmd, Style)>> {
+    prepare_instance(s, fill_open, remaining, None)
+}
+
+fn prepare_instance(
+    s: &Shape,
+    fill_open: bool,
+    remaining: &mut usize,
+    instances: Option<&mut Instances>,
+) -> Option<Option<(Cmd, Style)>> {
+    use tracedraw_core::document::{text_layout_shift, text_outline::{shared_outline, TextRequest}};
     let fill = match s.fill {
         Fill::Solid(c) if fill_open || !s.kind.is_open_curve() => Some(c),
         _ => None,
@@ -378,13 +407,32 @@ fn prepare(s: &Shape, fill_open: bool, remaining: &mut usize) -> Option<Option<(
     if s.opacity == 0. || (fill.is_none() && s.stroke.is_none()) {
         return Some(None);
     }
-    let geometry = page_geometry(s, remaining)?;
-    if geometry.elements().is_empty() {
-        return Some(None);
-    }
     let stroke = s.stroke.as_ref();
     let width = stroke.map_or(0., |p| p.width);
-    let cmd = Cmd::new(geometry, width)?;
+    let mut shift = vello_extreme::kurbo::Vec2::ZERO;
+    let shared = instances.and_then(|cache| {
+        let ShapeKind::Text { origin, on_path: None, .. } = &s.kind else { return None };
+        if s.transform != Affine::IDENTITY || stroke.is_some() {
+            return None;
+        }
+        let req = TextRequest::from_kind(&s.kind)?;
+        let path = shared_outline(&req)?;
+        shift = text_layout_shift(*origin, req.frame, false, req.para.columns_from_right()).translation();
+        Some((cache, path))
+    });
+    let cmd = if let Some((cache, path)) = shared {
+        if path.elements().is_empty() {
+            return Some(None);
+        }
+        *remaining = remaining.checked_sub(path.elements().len())?;
+        cache.place(path, shift)?
+    } else {
+        let geometry = page_geometry(s, remaining)?;
+        if geometry.elements().is_empty() {
+            return Some(None);
+        }
+        Cmd::new(geometry, width)?
+    };
     let pen = stroke.map(|p| {
         let cap = match p.cap {
             LCap::Butt => Cap::Butt,
@@ -423,6 +471,7 @@ fn prepare(s: &Shape, fill_open: bool, remaining: &mut usize) -> Option<Option<(
     Some(Some((
         cmd,
         Style {
+            shift,
             paint,
             pair,
             pen,
@@ -829,12 +878,24 @@ impl MapScene {
         } else {
             None
         };
+        let mut instances = Instances::default();
+        let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
+        let started = trace.then(std::time::Instant::now);
         for s in visible_suffix {
-            if let Some((cmd, style)) = prepare(s, doc.metadata.fill_open_curves, &mut remaining)? {
+            if let Some((cmd, style)) = prepare_instance(
+                s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances),
+            )? {
                 styles.push(style);
                 commands.push(cmd);
             }
         }
+        if let Some(started) = started {
+            let placed = styles.iter().filter(|s| s.shift != vello_extreme::kurbo::Vec2::ZERO).count();
+            log::info!(target: "tracedraw::edge_trace",
+                "extreme paths elapsed_ms={} shifted={} unique_outlines={} commands={}",
+                started.elapsed().as_millis(), placed, instances.0.len(), commands.len());
+        }
+        drop(instances);
         if commands.is_empty() && !empty_suffix && !has_matrix() {
             return None;
         }
@@ -964,6 +1025,7 @@ impl MapScene {
                 if stroke.width <= Stroke::HAIRLINE + 1e-9 || stroke.width * z < 1. {
                     stroke.width = 1. / z;
                 }
+                let extent = 4. * stroke.width;
                 scene.set_stroke(stroke);
                 if let Some((ink, behind, opacity)) = style.pair {
                     // Isolate the pair so overlapping paint gets opacity once.
@@ -983,12 +1045,27 @@ impl MapScene {
                     if opacity < 1. {
                         scene.pop_layer();
                     }
+                } else if cmd.path().elements().len() >= 1000 {
+                    // The index only trims a single open subpath. Keep full
+                    // segments and room for the widest allowed join and AA.
+                    let visible = view.inflate(extent, extent);
+                    let clipped = self.index.clip(id, cmd.path(), visible);
+                    let path = clipped.as_ref().unwrap_or_else(|| cmd.path());
+                    if !path.elements().is_empty() {
+                        scene.stroke_path(path);
+                    }
                 } else {
                     scene.stroke_path(cmd.path());
                 }
             } else {
                 scene.set_fill_rule(style.rule);
-                scene.fill_path(cmd.path());
+                if style.shift != vello_extreme::kurbo::Vec2::ZERO {
+                    scene.set_transform(screen * Transform::translate(style.shift));
+                    scene.fill_path(cmd.path());
+                    scene.set_transform(screen);
+                } else {
+                    scene.fill_path(cmd.path());
+                }
             }
         }
     }
@@ -1030,6 +1107,44 @@ mod tests {
         shape.fill = Fill::Solid(Ink::rgb8(red, 20, 50));
         shape.opacity = 0.5;
         shape
+    }
+
+    #[test]
+    fn road_blocks_keep_visible_segments_and_protect_closed_paths() {
+        let mut road = BezPath::new();
+        road.move_to((0., 1.));
+        for x in 1..5000 {
+            road.line_to((x as f64, 1.));
+        }
+        let mut closed = road.clone();
+        closed.close_path();
+        let index = Index::from_shared(vec![
+            Cmd::new(road, 1.).unwrap(),
+            Cmd::new(closed, 1.).unwrap(),
+        ].into());
+        let view = Bounds::new(2000., 0., 2100., 10.).inflate(4., 4.);
+        let clipped = index.clip(0, index.commands()[0].path(), view).unwrap();
+        assert!(clipped.elements().len() < 256);
+        assert!(clipped.control_box().x0 < view.x0 && clipped.control_box().x1 > view.x1);
+        assert!(index.clip(1, index.commands()[1].path(), view).is_none());
+    }
+
+    #[test]
+    fn shared_labels_keep_one_path_and_distinct_index_bounds() {
+        use vello_extreme::kurbo::Vec2;
+        let mut path = BezPath::new();
+        path.move_to((1., 2.));
+        path.line_to((4., 5.));
+        let path = Arc::new(path);
+        let mut cache = Instances::default();
+        let a = cache.place(path.clone(), Vec2::new(10., 30.)).unwrap();
+        let b = cache.place(path.clone(), Vec2::new(100., 300.)).unwrap();
+        assert!(std::ptr::eq(a.path(), b.path()));
+        assert_eq!(a.bounds(), Bounds::new(11., 32., 14., 35.));
+        assert_eq!(cache.0.len(), 1);
+        assert!(cache.place(path, Vec2::new(f64::NAN, 0.)).is_none());
+        let index = Index::from_shared(vec![a,b].into());
+        assert_eq!(index.query(Bounds::new(101., 302., 104., 305.)), vec![1]);
     }
 
     #[test]
