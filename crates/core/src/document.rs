@@ -8868,6 +8868,63 @@ impl Document {
         self.ids = ids;
     }
 
+    /// Make a render snapshot with only the first `end` layers populated
+    /// on one page. The caller must first rule out references from those
+    /// layers into the omitted shapes. Keep every layer slot and all IDs
+    /// stable, without cloning the omitted geometry even temporarily.
+    pub fn clone_with_layer_prefix(&self, id: PageId, end: usize) -> Option<Self> {
+        let at = self.pages.iter().position(|p| p.id == id)?;
+        let (before, rest) = self.pages.split_at_checked(at)?;
+        let (target, after) = rest.split_first()?;
+        let (lower, upper) = target.layers.split_at_checked(end)?;
+        let mut layers = Vec::with_capacity(target.layers.len());
+        layers.extend_from_slice(lower);
+        layers.extend(upper.iter().map(|layer| Layer {
+            name: layer.name.clone(),
+            visible: false,
+            shapes: Vec::new(),
+            page_range: layer.page_range.clone(),
+            ..*layer
+        }));
+        let mut pages = Vec::with_capacity(self.pages.len());
+        pages.extend_from_slice(before);
+        pages.push(Page {
+            name: target.name.clone(),
+            layers,
+            guides: target.guides.clone(),
+            background: target.background.clone(),
+            ..*target
+        });
+        pages.extend_from_slice(after);
+        Some(Self {
+            title: self.title.clone(),
+            pages,
+            ids: self.ids.clone(),
+            master: self.master.clone(),
+            master_guides: self.master_guides.clone(),
+            master_guides_hidden: self.master_guides_hidden,
+            page_guides_hidden: self.page_guides_hidden.clone(),
+            object_styles: self.object_styles.clone(),
+            defaults: self.defaults.clone(),
+            color_styles: self.color_styles.clone(),
+            symbols: self.symbols.clone(),
+            metadata: self.metadata.clone(),
+            palette: self.palette.clone(),
+            palette_names: self.palette_names.clone(),
+            time_tracker: self.time_tracker.clone(),
+            saved_view: self.saved_view,
+            selection_groups: self.selection_groups.clone(),
+            fonts: self.fonts.clone(),
+            cmyk_profile: self.cmyk_profile.clone(),
+            inks: self.inks.clone(),
+            comments: self.comments.clone(),
+            gk42: self.gk42.clone(),
+            data: self.data.clone(),
+            layer_colors: self.layer_colors.clone(),
+            find_hint: self.find_hint.clone(),
+        })
+    }
+
     pub fn page(&self, id: PageId) -> Result<&Page> {
         self.pages
             .iter()
@@ -9957,13 +10014,25 @@ impl Document {
         // a drawing of a couple of hundred nested groups, which the file
         // may hold (MAX_JSON_DEPTH), overflowed the stack and ended the
         // program. A deep file is read on a thread of its own with room.
-        if json_depth(s) > SHALLOW_JSON_DEPTH {
-            return on_deep_stack(|| Self::from_json_here(s));
-        }
-        Self::from_json_here(s)
+        Self::read_scanned(s, scan_json::<true>(s.as_bytes()))
     }
 
-    fn from_json_here(s: &str) -> Result<Self> {
+    /// Read the document and its original version together. Noncanonical
+    /// version fields use the same migration rules as tdraw_text_version.
+    pub fn from_json_with_version(s: &str) -> Result<(Self, u32)> {
+        let scan = scan_json::<true>(s.as_bytes());
+        let version = scan.packed_version(s).unwrap_or_else(|| tdraw_text_version(s));
+        Ok((Self::read_scanned(s, scan)?, version))
+    }
+
+    fn read_scanned(s: &str, scan: JsonScan) -> Result<Self> {
+        if scan.depth > SHALLOW_JSON_DEPTH {
+            return on_deep_stack(|| Self::from_json_here(s, scan));
+        }
+        Self::from_json_here(s, scan)
+    }
+
+    fn from_json_here(s: &str, scan: JsonScan) -> Result<Self> {
         // Read straight from the text when it can be: every step of
         // `migrate` keeps the layout, so a file of any version reads as
         // it is. A drawing's JSON taken in as a value first held several
@@ -9972,7 +10041,7 @@ impl Document {
         // this way (a number written as null, a wrong table) goes the
         // long way below, which mends what it can or says what is wrong.
         if STEPS_KEEP_LAYOUT {
-            if let Some(doc) = Self::from_json_text(s) {
+            if let Some(doc) = Self::from_json_scanned(s, scan) {
                 return Ok(doc.opened());
             }
         }
@@ -10002,12 +10071,15 @@ impl Document {
         Ok(doc.opened())
     }
 
-    /// The drawing `s` holds, read from the text without a JSON value in
-    /// between (#3833): first the table of pictures and fonts at its end
-    /// (the rest skipped over), then the drawing, its pictures looked up
-    /// in the table. `None` when the text does not read this way.
+    #[cfg(test)]
     fn from_json_text(s: &str) -> Option<Self> {
-        if json_depth(s) > MAX_JSON_DEPTH {
+        Self::from_json_scanned(s, scan_json::<true>(s.as_bytes()))
+    }
+
+    /// Read the table of pictures and fonts before the drawing (#3833).
+    /// The nesting scan already located the last field of a packed file.
+    fn from_json_scanned(s: &str, scan: JsonScan) -> Option<Self> {
+        if scan.depth > MAX_JSON_DEPTH {
             return None;
         }
         #[derive(Deserialize)]
@@ -10015,10 +10087,12 @@ impl Document {
             #[serde(default)]
             blobs: Vec<String>,
         }
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.disable_recursion_limit();
-        let table = Table::deserialize(&mut de).ok()?;
-        let _table = crate::bytes::ReadingTable::start(table.blobs);
+        let blobs = scan.packed_table(s).or_else(|| {
+            let mut de = serde_json::Deserializer::from_str(s);
+            de.disable_recursion_limit();
+            Some(Table::deserialize(&mut de).ok()?.blobs)
+        })?;
+        let _table = crate::bytes::ReadingTable::start(blobs);
         let mut de = serde_json::Deserializer::from_str(s);
         de.disable_recursion_limit();
         let doc = Document::deserialize(&mut de).ok()?;
@@ -10147,21 +10221,71 @@ fn json_depth(s: &str) -> usize {
 
 /// [`json_depth`] of JSON bytes.
 fn json_depth_of(s: &[u8]) -> usize {
+    scan_json::<false>(s).depth
+}
+
+struct JsonScan {
+    depth: usize,
+    table: Option<usize>,
+    version: Option<usize>,
+}
+
+impl JsonScan {
+    fn packed_version(&self, s: &str) -> Option<u32> {
+        let start = self.version?;
+        let rest = s.get(start..)?.strip_prefix(r#""format_version":"#)?;
+        let (number, _) = rest.split_once(',')?;
+        let n = serde_json::from_str::<u64>(number).ok()?;
+        let n = if n == SAME_AS_ZERO { 0 } else { n };
+        Some(n.min(u64::from(u32::MAX)) as u32)
+    }
+
+    fn packed_table(&self, s: &str) -> Option<Vec<String>> {
+        let start = self.table?;
+        let rest = s.get(start..)?.strip_prefix(r#""blobs":"#)?;
+        serde_json::from_str(rest.trim_end().strip_suffix('}')?).ok()
+    }
+}
+
+// The native writer puts the table last. Detect its key during the
+// mandatory depth check. Escaped or repeated top-level keys and other
+// layouts keep the general table reader. The full document is always
+// deserialized, including its trailing input check.
+fn scan_json<const TABLE: bool>(s: &[u8]) -> JsonScan {
     let (mut depth, mut deepest) = (0usize, 0usize);
     let mut in_string = false;
     let mut escaped = false;
-    for &b in s {
+    let mut table = None;
+    let mut version = None;
+    let mut ambiguous = false;
+    for (i, &b) in s.iter().enumerate() {
         if in_string {
             match b {
                 _ if escaped => escaped = false,
-                b'\\' => escaped = true,
+                b'\\' => {
+                    escaped = true;
+                    if TABLE && depth == 1 {
+                        ambiguous = true;
+                    }
+                }
                 b'"' => in_string = false,
                 _ => {}
             }
             continue;
         }
         match b {
-            b'"' => in_string = true,
+            b'"' => {
+                in_string = true;
+                if TABLE && depth == 1 {
+                    if let Some(tail) = s.get(i..) {
+                        if tail.starts_with(br#""blobs""#) {
+                            ambiguous |= table.replace(i).is_some();
+                        } else if tail.starts_with(br#""format_version""#) {
+                            ambiguous |= version.replace(i).is_some();
+                        }
+                    }
+                }
+            }
             b'{' | b'[' => {
                 depth += 1;
                 deepest = deepest.max(depth);
@@ -10170,7 +10294,11 @@ fn json_depth_of(s: &[u8]) -> usize {
             _ => {}
         }
     }
-    deepest
+    JsonScan {
+        depth: deepest,
+        table: if ambiguous { None } else { table },
+        version: if ambiguous { None } else { version },
+    }
 }
 
 /// A `.tdraw` file whose numbers are not all numbers, read with each
@@ -12224,6 +12352,64 @@ mod tests {
         }
         p.close_path();
         p
+    }
+
+    #[test]
+    fn combined_open_preserves_versions_and_fallbacks() {
+        let doc = Document::new("Version", crate::geometry::Size::new(100.0, 50.0));
+        let mut bytes = Vec::new();
+        doc.write_packed(&mut bytes).expect("write");
+        let text = String::from_utf8(bytes).expect("utf8");
+        let scan = scan_json::<true>(text.as_bytes());
+        assert_eq!(scan.packed_version(&text), Some(TDRAW_FORMAT_VERSION));
+        let field = format!(r#""format_version":{TDRAW_FORMAT_VERSION},"#);
+        for replacement in [
+            "",
+            r#""format_version":1,"#,
+            r#""format_version":5000000000,"#,
+            r#""format_version":2.5,"#,
+            r#""format\u005fversion":9,"#,
+            r#""format_version":4,"format_version":6,"#,
+        ] {
+            let other = text.replace(&field, replacement);
+            assert_ne!(other, text);
+            let (loaded, version) = Document::from_json_with_version(&other).expect("load");
+            assert_eq!(loaded, Document::from_json(&other).expect("reference"));
+            assert_eq!(version, tdraw_text_version(&other));
+        }
+        assert!(Document::from_json_with_version(&format!("{text}junk")).is_err());
+    }
+
+    #[test]
+    fn packed_table_scan_respects_strings_duplicates_and_nesting() {
+        let packed = r#"{"meta":{"blobs":["ignore"]},"name":"[{}]","blobs":["YXNk","YWJj"]}"#;
+        let scan = scan_json::<true>(packed.as_bytes());
+        assert_eq!(scan.depth, 3);
+        assert_eq!(scan.packed_table(packed).expect("table"), ["YXNk", "YWJj"]);
+        for text in [
+            r#"{"meta":{"blobs":[]}}"#,
+            r#"{"blobs":[],"blobs":["YXNk"]}"#,
+            r#"{"bl\u006fbs":[],"blobs":["YXNk"]}"#,
+            r#"{"blobs":[],"extra":true}"#,
+            r#"{"blobs":[1]}"#,
+            r#"{"blobs":[]}{ }"#,
+            r#"{"blobs":["missing end"]"#,
+        ] {
+            let scan = scan_json::<true>(text.as_bytes());
+            assert!(scan.packed_table(text).is_none(), "{text}");
+            assert_eq!(scan.depth, json_depth(text));
+        }
+        let doc = Document::new("Scan", crate::geometry::Size::new(100.0, 50.0));
+        let mut bytes = Vec::new();
+        doc.write_packed(&mut bytes).expect("write");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(scan_json::<true>(text.as_bytes()).packed_table(&text).is_some());
+        for replacement in [r#""bl\u006fbs":[]}"#, r#""blobs":[],"extra":true}"#] {
+            let other = text.replace(r#""blobs":[]}"#, replacement);
+            assert_ne!(other, text);
+            assert_eq!(Document::from_json_text(&other).expect("fallback").opened(), doc);
+        }
+        assert!(Document::from_json(&format!("{text}junk")).is_err());
     }
 
     #[test]

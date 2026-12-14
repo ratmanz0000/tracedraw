@@ -94,11 +94,14 @@ fn project(view: &View, screen: Rect, ppp: f32, actual: ViewTransform) -> Rect {
 
 fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry::Rect) -> Rect {
     let c = camera(view, screen, ppp);
+    // Match the CPU renderer's snap_upright, including at fractional DPI.
+    // Snapping just the camera leaves the far edge up to half a pixel
+    // out of phase when the bitmap has a fractional device-pixel extent.
     let at = |x: f64, y: f64| {
         screen.min
             + vec2(
-                (c.origin_x + x * c.zoom) as f32,
-                (c.origin_y - y * c.zoom) as f32,
+                (c.origin_x + x * c.zoom).round() as f32,
+                (c.origin_y - y * c.zoom).round() as f32,
             ) / ppp
     };
     Rect::from_min_max(at(r.x0, r.y1), at(r.x1, r.y0))
@@ -483,6 +486,24 @@ mod tests {
         let at = bitmap_rect(&view, screen, 2., r);
         assert_eq!(at.min, pos2(11.5, 20.));
         assert_eq!(at.max, pos2(31.5, 36.));
+    }
+
+    #[test]
+    fn resident_bitmap_snaps_both_edges_before_converting_to_points() {
+        let screen = Rect::from_min_size(pos2(10., 20.), vec2(100., 50.));
+        let mut view = View {
+            origin: screen.min,
+            zoom: 2.,
+        };
+        // At 125% DPI the device edges are (-0.75, -1.75) and (8.75, 6.25).
+        let bounds = tracedraw_core::geometry::Rect::new(-0.3, -2.5, 3.5, 0.7);
+        let at = bitmap_rect(&view, screen, 1.25, bounds);
+        assert_eq!(at.min, screen.min + vec2(-1., -2.) / 1.25);
+        assert_eq!(at.max, screen.min + vec2(9., 6.) / 1.25);
+        view.origin += vec2(4., -4.);
+        let moved = bitmap_rect(&view, screen, 1.25, bounds);
+        assert_eq!(moved.min, screen.min + vec2(4., -7.) / 1.25);
+        assert_eq!(moved.max, screen.min + vec2(14., 1.) / 1.25);
     }
 
     #[test]

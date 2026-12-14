@@ -189,6 +189,9 @@ pub struct Preview {
 struct PageBounds {
     #[cfg(not(target_arch = "wasm32"))]
     index_contours: bool,
+    // Visible top-level objects that may affect band margins, in paint order.
+    #[cfg(not(target_arch = "wasm32"))]
+    effect_positions: Option<Vec<PaintPosition>>,
     // Only immutable top-level shapes, keyed by address like the contour cache.
     #[cfg(not(target_arch = "wasm32"))]
     contour_casts: std::collections::HashMap<usize, std::sync::OnceLock<Option<Rect>>>,
@@ -532,13 +535,25 @@ fn prepare_page_boxes(
         Some(reach)
     }
     let mut map = PageBounds { index_contours: pan, ..Default::default() };
-    for layer in layers {
+    // Avoid retaining a second dense list for an effects-only drawing.
+    let count = layers.iter().filter(|l| l.visible).map(|l| l.shapes.len()).sum::<usize>();
+    let mut effects = (count >= 4096).then(Vec::new);
+    for (layer_at, layer) in layers.iter().enumerate() {
         if !layer.visible { continue; }
         // An owned temporary layer may be rebuilt before the next frame.
         let borrowed = matches!(layer, std::borrow::Cow::Borrowed(_));
         let mut top = Vec::with_capacity(layer.shapes.len());
-        for s in &layer.shapes {
+        for (i, s) in layer.shapes.iter().enumerate() {
             let reach = walk(s, Affine::IDENTITY, &mut map, cancel, visible, symbols, borrowed, pan)?;
+            if let Some(list) = &mut effects {
+                if s.visible && has_effect_reach(s) {
+                    if list.len() < (count / 4).min(65_536) {
+                        list.push((layer_at, i));
+                    } else {
+                        effects = None;
+                    }
+                }
+            }
             if borrowed && s.visible && s.shadow.is_some() && map.contour_casts.len() < 4096
                 && matches!(s.effects.as_slice(),
                     [tracedraw_core::live::Effect::Contour { steps: 1..=8, to_center: false, .. }])
@@ -563,6 +578,7 @@ fn prepare_page_boxes(
         }
         map.top.insert(layer.id, top);
     }
+    map.effect_positions = effects;
     Some(map)
 }
 
@@ -1371,6 +1387,33 @@ impl ProgressivePage {
         Self { document, page, reach: Default::default(), bounds: Default::default(), pan_index: Default::default(), paint_layers: Default::default(), underlay: Default::default(), stable_pan: None, road_geometry: None, road_strokes: Default::default(), stroke_preview: Default::default() }
     }
 
+    /// Paint an immutable underlay using the ordinary first-frame band layout.
+    /// Its geometry belongs to this snapshot, including subsequent zooms and pans.
+    pub fn render_underlay(
+        &self,
+        opts: &RenderOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Pixmap> {
+        if is_cancelled(Some(cancel)) { return None; }
+        #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+        let _preview = extreme_scene::preparing_underlay();
+        let doc = self.document.as_ref();
+        if opts.focus.is_some() || opts.preview.is_some() || opts.supersample.factor() > 1
+            || self.stable_pan.is_some()
+        {
+            return render_page_cancellable(doc, self.page, opts, cancel);
+        }
+        let pixels = u64::from(opts.width.max(1)) * u64::from(opts.height.max(1));
+        if pixels > MAX_PIXELS { return None; }
+        let image = render_page_in_bands_with_backdrop(
+            doc, self.page, opts, Some(cancel), None, Some(self),
+        ).or_else(|| {
+            if is_cancelled(Some(cancel)) { return None; }
+            render_page_whole(doc, self.page, opts, Some(cancel))
+        })?;
+        (!is_cancelled(Some(cancel))).then_some(image)
+    }
+
     /// Render full views and exposed strips on the same device-pixel grid.
     pub fn new_stable_pan(document: std::sync::Arc<Document>, page: PageId) -> Self {
         Self::new_stable_pan_with_geometry(document, page, StablePanGeometry::default())
@@ -1429,8 +1472,8 @@ type PaintPosition = (usize, usize);
 #[cfg(not(target_arch = "wasm32"))]
 struct PanIndex {
     layer_words: Vec<std::ops::Range<usize>>,
-    root: Option<PanNode>,
-    flat_shadows: Option<PanNode>,
+    root: Option<PanTree>,
+    flat_shadows: Option<PanTree>,
     all_flat_shadows: Vec<PaintPosition>,
     always: Vec<PaintPosition>,
     guarded: Vec<(Rect, PaintPosition)>,
@@ -1471,6 +1514,48 @@ impl PanNode {
     }
 }
 
+// Preserve spatially coherent paint order in a flat array. A bounding
+// box per block skips distant rows without partitioning or duplicating the
+// entries. Unordered pages retain the spatial tree for subsequent pans.
+#[cfg(not(target_arch = "wasm32"))]
+enum PanTree {
+    Spatial(PanNode),
+    Packed { blocks: Vec<Rect>, entries: Vec<(Rect, PaintPosition)> },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PanTree {
+    const BLOCK: usize = 32;
+
+    fn new(mut entries: Vec<(Rect, PaintPosition)>) -> Option<Self> {
+        if entries.len() >= 4096 {
+            let blocks: Vec<_> = entries.chunks(Self::BLOCK)
+                .filter_map(|chunk| chunk.iter().map(|(r, _)| *r).reduce(|a, b| a.union(b)))
+                .collect();
+            let bounds = blocks.iter().copied().reduce(|a, b| a.union(b))?;
+            let small = |r: &&Rect| r.width() <= bounds.width() * 0.25
+                && r.height() <= bounds.height() * 0.25;
+            if blocks.iter().filter(small).count() >= blocks.len() * 3 / 4 {
+                return Some(Self::Packed { blocks, entries });
+            }
+        }
+        PanNode::new(&mut entries).map(Self::Spatial)
+    }
+
+    fn query(&self, view: Rect, out: &mut Vec<PaintPosition>) {
+        match self {
+            Self::Spatial(tree) => tree.query(view, out),
+            Self::Packed { blocks, entries } => {
+                for (b, chunk) in blocks.iter().zip(entries.chunks(Self::BLOCK)) {
+                    if !disjoint(*b, view) {
+                        out.extend(chunk.iter().filter_map(|(r, p)| (!disjoint(*r, view)).then_some(*p)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl PanIndex {
     fn new(
@@ -1484,9 +1569,20 @@ impl PanIndex {
         let mut always = Vec::new();
         let mut guarded = Vec::new();
         for (l, layer) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
+            let top = boxes.top.get(&layer.id);
             for (i, shape) in layer.shapes.iter().enumerate() {
                 if is_cancelled(Some(cancel)) { return None; }
                 if !shape.visible { continue; }
+                // Ordinary shapes already have their stroke-expanded reach in
+                // paint order. Avoid a second hash lookup and transform on zoom.
+                if shape.shadow.is_none() && shape.effects.is_empty() && shape.raster_fx.is_none()
+                    && !matches!(shape.kind, ShapeKind::SymbolInstance { .. })
+                {
+                    if let Some(r) = top.and_then(|row| row.get(i)).copied().flatten().filter(|r| r.is_finite()) {
+                        entries.push((r, (l, i)));
+                        continue;
+                    }
+                }
                 if let Some(&r) = boxes.mask_reach.get(&shape.id).filter(|r| r.is_finite()) {
                     guarded.push((r, (l, i)));
                     continue;
@@ -1512,9 +1608,9 @@ impl PanIndex {
                 }
             }
         }
-        let root = PanNode::new(&mut entries);
+        let root = PanTree::new(entries);
         let all_flat_shadows = flat_shadows.iter().map(|&(_, pos)| pos).collect();
-        let flat_shadows = PanNode::new(&mut flat_shadows);
+        let flat_shadows = PanTree::new(flat_shadows);
         (!is_cancelled(Some(cancel))).then_some(Self {
             layer_words: paint_order::layer_words(layers.iter().map(|l| l.shapes.len())),
             root,
@@ -1676,7 +1772,7 @@ pub fn visit_progressive_page(
         if cancelled() { return None; }
         let _ = reach.set(result);
     }
-    let (lens, blur_mm) = view_effect_reach(&layers, &doc.symbols, opts, *reach.get()?, Some(cancel))?;
+    let (lens, blur_mm) = view_effect_reach(&layers, &doc.symbols, opts, *reach.get()?, Some(cancel), prepared.and_then(|p| p.bounds.get()))?;
     let bands = if lens {
         None
     } else {
@@ -1983,7 +2079,7 @@ fn render_page_until_with_backdrop(
     }
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(p) = render_page_in_bands_with_backdrop(doc, page, opts, cancel, backdrop) {
+    if let Some(p) = render_page_in_bands_with_backdrop(doc, page, opts, cancel, backdrop, None) {
         return (!cancelled()).then_some(p);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -3072,12 +3168,19 @@ fn disjoint(a: Rect, b: Rect) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn has_effect_reach(s: &Shape) -> bool {
+    s.shadow.is_some() || !s.effects.is_empty()
+        || matches!(s.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } | ShapeKind::SymbolInstance { .. })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn view_effect_reach(
     layers: &[PaintLayer<'_>],
     symbols: &[tracedraw_core::Symbol],
     opts: &RenderOptions,
     global: (bool, f64),
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    boxes: Option<&PageBounds>,
 ) -> Option<(bool, f64)> {
     if (!global.0 && global.1 <= 0.0) || opts.preview.is_some() || opts.focus.is_some()
         || !opts.view.zoom.is_finite() || opts.view.zoom <= 0.0
@@ -3093,7 +3196,12 @@ fn view_effect_reach(
         return Some(global);
     }
     let mut local = (false, 0.0);
-    for s in layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes).filter(|s| s.visible) {
+    let positions = boxes.and_then(|b| b.effect_positions.as_deref());
+    let selected = positions.into_iter().flatten()
+        .filter_map(|&(l, i)| layers.get(l)?.shapes.get(i));
+    let all = layers.iter().filter(|l| positions.is_none() && l.visible)
+        .flat_map(|l| &l.shapes).filter(|s| s.visible);
+    for s in selected.chain(all) {
         if is_cancelled(cancel) { return None; }
         if plain_lens_output(s, None).is_some_and(|b| disjoint(b, lens_view)) {
             continue;
@@ -3103,9 +3211,7 @@ fn view_effect_reach(
         }) {
             continue;
         }
-        if s.shadow.is_some() || !s.effects.is_empty()
-            || matches!(s.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } | ShapeKind::SymbolInstance { .. })
-        {
+        if has_effect_reach(s) {
             reach_walk(s, symbols, &mut local.0, &mut local.1);
         }
     }
@@ -3300,7 +3406,7 @@ fn visit_pan_regions(
     let (lens, blur) = if stable.is_some() {
         *reach.get()?
     } else {
-        view_effect_reach(&layers, &doc.symbols, opts, *reach.get()?, Some(cancel))?
+        view_effect_reach(&layers, &doc.symbols, opts, *reach.get()?, Some(cancel), prepared.and_then(|p| p.bounds.get()))?
     };
     if lens { return None; }
     let road_strokes = preview.map(PanStrokes::Preview).or_else(|| prepared.and_then(|p| {
@@ -3439,7 +3545,7 @@ fn render_page_in_bands(
     opts: &RenderOptions,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Pixmap> {
-    render_page_in_bands_with_backdrop(doc, page, opts, cancel, None)
+    render_page_in_bands_with_backdrop(doc, page, opts, cancel, None, None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3449,13 +3555,17 @@ fn render_page_in_bands_with_backdrop(
     opts: &RenderOptions,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     backdrop: Option<&DragBackdrop>,
+    prepared: Option<&ProgressivePage>,
 ) -> Option<Pixmap> {
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     let cores = work_queue::limit() as u32;
     if cores < 2 || !(250_000..=MAX_PIXELS).contains(&(u64::from(w) * u64::from(h))) || h < BAND_ALIGN * 4 {
         return None;
     }
-    let layers = doc.layers_drawn_for_page(page).ok()?;
+    let layers = match prepared {
+        Some(snapshot) => snapshot.layers()?,
+        None => doc.layers_drawn_for_page(page).ok()?,
+    };
     let shared = if backdrop.is_none() && !is_cancelled(cancel) && opts.focus.is_none() {
         opts.preview.as_ref().and_then(|p| p.scene).map(|scene| {
             drag_dest::prepared(doc, page, scene, || {
@@ -3468,9 +3578,18 @@ fn render_page_in_bands_with_backdrop(
     } else { None };
     let global_reach = match backdrop {
         Some(cache) => cache.reach(&layers, &doc.symbols, cancel)?,
-        None => match &shared { Some(p) => p.0, None => page_reach_until(&layers, &doc.symbols, cancel)? },
+        None => match (&shared, prepared) {
+            (Some(p), _) => p.0,
+            (_, Some(p)) => {
+                if p.reach.get().is_none() {
+                    let _ = p.reach.set(page_reach_until(&layers, &doc.symbols, cancel)?);
+                }
+                *p.reach.get()?
+            }
+            _ => page_reach_until(&layers, &doc.symbols, cancel)?,
+        },
     };
-    let (lens, blur_mm) = view_effect_reach(&layers, &doc.symbols, opts, global_reach, cancel)?;
+    let (lens, blur_mm) = view_effect_reach(&layers, &doc.symbols, opts, global_reach, cancel, prepared.and_then(|p| p.bounds.get()))?;
     if lens {
         return None;
     }
@@ -3497,6 +3616,13 @@ fn render_page_in_bands_with_backdrop(
         cache.bounds(&layers, cancel)?
     } else if let Some(shared) = &shared {
         &shared.1
+    } else if let Some(p) = prepared {
+        if p.bounds.get().is_none() {
+            let boxes = page_bounds_cache_in_view(&layers, cancel, Some(visible_page_rect(opts)), &doc.symbols)?;
+            if is_cancelled(cancel) { return None; }
+            let _ = p.bounds.set(boxes);
+        }
+        p.bounds.get()?
     } else {
         let visible = (opts.preview.is_none() && opts.focus.is_none()).then(|| visible_page_rect(opts));
         local_boxes = page_bounds_cache_in_view(&layers, cancel, visible, &doc.symbols)?;
@@ -5219,7 +5345,14 @@ impl Renderer<'_> {
             let whole = casts_whole(&ev);
             if whole && !self.flags.wireframe && shape.opacity > 0.0 {
                 if let Some(sh) = shape.shadow.as_ref().filter(|sh| sh.opacity > 0.0) {
-                    self.draw_group_shadow(sh, shape, parent);
+                    // A single contour has no symbol-dependent evaluation.
+                    // Its measured and painted shadow can borrow the same paths.
+                    let caster = if matches!(shape.effects.as_slice(), [tracedraw_core::live::Effect::Contour { .. }]) {
+                        ShadowCaster::Contour(shape, &ev)
+                    } else {
+                        ShadowCaster::Shape(shape)
+                    };
+                    self.draw_caster_shadow(sh, caster, parent);
                 }
             }
             // Stacked outer shadows and outer glows (#1141), beneath all
@@ -5227,8 +5360,7 @@ impl Renderer<'_> {
             if self.flags.complex_effects && !self.flags.wireframe && shape.opacity > 0.0 {
                 self.draw_outer_shadows(shape, &ev.main, parent);
             }
-            for b in &ev.below {
-                let mut b = b.clone();
+            for mut b in ev.below {
                 b.effects.clear();
                 if whole {
                     b.shadow = None;
@@ -5247,7 +5379,7 @@ impl Renderer<'_> {
                 } => Some((mask.clone(), *merge, *target)),
                 _ => None,
             });
-            let mut main = ev.main.clone();
+            let mut main = ev.main;
             main.effects.clear();
             if whole {
                 main.shadow = None;
@@ -5369,8 +5501,7 @@ impl Renderer<'_> {
                     self.draw_inner_shadow(&lit, parent, ish);
                 }
             }
-            for a in &ev.above {
-                let mut a = a.clone();
+            for mut a in ev.above {
                 // A mirrored copy keeps its transparency or lens (#2121).
                 a.effects.retain(|e| {
                     matches!(
@@ -10136,6 +10267,7 @@ fn paint_shown(
 #[derive(Clone, Copy)]
 enum ShadowCaster<'a> {
     Shape(&'a Shape),
+    Contour(&'a Shape, &'a tracedraw_core::live::Evaluated),
     Children(&'a [Shape]),
 }
 
@@ -10143,6 +10275,9 @@ impl ShadowCaster<'_> {
     fn boxes(self, parent: Affine) -> Option<(Rect, Rect)> {
         match self {
             Self::Shape(shape) => cast_boxes(shape, parent),
+            Self::Contour(shape, ev) => cast_boxes_for_paint(shape, parent, Some(ev), || {
+                ShadowOutline::for_shape(shape, parent).bounds.unwrap_or_default()
+            }),
             Self::Children(children) => {
                 let mut outline = ShadowOutline::default();
                 for child in children {
@@ -10186,6 +10321,20 @@ fn group_shadow_layer(
     let to_screen = screen * sh.silhouette_transform(b) * parent;
     match caster {
         ShadowCaster::Shape(shape) => fill_silhouette(layer, shape, to_screen, None, anti_alias),
+        ShadowCaster::Contour(shape, ev) => {
+            let text = matches!(shape.kind, ShapeKind::Text { .. });
+            for part in ev.below.iter().chain([&ev.main]).chain(&ev.above) {
+                // Contour parts are drawn with their live effects removed.
+                // A borrowed part with no effects needs no temporary copy.
+                if part.effects.is_empty() {
+                    silhouette(layer, part, to_screen, None, anti_alias, text);
+                } else {
+                    let mut plain = part.clone();
+                    plain.effects.clear();
+                    silhouette(layer, &plain, to_screen, None, anti_alias, text);
+                }
+            }
+        }
         ShadowCaster::Children(children) => {
             for child in children {
                 fill_silhouette(layer, child, to_screen, None, anti_alias);
@@ -10273,6 +10422,15 @@ fn cast_boxes_with_outline(
     parent: Affine,
     plain: impl FnOnce() -> Rect,
 ) -> Option<(Rect, Rect)> {
+    cast_boxes_for_paint(shape, parent, None, plain)
+}
+
+fn cast_boxes_for_paint(
+    shape: &Shape,
+    parent: Affine,
+    contour: Option<&tracedraw_core::live::Evaluated>,
+    plain: impl FnOnce() -> Rect,
+) -> Option<(Rect, Rect)> {
     let plain = || match &shape.kind {
         ShapeKind::ClipFrame { frame, .. } if frame.has_outline_warp() => (parent
             * shape.transform
@@ -10280,7 +10438,21 @@ fn cast_boxes_with_outline(
         .bounding_box(),
         _ => plain(),
     };
-    let (b, extent) = if shape.has_live_effects() {
+    let (b, extent) = if let Some(ev) = contour {
+        let drawn = ShadowOutline::for_shape(&ev.main, parent);
+        let b = if drawn.has_elements { drawn.bounds.unwrap_or_default() } else { plain() };
+        // Match Shape::visual_bounds for an evaluated object, including the
+        // empty-path and invalid-bound rules, without fitting its paths again.
+        let visual = std::iter::once(&ev.main)
+            .chain(&ev.below)
+            .chain(&ev.above)
+            .filter(|s| !s.is_empty_path())
+            .map(Shape::bounds)
+            .filter(|r| r.is_finite())
+            .reduce(|a, b| a.union(b))
+            .unwrap_or_else(|| shape.bounds());
+        (b, shadow_extent(b, parent.transform_rect_bbox(visual)))
+    } else if shape.has_live_effects() {
         let drawn = (!shape.effects.is_empty())
             .then(|| ShadowOutline::for_shape(&tracedraw_core::live::evaluate(shape).main, parent))
             .filter(|outline| outline.has_elements);
@@ -14154,7 +14326,7 @@ mod tests {
         for (dx, want) in [(0.0, 0.0), (-380.0, 20.0)] {
             let (doc, page) = make(dx);
             let layers = doc.layers_drawn_for_page(page).unwrap();
-            assert_eq!(view_effect_reach(&layers, &doc.symbols, &opts, (false, 20.0), None),
+            assert_eq!(view_effect_reach(&layers, &doc.symbols, &opts, (false, 20.0), None, None),
                 Some((false, want)));
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let patches = render_pan_patches(&doc, page, &opts, &[[0, 100, 180, 200]], &cancel).unwrap();
@@ -19062,6 +19234,74 @@ mod tests {
             let v = Rect::new(x, 49.0, x + 1.0, 51.0);
             assert_eq!(index.candidates(v, None, Some(v), &layers).len(), expected);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pan_packed_blocks_match_tree_and_effects_match_full_scan() {
+        let mut shapes: Vec<_> = (0..4229).map(|i| {
+            let x = (i % 192) as f64;
+            let y = (i / 192) as f64;
+            rect(i + 1, Rect::new(x, y, x + 1., y + 1.), Color::BLACK)
+        }).collect();
+        shapes[100].shadow = Some(tracedraw_core::Shadow {
+            blur: 3., opacity: 1., ..Default::default()
+        });
+        let (doc, page) = doc_with(shapes);
+        let layers = doc.layers_drawn_for_page(page).unwrap();
+        let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, false).unwrap();
+        assert_eq!(boxes.effect_positions.as_deref(), Some(&[(0, 100)][..]));
+        let index = PanIndex::new(&layers, &boxes, &doc.symbols, &Default::default()).unwrap();
+        let Some(PanTree::Packed { entries, .. }) = &index.root else {
+            panic!("ordered layer should use packed blocks");
+        };
+        let tree = PanNode::new(&mut entries.clone()).unwrap();
+        for x in [-40., 0., 32., 97., 191., 420.] {
+            let view = Rect::new(x, 0., x + 16., 30.);
+            let mut expected = Vec::new();
+            tree.query(view, &mut expected);
+            expected.sort_unstable();
+            let mut actual = Vec::new();
+            index.root.as_ref().unwrap().query(view, &mut actual);
+            assert_eq!(actual, expected);
+            let opts = RenderOptions {
+                width: 16, height: 30,
+                view: ViewTransform { zoom: 1., origin_x: -x, origin_y: 30., stretch_y: 1. },
+                ..Default::default()
+            };
+            let reach = |bounds| view_effect_reach(&layers, &doc.symbols, &opts, (false, 3.), None, bounds);
+            assert_eq!(reach(Some(&boxes)), reach(None));
+        }
+    }
+
+    #[test]
+    fn painted_contour_reuses_shadow_geometry_without_changing_alpha() {
+        let mut s = rect(1, Rect::new(18., 20., 55., 59.), Color::BLACK);
+        s.opacity = 0.6;
+        let shadow = tracedraw_core::Shadow {
+            offset: tracedraw_core::Vec2::new(6., 5.),
+            opacity: 0.7, blur: 2., ..Default::default()
+        };
+        s.shadow = Some(shadow);
+        s.effects.push(tracedraw_core::live::Effect::Contour {
+            steps: 2, offset: 2., outside: true, to_center: false, both: false,
+            fill_to: Color::BLACK, outline_to: None, fill_end_to: None, color_blend: 0,
+            corners: None, accel_objects: 0., accel_colors: 0.,
+        });
+        let evaluated = tracedraw_core::live::evaluate(&s);
+        let parent = Affine::translate((4., 6.)) * Affine::skew(0.14, -0.1);
+        let previous = ShadowCaster::Shape(&s);
+        let reused = ShadowCaster::Contour(&s, &evaluated);
+        let (b, extent) = previous.boxes(parent).unwrap();
+        assert_eq!(reused.boxes(parent), Some((b, extent)));
+        let draw = |caster| {
+            let mut layer = Pixmap::new(96, 96).unwrap();
+            group_shadow_layer(&mut layer, &shadow, caster, parent, b, Affine::IDENTITY, 1., true, false);
+            layer
+        };
+        let image = draw(reused);
+        assert!(image.pixels().iter().any(|p| p.alpha() > 0));
+        assert!(image.data() == draw(previous).data());
     }
 
     #[test]

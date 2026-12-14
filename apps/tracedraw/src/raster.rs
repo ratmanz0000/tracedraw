@@ -4206,9 +4206,14 @@ impl Raster {
             if self.progressive_page.as_ref().is_some_and(|p| !p.matches(&doc, page)) {
                 self.progressive_page = None;
             }
-            let prepared = ((progressive_zoom || progressive_pan || auto_preview) && opts.preview.is_none() && opts.focus.is_none())
+            // A direct GPU underlay uses ordinary bands and translated strips.
+            // Keep the geometry of the immutable snapshot across all three paths.
+            let shared_underlay = self.extreme_underlay && !progressive_pan && !auto_preview
+                && window.is_none() && opts.preview.is_none() && opts.focus.is_none();
+            let prepared = ((shared_underlay || progressive_zoom || progressive_pan || auto_preview)
+                && opts.preview.is_none() && opts.focus.is_none())
                 .then(|| self.progressive_page.get_or_insert_with(|| {
-                    let prepared = if exact_pan_patches_enabled() || auto_preview {
+                    let prepared = if !shared_underlay && (exact_pan_patches_enabled() || auto_preview) {
                         tracedraw_render::ProgressivePage::new_stable_pan_with_geometry(
                             doc.clone(), page, self.stable_pan_geometry.clone(),
                         )
@@ -4471,6 +4476,7 @@ impl Raster {
                     }
                     None => match drag_backdrop {
                         Some(cache) => cache.render(&opts, &gives_up),
+                        None if shared_underlay => prepared.as_deref()?.render_underlay(&opts, &gives_up),
                         None => render_page_cancellable(&doc, page, &opts, &gives_up),
                     }.and_then(|pm| try_to_image(&pm, lut.as_deref())).map(JobPicture::Whole),
                 }));

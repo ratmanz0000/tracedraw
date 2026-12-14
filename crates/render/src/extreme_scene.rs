@@ -1,5 +1,8 @@
 //! Direct-display scene with a contiguous vector suffix and optional
 //! non-overlapping primitives from the adjacent effects layer.
+#[path = "extreme_labels.rs"]
+mod labels;
+pub(super) use labels::preparing_underlay;
 use super::{
     paper_pixels, shape_fill_rule, Affine, Document, Fill, FillRule, LCap, LJoin, PageId, PathEl,
     Rect, Shape, ShapeKind, Stroke,
@@ -85,19 +88,26 @@ fn bitmap_matrices(
 
 impl BitmapBase {
     pub fn split(doc: &Document, page: PageId) -> Option<Self> {
-        Self::split_impl(doc, page, false)
+        Self::split_impl(doc, page, false, None)
     }
 
     pub fn split_filters(doc: &Document, page: PageId) -> Option<Self> {
-        Self::split_impl(doc, page, true)
+        Self::split_impl(doc, page, true, None)
     }
 
-    fn split_impl(doc: &Document, page: PageId, filters: bool) -> Option<Self> {
+    fn split_impl(
+        doc: &Document,
+        page: PageId,
+        filters: bool,
+        end: Option<usize>,
+    ) -> Option<Self> {
         let p = doc.page(page).ok()?;
         if p.background.is_some() || !doc.master.is_empty() {
             return None;
         }
-        let (first, rest) = p.layers.split_first()?;
+        // Testing the prefix is equivalent to hiding the suffix in a clone.
+        let layers = p.layers.get(..end.unwrap_or(p.layers.len()))?;
+        let (first, rest) = layers.split_first()?;
         let [s] = first.shapes.as_slice() else {
             return None;
         };
@@ -390,7 +400,7 @@ impl Instances {
 }
 
 fn prepare(s: &Shape, fill_open: bool, remaining: &mut usize) -> Option<Option<(Cmd, Style)>> {
-    prepare_instance(s, fill_open, remaining, None)
+    prepare_instance(s, fill_open, remaining, None, None)
 }
 
 fn prepare_instance(
@@ -398,6 +408,7 @@ fn prepare_instance(
     fill_open: bool,
     remaining: &mut usize,
     instances: Option<&mut Instances>,
+    prefetched: Option<&Cmd>,
 ) -> Option<Option<(Cmd, Style)>> {
     use tracedraw_core::document::{text_layout_shift, text_outline::{shared_outline, TextRequest}};
     let fill = match s.fill {
@@ -410,7 +421,7 @@ fn prepare_instance(
     let stroke = s.stroke.as_ref();
     let width = stroke.map_or(0., |p| p.width);
     let mut shift = vello_extreme::kurbo::Vec2::ZERO;
-    let shared = instances.and_then(|cache| {
+    let shared = instances.filter(|_| prefetched.is_none()).and_then(|cache| {
         let ShapeKind::Text { origin, on_path: None, .. } = &s.kind else { return None };
         if s.transform != Affine::IDENTITY || stroke.is_some() {
             return None;
@@ -420,7 +431,13 @@ fn prepare_instance(
         shift = text_layout_shift(*origin, req.frame, false, req.para.columns_from_right()).translation();
         Some((cache, path))
     });
-    let cmd = if let Some((cache, path)) = shared {
+    let cmd = if let Some(command) = prefetched {
+        let ShapeKind::Text { origin, on_path: None, .. } = &s.kind else { return None };
+        let req = TextRequest::from_kind(&s.kind)?;
+        shift = text_layout_shift(*origin, req.frame, false, req.para.columns_from_right()).translation();
+        *remaining = remaining.checked_sub(command.path().elements().len())?;
+        command.translated_fill(shift)?
+    } else if let Some((cache, path)) = shared {
         if path.elements().is_empty() {
             return Some(None);
         }
@@ -702,7 +719,7 @@ impl MapScene {
         Self::new_with_underlay(doc, page, |_| {})
     }
 
-    /// Publish the isolated lower layers before preparing the vector paths.
+    /// Publish the isolated lower layers while preparing large vector layers.
     /// The preview is provisional until the complete scene succeeds.
     pub fn new_with_underlay(
         doc: &Document,
@@ -858,44 +875,54 @@ impl MapScene {
                 underlay = true;
             }
         }
-        let underlay = if underlay {
-            let mut lower = doc.clone();
-            for layer in lower.page_mut(page).ok()?.layers.get_mut(start..)? {
-                layer.visible = false;
-            }
+        let mut overlap = false;
+        let mut underlay = if underlay {
             // Only the isolated bitmap path proves that the visible lower
-            // shapes have no cross-layer dependencies. Keep layer indices
-            // stable, but release the private copies of GPU paths and text
-            // before preparing their outlines from the original document.
-            if start > 0 && start < p.layers.len() && BitmapBase::split_filters(&lower, page).is_some() {
-                for layer in lower.page_mut(page).ok()?.layers.get_mut(start..)? {
-                    layer.shapes = Vec::new();
+            // shapes have no cross-layer dependencies. Validate it before
+            // copying so the GPU paths and text stay in the source alone.
+            let lower = if start > 0 && start < p.layers.len()
+                && BitmapBase::split_impl(doc, page, true, Some(start)).is_some()
+            {
+                overlap = !mixed && labels::overlap(visible_suffix.clone());
+                doc.clone_with_layer_prefix(page, start)?
+            } else {
+                let mut full = doc.clone();
+                for layer in full.page_mut(page).ok()?.layers.get_mut(start..)? {
+                    layer.visible = false;
                 }
-            }
-            let mut snapshot = Arc::new(lower);
-            on_underlay(&mut snapshot);
-            Some(snapshot)
+                full
+            };
+            Some(Arc::new(lower))
         } else {
             None
         };
-        let mut instances = Instances::default();
-        let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
-        let started = trace.then(std::time::Instant::now);
-        for s in visible_suffix {
-            if let Some((cmd, style)) = prepare_instance(
-                s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances),
-            )? {
-                styles.push(style);
-                commands.push(cmd);
+        let publish = || {
+            if let Some(snapshot) = underlay.as_mut() {
+                on_underlay(snapshot);
             }
-        }
-        if let Some(started) = started {
-            let placed = styles.iter().filter(|s| s.shift != vello_extreme::kurbo::Vec2::ZERO).count();
-            log::info!(target: "tracedraw::edge_trace",
-                "extreme paths elapsed_ms={} shifted={} unique_outlines={} commands={}",
-                started.elapsed().as_millis(), placed, instances.0.len(), commands.len());
-        }
-        drop(instances);
+        };
+        labels::with_publication(overlap, publish, || {
+            let mut instances = Instances::default();
+            let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
+            let started = trace.then(std::time::Instant::now);
+            let unique = labels::visit(visible_suffix, |s, path| {
+                if let Some((cmd, style)) = prepare_instance(
+                    s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances), path,
+                )? {
+                    styles.push(style);
+                    commands.push(cmd);
+                }
+                Some(())
+            })?;
+            if let Some(started) = started {
+                let placed = styles.iter().filter(|s| s.shift != vello_extreme::kurbo::Vec2::ZERO).count();
+                log::info!(target: "tracedraw::edge_trace",
+                    "extreme paths elapsed_ms={} shifted={} unique_outlines={} commands={}",
+                    started.elapsed().as_millis(), placed, unique + instances.0.len(), commands.len());
+            }
+            drop(instances);
+            Some(unique)
+        })?;
         if commands.is_empty() && !empty_suffix && !has_matrix() {
             return None;
         }
@@ -1280,6 +1307,32 @@ mod tests {
     }
 
     #[test]
+    fn prefix_snapshot_matches_removing_only_the_selected_suffix() {
+        let mut doc = Document::new("layers", Size::new(40., 40.));
+        let id = doc.pages[0].id;
+        doc.pages[0].layers[0].shapes.push(square(41, 20));
+        let mut upper = Layer::new(doc.ids_mut().layer(), "upper");
+        upper.locked = true;
+        upper.printable = false;
+        upper.shapes.push(square(42, 30));
+        doc.pages[0].layers.push(upper);
+        let mut other = doc.pages[0].clone();
+        other.id = doc.ids_mut().page();
+        doc.pages.insert(0, other);
+        doc.data.push(("source".into(), "original".into()));
+        assert!(doc.clone_with_layer_prefix(id, 3).is_none());
+        assert!(doc.clone_with_layer_prefix(PageId(u64::MAX), 0).is_none());
+        for end in 0..=2 {
+            let mut expected = doc.clone();
+            for layer in &mut expected.page_mut(id).unwrap().layers[end..] {
+                layer.visible = false;
+                layer.shapes.clear();
+            }
+            assert_eq!(doc.clone_with_layer_prefix(id, end).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn page_order_and_unsupported_top_are_atomic() {
         fn shareable<T: Send + Sync>() {}
         shareable::<MapScene>();
@@ -1305,6 +1358,8 @@ mod tests {
         let lower = split.underlay().unwrap();
         assert!(lower.pages[0].layers[0].visible);
         assert!(!lower.pages[0].layers[1].visible);
+        // Without isolation, hidden shapes can be dependencies of lower layers.
+        assert_eq!(lower.pages[0].layers[1].shapes, doc.pages[0].layers[1].shapes);
         assert!(doc.pages[0].layers[1].visible);
         doc.pages[0].layers[1].shapes[0].stroke = Some(Stroke::default());
         let paired = MapScene::new(&doc, id).unwrap();

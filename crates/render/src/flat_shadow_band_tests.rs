@@ -391,3 +391,126 @@ fn overview_map_comparison() {
     probe::ENABLED.store(true, Ordering::Relaxed);
     super::TRIM_PASSES.store(3, Ordering::Relaxed);
 }
+#[test]
+fn immutable_underlay_matches_regular_and_honours_cancel() {
+    let mut doc = Document::new("Underlay", Size::new(400., 200.));
+    let mut s = Shape::new(
+        ShapeId(1),
+        ShapeKind::Rect {
+            rect: Rect::new(20., 10., 110., 100.),
+            radius: 0.,
+            corners: None,
+        },
+    );
+    s.fill = Fill::Solid(Color::BLACK);
+    s.shadow = Some(Shadow {
+        blur: 2.,
+        ..Default::default()
+    });
+    doc.pages[0].layers[0].shapes.push(s);
+    let page = doc.pages[0].id;
+    let doc = std::sync::Arc::new(doc);
+    let p = super::ProgressivePage::new(doc.clone(), page);
+    let opts = RenderOptions {
+        width: 900,
+        height: 700,
+        ..Default::default()
+    };
+    assert!(p.render_underlay(&opts, &AtomicBool::new(true)).is_none());
+    assert!(p.bounds.get().is_none());
+    let c = AtomicBool::new(false);
+    let image = p.render_underlay(&opts, &c).unwrap();
+    assert!(
+        image.data()
+            == super::render_page_cancellable(&doc, page, &opts, &c)
+                .unwrap()
+                .data()
+    );
+    assert!(image.data() == p.render_underlay(&opts, &c).unwrap().data());
+}
+#[test]
+#[ignore]
+fn shared_underlay_map() {
+    let bytes = std::fs::read(std::env::var_os("TRACEDRAW_MAP_FIXTURE").unwrap()).unwrap();
+    let mut doc = Document::from_tdraw_bytes(&bytes).unwrap();
+    drop(bytes);
+    let page = doc.pages[0].id;
+    assert_eq!(doc.pages[0].layers.len(), 4);
+    for (i, l) in doc.pages[0].layers.iter_mut().enumerate() {
+        l.visible = i == 1;
+    }
+    let doc = std::sync::Arc::new(doc);
+    let c = AtomicBool::new(false);
+    let shift = std::env::var("TRACEDRAW_PASS_ORDER")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut reference = None;
+    for j in 0..4 {
+        let mode = (j + shift) % 4;
+        let p = super::ProgressivePage::new(doc.clone(), page);
+        let view = |zoom, x: f64, y: f64| RenderOptions {
+            width: 1151,
+            height: 807,
+            complex_effects: true,
+            view: ViewTransform {
+                zoom,
+                origin_x: -x * zoom,
+                origin_y: y * zoom,
+                stretch_y: 1.,
+            },
+            ..Default::default()
+        };
+        let opts = view(0.4308, -737.17, 1349.94);
+        let start = std::time::Instant::now();
+        let cold = if mode & 1 != 0 {
+            p.render_underlay(&opts, &c)
+        } else {
+            super::render_page_cancellable(&doc, page, &opts, &c)
+        }
+        .unwrap();
+        let open = start.elapsed().as_millis();
+        let mut prep = 0;
+        let start = std::time::Instant::now();
+        let zoom = super::render_page_progressive_prepared(
+            &doc,
+            page,
+            &view(1.3613, 178.65, 840.39),
+            &c,
+            400,
+            &|_, _| {},
+            Some(&p),
+            true,
+            |r| prep = (r.geometry + r.candidates).as_millis(),
+        )
+        .unwrap();
+        let zoom_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let strips = super::render_pan_patches_prepared(
+            &doc,
+            page,
+            &view(1.3613, 178.65 + 158. / 1.3613, 840.39 + 152. / 1.3613),
+            &[[0, 0, 1151, 152], [993, 152, 1151, 807]],
+            &c,
+            (mode & 2 != 0).then_some(&p),
+            |_, _| {},
+        )
+        .unwrap();
+        eprintln!(
+            "mode={mode} open={open} zoom={zoom_ms} prep={prep} pan={}",
+            start.elapsed().as_millis()
+        );
+        let images = std::iter::once(cold)
+            .chain([zoom])
+            .chain(strips)
+            .collect::<Vec<_>>();
+        for (i, (a, b)) in reference
+            .get_or_insert_with(|| images.clone())
+            .iter()
+            .zip(images)
+            .enumerate()
+        {
+            assert!(a.data() == b.data(), "mode {mode} image {i}");
+        }
+    }
+}

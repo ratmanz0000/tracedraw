@@ -32,6 +32,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p tracedraw --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- early_base_survives three_map_mips raster::extreme:: underlay_returns_to_two_sharp_zooms large_underlay_pan four_k_zoom --test-threads=1
 
+      - name: Run the full workspace with Vello
+        run: cargo test --workspace --locked --features tracedraw/vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- --test-threads=2
+
   desktop:
     if: github.repository == 'ratmanz0000/tracedraw' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/matrix-windows-14')
     runs-on: windows-2022

@@ -266,9 +266,9 @@ fn read_tdraw(
         return Err("cancelled".into());
     }
     building.store(true, Ordering::Relaxed);
-    let version = tracedraw_core::document::tdraw_text_version(&text)
-        .min(tracedraw_core::document::TDRAW_FORMAT_VERSION);
-    let doc = tracedraw_core::Document::from_json(&text).map_err(|e| e.to_string())?;
+    let (doc, version) = tracedraw_core::Document::from_json_with_version(&text)
+        .map_err(|e| e.to_string())?;
+    let version = version.min(tracedraw_core::document::TDRAW_FORMAT_VERSION);
     Ok(OpenedFile::Tdraw(doc, version))
 }
 

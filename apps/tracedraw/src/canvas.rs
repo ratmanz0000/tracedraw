@@ -1,6 +1,8 @@
 //! Drawing the page, objects, selection handles, nodes, rulers and grid with
 //! the egui painter. Good enough for alpha; a real renderer comes later.
 
+mod pan_reserve;
+
 use crate::app::{App, Drag, Handle};
 use crate::theme::Tokens;
 use crate::tools::Tool;
@@ -1490,8 +1492,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         && app.node_drag_revision().is_none()
         && no_focus
         && app.view_mode != crate::app::ViewMode::Pixels;
-    let cache_pan_regions = crate::raster::pan_regions_enabled();
-    let fixed_sheet = ((cache_pan_regions || crate::raster::fixed_pan_sheet_enabled())
+    let fixed_requested = crate::raster::fixed_pan_sheet_enabled();
+    let cache_pan_regions = pan_reserve::use_regions(
+        doc, app.page, crate::raster::pan_regions_enabled(), strict_sharp, fixed_requested,
+    );
+    let fixed_sheet = ((cache_pan_regions || fixed_requested)
         && preview_ids.is_none()
         && no_focus
         && app.view_mode != crate::app::ViewMode::Pixels

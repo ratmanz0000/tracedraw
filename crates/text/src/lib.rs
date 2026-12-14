@@ -6075,6 +6075,57 @@ impl FontSystem {
         w.finish()
     }
 
+    /// Two short, independent paragraphs often share the first line with
+    /// many labels and the second line with other labels. Reuse the same
+    /// byte-budgeted shaping cache, including its font generation, scale,
+    /// tabs and complete typography key. Keep line breaking in layout_scaled.
+    fn paired_label<'s>(
+        &self,
+        req: &TextRequest,
+        size_scale: f64,
+        style_of: &dyn Fn(usize) -> &'s (TextAlign, ParagraphStyle),
+    ) -> Option<Shaped> {
+        let [span] = req.spans else { return None };
+        // Cloning the style of either run must stay bounded too.
+        if span.text.len() > 64 || span.font_family.len() > 128
+            || span.fill.is_some() || span.background.is_some() || span.outline.is_some()
+            || !span.features.is_empty() || !span.variations.is_empty()
+            || span.paragraph.is_some() || req.on_path.is_some()
+            || req.para.direction.is_right_to_left() || req.para.vertical
+        {
+            return None;
+        }
+        let (first, second) = span.text.split_once('\n')?;
+        // These runs have no bidi context, markers, span boundaries or
+        // extra newlines. Each child is a single line, so this cannot recur.
+        if ![first, second].iter().all(|line| {
+            !line.is_empty() && line.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        }) {
+            return None;
+        }
+        let one = |line: &str| {
+            let spans = [TextSpan { text: line.to_owned(), ..span.clone() }];
+            self.shaped(&TextRequest { spans: &spans, ..*req }, size_scale, style_of)
+        };
+        let a = one(first);
+        let b = one(second);
+        let start = a.total_chars.checked_add(1)?;
+        let mut tail = b.paragraphs.first()?.clone();
+        // Character offsets are local to each cached paragraph. Rebase
+        // both cluster ends in the copy, never in the shared glyph source.
+        for glyph in &mut tail {
+            glyph.char_idx = glyph.char_idx.checked_add(start)?;
+            glyph.char_end = glyph.char_end.checked_add(start)?;
+        }
+        Some(Shaped {
+            paragraphs: vec![a.paragraphs.first()?.clone(), tail],
+            para_starts: vec![0, start],
+            para_spans: vec![0, 0],
+            total_chars: start.checked_add(b.total_chars)?,
+            metrics: a.metrics.clone(),
+        })
+    }
+
     /// The glyphs of a text in paragraphs, shaped, kept for the texts laid
     /// out last: a paragraph frame being resized asks for the same text in
     /// a new frame every frame of the drag, and shaping takes most of a
@@ -6091,7 +6142,8 @@ impl FontSystem {
                 return hit.clone();
             }
         }
-        let shaped = Arc::new(self.shape_paragraphs(req.spans, size_scale, style_of));
+        let shaped = Arc::new(self.paired_label(req, size_scale, style_of)
+            .unwrap_or_else(|| self.shape_paragraphs(req.spans, size_scale, style_of)));
         // Kept by the bytes their glyphs take, the oldest let go first
         // (#4944: 64 texts at most were kept, so a page of many short
         // texts shaped them again on every pass).
@@ -12169,6 +12221,47 @@ mod tests {
             db.load_font_data(f.to_vec());
         }
         FontSystem::from_db(db)
+    }
+
+    #[test]
+    fn paired_label_reuses_runs_and_preserves_glyphs_and_clusters() {
+        let f = system_with(&[SELAWIK]);
+        let family = f.families().first().cloned().expect("family");
+        let style = (TextAlign::Left, ParagraphStyle::default());
+        let style_of = |_: usize| &style;
+        let shape = |text: &str, scale: f64| {
+            let spans = [TextSpan::new(text, &family, 10.0)];
+            let req = TextRequest { spans: &spans, frame: Some(Size::new(12., 20.)),
+                align: style.0, para: &style.1, on_path: None };
+            let actual = f.paired_label(&req, scale, &style_of)?;
+            let expected = f.shape_paragraphs(&spans, scale, &style_of);
+            assert_eq!(actual.para_starts, expected.para_starts);
+            assert_eq!(actual.para_spans, expected.para_spans);
+            assert_eq!(actual.total_chars, expected.total_chars);
+            for (a, b) in actual.paragraphs.iter().zip(&expected.paragraphs) {
+                assert_eq!(a.len(), b.len());
+                for (g, h) in a.iter().zip(b) {
+                    assert_eq!((g.char_idx, g.char_end, g.ch, g.span), (h.char_idx, h.char_end, h.ch, h.span));
+                    assert_eq!((g.advance, g.x_offset, g.y_offset), (h.advance, h.x_offset, h.y_offset));
+                    assert_eq!(g.path.elements(), h.path.elements());
+                }
+            }
+            Some(actual)
+        };
+        let a = shape("First\n110", 1.).unwrap();
+        let b = shape("First\n111", 1.).unwrap();
+        let c = shape("Other name\n110", 1.).unwrap();
+        let scaled = shape("First\n110", 0.8).unwrap();
+        let same = |x: &Shaped, y: &Shaped, i: usize| Arc::ptr_eq(
+            x.paragraphs[i][0].src.as_ref().unwrap(),
+            y.paragraphs[i][0].src.as_ref().unwrap(),
+        );
+        assert!(same(&a, &b, 0));
+        assert!(same(&a, &c, 1));
+        assert!(!same(&a, &scaled, 0));
+        for text in ["First", "One\nTwo\nThree", "One\n", "One\tA\n2", "One\nאב"] {
+            assert!(shape(text, 1.).is_none());
+        }
     }
 
     /// #4192: a drawing of thousands of labels keeps every label's
