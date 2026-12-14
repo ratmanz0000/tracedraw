@@ -30,6 +30,13 @@ mod pan_underlay;
 mod paint_order;
 #[cfg(not(target_arch = "wasm32"))]
 mod road_strokes;
+// The readback implementation is a pixel reference for integration tests only.
+#[cfg(all(test, feature = "vello-draft", target_os = "windows"))]
+mod vello_draft;
+#[cfg(all(feature = "vello-draft", target_os = "windows"))]
+pub mod extreme_scene;
+#[cfg(all(feature = "vello-draft", target_os = "windows"))]
+pub use vello_extreme as extreme;
 #[cfg(not(target_arch = "wasm32"))]
 mod stroke_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -3942,11 +3949,29 @@ fn render_page_whole_seeded(
     if !rest_hidden {
         let visible = visible_page_rect(opts);
         if let Some(candidates) = candidates.filter(|_| !opts.wireframe || !wire_layer_colors()) {
-            for shape in candidates {
+            #[cfg(all(test, feature = "vello-draft", target_os = "windows"))]
+            let extreme = r.flags.draft && backdrop.is_none() && opts.preview.is_none()
+                && opts.focus.is_none() && vello_draft::enabled();
+            let mut remaining = candidates;
+            while let Some((shape, rest)) = remaining.split_first() {
                 if is_cancelled(cancel) {
                     return None;
                 }
+                #[cfg(all(test, feature = "vello-draft", target_os = "windows"))]
+                if extreme && vello_draft::suitable(shape) {
+                    let n = 1 + rest.iter().take_while(|s| vello_draft::suitable(s)).count();
+                    let (roads, tail) = remaining.split_at(n);
+                    if !vello_draft::paint_candidates(&mut r, roads) {
+                        for road in roads {
+                            if is_cancelled(cancel) { return None; }
+                            r.draw_shape(road, Affine::IDENTITY);
+                        }
+                    }
+                    remaining = tail;
+                    continue;
+                }
                 r.draw_shape(shape, Affine::IDENTITY);
+                remaining = rest;
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
@@ -3960,6 +3985,12 @@ fn render_page_whole_seeded(
                     None
                 };
                 let skip = if i == start.0 { start.1 } else { 0 };
+                #[cfg(all(test, feature = "vello-draft", target_os = "windows"))]
+                if skip == 0 && backdrop.is_none() && opts.preview.is_none()
+                    && opts.focus.is_none() && vello_draft::paint(&mut r, &layer.shapes)
+                {
+                    continue;
+                }
                 let top = opts.preview.is_none().then(|| bounds.and_then(|b| b.top.get(&layer.id))).flatten();
                 for (j, shape) in layer.shapes.iter().enumerate().skip(skip) {
                     if scene_cut == Some((i, j)) {

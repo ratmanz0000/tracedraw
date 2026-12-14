@@ -23,6 +23,8 @@ use crate::view::View;
 use egui::{ColorImage, Context, Rect, TextureHandle, TextureId, TextureOptions};
 #[cfg(not(target_arch = "wasm32"))]
 mod pan_texture;
+#[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+mod extreme;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "raster_strip_upload_tests.rs"]
 mod raster_strip_upload_tests;
@@ -724,6 +726,8 @@ struct FocusCover {
 
 #[derive(Default)]
 pub struct Raster {
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    extreme: Option<Box<extreme::Direct>>,
     // The normal canvas and the isolated group must never write to the
     // same texture. Keep just one return point, even for nested groups.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3038,6 +3042,10 @@ impl Raster {
 
     /// Stop unfinished work while keeping the pictures already drawn.
     pub(crate) fn cancel_pending(&mut self) {
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        {
+            self.extreme = None;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.job = None;
@@ -3213,6 +3221,10 @@ impl Raster {
 
     /// True once a picture has been rendered.
     pub fn has_picture(&self) -> bool {
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        if self.direct_revision().is_some() {
+            return true;
+        }
         self.texture.is_some()
     }
 
@@ -3245,6 +3257,10 @@ impl Raster {
     /// True when the picture shown was rendered at `zoom`: false while it
     /// is shown scaled after a zoom, until the new one comes (#5346).
     pub fn picture_at_zoom(&self, zoom: f32) -> bool {
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        if let Some(shown) = self.extreme.as_ref().and_then(|d| d.shown_zoom) {
+            return shown == zoom;
+        }
         self.texture.is_some() && self.key.as_ref().is_some_and(|k| k.zoom == zoom)
     }
 
@@ -3298,6 +3314,10 @@ impl Raster {
 
     /// The drawing revision of the picture currently held in `texture`.
     pub fn shown_revision(&self) -> Option<u64> {
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        if let Some(revision) = self.direct_revision() {
+            return Some(revision);
+        }
         self.texture.as_ref()?;
         self.key.as_ref().map(|k| k.revision)
     }

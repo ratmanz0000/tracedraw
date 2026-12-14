@@ -26,6 +26,7 @@ default = ["gpu"]
 # The window on wgpu (Direct3D 12, Vulkan, Metal) and GPU shadow blur.
 # Desktop includes both OpenGL and wgpu. Android always draws with wgpu.
 gpu = ["eframe/wgpu"]
+vello-draft = ["gpu", "tracedraw-render/vello-draft"]
 
 [dependencies]
 # Font collection files the Font Manager imports (#4959).

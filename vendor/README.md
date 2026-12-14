@@ -540,3 +540,7 @@ change marked `TraceDraw:` in a comment.
 ## kurbo 0.13.1
 
 BezPath shares its element vector across snapshots and detaches on mutation. Its geometry API and serialized element sequence are unchanged.
+
+## vello-extreme
+
+MIT, https://github.com/ratmanz0000/vello-extreme at 45d924f0e with local changes for wgpu 30 and GPU strokes. Used by the optional Windows vello-draft feature. See vello-extreme/LICENSE.

@@ -728,6 +728,10 @@ pub fn note_renderer(cc: &eframe::CreationContext<'_>, mode: Mode) {
     let what = match cc.wgpu_render_state.as_ref() {
         Some(rs) => {
             keep_going_on_card_errors(&rs.device);
+            #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+            if mode == Mode::Hardware && crate::extreme_gpu::enabled() {
+                crate::extreme_gpu::install(&cc.egui_ctx, rs);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             watch_for_card_lost(&rs.device);
             // Shadows may be blurred on the card (Options > General), not
@@ -1067,6 +1071,20 @@ pub fn options(
     }
     let wanted = wanted.to_string();
     let mut setup = WgpuSetupCreateNew::without_display_handle();
+    // Only an explicit hardware backend request opts into wgpu GL on Windows.
+    // Keep the independent Glow recovery route and normal adapter selection.
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    let requested = if mode == Mode::Hardware && crate::extreme_gpu::enabled() {
+        match std::env::var("TRACEDRAW_EXTREME_BACKEND").as_deref() {
+            Ok("gl") => Some(eframe::wgpu::Backends::GL),
+            Ok("vulkan") => Some(eframe::wgpu::Backends::VULKAN),
+            _ => None,
+        }
+    } else { None };
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    if let Some(backend) = requested {
+        setup.instance_descriptor.backends = backend;
+    }
     setup.native_adapter_selector = Some(Arc::new(move |list, surface| {
         let candidates: Vec<Candidate> = list
             .iter()
@@ -1080,6 +1098,13 @@ pub fn options(
                 }
             })
             .collect();
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        let (pick, notes) = if requested == Some(eframe::wgpu::Backends::GL) {
+            choose_on(mode, &wanted, &candidates, false)
+        } else {
+            choose(mode, &wanted, &candidates)
+        };
+        #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
         let (pick, notes) = choose(mode, &wanted, &candidates);
         log::info!("{} graphics adapter(s) for {mode:?}:", list.len());
         for (a, note) in list.iter().zip(&notes) {

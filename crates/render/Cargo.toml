@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "CPU rasterizer for TraceDraw documents (tiny-skia)"
 
+[features]
+vello-draft = ["dep:vello-extreme", "dep:pollster"]
+
 [dependencies]
 tracedraw-core.workspace = true
 tiny-skia.workspace = true
@@ -14,3 +17,7 @@ png = "0.18"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = "1.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+vello-extreme = { path = "../../vendor/vello-extreme", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
+pollster = { version = "0.4", optional = true }
