@@ -27,7 +27,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0
       - name: Check Vello startup, sharp zoom returns and pan cache
-        run: cargo test --locked -p tracedraw --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- raster::extreme:: underlay_returns_to_two_sharp_zooms four_k_zoom --test-threads=1
+        run: |
+          cargo test --locked -p tracedraw --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- raster::extreme:: underlay_returns_to_two_sharp_zooms four_k_zoom --test-threads=1
 
   desktop:
     if: github.repository == 'ratmanz0000/tracedraw' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/matrix-windows-14')
