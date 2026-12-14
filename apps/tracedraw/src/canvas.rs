@@ -1544,10 +1544,37 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     };
     app.raster.borrow_mut().main_viewport =
         cfg!(not(target_arch = "wasm32")).then_some(rect);
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    let direct = {
+        let eligible = std::ptr::eq(doc, app.engine.document())
+            && revision == app.engine.revision()
+            && app.text_edit.is_none()
+            && app.node_drag_revision().is_none()
+            && preview_ids.is_none()
+            && shadow_preview.is_none()
+            && spline_background.is_none()
+            && no_focus
+            && !clean_sheet
+            && !app.wireframe
+            && !app.simulate_overprints
+            && !app.proof_colors
+            && app.view_mode != crate::app::ViewMode::Pixels;
+        app.raster.borrow_mut().extreme_texture(
+            painter.ctx(), app.engine.instance(), app.page, revision, view, rect,
+            app.rasterize_complex_effects, eligible,
+        )
+    };
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    let direct_active = direct.is_some();
+    #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
+    let direct_active = false;
     let retained = app.node_drag_revision().and_then(|revision| {
         app.raster.borrow().node_drag_picture(app.page, revision, view)
     });
     let main = retained.or_else(|| {
+        if direct_active {
+            return None;
+        }
         app.raster.borrow_mut().texture(
         painter.ctx(),
         doc,
@@ -1571,7 +1598,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     #[cfg(not(target_arch = "wasm32"))]
     const SMOOTH_ZOOM_NO_BACKDROP: bool = false;
     #[cfg(not(target_arch = "wasm32"))]
-    let backdrop = if SMOOTH_ZOOM_NO_BACKDROP {
+    let backdrop = if direct_active || SMOOTH_ZOOM_NO_BACKDROP {
         None
     } else if preview.is_none()
         && no_focus
@@ -1659,7 +1686,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
 
     let mut live_ready = false;
     #[cfg(not(target_arch = "wasm32"))]
-    let replayed = strict_sharp && {
+    let replayed = !direct_active && strict_sharp && {
         let raster = app.raster.borrow();
         raster.cached_mosaic(view, painter.ctx().pixels_per_point(), rect).is_some_and(|clips| {
             for &(tex, at, clip) in clips {
@@ -1669,7 +1696,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         })
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if strict_sharp && !replayed {
+    if !direct_active && strict_sharp && !replayed {
         let ppp = painter.ctx().pixels_per_point();
         let mut raster = app.raster.borrow_mut();
         let full = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -1769,6 +1796,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             }
             covered.push(visible);
         }
+    }
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    if let Some(frame) = direct {
+        frame.paint(painter, rect);
+        crate::multipage::paint_over_current_page(painter, paper, &over_page);
     }
     if let Some((tex, at)) = main.filter(|_| !strict_sharp) {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]

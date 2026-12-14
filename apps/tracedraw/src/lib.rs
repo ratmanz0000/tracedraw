@@ -149,6 +149,8 @@ mod gather_pages;
 mod github;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
+#[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+mod extreme_gpu;
 // GPU shadow blur: only in a wgpu build (`gpu` feature, always Android).
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "gpu", target_os = "android")))]
 mod gpu_fx;

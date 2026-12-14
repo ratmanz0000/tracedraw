@@ -1,0 +1,333 @@
+//! Broad phase for an immutable display list. Candidates are unique and in paint order.
+//! Fine clipping and the final AABB check stay in the caller.
+use super::Cmd;
+use crate::kurbo::{BezPath, PathEl, Point, Rect};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+type Word = (usize, u64);
+struct Grid {
+    side: usize,
+    cells: Vec<Vec<Word>>,
+}
+impl Grid {
+    fn new(side: usize) -> Self {
+        Self {
+            side,
+            cells: vec![Vec::new(); side * side],
+        }
+    }
+    fn span(&self, bounds: Rect, r: Rect) -> [usize; 4] {
+        let f = |a: f64, lo: f64, extent: f64| {
+            (((a - lo) / extent * self.side as f64).floor() as usize).min(self.side - 1)
+        };
+        [
+            f(r.x0, bounds.x0, bounds.width()),
+            f(r.y0, bounds.y0, bounds.height()),
+            f(r.x1, bounds.x0, bounds.width()),
+            f(r.y1, bounds.y0, bounds.height()),
+        ]
+    }
+    fn insert(&mut self, bounds: Rect, rect: Rect, id: usize) -> bool {
+        let [x, y, u, v] = self.span(bounds, rect);
+        if (u - x + 1) * (v - y + 1) > 16 {
+            return false;
+        }
+        let word = id / 64;
+        let bit = 1u64 << (id % 64);
+        for j in y..=v {
+            for i in x..=u {
+                let cell = &mut self.cells[j * self.side + i];
+                if let Some(last) = cell.last_mut().filter(|p| p.0 == word) {
+                    last.1 |= bit;
+                } else {
+                    cell.push((word, bit));
+                }
+            }
+        }
+        true
+    }
+}
+fn end(el: PathEl) -> Option<Point> {
+    match el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+            Some(p)
+        }
+        PathEl::ClosePath => None,
+    }
+}
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && a.y0 <= b.y1 && a.x1 >= b.x0 && a.y1 >= b.y0
+}
+const BLOCK: usize = 32;
+struct Blocks {
+    pointer: usize,
+    rects: Vec<Rect>,
+}
+impl Blocks {
+    fn new(path: &BezPath) -> Option<Self> {
+        let (&PathEl::MoveTo(mut p), rest) = path.elements().split_first()? else {
+            return None;
+        };
+        let mut rects = Vec::with_capacity(rest.len().div_ceil(BLOCK));
+        for chunk in rest.chunks(BLOCK) {
+            let mut b = Rect::from_points(p, p);
+            for &el in chunk {
+                match el {
+                    PathEl::LineTo(_) => {}
+                    PathEl::QuadTo(q, _) => b = b.union_pt(q),
+                    PathEl::CurveTo(q, r, _) => b = b.union_pt(q).union_pt(r),
+                    _ => return None,
+                }
+                p = end(el)?;
+                b = b.union_pt(p);
+            }
+            rects.push(b);
+        }
+        Some(Self {
+            pointer: path.elements().as_ptr() as usize,
+            rects,
+        })
+    }
+}
+enum Source<'a> {
+    Borrowed(&'a [Cmd]),
+    Shared(Arc<[Cmd]>),
+}
+impl Source<'_> {
+    fn commands(&self) -> &[Cmd] {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Shared(v) => v,
+        }
+    }
+}
+pub struct Index<'a> {
+    source: Source<'a>,
+    bounds: Rect,
+    grids: [Grid; 2],
+    words: usize,
+    blocks: HashMap<usize, Blocks>,
+}
+impl Index<'static> {
+    /// Retain the immutable display list, including its original path allocations.
+    pub fn from_shared(cmds: Arc<[Cmd]>) -> Self {
+        Self::build(Source::Shared(cmds))
+    }
+}
+impl<'a> Index<'a> {
+    pub fn new(cmds: &'a [Cmd]) -> Self {
+        Self::build(Source::Borrowed(cmds))
+    }
+    /// Paths indexed by the ids returned from queries, in paint order.
+    pub fn commands(&self) -> &[Cmd] {
+        self.source.commands()
+    }
+    fn build(source: Source<'a>) -> Self {
+        let cmds = source.commands();
+        let padded = |c: &Cmd| c.bbox.inflate(2. * c.stroke, 2. * c.stroke);
+        let bounds = cmds
+            .iter()
+            .map(padded)
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(Rect::ZERO)
+            .inflate(1., 1.);
+        let mut grids = [Grid::new(64), Grid::new(8)];
+        let mut blocks = HashMap::new();
+        for (id, c) in cmds.iter().enumerate() {
+            let b = padded(c);
+            if !grids[0].insert(bounds, b, id) {
+                let [x, y, u, v] = grids[1].span(bounds, b);
+                if (u - x + 1) * (v - y + 1) > 16 {
+                    // Extremely large bounds occur rarely. Use a sparse list of blocks per cell.
+                    for j in y..=v {
+                        for i in x..=u {
+                            grids[1].cells[j * 8 + i].push((id / 64, 1u64 << (id % 64)));
+                        }
+                    }
+                } else {
+                    grids[1].insert(bounds, b, id);
+                }
+            }
+            if c.stroke > 0. && c.path.elements().len() >= 1000 {
+                if let Some(b) = Blocks::new(&c.path) {
+                    blocks.insert(id, b);
+                }
+            }
+        }
+        Self {
+            bounds,
+            grids,
+            words: cmds.len().div_ceil(64),
+            blocks,
+            source,
+        }
+    }
+    /// Query the local camera and dimensions supplied to a render callback.
+    /// Includes a two-pixel antialias guard. Set y_up for inverted world Y.
+    /// Keep the final per-command bounds check and paint in returned order.
+    pub fn query_tile(
+        &self,
+        camera: super::Camera,
+        width: u16,
+        height: u16,
+        y_up: bool,
+    ) -> Vec<usize> {
+        if !camera.valid() || width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let super::Camera { x, y, zoom } = camera;
+        let top = (-y - 2.) / zoom;
+        let bottom = (f64::from(height) - y + 2.) / zoom;
+        let (lo, hi) = if y_up { (-bottom, -top) } else { (top, bottom) };
+        let view = Rect::new((-x - 2.) / zoom, lo, (f64::from(width) - x + 2.) / zoom, hi);
+        if !view.is_finite() {
+            return (0..self.commands().len()).collect();
+        }
+        self.query(view)
+    }
+    /// Caller supplies at least the antialias guard in world units. Stroke padding is indexed.
+    pub fn query(&self, view: Rect) -> Vec<usize> {
+        if !view.is_finite()
+            || view.x0 > view.x1
+            || view.y0 > view.y1
+            || !overlaps(self.bounds, view)
+        {
+            return Vec::new();
+        }
+        let mut mask = vec![0u64; self.words];
+        for grid in &self.grids {
+            let [x, y, u, v] = grid.span(self.bounds, view);
+            for j in y..=v {
+                for cell in &grid.cells[j * grid.side + x..=j * grid.side + u] {
+                    for &(word, bits) in cell {
+                        mask[word] |= bits;
+                    }
+                }
+            }
+        }
+        let count: usize = mask.iter().map(|b| b.count_ones() as usize).sum();
+        let mut out = Vec::with_capacity(count);
+        for (i, mut bits) in mask.into_iter().enumerate() {
+            while bits != 0 {
+                out.push(64 * i + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+    /// Retain complete blocks at the edges plus four adjacent segments for joins.
+    /// Pointer identity only selects a matching immutable source, never dereferenced.
+    pub fn clip(&self, id: usize, path: &BezPath, view: Rect) -> Option<BezPath> {
+        let els = path.elements();
+        let Some(blocks) = self
+            .blocks
+            .get(&id)
+            .filter(|b| b.pointer == els.as_ptr() as usize)
+        else {
+            return super::clip::clip(path, view);
+        };
+        let Some(first) = blocks.rects.iter().position(|&r| overlaps(r, view)) else {
+            return Some(BezPath::new());
+        };
+        let last = blocks.rects.iter().rposition(|&r| overlaps(r, view))?;
+        let lo = (BLOCK * first).saturating_sub(4);
+        let hi = (BLOCK * (last + 1) + 4).min(els.len() - 1);
+        if lo == 0 && hi + 1 == els.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(hi - lo + 1);
+        out.push(PathEl::MoveTo(end(els[lo])?));
+        out.extend_from_slice(&els[lo + 1..=hi]);
+        Some(BezPath::from_vec(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_display_list_keeps_original_paths_alive() {
+        let mut path = BezPath::new();
+        path.move_to((2., 2.));
+        path.line_to((6., 6.));
+        let shared: Arc<[Cmd]> = Arc::from([Cmd::new(path, 1.).unwrap()]);
+        let ptr = shared[0].path().elements().as_ptr();
+        let index = Index::from_shared(shared);
+        assert_eq!(index.commands()[0].path().elements().as_ptr(), ptr);
+        assert_eq!(index.query(Rect::new(1., 1., 4., 4.)), [0]);
+    }
+    #[test]
+    fn ordered_complete() {
+        let cmds: Vec<_> = (0..519)
+            .map(|i| {
+                let x = ((i * 173) % 278) as f64;
+                let y = ((i * 109) % 227) as f64;
+                let bbox = if i % 61 == 0 {
+                    Rect::new(-99., -99., 340., 340.)
+                } else {
+                    Rect::new(x, y, x + 1., y + 2.)
+                };
+                Cmd {
+                    bbox,
+                    path: BezPath::new(),
+                    stroke: 1.,
+                }
+            })
+            .collect();
+        let idx = Index::new(&cmds);
+        for i in -110..460 {
+            let x = i as f64;
+            let q = Rect::new(x, 76., x + 19., 80.);
+            let ids = idx.query(q);
+            assert!(ids.windows(2).all(|w| w[0] < w[1]));
+            for (id, c) in cmds.iter().enumerate() {
+                if overlaps(c.bbox.inflate(2., 2.), q) {
+                    assert!(ids.binary_search(&id).is_ok());
+                }
+            }
+        }
+    }
+    #[test]
+    fn block_hull_and_endpoints() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        for i in 1..=2000 {
+            let x = i as f64;
+            if i == 1001 {
+                path.curve_to((x, 100.), (x, 100.), (x, 0.));
+            } else {
+                path.line_to((x, 0.));
+            }
+        }
+        let cmds = [Cmd {
+            bbox: path.control_box(),
+            path,
+            stroke: 1.,
+        }];
+        let idx = Index::new(&cmds);
+        let q = Rect::new(1000., 74., 1002., 76.);
+        let p = idx.clip(0, &cmds[0].path, q).unwrap();
+        assert_eq!(p.elements().len(), 41);
+        assert!(p.elements().contains(&cmds[0].path.elements()[1001]));
+    }
+}
+
+#[test]
+fn tile_query_flips_y_and_preserves_guard() {
+    let cmds = [-11., 11., 40.].map(|y| {
+        let mut path = BezPath::new();
+        path.move_to((0., y));
+        path.line_to((0.1, y));
+        Cmd::new(path, 0.).unwrap()
+    });
+    let idx = Index::new(&cmds);
+    let camera = super::Camera {
+        zoom: 2.,
+        x: 0.,
+        y: 0.,
+    };
+    assert_eq!(idx.query_tile(camera, 20, 20, false), [1]);
+    assert_eq!(idx.query_tile(camera, 20, 20, true), [0]);
+    assert!(idx.query_tile(camera, 0, 20, false).is_empty());
+}
