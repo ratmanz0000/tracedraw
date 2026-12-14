@@ -1,0 +1,57 @@
+[package]
+publish = false
+edition = "2021"
+rust-version = "1.73"
+name = "png"
+version = "0.18.1"
+authors = ["The image-rs Developers"]
+build = false
+include = [
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/README.md",
+    "/CHANGES.md",
+    "/src/",
+    "/examples/",
+    "/benches/",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = true
+autobenches = false
+description = "PNG Extreme: Rust PNG codec with borrowed scanlines and streaming previews"
+readme = "README.md"
+categories = ["multimedia::images"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ratmanz0000/png-extreme"
+
+[features]
+benchmarks = []
+unstable = ["crc32fast/nightly"]
+zlib-rs = ["flate2/zlib-rs"]
+
+[lib]
+name = "png"
+path = "src/lib.rs"
+
+[dependencies.bitflags]
+version = "2.0"
+
+[dependencies.crc32fast]
+version = "1.2.0"
+
+[dependencies.fdeflate]
+version = "0.3.3"
+
+[dependencies.flate2]
+version = "1.0.35"
+
+[dependencies.miniz_oxide]
+version = "0.8"
+features = ["simd"]
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(fuzzing)"]

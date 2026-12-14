@@ -550,3 +550,9 @@ MIT, https://github.com/ratmanz0000/vello-extreme at 45d924f0e with local change
 MIT, https://github.com/ratmanz0000/tiff-extreme at 7c80f917f2a6eee8f2b30a1f00a375fb19c68e26.
 The workspace patch selects tiff 0.11.3 for both the app and image.
 See [source notes](tiff-extreme/README.md) and [license](tiff-extreme/LICENSE).
+
+## PNG Extreme 0.18.1E
+
+MIT OR Apache-2.0, https://github.com/ratmanz0000/png-extreme at eec6efa31e4b807d815ca5568a305be538329642.
+The workspace patch selects png 0.18.1 for compatible dependencies.
+See [source notes](png-extreme/README.md) and licenses in that directory.
