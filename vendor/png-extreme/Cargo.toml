@@ -56,3 +56,6 @@ features = ["simd"]
 level = "warn"
 priority = 0
 check-cfg = ["cfg(fuzzing)"]
+
+[target.'cfg(target_arch = "x86_64")'.dependencies.safe_arch]
+version = "0.7.4"

@@ -4,6 +4,13 @@ use crate::{common::BytesPerPixel, Compression};
 
 mod paeth;
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(feature = "unstable")
+))]
+mod sse2;
+
 #[cfg(feature = "unstable")]
 mod simd;
 
@@ -121,6 +128,19 @@ pub(crate) fn unfilter(
         }
     }
 
+    // Repeated scanlines take precedence over the vector predictors.
+    if filter == Paeth && current.len() >= 64 && zero_residual(current) {
+        current.copy_from_slice(previous);
+        return;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(feature = "unstable")
+    ))]
+    if current.len() >= 128 && sse2::try_row(filter, tbpp, previous, current) {
+        return;
+    }
     match filter {
         NoFilter => {}
         Sub => match tbpp {
@@ -359,11 +379,6 @@ pub(crate) fn unfilter(
                 }
             }
         },
-        // Zero residuals imply a == c at every pixel by induction, so
-        // Paeth predicts b. Check a short prefix before scanning a wide row.
-        Paeth if current.len() >= 64 && zero_residual(current) => {
-            current.copy_from_slice(previous);
-        }
         Paeth => paeth::unfilter(tbpp, previous, current),
     }
 }

@@ -551,8 +551,8 @@ MIT, https://github.com/ratmanz0000/tiff-extreme at 7c80f917f2a6eee8f2b30a1f00a3
 The workspace patch selects tiff 0.11.3 for both the app and image.
 See [source notes](tiff-extreme/README.md) and [license](tiff-extreme/LICENSE).
 
-## PNG Extreme 0.18.1E5
+## PNG Extreme 0.18.1E6
 
-MIT OR Apache-2.0, https://github.com/ratmanz0000/png-extreme at cb506f055fe04862666f08d37f1eedaa9237e811.
+MIT OR Apache-2.0, https://github.com/ratmanz0000/png-extreme at b55931cf6e2c809bee3d285504e6f9ffd8d39e76.
 The workspace patch selects png 0.18.1 for compatible dependencies.
 See [source notes](png-extreme/README.md) and licenses in that directory.

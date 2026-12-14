@@ -1,7 +1,7 @@
-# PNG Extreme 0.18.1E5
+# PNG Extreme 0.18.1E6
 
-[Source and tests](https://github.com/ratmanz0000/png-extreme/tree/cb506f055fe04862666f08d37f1eedaa9237e811)
-from ratmanz0000/png-extreme, tag v0.18.1E5. Based on
+[Source and tests](https://github.com/ratmanz0000/png-extreme/tree/b55931cf6e2c809bee3d285504e6f9ffd8d39e76)
+from ratmanz0000/png-extreme, tag v0.18.1E6. Based on
 [image-rs/image-png](https://github.com/image-rs/image-png/tree/2a3f980245e3ae38b82ade96533e7b450e8477bb).
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
 
