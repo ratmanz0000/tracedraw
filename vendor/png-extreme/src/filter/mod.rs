@@ -99,6 +99,11 @@ impl RowFilter {
     }
 }
 
+fn zero_residual(row: &[u8]) -> bool {
+    let mut blocks = row.chunks_exact(64);
+    blocks.all(|chunk| chunk == [0; 64]) && blocks.remainder().iter().all(|&v| v == 0)
+}
+
 pub(crate) fn unfilter(
     mut filter: RowFilter,
     tbpp: BytesPerPixel,
@@ -354,6 +359,11 @@ pub(crate) fn unfilter(
                 }
             }
         },
+        // Zero residuals imply a == c at every pixel by induction, so
+        // Paeth predicts b. Check a short prefix before scanning a wide row.
+        Paeth if current.len() >= 64 && zero_residual(current) => {
+            current.copy_from_slice(previous);
+        }
         Paeth => paeth::unfilter(tbpp, previous, current),
     }
 }
@@ -506,6 +516,13 @@ fn adaptive_filter(
     output: &mut [u8],
 ) -> RowFilter {
     use RowFilter::*;
+
+    // Up is evaluated first and its all-zero residual scores zero under
+    // both heuristics. Avoid computing the residual and its histogram.
+    if len >= 32 && current == previous {
+        output.fill(0);
+        return Up;
+    }
 
     let mut min_cost: u64 = u64::MAX;
     let mut filter_choice = RowFilter::NoFilter;
@@ -729,5 +746,28 @@ mod test {
         let buf: Vec<u8> = (0_u8..=255).collect();
 
         assert_eq!(sum, crate::filter::sum_buffer(&buf));
+    }
+}
+
+#[test]
+fn repeated_scanlines_and_last_byte_residual() {
+    for n in [28, 32, 60, 64, 68, 128, 8192] {
+        let above: Vec<u8> = (0..n).map(|i| (i * 31 + 17) as u8).collect();
+        let mut data = vec![0; n];
+        for method in [Filter::Adaptive, Filter::MinEntropy] {
+            data.fill(111);
+            assert_eq!(
+                filter(method, BytesPerPixel::Four, &above, &above, &mut data),
+                RowFilter::Up
+            );
+            assert_eq!(data, vec![0; n]);
+        }
+        unfilter(RowFilter::Paeth, BytesPerPixel::Four, &above, &mut data);
+        assert_eq!(data, above);
+        data.fill(0);
+        data[n - 1] = 255;
+        unfilter(RowFilter::Paeth, BytesPerPixel::Four, &above, &mut data);
+        assert_eq!(data[n - 1], above[n - 1].wrapping_sub(1));
+        assert_eq!(data[..n - 1], above[..n - 1]);
     }
 }

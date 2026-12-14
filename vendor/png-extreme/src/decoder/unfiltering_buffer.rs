@@ -28,7 +28,8 @@ pub(crate) struct UnfilteringBuffer {
 }
 
 impl UnfilteringBuffer {
-    pub const GROWTH_BYTES: usize = 8 * 1024;
+    // Match the DEFLATE history window to reduce partial wide-row reads.
+    pub const GROWTH_BYTES: usize = 32 * 1024;
 
     /// Asserts in debug builds that all the invariants hold.  No-op in release
     /// builds.  Intended to be called after creating or mutating `self` to
@@ -307,13 +308,18 @@ impl UnfilteringBuffer {
 
         let mut row = std::mem::take(&mut self.scratch_buffer);
         row.resize(rowlen - 1, 0);
-        row.as_mut_slice()
-            .copy_from_slice(&self.data_stream[self.current_start + 1..][..rowlen - 1]);
-
+        let residual = &self.data_stream[self.current_start + 1..][..rowlen - 1];
         let prev = self.prev_row();
-        debug_assert!(prev.is_empty() || prev.len() == (rowlen - 1));
+        debug_assert!(prev.is_empty() || prev.len() == residual.len());
 
-        unfilter(filter, bpp, prev, &mut row);
+        if filter == RowFilter::Up && !prev.is_empty() {
+            for ((out, &delta), &above) in row.iter_mut().zip(residual).zip(prev) {
+                *out = delta.wrapping_add(above);
+            }
+        } else {
+            row.copy_from_slice(residual);
+            unfilter(filter, bpp, prev, &mut row);
+        }
 
         self.reset_prev_row();
         self.prev_row = PrevRow::Scratch(row);
