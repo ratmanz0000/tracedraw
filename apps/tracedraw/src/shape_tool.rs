@@ -758,12 +758,26 @@ impl App {
                 from,
                 begun,
             } => {
+                // Stretch and Scale: the handle's point of the box
+                // goes with the pointer and snaps as a node does, to
+                // the other objects, so the chosen nodes can be
+                // stretched exactly onto another object's edge or
+                // node (#6040).
+                let (grabbed, to) = if self.node_transform
+                    == crate::node_edit::NodeTransformMode::StretchScale
+                {
+                    let at = crate::node_edit::handle_point(handle, bounds);
+                    let edited: Vec<ShapeId> = start.iter().map(|c| c.shape).collect();
+                    (at, self.snap_point_excluding(p - (from - at), &edited))
+                } else {
+                    (from, p)
+                };
                 let a = crate::node_edit::handle_transform(
                     self.node_transform,
                     handle,
                     bounds,
-                    from,
-                    p,
+                    grabbed,
+                    to,
                     mods.shift,
                 );
                 self.note_node_drag_step(begun);
