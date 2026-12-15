@@ -7546,6 +7546,7 @@ pub(crate) mod tests {
                         &StrokeMix::default(),
                         &mut Vec::new(),
                         false,
+                        None,
                     );
                 });
                 out.textures_delta.clear();

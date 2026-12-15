@@ -5650,7 +5650,7 @@ mod tests {
             source: 0,
         }));
         doc.pages[0].layers[0].shapes = vec![s];
-        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true).expect("CMYK page");
+        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true, tracedraw_render::Supersample::Off).expect("CMYK page");
         let i = ((h / 2) * w + w / 2) as usize * 4;
         let [c, m, y, _] = [ink[i], ink[i + 1], ink[i + 2], ink[i + 3]];
         assert!(m > 180 && y > 180 && c < 40, "red, not grey: {c} {m} {y}");
@@ -5680,7 +5680,7 @@ mod tests {
             target: 0,
         });
         doc.pages[0].layers[0].shapes = vec![bg, top];
-        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true).expect("CMYK page");
+        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true, tracedraw_render::Supersample::Off).expect("CMYK page");
         let at = |x: u32| {
             let i = ((h / 2) * w + x) as usize * 4;
             [ink[i], ink[i + 1], ink[i + 2], ink[i + 3]]

@@ -2436,6 +2436,7 @@ fn guides_row(
     // The objects let go on this row (#5810) are listed under it with its
     // guidelines: one Guides row, never a second layer of that name
     // (#6446).
+    let layer_visible = objects.is_some_and(|l| l.visible);
     let objects: &[Shape] = objects.map_or(&[], |l| &l.shapes);
     let master = page.is_none();
     let chosen = app.edit_master_guides == master && page.is_none_or(|p| p == app.page);
@@ -2635,7 +2636,7 @@ fn guides_row(
     }
     if open {
         for s in objects.iter().rev() {
-            object_rows(app, ui, s, LAYER_OBJECT_DEPTH, act);
+            object_rows(app, ui, s, LAYER_OBJECT_DEPTH, layer_visible && shown, act);
         }
     }
 }

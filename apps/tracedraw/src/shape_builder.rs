@@ -2660,7 +2660,7 @@ mod tests {
             assert!((a.x - 0.0).abs() < 1e-6 && (b.x - 10.0).abs() < 1e-6, "{ts:?}: {got:?}");
         }
         // All crossings found: as before.
-        assert_eq!(clip_line(&sq, line.p0, line.p1).len(), 1);
+        assert_eq!(clip_line(&sq, sq.bounding_box(), line.p0, line.p1, &mut Vec::new()).count(), 1);
         // Two rooms on one line, nothing found: both, apart.
         let mut two = sq.clone();
         two.move_to((20.0, 0.0));
