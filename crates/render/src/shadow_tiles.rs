@@ -61,17 +61,41 @@ pub(super) fn paint(
     // Flat shadows have no position-dependent fade.
     shade_shadow(layer, sh, Rect::default(), Affine::IDENTITY, zoom, true);
     if let Some(mut guard) = slot.and_then(|s| s.try_lock().ok()) {
-        *guard = Some(Tile {
-            key,
-            pixels: layer.data().into(),
-        });
+        let previous = guard.take().map(|tile| tile.pixels);
+        let pixels = replace_pixels(previous, layer.data());
+        *guard = Some(Tile { key, pixels });
     }
     false
+}
+
+// The key is replaced on every miss, even when the byte count matches.
+// Keep the slot's fixed-size allocation for equal-size silhouettes.
+fn replace_pixels(previous: Option<Box<[u8]>>, data: &[u8]) -> Box<[u8]> {
+    if let Some(mut pixels) = previous.filter(|p| p.len() == data.len()) {
+        pixels.copy_from_slice(data);
+        pixels
+    } else {
+        data.into()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_overwrite_reuses_equal_size_and_replaces_all_channels() {
+        let old = replace_pixels(None, &[1, 2, 3, 4]);
+        let address = old.as_ptr();
+        let new = replace_pixels(Some(old), &[0, 0, 0, 0]);
+        assert_eq!(new.as_ptr(), address);
+        assert_eq!(&*new, &[0, 0, 0, 0]);
+        let larger = replace_pixels(Some(new), &[3; 8]);
+        assert_eq!(&*larger, &[3; 8]);
+        let smaller = replace_pixels(Some(larger), &[4; 4]);
+        assert_eq!(&*smaller, &[4; 4]);
+    }
+
     #[test]
     fn exact_repeat_and_changed_opacity() {
         let mut sh = Shadow {

@@ -19,6 +19,6 @@ png = "0.18"
 flate2 = "1.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-vello-extreme = { git = "https://github.com/ratmanz0000/vello-extreme.git", rev = "7c15ad7072f42aca28b88b2592952091f34ad3aa", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
+vello-extreme = { git = "https://github.com/ratmanz0000/vello-extreme.git", rev = "d8815c80acb592b38576326c95e7d80c4f35fd55", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
 rayon = { version = "1.12", optional = true }
 pollster = { version = "0.4", optional = true }

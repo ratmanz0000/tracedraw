@@ -68,6 +68,16 @@ pub(super) fn with_publication(
 }
 
 const BATCH: usize = 256;
+
+// Amortize pool barriers over repeated placements. Keep the first batch
+// small and recheck preview pressure often while new layouts dominate.
+fn next_batch(placed: usize, fresh: usize, parallel: bool) -> usize {
+    if parallel && fresh >= 8 && fresh <= placed / 2 {
+        (placed * 2).min(BATCH * 4)
+    } else {
+        BATCH
+    }
+}
 const MAX_LABELS: usize = 32_768;
 
 #[derive(Hash, PartialEq, Eq)]
@@ -171,11 +181,25 @@ pub(super) fn visit<'a>(
     let mut labels = Labels::default();
     let mut batch = Vec::with_capacity(BATCH);
     let pool = OnceLock::new();
+    let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
+    let mut timing = [0u128; 3];
+    let mut parallel_batches = 0usize;
+    let mut chunk = BATCH;
     loop {
+        let started = trace.then(std::time::Instant::now);
         let before = labels.entries.len();
-        batch.extend(shapes.by_ref().take(BATCH).map(|s| (s, labels.register(s))));
+        batch.extend(shapes.by_ref().take(chunk).map(|s| (s, labels.register(s))));
         if batch.is_empty() {
+            if trace {
+                log::info!(target: "tracedraw::edge_trace",
+                    "extreme labels register_us={} prepare_us={} emit_us={} parallel_batches={parallel_batches}",
+                    timing[0], timing[1], timing[2]);
+            }
             return Some(labels.entries.len());
+        }
+        let preparing = trace.then(std::time::Instant::now);
+        if let Some(at) = started {
+            timing[0] += at.elapsed().as_micros();
         }
         let fresh = labels.entries.get_mut(before..)?;
         // Even a mostly cached batch can contain expensive multiline
@@ -194,7 +218,9 @@ pub(super) fn visit<'a>(
                     .ok()
             })
         });
+        chunk = next_batch(batch.len(), fresh.len(), matches!(workers, Some(Some(_))));
         if let Some(Some(workers)) = workers {
+            parallel_batches += 1;
             workers.install(|| {
                 fresh
                     .par_iter_mut()
@@ -205,8 +231,15 @@ pub(super) fn visit<'a>(
                 entry.prepare(shared_outline);
             }
         }
+        if let Some(at) = preparing {
+            timing[1] += at.elapsed().as_micros();
+        }
+        let emitting = trace.then(std::time::Instant::now);
         for (s, id) in batch.drain(..) {
             emit(s, labels.command(id))?;
+        }
+        if let Some(at) = emitting {
+            timing[2] += at.elapsed().as_micros();
         }
     }
 }
@@ -346,6 +379,15 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(budget, 0);
     }
+    #[test]
+    fn batches_grow_only_for_parallel_repeated_placements() {
+        assert_eq!(next_batch(BATCH, 64, false), BATCH);
+        assert_eq!(next_batch(BATCH, 0, true), BATCH);
+        assert_eq!(next_batch(BATCH, 240, true), BATCH);
+        assert_eq!(next_batch(BATCH, 64, true), BATCH * 2);
+        assert_eq!(next_batch(BATCH * 4, 128, true), BATCH * 4);
+    }
+
     #[test]
     fn preserve_document_order_and_stop_on_budget_failure() {
         let shapes = (0..BATCH * 2)

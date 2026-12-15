@@ -224,6 +224,23 @@ impl BitmapBase {
     }
 }
 
+// Only translated fills can carry state across commands. A stroke, a layer
+// or a regular fill always starts with the page transform restored.
+#[derive(Default)]
+struct PlacementRun {
+    last: Option<(Color, Rule)>,
+}
+
+impl PlacementRun {
+    fn set(&mut self, paint: Color, rule: Rule) -> bool {
+        self.last.replace((paint, rule)) != Some((paint, rule))
+    }
+
+    fn finish(&mut self) -> bool {
+        self.last.take().is_some()
+    }
+}
+
 struct Style {
     shift: vello_extreme::kurbo::Vec2,
     paint: Color,
@@ -1127,6 +1144,11 @@ impl MapScene {
             .as_ref()
             .filter(|_| !mixed)
             .map_or(0, |p| p.commands);
+        let mut placements = PlacementRun::default();
+        let trace = std::env::var_os("TRACEDRAW_EDGE_DRAW").is_some();
+        let mut labels = 0usize;
+        let mut label_us = 0u128;
+        let mut run_start = None;
         for id in self.index.query_from(view, first) {
             let (Some(cmd), Some(style)) = (self.index.commands().get(id), self.styles.get(id))
             else {
@@ -1137,12 +1159,33 @@ impl MapScene {
             if b.x1 < view.x0 || b.x0 > view.x1 || b.y1 < view.y0 || b.y0 > view.y1 {
                 continue;
             }
-            if let Some(filter) = self
+            let filter = self
                 .promoted
                 .as_ref()
                 .filter(|p| id < p.commands && !p.filters.is_empty())
-                .and_then(|p| p.filters.get(&id))
+                .and_then(|p| p.filters.get(&id));
+            if filter.is_none() && style.pen.is_none()
+                && style.shift != vello_extreme::kurbo::Vec2::ZERO
             {
+                if trace {
+                    labels += 1;
+                    run_start.get_or_insert_with(std::time::Instant::now);
+                }
+                if placements.set(style.paint, style.rule) {
+                    scene.set_paint(style.paint);
+                    scene.set_fill_rule(style.rule);
+                }
+                scene.set_transform(screen * Transform::translate(style.shift));
+                scene.fill_path(cmd.path());
+                continue;
+            }
+            if placements.finish() {
+                scene.set_transform(screen);
+                if let Some(t) = run_start.take() {
+                    label_us += t.elapsed().as_micros();
+                }
+            }
+            if let Some(filter) = filter {
                 // Three discrete box passes have variance r * (r + 1).
                 // Filter the composited silhouette and body together.
                 let r = (filter.radius * z).round();
@@ -1210,14 +1253,18 @@ impl MapScene {
                 }
             } else {
                 scene.set_fill_rule(style.rule);
-                if style.shift != vello_extreme::kurbo::Vec2::ZERO {
-                    scene.set_transform(screen * Transform::translate(style.shift));
-                    scene.fill_path(cmd.path());
-                    scene.set_transform(screen);
-                } else {
-                    scene.fill_path(cmd.path());
-                }
+                scene.fill_path(cmd.path());
             }
+        }
+        if placements.finish() {
+            scene.set_transform(screen);
+        }
+        if trace {
+            if let Some(t) = run_start {
+                label_us += t.elapsed().as_micros();
+            }
+            log::info!(target: "tracedraw::edge_trace",
+                "extreme placement runs zoom={z} height={h} labels={labels} elapsed_us={label_us}");
         }
     }
 }
@@ -1296,6 +1343,20 @@ mod tests {
         assert!(clipped.elements().len() < 256);
         assert!(clipped.control_box().x0 < view.x0 && clipped.control_box().x1 > view.x1);
         assert!(index.clip(1, index.commands()[1].path(), view).is_none());
+    }
+
+    #[test]
+    fn placement_state_ends_at_each_non_label_boundary() {
+        let mut run = PlacementRun::default();
+        let ink = Color::from_rgba8(1, 2, 3, 128);
+        assert!(!run.finish());
+        assert!(run.set(ink, Rule::NonZero));
+        assert!(!run.set(ink, Rule::NonZero));
+        assert!(run.set(ink, Rule::EvenOdd));
+        assert!(run.set(Color::from_rgba8(1, 2, 3, 129), Rule::EvenOdd));
+        assert!(run.finish());
+        assert!(!run.finish());
+        assert!(run.set(ink, Rule::NonZero));
     }
 
     #[test]

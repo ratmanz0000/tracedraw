@@ -16,6 +16,20 @@ use tracedraw_render::{
     ViewTransform,
 };
 
+// Use the existing two workers only when the initial scene has enough
+// headroom. The per-view band safety and scratch budget checks still apply.
+fn cold_bands(threads: usize, free: Option<usize>) -> bool {
+    threads >= 4 && free.is_some_and(|bytes| bytes >= 768 << 20)
+}
+
+#[test]
+fn cold_bands_leave_room_for_input_and_surface_memory() {
+    assert!(!cold_bands(3, Some(1024 << 20)));
+    assert!(!cold_bands(4, None));
+    assert!(!cold_bands(4, Some((768 << 20) - 1)));
+    assert!(cold_bands(4, Some(768 << 20)));
+}
+
 pub(crate) fn enabled() -> bool {
     // The native feature selects direct presentation. Allow a process-local
     // opt-out for driver recovery and comparisons with the CPU canvas.
@@ -210,6 +224,11 @@ impl Worker {
         // Keep both the original and reduced snapshots stable across zooms.
         let mut reduced = [None, None];
         *self.viewport.images() = images;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        self.viewport.set_cold_bands(
+            std::env::var_os("TRACEDRAW_COLD_BANDS").is_none_or(|v| v != "0")
+                && cold_bands(threads, tracedraw_render::render_memory_headroom()),
+        );
         let mut pressure_check = None;
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
         loop {
