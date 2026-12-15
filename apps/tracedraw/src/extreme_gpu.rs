@@ -295,7 +295,30 @@ impl Worker {
     }
 }
 
+// Metadata for the other output already owned by the two-slot viewport.
+// The bitmap handle refers to the original mip, never a copy of its pixels.
+struct ZoomReturn {
+    top: (TextureId, ViewTransform),
+    bitmap: Option<Resident>,
+    underlay: Option<Arc<Document>>,
+}
+
+fn exact_zoom_return(previous: ViewTransform, view: ViewTransform, size: (u32, u32), target: (u32, u32)) -> bool {
+    size == target && camera(previous) == camera(view) && previous.stretch_y == view.stretch_y
+}
+
+#[test]
+fn exact_zoom_return_rejects_shift_and_resize() {
+    let view = ViewTransform { zoom: 0.5, origin_x: 297., origin_y: 567., stretch_y: 1. };
+    let size = (1109, 617);
+    assert!(exact_zoom_return(view, view, size, size));
+    assert!(!exact_zoom_return(view, view, size, (1109, 618)));
+    assert!(!exact_zoom_return(view, ViewTransform { origin_x: 298., ..view }, size, size));
+    assert!(!exact_zoom_return(view, ViewTransform { zoom: 0.51, ..view }, size, size));
+}
+
 struct Session {
+    previous: Option<ZoomReturn>,
     bitmap: Option<(Resident, TextureId)>,
     _lifetime: Arc<()>,
     doc: Weak<Document>,
@@ -325,6 +348,35 @@ impl Drop for Session {
 }
 
 impl Session {
+    fn set_base(&mut self, bitmap: Option<Resident>, underlay: Option<Arc<Document>>) {
+        if self.bitmap.as_ref().map(|(r, _)| &r.texture)
+            != bitmap.as_ref().map(|r| &r.texture)
+        {
+            let mut painter = self.state.renderer.write();
+            if let Some((_, id)) = self.bitmap.take() {
+                painter.free_texture(&id);
+            }
+            self.bitmap = bitmap.map(|r| {
+                let v = r.texture.create_view(&Default::default());
+                let id = painter.register_native_texture(
+                    &self.state.device,
+                    &v,
+                    wgpu::FilterMode::Linear,
+                );
+                (r, id)
+            });
+        }
+        self.underlay = underlay;
+    }
+
+    fn remember_zoom(&mut self, next: ViewTransform) {
+        self.previous = self.front.filter(|(_, current)| current.zoom != next.zoom).map(|top| ZoomReturn {
+            top,
+            bitmap: self.bitmap.as_ref().map(|(resident, _)| resident.clone()),
+            underlay: self.underlay.clone(),
+        });
+    }
+
     fn frame(&mut self, view: ViewTransform, size: (u32, u32)) -> Option<(TextureId, ViewTransform)> {
         if self.failed {
             return None;
@@ -332,24 +384,14 @@ impl Session {
         loop {
             match self.replies.try_recv() {
                 Ok(frame) => {
-                    if self.bitmap.as_ref().map(|(r, _)| &r.texture)
-                        != frame.bitmap.as_ref().map(|r| &r.texture)
-                    {
-                        let mut painter = self.state.renderer.write();
-                        if let Some((_, id)) = self.bitmap.take() {
-                            painter.free_texture(&id);
+                    if let Some((texture, actual, _)) = &frame.top {
+                        if (texture.width(), texture.height()) != self.size {
+                            self.previous = None;
+                        } else if self.front.is_some_and(|(_, v)| camera(v) != camera(*actual)) {
+                            self.remember_zoom(*actual);
                         }
-                        self.bitmap = frame.bitmap.map(|r| {
-                            let v = r.texture.create_view(&Default::default());
-                            let id = painter.register_native_texture(
-                                &self.state.device,
-                                &v,
-                                wgpu::FilterMode::Linear,
-                            );
-                            (r, id)
-                        });
                     }
-                    self.underlay = frame.underlay;
+                    self.set_base(frame.bitmap, frame.underlay);
                     let Some((texture, actual, slot)) = frame.top else {
                         // The scene is still being built. Consume the completed
                         // frame in this pass if it already followed its preview.
@@ -397,6 +439,20 @@ impl Session {
             }
             self.requests.send((view, size, sent)).ok()?;
             self.pending = true;
+            // The worker still advances its slot and acknowledges the request.
+            // No other submission can overwrite this slot while pending.
+            if self.previous.as_ref().is_some_and(|saved| {
+                exact_zoom_return(saved.top.1, view, self.size, size)
+                    && (saved.bitmap.is_none() || tracedraw_render::smooth_bitmaps())
+            }) {
+                let saved = self.previous.take()?;
+                self.remember_zoom(view);
+                self.set_base(saved.bitmap, saved.underlay);
+                self.front = Some(saved.top);
+                if sent.is_some() {
+                    log::info!(target: "tracedraw::edge_trace", "extreme immediate zoom ms={}", crate::raster::edge_trace_ms());
+                }
+            }
         }
         self.front
     }
@@ -576,6 +632,7 @@ impl Canvas {
                 })
                 .ok()?;
             self.0 = Some(Session {
+                previous: None,
                 bitmap: None,
                 _lifetime: lifetime,
                 doc: weak,

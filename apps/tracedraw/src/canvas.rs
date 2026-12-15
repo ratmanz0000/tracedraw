@@ -245,6 +245,30 @@ pub fn snap_to_pixels(painter: &Painter, r: ERect) -> ERect {
     )
 }
 
+// Fractional-DPI pan deltas can leave a returned edge a few thousandths
+// of a device pixel below a half-pixel tie. Stabilize paper edges only.
+fn snap_paper(r: ERect, ppp: f32) -> ERect {
+    let scale = ppp.max(0.01);
+    let snap = |v: f32| {
+        let px = v * scale;
+        (px + 0.004 * px.signum()).round() / scale
+    };
+    ERect::from_min_max(
+        Pos2::new(snap(r.min.x), snap(r.min.y)),
+        Pos2::new(snap(r.max.x), snap(r.max.y)),
+    )
+}
+
+#[test]
+fn paper_pan_roundtrip_keeps_half_pixel_edges() {
+    let rect = ERect::from_min_max(Pos2::new(-2.0, 198.0), Pos2::new(410.0, 602.0));
+    let initial = snap_paper(rect, 1.25);
+    for delta in [-0.001, 0.001] {
+        assert_eq!(initial, snap_paper(rect.translate(egui::vec2(delta, delta)), 1.25));
+    }
+    assert_ne!(initial, snap_paper(rect.translate(egui::vec2(0.0, -0.01)), 1.25));
+}
+
 /// The page border around `paper` (on whole pixels): four bands of
 /// whole pixels outside it, so each side shows the same thickness at
 /// every zoom and place (#4883); a stroked line of one point covered one
@@ -1653,7 +1677,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     let shown = app
         .autofit_preview_rect(painter.ctx().cumulative_frame_nr())
         .unwrap_or_else(|| app.page_rect());
-    let paper = snap_to_pixels(painter, view.rect_to_screen(shown));
+    let paper = snap_paper(view.rect_to_screen(shown), painter.ctx().pixels_per_point());
     if !clean_sheet {
         if app.show_page_shadow {
             paint_page_shadow(app, painter, paper);
