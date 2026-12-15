@@ -229,6 +229,9 @@ struct Style {
     paint: Color,
     pair: Option<(Color, bool, f32)>,
     pen: Option<Pen>,
+    hairline: bool,
+    round_road: bool,
+    thin_road: bool,
     rule: Rule,
 }
 
@@ -249,6 +252,33 @@ fn simple_stroke(stroke: &Stroke) -> bool {
         && stroke.miter_ratio() <= 4.
 }
 
+fn translation_only(t: Affine) -> bool {
+    t.is_finite() && matches!(t.as_coeffs(), [1., 0., 0., 1., _, _])
+}
+
+// Geometry is already in page coordinates. Keep the pen circular and apply
+// the CPU renderer's determinant scale only to object-relative outlines.
+fn page_width(t: Affine, pen: &Stroke) -> Option<f64> {
+    if translation_only(t) {
+        return Some(pen.width);
+    }
+    let [a, b, c, d, _, _] = t.as_coeffs();
+    let det = a * d - b * c;
+    let sign = det.signum();
+    let tolerance = 1e-12 * a.abs().max(b.abs());
+    if !t.is_finite() || !det.is_finite() || det == 0.
+        || (a - sign * d).abs() > tolerance || (b + sign * c).abs() > tolerance
+    {
+        return None;
+    }
+    let width = if pen.scale_with_object && pen.width > Stroke::HAIRLINE + 1e-9 {
+        pen.width * det.abs().sqrt().max(1e-6)
+    } else {
+        pen.width
+    };
+    width.is_finite().then_some(width)
+}
+
 fn supported(s: &Shape) -> bool {
     if !(0. ..=1.).contains(&s.opacity)
         || !s.transform.is_finite()
@@ -266,7 +296,7 @@ fn supported(s: &Shape) -> bool {
         || !matches!(s.fill, Fill::Solid(_) | Fill::None)
         || s.stroke
             .as_ref()
-            .is_some_and(|p| !simple_stroke(p) || s.transform != Affine::IDENTITY)
+            .is_some_and(|p| !simple_stroke(p) || page_width(s.transform, p).is_none())
         || (s.stroke.is_some() && !matches!(s.fill, Fill::None) && s.kind.is_open_curve())
     {
         return false;
@@ -297,6 +327,51 @@ fn supported(s: &Shape) -> bool {
         }
         _ => false,
     }
+}
+
+// Only split a large, otherwise CPU-only layer. The snapshot costs a document
+// copy. Never move a command across an unsupported object.
+const MIN_VECTOR_TAIL: usize = 256;
+
+fn vector_tail(shapes: &[Shape]) -> Option<usize> {
+    let cut = shapes.iter().rposition(|s| s.visible && !supported(s))? + 1;
+    shapes.get(cut..)?.iter().filter(|s| s.visible).nth(MIN_VECTOR_TAIL - 1)?;
+    shapes.iter().filter(|s| s.visible).all(|s| {
+        independent(s) || (matches!(s.kind, ShapeKind::Text { .. }) && supported(s))
+    }).then_some(cut)
+}
+
+fn trace_blockers(shapes: &[Shape], cut: Option<usize>) {
+    let mut counts = std::collections::BTreeMap::new();
+    for s in shapes.iter().filter(|s| s.visible && !supported(s)) {
+        let kind = match s.kind {
+            ShapeKind::Text { .. } => "text",
+            ShapeKind::Path { .. } => "path",
+            ShapeKind::Rect { .. } => "rect",
+            ShapeKind::Ellipse { .. } => "ellipse",
+            ShapeKind::Polygon { .. } => "polygon",
+            _ => "other",
+        };
+        let reason = if !s.transform.is_finite() || !(0. ..=1.).contains(&s.opacity) {
+            "invalid-input"
+        } else if s.shadow.is_some() {
+            "shadow"
+        } else if !s.effects.is_empty() || s.raster_fx.is_some() {
+            "effect"
+        } else if s.opacity_mask.is_some() || s.overprint_fill || s.overprint_outline {
+            "mask-or-overprint"
+        } else if !matches!(s.fill, Fill::Solid(_) | Fill::None) || !s.extra_fills.is_empty() {
+            "fill"
+        } else if !s.extra_strokes.is_empty() || s.stroke.as_ref().is_some_and(|p| !simple_stroke(p)) {
+            "stroke"
+        } else if s.stroke.as_ref().is_some_and(|p| page_width(s.transform, p).is_none()) {
+            "stroke-transform"
+        } else {
+            "geometry-or-layout"
+        };
+        *counts.entry((kind, reason)).or_insert(0usize) += 1;
+    }
+    log::info!(target: "tracedraw::edge_trace", "extreme blocking_layer cut={cut:?} blockers={counts:?}");
 }
 
 fn convert_path(
@@ -419,22 +494,25 @@ fn prepare_instance(
         return Some(None);
     }
     let stroke = s.stroke.as_ref();
-    let width = stroke.map_or(0., |p| p.width);
+    let width = match stroke {
+        Some(p) => page_width(s.transform, p)?,
+        None => 0.,
+    };
     let mut shift = vello_extreme::kurbo::Vec2::ZERO;
     let shared = instances.filter(|_| prefetched.is_none()).and_then(|cache| {
         let ShapeKind::Text { origin, on_path: None, .. } = &s.kind else { return None };
-        if s.transform != Affine::IDENTITY || stroke.is_some() {
+        if !translation_only(s.transform) || stroke.is_some() {
             return None;
         }
         let req = TextRequest::from_kind(&s.kind)?;
         let path = shared_outline(&req)?;
-        shift = text_layout_shift(*origin, req.frame, false, req.para.columns_from_right()).translation();
+        shift = (s.transform * text_layout_shift(*origin, req.frame, false, req.para.columns_from_right())).translation();
         Some((cache, path))
     });
     let cmd = if let Some(command) = prefetched {
         let ShapeKind::Text { origin, on_path: None, .. } = &s.kind else { return None };
         let req = TextRequest::from_kind(&s.kind)?;
-        shift = text_layout_shift(*origin, req.frame, false, req.para.columns_from_right()).translation();
+        shift = (s.transform * text_layout_shift(*origin, req.frame, false, req.para.columns_from_right())).translation();
         *remaining = remaining.checked_sub(command.path().elements().len())?;
         command.translated_fill(shift)?
     } else if let Some((cache, path)) = shared {
@@ -492,6 +570,13 @@ fn prepare_instance(
             paint,
             pair,
             pen,
+            hairline: stroke.is_some_and(|p| p.width <= Stroke::HAIRLINE + 1e-9),
+            thin_road: fill.is_none() && stroke.is_some_and(|p| {
+                matches!(p.cap, LCap::Butt) && matches!(p.join, LJoin::Miter)
+            }),
+            round_road: fill.is_none() && stroke.is_some_and(|p| {
+                matches!(p.cap, LCap::Round) && matches!(p.join, LJoin::Round)
+            }),
             rule,
         },
     )))
@@ -860,8 +945,24 @@ impl MapScene {
         // A CPU-only page must fall back before copying its entire document.
         let has_matrix = || enable_filters
             && BitmapBase::split_filters(doc, page).is_some_and(|base| base.original.is_some());
-        let visible_suffix = suffix.iter().filter(|l| l.visible)
+        let upper = suffix.iter().filter(|l| l.visible)
             .flat_map(|l| l.shapes.iter()).filter(|s| s.visible);
+        let boundary = start.checked_sub(1).and_then(|i| p.layers.get(i));
+        let cut = boundary
+            .filter(|_| !mixed && upper.clone().next().is_none())
+            .and_then(|l| vector_tail(&l.shapes))
+            .filter(|_| {
+                // Other layers can reference hidden objects. Keep the complete
+                // graph unless every lower layer is independent.
+                p.layers.iter().take(start.saturating_sub(1)).chain(doc.master.iter())
+                    .flat_map(|l| l.shapes.iter())
+                    .all(independent)
+            });
+        if let Some(layer) = boundary.filter(|_| std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some()) {
+            trace_blockers(&layer.shapes, cut);
+        }
+        let tail = cut.and_then(|n| boundary?.shapes.get(n..)).unwrap_or_default();
+        let visible_suffix = tail.iter().filter(|s| s.visible).chain(upper);
         let empty_suffix = visible_suffix.clone().next().is_none();
         if commands.is_empty() && empty_suffix && !has_matrix() {
             return None;
@@ -877,10 +978,16 @@ impl MapScene {
         }
         let mut overlap = false;
         let mut underlay = if underlay {
-            // Only the isolated bitmap path proves that the visible lower
-            // shapes have no cross-layer dependencies. Validate it before
-            // copying so the GPU paths and text stay in the source alone.
-            let lower = if start > 0 && start < p.layers.len()
+            // Copy only a validated independent prefix or isolated bitmap.
+            // Other layer boundaries retain the full reference graph.
+            let lower = if let Some(n) = cut {
+                let i = start.checked_sub(1)?;
+                let mut prefix = doc.clone_with_layer_prefix(page, i)?;
+                let layer = prefix.page_mut(page).ok()?.layers.get_mut(i)?;
+                layer.visible = true;
+                layer.shapes.extend_from_slice(boundary?.shapes.get(..n)?);
+                prefix
+            } else if start > 0 && start < p.layers.len()
                 && BitmapBase::split_impl(doc, page, true, Some(start)).is_some()
             {
                 overlap = !mixed && labels::overlap(visible_suffix.clone());
@@ -1058,7 +1165,7 @@ impl MapScene {
             scene.set_paint(style.paint);
             if let Some(pen) = &style.pen {
                 let mut stroke = pen.clone();
-                if stroke.width <= Stroke::HAIRLINE + 1e-9 || stroke.width * z < 1. {
+                if style.hairline || stroke.width * z < 1. {
                     stroke.width = 1. / z;
                 }
                 let extent = 4. * stroke.width;
@@ -1085,8 +1192,16 @@ impl MapScene {
                     // The index only trims a single open subpath. Keep full
                     // segments and room for the widest allowed join and AA.
                     let visible = view.inflate(extent, extent);
-                    let clipped = self.index.clip(id, cmd.path(), visible);
-                    let path = clipped.as_ref().unwrap_or_else(|| cmd.path());
+                    // Choose the same page-space level before clipping each tile.
+                    let source = if style.round_road {
+                        self.index.road_path(id, z).unwrap_or_else(|| cmd.path())
+                    } else if style.thin_road {
+                        self.index.thin_road_path(id, z).unwrap_or_else(|| cmd.path())
+                    } else {
+                        cmd.path()
+                    };
+                    let clipped = self.index.clip(id, source, visible);
+                    let path = clipped.as_ref().unwrap_or(source);
                     if !path.elements().is_empty() {
                         scene.stroke_path(path);
                     }
@@ -1143,6 +1258,24 @@ mod tests {
         shape.fill = Fill::Solid(Ink::rgb8(red, 20, 50));
         shape.opacity = 0.5;
         shape
+    }
+
+    #[test]
+    fn road_detail_requires_round_joins_caps_and_no_fill() {
+        let mut s = square(1, 20);
+        let mut pen = Stroke::new(Ink::BLACK, 0.2);
+        pen.join = LJoin::Round;
+        pen.cap = LCap::Round;
+        s.stroke = Some(pen);
+        let eligible = |s: &Shape| prepare(s, true, &mut 128).unwrap().unwrap().1.round_road;
+        assert!(!eligible(&s));
+        s.fill = Fill::None;
+        assert!(eligible(&s));
+        s.stroke.as_mut().unwrap().cap = LCap::Butt;
+        assert!(!eligible(&s));
+        assert!(!prepare(&s, true, &mut 128).unwrap().unwrap().1.thin_road);
+        s.stroke.as_mut().unwrap().join = LJoin::Miter;
+        assert!(prepare(&s, true, &mut 128).unwrap().unwrap().1.thin_road);
     }
 
     #[test]
@@ -1339,6 +1472,63 @@ mod tests {
             }
             assert_eq!(doc.clone_with_layer_prefix(id, end).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn placed_outlines_keep_page_width_and_hairline_semantics() {
+        let mut s = square(1, 20);
+        let mut pen = Stroke::new(Ink::BLACK, 0.5);
+        pen.scale_with_object = true;
+        s.stroke = Some(pen.clone());
+        s.transform = Affine::translate((100., -50.));
+        assert!(supported(&s));
+        let (cmd, _) = prepare(&s, true, &mut 128).unwrap().unwrap();
+        assert_eq!(cmd.bounds(), Bounds::new(102., -48., 112., -38.));
+        assert_eq!(cmd.stroke_width(), 0.5);
+        s.transform *= Affine::rotate(0.3) * Affine::scale(3.);
+        assert!(supported(&s));
+        assert!((page_width(s.transform, &pen).unwrap() - 1.5).abs() < 1e-12);
+        pen.scale_with_object = false;
+        assert_eq!(page_width(s.transform, &pen), Some(0.5));
+        pen.scale_with_object = true;
+        pen.width = Stroke::HAIRLINE;
+        assert_eq!(page_width(s.transform, &pen), Some(Stroke::HAIRLINE));
+        s.transform = Affine::scale(0.001);
+        assert!(!prepare(&s, true, &mut 128).unwrap().unwrap().1.hairline);
+        for t in [Affine::scale_non_uniform(1., 2.), Affine::scale(0.),
+            Affine::new([1., 0., 0.1, 1., 0., 0.])] {
+            s.transform = t;
+            assert!(!supported(&s));
+        }
+    }
+
+    #[test]
+    fn large_tail_keeps_overlapping_shadow_below_vectors_once() {
+        let mut doc = Document::new("map", Size::new(40., 40.));
+        let id = doc.pages[0].id;
+        let shapes = &mut doc.pages[0].layers[0].shapes;
+        shapes.push(square(1, 10));
+        let mut blocker = square(2, 20);
+        blocker.shadow = Some(Default::default());
+        shapes.push(blocker);
+        shapes.extend((0..MIN_VECTOR_TAIL).map(|i| square(i as u64 + 3, 30)));
+        let scene = MapScene::new(&doc, id).unwrap();
+        let lower = scene.underlay().unwrap();
+        assert!(lower.pages[0].layers[0].visible);
+        assert_eq!(lower.pages[0].layers[0].shapes.len(), 2);
+        assert!(lower.pages[0].layers[0].shapes[1].shadow.is_some());
+        assert_eq!(scene.styles.len(), MIN_VECTOR_TAIL);
+        assert_eq!(doc.pages[0].layers[0].shapes.len(), MIN_VECTOR_TAIL + 2);
+        let mut dependent = Layer::new(doc.ids_mut().layer(), "lower");
+        let mut overprint = square(998, 40);
+        overprint.overprint_fill = true;
+        dependent.shapes.push(overprint);
+        doc.pages[0].layers.insert(0, dependent);
+        assert!(MapScene::new(&doc, id).is_none());
+        doc.pages[0].layers.remove(0);
+        doc.pages[0].layers[0].shapes.push(square(999, 40));
+        doc.pages[0].layers[0].shapes.last_mut().unwrap().shadow = Some(Default::default());
+        assert!(MapScene::new(&doc, id).is_none());
     }
 
     #[test]

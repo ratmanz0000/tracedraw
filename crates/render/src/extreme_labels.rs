@@ -1,5 +1,5 @@
 //! Reuse short label outlines only while constructing one immutable scene.
-use super::{Affine, Arc, BezPath, Cmd, Fill, Shape};
+use super::{Arc, BezPath, Cmd, Fill, Shape};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::HashMap, sync::OnceLock};
@@ -83,7 +83,7 @@ fn candidate(s: &Shape) -> Option<(Key<'_>, TextRequest<'_>)> {
     let req = TextRequest::from_kind(&s.kind)?;
     let [run] = req.spans else { return None };
     if req.on_path.is_some()
-        || s.transform != Affine::IDENTITY
+        || !super::translation_only(s.transform)
         || s.stroke.is_some()
         || s.opacity == 0.
         || !matches!(s.fill, Fill::Solid(_))
@@ -271,6 +271,22 @@ mod tests {
     }
 
     #[test]
+    fn translated_label_shares_path_and_moves_bounds_once() {
+        use super::super::{prepare_instance, Affine};
+        let mut s = label();
+        s.transform = Affine::translate((100., -50.));
+        assert!(candidate(&s).is_some());
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.line_to((2., 4.));
+        let base = Cmd::new(path, 0.).unwrap();
+        let (cmd, style) = prepare_instance(&s, true, &mut 8, None, Some(&base)).unwrap().unwrap();
+        assert!(std::ptr::eq(cmd.path(), base.path()));
+        assert_eq!(style.shift, vello_extreme::kurbo::Vec2::new(100., -50.));
+        assert_eq!(cmd.bounds(), base.bounds() + style.shift);
+    }
+
+    #[test]
     fn placement_reuses_layout_but_other_styles_and_new_scenes_do_not() {
         let first = label();
         let mut moved = label();
@@ -336,7 +352,7 @@ mod tests {
             .map(|i| {
                 let mut s = label();
                 s.id = ShapeId(i as u64);
-                s.transform = Affine::scale(2.);
+                s.transform = super::super::Affine::scale(2.);
                 assert!(candidate(&s).is_none());
                 s
             })
