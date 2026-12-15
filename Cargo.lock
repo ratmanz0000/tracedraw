@@ -5415,7 +5415,7 @@ dependencies = [
 [[package]]
 name = "vello-extreme"
 version = "0.2.0"
-source = "git+https://github.com/ratmanz0000/vello-extreme.git?rev=0e3e19c1a025ed320bbc4ae3266575933caeb422#0e3e19c1a025ed320bbc4ae3266575933caeb422"
+source = "git+https://github.com/ratmanz0000/vello-extreme.git?rev=cc608952dc8e0a6b622cd7e65d33df658eb671f2#cc608952dc8e0a6b622cd7e65d33df658eb671f2"
 dependencies = [
  "rayon",
  "vello_common 0.5.0",

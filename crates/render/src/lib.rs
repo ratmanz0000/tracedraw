@@ -16,6 +16,7 @@ pub mod halftone;
 mod drag_dest;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod edge_profile;
+mod primitive_scratch;
 mod effect_scratch;
 mod image_cache;
 #[cfg(target_arch = "x86_64")]
@@ -1858,6 +1859,9 @@ pub fn visit_progressive_page(
                 "band render row={y0} height={} ready={} render_us={render_us} non_bitmap_us={} bitmap_us={} decode_us={} mip_us={} cache_wait_us={} tile_us={}",
                 y1 - y0, part.is_some(), render_us.saturating_sub(profile.bitmap_us + profile.tile_us),
                 profile.bitmap_us, profile.decode_us, profile.mip_us, profile.wait_us, profile.tile_us);
+            log::info!(target: "tracedraw::edge_trace",
+                "band objects row={y0} classes=effects,shadow,text,stroke,solid,other count={:?} elapsed_us={:?}",
+                profile.object_count, profile.object_ns.map(|n| n / 1000));
         }
         let part = part?;
         if cancelled() {
@@ -4187,6 +4191,7 @@ fn render_page_whole_seeded(
             let cast_view = bounds.filter(|b| !b.contour_casts.is_empty()
                 && !opts.wireframe && opts.focus.is_none() && opts.preview.is_none())
                 .and_then(|b| Some((&b.contour_casts, flat_shadow_tile_view(opts.view, 0.0, visible)?)));
+            let trace_objects = edge_profile::sample().is_some();
             let mut remaining = candidates;
             while let Some((shape, rest)) = remaining.split_first() {
                 if is_cancelled(cancel) {
@@ -4216,7 +4221,11 @@ fn render_page_whole_seeded(
                         }
                     }
                 }
-                r.draw_shape(shape, Affine::IDENTITY);
+                if trace_objects {
+                    edge_profile::object(shape, || r.draw_shape(shape, Affine::IDENTITY));
+                } else {
+                    r.draw_shape(shape, Affine::IDENTITY);
+                }
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
@@ -5865,7 +5874,9 @@ impl Renderer<'_> {
         if matches!(shape.kind, ShapeKind::Text { .. }) && self.draw_prepared_solid_text(shape, transform) {
             return;
         }
-        let local = render_local_outline(shape, self.bounds);
+        let local = primitive_scratch::polygon(&shape.kind)
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or_else(|| render_local_outline(shape, self.bounds));
         if local.elements().is_empty() {
             return;
         }
@@ -6092,6 +6103,14 @@ impl Renderer<'_> {
         }
         if behind {
             self.draw_vector_fill(shape, transform, &page_path, &sk);
+        }
+        if page_path.elements().len() <= 64 {
+            primitive_scratch::recycle(sk);
+            if matches!(shape.kind, ShapeKind::Polygon { points: 0..=30, complex: None, .. }) {
+                if let std::borrow::Cow::Owned(path) = page_path {
+                    primitive_scratch::recycle_polygon(path);
+                }
+            }
         }
     }
 
@@ -12981,7 +13000,7 @@ fn to_sk_path_mapped(
     map: impl Fn(Point) -> Point,
     materialize: impl FnOnce() -> BezPath,
 ) -> Option<SkPath> {
-    let mut pb = PathBuilder::with_capacity(path.elements().len(), path.elements().len() * 3);
+    let mut pb = primitive_scratch::builder(path.elements().len());
     let m = MAX_REACH;
     let mut inside = true;
     let mut at = |p: Point| {

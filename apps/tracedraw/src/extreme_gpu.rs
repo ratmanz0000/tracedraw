@@ -3,6 +3,7 @@ use std::sync::{mpsc, Arc, Weak};
 use std::time::Duration;
 #[cfg(test)]
 mod tests;
+mod zoom;
 use eframe::{egui_wgpu::RenderState, wgpu};
 use egui::{Context, TextureId};
 use tracedraw_core::{Document, PageId};
@@ -197,6 +198,7 @@ impl Worker {
         requests: mpsc::Receiver<RenderRequest>,
         replies: mpsc::Sender<Ready>,
         prepared: Option<PreparedBase>,
+        filter: (Arc<std::sync::OnceLock<zoom::Filter>>, wgpu::TextureFormat),
     ) {
         let mut lower = self.scene.take_underlay();
         let PreparedBase {
@@ -271,10 +273,18 @@ impl Worker {
             } else {
                 lower.clone()
             };
-            let Ok(frame) = self.viewport.render(&self.device, &self.queue, size, c, draw) else {
+            let allow_bands = self.scene.allow_parallel_bands(c.zoom);
+            let before_render = sent.map(|t| t.elapsed().as_micros());
+            let Ok(frame) = self.viewport.render_with_bands(
+                &self.device, &self.queue, size, c, allow_bands, draw,
+            ) else {
                 break;
             };
-            if let Some(sent) = sent {
+            if let (Some(sent), Some(before)) = (sent, before_render) {
+                let viewport_us = sent.elapsed().as_micros().saturating_sub(before);
+                let underlay_us = before.saturating_sub(queue_us + bitmap_us);
+                log::info!(target: "tracedraw::edge_trace",
+                    "extreme viewport zoom={} bands_allowed={allow_bands} underlay_us={underlay_us} viewport_us={viewport_us}", c.zoom);
                 log::info!(target: "tracedraw::edge_trace",
                     "extreme submit camera={c:?} slot={} reuse={} work={:?} mip={:?} queue_us={queue_us} bitmap_us={bitmap_us} total_us={}",
                     frame.slot, frame.reused, frame.work, bitmap.as_ref().map(|b| b.key), sent.elapsed().as_micros());
@@ -291,6 +301,12 @@ impl Worker {
                 break;
             }
             ctx.request_repaint();
+            // Compile off the UI thread after the first exact frame is available.
+            // Other framebuffer formats keep egui's own gamma conversion.
+            if !filter.1.is_srgb() && filter.0.get().is_none() {
+                filter.0.get_or_init(|| zoom::Filter::new(&self.device, filter.1));
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -328,7 +344,9 @@ struct Session {
     state: RenderState,
     requests: mpsc::Sender<RenderRequest>,
     replies: mpsc::Receiver<Ready>,
-    ids: [Option<TextureId>; 2],
+    ids: [Option<(TextureId, wgpu::TextureView)>; 2],
+    filter: Arc<std::sync::OnceLock<zoom::Filter>>,
+    scaled: Option<(TextureId, f32, egui::epaint::PaintCallback)>,
     front: Option<(TextureId, ViewTransform)>,
     underlay: Option<Arc<Document>>,
     pending: bool,
@@ -341,7 +359,7 @@ impl Drop for Session {
         if let Some((_, id)) = &self.bitmap {
             renderer.free_texture(id);
         }
-        for id in self.ids.iter().flatten() {
+        for (id, _) in self.ids.iter().flatten() {
             renderer.free_texture(id);
         }
     }
@@ -405,19 +423,21 @@ impl Session {
                     if received != self.size {
                         let mut painter = self.state.renderer.write();
                         for id in &mut self.ids {
-                            if let Some(old) = id.take() {
+                            if let Some((old, _)) = id.take() {
                                 painter.free_texture(&old);
                             }
                         }
+                        self.scaled = None;
                         self.size = received;
                     }
-                    let id = self.ids.get_mut(slot)?.get_or_insert_with(|| {
+                    let (id, _) = self.ids.get_mut(slot)?.get_or_insert_with(|| {
                         let v = texture.create_view(&Default::default());
-                        self.state.renderer.write().register_native_texture(
+                        let id = self.state.renderer.write().register_native_texture(
                             &self.state.device,
                             &v,
                             wgpu::FilterMode::Linear,
-                        )
+                        );
+                        (id, v)
                     });
                     self.front = Some((*id, actual));
                     break;
@@ -505,6 +525,25 @@ impl Canvas {
         self.0.as_ref().is_some_and(|session| session.failed)
     }
 
+    pub(crate) fn enlarged_front(
+        &mut self,
+        id: TextureId,
+        at: egui::Rect,
+        ppp: f32,
+    ) -> Option<egui::epaint::PaintCallback> {
+        let session = self.0.as_mut()?;
+        let filter = session.filter.get()?;
+        if let Some((_, _, callback)) = session.scaled.as_ref().filter(|(old, scale, callback)| {
+            *old == id && *scale == ppp && callback.rect == at
+        }) {
+            return Some(callback.clone());
+        }
+        let (_, texture) = session.ids.iter().flatten().find(|(key, _)| *key == id)?;
+        let callback = filter.callback(&session.state.device, texture, at, ppp);
+        session.scaled = Some((id, ppp, callback.clone()));
+        Some(callback)
+    }
+
     pub(crate) fn front_size(&self) -> Option<(u32, u32)> {
         self.0.as_ref().filter(|s| s.front.is_some()).map(|s| s.size)
     }
@@ -563,6 +602,8 @@ impl Canvas {
             let lifetime = Arc::new(());
             let active = Arc::downgrade(&lifetime);
             let source = weak.clone();
+            let filter = Arc::new(std::sync::OnceLock::new());
+            let warm = (filter.clone(), state.target_format);
             let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("extreme-canvas".into())
@@ -624,7 +665,7 @@ impl Canvas {
                                 "extreme scene prepared revision={revision} elapsed_ms={}",
                                 started.elapsed().as_millis());
                         }
-                        worker.run(page, &ctx, rx, tx, prepared);
+                        worker.run(page, &ctx, rx, tx, prepared, warm);
                     } else {
                         drop(tx);
                     }
@@ -642,7 +683,9 @@ impl Canvas {
                 state,
                 requests,
                 replies,
-                ids: [None; 2],
+                ids: [None, None],
+                filter,
+                scaled: None,
                 front: None,
                 underlay: None,
                 pending: false,

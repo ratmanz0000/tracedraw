@@ -10,6 +10,8 @@ pub(crate) struct Sample {
     pub(crate) wait_us: u128,
     pub(crate) tile_us: u128,
     pub(crate) hits: u32,
+    pub(crate) object_count: [u32; 6],
+    pub(crate) object_ns: [u64; 6],
 }
 
 thread_local! {
@@ -42,6 +44,45 @@ pub(crate) fn measure<T>(enabled: bool, run: impl FnOnce() -> T) -> (T, Sample) 
     let sample = CURRENT.get().unwrap_or_default();
     drop(restore);
     (result, sample)
+}
+
+/// Attribute each top-level candidate once, including all nested draws.
+/// Sum nanoseconds before conversion so sub-microsecond shapes still count.
+#[inline]
+pub(crate) fn object(shape: &super::Shape, draw: impl FnOnce()) {
+    if cfg!(target_arch = "wasm32") || CURRENT.with(|c| c.get().is_none()) {
+        return draw();
+    }
+    let class = if !shape.effects.is_empty() {
+        0
+    } else if shape.shadow.is_some() {
+        1
+    } else if matches!(shape.kind, super::ShapeKind::Text { .. }) {
+        2
+    } else if shape.stroke.is_some() {
+        3
+    } else if matches!(shape.fill, super::Fill::Solid(_)) {
+        4
+    } else {
+        5
+    };
+    let start = Instant::now();
+    draw();
+    if let Some(mut sample) = CURRENT.get() {
+        sample.object_count[class] += 1;
+        sample.object_ns[class] += start.elapsed().as_nanos() as u64;
+        CURRENT.set(Some(sample));
+    }
+}
+
+#[test]
+fn object_accounting_preserves_nested_counters() {
+    let shape = super::Shape::new(super::ShapeId(1), super::ShapeKind::Ellipse {
+        rect: super::Rect::new(0., 0., 1., 1.), arc: None,
+    });
+    let (_, profile) = measure(true, || object(&shape, hit));
+    assert_eq!(profile.hits, 1);
+    assert_eq!(profile.object_count.iter().sum::<u32>(), 1);
 }
 
 pub(crate) fn timed<T>(field: fn(&mut Sample) -> &mut u128, run: impl FnOnce() -> T) -> T {

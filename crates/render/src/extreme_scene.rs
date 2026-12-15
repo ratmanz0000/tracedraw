@@ -943,6 +943,15 @@ impl MapScene {
         self.underlay.take()
     }
 
+    /// Small scenes do not amortize a second scene encoder. Active filters
+    /// must see the complete layer, including pixels beyond a band boundary.
+    pub fn allow_parallel_bands(&self, zoom: f64) -> bool {
+        let active = self.promoted_count(zoom);
+        let skipped = self.promoted.as_ref().map_or(0, |p| p.commands - active);
+        self.styles.len().saturating_sub(skipped) >= 4096
+            && (active == 0 || self.promoted.as_ref().is_none_or(|p| p.filters.is_empty()))
+    }
+
     pub fn promoted_count(&self, zoom: f64) -> usize {
         self.promoted
             .as_ref()
@@ -1355,6 +1364,7 @@ mod tests {
         let split = MapScene::new(&doc, id).unwrap();
         assert!(split.paper.is_none());
         assert_eq!(split.styles.len(), 1);
+        assert!(!split.allow_parallel_bands(1.));
         let lower = split.underlay().unwrap();
         assert!(lower.pages[0].layers[0].visible);
         assert!(!lower.pages[0].layers[1].visible);
@@ -1527,6 +1537,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![true, true, false, false]
         );
+        assert!(split.allow_parallel_bands(1.489));
         let base = BitmapBase::split(lower, page.id).unwrap();
         assert_eq!(base.level(1.489, 4096), Some(2));
         assert!(lower.pages[0].layers[0].visible);

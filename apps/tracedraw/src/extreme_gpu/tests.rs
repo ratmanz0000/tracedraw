@@ -332,8 +332,19 @@ fn present_layers(
             }
         })
         .collect();
+    present_jobs(d, q, p, t, &jobs, &screen)
+}
+
+fn present_jobs(
+    d: &wgpu::Device,
+    q: &wgpu::Queue,
+    p: &mut Renderer,
+    t: &wgpu::Texture,
+    jobs: &[egui::ClippedPrimitive],
+    screen: &ScreenDescriptor,
+) {
     let mut enc = d.create_command_encoder(&Default::default());
-    let cmds = p.update_buffers(d, q, &mut enc, &jobs, &screen);
+    let cmds = p.update_buffers(d, q, &mut enc, jobs, screen);
     let view = t.create_view(&Default::default());
     let mut pass = enc
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -349,10 +360,63 @@ fn present_layers(
             ..Default::default()
         })
         .forget_lifetime();
-    p.render(&mut pass, &jobs, &screen);
+    p.render(&mut pass, jobs, screen);
     drop(pass);
     q.submit(cmds.into_iter().chain([enc.finish()]));
     d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+}
+
+#[test]
+#[ignore = "Requires a wgpu adapter"]
+fn zoom_preview_keeps_premultiplied_edges_and_clipped_coordinates() {
+    let instance = wgpu::Instance::new(
+        wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+    );
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let make = |width, usage| d.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width, height: 2, depth_or_array_layers: 1 },
+        dimension: wgpu::TextureDimension::D2,
+        mip_level_count: 1,
+        sample_count: 1,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[],
+    });
+    let source = make(2, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    let output = make(4, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+    q.write_texture(
+        source.as_image_copy(),
+        &[128, 64, 0, 128, 0, 0, 0, 0].repeat(2),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: None },
+        source.size(),
+    );
+    let screen = ScreenDescriptor { size_in_pixels: [4, 2], pixels_per_point: 1. };
+    let mut painter = Renderer::new(&d, output.format(), Default::default());
+    let filter = zoom::Filter::new(&d, output.format());
+    let view = source.create_view(&Default::default());
+    let mut render = |left| {
+        let at = egui::Rect::from_min_size(egui::pos2(left, 0.), egui::vec2(4., 4.));
+        let callback = filter.callback(&d, &view, at, 1.);
+        let jobs = [egui::ClippedPrimitive {
+            clip_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(4., 2.)),
+            primitive: egui::epaint::Primitive::Callback(callback),
+        }];
+        present_jobs(&d, &q, &mut painter, &output, &jobs, &screen);
+        pixels(&d, &q, &output)
+    };
+    let whole = render(0.);
+    // A linear sample at 1/4 and 3/4 would give 96 and 32, nearest 128 and 0.
+    for (pixel, expected) in whole.chunks_exact(4).zip([128, 103, 25, 0].into_iter().cycle()) {
+        assert!(pixel[3].abs_diff(expected) <= 1);
+        assert_eq!(pixel[0], pixel[3]);
+        assert!((2 * i32::from(pixel[1]) - i32::from(pixel[3])).abs() <= 2);
+        assert_eq!(pixel[2], 0);
+    }
+    let clipped = render(-1.);
+    assert_eq!(&clipped[..12], &whole[4..16]);
+    assert_eq!(&clipped[12..16], &[0; 4]);
 }
 
 #[test]

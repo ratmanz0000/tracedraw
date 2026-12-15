@@ -4956,6 +4956,36 @@ impl Raster {
     /// Exact regions and compatible cached pictures behind them. The compositor
     /// normally prefers exact regions and finished bands over the fallback.
     #[cfg(not(target_arch = "wasm32"))]
+    fn closer_zoom_picture(&self, key: &Key, view: &View, wanted: Rect) -> Option<(TextureId, Rect)> {
+        if self.strict_pan || self.levels.is_empty() || view.zoom <= 0.0 {
+            return None;
+        }
+        let distance = |zoom: f32| (zoom / view.zoom).max(view.zoom / zoom);
+        let mut best = self.sharp_frame.as_ref().map_or(f32::INFINITY, |f| distance(f.view.zoom));
+        if let Some(current) = self.key.as_ref().filter(|k| k.same_but_view(key, true)) {
+            best = best.min(distance(current.zoom));
+        }
+        if best <= 1.0 {
+            return None;
+        }
+        let mut picture = None;
+        for level in self.levels.iter().rev() {
+            let score = distance(level.key.zoom);
+            if score >= best || level.key.zoom <= 0.0 || !level.key.same_but_view(key, true)
+                || !level.pieces.is_empty() || !level.display_pieces.is_empty()
+            {
+                continue;
+            }
+            let at = view.rect_to_screen(level.page_rect);
+            if at.contains_rect(wanted) {
+                best = score;
+                picture = Some((level.texture.id(), at));
+            }
+        }
+        picture
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn strict_frame(&mut self, view: &View, ppp: f32, wanted: Rect) -> (Vec<(TextureId, Rect)>, Vec<(TextureId, Rect)>) {
         let Some(key) = self.requested_picture.as_ref() else { return (Vec::new(), Vec::new()) };
         let mut ordinary = Vec::new();
@@ -5062,6 +5092,12 @@ impl Raster {
         if !complete && !live_move {
             // Once a same-scale pan starts, keep matching pixels available
             // without projecting old zoom levels into newly exposed strips.
+            // Keep exact pieces first. A closer whole view can fill all residual
+            // gaps without joining scaled pictures at a different pixel phase.
+            if let Some(near) = self.closer_zoom_picture(key, view, wanted) {
+                ordinary.push(near);
+                return (regions, ordinary);
+            }
             let usable_scale = |zoom: f32| !self.strict_pan || zoom == view.zoom;
             if let Some(frame) = self.sharp_frame.as_ref().filter(|f| usable_scale(f.view.zoom)) {
                 ordinary.extend(frame.projected(*view, wanted));
@@ -9722,6 +9758,35 @@ mod tests {
         assert_eq!(nearest_level(&pictures, 4.0, visible), Some(1));
         assert_eq!(nearest_level(&pictures, 1.2, visible), Some(0));
         assert_eq!(nearest_level(&pictures[2..], 4.0, visible), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zoom_prefers_a_closer_compatible_whole_view_only() {
+        let ctx = Context::default();
+        let doc = Document::new("zoom", Size::new(100.0, 50.0));
+        let mut view = View::default();
+        let wanted = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &view, wanted, 0.0);
+        let mut key = raster.key.clone().expect("picture");
+        view.zoom *= 2.0;
+        key.zoom = view.zoom;
+        let mut near = key.clone();
+        near.zoom *= 0.9;
+        let texture = ctx.load_texture("near", ColorImage::filled([1, 1], egui::Color32::WHITE), CANVAS_FILTER);
+        let id = texture.id();
+        let area = view.visible_page_rect(wanted.expand(4.0));
+        let level = raster.parked_texture(near, texture, area);
+        raster.levels.push(level);
+        let chosen = |r: &Raster, k: &Key| r.closer_zoom_picture(k, &view, wanted).map(|p| p.0);
+        assert_eq!(chosen(&raster, &key), Some(id));
+        assert!(raster.closer_zoom_picture(&key, &view, wanted.expand(8.0)).is_none());
+        raster.strict_pan = true;
+        assert_eq!(chosen(&raster, &key), None);
+        raster.strict_pan = false;
+        key.revision ^= 1;
+        assert_eq!(chosen(&raster, &key), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

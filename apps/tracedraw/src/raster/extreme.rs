@@ -32,6 +32,7 @@ pub(super) struct Direct {
 pub(crate) struct Frame {
     background: Vec<Piece>,
     top: Option<TextureId>,
+    enlarged: Option<egui::epaint::PaintCallback>,
     at: Rect,
 }
 
@@ -51,7 +52,9 @@ impl Frame {
                 .image(piece.id, piece.at, piece.uv, Color32::WHITE);
         }
         let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
-        if let Some(top) = self.top {
+        if let Some(callback) = self.enlarged {
+            painter.add(callback);
+        } else if let Some(top) = self.top {
             painter.image(top, self.at, full, Color32::WHITE);
         } else {
             // The worker is still preparing its first scene. Do not start
@@ -283,6 +286,7 @@ impl Direct {
                     Frame {
                         background,
                         top: None,
+                        enlarged: None,
                         at: screen,
                     },
                     None,
@@ -337,6 +341,7 @@ impl Direct {
                 Frame {
                     background,
                     top: None,
+                    enlarged: None,
                     at: screen,
                 },
                 None,
@@ -346,10 +351,18 @@ impl Direct {
         // worker reallocates the two targets for a resized window.
         let (w, h) = self.canvas.front_size().unwrap_or((width, height));
         let at = project_front(view, screen, ppp, actual, (w, h));
+        let enlarged = if camera(view, screen, ppp).zoom > actual.zoom
+            && at.is_finite() && at.is_positive()
+        {
+            self.canvas.enlarged_front(top, at, ppp)
+        } else {
+            None
+        };
         Some((
             Frame {
                 background,
                 top: Some(top),
+                enlarged,
                 at,
             },
             Some(actual.zoom as f32 / ppp),
