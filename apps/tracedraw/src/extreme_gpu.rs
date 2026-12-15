@@ -294,9 +294,17 @@ impl Worker {
             };
             let allow_bands = self.scene.allow_parallel_bands(c.zoom);
             let before_render = sent.map(|t| t.elapsed().as_micros());
-            let Ok(frame) = self.viewport.render_with_bands(
-                &self.device, &self.queue, size, c, allow_bands, draw,
-            ) else {
+            let result = if self.scene.atlas_enabled() {
+                self.viewport.render_atlas(&self.device, &self.queue, size, c, |s, res, w, h, camera| {
+                    self.scene.draw_atlas(s, res, w, h, camera);
+                    Ok(())
+                })
+            } else {
+                self.viewport.render_with_bands(
+                    &self.device, &self.queue, size, c, allow_bands, draw,
+                )
+            };
+            let Ok(frame) = result else {
                 break;
             };
             if let (Some(sent), Some(before)) = (sent, before_render) {

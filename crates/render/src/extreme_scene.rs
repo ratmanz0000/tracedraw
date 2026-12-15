@@ -2,6 +2,8 @@
 //! non-overlapping primitives from the adjacent effects layer.
 #[path = "extreme_labels.rs"]
 mod labels;
+#[path = "extreme_atlas.rs"]
+mod atlas;
 pub(super) use labels::preparing_underlay;
 use super::{
     paper_pixels, shape_fill_rule, Affine, Document, Fill, FillRule, LCap, LJoin, PageId, PathEl,
@@ -18,6 +20,7 @@ use vello_extreme::{
 /// A complete page or a transparent suffix above a conventional underlay.
 /// Build off the input thread and discard on a document or font change.
 pub struct MapScene {
+    atlas: atlas::Labels,
     promoted: Option<Promotion>,
     paper: Option<Rect>,
     underlay: Option<Arc<Document>>,
@@ -1025,6 +1028,8 @@ impl MapScene {
                 on_underlay(snapshot);
             }
         };
+        let mut atlas = atlas::Labels::default();
+        let glifo = std::env::var_os("TRACEDRAW_GLIFO").is_some_and(|v| v == "1");
         labels::with_publication(overlap, publish, || {
             let mut instances = Instances::default();
             let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
@@ -1033,6 +1038,11 @@ impl MapScene {
                 if let Some((cmd, style)) = prepare_instance(
                     s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances), path,
                 )? {
+                    if glifo && path.is_some() && style.shift != vello_extreme::kurbo::Vec2::ZERO {
+                        if let Some(req) = tracedraw_core::document::text_outline::TextRequest::from_kind(&s.kind) {
+                            atlas.insert(&cmd, req);
+                        }
+                    }
                     styles.push(style);
                     commands.push(cmd);
                 }
@@ -1051,6 +1061,7 @@ impl MapScene {
             return None;
         }
         Some(Self {
+            atlas,
             promoted,
             paper: underlay.is_none().then_some(rect),
             underlay,
@@ -1105,15 +1116,28 @@ impl MapScene {
 
     /// Camera coordinates are local to each render target, including padded tiles.
     pub fn draw(&self, scene: &mut Scene, w: u16, h: u16, c: Camera) {
-        self.draw_range(scene, w, h, c, self.promoted_count(c.zoom) > 0);
+        self.draw_range(scene, w, h, c, self.promoted_count(c.zoom) > 0, None);
     }
 
     /// Original contiguous suffix, paired with the unmodified CPU underlay.
     pub fn draw_suffix(&self, scene: &mut Scene, w: u16, h: u16, c: Camera) {
-        self.draw_range(scene, w, h, c, false);
+        self.draw_range(scene, w, h, c, false, None);
     }
 
-    fn draw_range(&self, scene: &mut Scene, w: u16, h: u16, c: Camera, mixed: bool) {
+    pub fn atlas_enabled(&self) -> bool {
+        self.atlas.active()
+    }
+
+    pub fn draw_atlas(&self, scene: &mut Scene, resources: &mut vello_extreme::Resources, w: u16, h: u16, c: Camera) {
+        if !self.draw_range(scene, w, h, c, self.promoted_count(c.zoom) > 0, Some(resources)) {
+            // A partially recorded run cannot be overpainted without changing alpha.
+            scene.reset();
+            self.draw(scene, w, h, c);
+        }
+    }
+
+    fn draw_range(&self, scene: &mut Scene, w: u16, h: u16, c: Camera, mixed: bool,
+                  mut resources: Option<&mut vello_extreme::Resources>) -> bool {
         let z = c.zoom;
         if let Some(paper) = self.paper {
             let screen = Affine::new([z, 0., 0., -z, c.x, c.y]);
@@ -1175,7 +1199,18 @@ impl MapScene {
                     scene.set_paint(style.paint);
                     scene.set_fill_rule(style.rule);
                 }
-                scene.set_transform(screen * Transform::translate(style.shift));
+                let at = screen * Transform::translate(style.shift);
+                if let Some(res) = resources.as_deref_mut() {
+                    if let Some(run) = self.atlas.get(cmd) {
+                        if !run.draw(scene, res, at) {
+                            return false;
+                        }
+                        scene.set_paint(style.paint);
+                        scene.set_fill_rule(style.rule);
+                        continue;
+                    }
+                }
+                scene.set_transform(at);
                 scene.fill_path(cmd.path());
                 continue;
             }
@@ -1266,6 +1301,7 @@ impl MapScene {
             log::info!(target: "tracedraw::edge_trace",
                 "extreme placement runs zoom={z} height={h} labels={labels} elapsed_us={label_us}");
         }
+        true
     }
 }
 

@@ -5097,6 +5097,7 @@ name = "tracedraw-render"
 version = "0.61.0"
 dependencies = [
  "flate2",
+ "glifo 0.6.0",
  "log",
  "lru",
  "png",
@@ -5416,7 +5417,7 @@ dependencies = [
 [[package]]
 name = "vello-extreme"
 version = "0.2.0"
-source = "git+https://github.com/ratmanz0000/vello-extreme.git?rev=d8815c80acb592b38576326c95e7d80c4f35fd55#d8815c80acb592b38576326c95e7d80c4f35fd55"
+source = "git+https://github.com/ratmanz0000/vello-extreme.git?rev=f87aea9f83bd4f1d2643915f518b24b9c72fff1f#f87aea9f83bd4f1d2643915f518b24b9c72fff1f"
 dependencies = [
  "rayon",
  "vello_common 0.5.0",

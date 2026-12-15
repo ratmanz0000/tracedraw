@@ -6,7 +6,7 @@ license.workspace = true
 description = "CPU rasterizer for TraceDraw documents (tiny-skia)"
 
 [features]
-vello-draft = ["dep:vello-extreme", "dep:pollster", "dep:rayon"]
+vello-draft = ["dep:vello-extreme", "dep:glifo", "dep:pollster", "dep:rayon"]
 
 [dependencies]
 tracedraw-core.workspace = true
@@ -19,6 +19,7 @@ png = "0.18"
 flate2 = "1.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-vello-extreme = { git = "https://github.com/ratmanz0000/vello-extreme.git", rev = "d8815c80acb592b38576326c95e7d80c4f35fd55", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
+glifo = { version = "=0.6.0", default-features = false, features = ["std"], optional = true }
+vello-extreme = { git = "https://github.com/ratmanz0000/vello-extreme.git", rev = "f87aea9f83bd4f1d2643915f518b24b9c72fff1f", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
 rayon = { version = "1.12", optional = true }
 pollster = { version = "0.4", optional = true }
