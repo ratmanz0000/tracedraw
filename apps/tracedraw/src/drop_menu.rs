@@ -632,7 +632,7 @@ impl App {
             return;
         };
         let mut cmds = Vec::new();
-        if let (DropAction::CopyProperties, ShapeKind::Table(source), ShapeKind::Table(dest)) =
+        let copied_table = if let (DropAction::CopyProperties, ShapeKind::Table(source), ShapeKind::Table(dest)) =
             (action, &src.kind, &t.kind)
         {
             let mut table = dest.clone();
@@ -641,16 +641,21 @@ impl App {
                 shape: target,
                 kind: ShapeKind::Table(table),
             });
-        }
+            true
+        } else {
+            false
+        };
+        // SetFill and SetStroke now change the table itself. Do not
+        // overwrite the copied cells and border with the wrapper paint.
         let targets = [t];
-        if action != DropAction::CopyOutline {
+        if !copied_table && action != DropAction::CopyOutline {
             cmds.extend(crate::copy_props::fill_commands(
                 &crate::copy_props::shown_fill(&src),
                 &src,
                 &targets,
             ));
         }
-        if action != DropAction::CopyFill {
+        if !copied_table && action != DropAction::CopyFill {
             cmds.extend(crate::copy_props::clear_character_outlines(&targets));
             cmds.push(Command::SetStroke {
                 shapes: vec![target],
@@ -1068,6 +1073,7 @@ mod tests {
         let after = app.table_of(target).expect("styled month");
         assert_eq!(after.margins, style.margins);
         assert_eq!(after.border, style.border);
+        assert_eq!(after.cell_fill, style.cell_fill);
         assert_eq!(after.spacing, style.spacing);
         assert_eq!(after.rounding, style.rounding);
         assert_eq!(after.rect, before.rect);
