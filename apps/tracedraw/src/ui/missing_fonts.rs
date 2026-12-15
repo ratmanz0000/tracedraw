@@ -62,10 +62,10 @@ impl MissingFontsState {
         let rows = missing
             .iter()
             .map(|m| {
-                let automatic = fonts.substitute(m);
+                let automatic = fonts.automatic_substitute(m);
                 Row {
                     missing: m.clone(),
-                    chosen: automatic.clone().unwrap_or_default(),
+                    chosen: fonts.chosen_substitute(m).or_else(|| automatic.clone()).unwrap_or_default(),
                     automatic,
                 }
             })
@@ -133,7 +133,9 @@ impl App {
             for r in &st.rows {
                 let pick = (Some(&r.chosen) != r.automatic.as_ref() && !r.chosen.is_empty())
                     .then_some(r.chosen.as_str());
-                fonts.set_substitute(&r.missing, pick);
+                if fonts.chosen_substitute(&r.missing).as_deref() != pick {
+                    fonts.set_substitute(&r.missing, pick);
+                }
             }
         }
         if st.dont_show {
@@ -304,6 +306,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_font_change_invalidates_page_underlines_without_an_edit() {
+        let family = "Missing Marks 6442";
+        let (mut app, _) = drawing_in(family);
+        let Some(choice) = app.font_families.first().cloned() else { return };
+        app.settings.spelling.underline_misspelled = true;
+        app.settings.spelling.underline_every_text = true;
+        let revision = app.engine.revision();
+        let before = app.page_misspelled_marks();
+        let fonts = tracedraw_text::fonts();
+        fonts.set_substitute(family, Some(&choice));
+        let after = app.page_misspelled_marks();
+        fonts.set_substitute(family, None);
+        assert_eq!(app.engine.revision(), revision);
+        assert!(!std::rc::Rc::ptr_eq(&before, &after));
+    }
+
     /// A drawing whose text is set in a family that is not installed.
     fn drawing() -> (App, String) {
         drawing_in("Nowhere Grotesk 936")
@@ -471,7 +490,15 @@ mod tests {
         );
         assert_eq!(app.missing_fonts, vec!["Nowhere Grotesk 4202".to_string()]);
         assert!(app.status.contains(&other), "{}", app.status);
-        tracedraw_text::fonts().set_substitute("Nowhere Grotesk 4202", None);
+        let mut second = MissingFontsState::new("second.tdraw".into(), 0, &app.missing_fonts);
+        assert_eq!(second.rows[0].chosen, other);
+        assert_eq!(second.rows[0].automatic, st.rows[0].automatic);
+        app.apply_font_choices(&second);
+        let fonts = tracedraw_text::fonts();
+        assert_eq!(fonts.chosen_substitute("Nowhere Grotesk 4202"), Some(other));
+        second.rows[0].chosen = second.rows[0].automatic.clone().unwrap_or_default();
+        app.apply_font_choices(&second);
+        assert!(fonts.chosen_substitute("Nowhere Grotesk 4202").is_none());
     }
 
     /// The dialog has a choice of its own in Options > Global > Warnings:

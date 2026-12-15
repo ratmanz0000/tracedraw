@@ -3994,6 +3994,11 @@ fn covering_bitmap(s: &Shape, screen: Affine, width: u32, height: u32) -> bool {
     b.x0 <= 0.0 && b.y0 <= 0.0 && b.x1 >= f64::from(width) && b.y1 >= f64::from(height)
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECT_PATTERNS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn render_page_whole_in(
     doc: &Document,
     page: PageId,
@@ -9133,7 +9138,11 @@ impl Renderer<'_> {
         let o = unit_to_screen * Point::new(0.0, 0.0);
         let ex = ((unit_to_screen * Point::new(1.0, 0.0)) - o).hypot();
         let ey = ((unit_to_screen * Point::new(0.0, 1.0)) - o).hypot();
-        let past = |cap: u32| ex.is_finite() && ey.is_finite() &&
+        #[cfg(test)]
+        let direct = DIRECT_PATTERNS.with(|c| c.get());
+        #[cfg(not(test))]
+        let direct = true;
+        let past = |cap: u32| direct && ex.is_finite() && ey.is_finite() &&
             (ex.round() > f64::from(cap) || ey.round() > f64::from(cap));
         match p {
             tracedraw_core::Pattern::TwoColor { tile: kind, front, back, .. }
@@ -24346,7 +24355,7 @@ mod band_tests {
             ..RenderOptions::default()
         };
         COVER_CUTS.with(|n| n.set(0));
-        let px = render_page_whole_in(&doc, page, &opts, None, None).expect("drawn");
+        let px = render_page_whole_in(&doc, page, &opts, None, None, None).expect("drawn");
         assert_eq!(COVER_CUTS.with(|n| n.get()), 0, "not taken for a covering picture");
         let colours: Vec<_> = px.pixels().iter().map(|p| p.demultiply()).collect();
         assert!(

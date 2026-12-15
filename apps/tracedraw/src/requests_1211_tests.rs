@@ -41,6 +41,53 @@ fn every_text_underline_is_off_at_first() {
     assert!(app.page_misspelled_marks().is_empty());
 }
 
+/// #6442: a stand-in chosen for a missing font moves the underlines of
+/// the misspelled words with the words, the drawing unchanged.
+#[test]
+fn every_text_underlines_follow_a_stand_in_font() {
+    use tracedraw_core::ShapeKind;
+    let mut app = App::headless();
+    app.settings.spelling.underline_misspelled = true;
+    app.settings.spelling.underline_every_text = true;
+    let family = "Nowhere Grotesk 6442";
+    app.new_shape(ShapeKind::Text {
+        spans: vec![tracedraw_core::TextSpan::new("WWWiiiiii qzxvbn", family, 24.0)],
+        origin: Point::new(10.0, 50.0),
+        frame: None,
+        align: tracedraw_core::TextAlign::Left,
+        para: Default::default(),
+        on_path: None,
+    })
+    .expect("text");
+    let fonts = tracedraw_text::fonts();
+    let before = app.page_misspelled_marks();
+    let Some(first) = before.first().copied() else {
+        return;
+    };
+    let auto = fonts.substitute(family);
+    let Some(other) = app
+        .font_families
+        .iter()
+        .find(|f| Some(f.as_str()) != auto.as_deref())
+        .cloned()
+    else {
+        return;
+    };
+    fonts.set_substitute(family, Some(&other));
+    let after = app.page_misspelled_marks();
+    let width = |m: (Point, Point, f64)| (m.1 - m.0).hypot();
+    let changed = after
+        .first()
+        .is_some_and(|m| (m.0 - first.0).hypot() > 1e-6 || (width(*m) - width(first)).abs() > 1e-6);
+    let fresh = {
+        *app.page_spelling_marks.borrow_mut() = None;
+        app.page_misspelled_marks()
+    };
+    fonts.set_substitute(family, None);
+    assert_eq!(*after, *fresh, "the marks of the new layout");
+    assert!(changed || *fresh == *before);
+}
+
 #[test]
 fn a_layer_keeps_its_wireframe_colour_with_undo() {
     use tracedraw_core::{Color, Command};

@@ -393,6 +393,13 @@ impl PanInertia {
         self.sliding
     }
 
+    fn interrupt(&mut self, pressed: bool, wheel: bool) {
+        // A wheel event can coincide with release, before tick starts a slide.
+        if wheel || (pressed && self.sliding()) {
+            self.stop();
+        }
+    }
+
     /// End a slide (a press, a wheel turn).
     pub fn stop(&mut self) {
         self.sliding = false;
@@ -423,9 +430,7 @@ impl App {
                     .any(|e| matches!(e, egui::Event::MouseWheel { .. })),
             )
         });
-        if (pressed || wheel) && self.pan_inertia.sliding() {
-            self.pan_inertia.stop();
-        }
+        self.pan_inertia.interrupt(pressed, wheel);
         let d = self
             .pan_inertia
             .tick(dt, now, down, self.settings.pan_inertia);
@@ -441,6 +446,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_on_release_cancels_pending_inertia() {
+        for wheel in [false, true] {
+            let mut pan = PanInertia::default();
+            pan.track(Vec2::new(20.0, 10.0), 0.016, 1.0);
+            pan.interrupt(false, wheel);
+            let delta = pan.tick(0.016, 1.016, false, true);
+            assert_eq!(delta == Vec2::ZERO, wheel);
+            assert_eq!(pan.sliding(), !wheel);
+        }
+    }
 
     #[test]
     fn reversing_wheel_steps_recovers_the_exact_sampling_grid() {

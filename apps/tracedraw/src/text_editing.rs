@@ -1804,7 +1804,9 @@ impl App {
             return Default::default();
         }
         let editing = self.text_edit.as_ref().map(|t| t.shape);
-        let key = (self.engine.instance(), self.engine.revision(), self.page, editing);
+        // A session substitution changes word positions without editing the document.
+        let key = (self.engine.instance(), self.engine.revision(), self.page, editing,
+            tracedraw_text::fonts().generation());
         if let Some((k, marks)) = self.page_spelling_marks.borrow().as_ref() {
             if *k == key {
                 return marks.clone();

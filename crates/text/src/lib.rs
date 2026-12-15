@@ -4267,6 +4267,10 @@ impl FontSystem {
     /// in (see [`target_weight`]), for the family without it or a
     /// stand-in.
     fn face_and_weight(&self, family: &str, bold: bool, italic: bool) -> Option<(fontdb::ID, u16)> {
+        self.resolve_face(family, bold, italic, true)
+    }
+
+    fn resolve_face(&self, family: &str, bold: bool, italic: bool, use_session: bool) -> Option<(fontdb::ID, u16)> {
         self.ask_for(family);
         let db = self.db();
         if let Some(found) = self.own_face(&db, family, bold, italic) {
@@ -4281,7 +4285,7 @@ impl FontSystem {
         let weight = fontdb::Weight(target);
         let base = split_weight(family).map(|(b, _)| b);
         // The stand-in the user chose comes first (#936).
-        let chosen = self.chosen_substitute(family);
+        let chosen = if use_session { self.chosen_substitute(family) } else { None };
         let mut fams: Vec<fontdb::Family> = chosen
             .as_deref()
             .map(fontdb::Family::Name)
@@ -4441,10 +4445,19 @@ impl FontSystem {
     /// not installed: the first of [`substitutes`] that is, else the
     /// general fallback. `None` when `family` is installed (or no font is).
     pub fn substitute(&self, family: &str) -> Option<String> {
+        self.substitute_name(family, true)
+    }
+
+    /// Resolve the automatic fallback without disturbing any session override.
+    pub fn automatic_substitute(&self, family: &str) -> Option<String> {
+        self.substitute_name(family, false)
+    }
+
+    fn substitute_name(&self, family: &str, use_session: bool) -> Option<String> {
         if self.has_family(family) {
             return None;
         }
-        let id = self.face_for(family, false, false)?;
+        let (id, _) = self.resolve_face(family, false, false, use_session)?;
         let db = self.db();
         let face = db.face(id)?;
         face.families.first().map(|(name, _)| name.clone())
@@ -14706,6 +14719,9 @@ mod tests {
         let before = f.generation();
         f.set_substitute("Gone Grotesk", Some(other));
         assert!(f.generation() > before, "views redraw");
+        let after = f.generation();
+        assert_eq!(f.automatic_substitute("Gone Grotesk").as_deref(), Some(auto.as_str()));
+        assert_eq!(f.generation(), after);
         assert_eq!(f.chosen_substitute("Gone Grotesk").as_deref(), Some(other));
         assert_eq!(f.substitute("Gone Grotesk").as_deref(), Some(other));
         // Bold text of the family too, and other families are not touched.

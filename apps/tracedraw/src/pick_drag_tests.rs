@@ -36223,6 +36223,54 @@ fn the_middle_button_pans_over_the_pages_of_the_multipage_view() {
 }
 
 #[test]
+fn middle_drag_in_one_frame_ends_at_release_and_does_not_leak() {
+    let (ctx, mut app, _) = setup();
+    app.settings.pan_inertia = false;
+    let none = Modifiers::NONE;
+    let p = app.canvas_rect.center();
+    let end = p + egui::vec2(80.0, 40.0);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(p)], none);
+    let start = app.view.origin;
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            button(p, true, PointerButton::Middle, none),
+            Event::PointerMoved(end),
+            button(end, false, PointerButton::Middle, none),
+            Event::PointerMoved(p),
+        ],
+        none,
+    );
+    assert_eq!(app.view.origin - start, end - p);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(end)], none);
+    assert_eq!(app.view.origin - start, end - p);
+}
+
+#[test]
+fn middle_drag_in_one_frame_ignores_click_jitter_and_non_canvas_presses() {
+    let (ctx, mut app, _) = setup();
+    app.settings.pan_inertia = false;
+    let none = Modifiers::NONE;
+    let p = app.canvas_rect.center();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(p)], none);
+    let start = app.view.origin;
+    for from in [p + egui::vec2(1.0, 1.0), app.canvas_rect.min - egui::vec2(8.0, 8.0)] {
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                button(from, true, PointerButton::Middle, none),
+                Event::PointerMoved(p),
+                button(p, false, PointerButton::Middle, none),
+            ],
+            none,
+        );
+        assert_eq!(app.view.origin, start);
+    }
+}
+
+#[test]
 fn middle_drag_includes_threshold_and_motion_on_release() {
     let (ctx, mut app, _) = setup();
     app.settings.pan_inertia = false;

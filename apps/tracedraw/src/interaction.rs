@@ -23,6 +23,26 @@ fn middle_pan_delta(response: &egui::Response) -> Option<egui::Vec2> {
     }
     let dragging = response.dragged_by(middle);
     let mut from = response.ctx.data(|d| d.get_temp::<egui::Pos2>(id));
+    if pressed && !down {
+        // A whole drag can fit between two frames. The release has cleared
+        // press_origin and egui may never have assigned a drag to the canvas.
+        response.ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
+        let end = release?;
+        let start = response.ctx.input(|i| {
+            i.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed: true, .. }
+                    if *button == middle => Some(*pos),
+                _ => None,
+            })
+        })?;
+        if !response.enabled() || !response.interact_rect.contains(start)
+            || response.ctx.layer_id_at(start) != Some(response.layer_id)
+        {
+            return None;
+        }
+        let threshold = response.ctx.options(|o| o.input_options.max_click_dist);
+        return (start.distance(end) > threshold).then_some(end - start);
+    }
     if pressed {
         from = response.ctx.input(|i| i.pointer.press_origin())
             .filter(|p| response.is_pointer_button_down_on() && response.rect.contains(*p));
@@ -2620,7 +2640,7 @@ impl App {
             return;
         }
         let middle_pan = middle_pan_delta(response).filter(|&delta| {
-            if response.drag_stopped_by(PointerButton::Middle) {
+            if !response.ctx.input(|i| i.pointer.middle_down()) {
                 // The inertia tick already handled release. Apply the final
                 // displacement without starting another flick or swallowing
                 // a simultaneous primary release.

@@ -1998,10 +1998,10 @@ pub struct App {
     /// segment straight, so the step is 45 degrees (#5774).
     pub constrain_straight: std::cell::Cell<bool>,
     /// The misspelled-word underlines of every text on the page (#5822),
-    /// kept for the drawing, revision, page and text being typed.
+    /// kept for the drawing, revision, page, text being typed and font generation.
     #[allow(clippy::type_complexity)]
     pub page_spelling_marks: std::cell::RefCell<
-        Option<((u64, u64, tracedraw_core::PageId, Option<ShapeId>), std::rc::Rc<Vec<(Point, Point, f64)>>)>,
+        Option<((u64, u64, tracedraw_core::PageId, Option<ShapeId>, u64), std::rc::Rc<Vec<(Point, Point, f64)>>)>,
     >,
     /// Bitmaps > Edit Inside: the picture whose pixels are being edited
     /// in place (see pixel_edit_app.rs).

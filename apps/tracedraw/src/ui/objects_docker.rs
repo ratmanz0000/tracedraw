@@ -1200,7 +1200,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                     .iter()
                     .enumerate()
                     .rev()
-                    .filter(|(_, l)| listed(l))
+                    .filter(|(_, l)| !l.guides && listed(l))
                 {
                     let place = Place {
                         index: i,
@@ -1213,7 +1213,8 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                 }
                 // The page's own guidelines (#1928).
                 if needle.is_empty() {
-                    guides_row(app, ui, &page.guides, Some(page.id), &mut act);
+                    let objects = page.layers.iter().find(|l| l.guides);
+                    guides_row(app, ui, &page.guides, objects, Some(page.id), &mut act);
                 }
             }
         }
@@ -1243,7 +1244,7 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, l)| l.page_range.is_none() && listed(l))
+                .filter(|(_, l)| l.page_range.is_none() && !l.guides && listed(l))
             {
                 let place = Place {
                     index: i,
@@ -1255,7 +1256,8 @@ pub fn objects(app: &mut App, ui: &mut Ui) {
                 layer_rows(app, ui, layer, place, active, &mut act);
             }
             if needle.is_empty() {
-                guides_row(app, ui, &doc.master_guides, None, &mut act);
+                let objects = doc.master.iter().find(|l| l.guides);
+                guides_row(app, ui, &doc.master_guides, objects, None, &mut act);
                 grid_row(app, ui, &mut act);
             }
         }
@@ -2427,9 +2429,14 @@ fn guides_row(
     app: &App,
     ui: &mut Ui,
     guides: &[tracedraw_core::document::Guide],
+    objects: Option<&Layer>,
     page: Option<PageId>,
     act: &mut Actions,
 ) {
+    // The objects let go on this row (#5810) are listed under it with its
+    // guidelines: one Guides row, never a second layer of that name
+    // (#6446).
+    let objects: &[Shape] = objects.map_or(&[], |l| &l.shapes);
     let master = page.is_none();
     let chosen = app.edit_master_guides == master && page.is_none_or(|p| p == app.page);
     let (rect, resp) = row(
@@ -2565,11 +2572,19 @@ fn guides_row(
     if seen.as_ref() != Some(&picked) {
         ui.data_mut(|d| d.insert_temp(seen_id, picked.clone()));
     }
-    if reveal && !open {
+    // An object just dropped on the row, or picked on the page, among
+    // its objects: the row opens to show it.
+    let picked_object = act
+        .scroll_to
+        .is_some_and(|id| {
+            let around = app.doc().ancestors(id);
+            objects.iter().any(|s| s.id == id || around.contains(&s.id))
+        });
+    if (reveal || picked_object) && !open {
         open = true;
         ui.data_mut(|d| d.insert_temp(open_id, true));
     }
-    if !guides.is_empty() {
+    if !guides.is_empty() || !objects.is_empty() {
         let (ar, a) = hot(
             ui,
             rect,
@@ -2617,6 +2632,11 @@ fn guides_row(
     if open && !guides.is_empty() {
         let scroll_to = reveal.then(|| picked[0]);
         guide_rows(app, ui, guides, page, base, shown, scroll_to, act);
+    }
+    if open {
+        for s in objects.iter().rev() {
+            object_rows(app, ui, s, LAYER_OBJECT_DEPTH, act);
+        }
     }
 }
 
@@ -6892,6 +6912,63 @@ pub(crate) mod tests {
         }
         assert!(app.edit_master_guides);
         assert_eq!(app.selected_guides, vec![1]);
+    }
+
+    /// #6446: objects let go on a Guides row show under that row, with
+    /// its guidelines; their guides layer is never listed as a second
+    /// layer named Guides.
+    #[test]
+    fn objects_on_the_guides_layer_show_under_the_guides_row() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let run = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| objects_docker(app, ui));
+            out.textures_delta.clear();
+        };
+        let id = app.new_shape(rect_kind()).expect("shape");
+        let page = app.page;
+        app.add_guide(tracedraw_core::document::Guide::vertical(30.0));
+        app.move_to_guides_layer(&[id], Some(page));
+        let layer = app
+            .doc()
+            .page(page)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.guides)
+            .expect("a guides layer")
+            .id;
+        app.select(vec![id]);
+        run(&mut app);
+        run(&mut app);
+        assert!(
+            ctx.read_response(egui::Id::new(("objects_layer", layer.raw())).with("eye"))
+                .is_none(),
+            "no layer row of its own"
+        );
+        let base = guides_row_id(Some(page));
+        let guides_row = ctx.read_response(base.with("eye")).expect("the page's Guides row").rect;
+        let object_row = ctx
+            .read_response(egui::Id::new(("objects_object", id.raw())).with("eye"))
+            .expect("the object listed, its row opened")
+            .rect;
+        assert!(object_row.top() >= guides_row.bottom() - 0.5, "under the Guides row");
+        assert!(
+            ctx.read_response(base.with("arrow")).is_some(),
+            "the row opens and closes"
+        );
+        // Let go on an ordinary layer, it is an ordinary object again.
+        let first = app.doc().page(page).unwrap().layers[0].id;
+        drop_rows(&mut app, &[id], RowDrop::Layer(first));
+        assert!(app.doc().page(page).unwrap().layers[0].shapes.iter().any(|s| s.id == id));
+        assert!(app.guide_object_paths().is_empty());
     }
 
     /// A guideline dragged out of a ruler opens its Guides row in the

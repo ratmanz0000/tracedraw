@@ -2088,100 +2088,69 @@ impl HostInner {
                 if needle.is_empty() {
                     return Err("nothing to find: the text to replace is empty".into());
                 }
-                let replacement = a
-                    .get("replacement")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let match_case = a
-                    .get("match_case")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let whole_word = a
-                    .get("whole_word")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                // The objects named, or every text object of the page. The
-                // ones inside groups and frames are walked into, as the
-                // interface's Find and Replace does.
-                let only: Option<Vec<ShapeId>> = a
+                let replacement = a.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                let match_case = a.get("match_case").and_then(|v| v.as_bool()).unwrap_or(false);
+                let whole_word = a.get("whole_word").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                // None covers the entire subtree. An explicit empty range covers nothing.
+                // Visit each text once even when a range names both a group and a child.
+                fn visit(
+                    shape: &Shape,
+                    scope: Option<&std::collections::HashSet<ShapeId>>,
+                    replace: &mut impl FnMut(&Shape),
+                ) {
+                    let scope = scope.filter(|ids| !ids.contains(&shape.id));
+                    match &shape.kind {
+                        ShapeKind::Group { children } => {
+                            for child in children {
+                                visit(child, scope, replace);
+                            }
+                        }
+                        ShapeKind::ClipFrame { frame, contents } => {
+                            visit(frame, scope, replace);
+                            for child in contents {
+                                visit(child, scope, replace);
+                            }
+                        }
+                        ShapeKind::Text { .. } if scope.is_none() => replace(shape),
+                        _ => {}
+                    }
+                }
+
+                let scope: Option<std::collections::HashSet<ShapeId>> = a
                     .get("ids")
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|v| v.as_u64()).map(ShapeId).collect());
-                let walk = |s: &Shape, out: &mut Vec<Shape>| {
-                    fn go(
-                        s: &Shape,
-                        only: &Option<Vec<ShapeId>>,
-                        needle: &str,
-                        mc: bool,
-                        ww: bool,
-                        out: &mut Vec<Shape>,
-                    ) {
-                        let wanted = only.as_ref().is_none_or(|ids| ids.contains(&s.id));
-                        if wanted {
-                            if let ShapeKind::Text { spans, .. } = &s.kind {
-                                let text: String = spans.iter().map(|x| x.text.as_str()).collect();
-                                if crate::export::matches_text(&text, needle, mc, ww) {
-                                    out.push(s.clone());
-                                }
-                            }
-                        }
-                        match &s.kind {
-                            ShapeKind::Group { children } => children
-                                .iter()
-                                .for_each(|c| go(c, only, needle, mc, ww, out)),
-                            ShapeKind::ClipFrame { frame, contents } => {
-                                go(frame, only, needle, mc, ww, out);
-                                contents
-                                    .iter()
-                                    .for_each(|c| go(c, only, needle, mc, ww, out));
-                            }
-                            _ => {}
-                        }
-                    }
-                    go(s, &only, needle, match_case, whole_word, out);
-                };
-                let page = self.doc.page(self.page).map_err(|e| e.to_string())?.clone();
-                let mut hits: Vec<Shape> = Vec::new();
-                for s in page.layers.iter().flat_map(|l| &l.shapes) {
-                    walk(s, &mut hits);
-                }
-                let mut changed = 0usize;
-                for s in hits {
-                    let ShapeKind::Text {
-                        spans,
-                        origin,
-                        frame,
-                        align,
-                        para,
-                        on_path,
-                    } = s.kind
-                    else {
-                        continue;
+                // Borrow the page while searching and retain only the edits.
+                let page = self.doc.page(self.page).map_err(|e| e.to_string())?;
+                let mut edits = Vec::new();
+                let mut replace = |shape: &Shape| {
+                    let ShapeKind::Text { spans, origin, frame, align, para, on_path } = &shape.kind else {
+                        return;
                     };
-                    // The runs as one text, as the interface's Find and
-                    // Replace searches them.
                     let Some(spans) = crate::export::replace_in_spans(
-                        &spans,
-                        needle,
-                        &replacement,
-                        match_case,
-                        whole_word,
+                        spans, needle, replacement, match_case, whole_word,
                     ) else {
-                        continue;
+                        return;
                     };
-                    self.run(Command::SetShapeKind {
-                        shape: s.id,
+                    edits.push(Command::SetShapeKind {
+                        shape: shape.id,
                         kind: ShapeKind::Text {
                             spans,
-                            origin,
-                            frame,
-                            align,
-                            para,
-                            on_path,
+                            origin: *origin,
+                            frame: *frame,
+                            align: *align,
+                            para: para.clone(),
+                            on_path: on_path.clone(),
                         },
-                    })?;
-                    changed += 1;
+                    });
+                };
+                for shape in page.layers.iter().flat_map(|layer| &layer.shapes) {
+                    visit(shape, scope.as_ref(), &mut replace);
+                }
+                let changed = edits.len();
+                for edit in edits {
+                    self.run(edit)?;
                 }
                 json!({"replaced": changed})
             }
@@ -3886,6 +3855,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out[0], "x|y");
+    }
+
+    #[test]
+    fn replace_text_in_a_nested_group_visits_each_child_once_and_undoes() {
+        let mut a = app();
+        run(
+            &mut a,
+            r#"
+            const label = x => ActiveLayer.CreateArtisticText(x, 20, 'cat', 'Arial', 12);
+            const first = label(10), second = label(40), third = label(70);
+            const inner = new ShapeRange([first.id, second.id]).Group();
+            const outer = new ShapeRange([inner.id, third.id]).Group();
+            label(100);
+            "#,
+        )
+        .unwrap();
+        let out = run(
+            &mut a,
+            r#"
+            const group = ActiveLayer.Shapes.Item(1);
+            print(new ShapeRange([]).ReplaceText('cat', 'other'));
+            print(new ShapeRange([group.id]).ReplaceText('cat', 'catcat'));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, ["0", "3"]);
+        a.undo();
+        let out = run(&mut a, "print(ActivePage.ReplaceText('cat', 'x', {wholeWord:true}));").unwrap();
+        assert_eq!(out, ["4"]);
+    }
+
+    #[test]
+    fn replace_text_in_a_frame_does_not_escape_or_repeat_overlapping_targets() {
+        let mut a = app();
+        let out = run(
+            &mut a,
+            r#"
+            const frame = ActiveLayer.CreateRectangle(0, 0, 100, 80);
+            const one = ActiveLayer.CreateArtisticText(10, 20, 'cat', 'Arial', 12);
+            const two = ActiveLayer.CreateArtisticText(10, 40, 'cat', 'Arial', 12);
+            new ShapeRange([one.id, two.id]).PlaceInsideFrame(frame, false);
+            ActiveLayer.CreateArtisticText(130, 20, 'cat', 'Arial', 12);
+            print(new ShapeRange([frame.id, one.id]).ReplaceText('cat', 'catcat'));
+            print(ActivePage.ReplaceText('cat', 'dog', {wholeWord:true}));
+            print(ActivePage.ReplaceText('catcat', 'done', {wholeWord:true}));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, ["2", "1", "2"]);
     }
 
     /// Nothing to find is an error rather than a silent nothing, and a
