@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: maps-windows-${{ github.ref }}-${{ github.ref == 'refs/heads/codex/matrix-windows-14' && 'glifo' || 'release' }}
+  group: maps-windows-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
