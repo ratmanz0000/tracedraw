@@ -1,5 +1,6 @@
 //! Paired, synchronous map composition benchmark. No window or swapchain.
 use super::*;
+use tracedraw_render::extreme::MapRenderer;
 use tracedraw_render::{render_page, RenderOptions};
 
 const W: u32 = 1379;
@@ -125,12 +126,7 @@ fn map_coverage() {
             }
         }
         let scene = MapScene::new(&gpu, page).unwrap();
-        let Worker {
-            targets,
-            mut renderer,
-            scene,
-            ..
-        } = Worker::new(d.clone(), q.clone(), W, H, scene).unwrap();
+        let (mut renderer, targets) = Viewport::new(&d, W, H).unwrap().into_parts();
         renderer
             .render(&d, &q, &targets[0], c, |s, w, h, c| scene.draw(s, w, h, c))
             .unwrap();
@@ -218,12 +214,7 @@ fn map_composite() {
     eprintln!("hardware {:?}", adapter.get_info());
     assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
     let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let Worker {
-        targets,
-        mut renderer,
-        scene,
-        ..
-    } = Worker::new(d.clone(), q.clone(), W, H, scene).unwrap();
+    let (mut renderer, targets) = Viewport::new(&d, W, H).unwrap().into_parts();
     let top = &targets[0];
     let output = &targets[1];
     let cpu = d.create_texture(&wgpu::TextureDescriptor {
@@ -261,7 +252,7 @@ fn map_composite() {
         (texture, renderer, id)
     });
     let cpu_id = register(&mut painter, &cpu);
-    let mut images = Vec::new();
+    let mut images = ImagePyramid::default();
     let mut current: Option<(wgpu::Texture, TextureId)> = None;
     let home = if std::env::var_os("EXTREME_BLUR_VIEW").is_some() {
         Camera {

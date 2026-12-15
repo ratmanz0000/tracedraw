@@ -35861,6 +35861,29 @@ fn the_middle_button_pans_over_the_pages_of_the_multipage_view() {
     assert!((after.x - before.x) < -250.0, "{before:?} {after:?}");
 }
 
+#[test]
+fn middle_drag_includes_threshold_and_motion_on_release() {
+    let (ctx, mut app, _) = setup();
+    app.settings.pan_inertia = false;
+    let none = Modifiers::NONE;
+    let p = app.canvas_rect.center();
+    let end = p + egui::vec2(80.0, 40.0);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(p)], none);
+    let start = app.view.origin;
+    frame(&ctx, &mut app, vec![button(p, true, PointerButton::Middle, none)], none);
+    for delta in [egui::vec2(2.0, 1.0), egui::vec2(40.0, 20.0)] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(p + delta)], none);
+    }
+    frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(end), button(end, false, PointerButton::Middle, none)],
+        none,
+    );
+    frame(&ctx, &mut app, vec![Event::PointerMoved(p)], none);
+    assert_eq!(app.view.origin - start, end - p);
+}
+
 /// #6158: in the Multipage View the Navigator shows every page where it
 /// sits, and a press on another page's part of its picture takes the
 /// view there; it showed the current page only.

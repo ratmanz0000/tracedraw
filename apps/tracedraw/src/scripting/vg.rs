@@ -229,7 +229,7 @@ impl HostInner {
             .and_then(|l| l.shapes.get(index + 1).map(|o| o.id));
         let mut fresh = Vec::new();
         let parts = tracedraw_core::live::break_apart(s, || {
-            let id = self.doc.ids_mut().shape();
+            let id = std::sync::Arc::make_mut(&mut self.doc).ids_mut().shape();
             fresh.push(id);
             id
         });
@@ -1218,7 +1218,7 @@ impl HostInner {
                     .then(|| crate::export::shapes_document(&self.doc, selection));
                 let (doc, idx, page) = match &picked {
                     Some(d) => (d, 0, d.pages[0].id),
-                    None => (&self.doc, idx, page),
+                    None => (self.doc.as_ref(), idx, page),
                 };
                 let dpi = num(a, "dpi", 0.0);
                 let size_px = (num(a, "w", 0.0), num(a, "h", 0.0));

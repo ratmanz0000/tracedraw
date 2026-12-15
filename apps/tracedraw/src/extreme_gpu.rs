@@ -7,7 +7,10 @@ use eframe::{egui_wgpu::RenderState, wgpu};
 use egui::{Context, TextureId};
 use tracedraw_core::{Document, PageId};
 use tracedraw_render::{
-    extreme::{Camera, MapRenderer, Work},
+    extreme::{
+        Camera,
+        viewport::{ImagePyramid, Viewport},
+    },
     extreme_scene::{BitmapBase, MapScene},
     ViewTransform,
 };
@@ -52,14 +55,9 @@ struct Resident {
     key: (u32, bool),
 }
 
-// A page fit, a detail view and a second fit can use three different mips.
-// Keep the existing two-level policy for large images. The idle pressure
-// handler can still reclaim every image except the one on screen.
-fn keep_small_mips(total_pixels: u64) -> bool {
-    total_pixels <= (48 << 20) / 4
-}
-
 #[cfg(test)]
+use tracedraw_render::extreme::{Work, viewport::keep_small_mips};
+
 #[test]
 fn three_map_mips_fit_only_within_the_small_texture_budget() {
     assert!(keep_small_mips(750 * 750 + 1500 * 1500 + 3000 * 3000));
@@ -71,74 +69,31 @@ fn resident_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     zoom: f64,
-    cache: &mut Vec<Resident>,
+    cache: &mut ImagePyramid,
 ) -> Option<Resident> {
-    let limit = device.limits().max_texture_dimension_2d;
-    let level = base.level(zoom, limit)?;
+    let level = base.level(zoom, device.limits().max_texture_dimension_2d)?;
     let key = (level, level > 0 && tracedraw_render::sharpen_reduced());
-    if let Some(i) = cache.iter().position(|r| r.key == key) {
-        let hit = cache.remove(i);
-        cache.push(hit.clone());
-        return Some(hit);
-    }
-    let image = base.pixels(level, key.1)?;
-    let (width, height) = (image.width(), image.height());
-    if width.max(height) > limit || image.data().len() > 64 * 1024 * 1024 {
-        return None;
-    }
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Extreme map base"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        texture.as_image_copy(),
-        image.data(),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: None,
-        },
-        size,
-    );
-    let texture = if let Some(chain) = base.matrices(level) {
-        tracedraw_render::extreme::MatrixPass::new(device).apply(device, queue, &texture, chain)?
+    let texture = if let Some(hit) = cache.get(key) {
+        if crate::raster::edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace", "extreme mip hit key={key:?}");
+        }
+        hit
     } else {
+        let image = base.pixels(level, key.1)?;
+        let texture = cache.upload(
+            device, queue, key, (image.width(), image.height()), image.data(), base.matrices(level),
+        )?;
+        if crate::raster::edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace", "extreme mip upload key={key:?} bytes={}", image.data().len());
+        }
         texture
     };
-    let entry = Resident {
-        texture,
-        rect: base.rect,
-        key,
-    };
-    cache.push(entry.clone());
-    if cache.len() > 3 {
-        cache.remove(0);
-    }
-    if cache.len() == 3 {
-        let pixels = cache.iter().map(|r| {
-            u64::from(r.texture.width()) * u64::from(r.texture.height())
-        }).sum();
-        if !keep_small_mips(pixels) {
-            cache.remove(0);
-        }
-    }
-    Some(entry)
+    Some(Resident { texture, rect: base.rect, key })
 }
 
 struct PreparedBase {
     base: Option<BitmapBase>,
-    images: Vec<Resident>,
+    images: ImagePyramid,
     separated: bool,
 }
 
@@ -155,7 +110,7 @@ impl PreparedBase {
         });
         Self {
             base,
-            images: Vec::new(),
+            images: ImagePyramid::default(),
             separated: false,
         }
     }
@@ -214,13 +169,12 @@ fn select_bitmap_mode(
     Some(())
 }
 
-type RenderRequest = (ViewTransform, (u32, u32));
+type RenderRequest = (ViewTransform, (u32, u32), Option<std::time::Instant>);
 
 struct Worker {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    targets: [wgpu::Texture; 2],
-    renderer: MapRenderer,
+    viewport: Viewport,
     scene: MapScene,
 }
 
@@ -232,37 +186,8 @@ impl Worker {
         height: u32,
         scene: MapScene,
     ) -> Option<Self> {
-        let targets = Self::make_targets(&device, width, height);
-        let renderer = MapRenderer::new(&device, targets.first()?).ok()?;
-        Some(Self {
-            device,
-            queue,
-            targets,
-            renderer,
-            scene,
-        })
-    }
-
-    fn make_targets(device: &wgpu::Device, width: u32, height: u32) -> [wgpu::Texture; 2] {
-        std::array::from_fn(|_| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Vello Extreme canvas"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-        })
+        let viewport = Viewport::new(&device, width, height).ok()?;
+        Some(Self { device, queue, viewport, scene })
     }
 
     fn run(
@@ -273,65 +198,35 @@ impl Worker {
         replies: mpsc::Sender<Ready>,
         prepared: Option<PreparedBase>,
     ) {
-        let mut slot = 0;
-        let mut anchor = None;
-        let mut idle = None;
         let mut lower = self.scene.take_underlay();
         let PreparedBase {
             base,
-            mut images,
+            images,
             mut separated,
         } = prepared.unwrap_or_else(|| PreparedBase::new(lower.as_deref(), page));
         let mut alternate = None;
         // Keep both the original and reduced snapshots stable across zooms.
         let mut reduced = [None, None];
-        let mut compacted = false;
+        *self.viewport.images() = images;
         let mut pressure_check = None;
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
         loop {
             // A new drag takes priority over speculative work. Never wait for
             // completion on the UI thread or submit a backlog of camera moves.
-            let (view, size) = if let Some((base, motion)) = idle {
-                match requests.recv_timeout(Duration::from_millis(60)) {
+            let (view, size, sent) = if let Some(delay) = self.viewport.idle_delay() {
+                match requests.recv_timeout(delay) {
                     Ok(view) => view,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if pressure_check.is_none_or(|last: std::time::Instant| {
+                        let free = if pressure_check.is_none_or(|last: std::time::Instant| {
                             last.elapsed() >= Duration::from_secs(1)
                         }) {
                             pressure_check = Some(std::time::Instant::now());
-                            if let Some(free) = tracedraw_render::render_memory_headroom() {
-                                if free <= 384 << 20 && !compacted {
-                                    self.renderer.compact_idle();
-                                    images.drain(..images.len().saturating_sub(1));
-                                    compacted = true;
-                                } else if free >= 768 << 20 {
-                                    compacted = false;
-                                }
-                            }
-                        }
-                        if compacted {
-                            idle = None;
-                            continue;
-                        }
-                        let Some(t) = self.targets.first() else { break };
-                        let prepared = if motion == (0., 0.) {
-                            self.renderer
-                                .stage_pan(&self.device, &self.queue, t, base, 64, draw)
+                            tracedraw_render::render_memory_headroom().map(|bytes| bytes as u64)
                         } else {
-                            self.renderer.prepare_pan_directional(
-                                &self.device,
-                                &self.queue,
-                                t,
-                                base,
-                                320,
-                                motion,
-                                draw,
-                            )
+                            None
                         };
-                        if !matches!(prepared, Ok(n) if n > 0) {
-                            idle = None;
-                        }
+                        self.viewport.idle_step(&self.device, &self.queue, free, draw);
                         continue;
                     }
                 }
@@ -340,31 +235,15 @@ impl Worker {
             } else {
                 break;
             };
-            // A resize invalidates screen-space caches only. Retain the
-            // text outlines, world-space index, lower layers and bitmap mips.
-            if self.targets.first().is_some_and(|t| (t.width(), t.height()) != size) {
-                let targets = Self::make_targets(&self.device, size.0, size.1);
-                let Some(renderer) = targets.first().and_then(|t| MapRenderer::new(&self.device, t).ok()) else {
-                    break;
-                };
-                self.targets = targets;
-                self.renderer = renderer;
-                anchor = None;
-                slot = 0;
-                if crate::raster::edge_trace_enabled() {
-                    log::info!(target: "tracedraw::edge_trace", "extreme resize retained scene size={size:?}");
-                }
-            }
-            let Some(t) = self.targets.get(slot) else {
-                break;
-            };
+            let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
             let bitmap = base
                 .as_ref()
                 .filter(|_| tracedraw_render::smooth_bitmaps())
                 .and_then(|base| {
-                    resident_image(base, &self.device, &self.queue, c.zoom, &mut images)
+                    resident_image(base, &self.device, &self.queue, c.zoom, self.viewport.images())
                 });
+            let bitmap_us = sent.map_or(0, |t| t.elapsed().as_micros().saturating_sub(queue_us));
             if select_bitmap_mode(
                 &mut lower,
                 &mut alternate,
@@ -392,29 +271,25 @@ impl Worker {
             } else {
                 lower.clone()
             };
-            let Ok(work) = self.renderer.render(&self.device, &self.queue, t, c, draw) else {
+            let Ok(frame) = self.viewport.render(&self.device, &self.queue, size, c, draw) else {
                 break;
             };
-            if work == Work::Full {
-                anchor = Some(c);
+            if let Some(sent) = sent {
+                log::info!(target: "tracedraw::edge_trace",
+                    "extreme submit camera={c:?} slot={} reuse={} work={:?} mip={:?} queue_us={queue_us} bitmap_us={bitmap_us} total_us={}",
+                    frame.slot, frame.reused, frame.work, bitmap.as_ref().map(|b| b.key), sent.elapsed().as_micros());
             }
-            idle = anchor
-                .filter(|a| {
-                    a.zoom == c.zoom && (a.x - c.x).fract() == 0. && (a.y - c.y).fract() == 0.
-                })
-                .map(|a| (a, (c.x - a.x, c.y - a.y)));
             // The UI submits sampling on the same queue after this message.
             if replies
                 .send(Ready {
                     bitmap,
-                    top: Some((t.clone(), view, slot)),
+                    top: Some((frame.texture, view, frame.slot)),
                     underlay,
                 })
                 .is_err()
             {
                 break;
             }
-            slot ^= 1;
             ctx.request_repaint();
         }
     }
@@ -481,6 +356,9 @@ impl Session {
                         continue;
                     };
                     self.pending = false;
+                    if crate::raster::edge_trace_enabled() {
+                        log::info!(target: "tracedraw::edge_trace", "extreme ready ms={} camera={:?} slot={slot} current={}", crate::raster::edge_trace_ms(), camera(actual), camera(actual) == camera(view));
+                    }
                     let received = (texture.width(), texture.height());
                     if received != self.size {
                         let mut painter = self.state.renderer.write();
@@ -512,7 +390,12 @@ impl Session {
             }
         }
         if !self.pending && (size != self.size || self.front.is_none_or(|(_, v)| camera(v) != camera(view))) {
-            self.requests.send((view, size)).ok()?;
+            let sent = crate::raster::edge_trace_enabled().then(std::time::Instant::now);
+            if sent.is_some() {
+                log::info!(target: "tracedraw::edge_trace", "extreme request ms={} camera={:?} size={size:?}",
+                    crate::raster::edge_trace_ms(), camera(view));
+            }
+            self.requests.send((view, size, sent)).ok()?;
             self.pending = true;
         }
         self.front

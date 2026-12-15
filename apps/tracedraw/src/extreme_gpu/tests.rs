@@ -40,12 +40,7 @@ fn fill_stroke_order() {
             .behind_fill = behind;
         let scene = MapScene::new(&doc, page).unwrap();
         assert!(scene.underlay().is_none());
-        let Worker {
-            mut renderer,
-            targets,
-            scene,
-            ..
-        } = Worker::new(d.clone(), q.clone(), 64, 64, scene).unwrap();
+        let (mut renderer, targets) = Viewport::new(&d, 64, 64).unwrap().into_parts();
         let c = Camera {
             zoom: 1.,
             x: 0.,
@@ -174,7 +169,7 @@ fn color_matrix_pixels() {
     let mut scene = MapScene::mixed_filters(&doc, page).unwrap();
     let mut lower = scene.take_underlay().unwrap();
     let base = BitmapBase::split_filters(&lower, page).unwrap();
-    let mut cache = Vec::new();
+    let mut cache = ImagePyramid::default();
     let first = resident_image(&base, &d, &q, 1., &mut cache).unwrap();
     assert_eq!(
         pixels(&d, &q, &first.texture),
@@ -184,7 +179,7 @@ fn color_matrix_pixels() {
     assert!(!lower.pages[0].layers[0].visible);
     let second = resident_image(&base, &d, &q, 1.2, &mut cache).unwrap();
     assert_eq!(first.texture, second.texture);
-    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.resident_levels(), 1);
 }
 
 #[test]
@@ -220,12 +215,7 @@ fn gaussian_halo() {
         });
     doc.pages[0].layers[0].shapes.push(square);
     let scene = MapScene::mixed_filters(&doc, page).unwrap();
-    let Worker {
-        mut renderer,
-        targets,
-        scene,
-        ..
-    } = Worker::new(d.clone(), q.clone(), 64, 64, scene).unwrap();
+    let (mut renderer, targets) = Viewport::new(&d, 64, 64).unwrap().into_parts();
     let c = Camera {
         zoom: 2.,
         x: 0.,
@@ -251,12 +241,7 @@ fn gaussian_halo() {
         ..Default::default()
     });
     let scene = MapScene::mixed_filters(&doc, page).unwrap();
-    let Worker {
-        mut renderer,
-        targets,
-        scene,
-        ..
-    } = Worker::new(d.clone(), q.clone(), 64, 64, scene).unwrap();
+    let (mut renderer, targets) = Viewport::new(&d, 64, 64).unwrap().into_parts();
     renderer
         .render(&d, &q, &targets[0], c, |s, w, h, c| scene.draw(s, w, h, c))
         .unwrap();
@@ -391,12 +376,7 @@ fn map_presentation() {
     eprintln!("hardware {:?}", adapter.get_info());
     assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
     let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let Worker {
-        targets,
-        mut renderer,
-        scene,
-        ..
-    } = Worker::new(d.clone(), q.clone(), 1379, 658, scene).unwrap();
+    let (mut renderer, targets) = Viewport::new(&d, 1379, 658).unwrap().into_parts();
     let create = || {
         d.create_texture(&wgpu::TextureDescriptor {
             label: None,

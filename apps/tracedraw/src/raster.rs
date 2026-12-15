@@ -5941,6 +5941,11 @@ impl Raster {
             return false;
         };
         let level = self.levels.remove(i);
+        #[cfg(not(target_arch = "wasm32"))]
+        if edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace",
+                "restore level ms={} zoom={} offset={:?}", edge_trace_ms(), key.zoom, key.offset);
+        }
         self.restore_level(level, key);
         true
     }

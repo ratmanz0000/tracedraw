@@ -1377,6 +1377,12 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         });
         // A shaping brush: Shift+wheel (Alt+wheel while the wheel
         // scrolls) sizes its nib, and neither zooms nor scrolls.
+        #[cfg(not(target_arch = "wasm32"))]
+        if any_notches != 0.0 && hover.is_some() && crate::raster::edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace",
+                "wheel ms={} notches={any_notches} zoom={} pointer={hover:?}",
+                crate::raster::edge_trace_ms(), app.view.zoom);
+        }
         let brush_wheel = response.hovered()
             && app.tool.is_shaping_brush()
             && crate::brushes::wheel_resizes(app.settings.wheel_zooms, mods);

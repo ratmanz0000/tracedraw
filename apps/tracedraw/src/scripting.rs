@@ -36,7 +36,7 @@ use tracedraw_core::{
 };
 
 struct HostInner {
-    doc: Document,
+    doc: std::sync::Arc<Document>,
     page: PageId,
     layer: Option<LayerId>,
     selection: Vec<ShapeId>,
@@ -437,7 +437,7 @@ class Page {
   Delete() { __call('delete_page', {page:this.id}); }
   Duplicate(before) { return new Page(__call('duplicate_page', {page:this.id, before:!!before}).id); }
   get ActiveLayer() { return new Layer(__call('active_layer', {page:this.id}).id); }
-  get Shapes() { const page = this.id; return { get All() { return new ShapeRange(__call('page_shapes', {page:page}).ids); }, get Count() { return __call('page_shapes', {page:page}).ids.length; } }; }
+  get Shapes() { const page = this.id; return { get All() { return new ShapeRange(__call('page_shapes', {page:page}).ids); }, get Count() { return __call('page_shape_count', {page:page}).count; } }; }
   ReplaceText(needle, replacement, options) {
     const o = options || {};
     return __call('replace_text', {needle:needle, replacement:replacement,
@@ -546,7 +546,7 @@ pub fn run_untrusted(
 
 fn host_for(app: &App, trust: Trust) -> HostInner {
     HostInner {
-        doc: app.engine.document().clone(),
+        doc: app.engine.shared_document(),
         page: app.page,
         layer: app.active_layer(),
         selection: app.selection.clone(),
@@ -715,6 +715,7 @@ fn run_host(
     if let Some(on) = inner.simulate_overprints {
         app.simulate_overprints = on;
     }
+    drop(inner.doc);
     let views = inner.view_steps;
     apply(app, inner.commands, inner.selection, inner.page, label);
     for (step, selection) in views {
@@ -1039,7 +1040,7 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         .map(|l| l.id);
     let next_id = doc.ids().peek_next();
     HostInner {
-        doc,
+        doc: std::sync::Arc::new(doc),
         page,
         layer,
         selection: Vec::new(),
@@ -1531,7 +1532,7 @@ impl HostInner {
                 "more than {UNTRUSTED_MAX_CHANGES} changes; draw fewer objects"
             ));
         }
-        cmd.apply(&mut self.doc).map_err(|e| e.to_string())?;
+        cmd.apply(std::sync::Arc::make_mut(&mut self.doc)).map_err(|e| e.to_string())?;
         self.commands.push(cmd);
         Ok(())
     }
@@ -1540,7 +1541,7 @@ impl HostInner {
         // Minted from the drawing's own counter: adding the shape when the
         // batch replays keeps the app's counter past it (see
         // `Command::AddShape`).
-        let id = self.doc.ids_mut().shape();
+        let id = std::sync::Arc::make_mut(&mut self.doc).ids_mut().shape();
         self.next_id = id.raw() + 1;
         id
     }
@@ -1835,6 +1836,16 @@ impl HostInner {
                     .layer(LayerId(id_arg(a, "layer")?))
                     .map_err(|e| e.to_string())?;
                 json!({"ids": l.shapes.iter().map(|s| s.id.raw()).collect::<Vec<_>>()})
+            }
+            "page_shape_count" => {
+                let page = PageId(id_arg(a, "page")?);
+                let layers = if page == PageId(0) {
+                    &self.doc.master
+                } else {
+                    &self.doc.page(page).map_err(|e| e.to_string())?.layers
+                };
+                let count: usize = layers.iter().map(|l| l.shapes.len()).sum();
+                json!({"count": count})
             }
             "page_shapes" if id_arg(a, "page")? == 0 => {
                 // The master page's objects (#4512).
@@ -3228,6 +3239,24 @@ mod tests {
 
     fn app() -> App {
         App::headless()
+    }
+
+    #[test]
+    fn script_snapshot_is_shared_until_id_allocation() {
+        let a = app();
+        let before = a.engine.shared_document();
+        let mut h = host_for(&a, Trust::Untrusted);
+        for page in [h.page.raw(), 0] {
+            let args = json!({"page": page});
+            let ids = h.call("page_shapes", &args).unwrap();
+            let n = h.call("page_shape_count", &args).unwrap();
+            assert_eq!(n["count"], ids["ids"].as_array().unwrap().len());
+        }
+        assert!(std::sync::Arc::ptr_eq(&h.doc, &before));
+        let next = before.ids().peek_next();
+        h.new_id();
+        assert!(!std::sync::Arc::ptr_eq(&h.doc, &before));
+        assert_eq!(a.engine.ids().peek_next(), next);
     }
 
     #[test]

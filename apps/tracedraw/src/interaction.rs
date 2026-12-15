@@ -2,6 +2,47 @@
 
 use crate::app::{App, CurveInProgress, Drag, Handle};
 
+// A slow frame can contain the last move and the release. egui then
+// reports no drag_delta. Retain the canvas press until the drag starts
+// and use the release event's own position, even if the pointer moved on.
+fn middle_pan_delta(response: &egui::Response) -> Option<egui::Vec2> {
+    let id = response.id.with("middle_pan");
+    let middle = egui::PointerButton::Middle;
+    let (pressed, down, release, pos) = response.ctx.input(|i| {
+        let release = i.pointer.button_released(middle).then(|| {
+            i.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed: false, .. }
+                    if *button == middle => Some(*pos),
+                _ => None,
+            })
+        }).flatten();
+        (i.pointer.button_pressed(middle), i.pointer.middle_down(), release, i.pointer.latest_pos())
+    });
+    if !down && release.is_none() {
+        return None;
+    }
+    let dragging = response.dragged_by(middle);
+    let mut from = response.ctx.data(|d| d.get_temp::<egui::Pos2>(id));
+    if pressed {
+        from = response.ctx.input(|i| i.pointer.press_origin())
+            .filter(|p| response.is_pointer_button_down_on() && response.rect.contains(*p));
+    }
+    if !down {
+        if from.is_some() {
+            response.ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
+        }
+        let delta = release? - from?;
+        return (response.drag_stopped_by(middle) && delta != egui::Vec2::ZERO).then_some(delta);
+    }
+    if let Some(p) = if dragging { pos } else { from.filter(|_| pressed) } {
+        response.ctx.data_mut(|d| d.insert_temp(id, p));
+    }
+    dragging.then(|| match (from, pos) {
+        (Some(a), Some(b)) => b - a,
+        _ => response.drag_delta(),
+    })
+}
+
 /// How near the drawing window's edge (interface points) a drag starts
 /// scrolling the view (#2051).
 pub const EDGE_SCROLL_BAND: f32 = 24.0;
@@ -2549,11 +2590,22 @@ impl App {
             }
             return;
         }
+        let middle_pan = middle_pan_delta(response).filter(|&delta| {
+            if response.drag_stopped_by(PointerButton::Middle) {
+                // The inertia tick already handled release. Apply the final
+                // displacement without starting another flick or swallowing
+                // a simultaneous primary release.
+                self.view.pan(delta);
+                false
+            } else {
+                true
+            }
+        });
         // A picture edited in place takes the pointer; the middle button
         // still pans there, as everywhere (#3855).
         if self.pixel_edit.is_some() {
-            if response.dragged_by(PointerButton::Middle) {
-                self.pan_drag(response.drag_delta(), &response.ctx);
+            if let Some(delta) = middle_pan {
+                self.pan_drag(delta, &response.ctx);
                 return;
             }
             self.pixel_edit_input(response, pointer, mods);
@@ -2568,6 +2620,9 @@ impl App {
             return;
         }
         let Some(p) = pointer else {
+            if let Some(delta) = middle_pan {
+                self.pan_drag(delta, &response.ctx);
+            }
             let up = !response.ctx.input(|i| i.pointer.primary_down());
             let boxing = matches!(self.drag, Drag::Box { .. });
             let released = (self.transforming() || boxing) && up;
@@ -2607,8 +2662,8 @@ impl App {
 
         // Middle button always pans. A shape being drawn with the left
         // button held follows the pointer over the moving page (#1923).
-        if response.dragged_by(PointerButton::Middle) {
-            self.pan_drag(response.drag_delta(), &response.ctx);
+        if let Some(delta) = middle_pan {
+            self.pan_drag(delta, &response.ctx);
             if matches!(self.drag, Drag::Box { .. })
                 && response.ctx.input(|i| i.pointer.primary_down())
             {
