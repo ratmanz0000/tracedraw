@@ -5852,13 +5852,16 @@ impl Raster {
         self.levels.clear();
     }
 
-    /// Reserve a single GPU-only return for a large same-scale pan. Never
+    /// Keep both endpoints when a multi-step pan visits an intermediate texture. Never
     /// retain a partial mosaic, a ring with shifted UVs or a draft as a
     /// complete viewport. The ordinary fixed-sheet cache is not active here.
     #[cfg(not(target_arch = "wasm32"))]
     fn park_underlay_pan(&mut self, next: &Key, next_area: Option<tracedraw_core::geometry::Rect>) {
         const MAX_PAN_BYTES: usize = 16 << 20;
-        self.pan_regions.clear();
+        self.pan_regions.retain(|entry| {
+            entry.key.zoom == next.zoom && entry.key.same_but_view(next, true)
+                && Some(entry.page_rect) != next_area
+        });
         let (Some(old), Some(texture), Some(area)) = (&self.key, &self.texture, self.page_rect) else {
             return;
         };
@@ -5872,7 +5875,9 @@ impl Raster {
         }
         if let (Some(key), Some(texture)) = (self.key.take(), self.texture.take()) {
             let parked = self.parked_texture(key, texture, area);
+            self.pan_regions.retain(|entry| entry.page_rect != area);
             self.pan_regions.push(parked);
+            self.trim_underlay_pan(KEPT_TEXTURE_BYTES);
         }
     }
 
@@ -5882,7 +5887,7 @@ impl Raster {
     fn trim_underlay_pan(&mut self, budget: u64) {
         let available = self.levels.iter().fold(budget, |left, level| left.saturating_sub(level.bytes));
         let slots = (ZOOM_PICTURES_KEPT + PAN_PICTURES_KEPT).saturating_sub(self.levels.len());
-        trim_kept_levels(&mut self.pan_regions, slots.min(1), available);
+        trim_kept_levels(&mut self.pan_regions, slots.min(2), available.min(16 << 20));
     }
 
     /// A pan can land inside the margin of a previous zoom. Require the
@@ -5895,13 +5900,13 @@ impl Raster {
                 return Some((texture.id(), at));
             }
         }
-        if let Some(at) = self.pan_regions.last().and_then(|level| {
+        if let Some((index, at)) = self.pan_regions.iter().enumerate().rev().find_map(|(index, level)| {
             if self.key.as_ref()?.zoom != key.zoom {
                 return None;
             }
-            sharp_region(&level.key, key, level.page_rect, view, ppp, viewport)
+            sharp_region(&level.key, key, level.page_rect, view, ppp, viewport).map(|at| (index, at))
         }) {
-            let level = self.pan_regions.pop()?;
+            let level = self.pan_regions.remove(index);
             self.park_underlay_pan(&level.key, Some(level.page_rect));
             // An oversized or wrapped outgoing pan is not a zoom level.
             self.key = None;
@@ -6900,6 +6905,18 @@ mod tests {
             assert!(no_upload);
             assert!(raster.job.is_none());
             assert_eq!(raster.render_count(), count);
+        }
+        // An intermediate frame used to evict the opposite endpoint.
+        let middle = View { origin: origin.origin + egui::vec2(-99.0, 94.0), ..origin };
+        let mid = render(&mut raster, &middle);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for (view, expected) in [(away, shifted), (middle, mid), (origin, first), (away, shifted)] {
+            let ((shown, _), delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, 1.0);
+            assert_eq!(shown, expected);
+            assert!(delta.set.is_empty());
+            assert!(raster.job.is_none());
+            assert_eq!(raster.render_count(), count);
+            assert_eq!(raster.pan_regions.len(), 2);
         }
         raster.retention_budget = RetentionBudget::Reduced;
         raster.levels[0].bytes = KEPT_TEXTURE_BYTES / 2;
