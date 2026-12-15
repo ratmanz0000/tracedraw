@@ -924,6 +924,20 @@ pub fn hex_field(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
             .rich_tip(crate::ui::tips::keyed("docker.hex_color"))
         })
         .inner;
+    // Clicked or tabbed into, the whole code is selected, as in the
+    // number fields beside it, so a new code types over it (#6252).
+    if r.gained_focus() {
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+            let n = text.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+            state.store(ui.ctx(), edit_id);
+        }
+    }
     let mut changed = false;
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(buffer_id));
@@ -1039,6 +1053,56 @@ mod tests {
         let before = c;
         assert!(!type_code(&mut c, "#zz12"));
         assert_eq!(c, before);
+    }
+
+    /// #6252: a click in the hexadecimal field selects the whole code,
+    /// as in the number fields, so the code typed next replaces it.
+    #[test]
+    fn a_click_in_the_hexadecimal_field_selects_the_code() {
+        let ctx = crate::theme::ui_context();
+        let id = Id::new("hex_click_test");
+        let edit = id.with("hex");
+        let frame = |c: &mut Color, events: Vec<egui::Event>| -> bool {
+            let input = egui::RawInput {
+                screen_rect: Some(screen()),
+                events,
+                ..Default::default()
+            };
+            let mut changed = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                changed |= hex_field(ui, id, c);
+            });
+            out.textures_delta.clear();
+            changed
+        };
+        let mut c = Color::rgb8(255, 255, 255);
+        frame(&mut c, Vec::new());
+        let rect = ctx.read_response(edit).expect("the field").rect;
+        // Well inside the code, not at its start or end.
+        let at = Pos2::new(rect.left() + rect.width() * 0.4, rect.center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut c, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut c, vec![button(true)]);
+        frame(&mut c, vec![button(false)]);
+        frame(&mut c, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(edit)), "the field has the focus");
+        frame(&mut c, vec![egui::Event::Text("#364C9F".into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let changed = frame(&mut c, vec![enter]);
+        frame(&mut c, Vec::new());
+        assert!(changed, "the typed code replaced the old one");
+        assert_eq!(c.to_rgb8(), [54, 76, 159]);
     }
 
     #[test]

@@ -584,14 +584,25 @@ impl<'a> Checker<'a> {
         let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut through = &matrix;
         let geometry: Option<(Option<Box>, Box)> = match kind {
-            crate::parse::OBJ_CURVE => coords
-                .and_then(|d| self.curve(d, place))
-                .map(|(inner, outer)| (Some(inner), outer)),
+            // The nodes go through the transform one by one: the corners
+            // of their box reach further than they do once it is turned
+            // or slanted (a skewed rectangle with round corners, #1238).
+            crate::parse::OBJ_CURVE => {
+                through = &identity;
+                coords
+                    .and_then(|d| self.curve(d, place, &matrix))
+                    .map(|(inner, outer)| (Some(inner), outer))
+            }
             crate::parse::OBJ_RECT if self.v < 15 => coords.and_then(|d| {
                 let w = i32_at(d, 0)? as f64 * MM_PER_UNIT;
                 let h = i32_at(d, 4)? as f64 * MM_PER_UNIT;
                 let b = Box::of([(0.0, 0.0), (w, h)])?;
-                Some((Some(b), b))
+                // Rounded corners cut the box's corners off, which then
+                // reach further than the rectangle once it is turned or
+                // slanted (#1238).
+                let round = [8, 12, 16, 20].iter().any(|&at| i32_at(d, at).is_some_and(|r| r != 0));
+                let turned = matrix[1].abs() > 1e-9 || matrix[2].abs() > 1e-9;
+                Some(((!(round && turned)).then_some(b), b))
             }),
             crate::parse::OBJ_ELLIPSE => coords.and_then(|d| {
                 let w = i32_at(d, 0)? as f64 * MM_PER_UNIT;
@@ -819,7 +830,7 @@ impl<'a> Checker<'a> {
 
     /// A curve's points: the boxes of its nodes and of all its points
     /// (control points included), after checking its subpaths.
-    fn curve(&mut self, d: &[u8], place: &str) -> Option<(Box, Box)> {
+    fn curve(&mut self, d: &[u8], place: &str, m: &[f64; 6]) -> Option<(Box, Box)> {
         let n = u32_at(d, 0)? as usize;
         if n == 0 {
             self.note(place, "curve with no points");
@@ -893,8 +904,8 @@ impl<'a> Checker<'a> {
             }
         }
         self.subpath_end(place, &pts, types, start, n - 1);
-        let inner = Box::of(nodes.iter().copied())?;
-        let outer = Box::of(pts.iter().copied())?;
+        let inner = Box::of(nodes.iter().map(|&(x, y)| apply(m, x, y)))?;
+        let outer = Box::of(pts.iter().map(|&(x, y)| apply(m, x, y)))?;
         Some((inner, outer))
     }
 

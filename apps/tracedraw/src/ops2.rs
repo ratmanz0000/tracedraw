@@ -4669,6 +4669,12 @@ impl App {
     /// text object. One undo step.
     pub fn apply_text_align(&mut self, a: tracedraw_core::TextAlign) {
         self.text_align = a;
+        // Table cells being edited: their text lines up in the cells
+        // (#6172); the buttons left them as they were.
+        if self.table_edit.is_some() {
+            self.set_cells_align(a);
+            return;
+        }
         let doc = self.doc();
         let mut cmds: Vec<Command> = Vec::new();
         for s in self

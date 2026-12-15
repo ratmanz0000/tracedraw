@@ -689,13 +689,44 @@ fn crossing(a: Point, angle_a: f64, b: Point, angle_b: f64) -> Option<Point> {
 /// one of `angles`; on two crossing guides, onto their crossing. A point
 /// on the anchor itself (closer than `tol`) is left to the point snap.
 pub fn dynamic_snap(p: Point, anchors: &[Point], angles: &[f64], tol: f64) -> Option<DynHit> {
+    dynamic_snap_to(p, anchors, angles, tol, None)
+}
+
+/// Where the line through `p` in the unit direction `along` meets a guide.
+/// A parallel guide can only take the point when the lines coincide.
+pub(crate) fn guide_on_line(p: Point, along: Vec2, anchor: Point, guide: Vec2) -> Option<Point> {
+    let offset = anchor - p;
+    let den = along.cross(guide);
+    if den.abs() < 1e-9 {
+        (offset.cross(along).abs() < SAME).then_some(p)
+    } else {
+        Some(p + along * (offset.cross(guide) / den))
+    }
+}
+
+/// With `along` set, the point can only move along that unit direction.
+/// The snap radius is measured to the reachable place on each guide.
+pub(crate) fn dynamic_snap_to(
+    p: Point,
+    anchors: &[Point],
+    angles: &[f64],
+    tol: f64,
+    along: Option<Vec2>,
+) -> Option<DynHit> {
     let mut hits: Vec<(f64, Point, f64, Point)> = Vec::new();
     for a in anchors {
         if (p - *a).hypot() <= tol {
             continue;
         }
         for ang in angles {
-            let (q, d) = foot(p, *a, *ang);
+            let (q, d) = if let Some(along) = along {
+                let Some(q) = guide_on_line(p, along, *a, dir(*ang)) else {
+                    continue;
+                };
+                (q, (q - p).hypot())
+            } else {
+                foot(p, *a, *ang)
+            };
             if d <= tol {
                 hits.push((d, *a, *ang, q));
             }
@@ -710,7 +741,8 @@ pub fn dynamic_snap(p: Point, anchors: &[Point], angles: &[f64], tol: f64) -> Op
             return None;
         }
         let c = crossing(anchor, angle, *b, *bang)?;
-        ((c - p).hypot() <= tol).then_some((c, *bang))
+        ((c - p).hypot() <= tol && along.is_none_or(|along| (c - p).cross(along).abs() < SAME))
+            .then_some((c, *bang))
     });
     let point = cross.map(|c| c.0).unwrap_or(point);
     Some(DynHit {

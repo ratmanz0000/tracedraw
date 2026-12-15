@@ -1621,14 +1621,15 @@ impl App {
     pub fn open_context_menu(&mut self, screen: egui::Pos2, p: Point) {
         self.context_locked = None;
         if self.tool == Tool::Pick || self.tool == Tool::FreeformPick {
-            if let Some(id) = self.locked_at(p) {
-                // A locked object on top: its own menu, to unlock it.
-                self.context_locked = Some(id);
-            } else if self.selection_under(p) {
+            if self.selection_under(p) {
                 // A right click on a selected object keeps the selection,
                 // also when another object covers it there (one picked
                 // with Alt+click or a marquee): the menu is for what is
-                // selected, not for the object in front (#1684).
+                // selected, not for the object in front (#1684), a locked
+                // one included (#6415).
+            } else if let Some(id) = self.locked_at(p) {
+                // A locked object on top: its own menu, to unlock it.
+                self.context_locked = Some(id);
             } else if let Some(id) = self.hit_test(p) {
                 if !self.selection.contains(&id) {
                     self.select(vec![id]);

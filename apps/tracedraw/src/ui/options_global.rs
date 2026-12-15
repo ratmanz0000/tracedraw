@@ -7,7 +7,7 @@ use crate::prefs::ImportPlace;
 use crate::theme::Tokens;
 use crate::ui::chrome;
 use crate::ui::dialogs::{sheet_name, EXPORT_FORMATS, PDF_STANDARDS, SHEETS};
-use crate::ui::options::{combo, grid, row_label};
+use crate::ui::options::{advanced, combo, grid, row_label};
 use crate::ui::tips::RichTip;
 use egui::Ui;
 
@@ -18,6 +18,7 @@ fn hint(ui: &mut Ui, key: &str) {
 /// Options > Global > Printing: what the Print dialog starts with, whether
 /// printing keeps its choices, and the preflight summary.
 pub fn printing_page(app: &mut App, ui: &mut Ui) {
+    let adv = advanced(app);
     let p = &mut app.settings.printing;
     chrome::section(ui, &tr("options.print_starts_with"));
     ui.checkbox(&mut p.fit_to_page, tr("dialog.fit_to_page"))
@@ -148,18 +149,21 @@ pub fn printing_page(app: &mut App, ui: &mut Ui) {
             "options.print_remember",
             "options.print_remember_tip",
         ));
-    chrome::section(ui, &tr("options.print_checks"));
-    ui.checkbox(&mut p.preflight, tr("options.print_preflight"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.print_preflight",
-            "options.print_preflight_tip",
-        ));
+    if adv {
+        chrome::section(ui, &tr("options.print_checks"));
+        ui.checkbox(&mut p.preflight, tr("options.print_preflight"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.print_preflight",
+                "options.print_preflight_tip",
+            ));
+    }
 }
 
 /// Options > Global > File Formats: what File > Export starts with,
 /// where imported objects go and the `.cdr` version new drawings are
 /// saved in.
 pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
+    let adv = advanced(app);
     let f = &mut app.settings.formats;
     chrome::section(ui, &tr("options.export_starts_with"));
     if f.export_format >= EXPORT_FORMATS.len() {
@@ -260,11 +264,13 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
         ));
     // The Export dialog's "Do not show this dialog again", where it can
     // be found again once the dialog no longer shows.
-    ui.checkbox(&mut f.skip_export_dialog, tr("options.skip_export_dialog"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.skip_export_dialog",
-            "options.skip_export_dialog_tip",
-        ));
+    if adv {
+        ui.checkbox(&mut f.skip_export_dialog, tr("options.skip_export_dialog"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.skip_export_dialog",
+                "options.skip_export_dialog_tip",
+            ));
+    }
     hint(ui, "options.export_presets_hint");
     chrome::section(ui, &tr("options.import_section"));
     // Both on one row, so the page keeps its height.
@@ -274,14 +280,16 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
                 "options.import_with_cursor",
                 "options.import_with_cursor_tip",
             ));
-        ui.checkbox(
-            &mut f.import_link_pictures,
-            tr("options.import_link_pictures"),
-        )
-        .rich_tip(crate::ui::tips::pair(
-            "options.import_link_pictures",
-            "options.import_link_pictures_tip",
-        ));
+        if adv {
+            ui.checkbox(
+                &mut f.import_link_pictures,
+                tr("options.import_link_pictures"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.import_link_pictures",
+                "options.import_link_pictures_tip",
+            ));
+        }
     });
     // On one row, so the section keeps its height with the check box
     // above it.
@@ -315,11 +323,13 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
         );
     });
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut f.pdf_ask_text, tr("pdf_import.ask"))
-            .rich_tip(crate::ui::tips::pair(
-                "pdf_import.ask",
-                "pdf_import.ask_tip",
-            ));
+        if adv {
+            ui.checkbox(&mut f.pdf_ask_text, tr("pdf_import.ask"))
+                .rich_tip(crate::ui::tips::pair(
+                    "pdf_import.ask",
+                    "pdf_import.ask_tip",
+                ));
+        }
         let text = !f.pdf_text_as_curves && !f.pdf_as_picture;
         crate::ui::pdf_import_dialog::paragraphs_checkbox(ui, &mut f.pdf_text_paragraphs, text);
     });
@@ -348,33 +358,40 @@ pub fn file_formats_page(app: &mut App, ui: &mut Ui) {
 
         ui.end_row();
     });
-    ui.checkbox(&mut f.save_new_as_cdr, tr("options.save_new_as_cdr"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.save_new_as_cdr",
-            "options.save_new_as_cdr_tip",
-        ));
+    if adv {
+        ui.checkbox(&mut f.save_new_as_cdr, tr("options.save_new_as_cdr"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.save_new_as_cdr",
+                "options.save_new_as_cdr_tip",
+            ));
+    }
     hint(ui, "options.cdr_version_hint");
-    ui.checkbox(&mut f.remember_save_options, tr("options.remember_save_options"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.remember_save_options",
-            "options.remember_save_options_tip",
-        ));
-    ui.checkbox(&mut f.cdr_workbook_tables, tr("options.cdr_workbook_tables"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.cdr_workbook_tables",
-            "options.cdr_workbook_tables_tip",
-        ));
+    if adv {
+        ui.checkbox(&mut f.remember_save_options, tr("options.remember_save_options"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.remember_save_options",
+                "options.remember_save_options_tip",
+            ));
+        ui.checkbox(&mut f.cdr_workbook_tables, tr("options.cdr_workbook_tables"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.cdr_workbook_tables",
+                "options.cdr_workbook_tables_tip",
+            ));
+    }
     // At the end, so the page's rows above keep their places (#5261).
-    ui.checkbox(&mut f.drop_files_grouped, tr("options.drop_files_grouped"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.drop_files_grouped",
-            "options.drop_files_grouped_tip",
-        ));
+    if adv {
+        ui.checkbox(&mut f.drop_files_grouped, tr("options.drop_files_grouped"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.drop_files_grouped",
+                "options.drop_files_grouped_tip",
+            ));
+    }
 }
 
 /// Options > Global > Bitmap Tracing: the automatic trace's preset and what every
 /// trace starts with.
 pub fn bitmap_tracing_page(app: &mut App, ui: &mut Ui) {
+    let adv = advanced(app);
     let t = &mut app.settings.tracing;
     grid("tracing").show(ui, |ui| {
         row_label(ui, &tr("options.quick_trace_with"));
@@ -410,16 +427,19 @@ pub fn bitmap_tracing_page(app: &mut App, ui: &mut Ui) {
     ui.checkbox(&mut t.delete_original, tr("dialog.delete_original"))
         .rich_tip(crate::ui::tips::keyed("dialog.delete_original"));
     // A Noise slider in Image > Trace Bitmap (#5448), off at first.
-    ui.checkbox(&mut app.settings.trace_noise, tr("options.trace_noise"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.trace_noise",
-            "options.trace_noise_tip",
-        ));
+    if adv {
+        ui.checkbox(&mut app.settings.trace_noise, tr("options.trace_noise"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.trace_noise",
+                "options.trace_noise_tip",
+            ));
+    }
     hint(ui, "options.trace_hint");
 }
 
 /// Options > Global > Warnings: the messages that show.
 pub fn warnings_page(app: &mut App, ui: &mut Ui) {
+    let adv = advanced(app);
     let w = &mut app.settings.warnings;
     ui.label(tr("options.warnings_show"));
     ui.add_space(4.0);
@@ -438,50 +458,54 @@ pub fn warnings_page(app: &mut App, ui: &mut Ui) {
             "options.ask_missing_fonts",
             "options.ask_missing_fonts_tip",
         ));
-    ui.checkbox(&mut w.accept_missing_fonts, tr("options.accept_missing_fonts"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.accept_missing_fonts",
-            "options.accept_missing_fonts_tip",
-        ));
-    if w.accept_missing_fonts {
-        ui.indent("accept_missing_fonts", |ui| {
-            ui.radio_value(
-                &mut w.accept_missing_fonts_keep,
-                false,
-                tr("missing_fonts.session"),
-            );
-            ui.radio_value(
-                &mut w.accept_missing_fonts_keep,
-                true,
-                tr("missing_fonts.keep"),
-            );
-        });
+    if adv {
+        ui.checkbox(&mut w.accept_missing_fonts, tr("options.accept_missing_fonts"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.accept_missing_fonts",
+                "options.accept_missing_fonts_tip",
+            ));
+        if w.accept_missing_fonts {
+            ui.indent("accept_missing_fonts", |ui| {
+                ui.radio_value(
+                    &mut w.accept_missing_fonts_keep,
+                    false,
+                    tr("missing_fonts.session"),
+                );
+                ui.radio_value(
+                    &mut w.accept_missing_fonts_keep,
+                    true,
+                    tr("missing_fonts.keep"),
+                );
+            });
+        }
+        ui.checkbox(&mut w.shelf_remove, tr("options.warn_shelf_remove"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.warn_shelf_remove",
+                "options.warn_shelf_remove_tip",
+            ));
     }
-    ui.checkbox(&mut w.shelf_remove, tr("options.warn_shelf_remove"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.warn_shelf_remove",
-            "options.warn_shelf_remove_tip",
-        ));
     ui.checkbox(&mut w.pixel_flatten, tr("options.warn_pixel_flatten"))
         .rich_tip(crate::ui::tips::pair(
             "options.warn_pixel_flatten",
             "options.warn_pixel_flatten_tip",
         ));
     // Duotone Photoshop files are told about (#3025, off at first).
-    ui.checkbox(&mut w.psd_duotone, tr("options.import_duotone_notice"))
-        .rich_tip(crate::ui::tips::pair(
-            "options.import_duotone_notice",
-            "options.import_duotone_notice_tip",
-        ));
-    if crate::ui::options::DesktopOnly::HardwareAcceleration.shown() {
-        ui.checkbox(
-            &mut w.hardware_acceleration,
-            tr("options.warn_hardware_acceleration"),
-        )
-        .rich_tip(crate::ui::tips::pair(
-            "options.warn_hardware_acceleration",
-            "options.warn_hardware_acceleration_tip",
-        ));
+    if adv {
+        ui.checkbox(&mut w.psd_duotone, tr("options.import_duotone_notice"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.import_duotone_notice",
+                "options.import_duotone_notice_tip",
+            ));
+        if crate::ui::options::DesktopOnly::HardwareAcceleration.shown() {
+            ui.checkbox(
+                &mut w.hardware_acceleration,
+                tr("options.warn_hardware_acceleration"),
+            )
+            .rich_tip(crate::ui::tips::pair(
+                "options.warn_hardware_acceleration",
+                "options.warn_hardware_acceleration_tip",
+            ));
+        }
     }
     ui.add_space(6.0);
     hint(ui, "options.warnings_hint");

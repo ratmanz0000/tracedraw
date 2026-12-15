@@ -693,6 +693,66 @@ impl App {
         })
     }
 
+    /// The fill the active cell's characters without a fill of their own
+    /// show: the first character's, else black, as `Shape::expand` draws
+    /// the cell's text.
+    fn cell_text_fill(&self) -> tracedraw_core::Fill {
+        self.cell_spans()
+            .and_then(|s| s.first().and_then(|sp| sp.fill.clone()))
+            .unwrap_or(tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK))
+    }
+
+    /// Copy the chosen characters of the active cell with their
+    /// formatting, as characters copied in a text are, for a paste into
+    /// another cell or a text (#6178). The text for the system clipboard;
+    /// `None` without chosen characters.
+    pub fn cell_copy_characters(&mut self) -> Option<String> {
+        let e = self.table_edit.clone()?;
+        if !e.has_selection() {
+            return None;
+        }
+        let spans = self.cell_spans()?;
+        let (clip, plain) = crate::text_editing::TextClip::of_chars(
+            &spans,
+            e.selection(),
+            self.cell_text_fill(),
+            None,
+        );
+        if clip.plain.is_empty() {
+            return None;
+        }
+        // One clipboard: the characters replace the objects copied before.
+        self.clipboard = None;
+        self.text_clip = Some(clip);
+        Some(plain)
+    }
+
+    /// Paste `text` into the active cell with the formatting of the
+    /// characters copied here, when it is what they put on the clipboard.
+    /// False (nothing done) otherwise.
+    fn cell_paste_copied_characters(&mut self, text: &str) -> bool {
+        let t = crate::text_editing::unify_line_ends(text);
+        let Some(clip) = self.text_clip.clone().filter(|c| c.plain == t) else {
+            return false;
+        };
+        let ins = clip.spans_for(&self.cell_text_fill(), &None);
+        let Some(e) = self.table_edit.clone() else {
+            return false;
+        };
+        let Some(mut spans) = self.cell_spans_for_edit() else {
+            return false;
+        };
+        if ins.is_empty() {
+            return false;
+        }
+        let (a, b) = e.selection();
+        tracedraw_core::spans_delete(&mut spans, a, b);
+        let spans = crate::text_editing::spans_insert_spans(&spans, a, &ins);
+        self.set_cell_spans_as(spans, "Paste");
+        self.set_cell_caret(a + tracedraw_core::spans_char_count(&ins), false);
+        true
+    }
+
     /// The selected text of the cell.
     pub fn cell_selected_text(&self) -> String {
         let Some(e) = self.table_edit.as_ref() else {
@@ -768,6 +828,9 @@ impl App {
                     }
                 }
                 Event::Text(t) => self.cell_insert(t),
+                // Characters copied here keep their formatting while the
+                // clipboard holds them (#6178).
+                Event::Paste(t) if self.cell_paste_copied_characters(t) => {}
                 // Cells copied in a spreadsheet app go over the cells from
                 // the active one on (#4146).
                 Event::Paste(t) if crate::table_clipboard::spreads_over_cells(t) => {
@@ -778,9 +841,8 @@ impl App {
                 }
                 Event::Paste(t) => self.cell_insert(t),
                 Event::Copy => {
-                    let sel = self.cell_selected_text();
-                    if !sel.is_empty() {
-                        ctx.copy_text(sel);
+                    if let Some(plain) = self.cell_copy_characters() {
+                        ctx.copy_text(plain);
                     } else if let Some(e) = self.table_edit.clone() {
                         // No characters chosen: the chosen cells, for a
                         // spreadsheet app (#4146).
@@ -788,9 +850,8 @@ impl App {
                     }
                 }
                 Event::Cut => {
-                    let sel = self.cell_selected_text();
-                    if !sel.is_empty() {
-                        ctx.copy_text(sel);
+                    if let Some(plain) = self.cell_copy_characters() {
+                        ctx.copy_text(plain);
                         self.cell_delete_backward();
                     }
                 }
@@ -1294,6 +1355,59 @@ mod tests {
         app.selection.clear();
         app.table_set_counts(7, 7);
         assert_eq!(app.engine.history_labels().0.len(), steps);
+    }
+
+    /// Characters copied in a cell keep their formatting when pasted in
+    /// another cell or in a text, as characters copied in a text do
+    /// (#6178).
+    #[test]
+    fn characters_copied_in_a_cell_keep_their_formatting() {
+        use crate::text_editing::CaretMove;
+        use tracedraw_core::{Color, Fill};
+        let red = Some(Fill::Solid(Color::rgb8(255, 0, 0)));
+        let mut app = App::headless();
+        let t = Table::new(Rect::new(10.0, 10.0, 130.0, 40.0), 3, 4, None);
+        let id = app.new_shape(ShapeKind::Table(t)).unwrap();
+        app.select(vec![id]);
+        app.table_click(id, Point::new(12.0, 38.0), false);
+        app.cell_insert("Hello");
+        app.cell_select_all();
+        let fill = red.clone();
+        app.cell_apply_style(move |s| {
+            s.bold = true;
+            s.fill = fill.clone();
+        });
+        app.cell_select_all();
+        let plain = app.cell_copy_characters().expect("chosen characters");
+        assert_eq!(plain, "Hello");
+        assert!(app.text_clip.is_some());
+        app.table_next_cell(false);
+        assert!(app.cell_paste_copied_characters("Hello"));
+        let spans = app.cell_spans().unwrap();
+        assert_eq!(tracedraw_core::spans_text(&spans), "Hello");
+        assert!(spans.iter().all(|sp| sp.bold && sp.fill == red), "{spans:?}");
+        // Text another program put on the clipboard is typed as it is.
+        app.cell_move(CaretMove::TextEnd, false);
+        assert!(!app.cell_paste_copied_characters("other"));
+        // Into a text outside the table.
+        app.table_edit = None;
+        let text = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("", "Arial", 12.0)],
+                origin: Point::new(10.0, 80.0),
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            })
+            .unwrap();
+        app.begin_text_edit(text);
+        app.text_paste_text(Some("Hello".into()));
+        let ShapeKind::Text { spans, .. } = &app.doc().find_shape(text).unwrap().kind else {
+            panic!("not a text");
+        };
+        assert_eq!(tracedraw_core::spans_text(spans), "Hello");
+        assert!(spans.iter().all(|sp| sp.bold && sp.fill == red), "{spans:?}");
     }
 
     #[test]

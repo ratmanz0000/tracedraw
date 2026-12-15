@@ -340,10 +340,50 @@ pub struct AlignCache {
     targets: std::rc::Rc<live_guides::AlignTargets>,
 }
 
+/// The unsnapped corner and the line it can travel along while keeping
+/// the selection's proportions.
+#[derive(Clone, Copy)]
+struct ScaleCorner {
+    point: Point,
+    along: Vec2,
+}
+
 impl App {
     /// The snapping radius (Options > Snapping, screen pixels) in mm.
     pub(crate) fn snap_tolerance(&self) -> f64 {
         self.settings.snap.threshold_px.clamp(1.0, 100.0) / self.view.zoom.max(1e-6) as f64
+    }
+
+    /// How far a guideline pulls the pointer: farther than objects with
+    /// Options > Snapping "Guidelines pull from farther away" on.
+    pub(crate) fn guide_snap_tolerance(&self) -> f64 {
+        let s = &self.settings.snap;
+        if !s.guides_farther {
+            return self.snap_tolerance();
+        }
+        let px = s.guides_threshold_px.clamp(1.0, 100.0).max(s.threshold_px.clamp(1.0, 100.0));
+        px / self.view.zoom.max(1e-6) as f64
+    }
+
+    /// The upright guidelines' x values (`x_axis`) or the level ones' y
+    /// values that the pointer snaps to, for the guidelines' own reach.
+    fn guide_axis_values(&self, x_axis: bool) -> Vec<f64> {
+        if !self.settings.snap.guides_farther {
+            return Vec::new();
+        }
+        // Guidelines being dragged are left out: they would reach their
+        // own old place.
+        self.other_guide_stops(x_axis)
+    }
+
+    /// The reach of candidate `c` on its axis: a guideline's, else the
+    /// objects'.
+    fn reach_of(c: f64, guides: &[f64], tol: f64, guide_tol: f64) -> f64 {
+        if guides.contains(&c) {
+            guide_tol
+        } else {
+            tol
+        }
     }
 
     /// The pieces of `still` within the snapping radius of `p`: what a
@@ -490,12 +530,13 @@ impl App {
 
     /// The nearest of `candidates` (guidelines, baselines, edges) within
     /// the snapping radius of `v`; neither the grid nor whole pixels.
-    fn snap_line(&self, v: f64, candidates: &[f64]) -> Option<f64> {
+    fn snap_line(&self, v: f64, candidates: &[f64], horizontal: bool) -> Option<f64> {
         let tol = self.snap_tolerance();
+        let (guides, guide_tol) = (self.guide_axis_values(horizontal), self.guide_snap_tolerance());
         candidates
             .iter()
             .map(|c| (*c, (c - v).abs()))
-            .filter(|(_, d)| *d <= tol)
+            .filter(|(c, d)| *d <= Self::reach_of(*c, &guides, tol, guide_tol))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(c, _)| c)
     }
@@ -510,10 +551,11 @@ impl App {
         pixels: bool,
     ) -> Option<f64> {
         let tol = self.snap_tolerance();
+        let (guides, guide_tol) = (self.guide_axis_values(horizontal), self.guide_snap_tolerance());
         let mut best: Option<(f64, f64)> = None;
         for c in candidates {
             let d = (c - v).abs();
-            if d <= tol && best.map(|b| d < b.1).unwrap_or(true) {
+            if d <= Self::reach_of(*c, &guides, tol, guide_tol) && best.map(|b| d < b.1).unwrap_or(true) {
                 best = Some((*c, d));
             }
         }
@@ -1205,6 +1247,16 @@ impl App {
     /// excluded objects that stays put meanwhile (a node being dragged
     /// snaps to the other nodes and segments of its own curve, #673).
     pub fn snap_point_with(&self, p: Point, exclude: &[ShapeId], own: &[&Geo]) -> Point {
+        self.snap_pointer(p, exclude, own, None)
+    }
+
+    fn snap_pointer(
+        &self,
+        p: Point,
+        exclude: &[ShapeId],
+        own: &[&Geo],
+        corner: Option<ScaleCorner>,
+    ) -> Point {
         if self.snaps_off() {
             return p;
         }
@@ -1234,7 +1286,13 @@ impl App {
                 }
             }
         }
-        if let Some(q) = self.live_guide_point(p, exclude, enabled) {
+        // A proportional corner lands where its diagonal actually meets
+        // a guideline. A dynamic guide cannot pull it off that stop.
+        if let Some(q) = corner.and_then(|c| self.scale_corner_guideline(p, c)) {
+            self.mark_guide_crossing(q);
+            return q;
+        }
+        if let Some(q) = self.live_guide_point(p, exclude, enabled, corner) {
             return q;
         }
         if !enabled {
@@ -1242,7 +1300,11 @@ impl App {
         }
         // Where an angled guideline crosses another guideline: a point,
         // before either line alone takes the pointer (#4234).
-        if let Some(q) = self.guide_crossing_near(p) {
+        if let Some(q) = corner
+            .is_none()
+            .then(|| self.guide_crossing_near(p))
+            .flatten()
+        {
             self.snap_mark.set(Some(crate::snap_points::Target {
                 point: q,
                 mode: crate::snap_points::SnapMode::Guideline,
@@ -1250,7 +1312,7 @@ impl App {
             }));
             return q;
         }
-        let (xs, ys) = self.snap_candidates(exclude, true, false);
+        let (xs, ys) = self.snap_candidates(exclude, corner.is_none(), false);
         // Whole pixels last: the lattice is always within the radius, so
         // ahead of the objects' edges it left them out of reach (#5653).
         let axis = Point::new(
@@ -1279,11 +1341,11 @@ impl App {
         if let Some(q) = self.angled_grid_snap(p) {
             return q;
         }
-        if !self.snap.guides {
+        if !self.snap.guides || corner.is_some() {
             return edge_or_pixel();
         }
         // Angled guides: project onto the nearest one within tolerance.
-        let tol = self.snap_tolerance();
+        let tol = self.guide_snap_tolerance();
         if let Ok(guides) = self.snap_guides_on_page() {
             let mut best: Option<(f64, Point)> = None;
             for g in &guides {
@@ -1305,7 +1367,82 @@ impl App {
                 return q;
             }
         }
+        // The objects on the guides layers (#5810), as guidelines: onto
+        // the nearest point of their outlines.
+        if let Some(q) = self.guide_object_point(p, tol) {
+            self.snap_mark.set(Some(crate::snap_points::Target {
+                point: q,
+                mode: crate::snap_points::SnapMode::Guideline,
+                edge: None,
+            }));
+            return q;
+        }
         edge_or_pixel()
+    }
+
+    /// The point of a guides layer object's outline (#5810) nearest `p`
+    /// within `tol`, its nodes first.
+    pub(crate) fn guide_object_point(&self, p: Point, tol: f64) -> Option<Point> {
+        use tracedraw_core::geometry::{ParamCurve, ParamCurveNearest, Shape as _};
+        let paths = self.guide_object_paths();
+        let mut node: Option<(f64, Point)> = None;
+        let mut on: Option<(f64, Point)> = None;
+        for path in &paths {
+            if !path.bounding_box().inflate(tol, tol).contains(p) {
+                continue;
+            }
+            for seg in path.segments() {
+                for q in [seg.start(), seg.end()] {
+                    let d = q.distance(p);
+                    if d <= tol && node.is_none_or(|b| d < b.0) {
+                        node = Some((d, q));
+                    }
+                }
+                let n = seg.nearest(p, 1e-6);
+                let d = n.distance_sq.sqrt();
+                if d <= tol && on.is_none_or(|b| d < b.0) {
+                    on = Some((d, seg.eval(n.t)));
+                }
+            }
+        }
+        node.or(on).map(|(_, q)| q)
+    }
+
+    fn scale_corner_guideline(&self, raw: Point, corner: ScaleCorner) -> Option<Point> {
+        if !self.snap.guides {
+            return None;
+        }
+        let tol = self.snap_tolerance();
+        let guides = self.snap_guides_on_page().ok()?;
+        guides
+            .iter()
+            .filter_map(|g| {
+                let (origin, guide) = g.line.point_and_direction();
+                let q = live_guides::guide_on_line(corner.point, corner.along, origin, guide)?;
+                let distance = (q - corner.point).hypot();
+                // A vertical line still takes a mostly horizontal corner
+                // drag as the pointer drifts up or down (#2004), and vice
+                // versa. A stop on the short axis of wide text must be
+                // near the corner itself: a tiny change there grows
+                // into a large jump on the other axis.
+                let near_raw = match g.line {
+                    GuideLine::Vertical { x } => {
+                        corner.along.x.abs() >= corner.along.y.abs() && (raw.x - x).abs() <= tol
+                    }
+                    GuideLine::Horizontal { y } => {
+                        corner.along.y.abs() >= corner.along.x.abs() && (raw.y - y).abs() <= tol
+                    }
+                    GuideLine::Angled { .. } => false,
+                };
+                let reach = if near_raw {
+                    CORNER_STOP_NEAR * tol
+                } else {
+                    tol
+                };
+                (distance <= reach).then_some((q, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(q, _)| q)
     }
 
     /// `p` snapped to an angled document grid (#4395): onto the crossing
@@ -1338,7 +1475,7 @@ impl App {
             return None;
         }
         let guides = self.snap_guides_on_page().ok()?;
-        let tol = self.snap_tolerance();
+        let tol = self.guide_snap_tolerance();
         let lines: Vec<(bool, Point, tracedraw_core::geometry::Vec2)> = guides
             .iter()
             .map(|g| {
@@ -1488,11 +1625,42 @@ impl App {
             anchor,
             start_bounds,
             mods,
+            flat,
             start_geometry,
             ..
         } = &self.drag
         else {
             return (raw, (false, false));
+        };
+        if self.snaps_off() {
+            return (raw, (false, false));
+        }
+        let proportional = handle.is_corner() && !self.rotate_mode && !mods.free;
+        let b = *start_bounds;
+        let from = if mods.from_center {
+            b.center()
+        } else {
+            *anchor
+        };
+        let corner = if proportional
+            && !mods.steps
+            && !flat.0
+            && !flat.1
+            && (self.snap.guides || self.dynamic_guides_on())
+        {
+            let delta = raw - from;
+            let half = if mods.from_center { 0.5 } else { 1.0 };
+            let diagonal = Vec2::new(
+                (b.width() * half).max(1e-6) * delta.x.signum(),
+                (b.height() * half).max(1e-6) * delta.y.signum(),
+            );
+            let along = diagonal / diagonal.hypot();
+            Some(ScaleCorner {
+                point: from + along * delta.dot(along),
+                along,
+            })
+        } else {
+            None
         };
         // Once away from its start, the selection's own nodes and edges
         // where they stood count as another object's (#3074).
@@ -1500,7 +1668,7 @@ impl App {
             Some(g) => self.still_near(g, raw),
             None => Vec::new(),
         };
-        let mut q = self.snap_point_with(raw, &self.selection, &own);
+        let mut q = self.snap_pointer(raw, &self.selection, &own, corner);
         let (moves_x, moves_y) = match handle {
             Handle::E | Handle::W => (true, false),
             Handle::N | Handle::S => (false, true),
@@ -1508,16 +1676,9 @@ impl App {
         };
         let mut sx = moves_x && (q.x - raw.x).abs() > 1e-12;
         let mut sy = moves_y && (q.y - raw.y).abs() > 1e-12;
-        let proportional = handle.is_corner() && !self.rotate_mode && !mods.free;
         if !self.snap_enabled() || (proportional && (sx || sy)) {
             return (q, (sx, sy));
         }
-        let b = *start_bounds;
-        let from = if mods.from_center {
-            b.center()
-        } else {
-            *anchor
-        };
         // The stretch of the other axis a moving side runs along: the
         // box's for a side handle, from the fixed point to the pointer
         // (both ways from the centre) for a corner.
@@ -1639,7 +1800,7 @@ impl App {
             let mut hit = false;
             let on_axis = |v: f64, c: &[f64], horizontal: bool, caught: bool| {
                 if caught {
-                    self.snap_line(v, c)
+                    self.snap_line(v, c, horizontal)
                 } else {
                     self.snap_axis(v, c, horizontal)
                 }
@@ -1703,7 +1864,7 @@ impl App {
             let grab = source.unwrap_or_else(|| bounds.center());
             let mut anchors = self.dynamic_anchors();
             live_guides::acquire(&mut anchors, grab, MAX_ANCHORS + 1);
-            if let Some(h) = self.dynamic_hit(grab + d, &anchors) {
+            if let Some(h) = self.dynamic_hit(grab + d, &anchors, None) {
                 self.set_overlay(Vec::new(), Vec::new(), Some(h));
                 return h.point - grab;
             }
@@ -1887,12 +2048,26 @@ impl App {
     }
 
     /// The dynamic guide `p` snaps to (and its tick, when ticks snap).
-    fn dynamic_hit(&self, p: Point, anchors: &[Point]) -> Option<live_guides::DynHit> {
+    fn dynamic_hit(
+        &self,
+        p: Point,
+        anchors: &[Point],
+        along: Option<Vec2>,
+    ) -> Option<live_guides::DynHit> {
         let o = &self.settings.snap.dynamic;
         let tol = self.snap_tolerance();
-        let h = live_guides::dynamic_snap(p, anchors, &o.clean_angles(), tol)?;
+        let angles = o.clean_angles();
+        let h = match along {
+            Some(along) => live_guides::dynamic_snap_to(p, anchors, &angles, tol, Some(along)),
+            None => live_guides::dynamic_snap(p, anchors, &angles, tol),
+        }?;
         Some(if o.ticks && o.snap_ticks {
-            live_guides::snap_to_tick(h, o.tick_mm.max(0.01), tol)
+            let tick = live_guides::snap_to_tick(h, o.tick_mm.max(0.01), tol);
+            if along.is_none_or(|along| (tick.point - p).cross(along).abs() < 1e-6) {
+                tick
+            } else {
+                h
+            }
         } else {
             h
         })
@@ -1935,7 +2110,13 @@ impl App {
     /// handle): its x or y onto other objects' edges or centres (the other
     /// coordinate still snaps to guidelines and the grids), else onto a
     /// dynamic guide. Not while turning the selection.
-    fn live_guide_point(&self, p: Point, exclude: &[ShapeId], enabled: bool) -> Option<Point> {
+    fn live_guide_point(
+        &self,
+        p: Point,
+        exclude: &[ShapeId],
+        enabled: bool,
+        corner: Option<ScaleCorner>,
+    ) -> Option<Point> {
         if matches!(
             self.drag,
             crate::app::Drag::Rotate { .. } | crate::app::Drag::Pivot
@@ -1978,7 +2159,7 @@ impl App {
             }
             if x.is_some() || y.is_some() {
                 let (xs, ys) = if enabled {
-                    self.snap_candidates(exclude, true, false)
+                    self.snap_candidates(exclude, corner.is_none(), false)
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -1999,7 +2180,8 @@ impl App {
         }
         if self.dynamic_guides_on() {
             let anchors = self.dynamic_anchors();
-            if let Some(h) = self.dynamic_hit(p, &anchors) {
+            let near = corner.map_or(p, |c| c.point);
+            if let Some(h) = self.dynamic_hit(near, &anchors, corner.map(|c| c.along)) {
                 self.set_overlay(Vec::new(), Vec::new(), Some(h));
                 return Some(h.point);
             }
@@ -2759,8 +2941,50 @@ mod tests {
         let d = app.snap_move_from(Some(grab), b, Vec2::new(31.5, 0.0), None);
         assert!((d.x - 30.0).abs() < 1e-9 && d.y.abs() < 1e-9, "{d:?}");
         // Beyond the radius the move is as the pointer made it.
+        app.settings.snap.guides_farther = false;
         let d = app.snap_move_from(Some(grab), b, Vec2::new(35.0, 0.0), None);
         assert!((d.x - 35.0).abs() < 1e-9, "{d:?}");
+        // With guides reaching farther (the default) the same move is
+        // still caught by the guideline.
+        app.settings.snap.guides_farther = true;
+        app.settings.snap.guides_threshold_px = 16.0;
+        let tol = app.guide_snap_tolerance();
+        assert!(tol > 5.0, "{tol}");
+        let d = app.snap_move_from(Some(grab), b, Vec2::new(35.0, 0.0), None);
+        assert!((d.x - 30.0).abs() < 1e-9, "{d:?}");
+    }
+
+    #[test]
+    fn guides_catch_from_farther_than_objects() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        app.settings.snap.objects = true;
+        let page = app.page;
+        app.run(Command::AddGuide {
+            page,
+            guide: Guide::vertical(50.0),
+        });
+        let other = rect(&mut app, 100.0, 0.0, 120.0, 20.0);
+        let moved = rect(&mut app, 20.0, 40.0, 40.0, 60.0);
+        let _ = other;
+        app.select(vec![moved]);
+        let b = app.selection_bounds().unwrap();
+        let near = app.snap_tolerance();
+        let far = app.guide_snap_tolerance();
+        assert!(far > near * 4.0, "{near} {far}");
+        // The right edge (40) pushed to 2.5 tolerances short of the guide:
+        // the guide catches it.
+        let gap = near * 2.5;
+        let d = app.snap_move_from(None, b, Vec2::new(10.0 - gap, 0.0), None);
+        assert!((d.x - 10.0).abs() < 1e-9, "{d:?}");
+        // The same gap short of the other object's left edge (100) is not
+        // caught: objects keep their own, smaller reach.
+        let d = app.snap_move_from(None, b, Vec2::new(60.0 - gap, 0.0), None);
+        assert!((d.x - (60.0 - gap)).abs() < 1e-9, "{d:?}");
+        // With the option off guides reach as far as objects again.
+        app.settings.snap.guides_farther = false;
+        let d = app.snap_move_from(None, b, Vec2::new(10.0 - gap, 0.0), None);
+        assert!((d.x - (10.0 - gap)).abs() < 1e-9, "{d:?}");
     }
 
     #[test]
@@ -3822,7 +4046,7 @@ mod tests {
                 frame: None,
             };
             let (q, snapped) = app.snap_scale_handle(Point::new(49.5, y));
-            assert_eq!(snapped, (true, false), "{y}");
+            assert!((q - Point::new(50.0, 50.0)).hypot() < 1e-9, "{y}: {q:?}");
             if let Drag::Scale {
                 current,
                 snapped: s,

@@ -24,7 +24,7 @@
 //! its crop path, other clip frames a group of the frame outline and
 //! the contents. Rectangles of versions 15 to 20
 //! are written as the curve they draw; from version 21 as rectangles
-//! with their corners (#1238).
+//! with their corners, skewed ones too (#1238).
 
 use crate::parse::{
     ARG_CLIP_CONTENTS, ARG_COORDS, ARG_FILL, ARG_GUIDE_LINE, ARG_NAME, ARG_OPACITY, ARG_OUTLINE,
@@ -645,14 +645,35 @@ impl Buf {
     }
 }
 
+/// A rectangle as version 21 and later files keep it (#1238).
+struct RectV15 {
+    /// The rectangle the record holds: on the page without the
+    /// transform's scale, or the rectangle's own for a skewed one.
+    rect: Rect,
+    /// The size of each corner in `rect`'s units (top left, top right,
+    /// bottom right, bottom left, as [`Corners`] keeps them).
+    radii: [f64; 4],
+    /// The corners' kind: 0 round, 1 scalloped, 2 chamfered.
+    kind: u32,
+    /// The transform the object takes: turns, mirrors and moves, and for
+    /// a skewed rectangle its whole transform.
+    place: Affine,
+    /// The scale of the rectangle's two axes the record names (1 and 1
+    /// when `place` scales nothing).
+    scale: (f64, f64),
+}
+
 /// A rectangle as version 21 and later files keep it (#1238): the
-/// rectangle on the page without the transform's scale (`rect`), the
-/// size of each corner there in millimetres (top left, top right, bottom
-/// right, bottom left, as [`Corners`] keeps them), the corners' kind
-/// (0 round, 1 scalloped, 2 chamfered) and the transform left (turns,
-/// mirrors and moves). `None` for what the record cannot hold: bowed
-/// edges, a skew, or a stretch of a rectangle with corners.
-fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
+/// rectangle on the page without the transform's scale, with the size of
+/// each corner there in millimetres and the transform left (turns,
+/// mirrors and moves). A skewed rectangle keeps its own rectangle and
+/// whole transform, and the record names the scale of its axes, as the
+/// files of the program that reads them hold a skewed rectangle with
+/// corners: the scale along its first axis, and the area's over it
+/// along the other. `None` for what the record cannot hold: bowed edges,
+/// a stretch of a rectangle with corners, and skewed corners that keep
+/// their size.
+fn rect_v15(s: &Shape) -> Option<RectV15> {
     let ShapeKind::Rect {
         rect,
         radius,
@@ -667,9 +688,6 @@ fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
     if !(sx > 1e-9 && sy > 1e-9 && sx.is_finite() && sy.is_finite()) {
         return None;
     }
-    if (a * c + b * d).abs() > 1e-9 * sx * sy {
-        return None;
-    }
     let (local, kind, fixed) = match corners {
         None => ([*radius; 4], tracedraw_core::CornerKind::Round, false),
         Some(k) if k.has_bulge() => return None,
@@ -677,44 +695,83 @@ fn rect_v15(s: &Shape) -> Option<(Rect, [f64; 4], u32, Affine)> {
     };
     let local = local.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
     let any = local.iter().any(|r| *r > 1e-9);
+    let kind = match kind {
+        tracedraw_core::CornerKind::Round => 0,
+        tracedraw_core::CornerKind::Scallop => 1,
+        tracedraw_core::CornerKind::Chamfer => 2,
+    };
+    // Equal corners stop at half the shorter side, as drawn; a corner
+    // past it beside smaller ones (#1757) is drawn with its neighbours'
+    // room, which the record cannot say.
+    let fit = |radii: [f64; 4], half: f64| -> Option<[f64; 4]> {
+        let uniform = radii.iter().all(|r| (r - radii[0]).abs() <= 1e-9 * half.max(1.0));
+        if !uniform && radii.iter().any(|r| *r > half * (1.0 + 1e-9)) {
+            return None;
+        }
+        Some(radii.map(|r| r.min(half)))
+    };
+    if (a * c + b * d).abs() > 1e-9 * sx * sy {
+        // Skewed: the corners skew with the rectangle, as they do in the
+        // files that hold one (#1238). Corners that keep their size on
+        // the page draw round under the skew, which the record cannot say.
+        if any && fixed {
+            return None;
+        }
+        let sy = (a * d - b * c).abs() / sx;
+        if !(sy > 1e-9 && sy.is_finite()) {
+            return None;
+        }
+        let rect = rect.abs();
+        let half = rect_corner_half(rect, (sx, sy));
+        let radii = fit(local, half)?;
+        return Some(RectV15 {
+            rect,
+            radii,
+            kind,
+            place: t,
+            scale: (sx, sy),
+        });
+    }
     // Corners keep their shape only under an even scale.
     if any && (sx - sy).abs() > 1e-9 * sx.max(sy) {
         return None;
     }
     let page = Rect::new(rect.x0 * sx, rect.y0 * sy, rect.x1 * sx, rect.y1 * sy);
     let half = page.width().abs().min(page.height().abs()) / 2.0;
-    let radii = local.map(|r| if fixed { r } else { r * sx });
-    // Equal corners stop at half the shorter side, as drawn; a corner
-    // past it beside smaller ones (#1757) is drawn with its neighbours'
-    // room, which the record cannot say.
-    let uniform = radii.iter().all(|r| (r - radii[0]).abs() <= 1e-9 * half.max(1.0));
-    if !uniform && radii.iter().any(|r| *r > half * (1.0 + 1e-9)) {
-        return None;
-    }
-    let radii = radii.map(|r| r.min(half));
-    let kind = match kind {
-        tracedraw_core::CornerKind::Round => 0,
-        tracedraw_core::CornerKind::Scallop => 1,
-        tracedraw_core::CornerKind::Chamfer => 2,
-    };
-    Some((page, radii, kind, t * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy)))
+    let radii = fit(local.map(|r| if fixed { r } else { r * sx }), half)?;
+    Some(RectV15 {
+        rect: page,
+        radii,
+        kind,
+        place: t * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy),
+        scale: (1.0, 1.0),
+    })
+}
+
+/// Half the shorter side of `rect` as drawn under the scale of its axes,
+/// in the rectangle's own units (which the transform scales by the
+/// smaller of the two): what a corner's size in a version 15 and later
+/// record is a share of, as the reader takes it (#5101).
+fn rect_corner_half(rect: Rect, (sx, sy): (f64, f64)) -> f64 {
+    (rect.width().abs() * sx).min(rect.height().abs() * sy) / 2.0 / sx.min(sy)
 }
 
 /// The coordinates record of a version 21 and later rectangle drawn from
 /// its top left corner down, 128 bytes as the files of versions 21, 22
 /// and 26 hold it (#1238): the width and the (negative) height as
-/// doubles in coordinate units, two scales of 1, four bytes of flags and
-/// a 32-bit field (both 0 here, as a version 22 file of a plain
-/// rectangle has them), then for each corner its size as a share of half
-/// the shorter side, its kind and three 32-bit fields (0), the last
-/// corner without the last two. The corners run from the right end of
-/// the top edge round to the left end, the rectangle's first corner
-/// last (as the reader's `file_corners` takes them).
-fn rect_v15_record(rect: Rect, radii: [f64; 4], kind: u32) -> Vec<u8> {
+/// doubles in coordinate units, the scale of the rectangle's two axes
+/// (1 and 1 but for a skewed one), four bytes of flags and a 32-bit
+/// field (both 0 here, as a version 22 file of a plain rectangle has
+/// them), then for each corner its size as a share of half the shorter
+/// side as drawn, its kind and three 32-bit fields (0), the last corner
+/// without the last two. The corners run from the right end of the top
+/// edge round to the left end, the rectangle's first corner last (as the
+/// reader's `file_corners` takes them).
+fn rect_v15_record(r: &RectV15) -> Vec<u8> {
     use tracedraw_core::document::Corners;
-    let w = rect.width();
-    let h = rect.height();
-    let half = w.abs().min(h.abs()) / 2.0;
+    let w = r.rect.width();
+    let h = r.rect.height();
+    let half = rect_corner_half(r.rect, r.scale);
     // Drawn down from the top left corner: the file's first corner (its
     // right and bottom with a positive size) is the top right one.
     let order = [
@@ -724,11 +781,14 @@ fn rect_v15_record(rect: Rect, radii: [f64; 4], kind: u32) -> Vec<u8> {
         Corners::TOP_LEFT,
     ];
     let mut c = Buf::default();
-    c.f64(w * UNITS_PER_MM).f64(-h * UNITS_PER_MM).f64(1.0).f64(1.0);
+    c.f64(w * UNITS_PER_MM)
+        .f64(-h * UNITS_PER_MM)
+        .f64(r.scale.0)
+        .f64(r.scale.1);
     c.zeros(4).u32(0);
     for (i, at) in order.into_iter().enumerate() {
-        let share = if half > 1e-12 { (radii[at] / half).clamp(0.0, 1.0) } else { 0.0 };
-        c.f64(share).u32(kind).u32(0);
+        let share = if half > 1e-12 { (r.radii[at] / half).clamp(0.0, 1.0) } else { 0.0 };
+        c.f64(share).u32(r.kind).u32(0);
         if i < 3 {
             c.u32(0).u32(0);
         }
@@ -774,6 +834,43 @@ fn cp1252(s: &str) -> Option<Vec<u8>> {
             }
         })
         .collect()
+}
+
+/// The character sets a text of versions 7 to 11 may be written in when
+/// Windows-1252 has no byte for its letters, in the order they are tried:
+/// Thai, Cyrillic, Greek, Central European, Turkish, Baltic, Hebrew,
+/// Arabic, Vietnamese, then the double-byte sets of Japanese, Simplified
+/// Chinese, Korean and Traditional Chinese.
+const OLD_CHARSETS: [u8; 13] = [222, 204, 161, 238, 162, 186, 177, 178, 163, 128, 134, 129, 136];
+
+/// The bytes of `s` in the code page of the character set `charset`
+/// (0: Windows-1252), or `None` when a letter has none there.
+fn charset_bytes(s: &str, charset: u8) -> Option<Vec<u8>> {
+    if charset == 0 {
+        return cp1252(s);
+    }
+    let enc = crate::text::charset_encoding(charset)?;
+    let (bytes, _, unmappable) = enc.encode(s);
+    (!unmappable).then(|| bytes.into_owned())
+}
+
+/// The bytes of the text `s` of a version 7 to 11 file, whose letters
+/// are one byte (two in a double-byte set) in the code page of the
+/// character set of their font's record (#6429: Thai text went out as
+/// "?", only Windows-1252 was written). `known` is the set the font's
+/// record already took for another text; with none yet, the first set
+/// that holds every letter, which the record then takes. Plain ASCII
+/// text fits any set and decides none. `None` when no set fits.
+fn old_text_bytes(s: &str, known: Option<u8>) -> Option<(Vec<u8>, Option<u8>)> {
+    if s.is_ascii() {
+        return Some((s.as_bytes().to_vec(), None));
+    }
+    match known {
+        Some(cs) => charset_bytes(s, cs).map(|b| (b, Some(cs))),
+        None => std::iter::once(0)
+            .chain(OLD_CHARSETS)
+            .find_map(|cs| charset_bytes(s, cs).map(|b| (b, Some(cs)))),
+    }
 }
 
 /// The one byte a letter of a version 12+ text record takes, or `None`
@@ -3163,10 +3260,11 @@ fn font_record(
     id: u16,
     family: &str,
     flags: u32,
+    charset: u8,
     face: Option<&fonts::FaceRecord>,
 ) -> Vec<u8> {
     let mut b = Buf::default();
-    b.u16(id).u16(0).u32(flags);
+    b.u16(id).u16(u16::from(charset)).u32(flags);
     let face = face.filter(|f| f.embedded && v.redirects());
     match face {
         Some(f) => b.bytes(&f.panose),
@@ -3191,8 +3289,11 @@ fn font_record(
         }
         b.pad_to(296);
     } else {
-        let mut name =
-            cp1252(family).unwrap_or_else(|| family.bytes().filter(|c| c.is_ascii()).collect());
+        // In the code page of the record's character set, as the
+        // reader takes it.
+        let mut name = charset_bytes(family, charset)
+            .or_else(|| cp1252(family))
+            .unwrap_or_else(|| family.bytes().filter(|c| c.is_ascii()).collect());
         name.truncate(73);
         b.bytes(&name).pad_to(92);
     }
@@ -3206,6 +3307,9 @@ struct StyleUses {
     text_fill: u32,
     graphic_fill: u32,
     outline: u32,
+    /// The graphic style's outline: the drawing's default outline for new
+    /// graphics, as its fill is their default fill (#6296).
+    graphic_outline: u32,
     font: u16,
     /// The style flags of the face of `font` the styles name: the flags
     /// of its first `font` record (0x40 where the regular face is used
@@ -3247,6 +3351,23 @@ const DECORATION_LINES: [(i32, i32); 12] = [
     (287_878, 45_455),
 ];
 
+/// Whether `g` holds the built-in defaults for new graphics (no fill, the
+/// 0.2 mm outline in 100 % K), within a rounding of the width (#6296).
+/// Another black, an RGB one, is kept as the user's: a drawing opened
+/// with the built-in defaults gets the CMYK one.
+pub(crate) fn built_in_graphic_defaults(g: &tracedraw_core::document::DefaultProperties) -> bool {
+    let built_in = tracedraw_core::document::ObjectDefaults::default().graphic;
+    let (Some(s), Some(b)) = (g.stroke.as_ref(), built_in.stroke.as_ref()) else {
+        return false;
+    };
+    matches!(g.fill, Fill::None)
+        && (s.width - b.width).abs() < 1e-6
+        && Stroke {
+            width: b.width,
+            ..s.clone()
+        } == *b
+}
+
 /// `stlt`: the style table. Its tables (fills, outlines, fonts,
 /// alignments, spacings, character settings, then empty tab, bullet,
 /// indent, hyphenation and drop cap tables, and from version 9 one set11
@@ -3268,6 +3389,13 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     let (text_fill, graphic_fill) = (id(), id());
     let format_fills: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
     let outline = id();
+    // A second outline entry only where the graphic style's outline is
+    // another record than the text styles' (#6296).
+    let graphic_outline = if uses.graphic_outline == uses.outline {
+        outline
+    } else {
+        id()
+    };
     let font = id();
     let format_fonts: Vec<u32> = uses.formats.iter().map(|_| id()).collect();
     let aligns: Vec<u32> = STYLE_ALIGNS.iter().map(|_| id()).collect();
@@ -3296,7 +3424,12 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
         }
     }
     // Outlines: id, 4 unknown, the outline record.
-    t.u32(1).u32(outline).u32(0).u32(uses.outline);
+    if graphic_outline == outline {
+        t.u32(1).u32(outline).u32(0).u32(uses.outline);
+    } else {
+        t.u32(2).u32(outline).u32(0).u32(uses.outline);
+        t.u32(graphic_outline).u32(0).u32(uses.graphic_outline);
+    }
     // Fonts: id, a mask (0, 0xffff, 1 before 10; 0, 0xffff three times
     // and 1 after), then the font, size and style of the three scripts
     // (Latin, Asian, other), all in the one font: font id u16 and
@@ -3388,7 +3521,7 @@ fn stlt(v: Ver, uses: StyleUses) -> Vec<u8> {
     }
     t.u32(1).u32(GRAPHIC_STYLE_ID).u32(0).zeros(8);
     name(&mut t, "Default Graphic");
-    t.u32(graphic_fill).u32(outline);
+    t.u32(graphic_fill).u32(graphic_outline);
     for (i, (f, (fill, font))) in uses.formats.iter().zip(&format_entries).enumerate() {
         let label = format!("Text {}", i + 1);
         t.u32(2)
@@ -4819,6 +4952,10 @@ struct Writer<'a> {
     outlines: Vec<Vec<u8>>,
     outline_ids: HashMap<String, u32>,
     fonts: Vec<(u16, String)>,
+    /// The character set each font's record names in versions 7 to 11,
+    /// taken from the first text set in it that Windows-1252 cannot
+    /// hold (see [`old_text_bytes`]); 0 (Latin) for the rest.
+    font_charsets: HashMap<u16, u8>,
     bitmaps: Vec<Vec<u8>>,
     /// Bitmap pattern fills already written, matched by their picture's
     /// content (the pointer first, then the bytes) and size.
@@ -5059,6 +5196,7 @@ impl<'a> Writer<'a> {
             outlines: Vec::new(),
             outline_ids: HashMap::new(),
             fonts: Vec::new(),
+            font_charsets: HashMap::new(),
             bitmaps: Vec::new(),
             next_usdn: 1,
             static_ids: HashMap::new(),
@@ -5439,7 +5577,14 @@ impl<'a> Writer<'a> {
                 for flags in faces {
                     fonts.push(chunk(
                         b"font",
-                        font_record(v, *id, f, flags, record_of(*id, flags)),
+                        font_record(
+                            v,
+                            *id,
+                            f,
+                            flags,
+                            self.font_charsets.get(id).copied().unwrap_or(0),
+                            record_of(*id, flags),
+                        ),
                     ));
                 }
             }
@@ -5460,11 +5605,23 @@ impl<'a> Writer<'a> {
             docl.push(chunk(b"sblk", table));
         }
         // Every object refers to a fill and an outline, and the styles to
-        // the fills of text (black) and graphics (none) and to no outline.
+        // the fills of text (black), no outline for text, and for graphics
+        // the drawing's defaults for new objects, which the file keeps in
+        // its default graphic style (#6296: they were lost, a .cdr opened
+        // with the built-in ones).
+        // The built-in defaults are written as before (no fill and no
+        // outline, which a reader takes for "none kept").
+        let graphic = &doc.defaults.graphic;
+        let (graphic_fill, graphic_stroke) = if built_in_graphic_defaults(graphic) {
+            (Fill::None, None)
+        } else {
+            (graphic.fill.clone(), graphic.stroke.clone())
+        };
         let uses = StyleUses {
             text_fill: self.fill_id(&Fill::Solid(Color::BLACK)),
-            graphic_fill: self.fill_id(&Fill::None),
+            graphic_fill: self.fill_id(&graphic_fill),
             outline: self.outline_id(None),
+            graphic_outline: self.outline_id(graphic_stroke.as_ref()),
             font: self.fonts.first().map(|(id, _)| *id).unwrap_or(1),
             font_flags: style_face,
             formats: std::mem::take(&mut self.text_formats),
@@ -7561,9 +7718,9 @@ impl<'a> Writer<'a> {
         // own size, round, scalloped or chamfered (#1238), so the program
         // that reads the file can still edit them.
         if v.corner_rects() {
-            if let Some((rect, radii, kind, place)) = rect_v15(s) {
-                let t = place * Affine::translate((rect.x0, rect.y1));
-                let c = rect_v15_record(rect, radii, kind);
+            if let Some(r) = rect_v15(s) {
+                let t = r.place * Affine::translate((r.rect.x0, r.rect.y1));
+                let c = rect_v15_record(&r);
                 return self.place(s, OBJ_RECT, c, &s.fill, t, page_box, None, centre);
             }
         }
@@ -8250,11 +8407,19 @@ impl<'a> Writer<'a> {
                 for number in &record_of_letter {
                     t.u8(0).u8(0).u8(number << 1).u8(0);
                 }
-                let bytes = cp1252(&text).unwrap_or_else(|| {
-                    text.chars()
+                let known = self.font_charsets.get(&base.font).copied();
+                let bytes = match old_text_bytes(&text, known) {
+                    Some((bytes, cs)) => {
+                        if let (None, Some(cs)) = (known, cs) {
+                            self.font_charsets.insert(base.font, cs);
+                        }
+                        bytes
+                    }
+                    None => text
+                        .chars()
                         .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
-                        .collect()
-                });
+                        .collect(),
+                };
                 t.bytes(&bytes);
             }
             t.u8(0); // no per-letter path data

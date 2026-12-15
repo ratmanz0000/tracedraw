@@ -158,6 +158,10 @@ pub(crate) fn inner_fold(path: &BezPath, base: f64, nodes: &[WidthNode], scale: 
 /// says why the outline is coming to a point.
 pub(crate) const FOLD_NOTE_AT: f64 = 0.9;
 
+/// The share of a bend's radius (see [`inner_fold`]) a dragged reach
+/// stops at, so the inner edge never folds past the bend's centre.
+pub(crate) const FOLD_STOP: f64 = 0.97;
+
 impl App {
     /// The object the tool works on: the first selected one with a path.
     pub fn variable_outline_target(&self) -> Option<ShapeId> {
@@ -517,25 +521,49 @@ impl App {
         // Distance across the outline, measured along the normal.
         let across = (p.x - q.x) * n[0] + (p.y - q.y) * n[1];
         let reach = across.abs() / scale;
-        let mut nodes = stroke.widths.clone();
         let mut targets = self.picked_width_nodes();
         if !targets.contains(&drag.index) {
             targets.push(drag.index);
         }
-        for i in targets {
-            if let Some(m) = nodes.get_mut(i) {
-                if drag.one_side {
-                    if across >= 0.0 {
-                        m.left = reach;
+        let with_reach = |reach: f64| {
+            let mut nodes = stroke.widths.clone();
+            for &i in &targets {
+                if let Some(m) = nodes.get_mut(i) {
+                    if drag.one_side {
+                        if across >= 0.0 {
+                            m.left = reach;
+                        } else {
+                            m.right = reach;
+                        }
                     } else {
+                        m.left = reach;
                         m.right = reach;
                     }
-                } else {
-                    m.left = reach;
-                    m.right = reach;
+                    (m.left, m.right) = self.vo.at_least(m.left, m.right);
                 }
-                (m.left, m.right) = self.vo.at_least(m.left, m.right);
             }
+            nodes
+        };
+        let mut nodes = with_reach(reach);
+        // The inner side stops short of the centre of the bend it reaches
+        // into: past it the inner edge folds into a notch (a circle's hole
+        // turns into two joined circles), which is not what is drawn. An
+        // outline already past it (made so before, or typed) may still be
+        // drawn back (#6123).
+        let fold = |n: &[WidthNode]| inner_fold(&path, stroke.width, n, scale);
+        if fold(&nodes) > FOLD_STOP
+            && (stroke.widths.is_empty() || fold(&stroke.widths) <= FOLD_STOP)
+        {
+            let (mut lo, mut hi) = (0.0, reach);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if fold(&with_reach(mid)) > FOLD_STOP {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            nodes = with_reach(lo);
         }
         self.set_width_nodes(drag.shape, nodes, drag.recorded);
         if let Some(d) = self.vo.drag.as_mut() {
@@ -757,6 +785,46 @@ mod tests {
         assert!(!app.variable_outline_folds(), "8 mm in of a 20 mm radius");
         app.variable_outline_drag(Point::new(50.0, 49.0));
         assert!(app.variable_outline_folds(), "19 mm in");
+    }
+
+    /// #6123: one side of a circle's outline dragged in past the centre
+    /// stops short of it, so the hole stays one round shape (it folded
+    /// into a notch at the centre); drawn back, it follows the pointer.
+    #[test]
+    fn a_drag_past_the_centre_stops_before_the_inside_folds() {
+        let mut app = App::headless();
+        let layer = app.active_layer().expect("a layer");
+        let id = app.engine.new_shape_id();
+        let mut s = Shape::new(
+            id,
+            ShapeKind::Ellipse {
+                rect: tracedraw_core::geometry::Rect::new(30.0, 30.0, 70.0, 70.0),
+                arc: None,
+            },
+        );
+        s.stroke = Some(Stroke::new(tracedraw_core::Color::BLACK, 0.5));
+        app.run(Command::AddShape { layer, shape: s });
+        app.select(vec![id]);
+        app.tool = crate::tools::Tool::VariableOutline;
+        app.variable_outline_press(Point::new(50.0, 30.0), true);
+        let fold = |app: &App| {
+            let (path, stroke, scale) = app.variable_outline_geometry(id).expect("outline");
+            inner_fold(&path, stroke.width, &stroke.widths, scale)
+        };
+        let reach = |app: &App| {
+            let (_, stroke, _) = app.variable_outline_geometry(id).expect("outline");
+            stroke.widths.iter().map(|n| n.left.max(n.right)).fold(0.0, f64::max)
+        };
+        app.variable_outline_drag(Point::new(50.0, 40.0));
+        assert!((reach(&app) - 10.0).abs() < 0.5, "10 mm in: {}", reach(&app));
+        for y in [52.0, 60.0, 68.0] {
+            app.variable_outline_drag(Point::new(50.0, y));
+            assert!(fold(&app) <= 0.97 + 1e-6, "{y}: {}", fold(&app));
+            assert!(reach(&app) > 15.0, "{y}: as far in as it can: {}", reach(&app));
+            assert!(app.variable_outline_folds(), "the note still says why");
+        }
+        app.variable_outline_drag(Point::new(50.0, 42.0));
+        assert!((reach(&app) - 12.0).abs() < 0.5, "back: {}", reach(&app));
     }
 
     fn line_app() -> (App, ShapeId) {

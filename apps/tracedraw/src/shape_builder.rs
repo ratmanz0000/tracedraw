@@ -561,7 +561,10 @@ impl Snap {
     }
 }
 
-/// Whether `s` is an open curve that cuts parts (#3814), not locked.
+/// Whether `s` is an open curve that cuts parts (#3814), not locked: a
+/// curve left open, or an ellipse made an open arc. The arcs were left
+/// out with neither the closed shapes nor the open curves, so crossing
+/// arcs made no parts (#6274).
 fn open_curve(s: &Shape) -> bool {
     !s.locked && s.kind.is_open_curve()
 }
@@ -1993,14 +1996,75 @@ fn clip_line<'a>(
             ts.push(hit.line_t);
         }
     }
-    ts.sort_unstable_by(f64::total_cmp);
+    pieces_inside_bounds(part, line, ts, bounds).into_iter()
+}
+
+/// The stretches of `line` inside `part`, between the parameters `ts`
+/// (0 and 1 among them) where it was found to cross the outline. A
+/// crossing the search missed left a stretch half in and half out, which
+/// was kept or dropped whole by its middle: the hatching ran past the
+/// part's outline to its box (#6267). Each stretch is read at several
+/// points and cut again where it goes in or out.
+#[cfg(test)]
+fn pieces_inside(part: &BezPath, line: tracedraw_core::geometry::Line, mut ts: Vec<f64>) -> Vec<(Point, Point)> {
+    pieces_inside_bounds(part, line, &mut ts, part.bounding_box())
+}
+
+fn pieces_inside_bounds(
+    part: &BezPath,
+    line: tracedraw_core::geometry::Line,
+    ts: &mut Vec<f64>,
+    bounds: tracedraw_core::geometry::Rect,
+) -> Vec<(Point, Point)> {
+    use kurbo::ParamCurve;
+    const PROBES: usize = 8;
+    ts.sort_by(|x, y| x.total_cmp(y));
     ts.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
-    ts.windows(2)
-        .filter(move |w| {
-            let mid = line.eval((w[0] + w[1]) / 2.0);
-            bounds.contains(mid) && part.winding(mid) % 2 != 0
-        })
-        .map(move |w| (line.eval(w[0]), line.eval(w[1])))
+    let at = |t: f64| { let p = line.eval(t); bounds.contains(p) && part.winding(p) % 2 != 0 };
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in ts.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        // Each probe stands for the stretch around it; where two
+        // neighbours differ, the crossing between them is found by halving.
+        let probe = |i: usize| t0 + (t1 - t0) * (i as f64 + 0.5) / PROBES as f64;
+        let mut from = t0;
+        let mut state = at(probe(0));
+        for i in 1..PROBES {
+            let (mut lo, mut hi) = (probe(i - 1), probe(i));
+            if at(hi) == state {
+                continue;
+            }
+            for _ in 0..40 {
+                let mid = (lo + hi) / 2.0;
+                if at(mid) == state {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            if state {
+                out.push((from, lo));
+            }
+            from = hi;
+            state = !state;
+        }
+        if state {
+            out.push((from, t1));
+        }
+    }
+    // Stretches meeting end to end are one.
+    let mut joined: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in out {
+        match joined.last_mut() {
+            Some(last) if (a - last.1).abs() < 1e-9 => last.1 = b,
+            _ => joined.push((a, b)),
+        }
+    }
+    joined
+        .into_iter()
+        .filter(|(a, b)| b - a > 1e-12)
+        .map(|(a, b)| (line.eval(a), line.eval(b)))
+        .collect()
 }
 
 /// The lines of the angled grid `geom` across `r`, as guidelines: both
@@ -2574,6 +2638,42 @@ mod tests {
         assert!((area(&low) - 240.0).abs() < 0.5, "{}", area(&low));
     }
 
+    /// #6267: the hatching of a part keeps inside its outline also where
+    /// the search for the line's crossings missed one: the stretch is read
+    /// at several points and cut where it goes out, instead of kept whole
+    /// up to the part's box.
+    #[test]
+    fn the_hatching_stays_inside_a_part_with_a_crossing_missed() {
+        use tracedraw_core::geometry::Line;
+        let mut sq = BezPath::new();
+        sq.move_to((0.0, 0.0));
+        sq.line_to((10.0, 0.0));
+        sq.line_to((10.0, 10.0));
+        sq.line_to((0.0, 10.0));
+        sq.close_path();
+        let line = Line::new(Point::new(-5.0, 5.0), Point::new(15.0, 5.0));
+        // Both crossings missed, then one of them.
+        for ts in [vec![0.0, 1.0], vec![0.0, 0.25, 1.0]] {
+            let got = pieces_inside(&sq, line, ts.clone());
+            assert_eq!(got.len(), 1, "{ts:?}: {got:?}");
+            let (a, b) = got[0];
+            assert!((a.x - 0.0).abs() < 1e-6 && (b.x - 10.0).abs() < 1e-6, "{ts:?}: {got:?}");
+        }
+        // All crossings found: as before.
+        assert_eq!(clip_line(&sq, line.p0, line.p1).len(), 1);
+        // Two rooms on one line, nothing found: both, apart.
+        let mut two = sq.clone();
+        two.move_to((20.0, 0.0));
+        two.line_to((30.0, 0.0));
+        two.line_to((30.0, 10.0));
+        two.line_to((20.0, 10.0));
+        two.close_path();
+        let long = Line::new(Point::new(-5.0, 5.0), Point::new(35.0, 5.0));
+        let got = pieces_inside(&two, long, vec![0.0, 1.0]);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!((got[1].0.x - 20.0).abs() < 1e-6 && (got[1].1.x - 30.0).abs() < 1e-6, "{got:?}");
+    }
+
     /// #6047: two one-segment curves crossing twice, as drawn with the
     /// 3-point curve tool. The room between them was a part only when
     /// they were picked in one order (from the Objects panel), not in the
@@ -2605,6 +2705,50 @@ mod tests {
         }
         assert!(areas[0] > 1000.0, "{areas:?}");
         assert!((areas[0] - areas[1]).abs() < 1e-6, "{areas:?}");
+    }
+
+    /// #6274: two open arcs (ellipses made arcs, not curves) crossing
+    /// twice cut out the room between them, as open curves do; before,
+    /// they gave the tool nothing to cut.
+    #[test]
+    fn two_open_arcs_crossing_twice_make_their_room() {
+        for curves in [false, true] {
+            let mut app = App::headless();
+            let layer = app.active_layer().unwrap();
+            let mut ids = Vec::new();
+            for (r, a0, a1) in [
+                (Rect::new(-50.0, -50.0, 50.0, 50.0), 280.0, 80.0),
+                (Rect::new(10.0, -50.0, 110.0, 50.0), 100.0, 260.0),
+            ] {
+                let id = app.engine.new_shape_id();
+                let shape = Shape::new(
+                    id,
+                    ShapeKind::Ellipse {
+                        rect: r,
+                        arc: Some(tracedraw_core::document::EllipseArc {
+                            start_deg: a0,
+                            end_deg: a1,
+                            pie: false,
+                            inner: 0.0,
+                        }),
+                    },
+                );
+                app.run(Command::AddShape { layer, shape });
+                ids.push(id);
+            }
+            app.select(ids.clone());
+            if curves {
+                app.convert_to_curves();
+                let now = app.selection.clone();
+                app.select(now);
+            }
+            app.tool = Tool::ShapeBuilder;
+            let room = app.builder_part_at(Point::new(30.0, 0.0)).expect("the room between the arcs");
+            // The lens of two circles of radius 50 whose centres are 60 apart.
+            let lens = 2.0 * 50f64.powi(2) * (0.6f64).acos() - 30.0 * (4.0 * 2500.0f64 - 3600.0).sqrt();
+            assert!((area(&room) - lens).abs() < 0.03 * lens, "curves {curves}: {} for {lens}", area(&room));
+            assert!(app.builder_part_at(Point::new(-30.0, 0.0)).is_none(), "curves {curves}: outside the room");
+        }
     }
 
     /// #3814: a grid of 6 straight lines each way (open curves) makes

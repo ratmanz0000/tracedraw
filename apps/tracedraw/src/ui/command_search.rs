@@ -25,6 +25,25 @@ pub const MENU_KEY: &str = "menu.help.search_commands";
 const WIDTH: f32 = 460.0;
 /// The height of its list, points.
 const LIST_H: f32 = 340.0;
+/// The smallest box the corner can drag it to, points.
+const MIN_W: f32 = 300.0;
+const MIN_LIST_H: f32 = 90.0;
+
+/// The box's width and list height: the size the user left it at with
+/// the corner, else the usual one, kept inside the window. The list
+/// always takes this height, so it never stays cut to the few rows of
+/// an earlier search.
+pub fn box_size(saved: Option<[f32; 2]>, screen: egui::Vec2) -> egui::Vec2 {
+    let [w, h] = saved.unwrap_or([WIDTH, LIST_H]);
+    let max_w = (screen.x - 24.0).max(MIN_W);
+    // The box hangs 72 points from the top; the text box, the frame and
+    // the corner take about 90 more.
+    let max_h = (screen.y - 72.0 - 90.0).max(MIN_LIST_H);
+    egui::vec2(
+        if w.is_finite() { w } else { WIDTH }.clamp(MIN_W, max_w),
+        if h.is_finite() { h } else { LIST_H }.clamp(MIN_LIST_H, max_h),
+    )
+}
 
 /// What a row of the box does when chosen.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -615,6 +634,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut star_of: Option<String> = None;
     let favorites = app.settings.search_favorites.clone();
     let recent = app.settings.search_recent.clone();
+    let size = box_size(app.settings.search_box_size, ctx.content_rect().size());
+    let mut resized: Option<egui::Vec2> = None;
+    let mut resize_done = false;
     let area = egui::Modal::default_area(egui::Id::new("command_search"))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0));
     let modal = egui::Modal::new(egui::Id::new("command_search"))
@@ -622,7 +644,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .backdrop_color(egui::Color32::from_black_alpha(40))
         .show(ctx, |ui| {
             let st = &mut app.command_search;
-            ui.set_width(WIDTH);
+            ui.set_width(size.x);
             // Taken before the text box sees them: Enter would end its
             // editing, the arrows move its caret.
             let (down, up, enter) = ui.input_mut(|i| {
@@ -677,9 +699,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 );
             }
             let row_h = ui.spacing().interact_size.y + 14.0;
+            // The list takes its own height: the box's area offers last
+            // frame's size as its room, so a list that shrank to the one
+            // or two rows of a narrow search stayed that small after.
+            ui.set_min_height(size.y);
             egui::ScrollArea::vertical()
-                .max_height(LIST_H)
-                .auto_shrink([false, true])
+                .max_height(size.y)
+                .auto_shrink([false, false])
                 .show_rows(ui, row_h, list.len(), |ui, lines| {
                     for n in lines {
                         let (rect, resp) = ui.allocate_exact_size(
@@ -772,7 +798,55 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                 });
+            // The corner under the list: dragged, it makes the box
+            // bigger or smaller and the size is kept; a double-click
+            // gives back the usual size.
+            let (strip, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+            let grip_rect = egui::Rect::from_min_size(
+                egui::pos2(strip.right() - 12.0, strip.top()),
+                egui::vec2(12.0, 10.0),
+            );
+            let grip = ui
+                .interact(grip_rect, ui.id().with("resize_box"), egui::Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            let c = if grip.hovered() || grip.dragged() {
+                ui.visuals().text_color()
+            } else {
+                Tokens::text_dim()
+            };
+            let corner = grip_rect.right_bottom();
+            for k in [3.0, 6.5, 10.0] {
+                ui.painter().line_segment(
+                    [corner - egui::vec2(k, 0.0), corner - egui::vec2(0.0, k)],
+                    egui::Stroke::new(1.0, c),
+                );
+            }
+            if grip.dragged() {
+                let d = grip.drag_delta();
+                // The box stays centred, so it grows on both sides.
+                resized = Some(size + egui::vec2(d.x * 2.0, d.y));
+            }
+            if grip.drag_stopped() {
+                resize_done = true;
+            }
+            if grip.double_clicked() {
+                resized = Some(egui::vec2(f32::NAN, f32::NAN));
+                resize_done = true;
+            }
         });
+    if let Some(s) = resized {
+        app.settings.search_box_size = if s.x.is_nan() {
+            None
+        } else {
+            let s = box_size(Some([s.x, s.y]), ctx.content_rect().size());
+            Some([s.x, s.y])
+        };
+        ctx.request_repaint();
+    }
+    if resize_done {
+        app.settings.save();
+    }
     if let Some(id) = star_of {
         toggle_favorite(&mut app.settings.search_favorites, id);
     }
@@ -797,6 +871,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_keeps_its_size_and_fits_the_window() {
+        let big = egui::vec2(1920.0, 1080.0);
+        // Never saved: the usual size, whatever was searched before.
+        assert_eq!(box_size(None, big), egui::vec2(WIDTH, LIST_H));
+        // The size the user left with the corner is kept.
+        assert_eq!(box_size(Some([600.0, 500.0]), big), egui::vec2(600.0, 500.0));
+        // Too small is taken back to the smallest box.
+        assert_eq!(box_size(Some([10.0, 5.0]), big), egui::vec2(MIN_W, MIN_LIST_H));
+        // A small window gets the list as tall as it has room for.
+        let small = egui::vec2(800.0, 450.0);
+        assert_eq!(box_size(None, small).y, 450.0 - 72.0 - 90.0);
+    }
 
     fn entry(key: &str, name: &str, place: &str, shortcut: &str) -> Found {
         Found::new(key, name.into(), place.into(), shortcut.into())

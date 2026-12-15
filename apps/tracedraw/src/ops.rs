@@ -1849,7 +1849,16 @@ impl App {
         for (k, (a, b)) in pieces.iter().enumerate() {
             let (head, _) = tracedraw_core::document::split_spans_at(spans, *b);
             let (_, piece) = tracedraw_core::document::split_spans_at(&head, *a);
-            let (x, baseline, _, _) = layout.caret(*a)?;
+            let (_, baseline, _, _) = layout.caret(*a)?;
+            // The piece's left edge on the line: of right-to-left words
+            // (Hebrew, Arabic) the first letter is on the right, and a
+            // piece placed from there ran over the next one (#6365).
+            let x = (*a..=*b)
+                .filter_map(|i| layout.caret(i).map(|c| c.0))
+                .fold(f64::INFINITY, f64::min);
+            if !x.is_finite() {
+                return None;
+            }
             // Where the piece starts in the text's own space: the written
             // line's place turned into a column for vertical text, so its
             // pieces go down the column (and its lines to the left)

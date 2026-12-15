@@ -531,6 +531,7 @@ impl App {
                 }
                 self.selection.clear();
                 self.focus.clear();
+                self.raster.borrow_mut().drop_focus_stash();
                 self.keep_picked_master_layer(index);
             }
             if restricted {
@@ -546,6 +547,7 @@ impl App {
         self.swap_page_pictures(before, page);
         self.selection.clear();
         self.focus.clear();
+        self.raster.borrow_mut().drop_focus_stash();
         self.keep_picked_master_layer(index);
         if restricted {
             self.sync_layer_ranges(None);

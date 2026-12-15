@@ -296,6 +296,35 @@ pub(crate) fn clipboard_events(events: &[egui::Event]) -> (bool, bool, Option<St
     out
 }
 
+/// Shift+Delete cuts and Ctrl+Insert copies everywhere, in a text being
+/// typed as on the drawing. The windowing layer turns them into a cut and
+/// a copy request on Windows only; elsewhere Shift+Delete came as Delete,
+/// so the text or the objects were deleted and nothing reached the
+/// clipboard (#6306). `windows`: the layer already did it.
+pub fn clipboard_keys(raw: &mut egui::RawInput, windows: bool) {
+    if windows {
+        return;
+    }
+    for e in raw.events.iter_mut() {
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers: m,
+            ..
+        } = e
+        {
+            let ctrl = m.ctrl || m.command;
+            let cut = *key == egui::Key::Delete && m.shift && !ctrl && !m.alt;
+            let copy = *key == egui::Key::Insert && ctrl && !m.shift && !m.alt;
+            if cut {
+                *e = egui::Event::Cut;
+            } else if copy {
+                *e = egui::Event::Copy;
+            }
+        }
+    }
+}
+
 /// The modifiers when a paste event arrived, before later key releases in
 /// the same frame. Shift+Insert is a normal paste, not a pointer paste.
 fn paste_event_modifiers(events: &[egui::Event], fallback: Modifiers) -> Modifiers {
@@ -3780,6 +3809,12 @@ impl App {
     fn pick_drag_to(&mut self, p: Point, mods: Modifiers) {
         // The Windows standard keys (Options > Tools > Pick, #1436).
         let mods = self.pick_mods(mods);
+        if let Drag::Scale {
+            mods: scale_mods, ..
+        } = &mut self.drag
+        {
+            *scale_mods = crate::app::HandleMods::of(mods);
+        }
         if let Drag::ShadowHandle {
             handle,
             grab,
@@ -3975,10 +4010,7 @@ impl App {
                 *touching = mods.alt != self.settings.marquee_touching;
             }
             Drag::Scale {
-                current,
-                mods: m,
-                snapped,
-                ..
+                current, snapped, ..
             } => {
                 // The handle snaps to other objects, guidelines, the grid
                 // and the page, and to where the selection stood once away
@@ -3986,7 +4018,6 @@ impl App {
                 // changes.
                 *current = snapped_handle;
                 *snapped = scale_snapped;
-                *m = crate::app::HandleMods::of(mods);
             }
             Drag::Skew {
                 current, mods: m, ..
@@ -4408,7 +4439,12 @@ impl App {
         if self.three_point_base.is_some() {
             if response.clicked_by(PointerButton::Primary) {
                 if let Some((a, b)) = self.three_point_base.take() {
-                    self.finish_three_point(a, b, p, constrain);
+                    // Ctrl at the third click of the curve makes the bow
+                    // too, as it always did, whichever key constrains
+                    // lines being drawn (#6242).
+                    let arc = constrain
+                        || (self.tool == Tool::ThreePointCurve && (mods.ctrl || mods.command));
+                    self.finish_three_point(a, b, p, arc);
                 }
             }
             return;
@@ -4658,7 +4694,13 @@ impl App {
             .filter(|c| c.dragging_handle)
             .and_then(|c| c.nodes.last().map(|n| n.0));
         let constrain = self.constrain_held(&mods);
+        // A 2-point line dragged from its first node pulls no handle: its
+        // end is the line's second node, held to the angle and slid onto
+        // the grid as a clicked one is (#5401).
+        let line_drag = self.tool == Tool::TwoPointLine
+            && self.curve.as_ref().is_some_and(|c| c.nodes.len() == 1);
         let p = match handle_from {
+            Some(_) if line_drag => self.curve_point(p, constrain),
             Some(node) if constrain => constrain_from(node, p, self.constrain_step()),
             Some(_) => p,
             None => self.curve_point(p, constrain),
@@ -7080,6 +7122,18 @@ impl App {
             self.zoom_step(false);
         }
         if pressed(Key::Delete, Modifiers::NONE) || pressed(Key::Backspace, Modifiers::NONE) {
+            // A node marquee still open (Delete pressed before or with the
+            // release) first takes its nodes, so the key deletes those
+            // rather than the whole object (#6386).
+            if self.tool == Tool::Shape {
+                match std::mem::replace(&mut self.drag, Drag::None) {
+                    Drag::NodeMarquee { start, current } => {
+                        self.finish_node_marquee(start, current)
+                    }
+                    Drag::NodeLasso { points } => self.finish_node_lasso(&points),
+                    other => self.drag = other,
+                }
+            }
             if self.curve.is_some() {
                 // While a curve is drawn the keys take its last node back,
                 // never the selection (#1527).

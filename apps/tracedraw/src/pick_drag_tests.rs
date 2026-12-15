@@ -3238,6 +3238,119 @@ fn scale_handles_snap_to_other_objects_not_to_the_selection() {
 }
 
 #[test]
+fn a_text_corner_only_snaps_to_guides_its_scale_can_reach() {
+    use tracedraw_core::document::{Guide, GuideLine};
+
+    let ctx = crate::theme::ui_context();
+    let mut app = App::headless();
+    app.show_welcome = false;
+    let id = app
+        .new_shape(ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new(
+                "Hello there",
+                "sans-serif",
+                24.0,
+            )],
+            origin: Point::new(50.0, 120.0),
+            frame: None,
+            align: tracedraw_core::TextAlign::Left,
+            para: Default::default(),
+            on_path: None,
+        })
+        .expect("artistic text");
+    app.set_tool(Tool::Pick);
+    app.select(vec![id]);
+    let mods = Modifiers::NONE;
+    for _ in 0..3 {
+        frame(&ctx, &mut app, Vec::new(), mods);
+    }
+    app.zoom_to_page();
+    frame(&ctx, &mut app, Vec::new(), mods);
+
+    app.snap.objects = false;
+    app.snap.page = false;
+    app.snap.guides = true;
+    app.snap.dynamic_guides = true;
+    app.settings.snap.dynamic.angles = vec![0.0];
+    let start = app.selection_bounds().expect("text bounds");
+    assert!(start.width() > 3.0 * start.height());
+    let corner = Point::new(start.x1, start.y1);
+    let diagonal = corner - Point::new(start.x0, start.y0);
+    let along = diagonal / diagonal.hypot();
+    let target = corner + diagonal * 0.6;
+    let tol = app.snap_tolerance();
+    let page = app.page;
+    app.run(tracedraw_core::Command::AddGuide {
+        page,
+        guide: Guide::horizontal(target.y),
+    });
+    app.guide_anchors
+        .borrow_mut()
+        .push(Point::new(target.x - 5.0 * tol, target.y));
+    let handle_at = handle(&app, Handle::NE);
+    let pointer_at =
+        |app: &App, p| handle_at + (app.view.to_screen(p) - app.view.to_screen(corner));
+    frame(&ctx, &mut app, vec![Event::PointerMoved(handle_at)], mods);
+    frame(
+        &ctx,
+        &mut app,
+        vec![button(handle_at, true, PointerButton::Primary, mods)],
+        mods,
+    );
+    let preview = |app: &App| app.preview_transform_of(&app.drag).expect("scale preview") * corner;
+
+    for document_guide in [true, false] {
+        app.snap.guides = document_guide;
+        // The pointer touches the guide, but reaching it would move
+        // the proportional preview by more than the snap radius.
+        let far = target + Vec2::new(4.0 * tol, 0.0);
+        let pointer = pointer_at(&app, far);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(pointer)], mods);
+        assert!(
+            (preview(&app) - target).hypot() > 3.0 * tol,
+            "the preview jumped to a guide outside its snap radius"
+        );
+        assert!(app.snapped_guides().is_empty());
+        assert!(app.live_guides.borrow().dynamic.is_none());
+
+        // Move out and back across the line, including a frame without
+        // pointer movement. The actual corner stays on the guide.
+        for offset in [-0.6, 0.0, 0.6, 0.0, -0.6] {
+            let pointer = pointer_at(&app, target + along * (offset * tol));
+            frame(&ctx, &mut app, vec![Event::PointerMoved(pointer)], mods);
+            frame(&ctx, &mut app, Vec::new(), mods);
+            assert!((preview(&app) - target).hypot() < 1e-6);
+            if document_guide {
+                assert_eq!(
+                    app.snapped_guides(),
+                    vec![GuideLine::Horizontal { y: target.y }]
+                );
+                assert!(app.live_guides.borrow().dynamic.is_none());
+            } else {
+                let hit = app.live_guides.borrow().dynamic.expect("dynamic guide");
+                assert!((hit.point - preview(&app)).hypot() < 1e-6);
+            }
+        }
+    }
+
+    app.snap.guides = true;
+    app.snap.off = true;
+    let free = target + along * (0.5 * tol);
+    let pointer = pointer_at(&app, free);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(pointer)], mods);
+    assert!((preview(&app) - free).hypot() < 0.001);
+    assert!(app.snapped_guides().is_empty());
+    assert!(app.live_guides.borrow().is_empty());
+    frame(
+        &ctx,
+        &mut app,
+        vec![button(pointer, false, PointerButton::Primary, mods)],
+        mods,
+    );
+    assert!(matches!(app.drag, Drag::None));
+}
+
+#[test]
 fn plus_duplicates_in_place_and_edits_nodes_in_the_shape_tool() {
     let (ctx, mut app, id) = setup();
     let n = shape_count(&app);
@@ -4894,6 +5007,105 @@ fn panning_with_the_middle_button_while_drawing_a_shape_goes_on() {
     assert_eq!(shape_count(&app), count + 1, "the rectangle is made");
     assert_eq!(app.selection.len(), 1);
     assert_ne!(app.selection[0], id);
+}
+
+/// While Select Pages is on in the Multipage View, the middle button still
+/// pans; Esc, or a tool chosen, ends choosing pages, so clicks pick
+/// objects again (#6324).
+#[test]
+fn choosing_pages_leaves_the_middle_button_and_ends_with_esc_or_a_tool() {
+    let (ctx, mut app, _) = setup();
+    app.run(tracedraw_core::Command::AddPage {
+        name: None,
+        size: tracedraw_core::geometry::Size::new(210.0, 297.0),
+        layer: None,
+    });
+    app.goto_page(0);
+    app.set_page_picking(true);
+    assert!(app.multipage && app.page_batch.picking);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    let none = Modifiers::NONE;
+    let mid = app.view.to_screen(Point::new(100.0, 150.0));
+    let pan_before = app.view.to_screen(Point::new(0.0, 0.0));
+    frame(&ctx, &mut app, vec![Event::PointerMoved(mid)], none);
+    frame(
+        &ctx,
+        &mut app,
+        vec![button(mid, true, PointerButton::Middle, none)],
+        none,
+    );
+    let panned = mid + egui::vec2(-60.0, -40.0);
+    for i in 1..=3 {
+        let p = mid + (panned - mid) * (i as f32 / 3.0);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(p)], none);
+    }
+    frame(
+        &ctx,
+        &mut app,
+        vec![button(panned, false, PointerButton::Middle, none)],
+        none,
+    );
+    let pan_after = app.view.to_screen(Point::new(0.0, 0.0));
+    assert!(
+        (pan_after - pan_before).length() > 30.0,
+        "the middle drag pans: {pan_before:?} {pan_after:?}"
+    );
+    assert!(app.page_batch.picking, "panning keeps choosing pages");
+    // Esc ends it.
+    frame(&ctx, &mut app, vec![key(egui::Key::Escape, none)], none);
+    frame(&ctx, &mut app, vec![key_up(egui::Key::Escape, none)], none);
+    assert!(!app.page_batch.picking, "Esc ends choosing pages");
+    // So does a tool chosen.
+    app.set_page_picking(true);
+    app.choose_tool(Tool::Pick);
+    assert!(!app.page_batch.picking, "a tool chosen ends choosing pages");
+}
+
+/// A middle-button pan follows the pointer the whole way: from the press,
+/// not from where egui's drag began a few pixels on, and up to the
+/// release when the last move comes in the frame of the release, also
+/// with a hover move after it in that frame (#6394).
+#[test]
+fn a_middle_pan_goes_from_the_press_to_the_release() {
+    let (ctx, mut app, _) = setup();
+    app.select(Vec::new());
+    let none = Modifiers::NONE;
+    let at = |app: &App| app.view.to_screen(Point::new(0.0, 0.0));
+    let start = app.view.to_screen(Point::new(150.0, 200.0));
+    let before = at(&app);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(start)], none);
+    frame(
+        &ctx,
+        &mut app,
+        vec![button(start, true, PointerButton::Middle, none)],
+        none,
+    );
+    let step = |x: f32, y: f32| start + egui::vec2(x, y);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(step(2.0, 1.0))], none);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(step(40.0, 20.0))], none);
+    let moved = at(&app) - before;
+    assert!(
+        (moved - egui::vec2(40.0, 20.0)).length() < 0.01,
+        "the pan counts from the press: {moved:?}"
+    );
+    frame(
+        &ctx,
+        &mut app,
+        vec![
+            Event::PointerMoved(step(80.0, 40.0)),
+            button(step(80.0, 40.0), false, PointerButton::Middle, none),
+            Event::PointerMoved(start),
+        ],
+        none,
+    );
+    frame(&ctx, &mut app, vec![Event::PointerMoved(step(-30.0, 9.0))], none);
+    let moved = at(&app) - before;
+    assert!(
+        (moved - egui::vec2(80.0, 40.0)).length() < 0.01,
+        "the last move with the release counts, once: {moved:?}"
+    );
 }
 
 /// #1929: the Polygon tool dragged with Ctrl draws a regular polygon,
@@ -7220,6 +7432,38 @@ fn ctrl_at_the_third_click_draws_a_bow() {
     assert!(near(on, c), "{on:?}");
 }
 
+/// With Shift as the constrain key (the default), Ctrl at the third click
+/// of a 3-point curve still draws the bow, the arc of the circle through
+/// the three points, and so does Shift (#6242).
+#[test]
+fn ctrl_at_the_third_click_draws_a_bow_with_shift_constraining() {
+    let (ctx, mut app, first) = setup();
+    assert_eq!(app.settings.curves.constrain_key, crate::prefs::ConstrainKey::Shift);
+    app.select(vec![first]);
+    app.delete_selection();
+    app.set_tool(Tool::ThreePointCurve);
+    let (a, b) = (Point::new(40.0, 230.0), Point::new(120.0, 230.0));
+    let c = Point::new(108.0, 200.0);
+    let (sa, sb) = (app.view.to_screen(a), app.view.to_screen(b));
+    let cy = ((a.x - 80.0).powi(2) + a.y * a.y - (c.x - 80.0).powi(2) - c.y * c.y) / (2.0 * (a.y - c.y));
+    let center = Point::new(80.0, cy);
+    let r = (a - center).hypot();
+    for mods in [Modifiers::CTRL, Modifiers::SHIFT] {
+        app.select(Vec::new());
+        drag(&ctx, &mut app, sa, sb, Modifiers::NONE, Vec::new());
+        assert!(app.three_point_base.is_some(), "the chord waits for a click");
+        let at = app.view.to_screen(c);
+        click_at(&ctx, &mut app, at, mods);
+        let p = last_path(&app);
+        for seg in p.segments() {
+            for i in 0..=16 {
+                let q = tracedraw_core::geometry::ParamCurve::eval(&seg, i as f64 / 16.0);
+                assert!(((q - center).hypot() - r).abs() < 0.02, "{mods:?} on the circle: {q:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn clicking_the_last_node_again_makes_it_a_cusp() {
     let (ctx, mut app, _) = setup();
@@ -9261,6 +9505,53 @@ fn a_right_click_on_a_locked_object_offers_to_unlock_it() {
     let empty = app.view.to_screen(Point::new(150.0, 150.0));
     right_click(&ctx, &mut app, empty);
     assert_eq!(app.context_locked, None);
+}
+
+#[test]
+fn a_right_click_on_the_selection_under_a_locked_object_opens_the_selections_menu() {
+    let (ctx, mut app, id) = setup();
+    // A locked object over part of the selected rectangle.
+    let cover = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(30.0, 20.0, 80.0, 50.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+    app.select(vec![cover]);
+    app.apply_fill(tracedraw_core::Fill::Solid(tracedraw_core::Color::rgb8(
+        30, 30, 200,
+    )));
+    app.set_locked(true);
+    app.select(vec![id]);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let right_click = |ctx: &egui::Context, app: &mut App, at: Pos2| {
+        frame(ctx, app, vec![Event::PointerMoved(at)], Modifiers::NONE);
+        frame(
+            ctx,
+            app,
+            vec![button(at, true, PointerButton::Secondary, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        frame(
+            ctx,
+            app,
+            vec![button(at, false, PointerButton::Secondary, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+    };
+    // Where the locked object covers the selection: the menu of the
+    // selection, with all its commands (#6415).
+    let covered = app.view.to_screen(Point::new(45.0, 30.0));
+    right_click(&ctx, &mut app, covered);
+    assert!(app.context_menu.is_some());
+    assert_eq!(app.context_locked, None);
+    assert_eq!(app.selection, vec![id]);
+    // On the locked object away from the selection: its own menu.
+    app.context_menu = None;
+    let beside = app.view.to_screen(Point::new(70.0, 45.0));
+    right_click(&ctx, &mut app, beside);
+    assert_eq!(app.context_locked, Some(cover));
 }
 
 #[test]
@@ -13006,6 +13297,8 @@ fn the_options_dialogs_are_tabs_of_one_window() {
     use crate::ui::dialogs::{Dialog, OptionsPage};
     use crate::ui::options::{tab_rect_id, OptionsSet};
     let (ctx, mut app, _) = setup();
+    // Every tab: the AI one shows in Advanced mode.
+    app.settings.options_advanced = true;
     app.dialog = Dialog::Options;
     app.options_page = OptionsPage::Display;
     // The window takes its place over the first frames.
@@ -13115,6 +13408,48 @@ fn chosen_rectangle_corners_round_together() {
         "{:?}",
         app.rect_corners_selected
     );
+}
+
+/// Shape tool on two rectangles: corners chosen with Ctrl+click on both
+/// round together when one of them is dragged, by the same amount, and
+/// the corners not chosen stay square (#6163).
+#[test]
+fn corners_chosen_on_two_rectangles_round_together() {
+    let (ctx, mut app, id) = setup();
+    let other = app
+        .new_shape(ShapeKind::Rect {
+            rect: Rect::new(80.0, 10.0, 130.0, 40.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("rect");
+    app.select(vec![id, other]);
+    app.set_tool(Tool::Shape);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let screen = |app: &App, x: f64, y: f64| app.view.to_screen(Point::new(x, y));
+    let at = screen(&app, 60.0, 40.0);
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    let at = screen(&app, 130.0, 40.0);
+    click_at(&ctx, &mut app, at, Modifiers::CTRL);
+    assert_eq!(
+        app.rect_corners_selected.len(),
+        2,
+        "{:?}",
+        app.rect_corners_selected
+    );
+    let (from, to) = (screen(&app, 60.0, 40.0), screen(&app, 54.0, 40.0));
+    drag(&ctx, &mut app, from, to, Modifiers::NONE, Vec::new());
+    for s in [id, other] {
+        let r = corner_radii(&app, s);
+        let rounded: Vec<&f64> = r.iter().filter(|v| **v > 1e-6).collect();
+        assert_eq!(rounded.len(), 1, "one corner of each: {r:?}");
+        assert!((rounded[0] - 6.0).abs() < 0.2, "{r:?}");
+    }
+    // One undo takes both back.
+    app.undo();
+    for s in [id, other] {
+        assert!(corner_radii(&app, s).iter().all(|v| *v < 1e-6));
+    }
 }
 
 /// Pen: a click on the end node of an open curve that is not selected
@@ -15661,6 +15996,32 @@ fn the_wrap_style_list_starts_with_none() {
     );
     frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     assert!(!app.wrap_state().0, "still off");
+}
+
+/// #6114: two prints sent one after the other, each to its own printer,
+/// both go on, and each says how it ended in the status bar; the second
+/// one used to take the first one's place, whose outcome was lost.
+#[test]
+fn two_prints_on_their_way_each_say_how_they_ended() {
+    let (ctx, mut app, _) = setup();
+    app.start_print_job(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Err("the first printer is out of paper".into())
+    });
+    app.start_print_job(|| Ok("Printed on the second printer".into()));
+    let mut seen = Vec::new();
+    let t = std::time::Instant::now();
+    while (app.print_job.is_some() || !app.print_jobs_before.is_empty())
+        && t.elapsed() < std::time::Duration::from_secs(10)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        if seen.last() != Some(&app.status) {
+            seen.push(app.status.clone());
+        }
+    }
+    assert!(seen.iter().any(|s| s == "Printed on the second printer"), "{seen:?}");
+    assert!(seen.iter().any(|s| s.ends_with("the first printer is out of paper")), "{seen:?}");
 }
 
 /// A print to a slow printer goes on off the interface's thread: frames
@@ -35935,4 +36296,193 @@ fn the_navigator_shows_every_page_of_the_multipage_view() {
     frame(&ctx, &mut app, Vec::new(), none);
     let after = app.view.to_page(app.canvas_rect.center());
     assert!((after.x - c.x).abs() < 10.0, "it stays there: {after:?}");
+}
+
+/// #6040: with the Shape tool's Stretch and Scale on, the handle of the
+/// chosen nodes' box snaps to another object while it is dragged, so the
+/// nodes can be stretched exactly onto its edge.
+#[test]
+fn stretching_nodes_snaps_the_handle_to_another_object() {
+    let (ctx, mut app, id) = setup();
+    app.snap.objects = true;
+    app.snap.off = false;
+    // Another object: its left side at x 80.
+    app.new_shape(ShapeKind::Rect {
+        rect: Rect::new(80.0, 10.0, 120.0, 40.0),
+        radius: 0.0,
+        corners: None,
+    })
+    .expect("rect");
+    app.select(vec![id]);
+    app.convert_to_curves();
+    let id = app.selection[0];
+    app.set_tool(Tool::Shape);
+    for _ in 0..2 {
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    }
+    // Two opposite corners chosen, Stretch and Scale on.
+    let s = app.doc().find_shape(id).expect("the curve").clone();
+    let ShapeKind::Path { path, .. } = &s.kind else {
+        panic!("a curve");
+    };
+    let chosen: Vec<_> = tracedraw_core::nodes::nodes(&(s.transform * path.clone()))
+        .into_iter()
+        .filter(|n| {
+            (n.pos - Point::new(60.0, 40.0)).hypot() < 1e-6 || (n.pos - Point::new(10.0, 10.0)).hypot() < 1e-6
+        })
+        .map(|n| (id, n.index))
+        .collect();
+    assert_eq!(chosen.len(), 2);
+    app.node_selection = chosen;
+    app.node_transform = crate::node_edit::NodeTransformMode::StretchScale;
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let (_, h) = app
+        .node_transform_handles()
+        .into_iter()
+        .find(|(h, _)| *h == crate::app::Handle::E)
+        .expect("the right handle");
+    // Grabbed a pixel off the handle's centre, let go two pixels short of
+    // the other object's side.
+    let from = app.view.to_screen(h) + egui::vec2(1.0, 1.0);
+    let to = app.view.to_screen(Point::new(80.0, h.y)) + egui::vec2(-1.0, 1.0);
+    drag(&ctx, &mut app, from, to, Modifiers::NONE, Vec::new());
+    let mut xs: Vec<f64> = app
+        .selected_node_points()
+        .into_iter()
+        .map(|(_, _, p)| p.x)
+        .collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    assert!((xs[0] - 10.0).abs() < 1e-6, "{xs:?}");
+    assert!((xs[1] - 80.0).abs() < 1e-6, "the node stops on the other object: {xs:?}");
+}
+
+/// #5401: with "Snap to the grid along constrained lines" on, a 2-point
+/// line dragged with the constrain key held ends on the grid too, as the
+/// clicked lines did: the drag kept only the angle and the end landed
+/// between grid lines.
+#[test]
+fn a_constrained_two_point_line_drag_ends_on_the_grid() {
+    let (ctx, mut app, _) = setup();
+    app.snap.grid = true;
+    app.settings.grid_along_constrained = true;
+    app.set_tool(Tool::TwoPointLine);
+    let geom = app.grid_geom();
+    let pitch = geom.axes[0].pitch();
+    let from = geom.origin + Vec2::new(pitch * 6.0, -pitch * 20.0);
+    let to = from + Vec2::new(pitch * 3.5, pitch * 3.48);
+    let mods = Modifiers::SHIFT;
+    let a = app.view.to_screen(from);
+    let b = app.view.to_screen(to);
+    drag(&ctx, &mut app, a, b, mods, Vec::new());
+    assert!(app.curve.is_none(), "the line is finished at the release");
+    let id = app.selection[0];
+    let (_, s) = app.doc().shape(id).expect("line");
+    let ends: Vec<Point> = s
+        .page_path()
+        .elements()
+        .iter()
+        .filter_map(|e| e.end_point())
+        .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    let e = ends[1];
+    let geom = app.grid_geom();
+    assert!(
+        geom.on_line(e.x, true) && geom.on_line(e.y, false),
+        "the end on the grid: {ends:?}"
+    );
+    assert!(
+        ((e.x - ends[0].x) - (e.y - ends[0].y)).abs() < 1e-6,
+        "still 45 degrees: {ends:?}"
+    );
+}
+
+/// #5401: the clicked lines (Freehand, Bezier, Polyline, 2-point line)
+/// end on the grid along their constrained angle too.
+#[test]
+fn constrained_clicked_lines_end_on_the_grid() {
+    for tool in [Tool::Freehand, Tool::Bezier, Tool::Polyline, Tool::TwoPointLine] {
+        let (ctx, mut app, _) = setup();
+        app.snap.grid = true;
+        app.settings.grid_along_constrained = true;
+        app.set_tool(tool);
+        let geom = app.grid_geom();
+        let pitch = geom.axes[0].pitch();
+        let from = geom.origin + Vec2::new(pitch * 6.0, -pitch * 20.0);
+        let to = from + Vec2::new(pitch * 3.5, pitch * 3.48);
+        let a = app.view.to_screen(from);
+        let b = app.view.to_screen(to);
+        click_at(&ctx, &mut app, a, Modifiers::NONE);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        }
+        frame(&ctx, &mut app, vec![Event::PointerMoved(b)], Modifiers::SHIFT);
+        click_at(&ctx, &mut app, b, Modifiers::SHIFT);
+        let c = app.curve.as_ref().map(|c| c.nodes.iter().map(|n| n.0).collect::<Vec<_>>());
+        let ends: Vec<Point> = match c {
+            Some(n) => n,
+            None => {
+                let id = *app.selection.last().expect("line");
+                let (_, s) = app.doc().shape(id).expect("line");
+                s.page_path().elements().iter().filter_map(|e| e.end_point()).collect()
+            }
+        };
+        assert_eq!(ends.len(), 2, "{tool:?} {ends:?}");
+        let e = ends[1];
+        let geom = app.grid_geom();
+        assert!(
+            geom.on_line(e.x, true) && geom.on_line(e.y, false),
+            "{tool:?}: the end on the grid: {ends:?}"
+        );
+    }
+}
+
+/// Shape tool: Delete pressed as a node marquee ends, in the frame of
+/// the release or while the box is still being dragged, deletes the
+/// nodes the box takes, never the whole object (#6386: a quick Delete
+/// after a marquee removed the object on a busy window).
+#[test]
+fn delete_right_after_a_node_marquee_deletes_its_nodes() {
+    for during_drag in [false, true] {
+        let (ctx, mut app, id) = setup();
+        app.convert_to_curves();
+        app.set_tool(Tool::Shape);
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        let from = app.view.to_screen(Point::new(2.0, 2.0));
+        let to = app.view.to_screen(Point::new(30.0, 48.0));
+        frame(&ctx, &mut app, vec![Event::PointerMoved(from)], Modifiers::NONE);
+        frame(
+            &ctx,
+            &mut app,
+            vec![button(from, true, PointerButton::Primary, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        let mid = from + (to - from) * 0.5;
+        frame(&ctx, &mut app, vec![Event::PointerMoved(mid)], Modifiers::NONE);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(to)], Modifiers::NONE);
+        let mut last = vec![Event::PointerMoved(to)];
+        if during_drag {
+            last.push(key(egui::Key::Delete, Modifiers::NONE));
+            frame(&ctx, &mut app, last, Modifiers::NONE);
+            frame(
+                &ctx,
+                &mut app,
+                vec![button(to, false, PointerButton::Primary, Modifiers::NONE)],
+                Modifiers::NONE,
+            );
+        } else {
+            last.push(button(to, false, PointerButton::Primary, Modifiers::NONE));
+            last.push(key(egui::Key::Delete, Modifiers::NONE));
+            frame(&ctx, &mut app, last, Modifiers::NONE);
+        }
+        frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        let p = match app.doc().find_shape(id).map(|s| s.kind.clone()) {
+            Some(ShapeKind::Path { path, .. }) => path,
+            other => panic!("during drag {during_drag}: the object went: {other:?}"),
+        };
+        assert_eq!(
+            tracedraw_core::nodes::nodes(&p).len(),
+            2,
+            "during drag {during_drag}: {p:?}"
+        );
+    }
 }

@@ -1019,7 +1019,7 @@ fn bar_buttons_menu(app: &mut App, ui: &mut Ui) {
 }
 
 fn tip_of(c: PixelCmd) -> String {
-    let s = c.shortcut();
+    let s = crate::shortcuts::display(c.shortcut().to_string());
     if s.is_empty() {
         tr(c.key())
     } else {

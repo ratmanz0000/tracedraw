@@ -190,6 +190,7 @@ pub mod frame_gen_docker;
 pub mod mockup_docker;
 pub mod shape3d_docker;
 pub mod vector_mosaic_docker;
+pub mod thanks;
 pub mod welcome;
 pub mod window_bars;
 pub mod windows;

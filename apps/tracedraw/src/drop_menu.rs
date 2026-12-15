@@ -658,6 +658,26 @@ impl App {
             });
         }
         if action == DropAction::CopyProperties {
+            // A text dropped on a text gives its character format too
+            // (font, size, style), as Copy Properties From does with Text
+            // ticked (#6249); before, only the colours came across.
+            if let tracedraw_core::document::ShapeKind::Text { spans: from, .. } = &src.kind {
+                if let Some(f) = from.iter().find(|sp| !sp.text.is_empty()).or(from.first()) {
+                    let now = crate::copy_props::kind_after(&cmds, &targets[0]);
+                    let mut kind = now.clone();
+                    if let tracedraw_core::document::ShapeKind::Text { spans, .. } = &mut kind {
+                        for sp in spans.iter_mut() {
+                            *sp = crate::copy_props::with_character_format(sp, f);
+                        }
+                        if kind != now {
+                            cmds.push(Command::SetShapeKind {
+                                shape: target,
+                                kind,
+                            });
+                        }
+                    }
+                }
+            }
             cmds.push(Command::SetOpacity {
                 shapes: vec![target],
                 opacity: first.opacity,
@@ -1271,6 +1291,56 @@ mod tests {
                 .iter()
                 .all(|n| bb.inflate(1e-6, 1e-6).contains(s.transform * n.pos)));
         }
+    }
+
+    /// #6249: Copy All Properties from a text onto another text gives
+    /// it the font, the size and the style too, not only the colours.
+    #[test]
+    fn copy_all_properties_onto_a_text_gives_its_font_and_size() {
+        use tracedraw_core::{Point, TextSpan};
+        let text = |app: &mut App, span: TextSpan, at: f64| {
+            app.new_shape(ShapeKind::Text {
+                spans: vec![span],
+                origin: Point::new(at, 100.0),
+                frame: None,
+                align: tracedraw_core::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            })
+            .expect("a text")
+        };
+        let mut app = App::headless();
+        let mut big = TextSpan::new("Big", "Georgia", 40.0);
+        big.bold = true;
+        let a = text(&mut app, big, 20.0);
+        let b = text(&mut app, TextSpan::new("small", "Arial", 12.0), 200.0);
+        app.run(Command::SetFill {
+            shapes: vec![a],
+            fill: Fill::Solid(Color::rgb8(200, 30, 30)),
+        });
+        app.select(vec![a]);
+        let menu = DropMenu {
+            screen: egui::Pos2::ZERO,
+            offset: Vec2::new(180.0, 0.0),
+            target: Some(b),
+            fit_text_at: None,
+        };
+        app.drop_action(menu, DropAction::CopyProperties);
+        let s = app.doc().find_shape(b).expect("b").clone();
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("not a text");
+        };
+        assert_eq!(spans[0].text, "small", "its own words stay");
+        assert_eq!(spans[0].font_family, "Georgia");
+        assert_eq!(spans[0].size_pt, 40.0);
+        assert!(spans[0].bold);
+        assert_eq!(s.fill, Fill::Solid(Color::rgb8(200, 30, 30)));
+        app.undo();
+        let s = app.doc().find_shape(b).expect("b").clone();
+        let ShapeKind::Text { spans, .. } = &s.kind else {
+            panic!("not a text");
+        };
+        assert_eq!(spans[0].font_family, "Arial", "one undo step");
     }
 }
 

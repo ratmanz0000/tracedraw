@@ -83,7 +83,13 @@ impl Drop for Properties {
 impl IInitializeWithStream_Impl for Properties_Impl {
     fn Initialize(&self, pstream: Ref<'_, IStream>, _grfmode: u32) -> windows::core::Result<()> {
         let bytes = crate::com::read_stream(pstream.ok()?)?;
-        *self.props.borrow_mut() = super::file_properties(&bytes);
+        // Read off this thread and given up after a moment (#5959): the
+        // window asking is never held up.
+        *self.props.borrow_mut() = super::file_properties_within(
+            bytes,
+            super::PROPERTIES_WAIT,
+            crate::com::Busy::new(),
+        );
         Ok(())
     }
 }

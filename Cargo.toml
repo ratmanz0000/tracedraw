@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.60.2"
+version = "0.61.0"
 edition = "2021"
 authors = ["TraceDraw members and contributors"]
 license = "MIT OR Apache-2.0"
@@ -80,6 +80,9 @@ png = { path = "vendor/png-extreme" }
 tiff = { path = "vendor/tiff-extreme" }
 kurbo = { path = "vendor/kurbo" }
 eframe = { path = "vendor/eframe" }
+# egui 0.36.2: a button that shows its frame only under the pointer keeps
+# its size (#6328); see vendor/README.md.
+egui = { path = "vendor/egui" }
 # winit 0.30.13 reporting a graphics tablet's pen pressure on X11 and
 # macOS as a touch with a force (#850); see vendor/README.md. Drop it
 # when a winit release carries pen pressure on those platforms.

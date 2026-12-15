@@ -536,7 +536,8 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
         );
         let mods = painter.ctx().input(|i| i.modifiers);
         let arc = match app.tool {
-            Tool::ThreePointCurve => app.constrain_held(&mods),
+            // The constrain key or Ctrl at the third point: a bow (#6242).
+            Tool::ThreePointCurve => app.constrain_held(&mods) || mods.ctrl || mods.command,
             // Ctrl at the third point: the circle on the base (#4086).
             Tool::ThreePointEllipse => mods.ctrl || mods.command,
             _ => false,
@@ -6258,6 +6259,23 @@ pub fn draw_guides(app: &App, painter: &Painter, rect: ERect) {
     for g in others.iter().filter(|g| !g.hidden) {
         let color = to_color32(app.guide_color(g));
         draw_guide_line(app, painter, rect, g.line, color, g.style.pattern());
+    }
+    // The objects on the guides layers, in the guideline colour (#5810).
+    let guide_paths = app.guide_object_paths();
+    if !guide_paths.is_empty() {
+        let color = to_color32(app.doc().metadata.guides.color);
+        for path in &guide_paths {
+            for (pts, closed) in flatten(path, &app.view) {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mut pts = pts;
+                if closed {
+                    pts.push(pts[0]);
+                }
+                painter.add(egui::Shape::line(pts, EStroke::new(1.0, color)));
+            }
+        }
     }
     let moving = app.guide_drag_moves();
     // Each set of guidelines has its own eye in the Objects docker (#1775).

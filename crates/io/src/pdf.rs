@@ -1259,8 +1259,16 @@ impl PageWriter<'_> {
             }
             return;
         }
-        // Characters with their own fill or outline: one text a look.
-        if let Some(parts) = shape.text_parts() {
+        // Characters with their own fill or outline: one text a look,
+        // over the whole text's drop shadow (the first part kept it, so
+        // only its characters cast one, #6408).
+        if let Some(mut parts) = shape.text_parts() {
+            if shape.shadow.is_some() {
+                self.drop_shadow(shape, parent);
+                for p in &mut parts {
+                    p.shadow = None;
+                }
+            }
             for p in &parts {
                 self.shape(p, parent);
             }

@@ -895,6 +895,10 @@ pub struct Raster {
     /// textures) worked out pixel by pixel, not on the coarser grid the
     /// pictures drawn while the view moves or the drawing changes use.
     shown_fine: bool,
+    /// The picture of the ordinary view, kept while a group is in focus
+    /// (#6215): leaving focus with the drawing and the view as they were
+    /// shows it again at once instead of drawing the page anew.
+    focus_stash: Option<Box<FocusStash>>,
     /// Whether the page, at the revision, has such a fill, so a quick
     /// picture of it is followed by a full-quality one once the view
     /// rests (#4902).
@@ -1717,6 +1721,25 @@ fn pan_picture(
     }
 }
 
+/// [`Raster::writable_texture`] of these fields, so the rest of the
+/// raster stays free to change meanwhile.
+fn writable<'a>(
+    texture: &'a mut Option<TextureHandle>,
+    kept: &Option<Box<FocusStash>>,
+) -> Option<&'a mut TextureHandle> {
+    let kept = kept.as_ref().map(|k| k.texture.id());
+    texture.as_mut().filter(|t| Some(t.id()) != kept)
+}
+
+/// What [`Raster::enter_focus`] keeps of the ordinary view's picture.
+struct FocusStash {
+    key: Key,
+    texture: TextureHandle,
+    page_rect: tracedraw_core::geometry::Rect,
+    picture_page: Option<PageId>,
+    shown_fine: bool,
+}
+
 #[derive(PartialEq, Clone, Debug)]
 struct Key {
     revision: u64,
@@ -2264,7 +2287,7 @@ impl Raster {
         let image = try_to_image(&pixmap, lut.as_deref())?;
         self.last_seconds = t.elapsed().as_secs_f64();
         self.renders += 1;
-        let texture = self.texture.as_mut()?;
+        let texture = writable(&mut self.texture, &self.focus_stash)?;
         texture.set_partial([x0 as usize, y0 as usize], image, CANVAS_FILTER);
         #[cfg(not(target_arch = "wasm32"))]
         { self.pan_pixels = None; }
@@ -2826,7 +2849,7 @@ impl Raster {
         // The picture shown keeps the key of the drawing before the
         // move: the page is still drawn anew for the drawing now, this
         // picture showing meanwhile.
-        if let Some(texture) = self.texture.as_mut() {
+        if let Some(texture) = self.writable_texture() {
             if texture.size() == [w, h] {
                 texture.set(image, TextureOptions::LINEAR);
             }
@@ -2895,7 +2918,7 @@ impl Raster {
         if let Some(job) = self.job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let texture = self.texture.as_mut()?;
+        let texture = writable(&mut self.texture, &self.focus_stash)?;
         if let Some(image) = image {
             if area == [0, 0, w, h] {
                 texture.set(image, TextureOptions::LINEAR);
@@ -3179,9 +3202,95 @@ impl Raster {
         self.focus_cover = cover;
     }
 
+    /// A group goes into focus (#6215): the finished picture of the
+    /// ordinary view is kept for [`Raster::leave_focus`], then the view is
+    /// drawn anew for the focus. Nothing is kept while a render runs, a
+    /// pan has the picture shifted, or the view is in focus already.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn enter_focus(&mut self) {
+        if self.focus_stash.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let busy = self.job.is_some()
+                || self
+                    .texture
+                    .as_ref()
+                    .is_some_and(|t| self.pan_texture.matches(t.id()));
+            #[cfg(target_arch = "wasm32")]
+            let busy = false;
+            if let (false, Some(key), Some(texture), Some(page_rect)) = (
+                busy,
+                self.key.clone(),
+                self.texture.clone(),
+                self.page_rect,
+            ) {
+                if key.focus.is_none() {
+                    self.focus_stash = Some(Box::new(FocusStash {
+                        key,
+                        texture,
+                        page_rect,
+                        picture_page: self.picture_page,
+                        shown_fine: self.shown_fine,
+                    }));
+                }
+            }
+        }
+        self.clear_pictures();
+    }
+
+    /// Focus left (#6215): the view is drawn anew, but the picture kept by
+    /// [`Raster::enter_focus`] comes back with its key, so when the
+    /// drawing, the page and the view are what it showed it is shown at
+    /// once; else it shows while the new picture is drawn.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn leave_focus(&mut self) {
+        self.clear_pictures();
+        if let Some(kept) = self.focus_stash.take() {
+            let FocusStash {
+                key,
+                texture,
+                page_rect,
+                picture_page,
+                shown_fine,
+            } = *kept;
+            self.key = Some(key);
+            self.texture = Some(texture);
+            self.page_rect = Some(page_rect);
+            self.picture_page = picture_page;
+            self.shown_fine = shown_fine;
+        }
+    }
+
+    /// The texture shown, to draw into in place: not while it is the
+    /// picture kept for the end of focus, which must stay as it is
+    /// (#6215); a new texture is made for the focused view instead.
+    fn writable_texture(&mut self) -> Option<&mut TextureHandle> {
+        writable(&mut self.texture, &self.focus_stash)
+    }
+
+    /// Focus left another way (another page shown): the kept picture is
+    /// of a view that will not come back.
+    pub fn drop_focus_stash(&mut self) {
+        self.focus_stash = None;
+    }
+
     /// Drop the cached texture so the next frame re-renders (and the
-    /// proofed colours, which the colour settings decide).
+    /// proofed colours, which the colour settings decide). A picture kept
+    /// for the end of focus goes too: what made the picture old (colour
+    /// settings, a reload) is not all in its key.
     pub fn invalidate(&mut self) {
+        self.focus_stash = None;
+        self.clear_pictures();
+    }
+
+    /// The view moves into or out of a focus level: drawn anew, a picture
+    /// kept for the end of focus staying (#6215).
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn refocus(&mut self) {
+        self.clear_pictures();
+    }
+
+    fn clear_pictures(&mut self) {
+        self.key = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.focus_cover = None;
@@ -5405,7 +5514,7 @@ impl Raster {
                 self.sharp_frame_owns(t.id(), key.zoom) || self.parked_texture_id(t.id()))
             {
                 self.texture = Some(ctx.load_texture("page", image.clone(), filter));
-            } else if let Some(t) = &mut self.texture {
+            } else if let Some(t) = self.writable_texture() {
                 t.set(image.clone(), filter);
             } else {
                 self.texture = Some(ctx.load_texture("page", image.clone(), filter));
@@ -7166,6 +7275,79 @@ mod tests {
         assert_eq!(raster.texture.as_ref().map(|t| t.id()), Some(texture));
         assert_eq!(raster.last_seconds, 0.25);
         assert!(raster.failed_key.is_none());
+    }
+
+    /// #6215: leaving focus with nothing changed brings the ordinary
+    /// view's picture back with its key, so it shows with nothing drawn
+    /// again; a level inside focus keeps it; a page change or another
+    /// invalidation lets it go.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn leaving_focus_unchanged_brings_the_ordinary_picture_back() {
+        let ctx = Context::default();
+        let doc = Document::new("focus", tracedraw_core::geometry::Size::new(10.0, 10.0));
+        let key = Key {
+            ppp: 1.0,
+            draft: false,
+            quality: ViewQuality::default(),
+            page: doc.pages[0].id,
+            revision: 1,
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            size: (16, 16),
+            preview: None,
+            wireframe: false,
+            simulate_overprints: false,
+            complex_effects: false,
+            proof: false,
+            focus: None,
+            pixels: None,
+        };
+        let area = tracedraw_core::geometry::Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut raster = Raster::default();
+        raster.take_picture(
+            &ctx,
+            ColorImage::filled([16, 16], egui::Color32::WHITE),
+            TextureOptions::LINEAR,
+            key.clone(),
+            Some(area),
+        );
+        let ordinary = raster.texture.as_ref().map(TextureHandle::id);
+        assert!(ordinary.is_some());
+
+        raster.enter_focus();
+        assert!(raster.key.is_none(), "the focus is drawn anew");
+        let focused = Key {
+            focus: Some((Vec::new(), 0)),
+            ..key.clone()
+        };
+        raster.take_picture(
+            &ctx,
+            ColorImage::filled([16, 16], egui::Color32::GRAY),
+            TextureOptions::LINEAR,
+            focused,
+            Some(area),
+        );
+        // The focused picture is a texture of its own: the kept one is
+        // not drawn over.
+        assert_ne!(raster.texture.as_ref().map(TextureHandle::id), ordinary);
+        raster.refocus();
+        raster.leave_focus();
+        assert_eq!(raster.key.as_ref(), Some(&key));
+        assert_eq!(raster.texture.as_ref().map(TextureHandle::id), ordinary);
+        assert!(raster.job.is_none());
+
+        // Another invalidation while in focus: nothing comes back.
+        raster.enter_focus();
+        raster.invalidate();
+        raster.leave_focus();
+        assert!(raster.key.is_none());
+        // Nor after another page was shown.
+        raster.key = Some(key.clone());
+        raster.enter_focus();
+        raster.drop_focus_stash();
+        raster.leave_focus();
+        assert!(raster.key.is_none());
     }
 
     #[test]

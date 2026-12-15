@@ -513,6 +513,10 @@ pub enum Drag {
         /// The rectangle corners the drag changes along with the one
         /// dragged (the chosen ones, when it is among them).
         chosen: [bool; 4],
+        /// Other rectangles with chosen corners, as they were when the
+        /// drag began: a chosen corner dragged changes theirs by the same
+        /// amount (#6163).
+        others: Vec<tracedraw_core::Shape>,
         begun: bool,
         /// Degrees an ellipse's node has turned through.
         turn: f64,
@@ -2060,6 +2064,10 @@ pub struct App {
     /// a printer's spooler can take minutes and the window stays usable
     /// meanwhile (#810). The status it ends with.
     pub print_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Prints sent before the last one and still on their way, each to
+    /// its own printer: how each ends still goes to the status bar
+    /// (#6114).
+    pub print_jobs_before: Vec<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// How far the print on its way has come, for the status bar.
     pub print_progress: std::sync::Arc<crate::printers::PrintProgress>,
     /// A large `.tdraw` being read off the interface's thread, with its
@@ -4232,6 +4240,7 @@ impl App {
             print_tiles: None,
             printer_fetch: None,
             print_job: None,
+            print_jobs_before: Vec::new(),
             print_progress: Default::default(),
             opening: None,
             opening_next: Default::default(),
@@ -8124,6 +8133,11 @@ impl App {
     }
 
     pub fn choose_tool(&mut self, tool: Tool) {
+        // A tool chosen in the toolbox or by its key ends choosing pages
+        // in the Multipage View, so clicks reach objects again (#6324).
+        if self.page_batch.picking {
+            self.set_page_picking(false);
+        }
         // An eyedropper chosen again (toolbox, its key, Space back to it)
         // starts out sampling, with the pipette: it stayed in Apply mode
         // with the colour taken last, so a new colour needed Ctrl+click
@@ -9758,15 +9772,31 @@ impl App {
         if shapes.len() < 2 {
             return;
         }
+        // Objects inside a group are grouped there (#6237): the new group
+        // is found among that group's objects.
+        let first = shapes.first().copied();
+        let parent = first.and_then(|id| self.doc().ancestors(id).last().copied());
         self.selection.clear();
         self.run(Command::Group { shapes });
-        let group = self
-            .page_layers()
-            .into_iter()
-            .flat_map(|l| &l.shapes)
-            .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
-            .max_by_key(|s| s.id)
-            .map(|g| g.id);
+        let inner = parent.and_then(|p| match &self.doc().find_shape(p)?.kind {
+            ShapeKind::Group { children } => children
+                .iter()
+                .filter(|s| match &s.kind {
+                    ShapeKind::Group { children } => children.iter().any(|c| Some(c.id) == first),
+                    _ => false,
+                })
+                .map(|g| g.id)
+                .next(),
+            _ => None,
+        });
+        let group = inner.or_else(|| {
+            self.page_layers()
+                .into_iter()
+                .flat_map(|l| &l.shapes)
+                .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
+                .max_by_key(|s| s.id)
+                .map(|g| g.id)
+        });
         if let Some(g) = group {
             self.selection = vec![g];
         }
@@ -12980,7 +13010,11 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = tx.send(job());
-        self.print_job = Some(rx);
+        // A print still on its way (another drawing to another printer)
+        // goes on; its outcome is still told (#6114).
+        if let Some(before) = self.print_job.replace(rx) {
+            self.print_jobs_before.push(before);
+        }
     }
 
     /// A large drawing read off the interface's thread (#2849): once it
@@ -13023,8 +13057,29 @@ impl App {
     /// The outcome of the print on its way, once there is one, into the
     /// status bar. Returns whether a print is still on its way.
     pub fn poll_print_job(&mut self) -> bool {
+        // The prints sent before the last one: each says how it ended
+        // once it has (#6114).
+        let mut i = 0;
+        while i < self.print_jobs_before.len() {
+            let r = match self.print_jobs_before[i].try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(crate::i18n::tr("dialog.print_failed"))
+                }
+            };
+            self.print_jobs_before.remove(i);
+            self.status = match r {
+                Ok(msg) => msg,
+                Err(e) => format!("{}: {e}", crate::i18n::tr("dialog.print_failed")),
+            };
+        }
+        let earlier = !self.print_jobs_before.is_empty();
         let Some(rx) = &self.print_job else {
-            return false;
+            return earlier;
         };
         let done = match rx.try_recv() {
             Ok(r) => r,
@@ -13053,7 +13108,7 @@ impl App {
             Err(e) => format!("{}: {e}", crate::i18n::tr("dialog.print_failed")),
         };
         self.print_job = None;
-        false
+        earlier
     }
 
     /// The printer list once it has been read: into the Print dialog's
@@ -17241,6 +17296,37 @@ mod tests {
         assert_eq!(app.workspace, Workspace::Default);
         assert!(app.show_status_bar && app.show_page_border && app.show_dockers);
         assert_eq!(app.toolbox_last[0], crate::tools::GROUPS[0].tools[0]);
+    }
+
+    /// #6237: Ctrl+G on objects picked inside a group groups them there,
+    /// the new group selected, and one undo takes it back.
+    #[test]
+    fn grouping_objects_inside_a_group_selects_the_new_group() {
+        let mut app = App::headless();
+        let ids: Vec<ShapeId> = (0..5)
+            .map(|k| {
+                let x = k as f64 * 20.0;
+                rect_shape(&mut app, Rect::new(x, 0.0, x + 10.0, 10.0), true)
+            })
+            .collect();
+        app.selection = ids.clone();
+        app.group_selection();
+        let outer = app.selection[0];
+        app.selection = vec![ids[1], ids[2], ids[3]];
+        app.group_selection();
+        let [inner] = app.selection.as_slice() else {
+            panic!("one group selected: {:?}", app.selection);
+        };
+        assert_eq!(app.doc().ancestors(*inner), vec![outer]);
+        let ShapeKind::Group { children } = &app.doc().find_shape(*inner).unwrap().kind else {
+            panic!("a group");
+        };
+        assert_eq!(children.len(), 3);
+        app.undo();
+        let ShapeKind::Group { children } = &app.doc().find_shape(outer).unwrap().kind else {
+            panic!("the outer group");
+        };
+        assert_eq!(children.len(), 5);
     }
 
     fn rect_shape(app: &mut App, r: Rect, filled: bool) -> ShapeId {

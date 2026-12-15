@@ -1563,8 +1563,15 @@ mod tests {
     }
 
     fn temp(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("tracedraw-macros-{name}-{}", std::process::id()));
+        // A number of its own for each call: tests that run at the same
+        // time with projects of the same name ("Forms", "Leds") each took
+        // the other's folder away, and installing then failed now and then.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "tracedraw-macros-{name}-{}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

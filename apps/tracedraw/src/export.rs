@@ -1530,7 +1530,7 @@ pub(crate) fn cmyk_pixels(
     anti_alias: bool,
     supersample: tracedraw_render::Supersample,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let (mut one, page) = prepare_cmyk_page(doc, pid, dpi)?;
+    let (mut one, mut page) = prepare_cmyk_page(doc, pid, dpi)?;
     let mut out: Option<(u32, u32, Vec<u8>)> = None;
     for ink in 0..4 {
         *one.pages.first_mut()? = plate_page(&page, Plate::Process(ink));
@@ -1546,6 +1546,47 @@ pub(crate) fn cmyk_pixels(
         for (px, p) in buf.chunks_exact_mut(4).zip(pm.pixels()) {
             // The plate is grey: black is full ink.
             px[ink] = 255 - p.red();
+        }
+    }
+    // Objects that mix with what lies beneath them (a merge mode such as
+    // Screen, #6350) mix colours, which the plates, drawn one ink at a
+    // time, cannot: black in Screen left paper on the plates of the
+    // other inks, a white box. Where such an object changes the page,
+    // the page as it shows is converted instead, the way pictures are.
+    if page.layers.iter().any(|l| l.shapes.iter().any(mixes_colours)) {
+        *one.pages.first_mut()? = page.clone();
+        let shown = on_white(&tracedraw_render::render_page_export_image_ssaa(
+            &one, pid, dpi, anti_alias, supersample,
+        )?)?;
+        for layer in page.layers.iter_mut() {
+            drop_mixing(&mut layer.shapes);
+        }
+        *one.pages.first_mut()? = page;
+        let without = on_white(&tracedraw_render::render_page_export_image_ssaa(
+            &one, pid, dpi, anti_alias, supersample,
+        )?)?;
+        let (_, _, buf) = out.as_mut()?;
+        if shown.pixels().len() * 4 != buf.len()
+            || without.pixels().len() != shown.pixels().len()
+        {
+            return None;
+        }
+        let mut known: std::collections::HashMap<[u8; 3], [u8; 4]> =
+            std::collections::HashMap::new();
+        for ((px, p), q) in buf.chunks_exact_mut(4).zip(shown.pixels()).zip(without.pixels()) {
+            if p == q {
+                continue;
+            }
+            let rgb = [p.red(), p.green(), p.blue()];
+            let cmyk = *known.entry(rgb).or_insert_with(|| {
+                match tracedraw_core::Color::rgb8(rgb[0], rgb[1], rgb[2]).convert_to("CMYK") {
+                    tracedraw_core::Color::Cmyk { c, m, y, k } => {
+                        [c, m, y, k].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                    }
+                    _ => [0; 4],
+                }
+            });
+            px.copy_from_slice(&cmyk);
         }
     }
     out
@@ -1636,6 +1677,47 @@ fn gray_sample(rgb: [u8; 3]) -> u8 {
     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let g = if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
     (g * 255.0).round() as u8
+}
+
+/// An object (or one it holds) that mixes its colours with what lies
+/// beneath it: a merge mode other than Normal and Multiply. Multiply
+/// darkens the way inks laid on each other do, so it stays on the
+/// plates.
+fn mixes_colours(s: &tracedraw_core::Shape) -> bool {
+    use tracedraw_core::document::ShapeKind;
+    s.effects.iter().any(mixes_on_plates)
+        || match &s.kind {
+            ShapeKind::Group { children } => children.iter().any(mixes_colours),
+            ShapeKind::ClipFrame { frame, contents } => {
+                mixes_colours(frame) || contents.iter().any(mixes_colours)
+            }
+            _ => false,
+        }
+}
+
+fn mixes_on_plates(e: &tracedraw_core::live::Effect) -> bool {
+    matches!(
+        e,
+        tracedraw_core::live::Effect::Transparency { merge, .. }
+            if !matches!(
+                merge,
+                tracedraw_core::live::MergeMode::Normal | tracedraw_core::live::MergeMode::Multiply
+            )
+    )
+}
+
+/// `shapes` without the objects that mix their colours with what lies
+/// beneath ([`mixes_colours`]), inside groups and clip frames too.
+fn drop_mixing(shapes: &mut Vec<tracedraw_core::Shape>) {
+    use tracedraw_core::document::ShapeKind;
+    shapes.retain(|s| !s.effects.iter().any(mixes_on_plates));
+    for s in shapes.iter_mut() {
+        match &mut s.kind {
+            ShapeKind::Group { children } => drop_mixing(children),
+            ShapeKind::ClipFrame { contents, .. } => drop_mixing(contents),
+            _ => {}
+        }
+    }
 }
 
 /// The grey of each pixel of an opaque `pm`, in the same transfer
@@ -2692,8 +2774,11 @@ fn print_doc(app: &mut App, st: &PrintState, mut doc: Document) -> Result<String
                         postscript_level(out, st.ps_level).into_bytes()
                     });
                 let msg = trf("status.printing_to", &[("name", &printer)]);
-                let progress = app.print_progress.clone();
-                progress.clear();
+                // Each print counts its own sheets: a print sent while
+                // another is on its way to another printer does not
+                // mix its count with that one's (#6114).
+                let progress = std::sync::Arc::new(crate::printers::PrintProgress::default());
+                app.print_progress = progress.clone();
                 app.start_print_job(move || {
                     let r = print_on(
                         &printer, &name, &doc, copies, collate, &stem, bitmap_dpi, &progress,
@@ -3969,9 +4054,9 @@ pub fn plate_page(
 ) -> tracedraw_core::document::Page {
     use tracedraw_core::{Color, Fill};
     let mut p = page.clone();
-    let coverage = move |c: Color| -> Color {
+    let ink_of = move |c: Color| -> f32 {
         if matches!(c, Color::Registration) {
-            return Color::Gray { v: 0.0 };
+            return 1.0;
         }
         let v = match (plate, c) {
             (Plate::Spot(id), Color::Spot { ink, tint, .. }) if ink == id => tint,
@@ -3981,12 +4066,12 @@ pub fn plate_page(
                 _ => 0.0,
             },
         };
-        Color::Gray {
-            v: 1.0 - v.clamp(0.0, 1.0),
-        }
+        v.clamp(0.0, 1.0)
     };
+    let coverage = move |c: Color| -> Color { Color::Gray { v: 1.0 - ink_of(c) } };
     for layer in p.layers.iter_mut() {
         for s in layer.shapes.iter_mut() {
+            drop_overprints_without_ink(s, &|c| ink_of(c) > 0.0);
             // Fills the separations cannot split show as their average
             // colour.
             if matches!(
@@ -4004,6 +4089,77 @@ pub fn plate_page(
         }
     }
     p
+}
+
+/// A fill or outline marked to overprint that puts no ink on the plate
+/// (`has_ink` false for each of its colours) leaves the plate as it is
+/// beneath it (#6325): it is taken off the plate's copy, where before it
+/// printed as paper and knocked out the inks under it.
+fn drop_overprints_without_ink(
+    s: &mut tracedraw_core::Shape,
+    has_ink: &dyn Fn(tracedraw_core::Color) -> bool,
+) {
+    use tracedraw_core::Fill;
+    let inked = |f: &Fill| -> bool {
+        match f {
+            Fill::None => false,
+            Fill::Solid(c) => has_ink(*c),
+            Fill::Fountain(g) => g.stops.iter().any(|st| has_ink(st.color)),
+            // Fills whose colours are not all in view keep printing.
+            _ => true,
+        }
+    };
+    if s.overprint_fill && !inked(&s.fill) {
+        // Characters that say not to overprint keep the object's fill.
+        let kept = s.fill.clone();
+        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+            for sp in spans.iter_mut() {
+                if sp.fill.is_none() && sp.overprint_fill == Some(false) {
+                    sp.fill = Some(kept.clone());
+                }
+            }
+        }
+        s.fill = Fill::None;
+    }
+    if s.overprint_outline && s.stroke.as_ref().is_some_and(|st| !has_ink(st.color)) {
+        let kept = s.stroke.take();
+        if let ShapeKind::Text { spans, .. } = &mut s.kind {
+            for sp in spans.iter_mut() {
+                if sp.outline.is_none() && sp.overprint_outline == Some(false) {
+                    sp.outline = kept.clone();
+                }
+            }
+        }
+    }
+    let (op_fill, op_outline) = (s.overprint_fill, s.overprint_outline);
+    match &mut s.kind {
+        ShapeKind::Group { children } => children
+            .iter_mut()
+            .for_each(|c| drop_overprints_without_ink(c, has_ink)),
+        ShapeKind::ClipFrame { frame, contents } => {
+            drop_overprints_without_ink(frame, has_ink);
+            contents
+                .iter_mut()
+                .for_each(|c| drop_overprints_without_ink(c, has_ink));
+        }
+        ShapeKind::Text { spans, .. } => {
+            for sp in spans.iter_mut() {
+                if sp.overprint_fill.unwrap_or(op_fill)
+                    && sp.fill.as_ref().is_some_and(|f| !inked(f))
+                {
+                    sp.fill = Some(Fill::None);
+                }
+                if sp.overprint_outline.unwrap_or(op_outline)
+                    && sp.outline.as_ref().is_some_and(|st| !has_ink(st.color))
+                {
+                    if let Some(st) = &mut sp.outline {
+                        st.width = 0.0;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A page as printed with only some inks (#571): process colours keep
@@ -4057,6 +4213,11 @@ pub fn inks_page(
                     s.fill = Fill::Solid(c);
                 }
             }
+            drop_overprints_without_ink(s, &|c| match keep(c) {
+                Color::Spot { tint, .. } => tint > 0.0,
+                Color::Cmyk { c, m, y, k } => c + m + y + k > 0.0,
+                _ => false,
+            });
             map_colors(s, &keep);
             crate::picture_plates::swap_pictures(s, &|pic| {
                 crate::picture_plates::inks_picture(pic, process, &spot_colors)
@@ -4089,6 +4250,22 @@ pub fn page_overhang(doc: &Document) -> f64 {
         }
     }
     (most.clamp(0.0, 50.0) * 10.0).round() / 10.0
+}
+
+/// The edge of the paper the chosen printer cannot print on (left,
+/// right, top, bottom, mm), as the system reports it: Fit to page keeps
+/// the pages inside it, so a fitted page is not cut there (#6423). None
+/// for a file, tiles or a printer that does not say.
+fn printer_edge(app: &App, st: &PrintState, first: Size) -> [f64; 4] {
+    if !st.fit_to_page || st.tile || st.destination != 0 {
+        return [0.0; 4];
+    }
+    let Some(hard) = app.printer_margins.get(st.printer.as_deref()) else {
+        return [0.0; 4];
+    };
+    let sheet = st.sheet_size_for(first).unwrap_or(first);
+    let m = hard.for_sheet(sheet.width, sheet.height);
+    [m.left, m.right, m.top, m.bottom]
 }
 
 /// The print layout for the Print dialog's settings: the imposition, the
@@ -4128,6 +4305,7 @@ pub fn print_layout(app: &App, st: &PrintState, doc: &Document) -> crate::imposi
         keep_size: st.keep_size,
         info_offset: st.info_offset,
         paper_margins: if st.tile { [0.0; 4] } else { st.margins },
+        printer_edge: printer_edge(app, st, first),
         // Moved and stretched in Print Preview, the whole page with its
         // clip, clear of the printer's margins (#536, #595).
         page_offset: st.art_offset,
@@ -5438,6 +5616,81 @@ mod tests {
         assert!(c > 230 && m < 25, "faded end shows the background: {c} {m}");
         let [c, m] = at(2);
         assert!(m > 230 && c < 25, "opaque end shows the object: {c} {m}");
+    }
+
+    /// An object with bitmap effects keeps its colour in a CMYK export
+    /// (#6350): the picture the effects make of it is split into inks,
+    /// where its pixels went on every plate as they were, in grey.
+    #[test]
+    fn an_object_with_bitmap_effects_keeps_its_colour_in_a_cmyk_export() {
+        use tracedraw_core::{Color, Document, Fill, Rect, Shape, ShapeId, Size};
+        let mut doc = Document::new("t", Size::new(40.0, 8.0));
+        let rect = Rect::new(0.0, 0.0, 40.0, 8.0);
+        let mut s = Shape::new(
+            ShapeId(1),
+            ShapeKind::Rect {
+                rect,
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.stroke = None;
+        s.fill = Fill::Solid(Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 });
+        let img = image::RgbaImage::from_pixel(40, 8, image::Rgba([237, 28, 36, 255]));
+        s.raster_fx = Some(Box::new(tracedraw_core::document::RasterFx {
+            effects: vec![tracedraw_core::document::BitmapEffect {
+                id: "plastic".into(),
+                params: Default::default(),
+                visible: true,
+            }],
+            rect,
+            width_px: 40,
+            height_px: 8,
+            png: crate::bitmap_fx::encode(&img).expect("png").into(),
+            source: 0,
+        }));
+        doc.pages[0].layers[0].shapes = vec![s];
+        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true).expect("CMYK page");
+        let i = ((h / 2) * w + w / 2) as usize * 4;
+        let [c, m, y, _] = [ink[i], ink[i + 1], ink[i + 2], ink[i + 3]];
+        assert!(m > 180 && y > 180 && c < 40, "red, not grey: {c} {m} {y}");
+    }
+
+    /// Black in Screen over red leaves the red in a CMYK export, as it
+    /// shows (#6350): the plates, drawn one ink at a time, left paper
+    /// there, a white box.
+    #[test]
+    fn black_in_screen_leaves_what_is_beneath_in_a_cmyk_export() {
+        use tracedraw_core::{Color, Document, Fill, Rect, Shape, ShapeId, Size};
+        let mut doc = Document::new("t", Size::new(40.0, 8.0));
+        let rect = |x0: f64, x1: f64| ShapeKind::Rect {
+            rect: Rect::new(x0, 0.0, x1, 8.0),
+            radius: 0.0,
+            corners: None,
+        };
+        let mut bg = Shape::new(ShapeId(1), rect(0.0, 40.0));
+        bg.stroke = None;
+        bg.fill = Fill::Solid(Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 });
+        let mut top = Shape::new(ShapeId(2), rect(0.0, 20.0));
+        top.stroke = None;
+        top.fill = Fill::Solid(Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 });
+        top.effects.push(tracedraw_core::live::Effect::Transparency {
+            mask: Fill::Solid(Color::WHITE),
+            merge: tracedraw_core::live::MergeMode::Screen,
+            target: 0,
+        });
+        doc.pages[0].layers[0].shapes = vec![bg, top];
+        let (w, h, ink) = cmyk_pixels(&doc, doc.pages[0].id, 25.4, true).expect("CMYK page");
+        let at = |x: u32| {
+            let i = ((h / 2) * w + x) as usize * 4;
+            [ink[i], ink[i + 1], ink[i + 2], ink[i + 3]]
+        };
+        let [c, m, y, k] = at(w / 4);
+        assert!(
+            m > 180 && y > 180 && c < 40 && k < 40,
+            "red under the black: {c} {m} {y} {k}"
+        );
+        assert_eq!(at(w * 3 / 4), [0, 255, 255, 0], "the rest keeps its inks exactly");
     }
 
     #[test]
@@ -9354,6 +9607,41 @@ mod tests {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// An object marked to overprint leaves the plates its colour has no
+    /// ink on as they are beneath it (#6325): a yellow square overprinting
+    /// a cyan one is not a hole of paper on the cyan plate, while an
+    /// object that doesn't overprint still knocks out.
+    #[test]
+    fn overprinting_objects_leave_the_plates_without_their_ink_alone() {
+        use tracedraw_core::{Color, Fill};
+        let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+        let mut doc =
+            tracedraw_core::Document::new("Print", tracedraw_core::Size::new(100.0, 100.0));
+        let under = square(&mut doc, cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut over = square(&mut doc, cmyk(0.0, 0.0, 1.0, 0.0));
+        over.overprint_fill = true;
+        over.overprint_outline = true;
+        over.stroke = Some(tracedraw_core::Stroke::new(cmyk(0.0, 0.0, 1.0, 0.0), 1.0));
+        let mut knock = square(&mut doc, cmyk(0.0, 0.0, 1.0, 0.0));
+        knock.stroke = None;
+        doc.pages[0].layers[0].shapes.extend([under, over, knock]);
+        let page = &doc.pages[0];
+        let cyan = super::plate_page(page, super::Plate::Process(0));
+        let shapes = &cyan.layers[0].shapes;
+        assert_eq!(shapes[0].fill, Fill::Solid(Color::Gray { v: 0.0 }));
+        assert_eq!(shapes[1].fill, Fill::None, "the overprint leaves the cyan beneath");
+        assert!(shapes[1].stroke.is_none());
+        assert_eq!(shapes[2].fill, Fill::Solid(Color::Gray { v: 1.0 }), "knocks out");
+        let yellow = super::plate_page(page, super::Plate::Process(2));
+        assert_eq!(yellow.layers[0].shapes[1].fill, Fill::Solid(Color::Gray { v: 0.0 }));
+        assert!(yellow.layers[0].shapes[1].stroke.is_some());
+        // The same with only the cyan ink shown in colour.
+        let only = super::inks_page(page, [true, false, false, false], &[], &doc.inks);
+        assert_eq!(only.layers[0].shapes[1].fill, Fill::None);
+        assert!(only.layers[0].shapes[1].stroke.is_none());
+        assert_ne!(only.layers[0].shapes[2].fill, Fill::None);
     }
 
     /// A drawing for the print options: one 100 mm page, the app on it.

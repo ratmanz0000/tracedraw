@@ -69,6 +69,11 @@ pub struct StrokeBase {
     /// left them, before their changed stretches are put in few curves
     /// for the object (#5660).
     pub raw: Vec<(ShapeId, BezPath)>,
+    /// Smudge: where the outline the stroke carries is, the nib's way
+    /// times the pressure from where the stroke began (#6155). Each move
+    /// goes on from there, so a stroke at a given pressure draws out as
+    /// far, and the pointed tip as sharp, however many moves it came in.
+    pub smudge_nib: Option<Point>,
 }
 
 /// How far the few curves Smudge leaves may lie from the outline its
@@ -318,6 +323,15 @@ impl App {
         } else {
             false
         };
+        let smudge_nib = if self.tool == Tool::Smudge {
+            let pressure = BrushSettings::pressure(b.smudge_pressure);
+            let at = *self.brush_stroke.smudge_nib.get_or_insert(last);
+            let to = at + delta * pressure;
+            self.brush_stroke.smudge_nib = Some(to);
+            (at, to)
+        } else {
+            (last, p)
+        };
         let dose = self.brush_stroke.dose;
         let mut cmds = Vec::new();
         let raws = std::mem::take(&mut self.brush_stroke.raw);
@@ -357,13 +371,21 @@ impl App {
                         .iter()
                         .find(|(id, _)| *id == s.id)
                         .map_or(&page_path, |(_, raw)| raw);
-                    let pressure = BrushSettings::pressure(b.smudge_pressure);
+                    // The pressure takes the outline that share of the
+                    // nib's way: the move is made by a nib that goes on
+                    // from where the stroke's last move left the outline
+                    // (#6155). Made from the pointer's own place each
+                    // move, a light stroke lost the outline behind the
+                    // nib at every move, so it drew out a few
+                    // millimetres in a slow stroke and far more in a
+                    // quick one, and the pointed tip gave a round dent.
+                    let (nib_from, nib_to) = smudge_nib;
                     let raw = effects::smudge_with_tip(
                         from,
-                        last,
-                        p,
+                        nib_from,
+                        nib_to,
                         radius,
-                        pressure,
+                        1.0,
                         smudge_back,
                         b.smudge_tip,
                     );
@@ -808,6 +830,59 @@ mod tests {
         let (round, pointed) = (width_near_top(SmudgeTip::Round), width_near_top(SmudgeTip::Pointed));
         assert!(round > 4.5, "the round end: {round}");
         assert!(pointed < round * 0.6, "the pointed end: {pointed} against {round}");
+    }
+
+    /// #6155: a light Smudge stroke draws the outline out the pressure's
+    /// share of its way, in few moves or many, and the Pointed tip still
+    /// ends in a point. Each move started again from the pointer, so a
+    /// slow stroke at 37 % drew out a millimetre where a quick one drew
+    /// out eleven, and the outline left behind the nib came out round.
+    #[test]
+    fn a_light_smudge_stroke_draws_out_as_far_slow_or_quick() {
+        use tracedraw_core::effects::SmudgeTip;
+        use tracedraw_core::geometry::Shape as _;
+        let stroke = |moves: usize, pressure: u32, tip: SmudgeTip| {
+            let mut app = App::headless();
+            let id = square(&mut app);
+            app.tool = Tool::Smudge;
+            app.brush.smudge_pressure = pressure;
+            app.brush.smudge_tip = tip;
+            app.brush_radius = 8.0;
+            app.brush_begin(Point::new(20.0, 28.0));
+            for k in 1..=moves {
+                app.brush_step(Point::new(20.0, 28.0 + 40.0 * k as f64 / moves as f64), false, 0.0);
+            }
+            let s = app.doc().shape(id).expect("the square").1.clone();
+            let ShapeKind::Path { path, .. } = &s.kind else {
+                panic!("a curve");
+            };
+            let shown = s.transform * path.clone();
+            let top = shown.bounding_box().y1;
+            let mut xs = Vec::new();
+            for seg in shown.segments() {
+                use tracedraw_core::geometry::ParamCurve as _;
+                for k in 0..=64 {
+                    let q = seg.eval(k as f64 / 64.0);
+                    if q.y >= top - 1.0 {
+                        xs.push(q.x);
+                    }
+                }
+            }
+            let lo = xs.iter().copied().fold(f64::MAX, f64::min);
+            let hi = xs.iter().copied().fold(f64::MIN, f64::max);
+            (top, hi - lo)
+        };
+        for tip in [SmudgeTip::Round, SmudgeTip::Pointed] {
+            let (slow, _) = stroke(80, 37, tip);
+            let (quick, _) = stroke(4, 37, tip);
+            let (full, _) = stroke(80, 100, tip);
+            assert!((slow - quick).abs() < 1.0, "{tip:?}: slow {slow}, quick {quick}");
+            // Out a good way, less than at full pressure.
+            assert!(slow > 46.0 && slow < full - 10.0, "{tip:?}: out to {slow}, {full} at 100 %");
+        }
+        let (_, round) = stroke(80, 37, SmudgeTip::Round);
+        let (_, pointed) = stroke(80, 37, SmudgeTip::Pointed);
+        assert!(pointed < round * 0.6, "the pointed end at 37 %: {pointed} against {round}");
     }
 
     /// Roughen's Edge on the bar: Thorns stick out of the square only,

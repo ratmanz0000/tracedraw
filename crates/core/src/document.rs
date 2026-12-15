@@ -6631,6 +6631,13 @@ pub struct Layer {
     /// pages, not counted among the numbered master layers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop: bool,
+    /// A guides layer (#5810): the objects on it behave as guidelines.
+    /// They are drawn in the guideline colour over the drawing, snapped
+    /// to with Snap to Guidelines, and never drawn, printed or exported
+    /// with the drawing. Dropping objects on a Guides row of the Objects
+    /// panel puts them here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guides: bool,
 }
 
 /// Which pages a master layer appears on.
@@ -7741,7 +7748,17 @@ impl Layer {
             page_range: None,
             in_front: false,
             desktop: false,
+            guides: false,
         }
+    }
+
+    /// A guides layer (#5810) named `name`: its objects behave as
+    /// guidelines and never print.
+    pub fn guides(id: LayerId, name: impl Into<String>) -> Self {
+        let mut l = Layer::new(id, name);
+        l.printable = false;
+        l.guides = true;
+        l
     }
 }
 
@@ -9208,6 +9225,7 @@ impl Document {
                     page_range,
                     in_front,
                     desktop,
+                    guides,
                 } = l;
                 if *id != w.id
                     || *visible != w.visible
@@ -9216,6 +9234,7 @@ impl Document {
                     || *page_range != w.page_range
                     || *in_front != w.in_front
                     || *desktop != w.desktop
+                    || *guides != w.guides
                     || shapes.len() != w.shapes.len()
                 {
                     return None;
@@ -9256,9 +9275,11 @@ impl Document {
         let count = self.pages.len();
         // The headings, found once for the tables of contents (#1660).
         let entries = std::cell::OnceCell::new();
+        // A guides layer's objects are guidelines, not drawing (#5810).
         Ok(self
             .layers_for_page(page)?
             .into_iter()
+            .filter(|l| !l.guides)
             .map(|l| {
                 let master = self.master.iter().any(|m| m.id == l.id);
                 if l.shapes.iter().any(Shape::holds_toc) {

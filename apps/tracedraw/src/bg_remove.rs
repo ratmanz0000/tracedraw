@@ -352,6 +352,24 @@ pub fn learn_background(img: &RgbaImage) -> Vec<BgColor> {
     out
 }
 
+/// Of the colours of the picture's border (`learn_background`), the one
+/// most of its pixels are nearest to.
+fn main_border_colour(img: &RgbaImage) -> Option<BgColor> {
+    let colours = learn_background(img);
+    if colours.len() < 2 {
+        return colours.into_iter().next();
+    }
+    let centres: Vec<Lab> = colours.iter().map(|c| c.lab).collect();
+    let mut count = vec![0usize; colours.len()];
+    let px = border(img);
+    let step = (px.len() / 4096).max(1);
+    for c in px.iter().step_by(step) {
+        count[nearest(&centres, &lab(*c)).0] += 1;
+    }
+    let best = (0..colours.len()).max_by_key(|k| count[*k])?;
+    colours.into_iter().nth(best)
+}
+
 fn nearest(centres: &[Lab], l: &Lab) -> (usize, f32) {
     centres
         .iter()
@@ -400,9 +418,25 @@ fn remove_by_colour(img: &RgbaImage, s: &BgSettings, scale: f32) -> RgbaImage {
             None => auto = Some(auto.map_or(t, |a: f32| a.max(t))),
         }
     }
-    let subject = auto.and_then(|t| crate::bg_subject::subject(img, t, s.contiguous));
+    let mut subject = auto.and_then(|t| crate::bg_subject::subject(img, t, s.contiguous));
     let (wu, hu) = (w as usize, h as usize);
     let n = wu * hu;
+    // Line art (#6410): thin lines all over a plain backdrop, touching
+    // every side, leave Automatic no subject to find, and it took the
+    // whole picture. With next to nothing kept, the colour that covers
+    // most of the border goes by colour instead, as if it were picked.
+    if let Some(t) = auto {
+        let kept = subject
+            .as_ref()
+            .map_or(0, |sub| sub.keep.iter().filter(|k| **k > 0.5).count());
+        if kept * 200 < n {
+            if let Some(c) = main_border_colour(img) {
+                subject = None;
+                bg.push(c);
+                tols.push(t);
+            }
+        }
+    }
     if bg.is_empty() && subject.is_none() {
         // Nothing to take (a picture already transparent all round):
         // only the brushes change it.
@@ -888,6 +922,44 @@ mod tests {
         assert_eq!(out.get_pixel(38, 28).0[3], 255);
         // The loose dark speck in the backdrop is removed.
         assert!(out.get_pixel(5, 5).0[3] < 40, "{:?}", out.get_pixel(5, 5));
+    }
+
+    /// #6410: dark line art on white (wavy lines and rings all over,
+    /// touching every side) leaves Automatic no subject to find; it took
+    /// the whole picture. The white goes and the lines stay; with
+    /// Contiguous off, the white the lines close in goes too.
+    #[test]
+    fn line_art_on_white_keeps_its_lines() {
+        let (w, h) = (400u32, 300u32);
+        let img = RgbaImage::from_fn(w, h, |x, y| {
+            let (fx, fy) = (x as f32, y as f32);
+            let wave = ((fx / 23.0).sin() * 12.0 + (fy % 40.0) - 20.0).abs() < 1.2;
+            let (cx, cy) = ((fx % 60.0) - 30.0, (fy % 50.0) - 25.0);
+            let ring = ((cx * cx + cy * cy).sqrt() - 14.0).abs() < 1.0;
+            if wave || ring {
+                Rgba([30, 30, 30, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        });
+        let count = |out: &RgbaImage, dark: bool| {
+            out.pixels()
+                .zip(img.pixels())
+                .filter(|(o, i)| (i.0[0] < 100) == dark && o.0[3] > 128)
+                .count()
+        };
+        let lines = img.pixels().filter(|p| p.0[0] < 100).count();
+        let white = (w * h) as usize - lines;
+        let out = remove_background(&img, &BgSettings::default(), 1.0);
+        assert!(count(&out, true) * 100 > lines * 95, "lines kept: {} of {lines}", count(&out, true));
+        assert!(count(&out, false) * 3 < white, "white kept: {} of {white}", count(&out, false));
+        let everywhere = BgSettings {
+            contiguous: false,
+            ..BgSettings::default()
+        };
+        let out = remove_background(&img, &everywhere, 1.0);
+        assert!(count(&out, true) * 100 > lines * 85, "lines kept: {} of {lines}", count(&out, true));
+        assert!(count(&out, false) * 100 < white, "white kept: {} of {white}", count(&out, false));
     }
 
     #[test]

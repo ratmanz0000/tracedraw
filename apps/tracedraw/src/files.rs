@@ -2525,7 +2525,24 @@ impl Dialog {
             let _ = (self.native_dialog(), many);
             std::future::ready(test_pick::ask())
         }
-        #[cfg(not(test))]
+        // Windows: the chosen files come the moment they are chosen,
+        // before the dialog is taken down (#5959).
+        #[cfg(all(windows, not(test)))]
+        {
+            let rx = crate::win_file_open::pick(crate::win_file_open::OpenRequest {
+                owner: DIALOG_PARENT.with(|p| p.get()).and_then(|p| match p.0 {
+                    raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                    _ => None,
+                }),
+                title: self.title.clone(),
+                filters: self.filters.clone(),
+                file_name: self.file_name.clone(),
+                directory: self.directory.clone(),
+                many,
+            });
+            async move { rx.recv().unwrap_or_default() }
+        }
+        #[cfg(all(not(windows), not(test)))]
         {
             let dialog = self.native_dialog();
             let one = (!many).then(|| dialog.clone().pick_file());

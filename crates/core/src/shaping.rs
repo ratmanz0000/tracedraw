@@ -3473,6 +3473,23 @@ fn outline_band_uncached(
     }
     let hair = stroke.width <= Stroke::HAIRLINE + 1e-9;
     if stroke.stretch < 0.999 && !hair {
+        // A dashed outline drawn with a nib: the nib runs along each dash
+        // on its own. The band was laid along the whole line, so a
+        // dashed seam whose nib was a hair off round (99 %) came out
+        // solid (#2463).
+        let width = stroke.width * scale;
+        let dashes: Vec<f64> = stroke.dash.iter().map(|d| (d * width).max(0.0)).collect();
+        let dashed;
+        let path = if has_dashes(&dashes) {
+            dashed = if stroke.align_dashes {
+                aligned_dashes(path, &dashes)
+            } else {
+                kurbo::dash(path.iter(), 0.0, &dashes).collect::<BezPath>()
+            };
+            &dashed
+        } else {
+            path
+        };
         return Some(calligraphic_band_capped(
             path,
             stroke.width * scale,
@@ -5011,6 +5028,40 @@ mod tests {
     /// outline, no slivers or spikes into it (#627).
     /// A variable outline keeps the line's round or square caps: the
     /// band ended square whatever the cap (#2390).
+    /// #2463: a dashed outline whose nib is not round (99 % here, as the
+    /// seams of a file had it) is dashed, the nib running along each
+    /// dash; it was one solid band.
+    #[test]
+    fn a_dashed_outline_drawn_with_a_nib_keeps_its_gaps() {
+        use super::outline_band;
+        use crate::style::Stroke;
+        use kurbo::Shape as _;
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((50.0, 0.0));
+        let mut st = Stroke::new(crate::Color::BLACK, 1.0);
+        st.stretch = 0.99;
+        st.dash = vec![2.0, 3.0];
+        let band = outline_band(&line, &st, 1.0).expect("band");
+        // 2 on, 3 off, in widths: ink at 1 and 6, none at 3.5 and 8.5.
+        for (x, ink) in [(1.0, true), (3.5, false), (6.0, true), (8.5, false)] {
+            assert_eq!(band.winding(Point::new(x, 0.0)) != 0, ink, "at {x}");
+        }
+        // Aligned to the corners and ends, it is still dashed.
+        st.align_dashes = true;
+        let band = outline_band(&line, &st, 1.0).expect("band");
+        let pieces = band
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::MoveTo(_)))
+            .count();
+        assert!(pieces >= 9, "{pieces} pieces");
+        // Without dashes the band is whole, as before.
+        st.dash.clear();
+        let band = outline_band(&line, &st, 1.0).expect("band");
+        assert!(band.winding(Point::new(3.5, 0.0)) != 0);
+    }
+
     #[test]
     fn a_variable_outline_keeps_the_line_caps() {
         use super::outline_band;

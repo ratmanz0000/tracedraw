@@ -369,6 +369,10 @@ pub struct Settings {
     /// The Find Functions field at the end of the menu bar (#4574).
     #[serde(default = "default_true")]
     pub search_field: bool,
+    /// Find Functions: the box's width and list height, as the user left
+    /// them with its corner; none keeps the usual size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_box_size: Option<[f32; 2]>,
     pub show_welcome_on_start: bool,
     /// Help > Mark New Features, kept across starts and updates (#4325).
     pub mark_new_features: bool,
@@ -381,6 +385,9 @@ pub struct Settings {
     /// The Welcome Screen tab was closed: it shows as its house alone
     /// until the Welcome Screen is shown again (#677).
     pub welcome_tab_closed: bool,
+    /// The Special thanks card was shown on the Welcome Screen once; it
+    /// does not come back (`ui::thanks`).
+    pub thanks_card_seen: bool,
     /// The Crop tool cuts an upright picture's pixels instead of putting
     /// it in a clip frame (#1913).
     pub crop_picture_pixels: bool,
@@ -1159,6 +1166,12 @@ pub struct Settings {
     /// Off by default: the object picked last is the one cut (#3898).
     #[serde(default)]
     pub trim_last_cuts: bool,
+    /// Tools > Options: Advanced mode shows every setting; off, the
+    /// Options show only the everyday ones. Hiding a setting never
+    /// changes it. A new installation starts with it off; preferences
+    /// from a version without the box get it on, once (upgrade 15).
+    #[serde(default)]
+    pub options_advanced: bool,
     /// Options > Edit > Area Fill: live fills as objects of their own
     /// (#5064): with Live on the Area Fill bar, each area becomes an
     /// object listed in the Objects panel, its lines left ungrouped, and
@@ -1302,6 +1315,8 @@ pub struct Settings {
     /// the last-selected one (#5512). Off at first.
     #[serde(default)]
     pub butt_shapes: bool,
+    #[serde(default = "default_true")]
+    pub table_style_many: bool,
     /// Options > Text > Fonts: fonts installed or removed while the
     /// program is open show in the font lists when the window gets the
     /// focus back (#5550). Off at first.
@@ -1977,7 +1992,7 @@ fn default_desktop() -> [u8; 3] {
 }
 
 /// How many one-time upgrades `Settings::upgrade` knows.
-const UPGRADES: u32 = 14;
+const UPGRADES: u32 = 15;
 
 fn default_outline_units() -> String {
     "pt".into()
@@ -2967,6 +2982,11 @@ pub struct SnapPrefs {
     /// object can meet its own mirror image or another's (#5901). Off at
     /// first: only the objects themselves.
     pub symmetry_copies: bool,
+    /// Options > Snapping: guidelines pull the pointer from farther away
+    /// than objects do, `guides_threshold_px` instead of `threshold_px`
+    /// (the larger of the two), so they feel like magnets. On at first.
+    pub guides_farther: bool,
+    pub guides_threshold_px: f64,
 }
 
 impl Default for SnapPrefs {
@@ -2989,6 +3009,8 @@ impl Default for SnapPrefs {
             align: Default::default(),
             dynamic: Default::default(),
             symmetry_copies: false,
+            guides_farther: true,
+            guides_threshold_px: 16.0,
         }
     }
 }
@@ -3605,11 +3627,13 @@ impl Default for Settings {
             search_recent: Vec::new(),
             search_favorites: Vec::new(),
             search_field: true,
+            search_box_size: None,
             show_welcome_on_start: true,
             mark_new_features: false,
             mark_own_features: false,
             last_run_version: String::new(),
             welcome_tab_closed: false,
+            thanks_card_seen: false,
             crop_picture_pixels: true,
             table: Default::default(),
             units: "mm".into(),
@@ -3737,6 +3761,7 @@ impl Default for Settings {
             custom_miter_limit: false,
             new_miter_limit: default_new_miter_limit(),
             trim_last_cuts: false,
+            options_advanced: false,
             live_fills_as_objects: false,
             group_text_on_path: false,
             opentype_near_selection: false,
@@ -3764,6 +3789,7 @@ impl Default for Settings {
             more_envelope_presets: false,
             more_arrowheads: false,
             butt_shapes: false,
+            table_style_many: true,
             watch_fonts: false,
             combine_text_loose: false,
             paste_equations: false,
@@ -4216,6 +4242,11 @@ impl Settings {
             if !self.ai_set_up() {
                 self.ai_enabled = false;
             }
+        }
+        // Tools > Options opens in Advanced mode for whoever had the
+        // program before the box was there, so nothing they knew is gone.
+        if self.upgrades < 15 {
+            self.options_advanced = true;
         }
         self.upgrades = self.upgrades.max(UPGRADES);
         self.migrate_ai();
@@ -4797,6 +4828,23 @@ mod tests {
             effective_theme_with(&s, SystemPrefs::default()),
             "medium_dark"
         );
+    }
+
+    /// A new installation opens the Options in the everyday view;
+    /// preferences from a version without Advanced mode get it on, once,
+    /// and the choice saved after that stays (also when it is off).
+    #[test]
+    fn advanced_options_on_for_older_preferences_only_once() {
+        assert!(!Settings::default().options_advanced);
+        assert!(!Settings::default().upgrade().options_advanced);
+        let old: Settings =
+            serde_json::from_str(r#"{"upgrades": 13}"#).expect("old preferences");
+        let mut s = old.upgrade();
+        assert!(s.options_advanced, "an upgrade keeps every setting in sight");
+        s.options_advanced = false;
+        let saved = serde_json::to_string(&s).expect("saved");
+        let again: Settings = serde_json::from_str(&saved).expect("read back");
+        assert!(!again.upgrade().options_advanced, "turned off, it stays off");
     }
 
     #[test]

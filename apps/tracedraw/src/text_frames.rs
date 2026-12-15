@@ -1380,6 +1380,10 @@ mod tests {
     fn the_live_reflow_lays_out_once_per_size_and_gives_way_to_a_slow_text() {
         let mut app = App::headless();
         let id = paragraph(&mut app);
+        // A budget no layout here reaches, until the test lowers it: on a
+        // busy machine the first layouts could pass the real one and
+        // count against the text before the slow part begins.
+        app.live_reflow.borrow_mut().budget = 1.0;
         let narrow = |k: f64| {
             Affine::translate((20.0, 0.0))
                 * Affine::scale_non_uniform(k, 1.0)

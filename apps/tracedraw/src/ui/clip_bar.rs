@@ -65,6 +65,10 @@ pub fn show(app: &mut App, ctx: &Context) {
         return;
     }
     let at = app.canvas_rect.min + egui::vec2(14.0, 14.0);
+    // As wide as the drawing window lets it: in a narrow window its
+    // buttons go on to another row instead of running over the panels
+    // beside the drawing (#6295).
+    let room = (app.canvas_rect.max.x - at.x - 14.0 - 2.0 * 10.0).max(80.0);
     egui::Area::new(egui::Id::new("clip_frame_bar"))
         .fixed_pos(at)
         .order(egui::Order::Foreground)
@@ -74,7 +78,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                 .stroke(egui::Stroke::new(1.0, Tokens::border()))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width(room);
+                    ui.horizontal_wrapped(|ui| {
                         if editing {
                             finish_button(app, ui);
                             if app.symbol_edit_index().is_some() {
@@ -200,5 +205,63 @@ fn cancel_symbol_button(app: &mut App, ui: &mut egui::Ui) {
         .clicked()
     {
         app.cancel_symbol_edit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracedraw_core::geometry::Rect;
+    use tracedraw_core::{Color, Command, Fill, Shape};
+
+    /// #6295: in a narrow drawing window (a phone held upright) the clip
+    /// frame bar stays inside it, its buttons on more rows, instead of
+    /// running over the panels beside the drawing; in a wide one it is
+    /// one row, as before.
+    #[test]
+    fn the_clip_frame_bar_stays_inside_a_narrow_drawing_window() {
+        let ctx = crate::theme::ui_context();
+        App::setup_context(&ctx);
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let add = |app: &mut App, r: Rect| {
+            let id = app.engine.new_shape_id();
+            let mut s = Shape::new(id, ShapeKind::Rect { rect: r, radius: 0.0, corners: None });
+            s.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+            app.run(Command::AddShape { layer, shape: s });
+            id
+        };
+        let frame = add(&mut app, Rect::new(0.0, 0.0, 40.0, 40.0));
+        let inside = add(&mut app, Rect::new(5.0, 5.0, 20.0, 20.0));
+        app.place_inside(vec![inside], frame);
+        let clip = app
+            .doc()
+            .all_layers()
+            .flat_map(|l| &l.shapes)
+            .find(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+            .map(|s| s.id)
+            .expect("a clip frame");
+        app.select(vec![clip]);
+        app.tool = crate::tools::Tool::Pick;
+        let bar = |app: &mut App, canvas: egui::Rect| {
+            app.canvas_rect = canvas;
+            let mut rect = None;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| show(app, ui.ctx()));
+                out.textures_delta.clear();
+                rect = ctx.memory(|m| m.area_rect(egui::Id::new("clip_frame_bar")));
+            }
+            rect.expect("the bar shows")
+        };
+        let narrow = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(300.0, 700.0));
+        let r = bar(&mut app, narrow);
+        assert!(r.max.x <= narrow.max.x, "{r:?} past {narrow:?}");
+        let wide = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1200.0, 700.0));
+        let w = bar(&mut app, wide);
+        assert!(w.height() < r.height(), "one row when there is room: {w:?} {r:?}");
     }
 }

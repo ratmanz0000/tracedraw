@@ -741,6 +741,47 @@ struct Side {
     segs: Vec<CubicBez>,
     /// (fraction of the length, side parameter), for measuring by length.
     by_length: Option<Vec<(f64, f64)>>,
+    /// For each segment, (fraction of the way across it, measured along
+    /// the line between the side's corners; curve parameter): a curved
+    /// segment is spread evenly that way rather than by its parameter,
+    /// so a side that leaves its corner upright, as an arch does, does
+    /// not bunch the object towards the corner and lean it over
+    /// (#6361). `None` for a segment that turns back along that line.
+    by_chord: Vec<Option<Vec<(f64, f64)>>>,
+}
+
+/// (fraction of the way from `c.p0` to `c.p3` measured along `d`, curve
+/// parameter), when the curve runs ever onwards that way.
+fn chord_table(c: &CubicBez, d: Vec2) -> Option<Vec<(f64, f64)>> {
+    const STEPS: usize = 64;
+    let across = (c.p3 - c.p0).dot(d);
+    if across.abs() < 1e-9 * (d.hypot2() + (c.p3 - c.p0).hypot2()).max(1e-12) {
+        return None;
+    }
+    let mut table = Vec::with_capacity(STEPS + 1);
+    let mut last = -1.0;
+    for k in 0..=STEPS {
+        let t = k as f64 / STEPS as f64;
+        let f = (c.eval(t) - c.p0).dot(d) / across;
+        if f <= last {
+            return None;
+        }
+        last = f;
+        table.push((f, t));
+    }
+    Some(table)
+}
+
+/// The parameter at fraction `f` of a table of (fraction, parameter).
+fn table_param(table: &[(f64, f64)], f: f64) -> f64 {
+    let i = table.partition_point(|e| e.0 < f);
+    match (i.checked_sub(1).and_then(|k| table.get(k)), table.get(i)) {
+        (Some(&(l0, p0)), Some(&(l1, p1))) if l1 - l0 > 1e-12 => {
+            p0 + (p1 - p0) * (f - l0) / (l1 - l0)
+        }
+        (_, Some(&(_, p))) | (Some(&(_, p)), None) => p,
+        (None, None) => f,
+    }
 }
 
 impl Side {
@@ -756,9 +797,17 @@ impl Side {
                 *c = CubicBez::new(c.p3, c.p2, c.p1, c.p0);
             }
         }
+        let by_chord = match (segs.first(), segs.last()) {
+            (Some(a), Some(z)) if !by_length => {
+                let d = z.p3 - a.p0;
+                segs.iter().map(|c| chord_table(c, d)).collect()
+            }
+            _ => Vec::new(),
+        };
         let mut side = Side {
             segs,
             by_length: None,
+            by_chord,
         };
         if by_length && !side.segs.is_empty() {
             const STEPS: usize = 32;
@@ -792,7 +841,12 @@ impl Side {
         }
         let x = u.clamp(0.0, 1.0) * m as f64;
         let j = (x.floor() as usize).min(m - 1);
-        self.segs[j].eval(x - j as f64)
+        let t = x - j as f64;
+        let t = match self.by_chord.get(j) {
+            Some(Some(table)) => table_param(table, t),
+            _ => t,
+        };
+        self.segs[j].eval(t)
     }
 
     fn at(&self, u: f64) -> Point {
@@ -1592,6 +1646,46 @@ mod tests {
                 .fold(0.0, f64::max);
             assert!(worst < 0.02, "{mapping:?}: {worst} mm off the frame");
         }
+    }
+
+    /// Putty under an arched bottom whose ends leave the corners
+    /// straight up, as the side of a shape drawn as an arch does
+    /// (#6361): an upright line of the object stays upright, the arch
+    /// spread across the width rather than by its curve's parameter,
+    /// which bunched the object towards the corners and leaned letters
+    /// over. The arch's middle node still takes the bottom's middle.
+    #[test]
+    fn an_arched_side_leaves_upright_lines_upright() {
+        let path = square();
+        let b = path.bounding_box();
+        let mut f = Frame::around(b);
+        // As drawn in the report: the bottom's middle node raised, the
+        // arch's ends leaving the corners straight up.
+        assert_eq!(f.side_segments(0), vec![0, 1]);
+        f.nodes[1] = Point::new(20.0, 15.0);
+        f.handles[0] = [Point::new(0.0, 8.0), Point::new(9.0, 15.0)];
+        f.handles[1] = [Point::new(31.0, 15.0), Point::new(40.0, 8.0)];
+        for x in [2.0, 5.0, 12.0, 20.0, 28.0, 35.0, 38.0] {
+            let mut line = BezPath::new();
+            line.move_to(Point::new(0.0, 0.0));
+            line.line_to(Point::new(x, 0.0));
+            line.line_to(Point::new(x, 20.0));
+            line.line_to(Point::new(40.0, 20.0));
+            let out = points_of(&apply(&line, &f, true, Mapping::Putty));
+            assert!(
+                (out[1].x - out[2].x).abs() < 0.05,
+                "column at {x}: {:?} to {:?}",
+                out[1],
+                out[2]
+            );
+            assert!((out[2].x - x).abs() < 0.05, "column at {x}: {:?}", out[2]);
+        }
+        let mut mid = BezPath::new();
+        mid.move_to(Point::new(0.0, 0.0));
+        mid.line_to(Point::new(20.0, 0.0));
+        mid.line_to(Point::new(40.0, 20.0));
+        let out = points_of(&apply(&mid, &f, true, Mapping::Putty));
+        assert!(close(out[1], f.node(1)), "{:?} vs {:?}", out[1], f.node(1));
     }
 
     /// The mappings: Putty and Original differ once a side's nodes are

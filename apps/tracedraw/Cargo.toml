@@ -151,6 +151,9 @@ winit = { version = "0.30", default-features = false }
 # TraceDraw's window as the parent of a docked external panel
 # (external_panel.rs). The same raw-window-handle eframe uses.
 raw-window-handle = "0.6"
+# The Open dialog, handing the chosen files over before it is taken
+# down (#5959, win_file_open.rs). The same windows the thumbnailer uses.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 
 # `--x11`: the window opened through X11 on a Wayland desktop (#850). The
 # same winit eframe uses.

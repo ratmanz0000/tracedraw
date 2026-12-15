@@ -78,6 +78,22 @@ pub fn in_polygon(poly: &[Point], p: Point) -> bool {
     inside
 }
 
+/// Where the node transform handle `h` stands on the box `b` (page
+/// space, y up).
+pub fn handle_point(h: Handle, b: Rect) -> Point {
+    let c = b.center();
+    match h {
+        Handle::NW => Point::new(b.x0, b.y1),
+        Handle::N => Point::new(c.x, b.y1),
+        Handle::NE => Point::new(b.x1, b.y1),
+        Handle::W => Point::new(b.x0, c.y),
+        Handle::E => Point::new(b.x1, c.y),
+        Handle::SW => Point::new(b.x0, b.y0),
+        Handle::S => Point::new(c.x, b.y0),
+        Handle::SE => Point::new(b.x1, b.y0),
+    }
+}
+
 /// The affine a node transform handle makes: `handle` dragged from
 /// `from` to `to` over the box `b` (page space). Shift (`center`) works
 /// about the box's centre.
@@ -226,17 +242,19 @@ impl App {
         let Some(b) = self.selected_nodes_bounds() else {
             return Vec::new();
         };
-        let c = b.center();
-        vec![
-            (Handle::NW, Point::new(b.x0, b.y1)),
-            (Handle::N, Point::new(c.x, b.y1)),
-            (Handle::NE, Point::new(b.x1, b.y1)),
-            (Handle::W, Point::new(b.x0, c.y)),
-            (Handle::E, Point::new(b.x1, c.y)),
-            (Handle::SW, Point::new(b.x0, b.y0)),
-            (Handle::S, Point::new(c.x, b.y0)),
-            (Handle::SE, Point::new(b.x1, b.y0)),
+        [
+            Handle::NW,
+            Handle::N,
+            Handle::NE,
+            Handle::W,
+            Handle::E,
+            Handle::SW,
+            Handle::S,
+            Handle::SE,
         ]
+        .into_iter()
+        .map(|h| (h, handle_point(h, b)))
+        .collect()
     }
 
     /// The node transform handle under the pointer.

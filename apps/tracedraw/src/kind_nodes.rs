@@ -701,6 +701,45 @@ pub fn chosen_corners(
     out
 }
 
+/// The corners of the rectangle `id` among the chosen ones.
+pub fn chosen_of(
+    selected: &[(tracedraw_core::ShapeId, usize)],
+    id: tracedraw_core::ShapeId,
+) -> [bool; 4] {
+    let mut out = [false; 4];
+    for &(sid, c) in selected {
+        if sid == id && c < 4 {
+            out[c] = true;
+        }
+    }
+    out
+}
+
+/// The rectangle `s` with its corners `chosen` grown by `delta` page
+/// units (never below square), fitted to its sides as corners dragged
+/// together are: a chosen corner dragged on another rectangle changes
+/// these by the same amount (#6163).
+pub fn corners_grown(s: &Shape, chosen: [bool; 4], delta: f64) -> Option<ShapeKind> {
+    if !matches!(s.kind, ShapeKind::Rect { .. }) || !chosen.iter().any(|c| *c) {
+        return None;
+    }
+    let (rect, _) = s.kind.rect_corners()?;
+    let rect = rect.abs();
+    let page = s.drawn_page_corners()?;
+    let mut next = page;
+    for (i, r) in next.radii.iter_mut().enumerate() {
+        if chosen[i] {
+            *r = (page.radii[i] + delta).max(0.0);
+        }
+    }
+    let kind = s.with_page_corners(next)?;
+    let (_, c) = kind.rect_corners()?;
+    Some(ShapeKind::rect_with_corners(
+        rect,
+        c.fitted(rect, axis_scale(s.transform)),
+    ))
+}
+
 /// The corners of the rectangles among `shapes` with a corner node for
 /// which `inside` holds (page space), as the Shape tool chooses them.
 pub fn corners_where(

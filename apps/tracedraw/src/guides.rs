@@ -361,6 +361,50 @@ impl App {
         Some(i)
     }
 
+    /// The outlines, in page space, of the objects on the guides layers
+    /// shown on the current page (#5810): drawn as guidelines and snapped
+    /// to with them. None while guidelines are hidden.
+    pub fn guide_object_paths(&self) -> Vec<tracedraw_core::geometry::BezPath> {
+        if !self.show_guides || self.symbol_edit_index().is_some() {
+            return Vec::new();
+        }
+        self.page_layers()
+            .into_iter()
+            .filter(|l| l.guides && l.visible)
+            .flat_map(|l| &l.shapes)
+            .filter(|s| s.visible)
+            .map(|s| s.page_path())
+            .collect()
+    }
+
+    /// Put the objects `ids` on the guides layer of `page` (the master
+    /// page's, shown on every page, with `None`), made when there is
+    /// none (#5810): they then behave as guidelines. One undo step.
+    pub fn move_to_guides_layer(&mut self, ids: &[tracedraw_core::ShapeId], page: Option<tracedraw_core::PageId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let find = |app: &App| {
+            let doc = app.doc();
+            match page {
+                Some(p) => doc.page(p).ok().and_then(|p| p.layers.iter().find(|l| l.guides)).map(|l| l.id),
+                None => doc.master.iter().find(|l| l.guides).map(|l| l.id),
+            }
+        };
+        let mark = self.engine.begin_group();
+        if find(self).is_none() {
+            self.run(tracedraw_core::Command::AddGuidesLayer {
+                page,
+                name: crate::i18n::tr("docker.guides"),
+            });
+        }
+        if let Some(layer) = find(self) {
+            crate::ui::objects_docker::move_to_layer(self, ids, layer);
+        }
+        self.engine.end_group(mark, "Move to Guides Layer");
+        self.raster.borrow_mut().invalidate();
+    }
+
     /// The colour a guideline is drawn with: its own, or the document's
     /// default guideline colour.
     pub fn guide_color(&self, g: &Guide) -> Color {
@@ -1803,6 +1847,64 @@ mod tests {
         app.choose_master_guides(false);
         app.move_guides_to(GuidesTarget::OddPages);
         assert_eq!((own(&app, 0), own(&app, 1), own(&app, 2)), (1, 0, 1));
+    }
+
+    /// #5810: objects let go on a Guides row go to that page's guides
+    /// layer (made then, in the same undo step): they stay as they are,
+    /// are left out of the drawing, its prints and exports, and the
+    /// pointer snaps to their outlines as to guidelines, with Snap to
+    /// Objects off.
+    #[test]
+    fn objects_on_the_guides_layer_behave_as_guidelines() {
+        use tracedraw_core::geometry::{Point, Rect};
+        use tracedraw_core::ShapeKind;
+        let mut app = app();
+        app.view.zoom = 4.0;
+        let ring = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(20.0, 20.0, 60.0, 60.0),
+                arc: None,
+            })
+            .expect("a circle");
+        let page = app.page;
+        let layers_before = app.doc().page(page).unwrap().layers.len();
+        let drawn = |app: &App| {
+            app.doc()
+                .layers_drawn_for_page(page)
+                .unwrap()
+                .iter()
+                .any(|l| l.shapes.iter().any(|s| s.id == ring))
+        };
+        assert!(drawn(&app));
+        app.move_to_guides_layer(&[ring], Some(page));
+        let layers = &app.doc().page(page).unwrap().layers;
+        assert_eq!(layers.len(), layers_before + 1);
+        let guides = layers.iter().find(|l| l.guides).expect("a guides layer");
+        assert!(!guides.printable);
+        assert_eq!(guides.shapes.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ring]);
+        assert!(!drawn(&app), "not drawn, printed or exported with the drawing");
+        assert_eq!(app.guide_object_paths().len(), 1);
+        // Saved and opened again, it is still a guides layer.
+        let json = app.doc().to_json().expect("save");
+        let back = tracedraw_core::Document::from_json(&json).expect("open");
+        assert!(back.pages[0].layers.iter().any(|l| l.guides && l.shapes.len() == 1));
+        // Snapped to as a guideline: the circle's right quadrant.
+        app.snap.objects = false;
+        app.snap.grid = false;
+        app.snap.guides = true;
+        let p = app.snap_point(Point::new(60.4, 40.3));
+        assert!((p.x - 60.0).abs() < 1e-6 && (p.y - 40.0).abs() < 1e-6, "{p:?}");
+        app.snap.guides = false;
+        let p = app.snap_point(Point::new(60.4, 40.3));
+        assert_eq!(p, Point::new(60.4, 40.3));
+        // Hidden guidelines hide them too.
+        app.show_guides = false;
+        assert!(app.guide_object_paths().is_empty());
+        app.show_guides = true;
+        // One Undo takes back a whole drop, the new layer with it.
+        app.undo();
+        assert_eq!(app.doc().page(page).unwrap().layers.len(), layers_before);
+        assert!(drawn(&app));
     }
 
     /// #3574: a guideline takes a name (trimmed), saved with the drawing

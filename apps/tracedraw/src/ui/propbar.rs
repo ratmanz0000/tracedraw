@@ -2923,6 +2923,12 @@ fn set_no_outline(app: &mut App) {
     }
 }
 
+/// The height of a row of the outline width list: a row's own height with
+/// the outline its frame gains under the pointer.
+fn outline_list_row(ui: &Ui) -> f32 {
+    ui.spacing().interact_size.y + 2.0
+}
+
 /// The width and height the outline width list needs for its rows.
 fn outline_list_size(app: &App, ui: &Ui) -> (f32, f32) {
     let font = egui::TextStyle::Button.resolve(ui.style());
@@ -2941,7 +2947,7 @@ fn outline_list_size(app: &App, ui: &Ui) -> (f32, f32) {
     let pad = ui.spacing().button_padding.x * 2.0;
     // Room for a row's picture too.
     let w = widest + pad + ui.spacing().interact_size.y + ui.spacing().item_spacing.x + 4.0;
-    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let row = outline_list_row(ui) + ui.spacing().item_spacing.y;
     let h = (presets.len() + 2) as f32 * row + ui.spacing().window_margin.sum().y;
     (w, h)
 }
@@ -2973,19 +2979,29 @@ fn outline_width_row_items(
     width: Option<f64>,
     mixed: bool,
 ) -> Option<Option<f64>> {
+    // Every row in a box of one size: a row under the pointer gains its
+    // frame's outline and grew by two pixels, pushing the rows beneath
+    // down and back as the pointer moved over the list (#6257).
+    let size = egui::vec2(ui.available_width(), outline_list_row(ui));
     let mut picked = None;
     if ui
-        .iselectable(!mixed && width.is_none(), "toolbar.none")
+        .add_sized(
+            size,
+            crate::ui::btn_icons::Ib::selectable(!mixed && width.is_none(), "toolbar.none"),
+        )
         .clicked()
     {
         picked = Some(None);
     }
-    if ui.iselectable(false, "toolbar.hairline").clicked() {
+    if ui
+        .add_sized(size, crate::ui::btn_icons::Ib::selectable(false, "toolbar.hairline"))
+        .clicked()
+    {
         picked = Some(Some(tracedraw_core::Stroke::HAIRLINE));
     }
     for w in outline_width_presets(app.outline_units()) {
         if ui
-            .selectable_label(false, outline_text(app, Some(w)))
+            .add_sized(size, egui::Button::selectable(false, outline_text(app, Some(w))))
             .clicked()
         {
             picked = Some(Some(w));
@@ -5633,6 +5649,117 @@ mod tests {
                 let row = rows.iter().find(|(t, _)| *t == label);
                 assert_eq!(row.map(|r| r.1), Some(1), "{u:?} {label}: {rows:?}");
             }
+        }
+    }
+
+    /// #6257: the rows of the outline width list stay where they are
+    /// while the pointer moves down over them; the row under the pointer
+    /// grew by its frame's outline and the rows beneath it jumped down and
+    /// back, so the list's text flickered.
+    #[test]
+    fn the_outline_width_rows_stay_put_under_the_pointer() {
+        let ctx = crate::theme::ui_context();
+        App::setup_context(&ctx);
+        let mut app = App::headless();
+        let mut seen: std::collections::HashMap<String, Vec<egui::Pos2>> = Default::default();
+        for frame in 0..40 {
+            let mut events = vec![];
+            if frame >= 3 {
+                let y = 40.0 + (frame - 3) as f32 * 9.0;
+                events.push(egui::Event::PointerMoved(egui::pos2(60.0, y)));
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                if frame == 1 {
+                    let id = ui.make_persistent_id("outline_width_list");
+                    egui::Popup::open_id(ui.ctx(), id);
+                }
+                outline_width_box(&mut app, ui, Some(0.2), false, false);
+            });
+            out.textures_delta.clear();
+            if frame < 2 {
+                continue;
+            }
+            for c in &out.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    seen.entry(t.galley.text().to_string()).or_default().push(t.pos);
+                }
+            }
+        }
+        let label = outline_text(&app, Some(outline_width_presets(app.outline_units())[6]));
+        assert!(seen.contains_key(&label), "the list is open: {:?}", seen.keys());
+        for (text, at) in &seen {
+            assert!(
+                at.iter().all(|p| (p.y - at[0].y).abs() < 0.5 && (p.x - at[0].x).abs() < 0.5),
+                "{text} moved: {at:?}"
+            );
+        }
+    }
+
+    /// #6328: rows and buttons that show their frame only under the
+    /// pointer (selectable rows of the drop-down lists, the tabs of the
+    /// Print dialog, menu items) keep their size when the pointer passes
+    /// over them, so the ones after them don't jump; they grew by the
+    /// width of the frame's stroke on each side while hovered.
+    #[test]
+    fn rows_framed_only_under_the_pointer_keep_their_place() {
+        let ctx = crate::theme::ui_context();
+        App::setup_context(&ctx);
+        let mut seen: std::collections::HashMap<String, Vec<egui::Pos2>> = Default::default();
+        for frame in 0..40 {
+            let mut events = vec![];
+            if frame >= 2 {
+                let y = 4.0 + (frame - 2) as f32 * 6.0;
+                events.push(egui::Event::PointerMoved(egui::pos2(30.0, y)));
+                events.push(egui::Event::PointerMoved(egui::pos2(230.0, y)));
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        for i in 0..8 {
+                            ui.selectable_label(i == 3, format!("row {i}"));
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        for i in 0..8 {
+                            ui.add(egui::Button::new(format!("item {i}")).frame_when_inactive(false));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for i in 0..4 {
+                            ui.add(egui::Button::selectable(i == 0, format!("tab {i}")));
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            for c in &out.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    seen.entry(t.galley.text().to_string()).or_default().push(t.pos);
+                }
+            }
+        }
+        assert!(seen.contains_key("row 7") && seen.contains_key("item 7"));
+        for (text, at) in &seen {
+            assert!(
+                at.iter().all(|p| (p.y - at[0].y).abs() < 0.5 && (p.x - at[0].x).abs() < 0.5),
+                "{text} moved: {at:?}"
+            );
         }
     }
 

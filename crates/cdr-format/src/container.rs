@@ -21,6 +21,14 @@ impl Version {
                 _ => None,
             };
         }
+        // Symbol libraries carry `CSL` and letters of their own: `CSLE`
+        // holds a version 20 library (its `vrsn` 2000).
+        if &form[..3] == b"CSL" {
+            return match c {
+                b'A'..=b'Z' => Some(Version(16 + (c - b'A') as u16)),
+                _ => None,
+            };
+        }
         if &form[..3] != b"CDR" && &form[..3] != b"cdr" {
             return None;
         }
@@ -504,6 +512,9 @@ mod tests {
         assert_eq!(Version::from_form_type(b"WAVE"), None);
         // Templates.
         assert_eq!(Version::from_form_type(b"CDTQ"), Some(Version(21)));
+        // A symbol library: `CSLE` with `vrsn` 2000.
+        assert_eq!(Version::from_form_type(b"CSLE"), Some(Version(20)));
+        assert_eq!(Version::from_form_type(b"CSL1"), None);
         assert_eq!(Version::from_form_type(b"CDT1"), None);
     }
 

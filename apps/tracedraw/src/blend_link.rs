@@ -1502,12 +1502,17 @@ mod tests {
         }
         back.select(vec![b]);
         assert_eq!(back.selected_blends().len(), 1);
+        // The end moved down 40: the middle step now lies about 20 below
+        // the first step, which stays by the start. Measured within one
+        // look at the steps: other tests of the run carry fonts in
+        // meanwhile, which can change the letters' outlines between looks.
         back.run(Command::TransformShapes {
             shapes: vec![b],
             transform: Affine::translate((0.0, 40.0)),
         });
         back.refresh_blends();
         let moved: Vec<Rect> = steps_of(&back, a).iter().map(|s| s.bounds()).collect();
-        assert!(moved[10].center().y > again[10].center().y + 15.0);
+        let drop = moved[10].center().y - moved[0].center().y;
+        assert!(drop > 15.0, "{moved:?}");
     }
 }

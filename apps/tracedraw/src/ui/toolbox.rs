@@ -126,7 +126,11 @@ pub fn group_name(gi: usize) -> String {
 /// the built-in key alone, so a key given to another tool still showed
 /// on the tool that lost it, and not on the one that took it (#3099).
 pub fn tool_keys(app: &App, tool: Tool) -> String {
-    crate::shortcuts::keys_for(&app.settings.shortcuts, tool.id(), tool.shortcut()).join(", ")
+    let mut keys = crate::shortcuts::keys_for(&app.settings.shortcuts, tool.id(), tool.shortcut());
+    for key in &mut keys {
+        *key = crate::shortcuts::display(std::mem::take(key));
+    }
+    keys.join(", ")
 }
 
 /// The tooltip of a tool: its name and shortcut (`keys`, see

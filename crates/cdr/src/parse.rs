@@ -220,6 +220,7 @@ pub(crate) const KNOWN_ARGS: &[u32] = &[
     ARG_HIDDEN,
     ARG_WRAP_STYLE,
     ARG_WRAP_OFFSET,
+    ARG_WINDING,
     ARG_MESH,
     ARG_GUIDE_LINE,
     ARG_BLEND_STEPS,
@@ -266,6 +267,12 @@ const ARG_HIDDEN: u32 = 16016;
 /// a rectangle of a version 20 file (#4142).
 const ARG_WRAP_STYLE: u32 = 13001;
 const ARG_WRAP_OFFSET: u32 = 13000;
+/// Object argument 14001: the object's fill rule (u32; 1 fills nonzero,
+/// so parts that overlap stay filled). Seen with 1 on the curves of
+/// lettering turned into curves, in a version 15 file and the same
+/// drawing saved as version 27, where the style string also holds
+/// `winding` "1" (#6382); other curves leave it out.
+const ARG_WINDING: u32 = 14001;
 /// Byte 0 of an object's `flgs`: the object is locked (#2347).
 pub(crate) const OBJECT_LOCKED: u8 = 0x10;
 
@@ -1638,6 +1645,9 @@ pub(crate) fn parse_document_kept_data(
             "{n} spot colour(s) from colour libraries: the file names them by number only"
         ));
     }
+    if let Some(graphic) = ctx.default_graphic() {
+        doc.defaults.graphic = graphic;
+    }
     doc.symbols.extend(std::mem::take(&mut ctx.symbols));
     doc.metadata.embedded_files = std::mem::take(&mut ctx.embedded_files);
     ctx.report.pages = doc.pages.len();
@@ -2874,6 +2884,44 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The fill and outline new graphics get, from the file's default
+    /// graphic style: the first style of fill and outline alone with no
+    /// parent (#6296: a .cdr opened with the built-in defaults whatever
+    /// it held). `None` when there is no such style, when its fill or
+    /// outline is not in the file, when it holds neither a fill nor an
+    /// outline (files written before kept none), or when it holds the
+    /// built-in defaults (which then stay as they are, following the
+    /// drawing's colour mode).
+    fn default_graphic(&self) -> Option<tracedraw_core::document::DefaultProperties> {
+        let (_, rec) = self
+            .styles
+            .iter()
+            .filter(|(_, r)| r.sections == 1 && r.parent == 0)
+            .min_by_key(|(id, _)| **id)?;
+        let fill = self.fills.get(&rec.style.fill_id?)?.fill.clone();
+        let stroke = self.outlines.get(&rec.style.outl_id?)?.stroke.clone();
+        // No fill and no outline is what files written before kept
+        // (#6296), whatever their defaults were.
+        if matches!(fill, Fill::None) && stroke.is_none() {
+            return None;
+        }
+        let read = tracedraw_core::document::DefaultProperties {
+            fill: fill.clone(),
+            stroke: stroke.clone(),
+            follow: None,
+        };
+        if crate::write::built_in_graphic_defaults(&read) {
+            return None;
+        }
+        Some(tracedraw_core::document::DefaultProperties {
+            fill,
+            stroke,
+            // The colours as the file gives them, not turned to the
+            // drawing's black.
+            follow: Some(tracedraw_core::document::FollowBlack::default()),
+        })
+    }
+
     /// Properties of a style and its ancestors, nearest first.
     fn style_defaults(&self, style_id: u32) -> RunStyle {
         let mut out = RunStyle::default();
@@ -2949,6 +2997,10 @@ impl<'a> Ctx<'a> {
             for tag in tags {
                 span.set_feature(tag, Some(true));
             }
+        }
+        // A variable font's axes set on the text (#6364).
+        for (tag, value) in style.font_axes.iter().flatten() {
+            span.set_variation(tag, Some(*value));
         }
         // Range kerning (#5578), kept as a fraction of the space, the
         // span's as a share of the em: the space of the common sans faces
@@ -4085,12 +4137,24 @@ impl<'a> Ctx<'a> {
                     Some(Shape {
                         kind:
                             ShapeKind::Text {
-                                spans, align: a, para, ..
+                                mut spans,
+                                align: a,
+                                para,
+                                ..
                             },
+                        fill: colour,
                         ..
                     }) => {
                         // (A text of no letters can come as an empty run.)
                         if spans.iter().any(|s| !s.text.is_empty()) {
+                            // The text object's own fill is the colour of
+                            // its letters that set none of their own; a
+                            // cell's text keeps only its runs, so it goes
+                            // on them (white and red figures came out
+                            // black, #6223).
+                            for s in spans.iter_mut().filter(|s| s.fill.is_none()) {
+                                s.fill = Some(colour.clone());
+                            }
                             text = spans;
                         }
                         align = a;
@@ -4124,23 +4188,53 @@ impl<'a> Ctx<'a> {
             return None;
         }
 
-        // The grid lines: every edge of a cell, those closer than a
-        // hundredth of a millimetre taken as one.
+        // The grid lines: every cell's top left corner, which its own
+        // matrix places, those closer than a hundredth of a millimetre
+        // taken as one; then the right and bottom edges that are not
+        // already such a line. A cell's far edge can miss the next
+        // cell's corner by a few hundredths of a millimetre (its outline
+        // is rounded on its own), so edges as close as `NEAR` are the
+        // same line: one stray line split each row in two and left the
+        // cells' text and fill out (#6223).
         const SAME: f64 = 0.01;
-        let lines = |mut v: Vec<f64>| {
+        const NEAR: f64 = 0.05;
+        let lines = |starts: Vec<f64>, ends: Vec<f64>| {
+            let mut v = starts;
             v.sort_by(f64::total_cmp);
             v.dedup_by(|b, a| (*b - *a).abs() < SAME);
+            let mut far: Vec<f64> = ends
+                .into_iter()
+                .filter(|e| v.iter().all(|l| (*l - *e).abs() >= NEAR))
+                .collect();
+            far.sort_by(f64::total_cmp);
+            far.dedup_by(|b, a| (*b - *a).abs() < NEAR);
+            v.extend(far);
+            v.sort_by(f64::total_cmp);
             v
         };
-        let xs = lines(read.iter().flat_map(|c| [c.rect.x0, c.rect.x1]).collect());
+        let xs = lines(
+            read.iter().map(|c| c.rect.x0).collect(),
+            read.iter().map(|c| c.rect.x1).collect(),
+        );
         // Rows count down from the top edge.
-        let mut ys = lines(read.iter().flat_map(|c| [c.rect.y0, c.rect.y1]).collect());
+        let mut ys = lines(
+            read.iter().map(|c| c.rect.y1).collect(),
+            read.iter().map(|c| c.rect.y0).collect(),
+        );
         ys.reverse();
         if xs.len() < 2 || ys.len() < 2 || xs.len() > TABLE_MAX_LINES || ys.len() > TABLE_MAX_LINES
         {
             return None;
         }
-        let line = |v: &[f64], x: f64| v.iter().position(|l| (*l - x).abs() < SAME);
+        // The line an edge lies on: the nearest one, within `NEAR`.
+        let line = |v: &[f64], x: f64| {
+            v.iter()
+                .enumerate()
+                .map(|(i, l)| (i, (*l - x).abs()))
+                .filter(|(_, d)| *d < NEAR)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
         let (cols, rows) = (xs.len() - 1, ys.len() - 1);
 
         // The border most cells have is the table's; the others keep
@@ -5467,6 +5561,7 @@ impl<'a> Ctx<'a> {
         let mut hidden = false;
         let mut wrap_style: Option<u32> = None;
         let mut wrap_offset: Option<u32> = None;
+        let mut winding: Option<u32> = None;
         let mut coords: Option<Arg> = None;
         let mut polygon: Option<PolygonInfo> = None;
         let mut style_id: Option<u32> = None;
@@ -5566,6 +5661,7 @@ impl<'a> Ctx<'a> {
                 ARG_HIDDEN => hidden = self.reader_at(d, arg.off).u32().is_some_and(|h| h != 0),
                 ARG_WRAP_STYLE => wrap_style = self.reader_at(d, arg.off).u32(),
                 ARG_WRAP_OFFSET => wrap_offset = self.reader_at(d, arg.off).u32(),
+                ARG_WINDING => winding = self.reader_at(d, arg.off).u32(),
                 ARG_MESH if kind_code == OBJ_MESH => mesh = Some(*arg),
                 _ => {}
             }
@@ -5958,15 +6054,25 @@ impl<'a> Ctx<'a> {
         shape.visible = !hidden;
         // Paragraph text keeps away from an object that wraps it (#4142):
         // the text ran under such objects.
+        // A version 27 file keeps no style for the first one, round both
+        // sides, and names only the room kept free (#1238: a picture at
+        // the right edge of its frame, the text beside it on its left in
+        // the program that saved it, left running under it).
+        let wrap_style = wrap_style.or(wrap_offset.map(|_| 1));
         if let Some(code) = wrap_style.filter(|&c| c != 0) {
             use tracedraw_core::text_flow::{TextWrap, WrapMode, WrapSide};
             // 1 to 3 along the outline, 4 to 7 along the bounding box;
             // round both sides, then the left, then the right, then above
-            // and below (1, 2 and 4 seen, #4142 and #4162).
+            // and below (1, 2 and 4 seen, #4142 and #4162). 3 puts the text
+            // on the object's left as well: a version 27 picture at the
+            // right edge of its frame with 3 has the lines beside it on its
+            // left in the program that saved it, where text on its right
+            // alone would have run below it (#1238); so it goes round both
+            // sides until a file shows it on one side only.
             let (mode, side) = match code {
                 1 => (WrapMode::Contour, WrapSide::Straddle),
                 2 => (WrapMode::Contour, WrapSide::Left),
-                3 => (WrapMode::Contour, WrapSide::Right),
+                3 => (WrapMode::Contour, WrapSide::Straddle),
                 4 => (WrapMode::Square, WrapSide::Straddle),
                 5 => (WrapMode::Square, WrapSide::Left),
                 6 => (WrapMode::Square, WrapSide::Right),
@@ -6045,7 +6151,11 @@ impl<'a> Ctx<'a> {
             crate::bitmap_effects::apply(style, self.v, &mut shape, &mut self.report);
         }
         // Version 16+: the fill's winding (#1919): "1" fills nonzero.
-        if style_string.as_deref().and_then(text::object_fill_winding) == Some(true) {
+        // Argument 14001 says the same, also before version 16, where
+        // there is no style string (#6382).
+        if style_string.as_deref().and_then(text::object_fill_winding) == Some(true)
+            || winding == Some(1)
+        {
             shape.fill_rule = tracedraw_core::shaping::FillRule::NonZero;
         }
         if let Some(d) = distortion {
@@ -6427,7 +6537,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// A paragraph text placed inside an object (#5502) lies in the
-    /// object's box less [`TEXT_IN_OBJECT_MARGIN_MM`] on every side: the
+    /// object's box less [`TEXT_IN_OBJECT_MARGIN_MM`] on every side (or,
+    /// in a closed one, inside its outline, as text put inside a shape): the
     /// file keeps its frame as large as the object with its outline, so
     /// the text of a square with a 2.5 mm outline outside it started on
     /// the outline. Texts turned or skewed keep their frame.
@@ -6457,19 +6568,33 @@ impl<'a> Ctx<'a> {
         for (t, o) in pairs {
             use tracedraw_core::geometry::Shape as _;
             let b = shapes[o].page_path().bounding_box();
-            let m = TEXT_IN_OBJECT_MARGIN_MM;
+            let [a, bb, c, d, ..] = shapes[t].transform.as_coeffs();
+            if (a - 1.0).abs() > 1e-9 || bb.abs() > 1e-9 || c.abs() > 1e-9 || (d - 1.0).abs() > 1e-9 {
+                continue;
+            }
+            // A closed object: the lines follow its outline, not only its
+            // box, kept off the outline as text put inside a shape is (the
+            // texts of a version 25 file's speech balloons ran over the
+            // balloons' tails and out of their round corners, discussion
+            // #5749). The frame is then the object's whole box, as there.
+            let object = shapes[o].id;
+            let closed = shapes[o]
+                .page_path()
+                .elements()
+                .iter()
+                .any(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath));
+            let m = if closed { 0.0 } else { TEXT_IN_OBJECT_MARGIN_MM };
             let (w, h) = (b.width() - 2.0 * m, b.height() - 2.0 * m);
             if !(w > 0.0 && h > 0.0) {
                 continue;
             }
             let text = &mut shapes[t];
-            let [a, bb, c, d, ..] = text.transform.as_coeffs();
-            if (a - 1.0).abs() > 1e-9 || bb.abs() > 1e-9 || c.abs() > 1e-9 || (d - 1.0).abs() > 1e-9 {
-                continue;
-            }
-            if let ShapeKind::Text { origin, frame, .. } = &mut text.kind {
+            if let ShapeKind::Text { origin, frame, para, .. } = &mut text.kind {
                 *frame = Some(Size::new(w, h));
                 *origin = Point::new(0.0, -h);
+                if closed {
+                    para.inside = Some(object);
+                }
                 text.transform = Affine::translate((b.x0 + m, b.y1 - m));
             }
         }
@@ -13143,7 +13268,7 @@ pub(crate) mod tests {
     /// file keeps free; an object without them does not.
     #[test]
     fn text_wrap_round_an_object_is_read() {
-        let read = |wrap: Option<(u32, u32)>| {
+        let read = |wrap: Option<(Option<u32>, u32)>| {
             let mut c = f64s(&[254000.0, 127000.0]);
             c.extend_from_slice(&f64s(&[1.0, 1.0]));
             c.extend_from_slice(&[0; 8]);
@@ -13153,7 +13278,9 @@ pub(crate) mod tests {
             }
             let mut args = vec![(ARG_COORDS, c)];
             if let Some((style, offset)) = wrap {
-                args.push((ARG_WRAP_STYLE, style.to_le_bytes().to_vec()));
+                if let Some(style) = style {
+                    args.push((ARG_WRAP_STYLE, style.to_le_bytes().to_vec()));
+                }
                 args.push((ARG_WRAP_OFFSET, offset.to_le_bytes().to_vec()));
             }
             let obj = list(
@@ -13174,14 +13301,14 @@ pub(crate) mod tests {
             let s = first_shape(&doc);
             (s.wrap_text, s.wrap_style)
         };
-        let (on, style) = read(Some((1, 20000)));
+        let (on, style) = read(Some((Some(1), 20000)));
         assert!(on);
         assert!((style.offset - 2.0).abs() < 1e-9, "{style:?}");
         assert_eq!(style.side, tracedraw_core::text_flow::WrapSide::Straddle);
         assert_eq!(style.mode, tracedraw_core::text_flow::WrapMode::Contour);
         // 2 keeps to the outline on the object's left, 4 to the box
         // (#4162).
-        let (_, two) = read(Some((2, 25400)));
+        let (_, two) = read(Some((Some(2), 25400)));
         assert_eq!(
             (two.mode, two.side),
             (
@@ -13189,11 +13316,21 @@ pub(crate) mod tests {
                 tracedraw_core::text_flow::WrapSide::Left
             )
         );
-        let (_, four) = read(Some((4, 14000)));
+        let (_, four) = read(Some((Some(4), 14000)));
         assert_eq!(four.mode, tracedraw_core::text_flow::WrapMode::Square);
         assert!((four.offset - 1.4).abs() < 1e-9);
+        // 3 has the text on the object's left too: a picture at the right
+        // edge of its frame in a version 27 book (#1238).
+        let (_, three) = read(Some((Some(3), 25400)));
+        assert_eq!(three.side, tracedraw_core::text_flow::WrapSide::Straddle);
         assert!(!read(None).0);
-        assert!(!read(Some((0, 20000))).0);
+        assert!(!read(Some((Some(0), 20000))).0);
+        // Only the room kept free, as a version 27 book holds it for a
+        // picture the text runs round on both sides (#1238).
+        let (on, alone) = read(Some((None, 25400)));
+        assert!(on);
+        assert_eq!(alone.side, tracedraw_core::text_flow::WrapSide::Straddle);
+        assert!((alone.offset - 2.54).abs() < 1e-9);
     }
 
     /// A radius the file gives as a length is the corner's size on the
@@ -18066,6 +18203,16 @@ pub(crate) mod tests {
     /// `cells`: left, top (down from the table's top left corner, in
     /// coordinate units), width, height, fill id, text.
     fn table_group(v: u16, at: (f64, f64), cells: &[(i32, i32, i32, i32, u32, &str)]) -> Vec<u8> {
+        table_group_text_fill(v, at, cells, None)
+    }
+
+    /// [`table_group`] whose cells' texts have the fill `text_fill`.
+    fn table_group_text_fill(
+        v: u16,
+        at: (f64, f64),
+        cells: &[(i32, i32, i32, i32, u32, &str)],
+        text_fill: Option<u32>,
+    ) -> Vec<u8> {
         let table_id = [
             0xf8, 0xc3, 0x15, 0x2b, 0x26, 0x21, 0xa5, 0x40, 0x85, 0x15, 0x71, 0xea, 0x17, 0x43,
             0xcd, 0x20,
@@ -18112,7 +18259,13 @@ pub(crate) mod tests {
                 b"obj ",
                 &[
                     own(
-                        loda(OBJ_PARAGRAPH_TEXT, &[(ARG_COORDS, frame)]),
+                        match text_fill {
+                            Some(f) => loda(
+                                OBJ_PARAGRAPH_TEXT,
+                                &[(ARG_COORDS, frame), (ARG_FILL, u32s(&[f]))],
+                            ),
+                            None => loda(OBJ_PARAGRAPH_TEXT, &[(ARG_COORDS, frame)]),
+                        },
                         [1.0, 0.0, cx + 20_000.0, 0.0, 1.0, cy - 20_000.0],
                     ),
                     chunk(b"txsm", &txsm7(v, true, styles, text)),
@@ -18213,6 +18366,65 @@ pub(crate) mod tests {
         assert_eq!((t.rows(), t.cols()), (1, 2));
         assert!(t.cells.iter().all(|c| c.text.is_empty()));
         assert!(near(t.padding, 2.0), "{}", t.padding);
+    }
+
+    /// A table whose cells' far edges miss the next cell's corner by a
+    /// hundredth of a millimetre or two keeps one row per row, each cell
+    /// with its text and fill, and the texts keep their colour (#6223):
+    /// the stray lines split the rows and left every second cell out, and
+    /// the figures came out black.
+    #[test]
+    fn table_cells_a_little_off_the_grid_keep_their_text_fill_and_colour() {
+        let v = 14;
+        // One column, four rows of 10 mm; the second and fourth start
+        // 0.015 mm below where the row above them ends.
+        let cells = [
+            (0, 0, 300_000, 100_000, 9, "A"),
+            (0, 100_150, 300_000, 99_850, 0, "11"),
+            (0, 200_000, 300_100, 100_000, 9, "B"),
+            (0, 300_150, 300_000, 99_850, 0, "22"),
+        ];
+        let body = [
+            chunk(b"mcfg", &mcfg(v, 2_100_000, 2_970_000)),
+            chunk(b"fild", &solid_fild_v13(9, (0, 0, 255))),
+            chunk(b"fild", &solid_fild_v13(5, (255, 0, 0))),
+            chunk(b"outl", &outl_v13(7, 0, 0)),
+            chunk(b"font", &font_chunk(0, "Arial")),
+            list(
+                b"page",
+                &list(
+                    b"layr",
+                    &table_group_text_fill(v, (0.0, 0.0), &cells, Some(5)),
+                ),
+            ),
+        ]
+        .concat();
+        let (doc, rep) = parse(&riff(b"CDRE", &body), v);
+        assert_eq!(rep.skipped_objects, 0, "{:?}", rep.warnings);
+        let ShapeKind::Table(t) = &first_shape(&doc).kind else {
+            panic!("not a table");
+        };
+        assert_eq!((t.rows(), t.cols()), (4, 1), "{:?}", t.row_heights);
+        let cell = |r| &t.cells[t.cell_index(r, 0).expect("a cell")];
+        for (r, want, filled) in [
+            (0, "A", true),
+            (1, "11", false),
+            (2, "B", true),
+            (3, "22", false),
+        ] {
+            let c = cell(r);
+            let text: String = c.text.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(text, want, "row {r}");
+            assert_eq!(c.fill.is_some(), filled, "row {r}");
+            assert!(
+                c.text.iter().all(|s| matches!(
+                    &s.fill,
+                    Some(Fill::Solid(k)) if *k == Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }
+                )),
+                "row {r}: {:?}",
+                c.text.iter().map(|s| &s.fill).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// A group that is not a table (no layout record) stays a group, and
@@ -19008,6 +19220,39 @@ pub(crate) mod tests {
             read(&format!(r#"{{"fill":{{{colour},"type":"1"}}}}"#)),
             FillRule::EvenOdd
         );
+    }
+
+    /// Argument 14001 of a curve is its fill rule, also before version
+    /// 16 where no style string holds it (#6382): lettering turned into
+    /// curves and saved as version 15 holds 1 there and opened with
+    /// white gaps where its letters overlap. Left out, or 0, the curve
+    /// fills even-odd as before.
+    #[test]
+    fn argument_14001_is_the_curve_fill_rule_before_version_16() {
+        use tracedraw_core::shaping::FillRule;
+        let read = |v: u16, winding: Option<u32>| {
+            let mut coords = u32s(&[5]);
+            coords.extend_from_slice(&i32s(&[0, 0, 254000, 0, 254000, 254000, 0, 254000, 0, 0]));
+            coords.extend_from_slice(&[0x08, 0x40, 0x40, 0x40, 0x48]);
+            let mut args = vec![(ARG_COORDS, coords)];
+            if let Some(w) = winding {
+                args.insert(0, (ARG_WINDING, u32s(&[w])));
+            }
+            let obj = list(b"obj ", &chunk(b"loda", &loda(OBJ_CURVE, &args)));
+            let body = [
+                chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+                list(b"page", &list(b"layr", &obj)),
+            ]
+            .concat();
+            let (doc, rep) = parse(&riff(b"CDRF", &body), v);
+            assert_eq!(rep.shapes, 1, "{:?}", rep.warnings);
+            first_shape(&doc).fill_rule
+        };
+        for v in [13u16, 15, 27] {
+            assert_eq!(read(v, Some(1)), FillRule::NonZero, "version {v}");
+            assert_eq!(read(v, Some(0)), FillRule::EvenOdd, "version {v}");
+            assert_eq!(read(v, None), FillRule::EvenOdd, "version {v}");
+        }
     }
 
     /// A version 22 picture whose graded transparency fades out over the

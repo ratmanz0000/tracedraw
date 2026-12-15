@@ -259,7 +259,31 @@ pub fn document_palette(bytes: &[u8], container: &Container) -> Vec<(String, Col
 /// The colours of a palette XML document, in order.
 pub fn parse_palette_xml(xml: &str) -> Vec<(String, Color)> {
     let mut out = Vec::new();
+    // The named inks the palette's colours are tints of (#5893): each
+    // `<cs name="PANTONE 185 C">` of `<colorspaces>` holds the ink's
+    // CMYK (and RGB) colour, which are not colours of the palette.
+    let mut inks = std::collections::HashMap::new();
     let mut rest = xml;
+    if let (Some(a), Some(b)) = (xml.find("<colorspaces"), xml.find("</colorspaces>")) {
+        if a < b {
+            let mut spaces = &xml[a..b];
+            while let Some(at) = spaces.find("<cs ") {
+                spaces = &spaces[at + 4..];
+                let end = spaces.find('>').unwrap_or(spaces.len());
+                let name = attribute(&spaces[..end], "name").unwrap_or_default();
+                let body_end = spaces.find("</cs>").unwrap_or(spaces.len());
+                let body = &spaces[..body_end];
+                if let Some((_, Color::Cmyk { c, m, y, k })) = parse_palette_xml(body)
+                    .into_iter()
+                    .find(|(_, c)| matches!(c, Color::Cmyk { .. }))
+                {
+                    inks.insert(name.to_ascii_uppercase(), [c, m, y, k]);
+                }
+                spaces = &spaces[body_end..];
+            }
+            rest = &xml[b..];
+        }
+    }
     while let Some(at) = rest.find("<color ") {
         rest = &rest[at + 7..];
         let end = rest.find('>').unwrap_or(rest.len());
@@ -277,6 +301,19 @@ pub fn parse_palette_xml(xml: &str) -> Vec<(String, Color)> {
             .map(|v| v.clamp(0.0, 1.0))
             .collect();
         let color = match (cs.as_str(), tints.as_slice()) {
+            // A tint of a named ink of `<colorspaces>`: a spot colour, its
+            // ink found by name in the drawing's inks (`ink` 0 until then).
+            (name, [t]) if inks.contains_key(name) => {
+                let [c, m, y, k] = inks[name];
+                Color::Spot {
+                    ink: 0,
+                    tint: *t,
+                    c,
+                    m,
+                    y,
+                    k,
+                }
+            }
             ("CMYK", [c, m, y, k]) => Color::Cmyk {
                 c: *c,
                 m: *m,
@@ -619,6 +656,19 @@ mod tests {
         assert!(matches!(p[4].1, Color::Yiq { .. }));
         assert!(matches!(p[5].1, Color::Gray { .. }));
         assert_eq!(p[6].1, Color::Registration);
+    }
+
+    #[test]
+    fn document_palette_tints_of_named_inks_are_spot_colours() {
+        // A version 22 document palette (#5893): two inks under
+        // `<colorspaces>`, three colours that are tints of them.
+        let xml = r#"<?xml version="1.0"?>
+<palette guid="fa95b804-1a78-4df4-886f-8ab55b1bacd2" name="Document Palette"><colorspaces><cs name="PANTONE 185 C" fixedID="0" version="1500"><color cs="CMYK" tints="0,0.92,0.76,0"/><color cs="RGB" tints="0.901961,0.05098,0.180392"/></cs><cs name="PANTONE 300 C" fixedID="1" version="1500"><color cs="CMYK" tints="1,0.42,0,0"/><color cs="RGB" tints="0,0.431373,0.780392"/></cs></colorspaces><colors><page><color cs="PANTONE 185 C" name="PANTONE 185 C" tints="1" originalPaletteGuid="x"/><color cs="PANTONE 185 C" name="PANTONE 185 C" tints="0.5" originalPaletteGuid="x"/><color cs="PANTONE 300 C" name="PANTONE 300 C" tints="1" originalPaletteGuid="x"/></page></colors></palette>"#;
+        let p = parse_palette_xml(xml);
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert_eq!(p[1].0, "PANTONE 185 C");
+        assert!(matches!(p[1].1, Color::Spot { ink: 0, tint, m, .. } if tint == 0.5 && m == 0.92));
+        assert!(matches!(p[2].1, Color::Spot { c, m, .. } if c == 1.0 && m == 0.42));
     }
 
     #[test]

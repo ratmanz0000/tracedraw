@@ -1403,6 +1403,13 @@ impl Writer<'_> {
             }
             PathEl::LineTo(p) => cur.push(p),
             PathEl::ClosePath => {
+                // A closed polyline joins its last vertex to its first:
+                // a last vertex back on the first (an ellipse's last
+                // curve ends there) made a zero-length closing segment
+                // (#6291).
+                if cur.len() > 2 && cur.first().zip(cur.last()).is_some_and(|(a, b)| (*a - *b).hypot() < 1e-9) {
+                    cur.pop();
+                }
                 closed = true;
                 flush(&mut cur, true, &mut out);
                 closed = false;
@@ -1456,8 +1463,9 @@ impl Writer<'_> {
         self.pair(210, "0");
         self.pair(220, "0");
         self.pair(230, "1");
-        // Planar; a closed subpath's ends meet at its first node.
-        self.pair(70, "8");
+        // Planar, and closed when the subpath is: its ends meet at its
+        // first node, and a reader takes it for a closed vector (#6291).
+        self.pair(70, if sub.closed { "9" } else { "8" });
         self.pair(71, "3");
         self.pair(72, &(3 * n + 5).to_string());
         self.pair(73, &(3 * n + 1).to_string());
@@ -2835,6 +2843,42 @@ mod tests {
             (bb.width() - want.width()).abs() < 0.05 && (bb.height() - want.height()).abs() < 0.05,
             "{bb:?} {want:?}"
         );
+    }
+
+    /// #6291: a closed outline goes out as a closed vector in every
+    /// curve mode, the closed flag set, and reads back closed; as lines,
+    /// an ellipse has no last vertex doubled on its first.
+    #[test]
+    fn closed_outlines_export_closed_in_every_curve_mode() {
+        let mut doc = Document::new("t", Size::new(100.0, 100.0));
+        let mut ids = doc.ids().clone();
+        let mut s = Shape::new(
+            ids.shape(),
+            ShapeKind::Ellipse {
+                rect: Rect::new(10.0, 10.0, 60.0, 40.0),
+                arc: None,
+            },
+        );
+        s.fill = Fill::None;
+        s.stroke = Some(Stroke::new(Color::BLACK, 0.5));
+        doc.pages[0].layers[0].shapes = vec![s];
+        doc.set_ids(ids);
+        for curves in [DxfCurves::Arcs, DxfCurves::Splines, DxfCurves::Lines] {
+            let out = page_to_dxf_with(&doc, 0, &DxfOptions { curves, ..Default::default() });
+            let back = parse(&out, &mut IdSource::default()).expect("reparse");
+            assert_eq!(back.shapes.len(), 1, "{curves:?}");
+            assert!(
+                matches!(back.shapes[0].kind, ShapeKind::Path { closed: true, .. }),
+                "{curves:?}: {:?}",
+                back.shapes[0].kind
+            );
+        }
+        let e = doc.pages[0].layers[0].shapes[0].page_path();
+        let polys = DxfWriterProbe::polylines(&e, 0.05);
+        assert_eq!(polys.len(), 1);
+        let (pts, closed) = &polys[0];
+        assert!(*closed);
+        assert!((pts[0] - pts[pts.len() - 1]).hypot() > 1e-6, "last vertex doubled on the first");
     }
 
     struct DxfWriterProbe;

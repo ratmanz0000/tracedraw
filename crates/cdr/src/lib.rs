@@ -346,6 +346,14 @@ pub fn open_bytes_keeping(
     )?;
     let riff = Arc::new(container::riff_stream(bytes, &container)?);
     let externals = container::external_streams(bytes, &container);
+    // Spot colours of libraries the style strings name in full (#5893).
+    let mut named_spots = Default::default();
+    if container.version.0 >= 16 {
+        spot::named_library_colours(&riff, &mut named_spots);
+        for e in &externals {
+            spot::named_library_colours(e, &mut named_spots);
+        }
+    }
     let root = riff::parse_with_externals(&riff, externals, container.version.0)?;
     let cmyk_profile = container::cmyk_profile(bytes, &container);
     // Blends TraceDraw saved as groups open live again (#986).
@@ -382,19 +390,28 @@ pub fn open_bytes_keeping(
         container::previews_show_spreads(bytes, &container),
     );
     doc_report.0.title = title.to_string();
-    let palette_named = container::document_palette(bytes, &container);
-    doc_report.0.palette = palette_named.iter().map(|(_, c)| *c).collect();
-    for ink in &mut doc_report.0.inks {
-        if let Some((_, tracedraw_core::Color::Cmyk { c, m, y, k })) =
-            palette_named.iter().find(|(n, _)| n.eq_ignore_ascii_case(&ink.name))
-        {
-            ink.cmyk = [*c, *m, *y, *k];
+    let named_inks = spot::name_library_inks(&mut doc_report.0, &named_spots);
+    if !named_inks.is_empty() {
+        let left = doc_report.0.inks.len() - named_inks.len();
+        doc_report
+            .1
+            .warnings
+            .retain(|w| !w.ends_with("the file names them by number only"));
+        if left > 0 {
+            doc_report.1.warn(format!(
+                "{left} spot colour(s) from colour libraries: the file names them by number only"
+            ));
         }
     }
+    let palette = container::document_palette(bytes, &container);
+    doc_report.0.palette = palette
+        .into_iter()
+        .map(|(name, c)| spot::palette_ink(&mut doc_report.0, &name, c))
+        .collect();
     // Spot library colours take what the file's page preview shows; a
     // version 3 file's thumbnail (`imhd`, a `.bmp` of the drawing) serves
     // the same way.
-    if !doc_report.0.inks.is_empty() {
+    if !doc_report.0.inks.is_empty() && named_inks.len() < doc_report.0.inks.len() {
         let thumbnail = || {
             let mut found = None;
             root.root.walk(&mut |c, _| {
@@ -424,7 +441,7 @@ pub fn open_bytes_keeping(
             container::page_preview(bytes, &container).or_else(disp)
         };
         if let Some(preview) = preview {
-            let n = spot::colours_from_preview(&mut doc_report.0, &preview);
+            let n = spot::colours_from_preview_except(&mut doc_report.0, &preview, &named_inks);
             if n > 0 {
                 doc_report.1.warn(format!(
                     "{n} spot colour(s) take their look from the file's preview"

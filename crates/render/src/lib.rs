@@ -5528,7 +5528,23 @@ impl Renderer<'_> {
             return;
         }
         // Characters with their own fill or outline: one text a look.
-        if let Some(parts) = shape.text_parts() {
+        // The drop shadow is the whole text's, cast once beneath the
+        // parts: the first part kept it, so only its characters cast one
+        // (#6408).
+        if let Some(mut parts) = shape.text_parts() {
+            if let Some(sh) = shape.shadow.as_ref() {
+                if !self.flags.wireframe
+                    && sh.opacity > 0.0
+                    && shape.visible
+                    && shape.opacity > 0.0
+                {
+                    let page_path = (parent * shape.transform) * shape.local_path();
+                    self.draw_object_shadow(sh, shape, parent, &page_path);
+                }
+                for p in &mut parts {
+                    p.shadow = None;
+                }
+            }
             self.draw_text_decorations(shape, parent);
             for p in &parts {
                 self.draw_shape(p, parent);
@@ -5912,6 +5928,8 @@ impl Renderer<'_> {
                 let mut paint = Paint::default();
                 paint.anti_alias = self.flags.anti_alias;
                 paint.set_color_rgba8(208, 208, 208, 255);
+                // Over the objects beneath without hiding them (#6383).
+                paint.blend_mode = tiny_skia::BlendMode::Multiply;
                 self.pixmap
                     .fill_path(&sk, &paint, FillRule::Winding, Transform::identity(), None);
                 // Corner to corner, the mark of a picture left out
@@ -6574,14 +6592,7 @@ impl Renderer<'_> {
                 opacity,
                 ..Default::default()
             };
-            self.pixmap.draw_pixmap(
-                x as i32,
-                y as i32,
-                layer.as_ref(),
-                &paint,
-                Transform::identity(),
-                None,
-            );
+            draw_sparse_layer(self.pixmap, (x as i32, y as i32), &layer, &paint);
         }
     }
 
@@ -6616,13 +6627,26 @@ impl Renderer<'_> {
         let t = Transform::from_row(m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32);
         let mut paint = Paint::default();
         paint.anti_alias = self.flags.anti_alias;
+        // Enlarged, it keeps square pixels as in the normal view: with
+        // Smooth enlarged pictures off, and a black and white picture
+        // always (#6289, #4989, #2922).
+        let enlarged = m[0].hypot(m[1]).min(m[2].hypot(m[3])) > 1.0;
+        let quality = if level == 0 && enlarged && (png_is_black_white(png) || !self.flags.smooth_bitmaps) {
+            tiny_skia::FilterQuality::Nearest
+        } else {
+            tiny_skia::FilterQuality::Bilinear
+        };
         paint.shader = tiny_skia::Pattern::new(
             pale.as_ref(),
             SpreadMode::Pad,
-            tiny_skia::FilterQuality::Bilinear,
+            quality,
             1.0,
             t,
         );
+        // Multiplied over what is drawn already: on the paper it shows
+        // as before, and the hairlines of the objects beneath it stay in
+        // view (#6383).
+        paint.blend_mode = tiny_skia::BlendMode::Multiply;
         self.pixmap.fill_path(sk, &paint, FillRule::Winding, Transform::identity(), None);
         true
     }
@@ -9357,40 +9381,41 @@ impl Renderer<'_> {
                     "patb|{:x}|{placement:?}|{tile:?}|{level}|{tw}x{th}",
                     png.buffer_id()
                 ));
-                if let Some(pm) = procedural_cache_get(&key) {
-                    return Some((pm, px_to_unit(tw, th)));
-                }
-                let mut pm = Pixmap::new(tw, th)?;
-                let unit_to_px = px_to_unit(tw, th).inverse();
-                let paint = tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bilinear,
-                    ..Default::default()
-                };
-                let picture = Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih));
-                for copy in placement.tile_copies(tile) {
-                    let t = unit_to_px * cell_inv * copy * content;
-                    if !copy_shows(t, picture, tw, th) {
-                        continue;
+                // The bands of one render ask for the same cell at once:
+                // the first works it out, the others wait and take it
+                // (#6212).
+                let pm = procedural_cached(&key, || {
+                    let mut pm = Pixmap::new(tw, th)?;
+                    let unit_to_px = px_to_unit(tw, th).inverse();
+                    let paint = tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    };
+                    let picture = Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih));
+                    for copy in placement.tile_copies(tile) {
+                        let t = unit_to_px * cell_inv * copy * content;
+                        if !copy_shows(t, picture, tw, th) {
+                            continue;
+                        }
+                        let c = t.as_coeffs();
+                        pm.draw_pixmap(
+                            0,
+                            0,
+                            img.as_ref().as_ref(),
+                            &paint,
+                            Transform::from_row(
+                                c[0] as f32,
+                                c[1] as f32,
+                                c[2] as f32,
+                                c[3] as f32,
+                                c[4] as f32,
+                                c[5] as f32,
+                            ),
+                            None,
+                        );
                     }
-                    let c = t.as_coeffs();
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        img.as_ref().as_ref(),
-                        &paint,
-                        Transform::from_row(
-                            c[0] as f32,
-                            c[1] as f32,
-                            c[2] as f32,
-                            c[3] as f32,
-                            c[4] as f32,
-                            c[5] as f32,
-                        ),
-                        None,
-                    );
-                }
-                let pm = Arc::new(pm);
-                procedural_cache_put(key, pm.clone());
+                    Some(pm)
+                })?;
                 Some((pm, px_to_unit(tw, th)))
             }
             tracedraw_core::Pattern::Vector {
@@ -11012,6 +11037,74 @@ pub fn merge_blend(merge: tracedraw_core::live::MergeMode) -> tiny_skia::BlendMo
         M::ColorDodge => B::ColorDodge,
         M::ColorBurn => B::ColorBurn,
         M::Exclusion => B::Exclusion,
+    }
+}
+
+/// Rows of a sparse layer [`draw_sparse_layer`] draws together.
+const SPARSE_BAND: usize = 16;
+
+/// Draw the premultiplied `layer` over `target` at the whole-pixel
+/// offset `at` with `paint`, as `draw_pixmap` does, laying over only the
+/// parts of it that hold any ink (#5772). A layer of an object at its
+/// opacity is mostly clear (thin outlines, curves far apart); a clear
+/// pixel leaves the target as it is, so drawing each band of rows only
+/// from its first to its last inked pixel gives the same pixels, without
+/// sending the clear ones through the general sampler. Small or dense
+/// layers are drawn whole.
+fn draw_sparse_layer(
+    target: &mut Pixmap,
+    at: (i32, i32),
+    layer: &Pixmap,
+    paint: &tiny_skia::PixmapPaint,
+) {
+    let (w, h) = (layer.width() as usize, layer.height() as usize);
+    let whole = |target: &mut Pixmap| {
+        target.draw_pixmap(at.0, at.1, layer.as_ref(), paint, Transform::identity(), None);
+    };
+    if w * h < 128 * 128 || paint.blend_mode != tiny_skia::BlendMode::SourceOver {
+        whole(target);
+        return;
+    }
+    let px = layer.pixels();
+    let mut bands: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut drawn = 0usize;
+    for y0 in (0..h).step_by(SPARSE_BAND) {
+        let y1 = (y0 + SPARSE_BAND).min(h);
+        let (mut lo, mut hi) = (w, 0);
+        for row in y0..y1 {
+            let line = &px[row * w..(row + 1) * w];
+            if let Some(first) = line.iter().position(|p| p.alpha() != 0) {
+                lo = lo.min(first);
+                let last = line.iter().rposition(|p| p.alpha() != 0).unwrap_or(first);
+                hi = hi.max(last + 1);
+            }
+        }
+        if lo < hi {
+            drawn += (hi - lo) * (y1 - y0);
+            bands.push((lo, y0, hi - lo, y1 - y0));
+        }
+    }
+    // Dense enough that the copies cost more than they save.
+    if drawn * 4 > w * h * 3 {
+        whole(target);
+        return;
+    }
+    for (bx, by, bw, bh) in bands {
+        let Some(rect) = tiny_skia::IntRect::from_xywh(bx as i32, by as i32, bw as u32, bh as u32)
+        else {
+            continue;
+        };
+        let Some(part) = layer.clone_rect(rect) else {
+            continue;
+        };
+        target.draw_pixmap(
+            at.0 + bx as i32,
+            at.1 + by as i32,
+            part.as_ref(),
+            paint,
+            Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -14201,6 +14294,45 @@ impl CutLens {
 mod tests {
 
     #[test]
+    fn a_sparse_layer_lays_over_the_same_pixels_as_drawn_whole() {
+        // Thin rings and specks on a mostly clear layer, at offsets that
+        // leave parts of it off the picture, over a busy backdrop.
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (lw, lh, at) in [(300u32, 220u32, (10, 15)), (257, 401, (-40, -7)), (512, 64, (120, 190))] {
+            let mut layer = Pixmap::new(lw, lh).expect("layer");
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            for _ in 0..12 {
+                let (cx, cy) = ((next() % lw) as f32, (next() % lh) as f32);
+                let r = 3.0 + (next() % 40) as f32;
+                paint.set_color_rgba8(next() as u8, next() as u8, next() as u8, 128 + (next() % 128) as u8);
+                if let Some(c) = tiny_skia::PathBuilder::from_circle(cx, cy, r) {
+                    let stroke = tiny_skia::Stroke { width: 1.3, ..Default::default() };
+                    layer.stroke_path(&c, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+            let mut back = Pixmap::new(400, 300).expect("back");
+            for (n, p) in back.pixels_mut().iter_mut().enumerate() {
+                let v = (n * 37 % 251) as u8;
+                *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v / 2, 255 - v, 255).expect("px");
+            }
+            for opacity in [1.0, 0.5, 0.37] {
+                let pp = tiny_skia::PixmapPaint { opacity, ..Default::default() };
+                let mut whole = back.clone();
+                whole.draw_pixmap(at.0, at.1, layer.as_ref(), &pp, Transform::identity(), None);
+                let mut sparse = back.clone();
+                draw_sparse_layer(&mut sparse, at, &layer, &pp);
+                assert!(whole.data() == sparse.data(), "{lw}x{lh} at {at:?}, opacity {opacity}");
+            }
+        }
+    }
+    #[test]
     fn mixed_compositing_snap_is_invariant_under_band_origin() {
         let bitmap = [1.0, 0.0, 0.0, 1.0, 5.5, 63.5];
         let (full, _) = snap_upright(bitmap, 16, 697, (0, 0)).unwrap();
@@ -16423,6 +16555,61 @@ mod tests {
         assert_eq!(pm.pixel(19, 86).unwrap().alpha(), 0);
     }
 
+    /// #6408: a text whose words have colours of their own casts its
+    /// drop shadow from all of its characters; only the first colour's
+    /// characters cast one.
+    #[test]
+    fn a_text_in_several_colours_casts_one_whole_shadow() {
+        tracedraw_core::document::text_outline::set(square_letters);
+        let mut a = tracedraw_core::TextSpan::new("a", "Any", 12.0);
+        a.fill = Some(Fill::Solid(Color::rgb8(255, 0, 0)));
+        let mut b = tracedraw_core::TextSpan::new("bcd", "Any", 12.0);
+        b.fill = Some(Fill::Solid(Color::rgb8(0, 0, 255)));
+        let mut t = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Text {
+                spans: vec![a, b],
+                origin: tracedraw_core::Point::ZERO,
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            },
+        );
+        t.transform = Affine::translate((10.0, 10.0));
+        t.fill = Fill::Solid(Color::BLACK);
+        t.stroke = None;
+        // Cast 40 mm up, clear of the letters, unblurred.
+        t.shadow = Some(tracedraw_core::Shadow {
+            opacity: 1.0,
+            blur: 0.0,
+            offset: tracedraw_core::geometry::Vec2::new(3.0, 40.0),
+            merge: tracedraw_core::live::MergeMode::Normal,
+            ..Default::default()
+        });
+        let (doc, page) = doc_with(vec![t]);
+        let opts = RenderOptions {
+            width: 100,
+            height: 100,
+            view: ViewTransform {
+                zoom: 1.0,
+                origin_x: 0.0,
+                origin_y: 100.0,
+                stretch_y: 1.0,
+            },
+            ..RenderOptions::default()
+        };
+        let pm = render_page(&doc, page, &opts).unwrap();
+        // The letters at x 10, 20, 30, 40 mm (y 86 on screen); their
+        // shadows 3 mm right and 40 mm up, at y 46.
+        assert_eq!(px(&pm, 14, 86), (255, 0, 0));
+        assert_eq!(px(&pm, 44, 86), (0, 0, 255));
+        for x in [17, 27, 37, 47] {
+            assert!(pm.pixel(x, 46).unwrap().alpha() > 200, "a shadow under the letter at {x}");
+        }
+        assert_eq!(pm.pixel(22, 46).unwrap().alpha(), 0, "none between the letters");
+    }
+
     /// A further fill paints over the fill, a further outline over the
     /// outline.
     #[test]
@@ -17734,6 +17921,41 @@ mod tests {
                 .unwrap();
             assert!(darkest < 120, "a diagonal at {x}, {y}: {darkest}");
         }
+    }
+
+    /// #6383: in the Wireframe view a picture over other objects leaves
+    /// their hairlines in view; on the paper it looks as before.
+    #[test]
+    fn wireframe_pictures_leave_the_outlines_beneath_in_view() {
+        let mut photo = Pixmap::new(2, 2).unwrap();
+        photo.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        let png = photo.encode_png().unwrap();
+        let mut picture = Shape::new(
+            ShapeId(2),
+            ShapeKind::Bitmap {
+                rect: Rect::new(10.0, 10.0, 90.0, 90.0),
+                width_px: 2,
+                height_px: 2,
+                png: png.into(),
+                fx: None,
+            },
+        );
+        picture.fill = Fill::None;
+        let beneath = rect(1, Rect::new(30.0, 30.0, 70.0, 70.0), Color::rgb8(255, 0, 0));
+        let opts = RenderOptions {
+            wireframe: true,
+            ..RenderOptions::default()
+        };
+        let (alone, page) = doc_with(vec![picture.clone()]);
+        let alone = render_page_image_with(&alone, page, 25.4, &opts).unwrap();
+        let (doc, page) = doc_with(vec![beneath, picture]);
+        let pm = render_page_image_with(&doc, page, 25.4, &opts).unwrap();
+        let pale = px(&alone, 50, 30).0;
+        // The hairline of the square's left side, beneath the picture.
+        let darkest = (28..=32).map(|x| px(&pm, x, 50).0).min().unwrap();
+        assert!(darkest + 60 < pale, "hairline beneath: {darkest} vs {pale}");
+        // Where nothing is beneath, the picture is as pale as alone.
+        assert_eq!(px(&pm, 50, 20), px(&alone, 50, 20));
     }
 
     #[test]
@@ -21053,6 +21275,134 @@ mod tests {
         assert!(mid.red() > edge.red() + 60, "{edge:?} {mid:?}");
     }
 
+    /// #6212: the bands of one render ask for the same pattern cell at
+    /// once; it is worked out once and every band gets that picture.
+    #[test]
+    fn bands_asking_for_one_cell_at_once_work_it_out_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let built = std::sync::Arc::new(AtomicUsize::new(0));
+        let key = &ProceduralKey::Picture("patb|test-6212|one cell".into());
+        let got: Vec<_> = std::thread::scope(|s| {
+            let hands: Vec<_> = (0..4)
+                .map(|_| {
+                    let built = built.clone();
+                    s.spawn(move || {
+                        procedural_cached(key, || {
+                            built.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Pixmap::new(4, 4)
+                        })
+                    })
+                })
+                .collect();
+            hands.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+        let first = got[0].clone().unwrap();
+        assert!(got.iter().all(|p| std::sync::Arc::ptr_eq(p.as_ref().unwrap(), &first)));
+    }
+
+    /// #5918: tiles larger on screen than their baked picture may be
+    /// (a vector tile of 60 mm at 35 pixels a millimetre: 2100 pixels,
+    /// past 2048; a two-colour block of 30 mm, past 1024) are painted
+    /// straight onto the target. The picture is the baked block's,
+    /// placed the same, but sharp: the baked block, stretched from its
+    /// cap, smeared every edge over a grey pixel or two.
+    #[test]
+    fn tiles_past_their_picture_cap_are_painted_sharp_in_place() {
+        let area = Rect::new(3.0, 3.0, 33.0, 33.0);
+        let dpi = 35.0 * 25.4;
+        // A vector tile of 60 mm: a black square on its lower left
+        // quarter, its edges inside the area.
+        let tile_square = rect(7, Rect::new(0.0, 0.0, 29.37, 29.37), Color::rgb8(0, 0, 0));
+        let mut paper = rect(8, Rect::new(0.0, 0.0, 60.0, 60.0), Color::WHITE);
+        paper.stroke = None;
+        let vector = Fill::Pattern(Pattern::Vector {
+            shapes: vec![paper, tile_square],
+            tile: tracedraw_core::geometry::Size::new(60.0, 60.0),
+            placement: Default::default(),
+        });
+        // A checker turned 15 degrees: a block of 30 mm, 1050 pixels.
+        let turned = tracedraw_core::style::PatternPlacement {
+            rotation: 15.0,
+            ..Default::default()
+        };
+        for fill in [vector, checker(30.0, turned)] {
+            let sharp = render_fill_image(&fill, area, dpi).expect("painted straight");
+            DIRECT_PATTERNS.with(|c| c.set(false));
+            let baked = render_fill_image(&fill, area, dpi).expect("baked");
+            DIRECT_PATTERNS.with(|c| c.set(true));
+            assert_eq!((sharp.width(), sharp.height()), (baked.width(), baked.height()));
+            // The same picture, in the same place.
+            let off = sharp
+                .pixels()
+                .iter()
+                .zip(baked.pixels())
+                .filter(|(a, b)| a.demultiply().red().abs_diff(b.demultiply().red()) > 128)
+                .count();
+            let all = sharp.pixels().len();
+            assert!(off * 200 < all, "{off} of {all} pixels differ: {fill:?}");
+            // Sharper: fewer half-covered pixels on the edges.
+            let (g_sharp, g_baked) = (grey_pixels(&sharp), grey_pixels(&baked));
+            assert!(g_sharp < g_baked, "{g_sharp} grey pixels, baked {g_baked}");
+        }
+    }
+
+    /// Pixels neither near black nor near white.
+    fn grey_pixels(pm: &Pixmap) -> usize {
+        pm.pixels()
+            .iter()
+            .filter(|c| {
+                let r = c.demultiply().red();
+                r > 24 && r < 232
+            })
+            .count()
+    }
+
+    /// #5918: a procedural tile past 2048 pixels on screen is painted
+    /// straight onto the target, from the page origin, at its true size:
+    /// bricks of 60 mm at 35 pixels a millimetre are those baked at half
+    /// that, twice as large. Baked at 35, the tile was held to 2048
+    /// pixels (58.5 mm) and repeated at that size, soft and off place.
+    #[test]
+    fn a_procedural_tile_past_its_picture_cap_keeps_its_size() {
+        use tracedraw_core::{Procedural, ProceduralPattern};
+        let bricks = |size: f64, width: f64| -> Fill {
+            let mut p = Procedural::new(ProceduralPattern::Bricks, Color::rgb8(0, 0, 0));
+            p.params.size_mm = size;
+            p.params.line_width_mm = width;
+            p.background = Some(Color::rgb8(255, 255, 255));
+            Fill::Procedural(p)
+        };
+        let big = render_fill_image(
+            &bricks(60.0, 2.0),
+            Rect::new(3.0, 3.0, 63.0, 35.0),
+            35.0 * 25.4,
+        )
+        .expect("painted straight");
+        let small = render_fill_image(
+            &bricks(60.0, 2.0),
+            Rect::new(3.0, 3.0, 63.0, 35.0),
+            17.5 * 25.4,
+        )
+        .expect("baked, 1050 pixels");
+        assert_eq!((big.width(), big.height()), (2 * small.width(), 2 * small.height()));
+        let mut off = 0usize;
+        for y in 0..small.height() {
+            for x in 0..small.width() {
+                let quad: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|(dx, dy)| u32::from(px(&big, 2 * x + dx, 2 * y + dy).0))
+                    .sum();
+                if (quad / 4).abs_diff(u32::from(px(&small, x, y).0)) > 128 {
+                    off += 1;
+                }
+            }
+        }
+        let all = (small.width() * small.height()) as usize;
+        assert!(off * 200 < all, "{off} of {all} pixels differ");
+    }
+
     #[test]
     fn procedural_fills_work_out_only_the_visible_part() {
         let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
@@ -23958,6 +24308,61 @@ mod band_tests {
         assert_eq!(cuts, 0);
     }
 
+    /// #6258: zoomed in until a see-through picture fills the window, on
+    /// the page's white paper, the yellow rectangle beneath it still shows
+    /// through its clear pixels; the paper made every pixel opaque, so the
+    /// picture was taken for one that hides everything beneath it.
+    #[test]
+    fn a_see_through_picture_filling_the_window_on_the_paper_shows_what_is_beneath() {
+        let mut pm = Pixmap::new(64, 64).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(200, 0, 0, 255));
+        for p in &mut pm.pixels_mut()[..64 * 32] {
+            *p = tiny_skia::PremultipliedColorU8::TRANSPARENT;
+        }
+        let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
+        let page = doc.pages[0].id;
+        let mut under = Shape::new(
+            tracedraw_core::ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        under.fill = Fill::Solid(Color::rgb8(250, 210, 0));
+        doc.pages[0].layers[0].shapes = vec![under, picture(2, &pm, Rect::new(0.0, 0.0, 100.0, 100.0))];
+        // 40 x 40 pixels at zoom 4 in the middle of the page: all of the
+        // window inside the picture and inside the paper.
+        let opts = RenderOptions {
+            width: 40,
+            height: 40,
+            view: ViewTransform {
+                zoom: 4.0,
+                origin_x: -180.0,
+                origin_y: 220.0,
+                stretch_y: 1.0,
+            },
+            paper: true,
+            ..RenderOptions::default()
+        };
+        COVER_CUTS.with(|n| n.set(0));
+        let px = render_page_whole_in(&doc, page, &opts, None, None).expect("drawn");
+        assert_eq!(COVER_CUTS.with(|n| n.get()), 0, "not taken for a covering picture");
+        let colours: Vec<_> = px.pixels().iter().map(|p| p.demultiply()).collect();
+        assert!(
+            colours.iter().any(|c| c.red() > 240 && c.green() > 190 && c.blue() < 20),
+            "the yellow shows through the clear half"
+        );
+        assert!(
+            colours.iter().any(|c| c.red() > 190 && c.green() < 20),
+            "the picture's red half is there"
+        );
+        assert!(
+            !colours.iter().any(|c| c.red() > 245 && c.green() > 245 && c.blue() > 245),
+            "no white paper shows"
+        );
+    }
+
     /// #4594: the bands of one render share the page's layers resolved
     /// once: a band given them does not resolve them again, and draws the
     /// same pixels as one that does.
@@ -24374,11 +24779,18 @@ mod band_tests {
         // Every run hands over every row once, each band as the picture
         // has it.
         let check = |got: &[(u32, Pixmap)], picture: &Pixmap| {
-            assert!(
-                got.len() > cores.min(16),
-                "more bands than cores: {}",
-                got.len()
-            );
+            // More bands than cores while the 700 rows hold more bands of
+            // 64 rows than there are cores; on a machine with more cores
+            // than that (16 cores: 15 bands of 48 rows) there are fewer
+            // bands than cores, but still several (#6398).
+            assert!(got.len() > 1, "drawn in bands: {}", got.len());
+            if 700 / 64 > cores.min(16) {
+                assert!(
+                    got.len() > cores.min(16),
+                    "more bands than cores: {}",
+                    got.len()
+                );
+            }
             let mut covered = vec![0u8; 700];
             for (y0, rows) in got {
                 assert_eq!(rows.width(), 900);

@@ -230,6 +230,15 @@ pub fn fingers_on_keys(app: &mut App, raw: &mut egui::RawInput) {
     let mut out = Vec::with_capacity(raw.events.len());
     for e in std::mem::take(&mut raw.events) {
         let Event::Touch { id, phase, pos, .. } = e else {
+            // The window let go of: no finger is heard lifting any more,
+            // so none is left holding a key down (#6318).
+            if matches!(e, Event::WindowFocused(false)) {
+                *f = KeyFingers {
+                    last_tap: f.last_tap,
+                    ..Default::default()
+                };
+                mods.pressed = None;
+            }
             let pointer = matches!(
                 e,
                 Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone
@@ -244,11 +253,18 @@ pub fn fingers_on_keys(app: &mut App, raw: &mut egui::RawInput) {
         swallow = on_key.is_some_and(|k| k.pointer) || f.other.is_some();
         match phase {
             TouchPhase::Start => {
-                let key = keys
-                    .iter()
-                    .find(|(_, r)| r.contains(pos))
-                    .map(|(k, _)| *k)
-                    .filter(|_| f.key.is_none() && f.other.is_none());
+                let on = keys.iter().find(|(_, r)| r.contains(pos)).map(|(k, _)| *k);
+                // A finger still counted on the key touched never lifted as
+                // far as was heard (its lift lost): this one is on it now,
+                // so the key no longer stays down for good (#6318).
+                if let (Some(on), Some(stale)) = (on, f.key) {
+                    if stale.key == on && stale.id != id {
+                        f.down.retain(|d| *d != stale.id);
+                        f.key = None;
+                        mods.pressed = None;
+                    }
+                }
+                let key = on.filter(|_| f.key.is_none() && f.other.is_none());
                 let first = f.down.is_empty();
                 f.down.push(id);
                 if let Some(key) = key {
@@ -497,5 +513,55 @@ mod tests {
         // Let go on the toolbar: nothing is held.
         let (mods, _) = held_after(&ctx, none, Vec::new());
         assert_eq!(mods, egui::Modifiers::NONE);
+    }
+
+    /// #6318: Shift held by a finger stayed down for good when the
+    /// finger's lift was never heard (it lifted while the drawing was
+    /// saved, when the input is held back): a lift during a save lets it
+    /// go, and a tap on the key that a lost finger holds takes it over
+    /// and lets it go too; so does the window losing the focus.
+    #[test]
+    fn a_key_whose_finger_lift_was_lost_does_not_stay_down() {
+        let mut app = App::headless();
+        let shift = egui::Rect::from_min_size(egui::pos2(10.0, 900.0), egui::vec2(40.0, 30.0));
+        app.touch_keys_shown = vec![("shift", shift)];
+        let at = shift.center();
+        let touch = |id: u64, phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos: at,
+            force: None,
+        };
+        let clock = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>, saving: bool| {
+            // Taps a second apart: none is a double tap.
+            clock.set(clock.get() + 1.0);
+            let mut raw = egui::RawInput {
+                events,
+                time: Some(clock.get()),
+                ..Default::default()
+            };
+            if saving {
+                crate::saving::hold_input(&mut raw);
+            }
+            fingers_on_keys(app, &mut raw);
+        };
+        // Lifted while the drawing is saved.
+        frame(&mut app, vec![touch(1, egui::TouchPhase::Start)], false);
+        assert!(app.touch_mods.held(ModKey::Shift));
+        frame(&mut app, vec![touch(1, egui::TouchPhase::End)], true);
+        assert!(!app.touch_mods.held(ModKey::Shift), "{:?}", app.touch_mods);
+        // A lift never heard at all: the next tap on Shift lets it go.
+        frame(&mut app, vec![touch(2, egui::TouchPhase::Start)], false);
+        assert!(app.touch_mods.held(ModKey::Shift));
+        frame(&mut app, vec![touch(3, egui::TouchPhase::Start)], false);
+        frame(&mut app, vec![touch(3, egui::TouchPhase::End)], false);
+        assert!(!app.touch_mods.held(ModKey::Shift), "{:?}", app.touch_mods);
+        // The window losing the focus lets it go.
+        frame(&mut app, vec![touch(4, egui::TouchPhase::Start)], false);
+        assert!(app.touch_mods.held(ModKey::Shift));
+        frame(&mut app, vec![egui::Event::WindowFocused(false)], false);
+        assert!(!app.touch_mods.held(ModKey::Shift), "{:?}", app.touch_mods);
     }
 }

@@ -563,6 +563,7 @@ impl App {
             start,
             single,
             chosen,
+            others,
             begun,
             mut turn,
         } = self.drag.clone()
@@ -603,16 +604,41 @@ impl App {
             )
             .map(|kind| Command::SetShapeKind { shape, kind }),
         };
+        // A chosen corner dragged: the corners chosen on the other
+        // rectangles change by the same amount (#6163).
+        let mut cmds: Vec<Command> = cmd.into_iter().collect();
+        if let (
+            crate::kind_nodes::KindNode::Corner { corner, .. },
+            Some(Command::SetShapeKind { kind, .. }),
+        ) = (node, cmds.first())
+        {
+            if !ctrl && chosen.get(corner).copied().unwrap_or(false) && !others.is_empty() {
+                let mut moved = (*start).clone();
+                moved.kind = kind.clone();
+                let radius = |s: &tracedraw_core::Shape| {
+                    s.drawn_page_corners()
+                        .map(|c| c.radii[corner])
+                        .unwrap_or(0.0)
+                };
+                let delta = radius(&moved) - radius(&start);
+                for o in &others {
+                    let mine = crate::kind_nodes::chosen_of(&self.rect_corners_selected, o.id);
+                    if let Some(kind) = crate::kind_nodes::corners_grown(o, mine, delta) {
+                        cmds.push(Command::SetShapeKind { shape: o.id, kind });
+                    }
+                }
+            }
+        }
         // One undo step for the whole drag, begun by the first step that
         // changes something (a step that changed nothing must not fold
         // the drag into the step before it).
-        let ran = match cmd {
-            Some(cmd) if begun => self.engine.amend(&cmd).is_ok(),
-            Some(cmd) => self
-                .engine
-                .run_with_label(&cmd, crate::kind_nodes::label_for(&start, Some(node)))
-                .is_ok(),
-            None => false,
+        let label = crate::kind_nodes::label_for(&start, Some(node));
+        let ran = match cmds.len() {
+            0 => false,
+            1 if begun => self.engine.amend(&cmds[0]).is_ok(),
+            1 => self.engine.run_with_label(&cmds[0], label).is_ok(),
+            _ if begun => self.engine.amend_batch(label, &cmds).is_ok(),
+            _ => self.engine.run_batch(label, &cmds).is_ok(),
         };
         self.drag = Drag::KindNode {
             shape,
@@ -620,6 +646,7 @@ impl App {
             start,
             single,
             chosen,
+            others,
             begun: begun || ran,
             turn,
         };
@@ -1033,12 +1060,28 @@ impl App {
                 let single = crate::kind_nodes::single_corner(node, mods.ctrl);
                 let chosen =
                     crate::kind_nodes::chosen_corners(&self.rect_corners_selected, &s, node);
+                // The other rectangles with chosen corners change along
+                // with this one when a chosen corner is dragged (#6163).
+                let others: Vec<tracedraw_core::Shape> = if chosen.iter().any(|c| *c) {
+                    let mut ids: Vec<tracedraw_core::ShapeId> = Vec::new();
+                    for &(id, _) in &self.rect_corners_selected {
+                        if id != s.id && !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    ids.into_iter()
+                        .filter_map(|id| self.doc().find_shape(id).cloned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 self.drag = Drag::KindNode {
                     shape: s.id,
                     node,
                     start: Box::new(s),
                     single,
                     chosen,
+                    others,
                     begun: false,
                     turn: 0.0,
                 };

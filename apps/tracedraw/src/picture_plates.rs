@@ -428,6 +428,15 @@ pub fn picture_cmyk(
 /// objects it holds (groups, clip frames); a picture it gives nothing
 /// for stays.
 pub fn swap_pictures(s: &mut Shape, picture: &dyn Fn(&Shape) -> Option<SharedBytes>) {
+    // An object with bitmap effects is drawn as the picture they make of
+    // it (`Shape::picture`): that picture is split into the inks too
+    // (#6350). Before, its own pixels went on every plate as they were,
+    // so a red object with a texture effect printed grey.
+    if let Some(new) = s.picture().and_then(|pic| picture(&pic)) {
+        if let Some(fx) = s.raster_fx.as_mut() {
+            fx.png = new;
+        }
+    }
     if matches!(s.kind, ShapeKind::Bitmap { .. }) {
         if let Some(new) = picture(s) {
             if let ShapeKind::Bitmap { png, fx, .. } = &mut s.kind {

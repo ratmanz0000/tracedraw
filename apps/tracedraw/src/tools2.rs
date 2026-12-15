@@ -398,6 +398,7 @@ impl App {
                         start: Box::new(s),
                         single: false,
                         chosen: [false; 4],
+                        others: Vec::new(),
                         begun: false,
                         turn: 0.0,
                     };

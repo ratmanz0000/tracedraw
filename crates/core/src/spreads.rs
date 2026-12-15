@@ -182,6 +182,90 @@ impl Document {
         Some(m.inner(page, side))
     }
 
+    /// With facing pages, the objects of a page that lie on the facing
+    /// page of its spread (their middle on that page's paper, not on
+    /// their own) become that page's, moved into its coordinates so they
+    /// stay where they show, onto its layer of the same name (else its
+    /// first unlocked layer). Done before pages are added, removed or
+    /// moved, or the spreads change: those pair the pages anew, and an
+    /// object drawn on the facing page went with its old page, off the
+    /// pages or out of the drawing with a deleted page (#6307).
+    pub fn settle_spread_strays(&mut self) {
+        let Some(start) = self.facing() else {
+            return;
+        };
+        let count = self.pages.len();
+        // (from page, shape id, to page, to layer, move)
+        let mut moves: Vec<(usize, crate::ShapeId, usize, crate::LayerId, Affine)> = Vec::new();
+        for (index, page) in self.pages.iter().enumerate() {
+            let spread = spread_of(index, count, start);
+            let Some(other) = spread.partner(index) else {
+                continue;
+            };
+            let Some(dest) = self.pages.get(other) else {
+                continue;
+            };
+            let (placed, _) = self.place_spread(spread);
+            let at = |i: usize| {
+                placed
+                    .iter()
+                    .find(|(j, _)| *j == i)
+                    .map(|(_, p)| *p)
+                    .unwrap_or(Point::new(0.0, 0.0))
+            };
+            let (mine, theirs) = (at(index), at(other));
+            let own = page.rect();
+            let d = dest.rect();
+            let theirs_here = Rect::new(
+                theirs.x - mine.x,
+                theirs.y - mine.y,
+                theirs.x - mine.x + d.width(),
+                theirs.y - mine.y + d.height(),
+            );
+            let inside = |r: Rect, p: Point| p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1;
+            let t = Affine::translate((mine.x - theirs.x, mine.y - theirs.y));
+            for layer in &page.layers {
+                let to = dest
+                    .layers
+                    .iter()
+                    .find(|l| l.name == layer.name)
+                    .or_else(|| dest.layers.iter().find(|l| !l.locked))
+                    .or_else(|| dest.layers.first())
+                    .map(|l| l.id);
+                let Some(to) = to else { continue };
+                for s in &layer.shapes {
+                    let b = s.bounds();
+                    if !(b.x0.is_finite() && b.x1.is_finite() && b.y0.is_finite() && b.y1.is_finite()) {
+                        continue;
+                    }
+                    let c = b.center();
+                    if !inside(own, c) && inside(theirs_here, c) {
+                        moves.push((index, s.id, other, to, t));
+                    }
+                }
+            }
+        }
+        for (from, id, to, layer, t) in moves {
+            let Some(page) = self.pages.get_mut(from) else { continue };
+            let mut taken = None;
+            for l in page.layers.iter_mut() {
+                if let Some(k) = l.shapes.iter().position(|s| s.id == id) {
+                    taken = Some(l.shapes.remove(k));
+                    break;
+                }
+            }
+            let Some(mut s) = taken else { continue };
+            shift(&mut s, t);
+            if let Some(l) = self
+                .pages
+                .get_mut(to)
+                .and_then(|p| p.layers.iter_mut().find(|l| l.id == layer))
+            {
+                l.shapes.push(s);
+            }
+        }
+    }
+
     /// Where the pages of `spread` sit in it (see [`place`]).
     pub fn place_spread(&self, spread: Spread) -> (Vec<(usize, Point)>, Rect) {
         place(spread, |i| {
@@ -1350,6 +1434,64 @@ mod tests {
         }
         let out = doc.with_spread_overhangs(0.0);
         assert_eq!(out.pages[2].layers[0].shapes.len(), 33);
+    }
+
+    /// #6307: an object of the left page drawn on the right page of the
+    /// spread stays on the right page when a page before them is
+    /// deleted (it went off the pages, beside the page left alone), and
+    /// goes with the right page when that one is deleted; an object
+    /// across the spine with its middle on its own page stays its own.
+    #[test]
+    fn objects_on_the_facing_page_stay_on_it_when_the_pages_pair_anew() {
+        let add = |doc: &mut Document, page: usize, x0: f64, x1: f64| {
+            let id = doc.ids_mut().shape();
+            doc.pages[page].layers[0].shapes.push(Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: Rect::new(x0, 10.0, x1, 50.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            ));
+            id
+        };
+        let owner = |doc: &Document, id: crate::ShapeId| {
+            doc.pages
+                .iter()
+                .position(|p| p.layers.iter().any(|l| l.shapes.iter().any(|s| s.id == id)))
+                .map(|i| {
+                    let b = doc.pages[i]
+                        .layers
+                        .iter()
+                        .flat_map(|l| l.shapes.iter())
+                        .find(|s| s.id == id)
+                        .unwrap()
+                        .bounds();
+                    (i, b.x0.round(), b.x1.round())
+                })
+        };
+        let (mut doc, _) = facing_doc();
+        let on_right = add(&mut doc, 1, 120.0, 160.0);
+        let own = add(&mut doc, 1, 80.0, 110.0);
+        let first = doc.pages[0].id;
+        crate::Command::DeletePage { page: first }.apply(&mut doc).unwrap();
+        // The pages were 1 | 2-3; now 2 stands alone and 3 is the left page of the next spread.
+        assert_eq!(owner(&doc, on_right), Some((1, 20.0, 60.0)));
+        assert_eq!(owner(&doc, own), Some((0, 80.0, 110.0)));
+
+        let (mut doc, _) = facing_doc();
+        let on_right = add(&mut doc, 1, 120.0, 160.0);
+        let right = doc.pages[2].id;
+        crate::Command::DeletePage { page: right }.apply(&mut doc).unwrap();
+        assert_eq!(owner(&doc, on_right), None);
+
+        // Facing pages turned off: each page alone shows what it held.
+        let (mut doc, _) = facing_doc();
+        let on_right = add(&mut doc, 1, 120.0, 160.0);
+        let mut metadata = doc.metadata.clone();
+        metadata.facing_pages = false;
+        crate::Command::SetMetadata { metadata }.apply(&mut doc).unwrap();
+        assert_eq!(owner(&doc, on_right), Some((2, 20.0, 60.0)));
     }
 
     /// The right page exported alone carries the part of the left

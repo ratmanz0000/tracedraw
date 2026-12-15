@@ -90,6 +90,37 @@ pub struct TextClip {
     pub stroke: Option<Stroke>,
 }
 
+impl TextClip {
+    /// Characters `a..b` of `spans`, the text of an object filled with
+    /// `fill` and outlined with `stroke`, as copied here; with the text
+    /// to put on the system clipboard for other applications.
+    pub(crate) fn of_chars(
+        spans: &[TextSpan],
+        (a, b): (usize, usize),
+        fill: Fill,
+        stroke: Option<Stroke>,
+    ) -> (TextClip, String) {
+        let (_, rest) = split_spans_at(spans, a);
+        let (picked, _) = split_spans_at(&rest, b.saturating_sub(a));
+        let plain = plain_text_of(&picked);
+        (
+            TextClip {
+                plain: unify_line_ends(&plain),
+                spans: picked,
+                fill,
+                stroke,
+            },
+            plain,
+        )
+    }
+
+    /// The copied characters as they look in a text filled with
+    /// `to_fill` and outlined with `to_stroke`.
+    pub(crate) fn spans_for(&self, to_fill: &Fill, to_stroke: &Option<Stroke>) -> Vec<TextSpan> {
+        spans_looking_the_same(&self.spans, &self.fill, &self.stroke, to_fill, to_stroke)
+    }
+}
+
 /// Text from a clipboard with its line ends as `\n`.
 pub(crate) fn unify_line_ends(t: &str) -> String {
     t.replace("\r\n", "\n").replace('\r', "\n")
@@ -133,7 +164,7 @@ fn spans_looking_the_same(
 }
 
 /// `spans` with `ins` put in at character `at`.
-fn spans_insert_spans(spans: &[TextSpan], at: usize, ins: &[TextSpan]) -> Vec<TextSpan> {
+pub(crate) fn spans_insert_spans(spans: &[TextSpan], at: usize, ins: &[TextSpan]) -> Vec<TextSpan> {
     let (head, tail) = split_spans_at(spans, at);
     let mut out = head;
     out.extend(ins.iter().filter(|sp| !sp.text.is_empty()).cloned());
@@ -3642,6 +3673,59 @@ mod tests {
             char_fills(&app).get(1).cloned(),
             Some(('c', Some(Fill::Solid(Color::rgb8(255, 0, 0)))))
         );
+    }
+
+    /// #6306: Shift+Delete cuts the selected characters off Windows too
+    /// (the windowing layer gives it as a cut only there); it deleted
+    /// them and nothing could be pasted. Ctrl+Insert copies.
+    #[test]
+    fn shift_delete_cuts_and_ctrl_insert_copies_everywhere() {
+        let mut app = text_with_red_cd_and_bcde_selected();
+        let ctx = crate::theme::ui_context();
+        let key = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let send = |app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            crate::interaction::clipboard_keys(&mut input, false);
+            let mut out = ctx.run_ui(input, |ui| app.text_keyboard(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        send(&mut app, vec![key(egui::Key::Delete, egui::Modifiers::SHIFT)]);
+        assert_eq!(app.edit_text(), "af", "cut");
+        send(&mut app, vec![key(egui::Key::V, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.edit_text(), "abcdef", "the cut characters paste back");
+        assert_eq!(
+            char_fills(&app).get(2).cloned(),
+            Some(('c', Some(Fill::Solid(Color::rgb8(255, 0, 0))))),
+            "with their colour"
+        );
+        // Ctrl+Insert copies the selection; Delete alone still deletes.
+        app.text_move(CaretMove::LineStart, false);
+        app.text_move(CaretMove::Right, true);
+        send(&mut app, vec![key(egui::Key::Insert, egui::Modifiers::COMMAND)]);
+        send(&mut app, vec![key(egui::Key::Delete, egui::Modifiers::NONE)]);
+        assert_eq!(app.edit_text(), "bcdef");
+        send(&mut app, vec![key(egui::Key::V, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.edit_text(), "abcdef", "copied before");
+        // On Windows the layer already turned them into requests.
+        let mut raw = egui::RawInput {
+            events: vec![key(egui::Key::Delete, egui::Modifiers::SHIFT)],
+            ..Default::default()
+        };
+        crate::interaction::clipboard_keys(&mut raw, true);
+        assert!(matches!(raw.events[0], egui::Event::Key { .. }));
     }
 
     /// Characters copied while editing and pasted with the Pick tool

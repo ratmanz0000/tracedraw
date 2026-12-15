@@ -657,6 +657,10 @@ pub struct Options {
     /// Margins of the paper kept clear (mm: left, right, top, bottom):
     /// the pages and marks go inside them (#580).
     pub paper_margins: [f64; 4],
+    /// The edge of the paper the printer cannot print on (mm: left,
+    /// right, top, bottom). With [`Options::fit`] the pages go inside it
+    /// too, on a fixed sheet and on one the size of the pages (#6423).
+    pub printer_edge: [f64; 4],
     /// Every page moved on the sheet (mm, x right and y up) and stretched
     /// about its middle (x and y factors, 1 for none), with its clip and
     /// marks: Print Preview's artwork position and Transform (#536, #595).
@@ -707,6 +711,7 @@ impl Default for Options {
             keep_size: false,
             info_offset: (0.0, 0.0),
             paper_margins: [0.0; 4],
+            printer_edge: [0.0; 4],
             page_offset: (0.0, 0.0),
             page_stretch: (1.0, 1.0),
             page_rotation: 0.0,
@@ -989,6 +994,16 @@ fn plan_side_bound(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
     let pm = o
         .paper_margins
         .map(|m| if m.is_finite() { m.max(0.0) } else { 0.0 });
+    // Fit to page keeps clear of the printer's edge as well (#6423).
+    let edge = o
+        .printer_edge
+        .map(|m| if m.is_finite() { m.max(0.0) } else { 0.0 });
+    let typed = pm;
+    let pm = if o.fit {
+        [0, 1, 2, 3].map(|i| pm[i].max(edge[i]))
+    } else {
+        pm
+    };
     let [ml, mr, mt, mb] = pm;
     // Booklet pages share the spine: no bleed between them, only the
     // booklet's gap.
@@ -1085,13 +1100,18 @@ fn plan_side_bound(sizes: &[Size], o: &Options) -> Vec<SheetPlan> {
                     } else {
                         1.0
                     };
-                    (
-                        Size::new(
-                            grid_w * s + 2.0 * margin + ml + mr,
-                            grid_h * s + 2.0 * margin + mt + mb,
-                        ),
-                        (s, s),
-                    )
+                    // The paper the size of the pages with the margins
+                    // typed; fitted, the pages shrink to clear the
+                    // printer's edge on it.
+                    let [tl, tr, tt, tb] = typed;
+                    let size = Size::new(
+                        grid_w * s + 2.0 * margin + tl + tr,
+                        grid_h * s + 2.0 * margin + tt + tb,
+                    );
+                    let k = ((size.width - ml - mr - 2.0 * margin) / (grid_w * s).max(1e-9))
+                        .min((size.height - mt - mb - 2.0 * margin) / (grid_h * s).max(1e-9))
+                        .clamp(0.01, 1.0);
+                    (size, (s * k, s * k))
                 }
             };
             // The grid centred in the paper's margins (the sheet when
@@ -1684,6 +1704,7 @@ pub fn page_marks(sizes: &[Size], names: &[String], o: &Options) -> Vec<Vec<Shap
         page_rotation: 0.0,
         cell_rotation: Vec::new(),
         paper_margins: [0.0; 4],
+        printer_edge: [0.0; 4],
         ..o.clone()
     };
     let plans = plan(sizes, &o);
@@ -2098,6 +2119,47 @@ mod tests {
             },
         );
         assert_eq!(fitted[0].size, Size::new(110.0, 110.0));
+    }
+
+    /// Fit to page clears the printer's unprintable edge (#6423): on the
+    /// paper the size of the page, the page shrinks inside it instead of
+    /// filling the paper and being cut at its edges; on a fixed sheet the
+    /// same. Without Fit to page the edge changes nothing.
+    #[test]
+    fn fit_to_page_keeps_inside_the_printers_edge() {
+        let a4 = Size::new(210.0, 297.0);
+        let edge = [4.0, 4.0, 5.0, 6.0];
+        let fit = Options {
+            fit: true,
+            printer_edge: edge,
+            ..Default::default()
+        };
+        let p = plan(&[a4], &fit);
+        assert_eq!(p[0].size, a4, "the paper stays the page's size");
+        let t = p[0].cells[0].trim;
+        assert!(t.x0 >= 4.0 - 1e-9 && t.x1 <= 210.0 - 4.0 + 1e-9, "{t:?}");
+        assert!(t.y0 >= 6.0 - 1e-9 && t.y1 <= 297.0 - 5.0 + 1e-9, "{t:?}");
+        let k = (202.0_f64 / 210.0).min(286.0 / 297.0);
+        assert!((t.width() - 210.0 * k).abs() < 1e-6, "{t:?}");
+        assert!((t.height() - 297.0 * k).abs() < 1e-6, "{t:?}");
+        let sheet = plan(
+            &[a4],
+            &Options {
+                sheet: Some(a4),
+                ..fit.clone()
+            },
+        );
+        let t = sheet[0].cells[0].trim;
+        assert!(t.x0 >= 4.0 - 1e-9 && t.y1 <= 297.0 - 5.0 + 1e-9, "{t:?}");
+        assert!((t.width() - 210.0 * k).abs() < 1e-6, "{t:?}");
+        let unfitted = plan(
+            &[a4],
+            &Options {
+                fit: false,
+                ..fit
+            },
+        );
+        assert_eq!(unfitted[0].cells[0].trim, Rect::new(0.0, 0.0, 210.0, 297.0));
     }
 
     /// A page chosen on the sheet turns on its own (#2587): on a 2 x 2

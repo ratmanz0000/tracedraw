@@ -49,8 +49,13 @@ const LINE_UP_MM: f64 = 0.35;
 /// one baseline, next to one another.
 #[derive(Debug, Clone)]
 struct Line {
-    /// Indexes in the page's objects of the texts it is made of.
+    /// Indexes in the page's objects of the texts it is made of, in the
+    /// order the file has them.
     pieces: Vec<usize>,
+    /// The piece at the line's start (on its left), where the line, run
+    /// on into one text, stands: the first of `pieces`, but for a line
+    /// read right to left (#6143).
+    start: usize,
     /// The texts' turn (and slant) without their place.
     linear: [f64; 4],
     /// Where the baseline starts and how high it is, measured along and
@@ -355,7 +360,7 @@ pub(crate) fn join_line_pieces(
         if line.pieces.len() < 2 || !line.tabs.is_empty() || line.text().starts_with([' ', '\t']) {
             continue;
         }
-        let at = line.pieces[0];
+        let at = line.start;
         // Spaces the first piece started with moved the line's start off
         // the piece's own.
         let c = shapes[at].transform.as_coeffs();
@@ -386,8 +391,8 @@ pub(crate) fn join_line_pieces(
             *para = p;
         }
         widths.insert(shapes[at].id, line.right - line.u);
-        for &i in &line.pieces[1..] {
-            gone[i] = true;
+        for &i in &line.pieces {
+            gone[i] = i != at;
         }
     }
     let mut i = 0;
@@ -603,6 +608,7 @@ fn lines_of(
         }
         let piece = Line {
             pieces: vec![i],
+            start: i,
             linear,
             u,
             w,
@@ -626,7 +632,10 @@ fn lines_of(
                 && (prev.w - w).abs() < 0.05 * em
                 && u > prev.right - 0.2 * em
                 && u < prev.right + TAB_GAP_MAX_EM * em
-                && (prev.opacity - s.opacity).abs() < 1e-6;
+                && (prev.opacity - s.opacity).abs() < 1e-6
+                // Right-to-left words follow on the left (#6143).
+                && !has_rtl(&prev.text())
+                && !spans.iter().any(|sp| has_rtl(&sp.text));
             if follows {
                 // The gap without the spaces the texts end and start with.
                 let trailing = prev.text().len() - prev.text().trim_end().len();
@@ -658,7 +667,173 @@ fn lines_of(
         }
         lines.push(piece);
     }
-    lines
+    join_right_to_left(lines)
+}
+
+/// The text has a Hebrew or Arabic letter.
+fn has_rtl(text: &str) -> bool {
+    use unicode_bidi::{bidi_class, BidiClass};
+    text.chars()
+        .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL))
+}
+
+/// The text has a letter or a figure read left to right, and no Hebrew or
+/// Arabic letter: a Latin word (or a number) among right-to-left words.
+fn reads_left_to_right(text: &str) -> bool {
+    use unicode_bidi::{bidi_class, BidiClass};
+    !has_rtl(text)
+        && text
+            .chars()
+            .any(|c| matches!(bidi_class(c), BidiClass::L | BidiClass::EN))
+}
+
+/// Only marks (Arabic vowels, Hebrew points, a shadda), drawn on their
+/// own over a letter of the text beside them.
+fn only_marks(text: &str) -> bool {
+    use unicode_bidi::{bidi_class, BidiClass};
+    !text.trim().is_empty()
+        && text
+            .chars()
+            .all(|c| c == ' ' || bidi_class(c) == BidiClass::NSM)
+}
+
+/// The pieces of a line of Arabic or Hebrew made one line (#6143). A
+/// word processor draws such a line in many pieces (a word, a few words,
+/// a vowel mark on its own, a Latin word among them), in no order the
+/// line reads in: one by one they stayed texts of their own, the marks
+/// stacked over the words, and Join lines into paragraph text found no
+/// lines to join. Pieces on one baseline that touch or stand a word's gap
+/// apart, one of them with a right-to-left letter, are read from right to
+/// left (a run of Latin words or numbers among them from left to right),
+/// with a space where the file leaves a word's gap.
+fn join_right_to_left(lines: Vec<Line>) -> Vec<Line> {
+    let n = lines.len();
+    let mut taken = vec![false; n];
+    let mut out: Vec<Line> = Vec::with_capacity(n);
+    let on_line = |a: &Line, b: &Line| {
+        let em = a.em().max(b.em());
+        a.linear
+            .iter()
+            .zip(&b.linear)
+            .all(|(x, y)| (x - y).abs() < 1e-4)
+            && (a.w - b.w).abs() < 0.25 * em
+            && (a.opacity - b.opacity).abs() < 1e-6
+            && b.u < a.right + TAB_GAP_MIN_EM * em
+            && b.right > a.u - TAB_GAP_MIN_EM * em
+    };
+    for k in 0..n {
+        if taken[k] {
+            continue;
+        }
+        if !has_rtl(&lines[k].text()) || !lines[k].tabs.is_empty() {
+            out.push(lines[k].clone());
+            continue;
+        }
+        // The pieces of its line: each touching one taken already.
+        let mut group = vec![k];
+        taken[k] = true;
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for j in 0..n {
+                if !taken[j]
+                    && lines[j].tabs.is_empty()
+                    && group.iter().any(|&g| on_line(&lines[g], &lines[j]))
+                {
+                    taken[j] = true;
+                    group.push(j);
+                    grew = true;
+                }
+            }
+        }
+        if group.len() == 1 {
+            out.push(lines[k].clone());
+            continue;
+        }
+        // From right to left (by their middles: a mark or a letter drawn
+        // on its own stands over the end of the word it belongs to); a run
+        // of left-to-right pieces turned back.
+        let middle = |l: &Line| l.u + l.right;
+        group.sort_by(|&a, &b| middle(&lines[b]).total_cmp(&middle(&lines[a])));
+        let mut i = 0;
+        while i < group.len() {
+            if reads_left_to_right(&lines[group[i]].text()) {
+                let from = i;
+                while i < group.len() && !has_rtl(&lines[group[i]].text()) {
+                    i += 1;
+                }
+                // Marks or spaces closing the run stay after it.
+                let mut to = i;
+                while to > from && !reads_left_to_right(&lines[group[to - 1]].text()) {
+                    to -= 1;
+                }
+                group[from..to].reverse();
+            } else {
+                i += 1;
+            }
+        }
+        let first = &lines[group[0]];
+        let mut line = first.clone();
+        // Where the words read so far end on the left, and on the right
+        // in a left-to-right run.
+        let mut left = first.u;
+        let mut ltr_right = first.right;
+        let mut ltr = reads_left_to_right(&first.text());
+        for &g in &group[1..] {
+            let piece = &lines[g];
+            let text = piece.text();
+            let em = line.em().max(piece.em());
+            let mut spans = piece.spans.clone();
+            let next_ltr = reads_left_to_right(&text);
+            let gap = if ltr && next_ltr {
+                piece.u - ltr_right
+            } else {
+                left - piece.right
+            };
+            let spaced = line.text().ends_with(' ');
+            if spaced {
+                // One gap: the spaces on both sides of it once.
+                for sp in &mut spans {
+                    let kept = sp.text.trim_start().to_string();
+                    let gone = sp.text.len() > kept.len();
+                    sp.text = kept;
+                    if !gone || !sp.text.is_empty() {
+                        break;
+                    }
+                }
+            } else if !only_marks(&text) && gap > 0.18 * em && !text.starts_with(' ') {
+                spans[0].text.insert(0, ' ');
+            }
+            for sp in &mut spans {
+                if sp.fill.is_none() && piece.fill != line.fill {
+                    sp.fill = Some(piece.fill.clone());
+                }
+            }
+            line.spans.extend(spans);
+            line.pieces.extend(piece.pieces.iter().copied());
+            if !only_marks(&text) {
+                if next_ltr && !ltr {
+                    ltr_right = piece.right;
+                    left = left.min(piece.u);
+                } else if next_ltr {
+                    ltr_right = ltr_right.max(piece.right);
+                } else {
+                    left = left.min(piece.u);
+                }
+                ltr = next_ltr;
+            }
+            if piece.u < line.u {
+                line.u = piece.u;
+                line.start = piece.start;
+            }
+            line.right = line.right.max(piece.right);
+        }
+        line.pieces.sort_unstable();
+        out.push(line);
+    }
+    // The lines in the order the file has them.
+    out.sort_by_key(|l| l.pieces[0]);
+    out
 }
 
 /// A gap in a line wider than this many ems (a few spaces' worth, more
@@ -1130,6 +1305,39 @@ mod tests {
         assert_eq!(t.len(), 2, "{t:?}");
         assert!(t[0].starts_with("The program") && t[0].trim_end().ends_with("design"), "{t:?}");
         assert!(t[1].starts_with("and vector") && t[1].ends_with("tools."), "{t:?}");
+    }
+
+    /// An Arabic line a word processor drew in pieces, in no order the
+    /// line reads in (a word in two pieces, a vowel mark on its own over
+    /// the end of a word, a Latin word among them), comes in as one text
+    /// read from right to left, with its spaces (#6143): each piece was a
+    /// text of its own, the marks stacked on the words.
+    #[test]
+    fn an_arabic_line_drawn_in_pieces_reads_right_to_left() {
+        let (mut p, mut widths) = page(&[
+            (" \u{628}\u{631}\u{646}\u{627}\u{645}\u{62C} ", 168.89, 250.0, 11.25),
+            ("\u{639}\u{62F}\u{651}", 179.05, 250.1, 4.21),
+            ("\u{64A}\u{64F}", 182.10, 249.9, 2.22),
+            ("TraceDraw", 147.13, 250.0, 21.64),
+            (" \u{646}\u{648}\u{639}\u{64A}\u{629} \u{641}\u{64A}", 120.0, 250.0, 21.39),
+            ("\u{64B}", 140.22, 250.6, 1.17),
+            ("\u{646}\u{642}\u{644}\u{629}", 141.40, 250.0, 4.59),
+        ]);
+        join_line_pieces(&mut p.shapes, &mut widths, &HashMap::new());
+        assert_eq!(
+            texts(&p),
+            vec![
+                "\u{64A}\u{64F}\u{639}\u{62F}\u{651} \u{628}\u{631}\u{646}\u{627}\u{645}\u{62C} TraceDraw \u{646}\u{642}\u{644}\u{629}\u{64B} \u{646}\u{648}\u{639}\u{64A}\u{629} \u{641}\u{64A}"
+                    .to_string()
+            ]
+        );
+        // It stands where its left end is, as long as the pieces reach.
+        assert!((p.shapes[0].transform.translation().x - 120.0).abs() < 1e-9);
+        assert!((widths[&p.shapes[0].id] - (184.32 - 120.0)).abs() < 1e-9);
+        // Latin words on one line are left as they were.
+        let (mut p, mut widths) = page(&[("word", 20.0, 250.0, 10.0), ("other", 20.0, 260.0, 10.0)]);
+        join_line_pieces(&mut p.shapes, &mut widths, &HashMap::new());
+        assert_eq!(texts(&p).len(), 2);
     }
 
     /// The pieces a line is drawn in, cut in the middle of words, become

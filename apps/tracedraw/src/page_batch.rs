@@ -269,6 +269,29 @@ impl App {
         if !self.page_batch.picking || !self.shows_other_pages() {
             return false;
         }
+        // Esc ends choosing pages, and the canvas works as before (#6324).
+        if self.page_batch.drag.is_none()
+            && response
+                .ctx
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.set_page_picking(false);
+            return false;
+        }
+        // Only the left button chooses pages: the middle button still
+        // pans the view and the right one opens the menu (#6324).
+        let other_button = response
+            .ctx
+            .input(|i| i.pointer.middle_down() || i.pointer.secondary_down())
+            || response.dragged_by(egui::PointerButton::Middle)
+            || response.dragged_by(egui::PointerButton::Secondary)
+            || response.drag_stopped_by(egui::PointerButton::Middle)
+            || response.drag_stopped_by(egui::PointerButton::Secondary)
+            || response.clicked_by(egui::PointerButton::Middle)
+            || response.clicked_by(egui::PointerButton::Secondary);
+        if other_button && self.page_batch.drag.is_none() {
+            return false;
+        }
         let Some(pos) = response.interact_pointer_pos().or(response.hover_pos()) else {
             return false;
         };
@@ -281,11 +304,11 @@ impl App {
                 self.page_batch.drag = Some((a, p));
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
             if let Some((a, b)) = self.page_batch.drag.take() {
                 self.choose_pages_in(Rect::from_points(a, b), mods.shift || mods.command);
             }
-        } else if response.clicked() {
+        } else if response.clicked_by(egui::PointerButton::Primary) {
             self.page_click(p, mods);
         }
         true

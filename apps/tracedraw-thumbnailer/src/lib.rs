@@ -57,7 +57,11 @@ impl FileProperties {
     /// The properties of `doc`: the keywords split at semicolons and
     /// commas, each trimmed, empty ones left out.
     pub fn of(doc: &Document) -> Self {
-        let md = &doc.metadata;
+        Self::of_metadata(&doc.metadata)
+    }
+
+    /// The properties kept in `md`, as [`FileProperties::of`].
+    pub fn of_metadata(md: &tracedraw_core::document::Metadata) -> Self {
         FileProperties {
             keywords: md
                 .keywords
@@ -84,11 +88,107 @@ impl FileProperties {
 
 /// The document properties of the `.tdraw` file in `bytes` (#5344);
 /// `None` when it is not one. Never panics on what the file holds.
+///
+/// Only the file's properties are read, not the drawing: a drawing
+/// opened whole lays out its text, which waits for the installed fonts
+/// to be read, and the window that asked (a file dialog, the file
+/// manager) waited with it (#5959).
 pub fn file_properties(bytes: &[u8]) -> Option<FileProperties> {
-    std::panic::catch_unwind(|| Document::from_tdraw_bytes(bytes).ok())
+    std::panic::catch_unwind(|| properties_of_text(&tracedraw_core::document::tdraw_text(bytes).ok()?))
         .ok()
         .flatten()
-        .map(|doc| FileProperties::of(&doc))
+}
+
+/// [`file_properties`] of a drawing's JSON text.
+fn properties_of_text(text: &str) -> Option<FileProperties> {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Head {
+        metadata: serde_json::Value,
+        pages: Option<serde::de::IgnoredAny>,
+    }
+    let head: Head = serde_json::from_str(text).ok()?;
+    // A drawing has pages; other JSON is not one.
+    head.pages?;
+    let md = &head.metadata;
+    let text_of = |key: &str| md.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut doc_md = tracedraw_core::document::Metadata {
+        author: text_of("author"),
+        subject: text_of("subject"),
+        keywords: text_of("keywords"),
+        copyright: text_of("copyright"),
+        notes: text_of("notes"),
+        ..Default::default()
+    };
+    doc_md.rating = md
+        .get("rating")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |r| r.min(255) as u8);
+    Some(FileProperties::of_metadata(&doc_md))
+}
+
+/// How long a file's properties may take to read before the window that
+/// asked is answered without them ([`file_properties_within`]).
+pub const PROPERTIES_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// [`file_properties`] read on a thread of its own, given up after
+/// `wait` (#5959): a file dialog or the file manager asking is never held
+/// up by a large drawing. `keep` is dropped when the reading ends.
+pub fn file_properties_within<K: Send + 'static>(
+    bytes: Vec<u8>,
+    wait: std::time::Duration,
+    keep: K,
+) -> Option<FileProperties> {
+    within(wait, keep, move || file_properties(&bytes)).flatten()
+}
+
+/// Whether a file's name (as its stream gives it) is on another machine:
+/// a `\\server\share` path, also as `\\?\UNC\…`. A drawing there is not
+/// read whole for a thumbnail or the Preview Pane while a window waits
+/// (#5959): its small picture, or as much as comes in time, is enough.
+pub fn is_network_name(name: &str) -> bool {
+    let n = name.replace('/', "\\");
+    let lower = n.to_ascii_lowercase();
+    if lower.starts_with("\\\\?\\unc\\") {
+        return true;
+    }
+    if lower.starts_with("\\\\?\\") || lower.starts_with("\\\\.\\") {
+        return false;
+    }
+    n.starts_with("\\\\")
+}
+
+/// How long reading a file's stream may take before giving up, so that a
+/// slow network drive never holds the window that asked (#5959).
+pub const STREAM_WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
+
+/// Read a stream in pieces with `read` (bytes read into the buffer, 0 at
+/// the end) until its end, `stop(read so far)` says enough, more than
+/// `max` bytes come, or `wait` has passed: `None` for the last two.
+pub fn read_in_time(
+    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
+    capacity: usize,
+    max: u64,
+    wait: std::time::Duration,
+    mut stop: impl FnMut(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let mut out = Vec::with_capacity(capacity.min(max as usize));
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n.min(buf.len())]);
+        if stop(&out) {
+            break;
+        }
+        if out.len() as u64 > max || started.elapsed() > wait {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Pixels round and between the pages in the Preview Pane.
@@ -447,11 +547,13 @@ mod com {
     use windows::Win32::Foundation::{
         CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, S_FALSE, S_OK,
     };
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows::Win32::Graphics::Gdi::{
         CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
     };
     use windows::Win32::System::Com::{
-        IClassFactory, IClassFactory_Impl, IStream, STATFLAG_NONAME, STATSTG,
+        CoTaskMemFree, IClassFactory, IClassFactory_Impl, IStream, STATFLAG_DEFAULT, STATFLAG_NONAME,
+        STATSTG,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::{
         IInitializeWithStream, IInitializeWithStream_Impl,
@@ -531,61 +633,95 @@ mod com {
     /// needs it: all of it, or its start alone
     /// ([`super::start_is_enough`]).
     fn read_for_thumbnail(stream: &IStream) -> windows::core::Result<Vec<u8>> {
-        let mut stat = STATSTG::default();
-        unsafe { stream.Stat(&mut stat, STATFLAG_NONAME)? };
+        let size = stream_size(stream)?;
         let head = tracedraw_core::document::PREVIEW_HEAD_BYTES;
-        let mut out = Vec::with_capacity(stat.cbSize.min(MAX_BYTES) as usize);
-        let mut buf = vec![0u8; 64 * 1024];
+        // On another machine the start alone is read (#5959): the small
+        // picture a drawing carries is its thumbnail there.
+        let remote = on_network(stream);
         let mut judged = false;
-        loop {
-            let mut read = 0u32;
-            let hr =
-                unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
-            if hr.is_err() {
-                return Err(hr.into());
+        // A stream slower than the wait gives what came of it: the small
+        // picture at a drawing's start is still its thumbnail.
+        let started = std::time::Instant::now();
+        let soon = super::STREAM_WAIT.saturating_sub(std::time::Duration::from_millis(250));
+        read_stream_until(stream, size, |out| {
+            if started.elapsed() > soon {
+                return true;
             }
-            if read == 0 {
-                break;
+            if judged || out.len() < head {
+                return false;
             }
-            out.extend_from_slice(&buf[..read as usize]);
-            if !judged && out.len() >= head {
-                judged = true;
-                if super::start_is_enough(stat.cbSize, &out) {
-                    break;
-                }
-            }
-            if out.len() as u64 > MAX_BYTES {
-                return Err(E_FAIL.into());
-            }
-        }
-        Ok(out)
+            judged = true;
+            remote || super::start_is_enough(size, out)
+        })
     }
 
-    /// The whole file Explorer hands over as a stream.
-    pub(crate) fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
+    /// The stream's size in bytes.
+    fn stream_size(stream: &IStream) -> windows::core::Result<u64> {
         let mut stat = STATSTG::default();
         unsafe { stream.Stat(&mut stat, STATFLAG_NONAME)? };
-        if stat.cbSize > MAX_BYTES {
+        Ok(stat.cbSize)
+    }
+
+    /// GetDriveTypeW's answer for a drive on another machine.
+    const DRIVE_REMOTE: u32 = 4;
+
+    /// Whether the stream's file is on another machine: a network path,
+    /// or a drive letter mapped to one ([`super::is_network_name`]).
+    pub(crate) fn on_network(stream: &IStream) -> bool {
+        let mut stat = STATSTG::default();
+        if unsafe { stream.Stat(&mut stat, STATFLAG_DEFAULT) }.is_err() || stat.pwcsName.is_null()
+        {
+            return false;
+        }
+        let name = unsafe { stat.pwcsName.to_string() }.unwrap_or_default();
+        unsafe { CoTaskMemFree(Some(stat.pwcsName.0 as *const c_void)) };
+        if super::is_network_name(&name) {
+            return true;
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            let root: Vec<u16> = format!("{}:\\", bytes[0] as char)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            return unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) } == DRIVE_REMOTE;
+        }
+        false
+    }
+
+    /// The stream read until its end or until `stop` says enough, given
+    /// up after [`super::STREAM_WAIT`] so that a slow network drive does
+    /// not hold the window that asked (#5959).
+    fn read_stream_until(
+        stream: &IStream,
+        size: u64,
+        stop: impl FnMut(&[u8]) -> bool,
+    ) -> windows::core::Result<Vec<u8>> {
+        let mut failed = None;
+        let read = |buf: &mut [u8]| {
+            let mut n = 0u32;
+            let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut n)) };
+            if hr.is_err() {
+                failed = Some(hr);
+                return None;
+            }
+            Some(n as usize)
+        };
+        let out = super::read_in_time(read, size as usize, MAX_BYTES, super::STREAM_WAIT, stop);
+        if let Some(hr) = failed {
+            return Err(hr.into());
+        }
+        out.ok_or(windows::core::Error::from(E_FAIL))
+    }
+
+    /// The whole file Explorer hands over as a stream, within
+    /// [`super::STREAM_WAIT`].
+    pub(crate) fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
+        let size = stream_size(stream)?;
+        if size > MAX_BYTES {
             return Err(E_FAIL.into());
         }
-        let mut out = Vec::with_capacity(stat.cbSize as usize);
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut read = 0u32;
-            let hr =
-                unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
-            if hr.is_err() {
-                return Err(hr.into());
-            }
-            if read == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..read as usize]);
-            if out.len() as u64 > MAX_BYTES {
-                return Err(E_FAIL.into());
-            }
-        }
-        Ok(out)
+        read_stream_until(stream, size, |_| false)
     }
 
     impl IThumbnailProvider_Impl for Provider_Impl {
@@ -1309,6 +1445,64 @@ mod tests {
         for cut in (0..bytes.len()).step_by(97) {
             let _ = file_properties(&bytes[..cut]);
         }
+    }
+
+    /// #5959: a file dialog or the file manager asking for a drawing's
+    /// properties is answered from its properties alone, not by opening
+    /// the drawing (which lays out its text and waits for the installed
+    /// fonts); a file that is no drawing gives none.
+    #[test]
+    fn properties_are_read_without_opening_the_drawing() {
+        use std::time::Duration;
+        let text = r#"{"pages":[{"bad":"not a page at all"}],"metadata":{"author":"Hywel","keywords":"glass; lamp","rating":5}}"#;
+        let p = file_properties(text.as_bytes()).expect("read");
+        assert_eq!(p.author, "Hywel");
+        assert_eq!(p.keywords, vec!["glass", "lamp"]);
+        assert_eq!(p.rating, 99);
+        assert!(Document::from_tdraw_bytes(text.as_bytes()).is_err());
+        assert!(file_properties(br#"{"metadata":{"author":"x"}}"#).is_none());
+        let slow = file_properties_within(text.as_bytes().to_vec(), Duration::from_secs(5), ());
+        assert_eq!(slow, Some(p));
+    }
+
+    /// #5959: files on another machine are known by their names, and a
+    /// stream that is slower than the wait is given up (or what came of
+    /// it kept, when the reader says so).
+    #[test]
+    fn network_files_and_slow_streams_never_hold_the_window() {
+        use std::time::Duration;
+        assert!(is_network_name(r"\\nas1\TraceDraw\Test 06.tdraw"));
+        assert!(is_network_name(r"\\?\UNC\nas1\share\a.tdraw"));
+        assert!(!is_network_name(r"\\?\C:\Users\a.tdraw"));
+        assert!(!is_network_name(r"C:\Users\a.tdraw"));
+        assert!(!is_network_name("a.tdraw"));
+        let mut left = 3;
+        let quick = read_in_time(
+            |b: &mut [u8]| {
+                if left == 0 {
+                    return Some(0);
+                }
+                left -= 1;
+                b[0] = 7;
+                Some(1)
+            },
+            0,
+            100,
+            Duration::from_secs(5),
+            |_| false,
+        );
+        assert_eq!(quick, Some(vec![7, 7, 7]));
+        let slow = |b: &mut [u8]| {
+            std::thread::sleep(Duration::from_millis(30));
+            b[0] = 1;
+            Some(1)
+        };
+        let t = std::time::Instant::now();
+        assert_eq!(read_in_time(slow, 0, 1 << 20, Duration::from_millis(100), |_| false), None);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let kept = read_in_time(slow, 0, 1 << 20, Duration::from_secs(5), |o| o.len() == 2);
+        assert_eq!(kept, Some(vec![1, 1]));
+        assert_eq!(read_in_time(|_| None, 0, 10, Duration::from_secs(1), |_| false), None);
     }
 
     /// #5344: the setup registers the property handler only when its task

@@ -659,6 +659,10 @@ pub struct SampledAttrs {
     /// The object the fill was read from, which a mesh fill is fitted
     /// from.
     pub fill_source: Option<Box<tracedraw_core::Shape>>,
+    /// Read from a picture: the fill is the colour of its pixels where
+    /// it was clicked, and it gives no outline, so a target keeps its own
+    /// (#6434).
+    pub from_picture: bool,
 }
 
 /// Rotation of a shape's transform in radians (angle of its x axis).
@@ -1373,10 +1377,21 @@ impl App {
                 .cloned(),
             _ => None,
         };
+        // A picture has no fill of its own: the colour of its pixels
+        // clicked, as the Color Eyedropper reads it. Its fill (none)
+        // made the objects it was applied to vanish (#6434).
+        let picture_color = matches!(shown.kind, ShapeKind::Bitmap { .. })
+            .then(|| self.sample_color_at(p, false))
+            .flatten();
+        let from_picture = picture_color.is_some();
         Some(SampledAttrs {
-            fill: crate::copy_props::shown_fill(&shown),
+            fill: match picture_color {
+                Some(c) => Fill::Solid(c),
+                None => crate::copy_props::shown_fill(&shown),
+            },
             stroke: crate::copy_props::shown_stroke(&shown),
-            fill_source: Some(Box::new(shown.clone())),
+            fill_source: (!from_picture).then(|| Box::new(shown.clone())),
+            from_picture,
             text,
             width: b.width(),
             height: b.height(),
@@ -1404,7 +1419,7 @@ impl App {
             let src = a.fill_source.as_deref().unwrap_or(&s);
             cmds.extend(crate::copy_props::fill_commands(&a.fill, src, &targets));
         }
-        if g.outline {
+        if g.outline && !(a.from_picture && a.stroke.is_none()) {
             cmds.extend(crate::copy_props::clear_character_outlines(&targets));
             cmds.push(Command::SetStroke {
                 shapes: shapes.clone(),
@@ -3400,6 +3415,29 @@ mod tests {
             app.doc().find_shape(target).unwrap().fill,
             Fill::Solid(red)
         );
+    }
+
+    /// #6434: the Attributes Eyedropper on a picture takes the colour of
+    /// its pixels clicked as the fill; the object it is applied to keeps
+    /// its outline. Before, the picture's own fill (none) and outline
+    /// (none) went across and the object vanished.
+    #[test]
+    fn the_attributes_eyedropper_on_a_picture_gives_its_colour() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 160, 0, 255]));
+        let pic = app.place_image_at(img, None, None).expect("picture");
+        let b = app.doc().find_shape(pic).unwrap().bounds();
+        let target = rect(&mut app, Rect::new(b.x1 + 10.0, b.y0, b.x1 + 20.0, b.y1));
+        let stroke = app.doc().find_shape(target).unwrap().stroke.clone();
+        assert!(stroke.is_some(), "the rectangle has an outline");
+        app.select(Vec::new());
+        app.eyedropper_click(b.center(), true, false, false);
+        let c = app.doc().find_shape(target).unwrap().bounds().center();
+        app.eyedropper_click(c, true, false, false);
+        let t = app.doc().find_shape(target).unwrap();
+        assert_eq!(t.fill, Fill::Solid(Color::rgb8(0, 160, 0)));
+        assert_eq!(t.stroke, stroke);
     }
 
     /// #4166: a see-through part of a picture reads as shown there (the

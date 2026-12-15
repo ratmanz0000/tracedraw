@@ -5720,10 +5720,12 @@ impl<'a> Importer<'a> {
         // Hebrew and Arabic: back from the order the glyphs are drawn in,
         // left to right on the page, to the order they are typed. Text an
         // ActualText gave is in typed order already.
-        let text = if r.typed.is_empty() {
-            rtl_typed_order(&text)
+        let (text, turned) = if r.typed.is_empty() {
+            let typed = rtl_typed_order(&text);
+            let turned = typed != text;
+            (typed, turned)
         } else {
-            text
+            (text, false)
         };
         // A text that starts with spaces or tabs (the space glyph a word
         // processor draws for a tab before a list item's words) starts at
@@ -5733,8 +5735,12 @@ impl<'a> Importer<'a> {
         // and those of another (an item whose tab glyph came in as a
         // space, as "डॉ." did) over the bullet before it (#3718).
         let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+        // Text turned around from right to left keeps its spaces: those it
+        // starts with stand on the right of its letters, not before the
+        // first one drawn, and they are the gap between its words and the
+        // words on its right, which a line drawn in pieces needs (#6143).
         let shift = match r.ink_x {
-            Some(x) if lead > 0 && x > 0.0 && x.is_finite() => x,
+            Some(x) if lead > 0 && !turned && x > 0.0 && x.is_finite() => x,
             _ => 0.0,
         };
         let (text, xs) = if shift > 0.0 {
@@ -5956,22 +5962,46 @@ fn rtl_typed_order(visual: &str) -> String {
         return visual.to_string();
     }
     let info = BidiInfo::new(visual, None);
-    // Each letter with the marks after it, at the letter's level.
-    let mut clusters: Vec<(u8, &str)> = Vec::new();
-    let mut start = 0;
-    for (i, c) in visual.char_indices().skip(1) {
-        if bidi_class(c) != BidiClass::NSM {
-            clusters.push((
-                info.levels.get(start).map_or(0, |l| l.number()),
-                &visual[start..i],
-            ));
-            start = i;
+    let level_at = |i: usize| info.levels.get(i).map_or(0, |l| l.number());
+    let mark = |c: char| bidi_class(c) == BidiClass::NSM;
+    // A producer that draws each mark before its letter (a word
+    // processor: the vowel over a word's last letter came after the space
+    // on its left, and a damma went to the letter before its own, #6143):
+    // a mark at the start or after a space shows it, and each letter then
+    // takes the marks before it.
+    let mut prev: Option<char> = None;
+    let marks_first = visual.chars().any(|c| {
+        let lead = mark(c) && prev.is_none_or(char::is_whitespace);
+        prev = Some(c);
+        lead
+    });
+    // Each letter with its marks, after it, at the letter's level.
+    let mut clusters: Vec<(u8, String)> = Vec::new();
+    if marks_first {
+        let mut marks = String::new();
+        for (i, c) in visual.char_indices() {
+            if mark(c) {
+                marks.push(c);
+            } else {
+                let mut cluster = c.to_string();
+                cluster.push_str(&marks);
+                marks.clear();
+                clusters.push((level_at(i), cluster));
+            }
         }
+        if !marks.is_empty() {
+            clusters.push((level_at(visual.len() - marks.len()), marks));
+        }
+    } else {
+        let mut start = 0;
+        for (i, c) in visual.char_indices().skip(1) {
+            if !mark(c) {
+                clusters.push((level_at(start), visual[start..i].to_string()));
+                start = i;
+            }
+        }
+        clusters.push((level_at(start), visual[start..].to_string()));
     }
-    clusters.push((
-        info.levels.get(start).map_or(0, |l| l.number()),
-        &visual[start..],
-    ));
     // From the highest level down to the lowest odd one, every run of
     // clusters at that level or higher turns around.
     let highest = clusters.iter().map(|c| c.0).max().unwrap_or(0);
@@ -5993,7 +6023,7 @@ fn rtl_typed_order(visual: &str) -> String {
         }
         level -= 1;
     }
-    clusters.iter().map(|c| c.1).collect()
+    clusters.into_iter().map(|c| c.1).collect()
 }
 
 /// Text drawn filled and outlined (render mode 2, or 6 with clipping) with
@@ -7706,6 +7736,25 @@ mod tests {
             assert_eq!(devanagari_logical_order(typed, false), typed);
             assert_eq!(devanagari_logical_order(typed, true), typed);
         }
+    }
+
+    /// A word processor draws each Arabic vowel mark before its letter
+    /// (the mark over a word's last letter right after the space on its
+    /// left): the marks stay on their own letters, and the space stays
+    /// between the words (#6143). A damma went to the letter before its
+    /// own, and a tanween over a word's last letter after the space.
+    #[test]
+    fn marks_drawn_before_their_letters_stay_on_them() {
+        // Shadda, dal, ain, damma, yeh, as drawn: yeh damma ain dal shadda.
+        assert_eq!(
+            rtl_typed_order("\u{651}\u{62F}\u{639}\u{64F}\u{64A}"),
+            "\u{64A}\u{64F}\u{639}\u{62F}\u{651}"
+        );
+        // Space, tanween, alif, hamza, dal, beh: the word, then the space.
+        assert_eq!(
+            rtl_typed_order(" \u{64B}\u{627}\u{621}\u{62F}\u{628}"),
+            "\u{628}\u{62F}\u{621}\u{627}\u{64B} "
+        );
     }
 
     /// Hebrew and Arabic drawn as PDFs draw them, left to right on the

@@ -1354,7 +1354,8 @@ unsafe fn public_window_callback_inner(
                                     window_pos.x = new_monitor_rect.left;
                                     window_pos.y = new_monitor_rect.top;
                                     window_pos.cx = new_monitor_rect.right - new_monitor_rect.left;
-                                    window_pos.cy = new_monitor_rect.bottom - new_monitor_rect.top;
+                                    window_pos.cy = new_monitor_rect.bottom - new_monitor_rect.top
+                                        + super::window::BORDERLESS_EXTRA as i32;
                                 }
                                 *fullscreen_monitor = Some(MonitorHandle::new(new_monitor));
                             }

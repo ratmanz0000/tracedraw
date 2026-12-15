@@ -1022,15 +1022,50 @@ fn orientation_button(
     painter.rect_stroke(
         page,
         0.0,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+        egui::Stroke::new(1.0, page_outline(selected)),
         egui::StrokeKind::Inside,
     );
     resp
 }
 
+/// The colour of the small page an orientation button draws: dark on the
+/// white of the chosen one, the text colour on the panel for the other,
+/// so that one shows in the dark themes too; it was dark on the dark
+/// panel and looked switched off (#6348).
+fn page_outline(selected: bool) -> egui::Color32 {
+    if selected {
+        egui::Color32::from_gray(40)
+    } else {
+        crate::theme::Tokens::text()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The orientation button not chosen shows its page against the
+    /// panel in every theme (#6348): in the dark ones its page was dark on
+    /// dark.
+    #[test]
+    fn the_orientation_not_chosen_shows_in_every_theme() {
+        use crate::theme::{set_theme, Theme, Tokens};
+        let light = |c: egui::Color32| {
+            (0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b()))
+                / 255.0
+        };
+        for theme in [Theme::Light, Theme::MediumLight, Theme::MediumDark, Theme::Dark] {
+            set_theme(theme);
+            let (page, panel) = (page_outline(false), Tokens::panel());
+            assert!(
+                (light(page) - light(panel)).abs() >= 0.35,
+                "{theme:?}: page {page:?} on panel {panel:?}"
+            );
+            let chosen = page_outline(true);
+            assert!(light(egui::Color32::WHITE) - light(chosen) >= 0.5, "{theme:?}");
+        }
+        set_theme(Theme::Light);
+    }
 
     /// Color settings opens as it was left, and the choice survives the
     /// settings file (#4058).

@@ -28,6 +28,12 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
+        version: "0.61.0",
+        date: "2026-12-15",
+        title: "welcome.news.v0_61_0_title",
+        body: "welcome.news.v0_61_0_body",
+    },
+    Release {
         version: "0.60.2",
         date: "2026-12-13",
         title: "welcome.news.v0_60_2_title",
@@ -80,12 +86,6 @@ pub(crate) const RELEASES: &[Release] = &[
         date: "2026-12-01",
         title: "welcome.news.v0_55_1_title",
         body: "welcome.news.v0_55_1_body",
-    },
-    Release {
-        version: "0.55.0",
-        date: "2026-12-01",
-        title: "welcome.news.v0_55_0_title",
-        body: "welcome.news.v0_55_0_body",
     },
 ];
 
@@ -293,6 +293,7 @@ fn start_buttons(app: &mut App, ui: &mut Ui) {
             .color(Tokens::text_dim())
             .size(11.0),
     );
+    crate::ui::thanks::welcome_card(app, ui);
 }
 
 /// The recent documents heading, list and Clear button; the list scrolls

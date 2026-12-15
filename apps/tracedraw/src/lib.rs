@@ -440,6 +440,8 @@ mod web;
 mod web_page;
 #[cfg(windows)]
 mod win_clipboard;
+#[cfg(windows)]
+mod win_file_open;
 mod window_buttons;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod x11_clipboard;
@@ -1160,6 +1162,8 @@ impl eframe::App for Shell {
         // A text box's right-click menu picked last frame (#3798).
         ui::text_field_menu::raw_input(raw_input);
         interaction::release_chorded_left(ctx, raw_input);
+        // Shift+Delete and Ctrl+Insert cut and copy off Windows too (#6306).
+        interaction::clipboard_keys(raw_input, cfg!(target_os = "windows"));
         // While a large drawing is written off the interface's thread
         // nothing typed, clicked or dropped reaches it (#4011).
         if self

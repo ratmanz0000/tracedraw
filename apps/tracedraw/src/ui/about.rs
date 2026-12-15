@@ -179,6 +179,11 @@ pub fn about_dialog(app: &mut App, ctx: &Context, close: &mut bool) {
                 fact(ui, &tr("dialog.about_built"), |ui| {
                     ui.add(egui::Label::new(tr("dialog.about_ai")).wrap());
                 });
+                fact(ui, &tr("dialog.about_thanks"), |ui| {
+                    if let Some(url) = crate::ui::thanks::about_names(ui) {
+                        app.open_url(&url);
+                    }
+                });
             });
         ui.add_space(14.0);
         ui.label(

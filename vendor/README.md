@@ -192,6 +192,23 @@ change marked `TraceDraw:` in a comment.
   upstream counterpart: carry it over, or drop it once no supported card
   needs it.
 
+## egui 0.36.2
+
+- Change: `widgets/button.rs`, the frame a button leaves off while it is
+  not hovered (`Button::selectable` when not selected, and
+  `frame_when_inactive(false)`, the rows of drop-down lists, tabs and
+  menu items) keeps the room its stroke and outer margin take, drawn in
+  no colour (#6328). The frame's inner margin already leaves out the
+  width of its stroke, so without the stroke such a button was that
+  width smaller on each side than while hovered, grew as the pointer
+  came over it, and pushed the rows and buttons after it along.
+  TraceDraw's test `rows_framed_only_under_the_pointer_keep_their_place`
+  (`apps/tracedraw/src/ui/propbar.rs`) runs it. The licence texts, which
+  the published crate leaves out, are egui's `LICENSE-MIT` and
+  `LICENSE-APACHE` at tag 0.36.2, as for eframe.
+- Upstream: drop the copy when moving to egui 0.37 or later, after
+  checking that the test still passes there.
+
 ## winit 0.30.13
 
 - Change: Linux touchpad pinches emit the existing `PinchGesture` event for
@@ -536,6 +553,15 @@ change marked `TraceDraw:` in a comment.
   (#5889). The character comes as a key event with an unknown key and
   only its text, so it types and never runs a shortcut; surrogate pairs
   are joined and control characters left out.
+- Change: Windows, a borderless full-screen window (F9's full-screen
+  preview) is one pixel taller than its monitor (`BORDERLESS_EXTRA` in
+  `platform_impl/windows/window.rs`, used again where `WM_WINDOWPOSCHANGING`
+  keeps it on its monitor). A window that matched the monitor exactly
+  was taken by some graphics drivers for an exclusive full-screen game:
+  the display switched mode, the screen flickered, Print Screen took a
+  black picture, and a black band stayed above the menus after the
+  preview closed (#6206, #5409).
+
 
 ## Kurbo Extreme 0.13.1
 

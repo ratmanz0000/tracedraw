@@ -6718,7 +6718,16 @@ impl FontSystem {
                     let advance = advance_of(&m_est, first, prev_para);
                     let (c0, y0) = row_at(y, col, advance, &m_est);
                     let (mut c, mut ty) = (c0, y0);
-                    let nudge = (ps.line_step(m_est.line_height, m_est.size) / 4.0).max(0.25);
+                    let shaped_inside = wrap.iter().any(|r| r.inside);
+                    // Inside a shape the first line comes down only as far
+                    // as the outline asks: a quarter line each step put it
+                    // up to that much too low, and a balloon's last line
+                    // fell out of it (discussion #5749).
+                    let nudge = if shaped_inside {
+                        0.25
+                    } else {
+                        (ps.line_step(m_est.line_height, m_est.size) / 4.0).max(0.25)
+                    };
                     let min_w = m_est.size.max(1.0);
                     let mut guard = 0usize;
                     // The parts of the line, the drop cap taken from the
@@ -6758,6 +6767,17 @@ impl FontSystem {
                             segs.retain(|(s, e)| e - s >= cap_w + min_w);
                             if let Some(first) = segs.first_mut() {
                                 first.0 += cap_w;
+                            }
+                        }
+                        // Inside a shape, a part of a line too short for
+                        // the next word is passed over, not filled with
+                        // the word cut letter by letter (the tail of a
+                        // speech balloon, discussion #5749), unless the
+                        // word is wider than the column itself.
+                        if shaped_inside {
+                            let need = br.next_piece_width();
+                            if need <= hi - lo {
+                                segs.retain(|(s, e)| e - s >= need - 1e-9);
                             }
                         }
                         if !segs.is_empty() {
@@ -8016,6 +8036,36 @@ fn cjk_break(a: char, b: char) -> bool {
     (cjk_char(a) || cjk_char(b)) && !no_line_start(b) && !no_line_end(a)
 }
 
+/// The soft hyphen, U+00AD: where a word may break, a hyphen drawn at the
+/// end of the line only when it does.
+const SOFT_HYPHEN: char = '\u{AD}';
+
+/// Where a word may break without hyphenation, as counts of its glyphs
+/// before the break: after a hyphen with a letter after it (ANTI-|ADBLOCK;
+/// before a digit it is a minus or a range, 2024-2025, and holds)
+/// and after a soft hyphen the font draws nothing for (SER|VICE; a font
+/// that has a letter there, #1937, keeps it whole). Text from files that
+/// put soft hyphens in their words broke only at spaces, its long words
+/// running out of the frame or its lines left short (discussion #5749).
+fn natural_breaks(word: &[Glyph]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for p in 1..word.len() {
+        let (a, b) = (&word[p - 1], &word[p]);
+        if b.joins || b.ch == ' ' || b.ch == '\t' || b.ch == LINE_BREAK {
+            continue;
+        }
+        let hyphen = a.ch == '-'
+            && p >= 2
+            && word[p - 2].ch.is_alphanumeric()
+            && b.ch.is_alphabetic();
+        let soft = a.ch == SOFT_HYPHEN && a.advance.abs() < 1e-9;
+        if hyphen || soft {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// The line break inside a paragraph (Shift+Enter): U+2028 LINE SEPARATOR.
 const LINE_BREAK: char = '\u{2028}';
 
@@ -8165,6 +8215,25 @@ impl<'a> Breaker<'a> {
         !self.empty_pending && self.i >= self.words.len()
     }
 
+    /// The width of what the next line has to take at least: the next
+    /// word up to the first place it may break without hyphenation
+    /// (see [`natural_breaks`]), its trailing space left out.
+    fn next_piece_width(&self) -> f64 {
+        let word = match &self.tail {
+            Some(t) => t.as_slice(),
+            None => match self.words.get(self.i) {
+                Some(w) => w.as_slice(),
+                None => return 0.0,
+            },
+        };
+        let end = natural_breaks(word).first().copied().unwrap_or(word.len());
+        word[..end]
+            .iter()
+            .filter(|g| g.ch != ' ' && g.ch != LINE_BREAK)
+            .map(|g| g.advance)
+            .sum()
+    }
+
     /// The next glyph to place.
     fn peek(&self) -> Option<&Glyph> {
         match &self.tail {
@@ -8245,37 +8314,62 @@ impl<'a> Breaker<'a> {
                 }
                 continue;
             }
-            // Try hyphenating the word.
-            if self.hyphenate || line.is_empty() {
+            // Try breaking the word: after a hyphen or a soft hyphen in
+            // it, at its hyphenation points, or anywhere when it does not
+            // fit a line of its own.
+            let natural = natural_breaks(&word);
+            if self.hyphenate || line.is_empty() || !natural.is_empty() {
                 let text: String = word.iter().map(|g| g.ch).collect();
-                let points = if self.hyphenate {
-                    hyphen::break_points(text.trim_end())
-                } else {
-                    // Forced break inside an over-long word: any position.
-                    (1..word.len()).collect()
+                let mut points = natural.clone();
+                if self.hyphenate {
+                    points.extend(hyphen::break_points(text.trim_end()));
+                }
+                points.sort_unstable();
+                points.dedup();
+                // A hyphen is drawn at the end of the line after a soft
+                // hyphen and after a hyphenation point; a word that breaks
+                // after its own hyphen shows only that one.
+                let shown = |p: usize| -> bool {
+                    match word.get(p.wrapping_sub(1)).map(|g| g.ch) {
+                        Some(SOFT_HYPHEN) => true,
+                        Some('-') => false,
+                        _ => self.hyphenate,
+                    }
                 };
-                let mut best: Option<usize> = None;
-                for p in points {
-                    if p == 0 || word.get(p).is_none_or(|g| g.joins) {
-                        continue;
+                let fits = |points: &[usize], show: &dyn Fn(usize) -> bool| -> Option<usize> {
+                    let mut best: Option<usize> = None;
+                    for &p in points {
+                        if p == 0 || word.get(p).is_none_or(|g| g.joins) {
+                            continue;
+                        }
+                        let head = &word[..p];
+                        let hy = if show(p) {
+                            head.last()
+                                .and_then(|g| g.hyphen_after.as_ref())
+                                .map(|h| h.advance)
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        if trimmed(&[line.as_slice(), head].concat()) + hy <= avail {
+                            best = Some(p);
+                        } else {
+                            break;
+                        }
                     }
-                    let head = &word[..p];
-                    let hy = head
-                        .last()
-                        .and_then(|g| g.hyphen_after.as_ref())
-                        .map(|h| h.advance)
-                        .unwrap_or(0.0);
-                    let w = trimmed(&[line.as_slice(), head].concat())
-                        + if self.hyphenate { hy } else { 0.0 };
-                    if w <= avail {
-                        best = Some(p);
-                    } else {
-                        break;
-                    }
+                    best
+                };
+                let mut best = fits(&points, &shown);
+                let mut show = best.is_some_and(shown);
+                if best.is_none() && line.is_empty() && !self.hyphenate {
+                    // Forced break inside an over-long word: any position.
+                    let any: Vec<usize> = (1..word.len()).collect();
+                    best = fits(&any, &|_| false);
+                    show = false;
                 }
                 if let Some(p) = best {
                     let head = word[..p].to_vec();
-                    let hyphen = if self.hyphenate {
+                    let hyphen = if show {
                         head.last().and_then(|g| g.hyphen_after.clone())
                     } else {
                         None
@@ -8606,6 +8700,50 @@ fn decoration_rects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6225: a family whose bold face keeps the regular weight (400) in
+    /// its OS/2 table and says Bold only in its names: regular text takes
+    /// the face named Regular, whichever of the two was loaded first;
+    /// bold text keeps the bold one.
+    #[test]
+    fn regular_text_takes_the_face_named_regular_when_bold_claims_400() {
+        let data = std::sync::Arc::new(
+            include_bytes!("../../../apps/tracedraw/assets/fonts/Selawik-Bold.ttf").to_vec(),
+        );
+        let face = |ps: &str| fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(data.clone()),
+            index: 0,
+            families: vec![(
+                "Weissenhof Test".into(),
+                fontdb::Language::English_UnitedStates,
+            )],
+            post_script_name: ps.into(),
+            style: fontdb::Style::Normal,
+            weight: fontdb::Weight(400),
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        };
+        let mut db = fontdb::Database::new();
+        let bold = db.push_face_info(face("WeissenhofTest-Bold"));
+        let regular = db.push_face_info(face("WeissenhofTest-Regular"));
+        let q = fontdb::Query {
+            families: &[fontdb::Family::Name("Weissenhof Test")],
+            weight: fontdb::Weight(400),
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+        };
+        let found = db.query(&q).expect("a face");
+        assert_eq!(own_weight_face(&db, "Weissenhof Test", found, 400), regular);
+        assert_eq!(own_weight_face(&db, "Weissenhof Test", found, 700), bold);
+        assert_eq!(own_weight_face(&db, "weissenhof test", bold, 400), regular);
+        assert_eq!(
+            postscript_weight("WeissenhofGrotesk-MediumItalic"),
+            Some(500)
+        );
+        assert_eq!(postscript_weight("WeissenhofGrotesk-Italic"), Some(400));
+        assert_eq!(postscript_weight("Arial"), None);
+    }
 
     /// #3371: a private-use character missing from its face is not looked
     /// for in every installed font; other characters still are.
@@ -9027,6 +9165,124 @@ mod tests {
         let a = lay(ar, &ltr);
         let b = lay(ar, &rtl);
         assert_eq!(a.lines[0].starts, b.lines[0].starts);
+    }
+
+    /// Text put inside a speech balloon keeps its lines in the balloon's
+    /// body: the first line just the inset below the top, no line in the
+    /// narrow tail, no word cut letter by letter to fill it (discussion
+    /// #5749).
+    #[test]
+    fn text_inside_a_balloon_stays_out_of_its_tail() {
+        if !has_fonts() {
+            return;
+        }
+        // Body 70 x 32 mm from the frame's top, a tail 10 mm below it.
+        let mut balloon = BezPath::new();
+        balloon.move_to((0.0, 0.0));
+        balloon.line_to((70.0, 0.0));
+        balloon.line_to((70.0, -32.0));
+        balloon.line_to((36.0, -32.0));
+        balloon.line_to((30.0, -42.0));
+        balloon.line_to((28.0, -32.0));
+        balloon.line_to((0.0, -32.0));
+        balloon.close_path();
+        let region = WrapRegion::inside_path(&balloon, 1.0).expect("region");
+        let mut para = ParagraphStyle::default();
+        para.flow = tracedraw_core::text_flow::FrameFlow::new(vec![region], None);
+        let text = "WE SHOULD USE MORE EFFICIENT MEASURES IN USER ACCOUNTS \
+                    AND LESS ADVERTISING EVERYWHERE PLEASE";
+        let mut big = span(text);
+        big.size_pt = 16.0;
+        let lay = fonts().layout(&TextRequest {
+            spans: &[big],
+            frame: Some(Size::new(70.0, 42.0)),
+            align: TextAlign::Center,
+            para: &para,
+            on_path: None,
+        });
+        if lay.glyphs == 0 {
+            return;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let first = &lay.lines[0];
+        assert!(
+            first.baseline + first.ascent > -1.6,
+            "first line top {}",
+            first.baseline + first.ascent
+        );
+        for l in &lay.lines {
+            if l.start_char >= l.end_char {
+                continue;
+            }
+            assert!(
+                l.baseline - l.descent >= -33.0 - 1e-6,
+                "a line in the tail: {} {}",
+                l.baseline,
+                l.descent
+            );
+            let before = l.start_char.checked_sub(1).and_then(|i| chars.get(i));
+            assert!(
+                before.is_none_or(|c| *c == ' '),
+                "a word cut at {}: {:?}",
+                l.start_char,
+                chars.get(l.start_char..l.end_char.min(chars.len()))
+            );
+        }
+    }
+
+    /// A word breaks after its hyphen and at a soft hyphen, the soft one
+    /// drawing a hyphen at the end of its line, with hyphenation off
+    /// (discussion #5749: "EFFICIENT ANTI-" over "ADBLOCK", "SER-" over
+    /// "VICE" in a .cdr's speech balloons).
+    #[test]
+    fn words_break_after_their_hyphens_and_at_soft_hyphens() {
+        if !has_fonts() {
+            return;
+        }
+        let para = ParagraphStyle::default();
+        let lay = |text: &str, width: f64| {
+            fonts().layout(&TextRequest {
+                spans: &[span(text)],
+                frame: Some(Size::new(width, 100.0)),
+                align: TextAlign::Left,
+                para: &para,
+                on_path: None,
+            })
+        };
+        let wide = lay("WE ANTI-ADBLOCK", 500.0);
+        if wide.glyphs == 0 {
+            return;
+        }
+        let w = |t: &str| lay(t, 500.0).path.bounding_box().width();
+        // Room for "WE ANTI-" but not the whole word.
+        let room = (w("WE ANTI-") + w("WE ANTI-ADBLOCK")) / 2.0;
+        let hard = lay("WE ANTI-ADBLOCK", room);
+        let starts: Vec<usize> = hard.lines.iter().map(|l| l.start_char).collect();
+        assert_eq!(starts, vec![0, 8], "breaks after the hyphen");
+        // A hyphen before a digit is a minus or a range: it holds.
+        let nums = lay("WE 2024-2025", (w("WE 2024-") + w("WE 2024-2025")) / 2.0);
+        let starts: Vec<usize> = nums.lines.iter().map(|l| l.start_char).collect();
+        assert_eq!(starts, vec![0, 3]);
+        // A soft hyphen breaks too, and draws a hyphen only there.
+        let soft = lay("WE SER\u{AD}VICES", room.min(w("WE SERVICES") - 0.5));
+        let starts: Vec<usize> = soft.lines.iter().map(|l| l.start_char).collect();
+        assert_eq!(starts, vec![0, 7], "breaks at the soft hyphen");
+        let one = lay("WE SER\u{AD}VICES", 500.0);
+        assert_eq!(one.lines.len(), 1);
+        assert!(
+            (one.path.bounding_box().width() - w("WE SERVICES")).abs() < 0.05,
+            "no hyphen drawn inside a line: {} {}",
+            one.path.bounding_box().width(),
+            w("WE SERVICES")
+        );
+        let first = soft.lines[0].end_char;
+        assert!(first >= 6, "{first}");
+        assert!(
+            soft.path.bounding_box().width() > w("WE SER") + 0.3,
+            "a hyphen at the end of the line: {} {}",
+            soft.path.bounding_box().width(),
+            w("WE SER")
+        );
     }
 
     /// Shift+Enter puts a line break (U+2028) in the paragraph: the line

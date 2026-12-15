@@ -1329,7 +1329,14 @@ fn original_row(ui: &mut Ui, app: &mut App, st: &mut EffectState) {
                 "dialog.fx_show_original",
                 "dialog.fx_show_original_desc",
             ));
-        st.show_original = st.preview && held.is_pointer_button_down_on();
+        // Held as long as the button pressed on it stays down: egui lets
+        // go of a press on a plain button once it is too long for a click
+        // (0.8 s), and the effect came back while still held (#6190).
+        let pressed_here = ui.input(|i| {
+            i.pointer.primary_down()
+                && i.pointer.press_origin().is_some_and(|p| held.rect.contains(p))
+        });
+        st.show_original = st.preview && (held.is_pointer_button_down_on() || pressed_here);
         // Gaussian Blur's small window counts as Values only, and its box
         // turns the small window on and off for it alone (#4484): ticked
         // while the window was small, unticking it did nothing.
@@ -1613,5 +1620,73 @@ mod tests {
             assert!(!channel_key_of(k, "r"), "{k}");
         }
         assert!(channel_key_of("rgb3y", "rgb"));
+    }
+}
+
+#[cfg(test)]
+mod show_original_tests {
+    use super::*;
+
+    /// #6190: Show Original held down for seconds keeps the drawing
+    /// without the effect; it came back after the press grew too long
+    /// for a click, the button still held.
+    #[test]
+    fn show_original_stays_on_while_held_for_seconds() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let mut st = EffectState::new("gaussian_blur");
+        st.preview = true;
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let frame = |events: Vec<egui::Event>, t: f64, st: &mut EffectState, app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let top = ui.cursor().min;
+                    original_row(ui, app, st);
+                    rect.set(egui::Rect::from_min_size(top, egui::vec2(10.0, 10.0)));
+                });
+            });
+            out.textures_delta.clear();
+        };
+        frame(Vec::new(), 0.0, &mut st, &mut app);
+        let at = rect.get().center();
+        frame(
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+            &mut st,
+            &mut app,
+        );
+        let mut t = 0.1;
+        while t < 3.0 {
+            t += 0.1;
+            frame(Vec::new(), t, &mut st, &mut app);
+            assert!(st.show_original, "let go at {t:.1} s while still held");
+        }
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            t + 0.1,
+            &mut st,
+            &mut app,
+        );
+        frame(Vec::new(), t + 0.2, &mut st, &mut app);
+        assert!(!st.show_original);
     }
 }

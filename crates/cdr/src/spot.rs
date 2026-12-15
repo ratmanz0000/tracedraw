@@ -240,6 +240,16 @@ const STOP_REACH: f64 = 0.04;
 /// hundred spots, tints taken back to full strength). Returns how many
 /// inks got a colour.
 pub fn colours_from_preview(doc: &mut Document, preview: &Preview) -> usize {
+    colours_from_preview_except(doc, preview, &Default::default())
+}
+
+/// [`colours_from_preview`] leaving out the inks in `known` (those the
+/// file names and colours itself).
+pub fn colours_from_preview_except(
+    doc: &mut Document,
+    preview: &Preview,
+    known: &std::collections::BTreeSet<u32>,
+) -> usize {
     let Some(page) = doc.pages.first() else {
         return 0;
     };
@@ -381,11 +391,21 @@ pub fn colours_from_preview(doc: &mut Document, preview: &Preview) -> usize {
             Color::Cmyk { c, m, y, k } => [c, m, y, k],
             _ => continue,
         };
+        if known.contains(&ink) {
+            continue;
+        }
         found.insert(ink, cmyk);
     }
     if found.is_empty() {
         return 0;
     }
+    recolor_inks(doc, &found);
+    found.len()
+}
+
+/// Give the inks in `found` their process colour, in the ink list and
+/// in every colour painted with them.
+fn recolor_inks(doc: &mut Document, found: &std::collections::BTreeMap<u32, [f32; 4]>) {
     for ink in doc.inks.iter_mut() {
         if let Some(c) = found.get(&ink.id) {
             ink.cmyk = *c;
@@ -416,7 +436,133 @@ pub fn colours_from_preview(doc: &mut Document, preview: &Preview) -> usize {
     for sym in &mut doc.symbols {
         recolor_shape(&mut sym.shape, &recolor);
     }
-    found.len()
+}
+
+/// The spot colours the style strings of version 16+ files write out
+/// whole (#5893): `SPOT,<library>,<number>,<tint>,<library id>,~,<name>,
+/// <n>,<process colour>,~,...`, e.g. `SPOT,PANTONEC,165,100,...,~,
+/// PANTONE 185 C,2,CMYK255,USER,0,235,194,0,100,...`. Keyed by the
+/// colour's number in its library: its name and CMYK colour. The
+/// document palette's own colours (`SPOT,USER,0,...`) carry no number.
+pub(crate) fn named_library_colours(
+    data: &[u8],
+    out: &mut std::collections::BTreeMap<u16, (String, [f32; 4])>,
+) {
+    let mut at = 0;
+    while let Some(i) = find(&data[at..], b"SPOT,") {
+        let start = at + i;
+        at = start + 5;
+        let end = data[start..]
+            .iter()
+            .position(|&b| b == b'"' || b == 0 || b == b'\\' || b < 0x20)
+            .map_or(data.len(), |e| start + e);
+        let Ok(spec) = std::str::from_utf8(&data[start..end]) else {
+            continue;
+        };
+        let mut segs = spec.split(",~,");
+        let head: Vec<&str> = segs.next().unwrap_or_default().split(',').collect();
+        let Some(number) = head.get(2).and_then(|n| n.trim().parse::<u16>().ok()) else {
+            continue;
+        };
+        if number == 0 || head.get(1).is_some_and(|l| l.eq_ignore_ascii_case("USER")) {
+            continue;
+        }
+        let Some(named) = segs.next() else {
+            continue;
+        };
+        let mut parts = named.splitn(3, ',');
+        let name = parts.next().unwrap_or_default().trim();
+        let _count = parts.next();
+        let process = parts.next().and_then(crate::text::parse_color_spec);
+        let Some(Color::Cmyk { c, m, y, k }) = process.map(|p| match p {
+            Color::Cmyk { .. } => p,
+            other => other.convert_to("CMYK"),
+        }) else {
+            continue;
+        };
+        if name.is_empty() || name.len() > 64 {
+            continue;
+        }
+        out.entry(number)
+            .or_insert_with(|| (name.to_string(), [c, m, y, k]));
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A document palette colour as the drawing keeps it: a tint of a named
+/// ink (`Color::Spot` with ink 0, from `container::parse_palette_xml`)
+/// takes the drawing's ink of that name, or a new ink of its own.
+pub fn palette_ink(doc: &mut Document, name: &str, c: Color) -> Color {
+    let Color::Spot {
+        ink: 0,
+        tint,
+        c: cc,
+        m,
+        y,
+        k,
+    } = c
+    else {
+        return c;
+    };
+    let (mut cc, mut m, mut y, mut k) = (cc, m, y, k);
+    let id = match doc
+        .inks
+        .iter()
+        .find(|i| i.name.eq_ignore_ascii_case(name.trim()))
+    {
+        Some(i) => {
+            [cc, m, y, k] = i.cmyk;
+            i.id
+        }
+        None => {
+            let id = doc
+                .inks
+                .iter()
+                .map(|i| i.id)
+                .filter(|id| id & LIBRARY_INK == 0)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            doc.inks.push(Ink {
+                id,
+                name: name.trim().to_string(),
+                cmyk: [cc, m, y, k],
+            });
+            id
+        }
+    };
+    Color::Spot {
+        ink: id,
+        tint,
+        c: cc,
+        m,
+        y,
+        k,
+    }
+}
+
+/// Name and colour the library inks of `doc` the file's style strings
+/// name (`named`, from [`named_library_colours`]). Returns the inks so
+/// set.
+pub fn name_library_inks(
+    doc: &mut Document,
+    named: &std::collections::BTreeMap<u16, (String, [f32; 4])>,
+) -> std::collections::BTreeSet<u32> {
+    let mut found = std::collections::BTreeMap::new();
+    for ink in doc.inks.iter_mut() {
+        if ink.id & LIBRARY_INK == 0 {
+            continue;
+        }
+        if let Some((name, cmyk)) = named.get(&((ink.id & 0xFFFF) as u16)) {
+            ink.name = name.clone();
+            found.insert(ink.id, *cmyk);
+        }
+    }
+    recolor_inks(doc, &found);
+    found.into_keys().collect()
 }
 
 fn recolor_shape(s: &mut Shape, f: &impl Fn(&mut Color)) {
@@ -645,5 +791,69 @@ mod tests {
         };
         let [r, g, b] = c.to_rgb8();
         assert!(r > 170 && g < 80 && b < 80, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn library_inks_take_the_name_and_colour_the_style_strings_give() {
+        // Style strings of a version 22 file (#5893): a fill of PANTONE
+        // 185 C (number 165 of its library), the same at 50% from the
+        // document palette (no number) and an outline of PANTONE 300 C.
+        let data = br#"{"fill":{"primaryColor":"SPOT,USER,0,50,fa95b804-1a78-4df4-886f-8ab55b1bacd2,~,PANTONE 185 C,2,CMYK255,USER,0,235,194,0,100,00000000-0000-0000-0000-000000000000,~,RGB255,USER,230,13,46,100,00000000-0000-0000-0000-000000000000,~,fc6ccd74-10a8-4152-8901-a51facb47785,PANTONE 185 C"},"outline":{"color":"SPOT,PANTONEC,361,100,fc6ccd74-10a8-4152-8901-a51facb47785,~,PANTONE 300 C,2,CMYK255,USER,255,107,0,0,100,00000000-0000-0000-0000-000000000000,~,RGB255,USER,0,110,199,100,00000000-0000-0000-0000-000000000000,~,fc6ccd74-10a8-4152-8901-a51facb47785,PANTONE 300 C"}}
+            \0\0{"fill":{"primaryColor":"SPOT,PANTONEC,165,100,fc6ccd74-10a8-4152-8901-a51facb47785,~,PANTONE 185 C,2,CMYK255,USER,0,235,194,0,100,00000000-0000-0000-0000-000000000000,~,RGB255,USER,230,13,46,100,0"}}"#;
+        let mut named = Default::default();
+        named_library_colours(data, &mut named);
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert_eq!(named[&165].0, "PANTONE 185 C");
+        assert_eq!(named[&361].0, "PANTONE 300 C");
+        let [c, m, y, k] = named[&361].1;
+        assert!((c - 1.0).abs() < 1e-6 && (m - 107.0 / 255.0).abs() < 1e-6 && y == 0.0 && k == 0.0);
+
+        let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
+        let mut red = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        red.fill = Fill::Solid(library_color(0x24, 165, 50));
+        red.stroke = Some(tracedraw_core::Stroke {
+            color: library_color(0x24, 361, 100),
+            ..Default::default()
+        });
+        doc.pages[0].layers[0].shapes.push(red);
+        doc.inks.push(ink_entry(0x24, 165));
+        doc.inks.push(ink_entry(0x24, 361));
+        doc.inks.push(ink_entry(0x24, 7));
+        let known = name_library_inks(&mut doc, &named);
+        assert_eq!(known.len(), 2);
+        assert_eq!(doc.inks[0].name, "PANTONE 185 C");
+        assert_eq!(doc.inks[1].name, "PANTONE 300 C");
+        assert_eq!(doc.inks[2].name, "Spot 7", "an ink no string names stays as it was");
+        let s = &doc.pages[0].layers[0].shapes[0];
+        let Fill::Solid(Color::Spot { tint, m, .. }) = s.fill else {
+            panic!("{:?}", s.fill)
+        };
+        assert!((tint - 0.5).abs() < 1e-6 && (m - 235.0 / 255.0).abs() < 1e-6);
+        let Some(Color::Spot { c, k, .. }) = s.stroke.as_ref().map(|st| st.color) else {
+            panic!()
+        };
+        assert!((c - 1.0).abs() < 1e-6 && k == 0.0, "the outline is blue, not black");
+
+        // The document palette's tints of a named ink take that ink.
+        let p = palette_ink(
+            &mut doc,
+            "PANTONE 185 C",
+            Color::Spot { ink: 0, tint: 0.5, c: 0.0, m: 0.92, y: 0.76, k: 0.0 },
+        );
+        assert!(matches!(p, Color::Spot { ink, tint, .. } if ink == doc.inks[0].id && tint == 0.5));
+        let p = palette_ink(
+            &mut doc,
+            "Gold",
+            Color::Spot { ink: 0, tint: 1.0, c: 0.0, m: 0.2, y: 0.8, k: 0.1 },
+        );
+        assert!(matches!(p, Color::Spot { ink: 1, .. }), "{p:?}");
+        assert_eq!(doc.inks.last().map(|i| i.name.as_str()), Some("Gold"));
     }
 }

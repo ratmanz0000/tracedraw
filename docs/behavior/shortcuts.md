@@ -443,19 +443,17 @@ Finder's search (Command+Space, Command+Option+Space), Force Quit
 (Command+Option+Esc), the screenshots (Command+Shift+3, 4 and 5) and
 hiding the Dock (Command+Option+D) (`shortcuts::MAC_SYSTEM_KEYS`). The
 commands whose key on the other systems is one of these have another key
-in the macOS desktop app, which the menus, context menus, tips, hints and
-Options > Customization > Commands show there (#1409; they write
-Command as Ctrl and Option as Alt, so Option+Shift+C shows as
-Alt+Shift+C):
+in the macOS desktop app (#1409). Menus, toolbar tips and the shortcut
+editor use Cmd and Option for the Mac modifier names (#6000):
 
 | Command | Other systems | macOS desktop app |
 |---|---|---|
-| Convert to Curves | Ctrl+Q | Option+Shift+C |
-| Convert Outline to Object | Ctrl+Shift+Q | Option+Shift+Q |
-| Merge Cells (table) | Ctrl+M | Command+Shift+M |
-| The Pick tool from any tool | Ctrl+Space | Command+Shift+Space |
-| Force justify, while typing text | Ctrl+H | Command+Shift+H |
-| File > Exit | Alt+F4 | Command+Q (the application menu's Quit; Option+F4 still works) |
+| Convert to Curves | Ctrl+Q | Shift+Option+C |
+| Convert Outline to Object | Ctrl+Shift+Q | Shift+Option+Q |
+| Merge Cells (table) | Ctrl+M | Shift+Cmd+M |
+| The Pick tool from any tool | Ctrl+Space | Shift+Cmd+Space |
+| Force justify, while typing text | Ctrl+H | Shift+Cmd+H |
+| File > Exit | Alt+F4 | Cmd+Q (the application menu's Quit; Option+F4 still works) |
 
 The keys macOS keeps do nothing in the window should one arrive (a
 Command+Q never converts to curves), and Options > Customization >

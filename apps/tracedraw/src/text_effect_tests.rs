@@ -218,6 +218,48 @@ fn break_apart_keeps_vertical_text_in_its_columns() {
     assert!((got[1].1.x - got[0].1.x).abs() < 1e-6, "{got:?}");
 }
 
+/// Hebrew (right-to-left) text broken apart keeps its words where they
+/// were, side by side from the right (#6365): each piece was placed from
+/// where its first letter starts, its right edge, so the words ran over
+/// one another.
+#[test]
+fn break_apart_keeps_right_to_left_words_in_their_places() {
+    let mut app = App::headless();
+    let id = text(&mut app, Point::new(20.0, 100.0), "שלום עולם טוב");
+    let drawn = |app: &App, id: ShapeId| {
+        let s = app.doc().find_shape(id).expect("text").clone();
+        (s.transform * tracedraw_core::live::evaluate(&s).main.local_path()).bounding_box()
+    };
+    let whole = drawn(&app, id);
+    app.select(vec![id]);
+    app.break_apart();
+    let mut words: Vec<(String, tracedraw_core::geometry::Rect)> = app
+        .selection
+        .iter()
+        .filter_map(|id| {
+            let s = app.doc().find_shape(*id)?;
+            match &s.kind {
+                ShapeKind::Text { spans, .. } => Some((spans_text(spans), drawn(&app, *id))),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(words.len(), 3, "{words:?}");
+    // From the right: the first word read is the rightmost.
+    words.sort_by(|a, b| b.1.x1.total_cmp(&a.1.x1));
+    assert_eq!(
+        words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(),
+        ["שלום", "עולם", "טוב"],
+        "{words:?}"
+    );
+    for pair in words.windows(2) {
+        assert!(pair[1].1.x1 < pair[0].1.x0, "the words overlap: {words:?}");
+    }
+    // Together they cover what the text did.
+    assert!((words[0].1.x1 - whole.x1).abs() < 0.5, "{words:?} {whole:?}");
+    assert!((words[2].1.x0 - whole.x0).abs() < 0.5, "{words:?} {whole:?}");
+}
+
 #[test]
 fn text_pieces_follow_lines_words_and_characters() {
     use crate::ops::text_pieces;

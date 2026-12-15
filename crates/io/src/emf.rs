@@ -294,6 +294,20 @@ fn decode_gdi_bytes(bytes: &[u8], charset: u8) -> String {
     enc.decode_without_bom_handling(bytes).0.into_owned()
 }
 
+/// An 8-bit GDI string as one piece per byte, so each lines up with its
+/// advance; a double-byte charset stays whole (its advances count bytes,
+/// not characters).
+fn gdi_byte_chars(bytes: &[u8], charset: u8) -> Vec<String> {
+    if matches!(charset, 128 | 129 | 130 | 134 | 136) {
+        return vec![decode_gdi_bytes(bytes, charset)];
+    }
+    let whole = decode_gdi_bytes(bytes, charset);
+    if whole.chars().count() != bytes.len() {
+        return vec![whole];
+    }
+    whole.chars().map(String::from).collect()
+}
+
 #[derive(Clone, Debug)]
 enum Obj {
     Pen(Pen),
@@ -874,6 +888,50 @@ impl<'a> Player<'a> {
         self.emit(s);
     }
 
+    /// A run of text with its own advance for each character (the `dx`
+    /// array of EXTTEXTOUT, logical units). A program that sets a line
+    /// itself, as an equation editor does, writes all the characters of
+    /// one font in one run and spaces them with these advances, leaving
+    /// gaps where the other fonts' characters go: placed with the font's
+    /// own advances they ran together over the gaps and over one another.
+    /// An advance far from any character's width (more than 1.2 em or
+    /// under 0.1 em) starts a new piece at its own place; ordinary text
+    /// stays one object.
+    fn spaced_text(&mut self, x: f64, y: f64, chars: Vec<String>, dx: &[f64]) {
+        let f = &self.dc.font;
+        let em = if f.height < 0.0 {
+            -f.height
+        } else {
+            f.height * 0.85
+        };
+        // Pieces are laid along the baseline from the left end: only for
+        // left-aligned, unturned text that doesn't move the current
+        // position.
+        if chars.len() < 2
+            || dx.len() + 1 < chars.len()
+            || em <= 0.0
+            || self.dc.text_align & 7 != 0
+            || f.escapement != 0.0
+        {
+            self.text(x, y, chars.concat());
+            return;
+        }
+        let last = chars.len() - 1;
+        let (mut at, mut start) = (0.0, 0.0);
+        let mut piece = String::new();
+        for (i, c) in chars.iter().enumerate() {
+            piece.push_str(c);
+            let d = dx.get(i).copied().unwrap_or(0.0);
+            at += d;
+            let whole = i < last && !chars[i + 1].is_empty();
+            if whole && (d > 1.2 * em || d < 0.1 * em) {
+                self.text(x + start, y, std::mem::take(&mut piece));
+                start = at;
+            }
+        }
+        self.text(x + start, y, piece);
+    }
+
     /// Emit a run of raw glyph indices (`ETO_GLYPH_INDEX`): resolves back
     /// to editable Unicode text when the font's `cmap` covers every glyph,
     /// else emits exact vector outlines so shaped non-Latin runs never
@@ -1323,6 +1381,29 @@ fn utf16_at(r: &[u8], off: usize, chars: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// A UTF-16 string as one piece per code unit, in step with its advances
+/// (the second half of a surrogate pair is an empty piece).
+fn utf16_units_at(r: &[u8], off: usize, chars: usize) -> Vec<String> {
+    let units: Vec<u16> = (0..chars.min(r.len().saturating_sub(off) / 2))
+        .filter(|i| off + i * 2 + 2 <= r.len())
+        .map(|i| u16_at(r, off + i * 2))
+        .take_while(|u| *u != 0)
+        .collect();
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if (0xD800..0xDC00).contains(&units[i]) && i + 1 < units.len() {
+            out.push(String::from_utf16_lossy(&units[i..i + 2]));
+            out.push(String::new());
+            i += 2;
+        } else {
+            out.push(String::from_utf16_lossy(&units[i..i + 1]));
+            i += 1;
+        }
+    }
+    out
+}
+
 impl Player<'_> {
     fn emf_record(&mut self, ty: u32, r: &[u8]) {
         let count = |o: usize| -> usize { (u32_at(r, o) as usize).min(MAX_POINTS) };
@@ -1711,15 +1792,26 @@ impl Player<'_> {
                     };
                     self.glyph_run(x, y, &gids, &adv);
                 } else {
-                    let text = if ty == 84 {
-                        utf16_at(r, off_s, n)
+                    let chars = if ty == 84 {
+                        utf16_units_at(r, off_s, n)
                     } else {
                         let charset = self.dc.font.charset;
                         r.get(off_s..off_s.saturating_add(n))
-                            .map(|s| decode_gdi_bytes(s, charset))
+                            .map(|s| gdi_byte_chars(s, charset))
                             .unwrap_or_default()
                     };
-                    self.text(x, y, text);
+                    let dx_step = if opts & 0x2000 != 0 { 8usize } else { 4usize };
+                    let dx: Vec<f64> = if off_dx > 0 {
+                        (0..chars.len())
+                            .filter_map(|i| {
+                                let at = off_dx.checked_add(i.checked_mul(dx_step)?)?;
+                                (at + 4 <= r.len()).then(|| i32_at(r, at) as f64)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.spaced_text(x, y, chars, &dx);
                 }
             }
             // Records with no effect on the geometry.
@@ -2185,11 +2277,18 @@ impl Player<'_> {
                     self.glyph_run(x, y, &gids, &adv);
                 } else {
                     let charset = self.dc.font.charset;
-                    let text: String = r
+                    let chars = r
                         .get(o..o + n)
-                        .map(|s| decode_gdi_bytes(s, charset))
+                        .map(|s| gdi_byte_chars(s, charset))
                         .unwrap_or_default();
-                    self.text(x, y, text);
+                    // The advances follow the string, padded to a word.
+                    let dx_at = o + n.div_ceil(2) * 2;
+                    let dx: Vec<f64> = (0..chars.len())
+                        .map(|i| dx_at + i * 2)
+                        .take_while(|at| at + 2 <= r.len())
+                        .map(|at| i16_at(r, at) as f64)
+                        .collect();
+                    self.spaced_text(x, y, chars, &dx);
                 }
             }
             0x0F43 | 0x0B41 | 0x0940 => {
@@ -2758,6 +2857,66 @@ mod tests {
         }
         f.extend_from_slice(&wmf_rec(0, &[]));
         f
+    }
+
+    /// An equation editor writes each font's characters of a line in one
+    /// run, spaced by its own advances so the other fonts' characters fit
+    /// in the gaps: "a" and "b" of a squared sum in one italic run, "+" in
+    /// another. Placed with the font's own advances "ab" ran together and
+    /// the "+" landed on them. A run of ordinary advances stays whole.
+    #[test]
+    fn a_run_spaced_by_its_own_advances_keeps_each_character_in_its_place() {
+        // LOGFONT: height -240 (a sixth of an inch), weight 400, face.
+        let mut font = wmf_rec(0x02FB, &[-240, 0, 0, 0, 400, 0, 0, 0, 0]);
+        font.extend_from_slice(b"Times New Roman\0");
+        let words = (font.len() / 2) as i32;
+        font[0..4].copy_from_slice(&words.to_le_bytes());
+        let run = |y: i16, x: i16, text: &[u8], dx: &[i16]| {
+            let mut t = wmf_rec(0x0A32, &[y, x, text.len() as i16, 0]);
+            t.extend_from_slice(text);
+            if text.len() % 2 == 1 {
+                t.push(0);
+            }
+            for d in dx {
+                le16(&mut t, *d);
+            }
+            let words = (t.len() / 2) as i32;
+            t[0..4].copy_from_slice(&words.to_le_bytes());
+            t
+        };
+        let f = wmf_file(&[
+            font,
+            wmf_rec(0x012D, &[0]),
+            wmf_rec(0x012E, &[24]),
+            run(500, 100, b"ab", &[600, 120]),
+            run(500, 300, b"+", &[150]),
+            run(300, 100, b"ok", &[120, 120]),
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&f, &mut ids).expect("parse");
+        let mm = |v: f64| v * 25.4 / 1440.0;
+        let texts: Vec<(String, f64)> = imp
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => {
+                    Some((spans[0].text.clone(), s.transform.translation().x))
+                }
+                _ => None,
+            })
+            .collect();
+        let at = |t: &str| {
+            texts
+                .iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("no {t:?} in {texts:?}"))
+        };
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!((at("a") - mm(100.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("b") - mm(700.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("+") - mm(300.0)).abs() < 1e-6, "{texts:?}");
+        assert!((at("ok") - mm(100.0)).abs() < 1e-6, "{texts:?}");
     }
 
     /// Objects take the lowest free slot of the table, and a file of tens

@@ -141,6 +141,13 @@ pub fn hold_input(raw: &mut egui::RawInput) {
                 | egui::Event::WindowFocused(_)
                 | egui::Event::ModifiersChanged(_)
                 | egui::Event::Key { pressed: false, .. }
+                // A finger lifting: one on the Shift, Ctrl or Alt key on
+                // the drawing lets it go, which stayed down for good when
+                // the finger lifted while the drawing was saved (#6318).
+                | egui::Event::Touch {
+                    phase: egui::TouchPhase::End | egui::TouchPhase::Cancel,
+                    ..
+                }
         )
     });
     raw.dropped_files.clear();

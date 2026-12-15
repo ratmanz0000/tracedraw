@@ -1,6 +1,7 @@
 //! The resolution a bitmap file records, so an imported image comes in at
-//! the size it was made for: PNG `pHYs`, JPEG JFIF density or the EXIF
-//! resolution tags, TIFF `XResolution`/`YResolution` and the BMP header's
+//! the size it was made for: PNG `pHYs`, JPEG JFIF density, the EXIF
+//! resolution tags or the image resources an image editor keeps in the
+//! JPEG (APP13, #6343), TIFF `XResolution`/`YResolution` and the BMP header's
 //! pixels per metre. Every reader checks its bounds and gives `None` on
 //! anything it does not understand; the caller then uses 96 dpi.
 
@@ -58,6 +59,7 @@ fn png(b: &[u8]) -> Option<(f64, f64)> {
 fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
     let mut at = 2;
     let mut exif = None;
+    let mut resources = None;
     while at + 4 <= b.len() {
         if b.get(at) != Some(&0xFF) {
             return None;
@@ -86,9 +88,44 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
         if marker == 0xE1 && data.starts_with(b"Exif\0\0") && exif.is_none() {
             exif = data.get(6..).and_then(tiff);
         }
+        const PHOTOSHOP: &[u8] = b"Photoshop 3.0\0";
+        if marker == 0xED && data.starts_with(PHOTOSHOP) && resources.is_none() {
+            resources = data.get(PHOTOSHOP.len()..).and_then(resolution_info);
+        }
         at += 2 + len;
     }
-    exif
+    exif.or(resources)
+}
+
+/// The resolution an image editor's image resources keep (#6343): the
+/// `8BIM` block 0x03ED (ResolutionInfo), its horizontal and vertical
+/// resolution as 16.16 fixed point, always in pixels per inch (the unit
+/// beside each is only the one the editor shows). A JPEG saved that way
+/// often has no JFIF density and no EXIF resolution, so it came in at 96
+/// dpi, three times its size when it was made at 300.
+fn resolution_info(b: &[u8]) -> Option<(f64, f64)> {
+    let mut at = 0usize;
+    while at + 12 <= b.len() {
+        if b.get(at..at + 4)? != b"8BIM" {
+            return None;
+        }
+        let id = be16(b, at + 4)?;
+        // The resource's name: a Pascal string padded to an even length.
+        let name = 1 + *b.get(at + 6)? as usize;
+        let size_at = at + 6 + name + name % 2;
+        let len = be32(b, size_at)? as usize;
+        let data = size_at + 4;
+        if id == 0x03ED {
+            if len < 16 {
+                return None;
+            }
+            let x = be32(b, data)? as f64 / 65536.0;
+            let y = be32(b, data + 8)? as f64 / 65536.0;
+            return Some((x, y));
+        }
+        at = data.checked_add(len)?.checked_add(len % 2)?;
+    }
+    None
 }
 
 fn tiff(b: &[u8]) -> Option<(f64, f64)> {
@@ -289,6 +326,34 @@ mod tests {
         let (x, _) = resolution(&jpeg_with_jfif(2)).expect("dpcm");
         assert!((x - 381.0).abs() < 1e-9);
         assert_eq!(resolution(&jpeg_with_jfif(0)), None);
+    }
+
+    /// A JPEG with no JFIF density and no EXIF, whose resolution is only
+    /// in the image resources an image editor writes (APP13 `Photoshop
+    /// 3.0`, block 0x03ED after another block with a name), comes in at
+    /// that resolution (#6343): 300 dpi, where it came in at 96.
+    #[test]
+    fn jpeg_image_resources_resolution() {
+        let mut j = jpeg_with_jfif(0);
+        let mut res = b"Photoshop 3.0\0".to_vec();
+        // A block before it: id 0x0404, name "ab" (odd length 3 with its
+        // length byte, padded to 4), 3 bytes of data padded to 4.
+        res.extend_from_slice(b"8BIM\x04\x04\x02ab\0\0\0\0\x03xyz\0");
+        res.extend_from_slice(b"8BIM\x03\xED\0\0\0\0\0\x10");
+        let fixed = |v: u32| (v << 16).to_be_bytes();
+        res.extend_from_slice(&fixed(300));
+        res.extend_from_slice(&[0, 2, 0, 2]); // shown in centimetres
+        res.extend_from_slice(&fixed(300));
+        res.extend_from_slice(&[0, 2, 0, 2]);
+        let mut seg = vec![0xFF, 0xED];
+        seg.extend_from_slice(&((res.len() + 2) as u16).to_be_bytes());
+        seg.extend(res);
+        j.splice(2..2, seg);
+        assert_eq!(resolution(&j), Some((300.0, 300.0)));
+        // A broken block gives nothing rather than a wrong size.
+        let mut broken = jpeg_with_jfif(0);
+        broken.splice(2..2, [0xFF, 0xED, 0, 20].into_iter().chain(*b"Photoshop 3.0\08BI"));
+        assert_eq!(resolution(&broken), None);
     }
 
     /// A little-endian TIFF directory with the resolution tags.
