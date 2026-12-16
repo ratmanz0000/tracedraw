@@ -7,7 +7,80 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
+
+type PreviewSlot = Arc<OnceLock<Arc<OpeningPreview>>>;
+
+pub(crate) struct OpeningPreview {
+    pub pixels: (u32, u32, Vec<u8>),
+    image: Arc<egui::ColorImage>,
+    texture: OnceLock<egui::TextureHandle>,
+    pub area: OnceLock<tracedraw_core::geometry::Rect>,
+}
+
+impl OpeningPreview {
+    pub fn texture(&self, ctx: &egui::Context) -> &egui::TextureHandle {
+        self.texture.get_or_init(|| {
+            ctx.load_texture(
+                "opening-preview",
+                self.image.clone(),
+                egui::TextureOptions::NEAREST,
+            )
+        })
+    }
+
+    fn publish(slot: &PreviewSlot, read: impl FnOnce() -> Option<(u32, u32, Vec<u8>)>) {
+        // A damaged optional preview must never abort the document reader.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(mut pixels) = read() else {
+                return;
+            };
+            if pixels.0.max(pixels.1) > 1024 {
+                pixels = tracedraw_core::file_preview::fitted(&pixels, 1024);
+            }
+            let (w, h, rgba) = &pixels;
+            if *w == 0 || *h == 0 || rgba.len() != *w as usize * *h as usize * 4 {
+                return;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], rgba);
+            let _ = slot.set(Arc::new(Self {
+                pixels,
+                image: Arc::new(image),
+                texture: OnceLock::new(),
+                area: OnceLock::new(),
+            }));
+        }));
+    }
+
+    fn locate(&self, file: &OpenedFile) {
+        let area = match file {
+            OpenedFile::Tdraw(doc, _) => doc
+                .pages
+                .first()
+                .and_then(|page| tracedraw_render::whole_page_area(doc, page.id)),
+            OpenedFile::Cdr(doc, _) => doc
+                .pages
+                .first()
+                .map(|page| tracedraw_core::geometry::Rect::from_origin_size((0., 0.), page.size)),
+            _ => None,
+        };
+        let Some(area) = area else {
+            return;
+        };
+        let (w, h) = (f64::from(self.pixels.0), f64::from(self.pixels.1));
+        let scale = w.max(h) / area.width().max(area.height());
+        // A spread or differently cropped thumbnail stays in the dialog.
+        if scale.is_finite()
+            && scale > 0.
+            && area.width() > 0.
+            && area.height() > 0.
+            && (area.width() * scale - w).abs() <= 1.5
+            && (area.height() * scale - h).abs() <= 1.5
+        {
+            let _ = self.area.set(area);
+        }
+    }
+}
 
 /// Files from this size on are read on a worker thread.
 pub const BACKGROUND_FROM: u64 = 8 * 1024 * 1024;
@@ -57,6 +130,7 @@ pub struct Opening {
     cancel: Arc<AtomicBool>,
     pub started: web_time::Instant,
     rx: mpsc::Receiver<OpenRead>,
+    pub(crate) preview: PreviewSlot,
 }
 
 /// Whether `path` is a file to read on a worker thread: a large one, on
@@ -107,6 +181,7 @@ impl Opening {
             building,
             cancel,
             started: web_time::Instant::now(),
+            preview: Default::default(),
             rx,
         }
     }
@@ -123,18 +198,24 @@ impl Opening {
             cancel.clone(),
         );
         let cdr = is_cdr(&path);
+        let preview = PreviewSlot::default();
+        let early = preview.clone();
         std::thread::spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if cdr {
-                    read_cdr(&p, &d, &b, &c)
+                    read_cdr(&p, &d, &b, &c, &early)
                 } else {
-                    read_tdraw(&p, &d, &b, &c)
+                    read_tdraw_with_preview(&p, &d, &b, &c, &early)
                 }
             }));
             let read = match res {
                 Ok(r) => r,
                 Err(_) => Err("file reading failed or ran out of memory".into()),
             };
+            if let (Some(picture), Ok(file)) = (early.get(), &read) {
+                let _ =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| picture.locate(file)));
+            }
             let _ = tx.send(read);
         });
         Opening {
@@ -145,6 +226,7 @@ impl Opening {
             building,
             cancel,
             started: web_time::Instant::now(),
+            preview,
             rx,
         }
     }
@@ -187,7 +269,7 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
     } else {
         WINDOW_AFTER
     };
-    if waited < after {
+    if waited < after && job.preview.get().is_none() {
         ctx.request_repaint_after(after - waited);
         return;
     }
@@ -206,6 +288,14 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_width(360.0);
+            if let Some(picture) = job.preview.get() {
+                let texture = picture.texture(ctx);
+                let size = texture.size_vec2();
+                let scale = (352.0 / size.x).min(220.0 / size.y).min(1.0);
+                ui.vertical_centered(|ui| {
+                    ui.image((texture.id(), size * scale));
+                });
+            }
             if building {
                 ui.label(tr("opening.building"));
                 ui.add(egui::ProgressBar::new(1.0).animate(true));
@@ -255,19 +345,30 @@ impl<R: Read> Read for Counting<R> {
 }
 
 /// Read a `.tdraw` file, packed or plain, counting its bytes in `done`.
+#[cfg(test)]
 fn read_tdraw(
     path: &Path,
     done: &Arc<AtomicU64>,
     building: &AtomicBool,
     cancel: &Arc<AtomicBool>,
 ) -> OpenRead {
-    let text = read_text(path, done, cancel).map_err(|e| e.to_string())?;
+    read_tdraw_with_preview(path, done, building, cancel, &PreviewSlot::default())
+}
+
+fn read_tdraw_with_preview(
+    path: &Path,
+    done: &Arc<AtomicU64>,
+    building: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    preview: &PreviewSlot,
+) -> OpenRead {
+    let text = read_text(path, done, cancel, preview).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
     building.store(true, Ordering::Relaxed);
-    let (doc, version) = tracedraw_core::Document::from_json_with_version(&text)
-        .map_err(|e| e.to_string())?;
+    let (doc, version) =
+        tracedraw_core::Document::from_json_with_version(&text).map_err(|e| e.to_string())?;
     let version = version.min(tracedraw_core::document::TDRAW_FORMAT_VERSION);
     Ok(OpenedFile::Tdraw(doc, version))
 }
@@ -308,6 +409,7 @@ fn read_cdr(
     done: &Arc<AtomicU64>,
     building: &AtomicBool,
     cancel: &Arc<AtomicBool>,
+    preview: &PreviewSlot,
 ) -> OpenRead {
     #[cfg(not(target_arch = "wasm32"))]
     let started = crate::raster::edge_trace_enabled().then(web_time::Instant::now);
@@ -320,6 +422,7 @@ fn read_cdr(
         return Err("cancelled".into());
     }
     building.store(true, Ordering::Relaxed);
+    OpeningPreview::publish(preview, || tracedraw_cdr::carried_preview(&bytes));
     let free = free_ram();
     tracedraw_cdr::set_open_ram(free);
     let title = path
@@ -350,7 +453,10 @@ fn read_cdr(
 }
 
 /// The machine's physical RAM in bytes; 0 when the OS will not say.
-#[cfg_attr(any(target_arch = "wasm32", target_pointer_width = "32"), allow(dead_code))]
+#[cfg_attr(
+    any(target_arch = "wasm32", target_pointer_width = "32"),
+    allow(dead_code)
+)]
 pub(crate) fn total_ram() -> u64 {
     #[cfg(windows)]
     {
@@ -383,7 +489,13 @@ pub(crate) fn total_ram() -> u64 {
         let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         text.lines()
             .find_map(|l| l.strip_prefix("MemTotal:"))
-            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
             .map_or(0, |kib| kib.saturating_mul(1024))
     }
     #[cfg(target_os = "macos")]
@@ -457,7 +569,10 @@ fn available_from_meminfo(text: &str) -> u64 {
 
 #[test]
 fn available_ram_uses_available_kib_only() {
-    assert_eq!(available_from_meminfo("MemTotal: 8192 kB\nMemFree: 128 kB\nMemAvailable: 512 kB"), 512 * 1024);
+    assert_eq!(
+        available_from_meminfo("MemTotal: 8192 kB\nMemFree: 128 kB\nMemAvailable: 512 kB"),
+        512 * 1024
+    );
     assert_eq!(available_from_meminfo("MemTotal: 8192 kB"), 0);
     assert_eq!(available_from_meminfo("MemAvailable: unknown kB"), 0);
 }
@@ -488,6 +603,7 @@ fn read_text(
     path: &Path,
     done: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
+    preview: &PreviewSlot,
 ) -> std::io::Result<String> {
     let file = std::fs::File::open(path)?;
     let mut r = std::io::BufReader::with_capacity(
@@ -498,6 +614,12 @@ fn read_text(
             cancel: cancel.clone(),
         },
     );
+    // The gzip extra field fits in the existing 1 MiB input buffer.
+    // Peek without rewinding or reading the drawing a second time.
+    let head = std::io::BufRead::fill_buf(&mut r)?;
+    OpeningPreview::publish(preview, || {
+        tracedraw_core::file_preview::stored_picture(head)
+    });
     // Packed or plain, decoded as it is read.
     tracedraw_core::document::read_tdraw_text(&mut r)
 }
@@ -505,12 +627,32 @@ fn read_text(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn opening_picture_is_reused_only_for_a_matching_page() {
+        let file = OpenedFile::Tdraw(
+            tracedraw_core::Document::new("map", tracedraw_core::geometry::Size::new(200., 100.)),
+            2,
+        );
+        for (h, matches) in [(10, true), (20, false)] {
+            let slot = PreviewSlot::default();
+            OpeningPreview::publish(&slot, || Some((20, h, vec![127; 80 * h as usize])));
+            let preview = slot.get().expect("valid preview");
+            preview.locate(&file);
+            assert_eq!(preview.area.get().is_some(), matches);
+            let ctx = egui::Context::default();
+            assert_eq!(preview.texture(&ctx).id(), preview.texture(&ctx).id());
+        }
+    }
+
+    #[test]
     fn undo_budget_is_bounded_by_physical_memory_and_a_ceiling() {
         let room = crate::app::undo_memory();
         #[cfg(any(target_arch = "wasm32", target_pointer_width = "32"))]
         assert_eq!(room, crate::app::UNDO_MEMORY);
         #[cfg(not(any(target_arch = "wasm32", target_pointer_width = "32")))]
-        assert_eq!(room as u64, (super::total_ram() / 5).clamp(crate::app::UNDO_MEMORY as u64, 2 << 30));
+        assert_eq!(
+            room as u64,
+            (super::total_ram() / 5).clamp(crate::app::UNDO_MEMORY as u64, 2 << 30)
+        );
     }
 
     use super::*;

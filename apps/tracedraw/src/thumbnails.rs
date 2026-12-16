@@ -174,6 +174,11 @@ impl App {
     }
 
     pub fn store_thumbnail(&mut self, path: &Path) {
+        self.store_open_thumbnail(path, None);
+    }
+
+    pub(crate) fn store_open_thumbnail(&mut self, path: &Path,
+        preview: Option<std::sync::Arc<crate::opening::OpeningPreview>>) {
         if crate::files::WEB {
             return;
         }
@@ -184,10 +189,16 @@ impl App {
         // Drawn on a thread of its own (#3914): a drawing with a picture
         // of some hundred million pixels took the whole picture apart
         // for 160 pixels before its first frame showed.
-        let doc = self.doc().clone();
+        let doc = preview.is_none().then(|| self.engine.shared_document());
         let path = path.to_path_buf();
         let job = move || {
-            let Some(png) = page_png(&doc) else {
+            let png = if let Some(preview) = preview {
+                let (w,h,rgba) = tracedraw_core::file_preview::fitted(&preview.pixels, SIZE as u32);
+                image::RgbaImage::from_raw(w,h,rgba).and_then(|image| crate::bitmap_fx::encode(&image))
+            } else {
+                doc.as_deref().and_then(page_png)
+            };
+            let Some(png) = png else {
                 return;
             };
             if let Err(e) = crate::files::write_creating(&out, png) {

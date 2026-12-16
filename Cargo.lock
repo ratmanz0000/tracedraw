@@ -5098,6 +5098,7 @@ version = "0.61.0"
 dependencies = [
  "flate2",
  "glifo 0.6.0",
+ "libc",
  "log",
  "lru",
  "png",

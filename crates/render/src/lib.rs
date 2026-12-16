@@ -31,10 +31,6 @@ mod render_memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod pan_underlay;
 #[cfg(not(target_arch = "wasm32"))]
-mod move_index;
-#[cfg(not(target_arch = "wasm32"))]
-pub use move_index::move_index_enabled;
-#[cfg(not(target_arch = "wasm32"))]
 mod paint_order;
 #[cfg(not(target_arch = "wasm32"))]
 mod road_strokes;
@@ -192,6 +188,8 @@ pub struct Preview {
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct PageBounds {
+    #[cfg(not(target_arch = "wasm32"))]
+    raster_inputs: image_cache::plan::Inputs,
     #[cfg(not(target_arch = "wasm32"))]
     index_contours: bool,
     // Visible top-level objects that may affect band margins, in paint order.
@@ -476,6 +474,10 @@ fn prepare_page_boxes(
             map.tables.insert(shape_address(s), TablePlanSlot::default());
         }
         let t = parent * s.transform;
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(s.kind, ShapeKind::Bitmap { .. }) || matches!(s.fill, Fill::Pattern(_)) || !s.extra_fills.is_empty() {
+            map.raster_inputs.note(s, t);
+        }
         let inner = match &s.kind {
             ShapeKind::Group { children } => {
                 let mut r = Reach::Nothing;
@@ -1841,7 +1843,7 @@ pub fn visit_progressive_page(
     };
     let shapes = band_shapes(&doc.symbols, &layers, opts, &bands, boxes, Some(cancel), index, measure_candidates.then_some(&mut stats))?;
     report(ProgressivePreparation { geometry, candidates: candidate_start.elapsed(), reused_bounds, stats });
-    let lease = std::sync::Arc::new(image_cache::FrameImageLease::default());
+    let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, workers as usize));
     work_queue::run(bands.len(), workers as usize, work_queue::Start::Parallel, cancel, |i| {
         let (y0, y1, ry0, ry1) = *bands.get(i)?;
         let mut o = opts.clone();
@@ -2406,6 +2408,7 @@ fn paint_phased_window(
     [sx, sy, dx, dy]: [f64; 4],
     [ox, oy]: [usize; 2],
     blend_mode: tiny_skia::BlendMode,
+    nearest: bool,
 ) {
     // Pixel centres relative to the snapped bitmap, independent of the
     // pan strip and band. Subtract the window origin AFTER quantisation.
@@ -2414,6 +2417,10 @@ fn paint_phased_window(
     let axis = |p: u32, delta: f64, scale: f64, origin: usize, len: u32| {
         let u = (f64::from(p) + 0.5 - delta) / scale - 0.5;
         let index = |v: f64| (v - origin as f64).clamp(0., f64::from(len - 1)) as usize;
+        if nearest {
+            let i = index((u + 0.5).floor());
+            return (i, i, 0);
+        }
         (index(u.floor()), index(u.floor() + 1.), ((u - u.floor()) * f64::from(ONE)).round() as u32)
     };
     let left = rect.left() as u32;
@@ -2428,6 +2435,10 @@ fn paint_phased_window(
         let Some(top) = data.get(t * stride..(t + 1) * stride) else { return };
         let Some(bottom) = data.get(b * stride..(b + 1) * stride) else { return };
         for (out, &(l, r, u)) in row.data_mut().chunks_exact_mut(4).zip(&columns) {
+            if nearest {
+                if let Some(pixel) = top.get(l * 4..l * 4 + 4) { out.copy_from_slice(pixel); }
+                continue;
+            }
             for (ch, dst) in out.iter_mut().enumerate() {
                 let interp = |bytes: &[u8]| {
                     let read = |i: usize| u32::from(bytes.get(i * 4 + ch).copied().unwrap_or_default());
@@ -2457,9 +2468,30 @@ fn phased_window_matches_translated_crop_with_alpha() {
         dst.fill(tiny_skia::Color::from_rgba8(23, 44, 73, 255));
         let area = tiny_skia::Rect::from_xywh(0., 0., dst.width() as f32, 48.).unwrap();
         paint_phased_window(dst, area, img, [0.93116667, 0.93116667, -8. - shift, -16.], origin,
-            tiny_skia::BlendMode::SourceOver);
+            tiny_skia::BlendMode::SourceOver, false);
     }
     assert_eq!(full.clone_rect(tiny_skia::IntRect::from_xywh(48, 0, 48, 48).unwrap()).unwrap().data(), strip.data());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn phased_window_nearest_zoom_preserves_mirrored_edges_and_alpha() {
+    let mut source = Pixmap::new(32, 8).unwrap();
+    for (i, p) in source.data_mut().chunks_exact_mut(4).enumerate() {
+        p.copy_from_slice(&[(i % 100) as u8, 36, 88, 127]);
+    }
+    let mut full = Pixmap::new(96, 24).unwrap();
+    let mut pieces = full.clone();
+    let mode = tiny_skia::BlendMode::SourceOver;
+    let transform = [-3., 3., 96., 0.];
+    paint_bitmap_window(&mut full, tiny_skia::Rect::from_xywh(0., 0., 96., 24.).unwrap(),
+        &source, transform, [0, 0], tiny_skia::FilterQuality::Nearest, mode);
+    for (left, offset) in [(0, 16), (48, 0)] {
+        let crop = source.clone_rect(tiny_skia::IntRect::from_xywh(offset, 0, 16, 8).unwrap()).unwrap();
+        paint_phased_window(&mut pieces, tiny_skia::Rect::from_xywh(left as f32, 0., 48., 24.).unwrap(),
+            &crop, transform, [offset as usize, 0], mode, true);
+    }
+    assert_eq!(full.data(), pieces.data());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3533,7 +3565,7 @@ fn visit_pan_regions(
     } else {
         None
     };
-    let lease = std::sync::Arc::new(image_cache::FrameImageLease::default());
+    let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, work_queue::limit()));
     let prefix = prepared.map(|p| p.underlay.prefix(&layers)).unwrap_or_default();
     image_cache::with_frame_image(&lease, || {
         patches.iter().try_for_each(|&[x0, y0, x1, y1]| {
@@ -3715,7 +3747,7 @@ fn render_page_in_bands_with_backdrop(
         &local_boxes
     };
     let shapes = band_shapes(&doc.symbols, &layers, opts, &bands, boxes, cancel, None, None)?;
-    let lease = std::sync::Arc::new(image_cache::FrameImageLease::default());
+    let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, per_batch));
     let mut out = render_memory::allocate(w, h)?;
     let row = w as usize * 4;
     let mut remaining = out.data_mut();
@@ -3723,7 +3755,9 @@ fn render_page_in_bands_with_backdrop(
     let per_batch = cpu.count();
     if backdrop.is_none() {
         if let Some(lists) = shapes.as_deref() {
-            image_cache::batch::prepare(lists, &bands, opts, cancel, per_batch);
+            image_cache::with_frame_image(&lease, || {
+                image_cache::batch::prepare(lists, &bands, opts, cancel, per_batch);
+            });
             if is_cancelled(cancel) {
                 return None;
             }
@@ -4181,27 +4215,6 @@ fn render_page_whole_seeded(
         origin: (0, 0),
         cancel,
     };
-    // Draw the top bitmap first only when it could replace the entire band.
-    // The output alpha proves that it really did, including malformed PNGs,
-    // colour-key transparency and any failure in clipping or decoding.
-    if opts.draft && !opts.wireframe && !opts.simulate_overprints && opts.focus.is_none()
-        && opts.preview.is_none()
-    {
-        if let Some((top, lower)) = candidates.and_then(|v| v.split_last()) {
-            if lower.iter().rev().take(16).any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }))
-                && covering_bitmap(top, screen, opts.width, opts.height)
-            {
-                r.draw_shape(top, Affine::IDENTITY);
-                if r.pixmap.pixels().iter().all(|p| p.alpha() == 255) {
-                    return (!is_cancelled(cancel)).then_some(pixmap);
-                }
-                r.pixmap.fill(tiny_skia::Color::TRANSPARENT);
-            }
-        }
-    }
-    // Focus at 0 % visibility hides everything but the objects in focus:
-    // the page and its layers are not drawn at all, as their faded
-    // pixels would all be clear (#981).
     let rest_hidden = rest_hidden(opts);
     let resolved;
     let layers = match prepared_layers {
@@ -4214,6 +4227,31 @@ fn render_page_whole_seeded(
             &resolved
         }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let _raster_plan = image_cache::plan::single(bounds.map(|b| &b.raster_inputs), layers, opts);
+    // Draw the top bitmap first only when it could replace the entire band.
+    // The output alpha proves that it really did, including malformed PNGs,
+    // colour-key transparency and any failure in clipping or decoding.
+    if opts.draft && !opts.wireframe && !opts.simulate_overprints && opts.focus.is_none()
+        && opts.preview.is_none()
+    {
+        if let Some((top, lower)) = candidates.and_then(|v| v.split_last()) {
+            if lower.iter().rev().take(16).any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }))
+                && covering_bitmap(top, screen, opts.width, opts.height)
+            {
+                r.draw_shape(top, Affine::IDENTITY);
+                if r.pixmap.pixels().iter().all(|p| p.alpha() == 255) {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if image_cache::plan::failed() { return None; }
+                    return (!is_cancelled(cancel)).then_some(pixmap);
+                }
+                r.pixmap.fill(tiny_skia::Color::TRANSPARENT);
+            }
+        }
+    }
+    // Focus at 0 % visibility hides everything but the objects in focus:
+    // the page and its layers are not drawn at all, as their faded
+    // pixels would all be clear (#981).
     if !seeded && !rest_hidden && reuse.is_none()
         && covering_picture(&mut r, layers, opts).is_some()
     {
@@ -4401,6 +4439,8 @@ fn render_page_whole_seeded(
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if image_cache::plan::failed() { return None; }
     (!is_cancelled(cancel)).then_some(pixmap)
 }
 
@@ -4702,6 +4742,9 @@ impl Renderer<'_> {
         source_to_screen: Affine,
         level: u32,
         overprint: bool,
+        planned: Option<usize>,
+        fine: bool,
+        sharpen: bool,
     ) -> bool {
         let scale = 1u32 << level;
         let (w, h) = (width.div_ceil(scale), height.div_ceil(scale));
@@ -4709,11 +4752,11 @@ impl Renderer<'_> {
             f64::from(width) / f64::from(w.max(1)),
             f64::from(height) / f64::from(h.max(1)),
         );
-        let Some(([sx, _, _, sy, dx, dy], Some(area))) =
+        let Some(([sx, _, _, sy, dx, dy], area)) =
             snap_upright(transform.as_coeffs(), w, h, self.origin)
-        else {
-            return false;
-        };
+        else { return false; };
+        let Some(area) = area else { return true; };
+        let fine = fine && (sx.abs() != 1.0 || sy.abs() != 1.0);
         if sx == 0.0 || sy == 0.0 || w == 0 || h == 0 {
             return false;
         }
@@ -4727,18 +4770,28 @@ impl Renderer<'_> {
         }
         let interval = |a: f32, b: f32, offset: f64, scale: f64, limit: u32| {
             let (x, y) = ((f64::from(a) - offset) / scale, (f64::from(b) - offset) / scale);
+            // Include every tap of the full filter, plus the sharpening
+            // neighbourhood when the draft profile requests it.
+            let pad = if fine { (3.0 / scale.abs().min(1.0)).ceil() + 2.0 }
+                else if sharpen { 3.0 } else { 2.0 };
             [
-                (x.min(y).floor() - 2.0).clamp(0.0, f64::from(limit)) as usize,
-                (x.max(y).ceil() + 2.0).clamp(0.0, f64::from(limit)) as usize,
+                (x.min(y).floor() - pad).clamp(0.0, f64::from(limit)) as usize,
+                (x.max(y).ceil() + pad).clamp(0.0, f64::from(limit)) as usize,
             ]
         };
         let [x0, x1] = interval(left, right, dx, sx, w);
         let [y0, y1] = interval(top, bottom, dy, sy, h);
         let window_pixels = (x1 - x0) as u64 * (y1 - y0) as u64;
-        let limit = bitmap_tiles::MAX_WINDOW as u64 / 4;
         let level_pixels = u64::from(w) * u64::from(h);
-        if window_pixels == 0 || level_pixels < 16_000_000
-            || (window_pixels <= limit && window_pixels * 4 >= level_pixels)
+        if (planned.is_none() && level_pixels < 16_000_000) || window_pixels == 0 { return false; }
+        let source_pixels = u64::from(width) * u64::from(height);
+        let (share, bytes) = planned.map_or_else(
+            || image_cache::window_budget(png.buffer_id(), source_pixels), |n| (0, n));
+        let limit = bytes.min(bitmap_tiles::MAX_WINDOW) as u64 / 4;
+        if limit == 0 { return false; }
+        let fits = level_pixels <= share as u64 / 4;
+        if fits && (source_pixels < 64_000_000
+            || (window_pixels <= limit && window_pixels * 4 >= level_pixels))
         {
             return false;
         }
@@ -4756,6 +4809,10 @@ impl Renderer<'_> {
             && matches!(quality, tiny_skia::FilterQuality::Bilinear)
             && [sx, sy].into_iter().all(|s| (0.375..=2.0).contains(&s.abs()));
         // Use the same fractional grid for a pan strip and the original viewport.
+        // At high magnification a single visible strip must not request
+        // the entire source just to preserve the original pixel grid.
+        let nearest = level == 0 && matches!(quality, tiny_skia::FilterQuality::Nearest);
+        let phased = phased || nearest || planned.is_some();
         if self.flags.stable_pan_tile && !phased {
             return false;
         }
@@ -4780,7 +4837,7 @@ impl Renderer<'_> {
         };
         // A late I/O failure must not blend an already painted piece twice
         // when the caller falls back. Save only the clipped destination.
-        let backup = if pieces.len() > 1 {
+        let backup = if planned.is_none() && pieces.len() > 1 {
             let Some(region) = tiny_skia::IntRect::from_ltrb(left as i32, top as i32, right as i32, bottom as i32) else {
                 return false;
             };
@@ -4808,17 +4865,118 @@ impl Renderer<'_> {
                 }
                 return false;
             };
-            if phased {
+            let image = if sharpen {
+                let Some(sharp) = image_cache::sharpen_window(&image) else { return false };
+                sharp
+            } else { image };
+            if fine {
+                if !quality_bitmap_ssaa::resample_upright_window(self.pixmap, &image,
+                    [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], origin) {
+                    return false;
+                }
+            } else if phased {
                 if log::log_enabled!(target: "tracedraw::tile_cache", log::Level::Trace) {
                     log::trace!(target: "tracedraw::tile_cache",
                         "phased source={}x{} window={}x{} stable={}", w, h, image.width(), image.height(), self.flags.stable_pan_tile);
                 }
-                paint_phased_window(self.pixmap, rect, &image, [sx, sy, dx, dy], origin, blend_mode);
+                paint_phased_window(self.pixmap, rect, &image, [sx, sy, dx, dy], origin, blend_mode, nearest);
             } else {
                 paint_bitmap_window(self.pixmap, rect, &image, [sx, sy, dx, dy], origin, quality, blend_mode);
             }
         }
         true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_turned_windows(
+        &mut self, sk: &SkPath, png: &tracedraw_core::SharedBytes, width: u32, height: u32,
+        full: Affine, level: u32, blend: tiny_skia::BlendMode, bytes: usize,
+        fine: bool, sharpen: bool,
+    ) -> Option<()> {
+        let size = |lod: u32| {
+            let scale = 1u32 << lod;
+            [width.div_ceil(scale),height.div_ceil(scale)]
+        };
+        let transform = |[w,h]: [u32; 2]| full * Affine::scale_non_uniform(
+            f64::from(width)/f64::from(w), f64::from(height)/f64::from(h));
+        let cancel = self.cancel;
+        if fine && self.bitmap_path_is_the_picture(sk,full,width,height) {
+            let (base, next) = quality_bitmap_ssaa::bitmap_lod(full, image_cache::MAX_LEVEL);
+            let side = ((bytes / 8) as f64).sqrt().min(256.) as usize;
+            if side < 16 { return None; }
+            let reader = |lod: u32| Some(quality_bitmap_ssaa::Pixels::Tile {
+                store: bitmap_tiles::source_store(png,width,height,lod,cancel)?,
+                size: size(lod), cancel, block: None, side: side - 6,
+            });
+            let primary = reader(base)?;
+            let other = match next { Some((lod,_)) => Some(reader(lod)?), None => None };
+            return quality_bitmap_ssaa::transformed(self.pixmap, primary, other,
+                next.map_or(0., |(_,mix)| mix), transform(size(base)).as_coeffs(),
+                blend, self.flags.anti_alias).then_some(());
+        }
+        // For the normal pattern shader, clip the output in disjoint
+        // device rectangles. Paint over the existing destination so each
+        // fragment preserves its original blend mode and alpha.
+        let [w,h] = size(level);
+        let m = transform([w,h]);
+        let inverse = m.inverse();
+        if !inverse.is_finite() || bytes < 256 { return None; }
+        let ink = sk.bounds();
+        let x0 = ink.left().floor().max(0.);
+        let y0 = ink.top().floor().max(0.);
+        let x1 = ink.right().ceil().min(self.pixmap.width() as f32);
+        let y1 = ink.bottom().ceil().min(self.pixmap.height() as f32);
+        if x1 <= x0 || y1 <= y0 {return Some(());}
+        let [a,b,c,d,e,f] = m.as_coeffs();
+        let quality = bitmap_quality(level,a.hypot(b).min(c.hypot(d)),png,self.flags.smooth_bitmaps);
+        let store = bitmap_tiles::source_store(png,width,height,level,cancel)?;
+        let mut pending = vec![[x0 as u32,y0 as u32,x1 as u32,y1 as u32]];
+        while let Some([l,t,r,bottom]) = pending.pop() {
+            if is_cancelled(cancel) {return None;}
+            let rect = inverse.transform_rect_bbox(Rect::new(l as f64,t as f64,r as f64,bottom as f64));
+            let clip = |v:f64, end:u32| v.clamp(0.,f64::from(end)) as usize;
+            let x = clip(rect.x0.floor()-3.,w);
+            let y = clip(rect.y0.floor()-3.,h);
+            let right = clip(rect.x1.ceil()+3.,w);
+            let lower = clip(rect.y1.ceil()+3.,h);
+            if right<=x || lower<=y {continue;}
+            let (dw,dh) = (r-l,bottom-t);
+            let input = (right-x).saturating_mul(lower-y).saturating_mul(if sharpen {8} else {4});
+            let output = (dw as usize).saturating_mul(dh as usize).saturating_mul(4);
+            if input.saturating_add(output) > bytes {
+                if dw >= dh && dw>1 {
+                    let mid=l+dw/2;
+                    pending.extend([[l,t,mid,bottom],[mid,t,r,bottom]]);
+                } else if dh>1 {
+                    let mid=t+dh/2;
+                    pending.extend([[l,t,r,mid],[l,mid,r,bottom]]);
+                } else {return None;}
+                continue;
+            }
+            let image = store.window_from([x,y,right,lower],[x,y],cancel)?;
+            let image = if sharpen {image_cache::sharpen_window(&image)?} else {image};
+            let mut dst = render_memory::allocate(dw,dh)?;
+            let stride = self.pixmap.width() as usize*4;
+            let line = dw as usize*4;
+            for (i,row) in dst.data_mut().chunks_exact_mut(line).enumerate() {
+                let start=(t as usize+i)*stride+l as usize*4;
+                row.copy_from_slice(self.pixmap.data().get(start..start+line)?);
+            }
+            let sampling = Transform::from_row(a as f32,b as f32,c as f32,d as f32,
+                (e+a*x as f64+c*y as f64) as f32,(f+b*x as f64+d*y as f64) as f32);
+            let paint = Paint {
+                anti_alias: self.flags.anti_alias, blend_mode:blend,
+                shader: tiny_skia::Pattern::new(image.as_ref(),SpreadMode::Pad,quality,1.,sampling),
+                ..Default::default()
+            };
+            dst.fill_path(sk,&paint,FillRule::Winding,Transform::from_translate(-(l as f32),-(t as f32)),None);
+            for (i,row) in dst.data().chunks_exact(line).enumerate() {
+                let start=(t as usize+i)*stride+l as usize*4;
+                self.pixmap.data_mut().get_mut(start..start+line)?.copy_from_slice(row);
+            }
+        }
+        Some(())
     }
 
     /// A renderer with the same settings drawing into another pixmap.
@@ -6095,10 +6253,52 @@ impl Renderer<'_> {
                 let level = bitmap_level(full);
                 let sharpen = level > 0 && self.flags.draft && self.flags.draft_quality.sharpen_reduced;
                 #[cfg(not(target_arch = "wasm32"))]
-                let window_drawn = !sharpen && bitmap_tiles::enabled()
-                    && u64::from(*width_px) * u64::from(*height_px) >= 64_000_000
-                    && self.cancel.is_some()
-                    && self.draw_bitmap_window(png, *width_px, *height_px, full, level, shape.overprint_fill);
+                let window_drawn = {
+                    let pixels = u64::from(*width_px) * u64::from(*height_px);
+                    let m = full.as_coeffs();
+                    let upright = m[1].abs() < 1e-9 && m[2].abs() < 1e-9;
+                    let fine = !self.flags.draft && self.flags.smooth_bitmaps && !self.flags.stable_pan_tile
+                        && (accel::drawing_on_screen() || FINE_EXPORT_RESAMPLING.load(std::sync::atomic::Ordering::Relaxed))
+                        && !png_is_black_white(png);
+                    let (chosen, coarse) = if fine && !upright {
+                        quality_bitmap_ssaa::bitmap_lod(full, image_cache::MAX_LEVEL)
+                    } else if fine {
+                        (quality_bitmap_ssaa::mip_for_minify(m[0].abs().max(m[3].abs()), image_cache::MAX_LEVEL), None)
+                    } else { (level, None) };
+                    let window = |lod| image_cache::plan::window((png.buffer_id(), lod));
+                    let planned = window(chosen).or_else(|| coarse.and_then(|(lod,_)| window(lod)))
+                        .or_else(|| window(level)).or_else(|| {
+                        // A changed preview or a nested shape can differ
+                        // from the page geometry used by the frame plan.
+                        if pixels < 262_144 || *width_px > 65536 || *height_px > 65536
+                            || !matches!(png.get(28), Some(0 | 1)) { return None; }
+                        let scale = 1u32 << chosen;
+                        let bytes = u64::from(width_px.div_ceil(scale))
+                            .saturating_mul(u64::from(height_px.div_ceil(scale)))
+                            .saturating_mul(if sharpen { 8 } else { 4 });
+                        if bytes < 1 << 20 { return None; }
+                        let room = image_cache::plan::remaining();
+                        (bytes > room as u64).then_some((room / 8).min(bitmap_tiles::MAX_WINDOW))
+                    });
+                    let required = planned.is_some();
+                    let attempt = required || (!sharpen && bitmap_tiles::enabled()
+                        && pixels >= 16_000_000 && self.cancel.is_some());
+                    let drawn = if upright {
+                        attempt && self.draw_bitmap_window(png, *width_px, *height_px,
+                            full, chosen, shape.overprint_fill, planned, fine, sharpen)
+                    } else if let Some(bytes) = planned {
+                        let blend = self.blend_for(shape.overprint_fill);
+                        self.draw_turned_windows(&sk, png, *width_px, *height_px,
+                            full, level, blend, bytes, fine, sharpen).is_some()
+                    } else { false };
+                    if required && !drawn {
+                        // Discard this frame, never retry a failed tile as an
+                        // unbounded full decode or publish a partial image.
+                        image_cache::plan::reject();
+                        return;
+                    }
+                    drawn
+                };
                 #[cfg(target_arch = "wasm32")]
                 let window_drawn = false;
                 if is_cancelled(self.cancel) {
@@ -9270,7 +9470,7 @@ impl Renderer<'_> {
                 }
             }
             tracedraw_core::Pattern::Bitmap { png, width_px, height_px, .. } => {
-                if !self.flags.draft && self.fill_bitmap_pattern_quality(
+                if self.fill_bitmap_pattern_quality(
                     png, [*width_px, *height_px], &placement, tile, unit_to_screen, sk, rule,
                 ) {
                     return;
@@ -9336,6 +9536,23 @@ impl Renderer<'_> {
         sk: &SkPath,
         rule: FillRule,
     ) -> bool {
+        let original = unit_to_screen * placement.cell(tile).inverse()
+            * bitmap_pixels_to_pattern_tile(tile, width_px, height_px);
+        let level = bitmap_level(original);
+        #[cfg(not(target_arch = "wasm32"))]
+        let window = image_cache::plan::window((png.buffer_id(), level)).or_else(|| {
+            if width_px > 65536 || height_px > 65536 || !matches!(png.get(28), Some(0 | 1)) {
+                return None;
+            }
+            let scale = 1u32 << level;
+            let need = u64::from(width_px.div_ceil(scale)) * u64::from(height_px.div_ceil(scale)) * 4;
+            if need < 1 << 20 {return None;}
+            let room = image_cache::plan::remaining();
+            (need > room as u64).then_some(room / 8)
+        });
+        #[cfg(target_arch = "wasm32")]
+        let window: Option<usize> = None;
+        if self.flags.draft && window.is_none() {return false;}
         const MAX_SHAPE_REPEATS: f64 = 24.0;
         const MAX_QUALITY_PIXELS: u64 = 1_000_000;
         let Some((x, y, w, h)) = quality_fills::clipped_path_rect(
@@ -9349,7 +9566,7 @@ impl Renderer<'_> {
         let ink_w = f64::from(ink.width());
         let ink_h = f64::from(ink.height());
         let pixels = ((ink_w.ceil() + 6.0) * (ink_h.ceil() + 6.0)) as u64;
-        if pixels > MAX_QUALITY_PIXELS {
+        if pixels > MAX_QUALITY_PIXELS && window.is_none() {
             return false;
         }
         let inverse = unit_to_screen.inverse();
@@ -9360,25 +9577,52 @@ impl Renderer<'_> {
         let (cols, rows) = placement.cell_tiles();
         let repeats = ((a.abs() * ink_w + c.abs() * ink_h) * f64::from(cols)).max(1.0)
             * ((b.abs() * ink_w + d.abs() * ink_h) * f64::from(rows)).max(1.0);
-        if !repeats.is_finite() || repeats > MAX_SHAPE_REPEATS {
+        if !repeats.is_finite() || (repeats > MAX_SHAPE_REPEATS && window.is_none()) {
             return false;
         }
-        let original = unit_to_screen * placement.cell(tile).inverse()
-            * bitmap_pixels_to_pattern_tile(tile, width_px, height_px);
         let original_inverse = original.inverse();
         if !original_inverse.is_finite() {
             return false;
         }
         let [a, b, c, d, _, _] = original_inverse.as_coeffs();
         let lanczos = a.hypot(c).max(b.hypot(d)) > 1.0 + 1e-9;
-        let level = bitmap_level(original);
-        let Some(image) = image_cache::decode_page_bitmap(png, level, width_px, height_px, self.cancel) else {
-            return is_cancelled(self.cancel);
-        };
         let Some(mut mask) = Mask::new(w, h) else {
+            if window.is_some() {
+                #[cfg(not(target_arch = "wasm32"))]
+                image_cache::plan::reject();
+                return true;
+            }
             return false;
         };
         mask.fill_path(sk, rule, self.flags.anti_alias, Transform::from_translate(-(x as f32), -(y as f32)));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bytes) = window {
+            let scale = 1u32 << level;
+            let size = [width_px.div_ceil(scale) as usize, height_px.div_ceil(scale) as usize];
+            let layer = bitmap_tiles::source_store(png, width_px, height_px, level, self.cancel)
+                .and_then(|store| {
+                    let sample = |quality| bitmap_pattern::tiled(&store, size, bytes, placement,
+                        unit_to_screen, Point::new(f64::from(x), f64::from(y)), &mask, quality, self.cancel);
+                    if !self.flags.draft && pixels <= MAX_QUALITY_PIXELS && repeats <= MAX_SHAPE_REPEATS {
+                        let result = sample(Some((pixels,lanczos)));
+                        if result.is_some() || image_cache::plan::failed() || is_cancelled(self.cancel) {
+                            return result;
+                        }
+                    }
+                    sample(None)
+                });
+            if let Some(layer) = layer {
+                note_scratch(w,h);
+                self.pixmap.draw_pixmap(x as i32, y as i32, layer.as_ref(),
+                    &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+            } else {
+                image_cache::plan::reject();
+            }
+            return true;
+        }
+        let Some(image) = image_cache::decode_page_bitmap(png, level, width_px, height_px, self.cancel) else {
+            return is_cancelled(self.cancel);
+        };
         let Some(layer) = bitmap_pattern::resample(
             &image, placement, unit_to_screen, Point::new(f64::from(x), f64::from(y)),
             &mask, pixels, lanczos, self.cancel,
@@ -12550,6 +12794,8 @@ pub fn clear_procedural_cache() {
 pub fn clear_kept_memory() {
     clear_procedural_cache();
     image_cache::clear();
+    #[cfg(not(target_arch = "wasm32"))]
+    bitmap_tiles::clear();
     text_strips::clear();
     drag_dest::clear();
     *merged_kept().lock().unwrap_or_else(|e| e.into_inner()) = Merged::default();

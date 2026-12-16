@@ -78,6 +78,8 @@ impl Taps {
 
 struct BitmapLattice<'a> {
     rgba: &'a [[u8; 4]],
+    #[cfg(not(target_arch = "wasm32"))]
+    tiled: Option<&'a dyn Fn(usize, usize) -> [u8; 4]>,
     width: i64,
     height: i64,
     period: [i64; 2],
@@ -92,6 +94,8 @@ impl<'a> BitmapLattice<'a> {
         let (cols, rows) = placement.cell_tiles();
         Self {
             rgba: image.data().as_chunks::<4>().0,
+            #[cfg(not(target_arch = "wasm32"))]
+            tiled: None,
             width,
             height,
             period: [i64::from(cols) * width, i64::from(rows) * height],
@@ -102,6 +106,10 @@ impl<'a> BitmapLattice<'a> {
     }
 
     fn pixel(&self, x: i64, y: i64) -> [u8; 4] {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(read) = self.tiled {
+            return read(x as usize, y as usize);
+        }
         self.rgba
             .get((y * self.width + x) as usize)
             .copied()
@@ -688,7 +696,79 @@ pub(super) fn resample(
     lanczos: bool,
     cancel: Option<&AtomicBool>,
 ) -> Option<Pixmap> {
-    let lattice = BitmapLattice::new(image, placement);
+    filtered(BitmapLattice::new(image, placement), unit_to_screen, origin, mask, shape_pixels, lanczos, cancel)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tiled(
+    store: &crate::bitmap_tiles::Store,
+    [w,h]: [usize;2],
+    bytes: usize,
+    placement: &PatternPlacement,
+    unit_to_screen: Affine,
+    origin: Point,
+    mask: &Mask,
+    quality: Option<(u64,bool)>,
+    cancel: Option<&AtomicBool>,
+) -> Option<Pixmap> {
+    // Retain the four corners of a repeat across a filter footprint.
+    let side = ((bytes / 16) as f64).sqrt().min(128.) as usize;
+    if side == 0 {return None;}
+    let blocks = std::cell::RefCell::new(Vec::<(usize,usize,Pixmap)>::with_capacity(4));
+    let failed = std::cell::Cell::new(false);
+    let fetch = |x:usize,y:usize| -> Option<[u8;4]> {
+        let (l,t) = (x/side*side,y/side*side);
+        let mut cache = blocks.borrow_mut();
+        let index = if let Some(i) = cache.iter().position(|(a,b,_)| (*a,*b)==(l,t)) {
+            i
+        } else {
+            if cache.len()==4 {cache.remove(0);}
+            let pm = store.window_from([l,t,(l+side).min(w),(t+side).min(h)],[l,t],cancel)?;
+            cache.push((l,t,pm));
+            cache.len()-1
+        };
+        let pm = &cache.get(index)?.2;
+        pm.data().as_chunks::<4>().0.get((y-t)*pm.width() as usize+x-l).copied()
+    };
+    let read = |x,y| {
+        if !failed.get() {
+            if let Some(px) = fetch(x,y) {return px;}
+            failed.set(true);
+        }
+        [0;4]
+    };
+    let (cols,rows) = placement.cell_tiles();
+    let lattice = BitmapLattice {
+        rgba: &[], tiled: Some(&read), width:w as i64, height:h as i64,
+        period:[i64::from(cols)*w as i64,i64::from(rows)*h as i64],
+        cell:placement.cell(Size::new(1.,1.)), placement,
+        step:1.-placement.overlap_percent.clamp(0.,90.)/100.,
+    };
+    let output = if let Some((pixels,lanczos)) = quality {
+        filtered(lattice,unit_to_screen,origin,mask,pixels,lanczos,cancel)
+    } else {
+        sample_visible(&lattice,unit_to_screen,origin,mask,cancel,|x,y| {
+            Some(quad(x,y,|u,v| lattice.texel(u,v)))
+        })
+    };
+    if failed.get() {
+        crate::image_cache::plan::reject();
+        return None;
+    }
+    output
+}
+
+fn filtered(
+    lattice: BitmapLattice<'_>,
+    unit_to_screen: Affine,
+    origin: Point,
+    mask: &Mask,
+    shape_pixels:u64,
+    lanczos:bool,
+    cancel:Option<&AtomicBool>,
+) -> Option<Pixmap> {
+    let placement = lattice.placement;
     let screen_to_texel = lattice.screen_to_texel(unit_to_screen);
     if !screen_to_texel.is_finite() {
         return None;
@@ -771,6 +851,33 @@ mod tests {
             pixel.copy_from_slice(&[red, 19 + (i / 5) as u8 * 43, 37, 255]);
         }
         image
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiled_pattern_preserves_shifted_alpha_across_windows() {
+        let mut image = picture();
+        for pixel in image.data_mut().chunks_exact_mut(8) {
+            pixel[..4].copy_from_slice(&[128, 0, 0, 128]);
+        }
+        let png = image.encode_png().expect("encode");
+        let store = crate::bitmap_tiles::Store::build_complete(&png, 5, 3, 0).expect("store");
+        let placement = PatternPlacement {
+            shift_percent: 25.0, overlap_percent: 20.0, mirror_horizontal: true,
+            ..Default::default()
+        };
+        let mut mask = Mask::new(19, 9).expect("mask");
+        mask.data_mut().fill(191);
+        let at = Point::new(-3.25, 0.75);
+        let m = Affine::scale(12.);
+        for mode in [None, Some((171, true)), Some((171, false))] {
+            let expected = match mode {
+                Some((pixels, lanczos)) => resample(&image, &placement, m, at, &mask, pixels, lanczos, None),
+                None => resample_bilinear(&image, &placement, m, at, &mask, None),
+            }.expect("full");
+            let actual = tiled(&store, [5,3], 64, &placement, m, at, &mask, mode, None).expect("tiles");
+            assert_eq!(actual.data(), expected.data());
+        }
     }
 
     #[test]

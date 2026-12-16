@@ -36,6 +36,7 @@ pub struct Session {
     id: String,
     marker: Marker,
     last_write: Option<u64>,
+    marker_pending: bool,
 }
 
 /// Drawings a session that ended without closing left behind.
@@ -69,6 +70,7 @@ impl Session {
             id,
             marker: Marker::default(),
             last_write: None,
+            marker_pending: false,
         }
     }
 
@@ -112,9 +114,8 @@ impl Session {
     /// Check in when due (or at once the first time). Returns true when
     /// the marker was written.
     pub fn heartbeat(&mut self, now: u64) -> bool {
-        if self
-            .last_write
-            .is_some_and(|t| now.saturating_sub(t) < HEARTBEAT_SECS)
+        let interval = if self.marker_pending { 5 } else { HEARTBEAT_SECS };
+        if self.last_write.is_some_and(|t| now.saturating_sub(t) < interval)
         {
             return false;
         }
@@ -122,21 +123,29 @@ impl Session {
     }
 
     /// Record an auto-backup this session wrote and check in.
-    pub fn wrote(&mut self, name: &str, now: u64) {
+    pub fn wrote(&mut self, name: &str, now: u64) -> bool {
         if !self.marker.backups.iter().any(|b| b == name) {
             self.marker.backups.push(name.to_string());
         }
-        self.write(now);
+        self.write(now)
+    }
+
+    pub fn marker_pending(&self) -> bool {
+        self.marker_pending
     }
 
     fn write(&mut self, now: u64) -> bool {
+        self.marker_pending = true;
         self.marker.heartbeat = now;
         self.last_write = Some(now);
         let Ok(json) = serde_json::to_string(&self.marker) else {
             return false;
         };
-        match crate::files::write_creating(self.path(), json) {
-            Ok(()) => true,
+        match crate::files::write_creating_with(self.path(), |w| w.write_all(json.as_bytes())) {
+            Ok(()) => {
+                self.marker_pending = false;
+                true
+            }
             Err(e) => {
                 log::warn!("session marker: {e}");
                 false
@@ -193,7 +202,7 @@ fn rewrite_heartbeat(path: &Path, heartbeat: u64) {
     };
     marker.heartbeat = heartbeat;
     if let Ok(json) = serde_json::to_string(&marker) {
-        if let Err(e) = crate::files::write_creating(path, json) {
+        if let Err(e) = crate::files::write_creating_with(path, |w| w.write_all(json.as_bytes())) {
             log::warn!("session marker: {e}");
         }
     }
@@ -215,11 +224,13 @@ pub fn find(dir: &Path, now: u64, own: Option<&str>) -> Vec<Found> {
         if Some(id) == own {
             continue;
         }
-        // Unreadable: nothing to offer, and it can go.
-        let marker: Marker = crate::files::read(&path)
+        // An unreadable marker is not evidence of an empty session.
+        let Some(marker) = crate::files::read(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .and_then(|b| serde_json::from_slice::<Marker>(&b).ok())
+        else {
+            continue;
+        };
         if now.saturating_sub(marker.heartbeat) < STALE_SECS {
             continue;
         }
@@ -306,6 +317,23 @@ mod tests {
     }
 
     #[test]
+    fn failed_registration_retries_without_rewriting_the_drawing() {
+        let dir = temp("retry");
+        let mut s = Session::new(dir.clone(), "a".into());
+        std::fs::create_dir_all(s.path()).unwrap();
+        std::fs::write(dir.join("x.tdraw"), b"{}").unwrap();
+        assert!(!s.wrote("x.tdraw", 100));
+        assert!(s.marker_pending());
+        std::fs::remove_dir(s.path()).unwrap();
+        assert!(!s.heartbeat(101));
+        assert!(s.heartbeat(105));
+        assert!(!s.marker_pending());
+        assert_eq!(find(&dir, 500, None)[0].backups, vec![dir.join("x.tdraw")]);
+        s.end();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_clean_exit_removes_the_marker_and_its_backups() {
         let dir = temp("clean");
         let mut s = Session::new(dir.clone(), "a".into());
@@ -375,9 +403,11 @@ mod tests {
         )
         .expect("write");
         let found = find(&dir, 10_000, None);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].marker, dir.join("session-y.json"));
         assert!(found.iter().all(|f| f.backups.is_empty()));
         dismiss(&found, true);
+        assert_eq!(std::fs::read(dir.join("session-x.json")).unwrap(), b"not json");
         assert!(find(&dir, 10_000, None).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

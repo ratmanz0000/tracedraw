@@ -884,47 +884,6 @@ impl MapScene {
         Self::while_active(doc, page, || true, prepare)
     }
 
-    /// Reuse only a complete, fixed layer split. The previous lower snapshot
-    /// must still contain the hidden suffix, so both sides can be verified
-    /// without retaining the original document or trusting a hash.
-    pub fn translated_lower(
-        old: &Document, doc: &Document, page: PageId,
-        id: tracedraw_core::ShapeId, shift: Affine,
-    ) -> Option<Document> {
-        if !translation_only(shift)
-            || !doc.master.is_empty() || doc.pages.len() != 1
-        {
-            return None;
-        }
-        let layers = &doc.page(page).ok()?.layers;
-        if layers.iter().any(|l| !l.visible) { return None; }
-        let boundary = layers.iter().rposition(|l| l.visible
-            && l.shapes.iter().any(|s| s.visible && !supported(s)))?;
-        let start = boundary + 1;
-        if !layers.get(start..)?.iter().any(|l| l.visible && l.shapes.iter().any(|s| s.visible))
-            || BitmapBase::split_impl(doc, page, true, Some(start)).is_some()
-        {
-            return None;
-        }
-        let (li, si) = layers.get(..start)?.iter().enumerate().find_map(|(i, l)| {
-            l.visible.then_some(())?;
-            l.shapes.iter().position(|s| s.id == id && s.visible && !s.wrap_text).map(|j| (i, j))
-        })?;
-        let before = old.page(page).ok()?.layers.get(li)?.shapes.get(si)?.transform;
-        let mut next = doc.clone();
-        let layers = &mut next.page_mut(page).ok()?.layers;
-        for layer in layers.get_mut(start..)? {
-            layer.visible = false;
-        }
-        let shape = layers.get_mut(li)?.shapes.get_mut(si)?;
-        let after = shape.transform;
-        if shift * before != after { return None; }
-        shape.transform = before;
-        if &next != old { return None; }
-        next.page_mut(page).ok()?.layers.get_mut(li)?.shapes.get_mut(si)?.transform = after;
-        Some(next)
-    }
-
     /// Stop preparing an abandoned session between batches. Camera changes
     /// alone keep the same scene alive and must not restart preparation.
     pub fn while_active(
@@ -1464,32 +1423,6 @@ mod tests {
         shape.fill = Fill::Solid(Ink::rgb8(red, 20, 50));
         shape.opacity = 0.5;
         shape
-    }
-
-    #[test]
-    fn translated_lower_requires_the_same_hidden_suffix() {
-        let mut doc = Document::new("move", Size::new(100., 100.));
-        let page = doc.pages[0].id;
-        let mut lower = square(42, 3);
-        lower.overprint_fill = true;
-        doc.pages[0].layers[0].shapes.push(lower);
-        let mut top = Layer::new(doc.ids_mut().layer(), "upper");
-        top.shapes.push(square(43, 4));
-        doc.pages[0].layers.push(top);
-        let mut old = doc.clone();
-        old.pages[0].layers[1].visible = false;
-        let shift = Affine::translate((1., 2.));
-        doc.pages[0].layers[0].shapes[0].transform = shift;
-        let reuse = |doc: &Document| MapScene::translated_lower(&old, doc, page, ShapeId(42), shift);
-        assert!(reuse(&doc).is_some());
-        doc.pages[0].layers[1].visible = false;
-        assert!(reuse(&doc).is_none());
-        doc.pages[0].layers[1].visible = true;
-        doc.pages[0].layers[1].shapes[0].transform = shift;
-        assert!(reuse(&doc).is_none());
-        doc.pages[0].layers[1].shapes[0].transform = Affine::IDENTITY;
-        doc.pages[0].layers[0].shapes[0].overprint_fill = false;
-        assert!(reuse(&doc).is_none());
     }
 
     #[test]

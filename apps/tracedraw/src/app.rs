@@ -2096,6 +2096,7 @@ pub struct App {
     pub(crate) open_noticed: Option<PathBuf>,
     /// What that read gave, for the open it finishes.
     pub opened_read: Option<(PathBuf, crate::opening::OpenRead)>,
+    opening_preview: Option<std::sync::Arc<crate::opening::OpeningPreview>>,
     /// The next `.cdr` file opened is read even where it is damaged: the
     /// user asked to open it anyway (#4332).
     pub open_damaged_anyway: bool,
@@ -4251,6 +4252,7 @@ impl App {
             open_notice_next: Vec::new(),
             open_noticed: None,
             opened_read: None,
+            opening_preview: None,
             open_damaged_anyway: false,
             duplex_backs: None,
             printers_seen: Vec::new(),
@@ -7800,9 +7802,7 @@ impl App {
             let now = self.engine.revision();
             if revision.checked_add(1) == Some(now) {
                 let damage = crate::raster::translation_damage(&old, self.doc(), self.page, id, transform);
-                let mut raster = self.raster.borrow_mut();
-                raster.move_translation = damage.map(|_| (revision, now, id, transform));
-                raster.move_damage = damage.map(|damage| (now, damage));
+                self.raster.borrow_mut().move_damage = damage.map(|damage| (now, damage));
             }
         }
         if let Some(rec) = &mut self.recording {
@@ -11833,7 +11833,14 @@ impl App {
                 self.settings.touch_recent(&path);
                 self.settings.last_dir = path.parent().map(|p| p.to_path_buf());
                 self.settings.save();
-                self.store_thumbnail(&path);
+                let picture = self.opening_preview.take().filter(|p|
+                    p.area.get().is_some() && self.doc().pages.first().is_some_and(|page| page.id == self.page));
+                self.store_open_thumbnail(&path, picture.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.raster.borrow_mut().opening_preview = picture.map(|p|
+                        (self.engine.instance(), self.page, self.engine.revision(), p));
+                }
                 self.show_welcome = false;
                 self.check_missing_fonts();
                 let name = path
@@ -12366,11 +12373,17 @@ impl App {
         };
         self.finish_auto_backup(true);
         let saved = self.write_backups_now(&dir);
-        let keep: Vec<String> = self
-            .backups_due(true)
-            .into_iter()
-            .map(|(_, name, _)| name)
-            .collect();
+        let current = self.backups_due(true);
+        // A renamed or renumbered drawing may still depend on its previous
+        // snapshot if its new file or the session marker could not be written.
+        if current
+            .iter()
+            .any(|(_, name, state)| self.backed_up.get(name) != Some(state))
+            || self.session.as_ref().is_some_and(|s| s.marker_pending())
+        {
+            return saved;
+        }
+        let keep: Vec<_> = current.into_iter().map(|(_, name, _)| name).collect();
         if let Some(s) = self.session.as_mut() {
             let gone: Vec<String> = s
                 .backups()
@@ -12462,12 +12475,19 @@ impl App {
     }
 
     /// Open the drawings a session that ended without closing left, as
-    /// unsaved drawings without a file, and forget them in the folder.
+    /// unsaved drawings. Retire each old snapshot only after the new session records it.
     pub fn recover(&mut self, found: &[crate::recovery::Found]) {
-        let mut opened = Vec::new();
+        self.finish_auto_backup(true);
+        let mut retired = std::collections::HashSet::new();
         for path in found.iter().flat_map(|f| &f.backups) {
-            let doc = crate::files::read(path)
-                .and_then(|bytes| tracedraw_core::document::tdraw_text(&bytes))
+            let bytes = match crate::files::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    log::warn!("recovering {}: {e}", path.display());
+                    continue;
+                }
+            };
+            let doc = tracedraw_core::document::tdraw_text(&bytes)
                 .map_err(|e| e.to_string())
                 .and_then(|json| {
                     tracedraw_core::Document::from_json(&json).map_err(|e| e.to_string())
@@ -12485,25 +12505,40 @@ impl App {
                     }
                     self.open_loaded_document(doc);
                     self.engine.mark_unsaved();
-                    opened.push(path.clone());
+                    let name = self.backup_file(None);
+                    if let Some(session) = self.session.as_mut() {
+                        let target = session.dir().join(&name);
+                        if target == *path {
+                            continue;
+                        }
+                        let saved = crate::files::write_creating_with(&target, |w| w.write_all(&bytes));
+                        if let Err(e) = saved {
+                            log::warn!("retaining recovery snapshot {}: {e}", path.display());
+                            continue;
+                        }
+                        if session.wrote(&name, crate::recovery::now_secs()) {
+                            match crate::files::remove(path) {
+                                Ok(()) => {
+                                    retired.insert(path.clone());
+                                }
+                                Err(e) => log::warn!("retiring recovery snapshot {}: {e}", path.display()),
+                            }
+                        }
+                    }
                 }
                 Err(e) => log::warn!("recovering {}: {e}", path.display()),
             }
         }
-        // What opened goes from the folder; a backup that did not open
-        // stays there for the user.
-        for path in &opened {
-            let _ = crate::files::remove(path);
-        }
-        for (f, path) in found
-            .iter()
-            .flat_map(|f| f.backups.iter().map(move |b| (f, b)))
-        {
-            if let Some(dir) = f.marker.parent() {
-                crate::recovery::remove_empty_folders(path, dir);
+        for entry in found {
+            if let Some(dir) = entry.marker.parent() {
+                for path in &entry.backups {
+                    crate::recovery::remove_empty_folders(path, dir);
+                }
+            }
+            if entry.backups.iter().all(|path| retired.contains(path)) {
+                crate::recovery::dismiss(std::slice::from_ref(entry), false);
             }
         }
-        crate::recovery::dismiss(found, false);
     }
 
     /// Customization > Command Bars > Reset: the bars of a new
@@ -13031,8 +13066,10 @@ impl App {
         if let Some(job) = self.opening.take() {
             #[cfg(not(target_arch = "wasm32"))]
             let apply = crate::raster::edge_trace_enabled().then(web_time::Instant::now);
+            self.opening_preview = job.preview.get().cloned();
             self.opened_read = Some((job.path.clone(), read));
             self.open_path_with_password(job.path, &job.password);
+            self.opening_preview = None;
             self.opened_read = None;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(apply) = apply {
@@ -17658,6 +17695,15 @@ mod tests {
         assert!(!app.backup_now(), "unchanged since");
         let backup = dir.join(&app.session.as_ref().expect("session").backups()[0]);
         assert!(backup.is_file());
+        let old_file = app.file.replace(dir.join("renamed.tdraw"));
+        let blocked = dir.join(app.backup_file(None));
+        assert_ne!(blocked, backup);
+        std::fs::create_dir(&blocked).expect("block replacement");
+        assert!(!app.backup_now());
+        assert!(backup.is_file());
+        assert_eq!(app.session.as_ref().expect("session").backups().len(), 1);
+        std::fs::remove_dir(&blocked).expect("unblock");
+        app.file = old_file;
         rect_shape(&mut app, Rect::new(0.0, 0.0, 20.0, 10.0), true);
         assert!(app.backup_now());
         app.engine.mark_saved();
@@ -17808,6 +17854,15 @@ mod tests {
         assert_eq!(shapes, 1);
         assert!(!found[0].backups[0].exists());
         assert!(!found[0].marker.exists());
+        // No edit or timer tick has occurred since recovery. A second crash
+        // must still leave the recovered document discoverable.
+        let again = crate::recovery::find(&dir, later + crate::recovery::STALE_SECS + 10, None);
+        let snapshots: Vec<_> = again.iter().flat_map(|entry| &entry.backups).collect();
+        assert_eq!(snapshots.len(), 1);
+        let bytes = crate::files::read(snapshots[0]).unwrap();
+        let json = tracedraw_core::document::tdraw_text(&bytes).unwrap();
+        let restored = tracedraw_core::Document::from_json(&json).unwrap();
+        assert_eq!(restored.pages[0].layers.iter().map(|l| l.shapes.len()).sum::<usize>(), 1);
         // A clean exit leaves nothing behind.
         third.end_session();
         second.end_session();
@@ -17941,10 +17996,15 @@ mod tests {
         let path = dir.join("AutoBackup_of_שָׁלוֹם.tdraw");
         std::fs::write(&path, App::headless().doc().to_json().unwrap()).unwrap();
         let mut back = App::headless();
+        let marker = dir.join("marker");
+        std::fs::write(&marker, b"previous session").unwrap();
         back.recover(&[crate::recovery::Found {
-            marker: dir.join("marker"),
-            backups: vec![path],
+            marker: marker.clone(),
+            backups: vec![path.clone()],
         }]);
+        // Without a replacement session the old snapshot must remain accessible.
+        assert!(path.exists());
+        assert!(marker.exists());
         assert_eq!(back.doc().title, "שָׁלוֹם");
         let _ = std::fs::remove_dir_all(&dir);
     }

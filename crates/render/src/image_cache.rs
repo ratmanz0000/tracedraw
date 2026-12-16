@@ -19,6 +19,13 @@ use tiny_skia::Pixmap;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod batch;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod memory;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plan;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use memory::{window_budget, tile_pool};
+
 /// Bytes of decoded pixels kept for the whole program where the free
 /// memory of the machine cannot be read (the browser, Android, other
 /// systems).
@@ -219,6 +226,18 @@ struct DecodeSlot {
     build: Mutex<()>,
 }
 
+// Allocation pressure is transient. Track it across nested mip builders
+// on this worker without classifying malformed files as retryable.
+thread_local! {
+    static ALLOCATION_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn reserve_pixels<T>(storage: &mut Vec<T>, count: usize) -> Option<()> {
+    storage.try_reserve_exact(count).map_err(|_| {
+        ALLOCATION_FAILURES.with(|n| n.set(n.get().wrapping_add(1)));
+    }).ok()
+}
+
 impl DecodeSlot {
     fn get(&self) -> Option<&Option<Arc<Pixmap>>> {
         self.ready.get()
@@ -236,10 +255,13 @@ impl DecodeSlot {
             crate::edge_profile::hit();
             return done.clone();
         }
+        let failures = ALLOCATION_FAILURES.with(|n| n.get());
         let decoded = make();
         // A superseded view is not a failed image. The next live job
         // may decode the same source using the same slot.
-        if !crate::is_cancelled(cancel) {
+        if !crate::is_cancelled(cancel)
+            && (decoded.is_some() || ALLOCATION_FAILURES.with(|n| n.get()) == failures)
+        {
             let _ = self.ready.set(decoded.clone());
         }
         decoded
@@ -255,6 +277,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
+    #[cfg(not(target_arch = "wasm32"))]
+    demand: memory::Demand,
     map: HashMap<ImageKey, Entry>,
     /// Completed failures have no pixels to count against the byte budget.
     failed: HashMap<ImageKey, Entry>,
@@ -390,19 +414,52 @@ impl Cache {
         self.tick += 1;
         e.last_use = self.tick;
         self.bytes += size;
-        while self.bytes > budget {
-            let oldest = self
-                .map
-                .iter()
-                .filter(|(_, e)| e.size > 0)
-                .min_by_key(|(_, e)| e.last_use)
-                .map(|(&k, _)| k);
-            let Some(gone) = oldest.and_then(|k| self.map.remove(&k)) else {
-                break;
-            };
-            self.bytes -= gone.size;
-        }
+        self.trim_to(budget);
         false
+    }
+
+    // Refresh the requested picture before reclaiming space. A caller
+    // can finish using its slot even if the new limit no longer fits it.
+    fn slot_with_budget(&mut self, key: ImageKey, budget: usize) -> Slot {
+        let slot = self.slot(key);
+        // An oversized hit cannot fit even after evicting every smaller mip.
+        if self.map.get(&key).is_some_and(|entry| entry.size > budget) {
+            if let Some(entry) = self.map.remove(&key) {
+                self.bytes -= entry.size;
+            }
+        }
+        self.trim_to(budget);
+        slot
+    }
+
+    fn trim_to(&mut self, budget: usize) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        if self.bytes <= budget { return; }
+        // Most inserts only displace one entry. Keep that path allocation
+        // free. On a large shrink rank the rest once, outside the pop loop.
+        let mut ranked = false;
+        while self.bytes > budget {
+            let oldest = self.map.iter().filter(|(_, e)| e.size != 0)
+                .min_by_key(|(_, e)| e.last_use).map(|(&k, _)| k);
+            let Some(gone) = oldest.and_then(|k| self.map.remove(&k)) else { break };
+            self.bytes -= gone.size;
+            drop(gone);
+            if self.bytes <= budget || ranked { continue; }
+            ranked = true;
+            let mut entries = Vec::new();
+            // Allocation failure under pressure leaves the scan path usable.
+            if entries.try_reserve_exact(self.map.len()).is_err() { continue; }
+            entries.extend(self.map.iter().filter(|(_, e)| e.size != 0)
+                .map(|(&key, e)| Reverse((e.last_use, key))));
+            let mut victims = BinaryHeap::from(entries);
+            while self.bytes > budget {
+                let Some(Reverse((_, key))) = victims.pop() else { break };
+                if let Some(entry) = self.map.remove(&key) {
+                    self.bytes -= entry.size;
+                }
+            }
+        }
     }
 
     /// Drop a caller's slot under the cache lock. If the decode was abandoned,
@@ -472,7 +529,12 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 /// memory goes back, #5513). A picture still being drawn keeps its own
 /// copy until it is done.
 pub(crate) fn clear() {
-    *cache() = Cache::default();
+    let previous = std::mem::take(&mut *cache());
+    #[cfg(not(target_arch = "wasm32"))]
+    let recent = HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(previous);
+    #[cfg(not(target_arch = "wasm32"))]
+    drop(recent);
 }
 
 // Keep identity and level separate so hash collisions cannot alias images.
@@ -498,6 +560,9 @@ fn decode_in_with_handoff(
         if let Some(img) = handed_over(png) {
             return Some(Arc::new(img));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _claim = memory::Claim::source(png, 0, budget, cancel)?;
+        if crate::is_cancelled(cancel) { return None; }
         crate::edge_profile::timed(|s| &mut s.decode_us, || {
             if png.get(24) == Some(&16) || cancel.is_some() {
                 static NEVER_CANCEL: std::sync::atomic::AtomicBool =
@@ -514,10 +579,11 @@ fn decode_png_until(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Opt
 }
 
 fn decode_png_for_cache(bytes: &[u8]) -> Option<Pixmap> {
-    // Leave all other headers with the original decoder.
+    // Expand static RGBA directly into fallible row storage. Animated
+    // and interlaced images retain their original decoder.
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.get(24) != Some(&8)
-        || !matches!(bytes.get(25).copied(), Some(0 | 2 | 4))
+        || !matches!(bytes.get(25).copied(), Some(0 | 2 | 4 | 6))
         || bytes.get(28) != Some(&0)
     {
         return Pixmap::decode_png(bytes).ok();
@@ -525,14 +591,14 @@ fn decode_png_for_cache(bytes: &[u8]) -> Option<Pixmap> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
-    let Some((w, h, color)) = rgb_gray_row_format(&reader) else {
+    let Some((w, h, color)) = static_row_format(&reader) else {
         drop(reader);
         return Pixmap::decode_png(bytes).ok();
     };
-    decode_rgb_gray_rows(&mut reader, w, h, color, None)
+    decode_static_rows(&mut reader, w, h, color, None)
 }
 
-fn rgb_gray_row_format<R: std::io::BufRead + std::io::Seek>(
+fn static_row_format<R: std::io::BufRead + std::io::Seek>(
     reader: &png::Reader<R>,
 ) -> Option<(u32, u32, png::ColorType)> {
     let info = reader.info();
@@ -543,18 +609,18 @@ fn rgb_gray_row_format<R: std::io::BufRead + std::io::Seek>(
         && depth == png::BitDepth::Eight
         && matches!(
             info.color_type,
-            png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+            png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
         )
         && matches!(
             color,
-            png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+            png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
         ))
     .then_some((info.width, info.height, color))
 }
 
 /// Expand directly into the final RGBA surface rather than also keeping
 /// a full-size RGB or gray frame. Decoder scratch is only line-sized.
-fn decode_rgb_gray_rows<R: std::io::BufRead + std::io::Seek>(
+fn decode_static_rows<R: std::io::BufRead + std::io::Seek>(
     reader: &mut png::Reader<R>,
     w: u32,
     h: u32,
@@ -562,7 +628,7 @@ fn decode_rgb_gray_rows<R: std::io::BufRead + std::io::Seek>(
     cancel: Cancel<'_>,
 ) -> Option<Pixmap> {
     let stride = (w as usize).checked_mul(4)?;
-    let mut image = Pixmap::new(w, h)?;
+    let mut image = try_rgba_pixmap(w, h)?;
     for dst in image.data_mut().chunks_exact_mut(stride) {
         if crate::is_cancelled(cancel) {
             return None;
@@ -624,9 +690,9 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
         let stride = (w as usize).checked_mul(4)?;
         let len = (ow as usize).checked_mul(oh as usize)?.checked_mul(4)?;
         let mut output = Vec::new();
-        output.try_reserve_exact(len).ok()?;
+        reserve_pixels(&mut output, len)?;
         let mut row = Vec::new();
-        row.try_reserve_exact(stride).ok()?;
+        reserve_pixels(&mut row, stride)?;
         row.resize(stride, 0);
         let mut append = |src: &[u8]| -> Option<()> {
             if output.len().checked_add(src.len())? > len { return None; }
@@ -656,8 +722,8 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
         reader.finish().ok()?;
         return (output.len() == len).then(|| Pixmap::from_vec(output, size))?;
     }
-    if let Some((w, h, color)) = rgb_gray_row_format(&reader) {
-        return decode_rgb_gray_rows(&mut reader, w, h, color, Some(cancel));
+    if let Some((w, h, color)) = static_row_format(&reader) {
+        return decode_static_rows(&mut reader, w, h, color, Some(cancel));
     }
     if depth == png::BitDepth::Sixteen && !reader.info().interlaced {
         let (w, h) = reader.info().size();
@@ -672,7 +738,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
     }
     let mut decoded = Vec::new();
     let len = reader.output_buffer_size()?;
-    decoded.try_reserve_exact(len).ok()?;
+    reserve_pixels(&mut decoded, len)?;
     decoded.resize(len, 0);
     let frame = reader.next_frame(&mut decoded).ok()?;
     if frame.bit_depth == png::BitDepth::Sixteen {
@@ -705,7 +771,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
         }
         return Pixmap::from_vec(decoded, size);
     }
-    let mut image = Pixmap::new(frame.width, frame.height)?;
+    let mut image = try_rgba_pixmap(frame.width, frame.height)?;
     for (src, dst) in decoded.get(..frame.buffer_size())?.chunks_exact(row)
         .zip(image.data_mut().chunks_exact_mut(w * 4))
     {
@@ -726,7 +792,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
 }
 
 // The seven Adam7 passes in order, with (first x, first y, step x, step y).
-const ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
+pub(super) const ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
     (0, 0, 8, 8),
     (4, 0, 8, 8),
     (0, 4, 4, 8),
@@ -751,10 +817,10 @@ fn decode_adam7_mip(
     // Once all passes are read, the ordinary row filters do the rest.
     let count = half_w.checked_mul(half_h)?;
     let mut sums = Vec::new();
-    sums.try_reserve_exact(count).ok()?;
+    reserve_pixels(&mut sums, count)?;
     sums.resize(count, [0u16; 4]);
     let mut rgba = Vec::new();
-    rgba.try_reserve_exact(w.checked_mul(4)?).ok()?;
+    reserve_pixels(&mut rgba, w.checked_mul(4)?)?;
     for (x0, y0, dx, dy) in ADAM7_PASSES {
         let samples = w.saturating_sub(x0).div_ceil(dx);
         if samples == 0 {
@@ -833,7 +899,7 @@ fn mip_from_adam7_sums(
     dest.next().is_none().then_some(output)
 }
 
-fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Option<()> {
+pub(super) fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Option<()> {
     let components = color.samples();
     if src.len() != (dst.len() / 4).checked_mul(components)? { return None; }
     for (src, dst) in src.chunks_exact(components).zip(dst.chunks_exact_mut(4)) {
@@ -881,7 +947,7 @@ fn try_rgba_pixmap(w: u32, h: u32) -> Option<Pixmap> {
     let size = tiny_skia::IntSize::from_wh(w, h)?;
     let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let mut data = Vec::new();
-    data.try_reserve_exact(len).ok()?;
+    reserve_pixels(&mut data, len)?;
     data.resize(len, 0);
     Pixmap::from_vec(data, size)
 }
@@ -893,7 +959,7 @@ pub(crate) fn rgba16_row(src: &[u8], dst: &mut [u8], color: png::ColorType, y: u
     rgba16_row_at(src, dst, color, 0, 1, y)
 }
 
-fn rgba16_row_at(
+pub(super) fn rgba16_row_at(
     src: &[u8],
     dst: &mut [u8],
     color: png::ColorType,
@@ -974,7 +1040,7 @@ fn made_once(
     retain_oversized: bool,
     make: impl FnOnce() -> Option<Arc<Pixmap>>,
 ) -> Option<Arc<Pixmap>> {
-    let slot = cache().slot(key);
+    let slot = cache().slot_with_budget(key, budget);
     if let Some(done) = slot.get() {
         crate::edge_profile::hit();
         return done.clone();
@@ -1018,12 +1084,14 @@ fn take_recent_image(key: ImageKey, available: Option<(usize, usize, usize)>) ->
     let now = std::time::Instant::now();
     let mut handoff = HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
     let allowed = handoff.as_ref().is_some_and(|entry| {
-        entry.key == key
-            && entry.expires > now
+        entry.expires > now
             && available.is_some_and(|(f, c, t)| can_handoff(entry.image.data().len(), f, c, t))
     });
     if allowed {
         if let Some(entry) = handoff.as_mut() {
+            // A different picture is a miss, not a reason to discard a
+            // valid handoff that another band of the same frame can use.
+            if entry.key != key { return None; }
             entry.expires = now + HANDOFF_IDLE;
             return Some(Arc::clone(&entry.image));
         }
@@ -1085,6 +1153,7 @@ fn offer_recent_image(key: ImageKey, image: &Arc<Pixmap>) {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct FrameImageLease {
+    plan: plan::Plan,
     entry: Mutex<Option<(ImageKey, Slot)>>,
 }
 
@@ -1241,6 +1310,14 @@ fn decode_level_in(png: &SharedBytes, level: u32, budget: usize, cancel: Cancel<
             if let Some((finer, mut image)) = cached {
                 for _ in finer..level {
                     if image.width() == 1 && image.height() == 1 { break; }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _claim = memory::Claim::output(
+                        png.buffer_id(),
+                        (image.width().div_ceil(2) as usize)
+                            .checked_mul(image.height().div_ceil(2) as usize)?.checked_mul(4)?,
+                        budget, cancel,
+                    )?;
+                    if crate::is_cancelled(cancel) { return None; }
                     image = Arc::new(crate::edge_profile::timed(|s| &mut s.mip_us, || halve_until(&image, cancel))?);
                 }
                 return Some(image);
@@ -1300,12 +1377,17 @@ pub(crate) fn decode_level_shown(png: &SharedBytes, level: u32, screen: bool) ->
 pub(crate) fn decode_level_sharpened(png: &SharedBytes, level: u32, sharpened: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
     let level = level.min(MAX_LEVEL);
     if level == 0 || !sharpened {
-        return decode_level(png, level);
+        return decode_level_in(png, level, budget(), cancel);
     }
     let budget = budget();
     made_once((png.buffer_id(), MAX_LEVEL + level), budget, cancel, false, || {
         let plain = decode_level_in(png, level, budget, cancel)?;
-        Some(Arc::new(sharpen(&plain)))
+        #[cfg(not(target_arch = "wasm32"))]
+        let _claim = memory::Claim::output(png.buffer_id(), plain.data().len(), budget, cancel)?;
+        if crate::is_cancelled(cancel) { return None; }
+        let mut out = try_rgba_pixmap(plain.width(), plain.height())?;
+        sharpen_into(&plain, &mut out);
+        Some(Arc::new(out))
     })
 }
 
@@ -1317,9 +1399,22 @@ const SHARPEN_AMOUNT: i32 = 3; // of 8
 /// four neighbours by 3/8 of the difference (edge pixels use the
 /// neighbours they have), colours kept within their alpha so the
 /// premultiplied picture stays valid and no halo shows on a clear ground.
+#[cfg(test)]
 pub(crate) fn sharpen(src: &Pixmap) -> Pixmap {
-    let (w, h) = (src.width() as usize, src.height() as usize);
     let mut out = src.clone();
+    sharpen_into(src, &mut out);
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sharpen_window(src: &Pixmap) -> Option<Pixmap> {
+    let mut out = try_rgba_pixmap(src.width(), src.height())?;
+    sharpen_into(src, &mut out);
+    Some(out)
+}
+
+fn sharpen_into(src: &Pixmap, out: &mut Pixmap) {
+    let (w, h) = (src.width() as usize, src.height() as usize);
     let from = src.data();
     let to = out.data_mut();
     let at = |x: usize, y: usize, c: usize| from[(y * w + x) * 4 + c] as i32;
@@ -1344,6 +1439,7 @@ pub(crate) fn sharpen(src: &Pixmap) -> Pixmap {
                 n += 1;
             }
             if n == 0 {
+                to.copy_from_slice(from);
                 continue;
             }
             let o = (y * w + x) * 4;
@@ -1361,7 +1457,6 @@ pub(crate) fn sharpen(src: &Pixmap) -> Pixmap {
             }
         }
     }
-    out
 }
 
 const BASE_PYRAMID_BYTES: usize = 32 << 20;
@@ -1431,21 +1526,39 @@ fn decode_cold_levels(
     budget: usize,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Option<Arc<Pixmap>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut claim = memory::Claim::source(png, level, budget, Some(cancel))?;
+    if crate::is_cancelled(Some(cancel)) { return None; }
+    #[cfg(not(target_arch = "wasm32"))]
+    let share = claim.share;
+    #[cfg(target_arch = "wasm32")]
+    let share = budget;
     let mut wide = None;
     let finest = match (png.get(16..20), png.get(20..24)) {
         (Some(w), Some(h)) => {
             let w = u32::from_be_bytes(w.try_into().ok()?);
             let h = u32::from_be_bytes(h.try_into().ok()?);
             if u64::from(w) * u64::from(h) >= 16_000_000 {
-                let base = cold_pyramid_limit(budget, None);
+                let base = cold_pyramid_limit(share, None);
                 let room = system_budget_recent().map(|(physical, commit, _)| (physical, commit));
-                let limit = cold_pyramid_limit(budget, room);
+                let limit = cold_pyramid_limit(share, room);
                 let base_finest = finest_cold_level(w, h, level, base);
                 let chosen = finest_cold_level(w, h, level, limit);
                 if chosen < base_finest {
                     wide = WidePyramid::try_acquire();
                 }
                 let (finest, admitted) = if wide.is_some() { (chosen, limit) } else { (base_finest, base) };
+                #[cfg(not(target_arch = "wasm32"))]
+                let finest = if finest < level {
+                    let extra = (finest..level).try_fold(0usize, |sum, mip| {
+                        let scale = 1u32.checked_shl(mip)?;
+                        let pixels = (w.div_ceil(scale) as usize).checked_mul(h.div_ceil(scale) as usize)?;
+                        sum.checked_add(pixels.checked_mul(4)?)
+                    });
+                    if extra.is_some_and(|bytes| claim.extra(bytes, budget)) {
+                        finest
+                    } else { level }
+                } else { finest };
                 if crate::edge_profile::sample().is_some() {
                     log::info!(target: "tracedraw::edge_trace",
                         "bitmap pyramid source={} size={w}x{h} requested={level} finest={finest} limit_bytes={admitted}",
@@ -1776,6 +1889,17 @@ fn cancellable_png_matches_normal_rgba_and_can_stop() {
 
 #[cfg(test)]
 #[test]
+fn memory_pressure_does_not_poison_a_shared_decode() {
+    let slot = DecodeSlot::default();
+    assert!(slot.load(None, || {
+        reserve_pixels(&mut Vec::<u8>::new(), usize::MAX)?;
+        None
+    }).is_none());
+    assert!(slot.get().is_none());
+    assert!(slot.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
+}
+
+#[test]
 fn cancelled_decode_does_not_poison_shared_slot() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let cancel = AtomicBool::new(false);
@@ -1866,6 +1990,17 @@ mod tests {
                 let bytes = adam7_png(w, h, color, depth);
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let mut reference = decode_png_until(&bytes, &cancel).expect("full image");
+                for level in [0, 1, 3] {
+                    let store = crate::bitmap_tiles::Store::build_complete(&bytes, w, h, level)
+                        .expect("Adam7 tile store");
+                    let mut expected = reference.clone();
+                    for _ in 0..level {
+                        expected = halve(&expected).expect("mip");
+                    }
+                    let area = [0, 0, expected.width() as usize, expected.height() as usize];
+                    let tiled = store.window_from(area, [0, 0], None).expect("Adam7 window");
+                    assert_eq!(tiled.data(), expected.data(), "{w}x{h} {color:?} {depth:?} {level}");
+                }
                 if depth == png::BitDepth::Eight {
                     let normal = decode_png_for_cache(&bytes).expect("normal decoder");
                     assert_eq!(normal.data(), reference.data());
@@ -2384,6 +2519,32 @@ mod tests {
             &decode(&png).expect("decoded"),
             &decode_level(&png, 0).expect("level 0")
         ));
+    }
+
+    #[test]
+    fn shrinking_on_hit_keeps_the_requested_image_and_pending_decodes() {
+        let mut c = Cache::default();
+        for id in 1..=8 {
+            let key = (id, 0);
+            let slot = c.slot(key);
+            let _ = slot.ready.set(Some(Arc::new(Pixmap::new(8, 8).unwrap())));
+            c.decoded(key, &slot, 2048);
+        }
+        let pending = c.slot((9, 0));
+        let hit = c.slot_with_budget((1, 0), 512);
+        assert_eq!(c.bytes, 512);
+        assert_eq!(c.map.len(), 3);
+        assert!(Arc::ptr_eq(&hit, &c.slot((1, 0))));
+        assert!(Arc::ptr_eq(&pending, &c.slot((9, 0))));
+        assert!(c.map.contains_key(&(8, 0)));
+        let small = c.slot((10, 0));
+        let _ = small.ready.set(Some(Arc::new(Pixmap::new(4, 4).unwrap())));
+        c.decoded((10, 0), &small, 576);
+        let active = c.slot_with_budget((1, 0), 128);
+        assert_eq!(c.bytes, 64);
+        assert!(active.get().is_some());
+        assert_eq!(c.map.len(), 2);
+        assert!(c.map.contains_key(&(10, 0)));
     }
 
     #[test]

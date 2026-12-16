@@ -453,6 +453,21 @@ pub(super) fn resample_upright_fine(
     dst_rect: tiny_skia::Rect,
     blend_mode: tiny_skia::BlendMode,
 ) -> bool {
+    resample_upright_window(target, img, m, dst_rect, blend_mode,
+        [img.width(), img.height()], [0, 0])
+}
+
+// Compute the filter on the original grid. Only the final addresses are
+// translated, so splitting a scanline does not move a kernel or its edge.
+pub(super) fn resample_upright_window(
+    target: &mut Pixmap,
+    img: &Pixmap,
+    m: [f64; 6],
+    dst_rect: tiny_skia::Rect,
+    blend_mode: tiny_skia::BlendMode,
+    source: [u32; 2],
+    origin: [usize; 2],
+) -> bool {
     // An upright map only: the other two coefficients are the turn
     // and the slant, and a hair of either is drawn transformed.
     if m[1].abs() > 1e-12 || m[2].abs() > 1e-12 {
@@ -492,12 +507,21 @@ pub(super) fn resample_upright_fine(
     let scale_x = m[0];
     let scale_y = m[3];
     let lanczos = scale_x.abs() < 1.0 || scale_y.abs() < 1.0;
-    let Some(cols) = axis_taps(dw, iw as u32, scale_x, m[4] - l as f64, lanczos) else {
+    let Some(mut cols) = axis_taps(dw, source[0], scale_x, m[4] - l as f64, lanczos) else {
         return false;
     };
-    let Some(rows) = axis_taps(dh, ih as u32, scale_y, m[5] - t as f64, lanczos) else {
+    let Some(mut rows) = axis_taps(dh, source[1], scale_y, m[5] - t as f64, lanczos) else {
         return false;
     };
+    if origin != [0, 0] || source != [img.width(), img.height()] {
+        for (axis, start, count) in [(&mut cols, origin[0], iw), (&mut rows, origin[1], ih)] {
+            for taps in axis {
+                let Some(local) = taps.start.checked_sub(start) else { return false };
+                if local.saturating_add(taps.weights.len()) > count as usize { return false; }
+                taps.start = local;
+            }
+        }
+    }
     let src = img.data();
     let src_w = iw as usize;
     let dst_w = tw as usize;
@@ -629,7 +653,64 @@ pub(super) fn resample_transformed_bicubic(
     blend_mode: tiny_skia::BlendMode,
     anti_alias: bool,
 ) -> bool {
-    let (iw, ih) = (i64::from(img.width()), i64::from(img.height()));
+    transformed(target, Pixels::Full(img), coarse.map(Pixels::Full), frac, m, blend_mode, anti_alias)
+}
+
+// Both readers expose the same logical coordinates to the Mitchell kernel.
+// Only the storage address changes at a tile boundary.
+pub(super) enum Pixels<'a> {
+    Full(&'a Pixmap),
+    #[cfg(not(target_arch = "wasm32"))]
+    Tile {
+        store: std::sync::Arc<crate::bitmap_tiles::Store>,
+        size: [u32; 2],
+        cancel: Option<&'a std::sync::atomic::AtomicBool>,
+        block: Option<([usize; 2], Pixmap)>,
+        side: usize,
+    },
+}
+
+impl Pixels<'_> {
+    fn size(&self) -> (i64,i64) {
+        match self {
+            Self::Full(img) => (img.width().into(), img.height().into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Tile { size, .. } => (size[0].into(),size[1].into()),
+        }
+    }
+
+    fn window(&mut self, x: f64, y: f64) -> Option<(&Pixmap,[usize; 2])> {
+        match self {
+            Self::Full(img) => Some((*img,[0,0])),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Tile {store,size,cancel,block,side} => {
+                if crate::is_cancelled(*cancel) {return None;}
+                let w = size[0] as usize;
+                let h = size[1] as usize;
+                let a = (x as usize).min(w.checked_sub(1)?) / *side * *side;
+                let b = (y as usize).min(h.checked_sub(1)?) / *side * *side;
+                let origin = [a.saturating_sub(3), b.saturating_sub(3)];
+                if block.as_ref().is_none_or(|(p,_)| *p != origin) {
+                    let bounds = [origin[0], origin[1], (a+*side+3).min(w), (b+*side+3).min(h)];
+                    *block = Some((origin,store.window_from(bounds,origin,*cancel)?));
+                }
+                let (position, image) = block.as_ref()?;
+                Some((image,*position))
+            }
+        }
+    }
+}
+
+pub(super) fn transformed(
+    target: &mut Pixmap,
+    mut img: Pixels<'_>,
+    coarse: Option<Pixels<'_>>,
+    frac: f32,
+    m: [f64; 6],
+    blend_mode: tiny_skia::BlendMode,
+    anti_alias: bool,
+) -> bool {
+    let (iw, ih) = img.size();
     let (tw, th) = (i64::from(target.width()), i64::from(target.height()));
     if iw == 0 || ih == 0 || tw == 0 || th == 0 {
         return true;
@@ -691,13 +772,9 @@ pub(super) fn resample_transformed_bicubic(
     } else {
         None
     };
-    let mix = coarse.filter(|_| frac.is_finite() && frac > 0.02);
+    let mut mix = coarse.filter(|_| frac.is_finite() && frac > 0.02);
     let frac = if mix.is_some() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
-    let (cw, ch) = mix
-        .map(|c| (i64::from(c.width()), i64::from(c.height())))
-        .unwrap_or((iw, ih));
-    let src = img.data();
-    let coarse_data = mix.map(|c| c.data());
+    let (cw, ch) = mix.as_ref().map(Pixels::size).unwrap_or((iw, ih));
     let det = m[0] * m[3] - m[1] * m[2];
     if !det.is_finite() || det.abs() < 1e-12 {
         return false;
@@ -731,16 +808,15 @@ pub(super) fn resample_transformed_bicubic(
                     continue;
                 }
                 let sample = sample_mitchell_pair(
-                    src,
+                    &mut img,
                     iw,
                     ih,
-                    coarse_data,
+                    mix.as_mut(),
                     cw,
                     ch,
                     sx.clamp(0.5, iw as f64 - 0.5),
                     sy.clamp(0.5, ih as f64 - 0.5),
                     frac,
-                    mix.is_some(),
                 );
                 let Some(mut sample) = sample else {
                     ok = false;
@@ -778,29 +854,22 @@ pub(super) fn resample_transformed_bicubic(
 /// pixel, not a fade to nothing.
 #[allow(clippy::too_many_arguments)]
 fn sample_mitchell_pair(
-    src: &[u8],
+    src: &mut Pixels<'_>,
     iw: i64,
     ih: i64,
-    coarse: Option<&[u8]>,
+    coarse: Option<&mut Pixels<'_>>,
     cw: i64,
     ch: i64,
     sx: f64,
     sy: f64,
     frac: f64,
-    use_coarse: bool,
 ) -> Option<[u8; 4]> {
     if !sx.is_finite() || !sy.is_finite() {
         return None;
     }
-    let read = |data: &[u8], w: i64, h: i64, x: i64, y: i64| -> Option<[u8; 4]> {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return None;
-        }
-        let at = (y as usize) * (w as usize) * 4 + (x as usize) * 4;
-        data.get(at..at + 4)
-            .map(|px| [px[0], px[1], px[2], px[3]])
-    };
-    let one = |data: &[u8], w: i64, h: i64, cx: f64, cy: f64| -> [f64; 4] {
+    let one = |source: &mut Pixels<'_>, w: i64, h: i64, cx: f64, cy: f64| -> Option<[f64; 4]> {
+        let (image, [ox,oy]) = source.window(cx,cy)?;
+        let data = image.data();
         let mut acc = [0.0f64; 4];
         let mut total = 0.0;
         for j in -2..=1 {
@@ -818,9 +887,12 @@ fn sample_mitchell_pair(
                 if weight == 0.0 {
                     continue;
                 }
-                let Some(px) = read(data, w, h, x, y) else {
-                    continue;
-                };
+                if x < 0 || y < 0 || x >= w || y >= h { continue; }
+                let col = (x as usize).checked_sub(ox)?;
+                let row = (y as usize).checked_sub(oy)?;
+                if col >= image.width() as usize || row >= image.height() as usize { return None; }
+                let at = (row * image.width() as usize + col) * 4;
+                let px = data.get(at..at+4)?;
                 total += weight;
                 acc[0] += weight * f64::from(px[0]);
                 acc[1] += weight * f64::from(px[1]);
@@ -833,16 +905,15 @@ fn sample_mitchell_pair(
                 *a /= total;
             }
         }
-        acc
+        Some(acc)
     };
-    let fine = one(src, iw, ih, sx, sy);
-    let mixed = if use_coarse {
-        let c = coarse?;
+    let fine = one(src, iw, ih, sx, sy)?;
+    let mixed = if let Some(c) = coarse {
         // Both levels span the same bounds, including when the finer
         // level has an odd number of pixels.
         let cx = sx * cw as f64 / iw as f64;
         let cy = sy * ch as f64 / ih as f64;
-        let coarser = one(c, cw, ch, cx, cy);
+        let coarser = one(c, cw, ch, cx, cy)?;
         let mut m = [0.0f64; 4];
         for k in 0..4 {
             m[k] = fine[k] * (1.0 - frac) + coarser[k] * frac;

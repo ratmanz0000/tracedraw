@@ -112,7 +112,8 @@ pub(crate) fn prepare(
             if is_cancelled(cancel) {
                 return;
             }
-            if item.bytes > cap - total
+            if super::plan::window((item.png.buffer_id(), 0)).is_some()
+                || item.bytes > cap - total
                 || item.png.len() > item.bytes.saturating_add(64 << 10)
                 || sources
                     .iter()
@@ -144,6 +145,7 @@ pub(crate) fn prepare(
         return;
     }
     let limit = budget();
+    let Some(_claim) = super::memory::Claim::optional(total, limit) else { return };
     let slots: Vec<Slot> = {
         let mut c = cache();
         if total > limit.saturating_sub(c.bytes) {

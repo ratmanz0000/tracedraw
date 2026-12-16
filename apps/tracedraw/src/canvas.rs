@@ -1711,6 +1711,45 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         Vec::new()
     };
 
+    // The file picture is never a render result or a source of pan
+    // pixels. Only the original document, revision and page may show it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let opening = {
+        let mut raster = app.raster.borrow_mut();
+        if raster.opening_preview.as_ref().is_some_and(|(instance,page,rev,_)|
+            *instance != app.engine.instance() || *page != app.page || *rev != app.engine.revision())
+        {
+            raster.opening_preview = None;
+        }
+        raster.opening_preview.as_ref().and_then(|(_,_,rev,picture)| {
+            if revision != *rev || !no_focus || clean_sheet || preview_ids.is_some()
+                || app.text_edit.is_some() || app.wireframe || app.proof_colors
+                || app.simulate_overprints || app.view_mode == crate::app::ViewMode::Pixels {
+                return None;
+            }
+            let at = view.rect_to_screen(*picture.area.get()?);
+            if !at.is_finite() || !at.intersects(rect) {return None;}
+            Some((picture.texture(painter.ctx()).id(), at))
+        })
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let backdrop = backdrop.or(opening);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !strict_sharp && !direct_active && main.is_none() {
+        if let Some((id,at)) = opening {
+            let full = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.));
+            let incoming = app.raster.borrow().incoming(view,painter.ctx().pixels_per_point());
+            let covered = incoming.as_ref().map_or(&[][..], |(_,_,bands)| bands.as_slice());
+            for part in outside(at.intersect(rect),covered) {
+                painter.with_clip_rect(part).image(id,at,full,Color32::WHITE);
+            }
+            if let Some((tex,area,bands)) = incoming {
+                for band in bands {
+                    painter.with_clip_rect(band.intersect(rect)).image(tex,area,full,Color32::WHITE);
+                }
+            }
+        }
+    }
     let mut live_ready = false;
     #[cfg(not(target_arch = "wasm32"))]
     let replayed = !direct_active && strict_sharp && {
@@ -1758,6 +1797,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         if remember && complete {
             raster.remember_mosaic_clips(*view, rect, clips);
         }
+        if complete && !live { raster.opening_preview = None; }
         live_ready = live && complete;
         // A move preview switches as a whole, not a strip at a time.
         let mut strip_submitted = false;
@@ -1798,11 +1838,14 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         }
         // Only fill uncovered paper. A translucent pixel must be drawn once.
         if let Some((tex, at)) = backdrop.filter(|_| app.text_edit.is_none()
-            && matches!(app.drag, Drag::None) && raster.zoom_out_exposes_paper(view))
+            && preview_ids.is_none() && !complete
+            && (raster.drawing() || raster.zoom_out_exposes_paper(view) || main.is_none()))
         {
-            for part in outside(at.intersect(rect), &covered) {
+            let visible = at.intersect(rect);
+            for part in outside(visible, &covered) {
                 painter.with_clip_rect(part).image(tex, at, full, Color32::WHITE);
             }
+            if visible.is_positive() { covered.push(visible); }
         }
         if let Some((tex, at)) = app
             .text_edit
@@ -1827,8 +1870,14 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     }
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
     if let Some(frame) = direct {
-        frame.paint(painter, rect);
+        if frame.paint(painter, rect, opening) {
+            app.raster.borrow_mut().opening_preview = None;
+        }
         crate::multipage::paint_over_current_page(painter, paper, &over_page);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if replayed || (!strict_sharp && main.is_some() && !app.raster.borrow().drawing()) {
+        app.raster.borrow_mut().opening_preview = None;
     }
     if let Some((tex, at)) = main.filter(|_| !strict_sharp) {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
