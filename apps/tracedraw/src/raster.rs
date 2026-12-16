@@ -3456,8 +3456,8 @@ impl Raster {
 
     /// True while a picture is on its way: a render running on its
     /// thread, or a moved view waiting to rest before it is rendered.
-    #[cfg(test)]
-    pub fn drawing(&self) -> bool {
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn drawing(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.job.is_some() {
             return true;
