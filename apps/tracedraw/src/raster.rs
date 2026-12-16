@@ -732,12 +732,27 @@ struct FocusCover {
     texture: TextureHandle,
 }
 
+// A large pan can leave a slow worker painting a strip that the next
+// camera has already passed. Two wheel notches likewise change scale by
+// more than a quarter. Keep small moves incremental and never wait for
+// input to stop before handing the worker to the latest camera.
+#[cfg(not(target_arch = "wasm32"))]
+fn stale_underlay(old: f32, new: f32, area: Rect, viewport: Rect) -> bool {
+    if old != new {
+        return old.max(new) > old.min(new) * 1.25;
+    }
+    let overlap = area.intersect(viewport);
+    !overlap.is_positive() || overlap.width() * overlap.height() * 3. < viewport.width() * viewport.height() * 2.
+}
+
 #[derive(Default)]
 pub struct Raster {
     // Vello's immutable CPU underlay has its own texture cache. It may
     // contain opaque paper even when there is no separate GPU bitmap.
     #[cfg(not(target_arch = "wasm32"))]
     extreme_underlay: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    underlay_overview: bool,
     // The isolated effects pass is composited over a separate GPU image.
     transparent_base: bool,
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
@@ -3926,6 +3941,19 @@ impl Raster {
                     }
                 }
             }
+            if self.extreme_underlay && self.underlay_overview && job.key != key
+                && self.texture.is_some() && !self.picture_failed
+                && (self.last_seconds >= FINE_REST || self.retention_budget < RetentionBudget::Separate)
+                && job.key.same_but_view(&key, true)
+                && self.main_viewport.zip(job.page_rect).is_some_and(|(viewport, area)| {
+                    stale_underlay(job.key.zoom, key.zoom, key_view.rect_to_screen(area), viewport)
+                })
+                && !job.cancel.swap(true, std::sync::atomic::Ordering::Relaxed)
+                && edge_trace_enabled()
+            {
+                log::info!(target: "tracedraw::edge_trace",
+                    "stale underlay cancelled ms={} old_zoom={} zoom={}", edge_trace_ms(), job.key.zoom, key.zoom);
+            }
             if self.strict_sharp && exact_pan_patches_enabled() && zoom_target.is_none()
                 && job.key.zoom == key.zoom && job.key.same_but_view(&key, true)
                 && self.main_viewport.is_some_and(|v| {
@@ -6940,6 +6968,19 @@ mod tests {
         });
         assert!(output.textures_delta.set.is_empty());
         assert_eq!(raster.render_count(), count);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn large_underlay_pan_skips_stale_work_without_cancelling_small_steps() {
+        let v = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1109., 617.));
+        let moved = |dx, dy| v.translate(egui::vec2(dx, dy));
+        assert!(!stale_underlay(1., 1.15, v, v));
+        assert!(stale_underlay(1., 1.3225, v, v));
+        assert!(stale_underlay(1.3225, 1., v, v));
+        assert!(!stale_underlay(1., 1., moved(93., 0.), v));
+        assert!(stale_underlay(1., 1., moved(-419., 0.), v));
+        assert!(stale_underlay(1., 1., moved(1500., 900.), v));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

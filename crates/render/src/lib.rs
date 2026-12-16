@@ -2395,6 +2395,70 @@ fn bitmap_quality(level: u32, scale: f64, png: &[u8], smooth: bool) -> tiny_skia
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn paint_phased_window(
+    target: &mut Pixmap,
+    rect: tiny_skia::Rect,
+    image: &Pixmap,
+    [sx, sy, dx, dy]: [f64; 4],
+    [ox, oy]: [usize; 2],
+    blend_mode: tiny_skia::BlendMode,
+) {
+    // Pixel centres relative to the snapped bitmap, independent of the
+    // pan strip and band. Subtract the window origin AFTER quantisation.
+    // 2^12 * 2^12 * 255 plus rounding still fits in u32.
+    const ONE: u32 = 4096;
+    let axis = |p: u32, delta: f64, scale: f64, origin: usize, len: u32| {
+        let u = (f64::from(p) + 0.5 - delta) / scale - 0.5;
+        let index = |v: f64| (v - origin as f64).clamp(0., f64::from(len - 1)) as usize;
+        (index(u.floor()), index(u.floor() + 1.), ((u - u.floor()) * f64::from(ONE)).round() as u32)
+    };
+    let left = rect.left() as u32;
+    let right = rect.right() as u32;
+    let columns: Vec<_> = (left..right).map(|x| axis(x, dx, sx, ox, image.width())).collect();
+    let Some(mut row) = Pixmap::new(right - left, 1) else { return };
+    let paint = tiny_skia::PixmapPaint { blend_mode, ..Default::default() };
+    let stride = image.width() as usize * 4;
+    for y in rect.top() as u32..rect.bottom() as u32 {
+        let (t, b, v) = axis(y, dy, sy, oy, image.height());
+        let data = image.data();
+        let Some(top) = data.get(t * stride..(t + 1) * stride) else { return };
+        let Some(bottom) = data.get(b * stride..(b + 1) * stride) else { return };
+        for (out, &(l, r, u)) in row.data_mut().chunks_exact_mut(4).zip(&columns) {
+            for (ch, dst) in out.iter_mut().enumerate() {
+                let interp = |bytes: &[u8]| {
+                    let read = |i: usize| u32::from(bytes.get(i * 4 + ch).copied().unwrap_or_default());
+                    read(l) * (ONE - u) + read(r) * u
+                };
+                *dst = ((interp(top) * (ONE - v) + interp(bottom) * v + (1 << 23)) >> 24) as u8;
+            }
+        }
+        target.draw_pixmap(left as i32, y as i32, row.as_ref(), &paint, Transform::identity(), None);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn phased_window_matches_translated_crop_with_alpha() {
+    let mut source = Pixmap::new(128, 96).unwrap();
+    for (i, px) in source.data_mut().chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[(i % 121) as u8, (i % 111) as u8, (i % 101) as u8, 145]);
+    }
+    let crop = source.clone_rect(tiny_skia::IntRect::from_xywh(44, 12, 80, 80).unwrap()).unwrap();
+    let mut full = Pixmap::new(96, 48).unwrap();
+    let mut strip = Pixmap::new(48, 48).unwrap();
+    for (dst, img, origin, shift) in [
+        (&mut full, &source, [0, 0], 0.),
+        (&mut strip, &crop, [44, 12], 48.),
+    ] {
+        dst.fill(tiny_skia::Color::from_rgba8(23, 44, 73, 255));
+        let area = tiny_skia::Rect::from_xywh(0., 0., dst.width() as f32, 48.).unwrap();
+        paint_phased_window(dst, area, img, [0.93116667, 0.93116667, -8. - shift, -16.], origin,
+            tiny_skia::BlendMode::SourceOver);
+    }
+    assert_eq!(full.clone_rect(tiny_skia::IntRect::from_xywh(48, 0, 48, 48).unwrap()).unwrap().data(), strip.data());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type BitmapWindowPiece = (tiny_skia::Rect, [usize; 4]);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4679,13 +4743,23 @@ impl Renderer<'_> {
             && [0.5, 1.0, 2.0, 4.0].contains(&sy.abs())
             && [dx, dy, dx + sx * f64::from(w), dy + sy * f64::from(h)]
                 .iter().all(|v| v.abs() <= f64::from(1 << 20));
-        if !exact_rebase
+        let quality = bitmap_quality(level, sx.abs().min(sy.abs()), png, self.flags.smooth_bitmaps);
+        // Decide from the whole source and scale, never the clipped window.
+        // Every strip of a fractional pan must use the same sampler.
+        let phased = !exact_rebase && level == 0
+            && matches!(quality, tiny_skia::FilterQuality::Bilinear)
+            && [sx, sy].into_iter().all(|s| (0.375..=2.0).contains(&s.abs()));
+        // Use the same fractional grid for a pan strip and the original viewport.
+        if self.flags.stable_pan_tile && !phased {
+            return false;
+        }
+        let compact = exact_rebase || phased;
+        if !compact
             && (window_pixels > limit
                 || x1 as u64 * y1 as u64 * 4 > bitmap_tiles::MAX_PHASE_WINDOW as u64)
         {
             return false;
         }
-        let quality = bitmap_quality(level, sx.abs().min(sy.abs()), png, self.flags.smooth_bitmaps);
         let blend_mode = self.blend_for(overprint);
         let Some(pieces) = bitmap_window_pieces([left, top, right, bottom], limit, |[l, t, r, b]| {
             let [a, c] = interval(l, r, dx, sx, w);
@@ -4712,7 +4786,7 @@ impl Renderer<'_> {
             None
         };
         for (rect, bounds @ [a, d, _, _]) in pieces {
-            let origin = if exact_rebase { [a, d] } else { [0, 0] };
+            let origin = if compact { [a, d] } else { [0, 0] };
             let image = (!is_cancelled(self.cancel))
                 .then(|| edge_profile::timed(|s| &mut s.tile_us, || {
                     store.window_from(bounds, origin, self.cancel)
@@ -4728,7 +4802,15 @@ impl Renderer<'_> {
                 }
                 return false;
             };
-            paint_bitmap_window(self.pixmap, rect, &image, [sx, sy, dx, dy], origin, quality, blend_mode);
+            if phased {
+                if log::log_enabled!(target: "tracedraw::tile_cache", log::Level::Trace) {
+                    log::trace!(target: "tracedraw::tile_cache",
+                        "phased source={}x{} window={}x{} stable={}", w, h, image.width(), image.height(), self.flags.stable_pan_tile);
+                }
+                paint_phased_window(self.pixmap, rect, &image, [sx, sy, dx, dy], origin, blend_mode);
+            } else {
+                paint_bitmap_window(self.pixmap, rect, &image, [sx, sy, dx, dy], origin, quality, blend_mode);
+            }
         }
         true
     }
@@ -6007,7 +6089,7 @@ impl Renderer<'_> {
                 let level = bitmap_level(full);
                 let sharpen = level > 0 && self.flags.draft && self.flags.draft_quality.sharpen_reduced;
                 #[cfg(not(target_arch = "wasm32"))]
-                let window_drawn = !sharpen && !self.flags.stable_pan_tile && bitmap_tiles::enabled()
+                let window_drawn = !sharpen && bitmap_tiles::enabled()
                     && u64::from(*width_px) * u64::from(*height_px) >= 64_000_000
                     && self.cancel.is_some()
                     && self.draw_bitmap_window(png, *width_px, *height_px, full, level, shape.overprint_fill);

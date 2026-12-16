@@ -85,6 +85,53 @@ fn overview_fills_pan_gaps_without_double_blending() {
     assert_eq!(away[1].clip, base.clip);
 }
 
+// Try an existing complete CPU picture before the plain bitmap. It
+// already contains the marks and effects belonging to this snapshot.
+// Only uncovered regions may use this temporary reprojection.
+fn fill_cached_marks(background: &mut Vec<Piece>, raster: &Raster, view: &View, ppp: f32, rect: Rect) {
+    if raster.job.is_none() || background.iter().any(|p| p.at.intersect(p.clip).contains_rect(rect)) {
+        return;
+    }
+    let Some(key) = raster.key.as_ref() else { return };
+    let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
+    for level in raster.pan_regions.iter().rev().chain(raster.levels.iter().rev()) {
+        if level.key.draft || !level.key.same_but_view(key, true)
+            || level.other_textures().next().is_some()
+            || level.texture.size() != [level.key.size.0 as usize, level.key.size.1 as usize]
+        {
+            continue;
+        }
+        let at = super::exact_placement(&level.key, key, level.page_rect, view, ppp)
+            .unwrap_or_else(|| view.rect_to_screen(level.page_rect));
+        if !at.is_finite() || !at.intersect(rect).is_positive() {
+            continue;
+        }
+        let before = background.len();
+        fill_gaps(background, Piece { id: level.texture.id(), at, clip: rect, uv: full });
+        if background.len() > before {
+            if super::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace", "extreme cached marks ms={}", super::edge_trace_ms());
+            }
+            break;
+        }
+    }
+}
+
+#[test]
+fn cached_marks_fill_only_the_exposed_strip_before_the_plain_bitmap() {
+    let rect = |x, y| Rect::from_min_max(pos2(x, 0.), pos2(y, 10.));
+    let base = Piece {
+        id: TextureId::Managed(1), at: rect(0., 100.), clip: rect(0., 100.),
+        uv: Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+    };
+    let mut parts = vec![Piece { at: rect(0., 40.), ..base }];
+    fill_gaps(&mut parts, Piece { id: TextureId::Managed(2), at: rect(20., 70.), ..base });
+    fill_gaps(&mut parts, Piece { id: TextureId::Managed(3), ..base });
+    assert_eq!(parts.len(), 3);
+    assert_eq!((parts[1].id, parts[1].clip), (TextureId::Managed(2), rect(40., 70.)));
+    assert_eq!((parts[2].id, parts[2].clip), (TextureId::Managed(3), rect(70., 100.)));
+}
+
 impl Frame {
     pub(crate) fn paint(self, painter: &Painter, viewport: Rect) {
         let painter = painter.with_clip_rect(viewport);
@@ -335,6 +382,7 @@ impl Direct {
             raster.main_viewport = Some(rect);
             raster.transparent_base = bitmap.is_some();
             raster.extreme_underlay = true;
+            raster.underlay_overview = bitmap.is_some() || self.canvas.overview().is_some();
             raster.snapshot = Some(Arc::clone(base));
             raster.pan_reuse = owner.pan_reuse;
             raster.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
@@ -435,6 +483,7 @@ impl Direct {
                 }
             }
             if bitmap.is_none() {
+                fill_cached_marks(&mut background, raster, view, ppp, rect);
                 if let Some((id, bounds)) = self.canvas.overview() {
                     let at = bitmap_rect(view, screen, ppp, bounds);
                     if at.is_finite() && at.is_positive() {
