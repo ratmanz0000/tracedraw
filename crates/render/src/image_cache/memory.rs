@@ -219,7 +219,7 @@ impl Claim {
                 .take();
             drop(old);
         }
-        log::trace!(target: "tracedraw::tile_cache", "decode source={} level={level} bytes={bytes} pending={prior} share={} free={free}", id, claim.share);
+        log::trace!(target: "tracedraw::tile_cache", "decode source={} source_bytes={source} bytes={bytes} pending={prior} share={} free={free}", id, claim.share);
         Some(claim)
     }
 }
