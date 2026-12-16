@@ -24,6 +24,7 @@ pub(super) struct Direct {
     background: Layers<Document, Raster>,
     pub(super) shown_zoom: Option<f32>,
     settled: Option<(View, Rect, f32)>,
+    lower: Option<(super::Key, Piece)>,
     startup: Option<Instant>,
     waiting_for_underlay: bool,
     base_ready: Option<Instant>,
@@ -37,6 +38,7 @@ pub(crate) struct Frame {
     at: Rect,
 }
 
+#[derive(Clone, Copy)]
 struct Piece {
     id: TextureId,
     at: Rect,
@@ -119,6 +121,7 @@ impl Direct {
             background: Layers::default(),
             shown_zoom: None,
             settled: None,
+            lower: None,
             startup: Some(Instant::now()),
             waiting_for_underlay: false,
             base_ready: None,
@@ -152,6 +155,18 @@ impl Direct {
         (old.zoom < view.zoom && screen == rect && ppp == scale
             && actual.zoom == prior.zoom && actual.origin_x == prior.origin_x
             && actual.origin_y == prior.origin_y).then_some(old)
+    }
+
+    // Keep placement metadata only. The CPU cache owns the pixels and may
+    // evict or recycle a texture between any two calls.
+    fn saved_lower(raster: &Raster, saved: Option<&(super::Key, Piece)>) -> Option<Piece> {
+        let (key, piece) = saved?;
+        let current = raster.key.as_ref() == Some(key)
+            && raster.texture.as_ref().is_some_and(|t| t.id() == piece.id)
+            && raster.composite_pan.is_none() && raster.pan_fragments.is_empty();
+        let parked = raster.levels.iter().any(|l| l.texture.id() == piece.id && l.key == *key
+            && l.pieces.is_empty() && l.display_pieces.is_empty());
+        ((current || parked) && !raster.pan_texture.matches(piece.id)).then_some(*piece)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -225,7 +240,11 @@ impl Direct {
             }
             None
         });
-        let view = held.as_ref().unwrap_or(requested);
+        // An independent raster must receive the real camera even while
+        // the GPU is displaying an older frame. Decide on reuse after its
+        // poll, once we know which texture IDs still belong to that view.
+        let has_lower = self.canvas.underlay().is_some();
+        let view = if has_lower { requested } else { held.as_ref().unwrap_or(requested) };
         let mut background = Vec::new();
         let bitmap = self.canvas.bitmap();
         if let Some((id, bounds)) = bitmap {
@@ -281,7 +300,7 @@ impl Direct {
             raster.pan_reuse = owner.pan_reuse;
             raster.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
             raster.light_zoom = owner.light_zoom;
-            raster.zoom_target = owner.zoom_target.or_else(|| held.map(|_| *requested));
+            raster.zoom_target = owner.zoom_target;
             let picture = raster.texture(
                 ctx,
                 base,
@@ -330,6 +349,18 @@ impl Direct {
             if raster.picture_failed || raster.shown_revision() != Some(revision) {
                 return None;
             }
+            if let (Some(old), Some((top, _))) = (held, gpu) {
+                if let Some(piece) = Self::saved_lower(raster, self.lower.as_ref()) {
+                    if let (Some((_, bounds)), Some(layer)) = (bitmap, background.first_mut()) {
+                        layer.at = bitmap_rect(&old, screen, ppp, bounds);
+                    }
+                    background.push(piece);
+                    return Some((Frame {
+                        background, top: Some(top), enlarged: None, at: screen,
+                    }, Some(old.zoom)));
+                }
+            }
+            self.lower = None;
             let at = raster.align_pan_picture(tex, at, view, ppp);
             // A reused pan can have multiple textures. Paint each pixel only
             // once, otherwise translucent edges darken at strip boundaries.
@@ -343,12 +374,17 @@ impl Direct {
             });
             let uv = raster.picture_uv(tex);
             if covered.is_empty() {
-                background.push(Piece {
-                    id: tex,
-                    at,
-                    clip: rect,
-                    uv,
-                });
+                let piece = Piece { id: tex, at, clip: rect, uv };
+                if hold && owner.strict_sharp && raster.job.is_none()
+                    && raster.texture.as_ref().is_some_and(|t| t.id() == tex)
+                    && !raster.pan_texture.matches(tex)
+                    && gpu.is_some_and(|(_, actual)| actual == camera(view, screen, ppp))
+                {
+                    if let Some(key) = raster.key.as_ref().filter(|k| k.zoom == view.zoom && k.ppp == ppp) {
+                        self.lower = Some((key.clone(), piece));
+                    }
+                }
+                background.push(piece);
             } else {
                 for clip in crate::canvas::outside(rect, &covered) {
                     background.push(Piece {
@@ -360,6 +396,7 @@ impl Direct {
                 }
             }
         } else {
+            self.lower = None;
             self.background = Layers::default();
         }
         let Some((top, actual)) = gpu else {
@@ -449,6 +486,7 @@ impl Raster {
                 if let Some(d) = &mut self.extreme {
                     d.shown_zoom = None;
                     d.settled = None;
+                    d.lower = None;
                 }
             }
             return None;
@@ -594,6 +632,34 @@ mod tests {
         direct.startup = None;
         assert!(!direct.reserve_startup(&owner, start));
         assert!(!direct.canvas.awaiting_first());
+    }
+
+    #[test]
+    fn native_hold_requires_the_same_live_or_parked_lower_texture() {
+        let ctx = Context::default();
+        let texture = ctx.load_texture("base", egui::ColorImage::filled([4, 4], Color32::WHITE),
+            egui::TextureOptions::LINEAR);
+        let key = super::super::Key {
+            page: PageId(1), revision: 4, zoom: 1., ppp: 1., size: (4, 4),
+            offset: vec2(0., 0.), draft: false,
+            quality: super::super::ViewQuality::current(false, false, false),
+            preview: None, focus: None, pixels: None, wireframe: false,
+            simulate_overprints: false, complex_effects: false, proof: false,
+        };
+        let piece = Piece { id: texture.id(), at: Rect::EVERYTHING,
+            clip: Rect::EVERYTHING, uv: Rect::EVERYTHING };
+        let saved = (key.clone(), piece);
+        let mut raster = Raster { texture: Some(texture.clone()), key: Some(key.clone()), ..Default::default() };
+        assert!(Direct::saved_lower(&raster, Some(&saved)).is_some());
+        raster.key = Some(super::super::Key { revision: 5, ..key.clone() });
+        assert!(Direct::saved_lower(&raster, Some(&saved)).is_none());
+        raster.texture = None;
+        let level = raster.parked_texture(key, texture,
+            tracedraw_core::geometry::Rect::new(0., 0., 4., 4.));
+        raster.levels.push(level);
+        assert!(Direct::saved_lower(&raster, Some(&saved)).is_some());
+        raster.levels.clear();
+        assert!(Direct::saved_lower(&raster, Some(&saved)).is_none());
     }
 
     #[test]
