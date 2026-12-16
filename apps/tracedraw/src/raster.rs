@@ -642,6 +642,12 @@ impl RetentionPressure {
     }
 }
 
+// Use a deterministic budget in renderer tests. No background monitor.
+#[cfg(all(test, feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+fn retained_texture_budget(_: &Context) -> RetentionBudget {
+    RetentionBudget::Separate
+}
+
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
 fn retained_texture_budget(_ctx: &Context) -> RetentionBudget {
     // Read /proc or ask the OS off the frame thread. One watcher serves all
