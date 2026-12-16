@@ -4483,6 +4483,9 @@ impl<'a> Ctx<'a> {
                         ));
                     }
                 }
+                if let Some(table) = embedded_table_from_presentation(&shapes, rect) {
+                    return Some(ShapeKind::Table(table));
+                }
             }
             self.pending_renumber = true;
             return Some(ShapeKind::Group { children: shapes });
@@ -6648,10 +6651,16 @@ impl<'a> Ctx<'a> {
                                 .map(|(_, bytes)| bytes)
                                 .or_else(|| self.embedded_any_files.get(&name));
                             if let Some(bytes) = bytes {
+                                let data: tracedraw_core::SharedBytes = bytes.clone().into();
+                                if label.to_ascii_lowercase().ends_with(".xlsx") {
+                                    if let ShapeKind::Table(table) = &mut shape.kind {
+                                        table.source_xlsx = Some(data.clone());
+                                    }
+                                }
                                 self.embedded_files.push(tracedraw_core::EmbeddedFile {
                                     shape: shape.id,
                                     name: label,
-                                    data: bytes.clone().into(),
+                                    data,
                                 });
                             }
                         }
@@ -8867,6 +8876,98 @@ fn ole_link_storage(ctx: &Ctx, oc: &Chunk) -> Option<String> {
     r.skip(4);
     let n = r.u32()?;
     Some(format!("Embedding {n}"))
+}
+
+/// Recover the range shown in an OLE presentation already linked to an XLSX.
+/// Workbook values may have changed since the presentation was saved.
+fn embedded_table_from_presentation(
+    shapes: &[Shape],
+    rect: Rect,
+) -> Option<tracedraw_core::document::Table> {
+    use tracedraw_core::document::{Table, VerticalAlign};
+    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for shape in shapes {
+        match &shape.kind {
+            ShapeKind::Text { origin, spans, frame: None, on_path: None, .. } => {
+                let point = shape.transform * *origin;
+                let [a, b, c, d, _, _] = shape.transform.as_coeffs();
+                if !point.is_finite() || b.abs() > 1e-6 || c.abs() > 1e-6 || a <= 0.0 || d <= 0.0 {
+                    return None;
+                }
+                let value: String = spans.iter().map(|span| span.text.as_str()).collect();
+                if value.trim().is_empty() || value.contains(['\r', '\n']) {
+                    return None;
+                }
+                entries.push((point, shape, spans.as_slice()));
+                if entries.len() > 4096 {
+                    return None;
+                }
+            }
+            ShapeKind::Path { .. } => {
+                // Small presentation annotations, such as cell indicators.
+                // Bigger strokes can be table borders or arbitrary artwork.
+                let bounds = shape.bounds();
+                if !bounds.is_finite() || bounds.width() > 2.5 || bounds.height() > 2.5 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    entries.sort_by(|a, b| b.0.y.total_cmp(&a.0.y));
+    let mut rows: Vec<Vec<(Point, &Shape, &[TextSpan])>> = Vec::new();
+    for entry in entries {
+        match rows.last_mut() {
+            Some(row) if row.first().is_some_and(|first| (first.0.y - entry.0.y).abs() <= 0.2) => {
+                row.push(entry);
+            }
+            _ => rows.push(vec![entry]),
+        }
+    }
+    let cols = rows.first()?.len();
+    if cols < 2 || rows.len() < 2 || rows.iter().any(|row| row.len() != cols) {
+        return None;
+    }
+    let expected_pitch = rect.height() / rows.len() as f64;
+    if !expected_pitch.is_finite() || expected_pitch <= 0.4
+        || rows.windows(2).any(|pair| match pair {
+            [upper, lower] => upper.first().zip(lower.first()).is_none_or(|(a, b)| {
+                let pitch = a.0.y - b.0.y;
+                pitch < expected_pitch * 0.5 || pitch > expected_pitch * 1.5
+            }),
+            _ => true,
+        })
+    {
+        return None;
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    }
+    // Sorted cells in one column must stay left of every cell in the
+    // next column. This rules out dense lists with shifting starts.
+    for col in 1..cols {
+        let right = rows.iter().filter_map(|row| row.get(col - 1)).map(|entry| entry.0.x).reduce(f64::max)?;
+        let left = rows.iter().filter_map(|row| row.get(col)).map(|entry| entry.0.x).reduce(f64::min)?;
+        if right + 0.2 >= left {
+            return None;
+        }
+    }
+    let mut table = Table::new(rect, rows.len() as u32, cols as u32, None);
+    table.padding = 0.0;
+    for (cell, (_, shape, spans)) in table.cells.iter_mut().zip(rows.into_iter().flatten()) {
+        cell.text = spans.to_vec();
+        for span in &mut cell.text {
+            if span.fill.is_none() && matches!(shape.fill, Fill::Solid(_)) {
+                span.fill = Some(shape.fill.clone());
+            }
+        }
+        cell.align = TextAlign::Center;
+        cell.valign = VerticalAlign::Center;
+    }
+    Some(table)
 }
 
 /// New ids for the objects inside a shape, from the document's source.
@@ -22623,6 +22724,37 @@ mod mend_tests {
             ShapeKind::Group { children } => children.iter().map(shown).collect::<Vec<_>>().join("|"),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn an_aligned_ole_range_becomes_one_editable_table() {
+        let cell = |label, x, y| {
+            let mut shape = text(&[label]);
+            shape.transform = Affine::translate((x, y));
+            shape
+        };
+        let mut shapes = vec![
+            cell("00042", 2.0, 3.0),
+            cell("Second", 12.0, 8.0),
+            cell("First", 2.0, 8.0),
+            cell("7", 12.0, 3.0),
+        ];
+        let rect = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let table = embedded_table_from_presentation(&shapes, rect).expect("aligned range");
+        assert_eq!(table.rect, rect);
+        let displayed: Vec<_> = table.cells.iter()
+            .filter_map(|cell| cell.text.first().map(|span| span.text.as_str()))
+            .collect();
+        assert_eq!(displayed, ["First", "Second", "00042", "7"]);
+        let mut saved = table;
+        saved.source_xlsx = Some(vec![80_u8, 75, 3, 4].into());
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let restored: tracedraw_core::document::Table = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, saved);
+        assert!(embedded_table_from_presentation(&shapes, Rect::ZERO).is_none());
+        assert!(embedded_table_from_presentation(&shapes, Rect::new(0., 0., f64::NAN, 1.)).is_none());
+        shapes.pop();
+        assert!(embedded_table_from_presentation(&shapes, rect).is_none());
     }
 
     /// #5375: a text the picture drew with question marks takes the one

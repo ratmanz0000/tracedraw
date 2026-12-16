@@ -1371,7 +1371,11 @@ const WIDE_PYRAMID_BYTES: usize = 96 << 20;
 /// headroom. Use both physical and commit memory before raising it.
 fn cold_pyramid_limit(budget: usize, headroom: Option<(usize, usize)>) -> usize {
     let allowed = headroom
-        .map(|(physical, commit)| physical.min(commit) / 8)
+        // Below the canvas recovery threshold, keep the normal sibling
+        // budget for a first zoom but skip wider speculative decodes.
+        .map(|(physical, commit)| physical.min(commit))
+        .filter(|&available| available >= 768 << 20)
+        .map(|available| available / 8)
         .unwrap_or(BASE_PYRAMID_BYTES)
         .clamp(BASE_PYRAMID_BYTES, WIDE_PYRAMID_BYTES);
     (budget / 2).min(allowed)
@@ -1497,6 +1501,17 @@ fn cold_pyramid_stays_within_the_optional_budget() {
     assert_eq!(finest_cold_level(22_127, 15_388, 5, cold_pyramid_limit(16 << 20, None)), 4);
     assert_eq!(finest_cold_level(22_127, 15_388, 1, base), 1);
     assert_eq!(finest_cold_level(u32::MAX, u32::MAX, 2, base), 2);
+}
+
+#[test]
+fn cold_pyramid_reserves_the_first_map_zoom_without_a_second_speculative_level() {
+    let budget = 256 << 20;
+    for room in [(512 << 20, 2 << 30), (2 << 30, (768 << 20) - 1)] {
+        let limit = cold_pyramid_limit(budget, Some(room));
+        assert_eq!(finest_cold_level(12_000, 12_000, 4, limit), 3);
+    }
+    let wide = cold_pyramid_limit(budget, Some((768 << 20, 768 << 20)));
+    assert_eq!(finest_cold_level(12_000, 12_000, 4, wide), 2);
 }
 
 #[test]

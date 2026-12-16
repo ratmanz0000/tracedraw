@@ -2997,6 +2997,12 @@ fn plain_lens_output(s: &Shape, boxes: Option<&PageBounds>) -> Option<Rect> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn plain_shadow_output(s: &Shape, boxes: Option<&PageBounds>, opts: &RenderOptions) -> Option<Rect> {
+    plain_shadow_pair(s, boxes, opts).map(|(_, shadow)| shadow)
+}
+
+// Compute the expanded outline once for both the caster and its shadow.
+#[cfg(not(target_arch = "wasm32"))]
+fn plain_shadow_pair(s: &Shape, boxes: Option<&PageBounds>, opts: &RenderOptions) -> Option<(Rect, Rect)> {
     let sh = s.shadow.as_ref()?;
     if sh.perspective.is_some() || !sh.blur.is_finite() || !s.effects.is_empty()
         || s.raster_fx.is_some() || s.spline.is_some() || s.common_shape.is_some()
@@ -3005,7 +3011,7 @@ fn plain_shadow_output(s: &Shape, boxes: Option<&PageBounds>, opts: &RenderOptio
         return None;
     }
     let b = Renderer::reach(s, Affine::IDENTITY, boxes)?;
-    flat_shadow_from_bounds(sh, b, opts)
+    Some((b, flat_shadow_from_bounds(sh, b, opts)?))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3217,6 +3223,12 @@ fn view_effect_reach(
         }
         if has_effect_reach(s) {
             reach_walk(s, symbols, &mut local.0, &mut local.1);
+            // OR and max can only grow. Once a visible effect attains both
+            // page bounds, later objects cannot increase the band margin.
+            // Symbol recursion may use a different visited set per instance.
+            if symbols.is_empty() && local == global {
+                return Some(local);
+            }
         }
     }
     Some(local)
@@ -3906,8 +3918,8 @@ fn band_shapes<'a>(
                     flat_shadow_tile_view(opts.view, 0.0, reach)
                 })
                 .or_else(|| {
-                    let shadow = plain_shadow_output(shape, Some(boxes), opts)?;
-                    Renderer::reach(shape, Affine::IDENTITY, Some(boxes)).map(|base| base.union(shadow))
+                    let (base, shadow) = plain_shadow_pair(shape, Some(boxes), opts)?;
+                    Some(base.union(shadow))
                 })
         } else if matches!(shape.kind, ShapeKind::SymbolInstance { .. }) {
             local_symbols
@@ -14464,6 +14476,33 @@ mod tests {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let patches = render_pan_patches(&doc, page, &opts, &[[0, 0, 600, 500]], &cancel).unwrap();
         assert_eq!(patches[0].data(), render_page_on_one_thread(&doc, page, &opts).unwrap().data());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn flat_shadow_planning_keeps_the_largest_visible_effect_in_either_order() {
+        let make = |id, x, blur| {
+            let mut shape = rect(id, Rect::new(x, 10., x + 10., 20.), Color::BLACK);
+            shape.shadow = Some(tracedraw_core::Shadow { blur, opacity: 1., ..Default::default() });
+            shape
+        };
+        let opts = RenderOptions {
+            width: 200, height: 200,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 200., stretch_y: 1. },
+            ..Default::default()
+        };
+        for (x, expected) in [(80., 20.), (900., 3.)] {
+            for reverse in [false, true] {
+                let mut shapes = vec![make(1, 10., 3.), make(2, x, 20.)];
+                if reverse { shapes.reverse(); }
+                let (doc, page) = doc_with(shapes);
+                let layers = doc.layers_drawn_for_page(page).unwrap();
+                let global = page_reach_until(&layers, &doc.symbols, None).unwrap();
+                assert_eq!(global, (false, 20.));
+                assert_eq!(view_effect_reach(&layers, &doc.symbols, &opts, global, None, None),
+                    Some((false, expected)));
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

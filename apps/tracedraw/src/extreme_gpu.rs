@@ -186,6 +186,23 @@ fn select_bitmap_mode(
 
 type RenderRequest = (ViewTransform, (u32, u32), Option<std::time::Instant>);
 
+// A denied spare scene must not skip the one idle call which releases
+// pressure-sensitive GPU caches. Conversely, a stale healthy UI sample
+// must not admit guard work after the worker has measured low headroom.
+fn idle_guard_allowed(spare: bool, free: Option<u64>) -> bool {
+    spare && free.is_none_or(|bytes| bytes >= 768 << 20)
+}
+
+#[test]
+fn cold_bands_leave_room_before_idle_preparation() {
+    assert!(!idle_guard_allowed(false, None));
+    assert!(!idle_guard_allowed(false, Some(1024 << 20)));
+    assert!(!idle_guard_allowed(true, Some(384 << 20)));
+    assert!(!idle_guard_allowed(true, Some((768 << 20) - 1)));
+    assert!(idle_guard_allowed(true, Some(768 << 20)));
+    assert!(idle_guard_allowed(true, None));
+}
+
 struct Worker {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -249,7 +266,10 @@ impl Worker {
                     Ok(view) => view,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let free = if pressure_check.is_none_or(|last: std::time::Instant| {
+                        let spare = crate::raster::allow_spare_scene(ctx);
+                        // Suppression blocks until the next real request. Recheck
+                        // once before blocking even inside the normal debounce.
+                        let free = if !spare || pressure_check.is_none_or(|last: std::time::Instant| {
                             last.elapsed() >= Duration::from_secs(1)
                         }) {
                             pressure_check = Some(std::time::Instant::now());
@@ -257,8 +277,12 @@ impl Worker {
                         } else {
                             None
                         };
-                        if !crate::raster::allow_spare_scene(ctx) {
+                        if !idle_guard_allowed(spare, free) {
                             suppressed = true;
+                            if crate::raster::edge_trace_enabled() {
+                                log::info!(target: "tracedraw::edge_trace",
+                                    "extreme idle suppressed spare={spare} free_bytes={free:?}");
+                            }
                             // Give the viewport one chance to compact under
                             // critical pressure before blocking on input.
                             if !free.is_some_and(|bytes| bytes <= 384 << 20) {
