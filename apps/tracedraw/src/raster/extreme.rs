@@ -46,6 +46,45 @@ struct Piece {
     clip: Rect,
 }
 
+// The CPU picture already contains the bitmap, including its alpha.
+// Fill only uncovered pixels, even with a fragmented pan texture.
+fn fill_gaps(pieces: &mut Vec<Piece>, overview: Piece) {
+    let visible = overview.at.intersect(overview.clip);
+    if !visible.is_positive() || pieces.iter().any(|p| p.at.intersect(p.clip).contains_rect(visible)) {
+        return;
+    }
+    let holes: Vec<_> = pieces.iter().map(|p| p.at.intersect(p.clip))
+        .filter(|r| r.is_positive()).collect();
+    let before = pieces.len();
+    for clip in crate::canvas::outside(visible, &holes) {
+        pieces.push(Piece { clip, ..overview });
+    }
+    if pieces.len() > before && super::edge_trace_enabled() {
+        log::info!(target: "tracedraw::edge_trace", "extreme overview ms={} gaps={}",
+            super::edge_trace_ms(), pieces.len() - before);
+    }
+}
+
+#[test]
+fn overview_fills_pan_gaps_without_double_blending() {
+    let rect = |x, y| Rect::from_min_max(pos2(x, 0.), pos2(y, 10.));
+    let base = Piece {
+        id: TextureId::Managed(0),
+        at: rect(0., 100.),
+        clip: rect(0., 100.),
+        uv: Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+    };
+    let mut parts = vec![Piece { at: rect(-10., 40.), ..base }, Piece { clip: rect(70., 100.), ..base }];
+    fill_gaps(&mut parts, base);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[2].clip, rect(40., 70.));
+    fill_gaps(&mut parts, base);
+    assert_eq!(parts.len(), 3);
+    let mut away = vec![Piece { at: rect(110., 210.), ..base }];
+    fill_gaps(&mut away, base);
+    assert_eq!(away[1].clip, base.clip);
+}
+
 impl Frame {
     pub(crate) fn paint(self, painter: &Painter, viewport: Rect) {
         let painter = painter.with_clip_rect(viewport);
@@ -393,6 +432,17 @@ impl Direct {
                         clip,
                         uv,
                     });
+                }
+            }
+            if bitmap.is_none() {
+                if let Some((id, bounds)) = self.canvas.overview() {
+                    let at = bitmap_rect(view, screen, ppp, bounds);
+                    if at.is_finite() && at.is_positive() {
+                        fill_gaps(&mut background, Piece {
+                            id, at, clip: rect,
+                            uv: Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+                        });
+                    }
                 }
             }
         } else {

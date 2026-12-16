@@ -410,6 +410,7 @@ fn exact_zoom_return_rejects_shift_and_resize() {
 struct Session {
     previous: Option<ZoomReturn>,
     bitmap: Option<(Resident, TextureId)>,
+    overview: Option<(Resident, TextureId)>,
     _lifetime: Arc<()>,
     doc: Weak<Document>,
     page: PageId,
@@ -427,10 +428,25 @@ struct Session {
     failed: bool,
 }
 
+fn keep_overview(pixels: u64, previous: Option<u64>) -> bool {
+    pixels <= 1024 * 1024 && previous.is_none_or(|old| pixels < old)
+}
+
+#[test]
+fn overview_retains_only_one_small_mip() {
+    assert!(keep_overview(750 * 750, None));
+    assert!(!keep_overview(1500 * 1500, None));
+    assert!(!keep_overview(750 * 750, Some(512 * 512)));
+    assert!(keep_overview(512 * 512, Some(750 * 750)));
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let mut renderer = self.state.renderer.write();
         if let Some((_, id)) = &self.bitmap {
+            renderer.free_texture(id);
+        }
+        if let Some((_, id)) = &self.overview {
             renderer.free_texture(id);
         }
         for (id, _) in self.ids.iter().flatten() {
@@ -445,8 +461,19 @@ impl Session {
             != bitmap.as_ref().map(|r| &r.texture)
         {
             let mut painter = self.state.renderer.write();
-            if let Some((_, id)) = self.bitmap.take() {
-                painter.free_texture(&id);
+            if let Some((resident, id)) = self.bitmap.take() {
+                // Keep the smallest existing mip registration for holes in
+                // the CPU picture. No readback, upload or texture copy.
+                let area = u64::from(resident.texture.width()) * u64::from(resident.texture.height());
+                if keep_overview(area, self.overview.as_ref().map(|(old, _)| {
+                    u64::from(old.texture.width()) * u64::from(old.texture.height())
+                })) {
+                    if let Some((_, old)) = self.overview.replace((resident, id)) {
+                        painter.free_texture(&old);
+                    }
+                } else {
+                    painter.free_texture(&id);
+                }
             }
             self.bitmap = bitmap.map(|r| {
                 let v = r.texture.create_view(&Default::default());
@@ -628,6 +655,11 @@ impl Canvas {
             .is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
     }
 
+    pub(crate) fn overview(&self) -> Option<(TextureId, tracedraw_core::geometry::Rect)> {
+        let (r, id) = self.0.as_ref()?.overview.as_ref()?;
+        Some((*id, r.rect))
+    }
+
     pub(crate) fn bitmap(&self) -> Option<(TextureId, tracedraw_core::geometry::Rect)> {
         let (r, id) = self.0.as_ref()?.bitmap.as_ref()?;
         Some((*id, r.rect))
@@ -749,6 +781,7 @@ impl Canvas {
             self.0 = Some(Session {
                 previous: None,
                 bitmap: None,
+                overview: None,
                 _lifetime: lifetime,
                 doc: weak,
                 page,
