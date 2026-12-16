@@ -31,6 +31,10 @@ mod render_memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod pan_underlay;
 #[cfg(not(target_arch = "wasm32"))]
+mod move_index;
+#[cfg(not(target_arch = "wasm32"))]
+pub use move_index::move_index_enabled;
+#[cfg(not(target_arch = "wasm32"))]
 mod paint_order;
 #[cfg(not(target_arch = "wasm32"))]
 mod road_strokes;

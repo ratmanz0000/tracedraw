@@ -1408,6 +1408,7 @@ fn apply(
                 });
                 let mut raster = app.raster.borrow_mut();
                 raster.move_commit = Some((rev, now));
+                raster.move_translation = damage.map(|_| (rev, now, id, shift));
                 raster.move_damage = damage.map(|area| (now, area));
             }
         }

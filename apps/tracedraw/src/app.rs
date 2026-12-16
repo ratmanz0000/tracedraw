@@ -7800,7 +7800,9 @@ impl App {
             let now = self.engine.revision();
             if revision.checked_add(1) == Some(now) {
                 let damage = crate::raster::translation_damage(&old, self.doc(), self.page, id, transform);
-                self.raster.borrow_mut().move_damage = damage.map(|damage| (now, damage));
+                let mut raster = self.raster.borrow_mut();
+                raster.move_translation = damage.map(|_| (revision, now, id, transform));
+                raster.move_damage = damage.map(|damage| (now, damage));
             }
         }
         if let Some(rec) = &mut self.recording {

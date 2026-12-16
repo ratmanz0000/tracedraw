@@ -214,12 +214,19 @@ type RenderRequest = (ViewTransform, (u32, u32), Option<std::time::Instant>);
 #[derive(Default)]
 struct Mailbox(std::sync::Mutex<Option<(RenderRequest, bool)>>);
 
-struct Wake(Weak<Mailbox>);
+struct LowerMove {
+    doc: Arc<Document>,
+    id: tracedraw_core::ShapeId,
+    shift: tracedraw_core::geometry::Affine,
+    reply: mpsc::Sender<Arc<Document>>,
+}
+
+struct Wake(Weak<Mailbox>, Option<LowerMove>);
 
 impl Mailbox {
     fn enqueue(self: &Arc<Self>, request: RenderRequest, pinned: bool) -> Option<Wake> {
         *self.0.try_lock().ok()? = Some((request, pinned));
-        Some(Wake(Arc::downgrade(self)))
+        Some(Wake(Arc::downgrade(self), None))
     }
 
     fn update(&self, view: ViewTransform, size: (u32, u32)) {
@@ -397,6 +404,23 @@ impl Worker {
             } else {
                 break;
             };
+            if let Some(edit) = wake.1 {
+                if wake.0.strong_count() == 0 { break; }
+                // No bitmap mode, promoted shapes, or camera request can
+                // share this handoff. Never draw the old layer on rejection.
+                if base.is_none() && alternate.is_none() && window.is_none() {
+                    if let Some(next) = lower.as_deref().and_then(|old|
+                        MapScene::translated_lower(old, &edit.doc, page, edit.id, edit.shift))
+                    {
+                        let next = Arc::new(next);
+                        lower = Some(next.clone());
+                        if edit.reply.send(next).is_err() { break; }
+                    }
+                }
+                drop(edit.reply);
+                ctx.request_repaint();
+                continue;
+            }
             let Some((view, size, sent)) = wake.claim() else { break };
             suppressed = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
@@ -520,6 +544,8 @@ struct Session {
     requests: mpsc::Sender<Wake>,
     mailbox: Arc<Mailbox>,
     replies: mpsc::Receiver<Ready>,
+    lower_move: Option<mpsc::Receiver<Arc<Document>>>,
+    all_layers_visible: bool,
     ids: [Option<(TextureId, wgpu::TextureView)>; 2],
     filter: Arc<std::sync::OnceLock<zoom::Filter>>,
     scaled: Option<(TextureId, f32, egui::epaint::PaintCallback)>,
@@ -742,6 +768,36 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
 pub(crate) struct Canvas(Option<Session>);
 
 impl Canvas {
+    // Move ownership of the one session. The front stays hidden until its
+    // worker validates the old and new snapshots and publishes the new base.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn translated(
+        &mut self, doc: &Arc<Document>, from: u64, to: u64,
+        id: tracedraw_core::ShapeId, shift: tracedraw_core::geometry::Affine,
+        size: (u32, u32), view: ViewTransform,
+    ) -> Option<Self> {
+        let s = self.0.as_mut()?;
+        if !s.all_layers_visible || s.revision != from || from.checked_add(1) != Some(to)
+            || s.failed || s.pending || s.lower_move.is_some() || s.size != size
+            || s.front?.1 != view || s.bitmap.is_some() || s.window.is_some()
+            || s.underlay.is_none()
+            || std::env::var_os("TRACEDRAW_EXTREME_MIXED").is_some_and(|v| v == "1")
+            || std::env::var_os("TRACEDRAW_MOVE_GPU").is_some_and(|v| v == "0")
+        {
+            return None;
+        }
+        let (reply, rx) = mpsc::channel();
+        s.requests.send(Wake(Arc::downgrade(&s.mailbox), Some(LowerMove {
+            doc: doc.clone(), id, shift, reply,
+        }))).ok()?;
+        s.revision = to;
+        s.doc = Arc::downgrade(doc);
+        s.previous = None;
+        s.underlay = None;
+        s.lower_move = Some(rx);
+        Some(Self(self.0.take()))
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.0.as_ref().is_some_and(|session| session.failed)
     }
@@ -772,7 +828,7 @@ impl Canvas {
     pub(crate) fn awaiting_first(&self) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
+            .is_some_and(|s| (s.lower_move.is_some() || (s.pending && s.front.is_none())) && !s.failed)
     }
 
     pub(crate) fn bitmap_window(&self) -> Option<&Arc<Document>> {
@@ -818,6 +874,27 @@ impl Canvas {
             return None;
         }
         let weak = Arc::downgrade(doc);
+        if let Some(session) = self.0.as_mut().filter(|s|
+            s.revision == revision && s.page == page && Weak::ptr_eq(&s.doc, &weak)
+                && s.state.device == state.device)
+        {
+            if let Some(rx) = session.lower_move.as_ref() {
+                match rx.try_recv() {
+                    Ok(lower) => {
+                        session.underlay = Some(lower);
+                        session.lower_move = None;
+                        if crate::raster::edge_trace_enabled() {
+                            log::info!(target: "tracedraw::edge_trace", "extreme move retained GPU revision={revision}");
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // Retry through the ordinary full scene builder.
+                        self.0 = None;
+                    }
+                }
+            }
+        }
         if self.0.as_ref().is_none_or(|s| {
             s.page != page
                 || s.revision != revision
@@ -916,6 +993,8 @@ impl Canvas {
                 requests,
                 mailbox,
                 replies,
+                lower_move: None,
+                all_layers_visible: doc.page(page).is_ok_and(|p| p.layers.iter().all(|l| l.visible)),
                 ids: [None, None],
                 filter,
                 scaled: None,

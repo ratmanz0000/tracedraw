@@ -275,16 +275,36 @@ fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry:
     Rect::from_min_max(at(r.x0, r.y1), at(r.x1, r.y0))
 }
 
-// The previous GPU front, queues and spatial indexes never cross revisions.
+// Transfer a single ready image, never a second raster or a spare GPU scene.
+fn affordable_move(budget: super::RetentionBudget, bytes: usize, enabled: bool) -> bool {
+    use super::RetentionBudget::*;
+    match budget {
+        Critical => false,
+        Reduced => enabled && bytes <= 8 * 1024 * 1024,
+        Separate | Shared => true,
+    }
+}
+
+#[test]
+fn move_budget_keeps_only_a_bounded_image_under_pressure() {
+    use super::RetentionBudget::*;
+    assert!(!affordable_move(Critical, 4, true));
+    assert!(!affordable_move(Reduced, 4, false));
+    assert!(affordable_move(Reduced, 8 << 20, true));
+    assert!(!affordable_move(Reduced, (8 << 20) + 1, true));
+    assert!(affordable_move(Separate, 32 << 20, false));
+}
+
 pub(super) struct UnderlaySeed {
     doc: Arc<Document>,
+    index: Option<Arc<tracedraw_render::ProgressivePage>>,
     key: super::Key,
     area: tracedraw_core::geometry::Rect,
     pixels: Arc<egui::ColorImage>,
 }
 
 impl UnderlaySeed {
-    fn take(old: &mut Direct, source: Source) -> Option<Self> {
+    fn take(old: &mut Direct, source: Source, budget: super::RetentionBudget) -> Option<Self> {
         if old.source.revision.checked_add(1) != Some(source.revision)
             || (Source { revision: source.revision, ..old.source }) != source
             || old.startup.is_some() || old.cpu_only
@@ -293,6 +313,10 @@ impl UnderlaySeed {
         }
         let doc = old.canvas.underlay()?.clone();
         let raster = old.background.select(&doc, false, |_| false);
+        let bytes = raster.move_seed.as_ref()?.1.pixels.len().checked_mul(4)?;
+        if !affordable_move(budget, bytes, std::env::var_os("TRACEDRAW_MOVE_BUDGET").is_none_or(|v| v != "0")) {
+            return None;
+        }
         let (key, pixels) = raster.move_seed.take()?;
         let texture = raster.texture.as_ref()?;
         if key.page != source.page || key.revision != old.source.revision
@@ -304,7 +328,9 @@ impl UnderlaySeed {
         {
             return None;
         }
-        Some(Self { doc, key, area: raster.page_rect?, pixels })
+        let index = raster.progressive_page.take().filter(|p|
+            tracedraw_render::move_index_enabled() && std::ptr::eq(p.move_document(), doc.as_ref()));
+        Some(Self { doc, index, key, area: raster.page_rect?, pixels })
     }
 
     pub(super) fn matches(&self, next: &super::Key, area: tracedraw_core::geometry::Rect) -> bool {
@@ -317,42 +343,52 @@ impl UnderlaySeed {
     pub(super) fn patch(
         self, doc: &Document, opts: &super::RenderOptions,
         cancel: &std::sync::atomic::AtomicBool,
+        prepared: Option<&tracedraw_render::ProgressivePage>,
     ) -> Option<egui::ColorImage> {
-        let mut pixels = Arc::try_unwrap(self.pixels).ok()?;
-        let mut old = Arc::try_unwrap(self.doc).ok()?;
         if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-        let damage = single_translation(&mut old, doc, self.key.page)?;
-        drop(old);
-        let patches = super::move_patches(doc, self.key.page, opts, damage, None, cancel, None)?;
+        let (id, damage) = single_translation(&self.doc, doc, self.key.page)?;
+        drop(self.doc);
+        if let (Some(previous), Some(next)) = (self.index, prepared) {
+            let reused = next.reuse_translation(previous, id, cancel);
+            if super::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace", "underlay move index reused={reused}");
+            }
+        }
+        let mut pixels = Arc::try_unwrap(self.pixels).ok()?;
+        let patches = super::move_patches(doc, self.key.page, opts, damage, None, cancel, prepared)?;
         super::apply_move_patches(&mut pixels, &patches)?;
         Some(pixels)
     }
 }
 
-// On the CPU worker, normalize a single changed transform in the exclusively
-// owned snapshot. Derived Document equality covers other layers, background,
-// styles, metadata and master pages. Restore before measuring both reaches.
+// Check resources and layer metadata separately from the shape pass. The
+// old snapshot may still belong to the geometry index or the GPU worker.
 fn single_translation(
-    old: &mut Document, new: &Document, page: PageId,
-) -> Option<[tracedraw_core::geometry::Rect; 2]> {
-    let before = old.page_mut(page).ok()?;
+    old: &Document, new: &Document, page: PageId,
+) -> Option<(tracedraw_core::ShapeId, [tracedraw_core::geometry::Rect; 2])> {
+    if old.pages.len() != 1 || new.pages.len() != 1 || !old.master.is_empty()
+        || !new.master.is_empty() || old.clone_with_layer_prefix(page, 0)? != new.clone_with_layer_prefix(page, 0)?
+    {
+        return None;
+    }
+    let before = old.page(page).ok()?;
     let after = new.page(page).ok()?;
-    let (layer, index, from, to, id) = before.layers.iter().zip(&after.layers).enumerate()
-        .find_map(|(layer, (a, b))| {
-            if !a.visible || !b.visible { return None; }
-            a.shapes.iter().zip(&b.shapes).enumerate().find_map(|(index, (x, y))| {
-                (x.visible && y.visible && x.transform != y.transform).then_some((layer, index, x.transform, y.transform, x.id))
+    if before.layers.len() != after.layers.len() || before.layers.iter().zip(&after.layers)
+        .any(|(a, b)| a.visible != b.visible || (!a.visible && a != b)) {
+        return None;
+    }
+    let (from, to, id) = before.layers.iter().zip(&after.layers)
+        .find_map(|(a, b)| {
+            if !a.visible { return None; }
+            a.shapes.iter().zip(&b.shapes).find_map(|(x, y)| {
+                (x.visible && y.visible && x.transform != y.transform).then_some((x.transform, y.transform, x.id))
             })
         })?;
     let [_, _, _, _, x, y] = from.as_coeffs();
     let [_, _, _, _, u, v] = to.as_coeffs();
     let shift = super::Affine::translate((u - x, v - y));
     if shift * from != to { return None; }
-    before.layers.get_mut(layer)?.shapes.get_mut(index)?.transform = to;
-    let same = &*old == new;
-    old.page_mut(page).ok()?.layers.get_mut(layer)?.shapes.get_mut(index)?.transform = from;
-    if !same { return None; }
-    super::translation_damage(old, new, page, id, shift)
+    Some((id, super::translation_damage(old, new, page, id, shift)?))
 }
 
 #[test]
@@ -369,12 +405,12 @@ fn underlay_requires_one_translation_and_identical_background() {
     old.pages[0].layers[0].shapes.push(shape);
     let mut new = old.clone();
     new.pages[0].layers[0].shapes[0].transform_by(super::Affine::translate((1., 0.)));
-    assert!(single_translation(&mut old, &new, page).is_some());
+    assert!(single_translation(&old, &new, page).is_some());
     new.pages[0].background = Some(Fill::Solid(Color::Gray { v: 0.4 }));
-    assert!(single_translation(&mut old, &new, page).is_none());
+    assert!(single_translation(&old, &new, page).is_none());
     new.pages[0].background = None;
     new.pages[0].layers[0].shapes[0].transform_by(super::Affine::scale(2.));
-    assert!(single_translation(&mut old, &new, page).is_none());
+    assert!(single_translation(&old, &new, page).is_none());
 }
 
 impl Direct {
@@ -828,12 +864,26 @@ impl Raster {
         let mut prior = self.extreme.take();
         let carry = if eligible && self.zoom_target.is_none()
             && prior.as_ref().is_some_and(|old| self.move_commit == Some((old.source.revision, revision)))
-            && super::allow_spare_scene(ctx)
         {
-            prior.as_mut().and_then(|old| UnderlaySeed::take(old, source))
+            prior.as_mut().and_then(|old| UnderlaySeed::take(old, source, super::retained_texture_budget(ctx)))
         } else {
             None
         };
+        let transferred = self.move_translation.and_then(|(from, to, id, shift)| {
+            let old = prior.as_mut()?;
+            if !eligible || self.zoom_target.is_some() || self.defer || self.live_region.is_some()
+                || self.follows_zoom || old.cpu_only || old.startup.is_some()
+                || old.source.revision != from || revision != to
+                || (Source { revision, ..old.source }) != source
+            {
+                return None;
+            }
+            let ppp = ctx.pixels_per_point();
+            let screen = whole_device_pixels(rect, ppp);
+            let size = screen.size() * ppp;
+            old.canvas.translated(self.snapshot.as_ref()?, from, to, id, shift,
+                (size.x.round() as u32, size.y.round() as u32), camera(view, screen, ppp))
+        });
         let previous = prior.filter(|d| d.source == source);
         if !eligible
             || self.live_region.is_some()
@@ -872,6 +922,7 @@ impl Raster {
             .unwrap_or_else(|| {
                 let mut direct = Box::new(Direct::new(source));
                 direct.carry = carry;
+                if let Some(canvas) = transferred { direct.canvas = canvas; }
                 direct
             });
         if direct.cpu_only {
