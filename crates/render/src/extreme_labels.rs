@@ -125,10 +125,10 @@ impl Label<'_> {
     fn resolve(&mut self, atlas: bool) {
         if atlas {
             if let Some((path, glyphs)) =
-                tracedraw_core::document::text_outline::preview_layout(&self.request)
+                tracedraw_core::document::text_outline::shared_preview_layout(&self.request)
             {
                 self.preview = Some(Box::new(glyphs));
-                self.prepare(|_| Some(Arc::new(path)));
+                self.prepare(|_| Some(path));
                 return;
             }
         }
@@ -188,10 +188,16 @@ impl<'a> Labels<'a> {
 pub(super) fn visit<'a>(
     mut shapes: impl Iterator<Item = &'a Shape>,
     mut atlas: Option<&mut super::atlas::Labels>,
+    active: &dyn Fn() -> bool,
     mut emit: impl FnMut(&'a Shape, Option<&Cmd>) -> Option<()>,
 ) -> Option<usize> {
     if std::env::var_os("TRACEDRAW_SCENE_GEOMETRY").is_some_and(|v| v == "0") {
-        shapes.try_for_each(|s| emit(s, None))?;
+        for (i, shape) in shapes.enumerate() {
+            if i % BATCH == 0 && !active() {
+                return None;
+            }
+            emit(shape, None)?;
+        }
         return Some(0);
     }
     let mut labels = Labels::default();
@@ -202,6 +208,7 @@ pub(super) fn visit<'a>(
     let mut parallel_batches = 0usize;
     let mut chunk = BATCH;
     loop {
+        active().then_some(())?;
         let started = trace.then(std::time::Instant::now);
         let before = labels.entries.len();
         batch.extend(shapes.by_ref().take(chunk).map(|s| (s, labels.register(s))));
@@ -415,6 +422,23 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_scene_stops_before_the_next_batch() {
+        let shape = label();
+        let count = std::cell::Cell::new(0usize);
+        let result = visit(
+            std::iter::repeat_n(&shape, BATCH + 1),
+            None,
+            &|| count.get() < BATCH,
+            |_, _| {
+                count.set(count.get() + 1);
+                Some(())
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(count.get(), BATCH);
+    }
+
+    #[test]
     fn preserve_document_order_and_stop_on_budget_failure() {
         let shapes = (0..BATCH * 2)
             .map(|i| {
@@ -426,7 +450,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut count = 0;
-        let done = visit(shapes.iter(), None, |s, path| {
+        let done = visit(shapes.iter(), None, &|| true, |s, path| {
             assert_eq!(s.id, ShapeId(count));
             assert!(path.is_none());
             count += 1;

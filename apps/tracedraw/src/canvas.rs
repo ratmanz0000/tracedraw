@@ -1623,15 +1623,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         )
     });
     let main_rendered = app.raster.borrow().render_count() != renders_before;
-    // SMOOTH_ZOOM_NO_BACKDROP: kept false so the small whole-page backdrop
-    // (#2048) covers the paper around the screen texture while zooming out
-    // or panning, instead of flashing white paper gaps.
+    // Direct rendering manages its own coverage. Other views need the
+    // whole-page backdrop to avoid white gaps during zoom and pan (#2048).
     #[cfg(not(target_arch = "wasm32"))]
-    const SMOOTH_ZOOM_NO_BACKDROP: bool = false;
-    #[cfg(not(target_arch = "wasm32"))]
-    let backdrop = if direct_active || SMOOTH_ZOOM_NO_BACKDROP {
-        None
-    } else if preview.is_none()
+    let backdrop = if !direct_active
+        && preview.is_none()
         && no_focus
         && app.view_mode != crate::app::ViewMode::Pixels
     {
@@ -1757,11 +1753,12 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             }
             covered.push(visible);
         }
-        if remember && outside(rect, &covered).is_empty() {
+        let live = preview_ids.as_ref().is_some_and(|(ids, _)| !ids.is_empty());
+        let complete = (remember || live) && outside(rect, &covered).is_empty();
+        if remember && complete {
             raster.remember_mosaic_clips(*view, rect, clips);
         }
-        live_ready = preview_ids.as_ref().is_some_and(|(ids, _)| !ids.is_empty())
-            && outside(rect, &covered).is_empty();
+        live_ready = live && complete;
         // A move preview switches as a whole, not a strip at a time.
         let mut strip_submitted = false;
         if let Some((tex, at, bands)) = (preview_ids.is_none() && !hold_zoom)
@@ -2151,11 +2148,19 @@ pub(crate) fn backdrop_parts(rect: ERect, at: ERect, back_at: ERect) -> Vec<ERec
 /// bands between the holes' top and bottom edges, each cut at the holes
 /// crossing it.
 pub(crate) fn outside(area: ERect, holes: &[ERect]) -> Vec<ERect> {
-    let holes: Vec<ERect> = holes
+    if !area.is_positive() {
+        return Vec::new();
+    }
+    let mut holes: Vec<_> = holes
         .iter()
         .map(|h| h.intersect(area))
-        .filter(|h| h.width() > 0.0 && h.height() > 0.0)
+        .filter(|h| h.is_positive())
         .collect();
+    if holes.is_empty() {
+        return vec![area];
+    }
+    // Filtering by band preserves this order, even for overlapping holes.
+    holes.sort_unstable_by(|a, b| a.left().total_cmp(&b.left()));
     let mut ys: Vec<f32> = vec![area.top(), area.bottom()];
     for h in &holes {
         ys.push(h.top());
@@ -2169,18 +2174,18 @@ pub(crate) fn outside(area: ERect, holes: &[ERect]) -> Vec<ERect> {
         if y1 <= y0 {
             continue;
         }
-        let mut cuts: Vec<(f32, f32)> = holes
-            .iter()
-            .filter(|h| h.top() < y1 && h.bottom() > y0)
-            .map(|h| (h.left(), h.right()))
-            .collect();
-        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut x = area.left();
-        for (l, r) in cuts {
-            if l > x {
-                out.push(ERect::from_min_max(Pos2::new(x, y0), Pos2::new(l, y1)));
+        for h in &holes {
+            if h.top() >= y1 || h.bottom() <= y0 {
+                continue;
             }
-            x = x.max(r);
+            if h.left() > x {
+                out.push(ERect::from_min_max(Pos2::new(x, y0), Pos2::new(h.left(), y1)));
+            }
+            x = x.max(h.right());
+            if x >= area.right() {
+                break;
+            }
         }
         if x < area.right() {
             out.push(ERect::from_min_max(
@@ -9339,6 +9344,28 @@ mod tests {
             .all(|r| !r.intersects(page.shrink(0.01)) && !r.intersects(second.shrink(0.01))));
         // No page in view: the whole window.
         assert_eq!(outside(area, &[]), vec![area]);
+    }
+
+    #[test]
+    fn outside_covers_each_unmasked_pixel_once() {
+        let rect = |x, y, u, v| ERect::from_min_max(Pos2::new(x, y), Pos2::new(u, v));
+        let area = rect(0., 0., 10., 10.);
+        let holes = [
+            rect(6., 1., 12., 6.),
+            rect(-2., 4., 5., 8.),
+            rect(3., 3., 6., 7.),
+            rect(3., 4., 9., 5.),
+        ];
+        let parts = outside(area, &holes);
+        for y in 0..10 {
+            for x in 0..10 {
+                let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let expected = usize::from(!holes.iter().any(|h| h.contains(p)));
+                assert_eq!(parts.iter().filter(|r| r.contains(p)).count(), expected);
+            }
+        }
+        assert!(outside(area, &[area]).is_empty());
+        assert!(outside(rect(0., 0., 0., 1.), &[]).is_empty());
     }
 
     #[test]

@@ -1363,6 +1363,25 @@ pub fn finish_debug(app: &mut App, run: DebugRun) -> (Vec<String>, Option<String
     (output, error)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn single_translation(commands: &[Command]) -> Option<(ShapeId, Affine)> {
+    let [Command::TransformShapes { shapes, transform }] = commands else { return None };
+    let [id] = shapes.as_slice() else { return None };
+    let [a, b, c, d, x, y] = transform.as_coeffs();
+    ([a, b, c, d] == [1., 0., 0., 1.] && x.is_finite() && y.is_finite())
+        .then_some((*id, *transform))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn single_translation_preserves_batch_semantics() {
+    let make = |transform| Command::TransformShapes { shapes: vec![ShapeId(1)], transform };
+    let shift = Affine::translate((2., 3.));
+    assert_eq!(single_translation(&[make(shift)]), Some((ShapeId(1), shift)));
+    assert!(single_translation(&[make(shift), make(shift)]).is_none());
+    assert!(single_translation(&[make(Affine::scale(2.))]).is_none());
+}
+
 fn apply(
     app: &mut App,
     commands: Vec<Command>,
@@ -1371,7 +1390,24 @@ fn apply(
     label: &'static str,
 ) {
     if !commands.is_empty() {
-        if let Err(e) = app.engine.run_batch(label, &commands) {
+        // Scripts commit through run_batch, bypassing App::run. Keep the
+        // same old and new bounds for a single object or group translation.
+        #[cfg(not(target_arch = "wasm32"))]
+        let before = single_translation(&commands).and_then(|(id, shift)| {
+            let rev = app.engine.revision();
+            (app.page == page && app.raster.borrow().has_move_seed(page, rev))
+                .then(|| (app.engine.shared_document(), rev, id, shift))
+        });
+        let result = app.engine.run_batch(label, &commands);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((old, rev, id, shift)) = before {
+            let now = app.engine.revision();
+            if result.is_ok() && rev.checked_add(1) == Some(now) {
+                let damage = crate::raster::translation_damage(&old, app.doc(), page, id, shift);
+                app.raster.borrow_mut().move_damage = damage.map(|area| (now, area));
+            }
+        }
+        if let Err(e) = result {
             app.status = e.to_string();
         }
     }

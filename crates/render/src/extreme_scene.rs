@@ -857,6 +857,17 @@ fn candidates(shapes: &[Shape], shadows: bool, filters: bool) -> Option<Vec<bool
     Some(selected)
 }
 
+fn atlas_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.map_or(cfg!(target_os = "windows"), |v| v == "1")
+}
+
+#[test]
+fn atlas_default_allows_a_process_override() {
+    assert_eq!(atlas_enabled(None), cfg!(target_os = "windows"));
+    assert!(atlas_enabled(Some(std::ffi::OsStr::new("1"))));
+    assert!(!atlas_enabled(Some(std::ffi::OsStr::new("0"))));
+}
+
 impl MapScene {
     pub fn new(doc: &Document, page: PageId) -> Option<Self> {
         // Enable standalone matrix bitmaps without moving any mixed layers.
@@ -870,19 +881,30 @@ impl MapScene {
         page: PageId,
         prepare: impl FnOnce(&mut Arc<Document>),
     ) -> Option<Self> {
-        Self::build(doc, page, false, false, true, prepare)
+        Self::while_active(doc, page, || true, prepare)
+    }
+
+    /// Stop preparing an abandoned session between batches. Camera changes
+    /// alone keep the same scene alive and must not restart preparation.
+    pub fn while_active(
+        doc: &Document,
+        page: PageId,
+        active: impl Fn() -> bool + Sync,
+        prepare: impl FnOnce(&mut Arc<Document>),
+    ) -> Option<Self> {
+        Self::build(doc, page, false, false, true, &active, prepare)
     }
 
     pub fn mixed(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, false, false, |_| {})
+        Self::build(doc, page, true, false, false, &|| true, |_| {})
     }
 
     pub fn mixed_shadows(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, true, false, |_| {})
+        Self::build(doc, page, true, true, false, &|| true, |_| {})
     }
 
     pub fn mixed_filters(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, true, true, |_| {})
+        Self::build(doc, page, true, true, true, &|| true, |_| {})
     }
 
     fn build(
@@ -891,9 +913,21 @@ impl MapScene {
         mixed: bool,
         shadows: bool,
         enable_filters: bool,
+        active: &(dyn Fn() -> bool + Sync),
         on_underlay: impl FnOnce(&mut Arc<Document>),
     ) -> Option<Self> {
-        let p = doc.page(page).ok()?;
+        let (page_index, p) = doc.pages.iter().enumerate().find(|(_, p)| p.id == page)?;
+        // Reject a foreground master before preparing any paths. Only master
+        // layers affect this decision, so no combined layer list is needed.
+        let mut has_master = false;
+        for layer in &doc.master {
+            if layer.visible && doc.layer_shows_on(layer, page_index) {
+                if layer.in_front {
+                    return None;
+                }
+                has_master = true;
+            }
+        }
         let rect = p.rect();
         if !rect.is_finite() || rect.width() <= 0. || rect.height() <= 0. {
             return None;
@@ -1026,16 +1060,9 @@ impl MapScene {
         if commands.is_empty() && empty_suffix && !has_matrix() {
             return None;
         }
-        let mut underlay = start != 0 || p.background.is_some();
-        for layer in doc.layers_for_page(page).ok()? {
-            if layer.visible && doc.master.iter().any(|m| m.id == layer.id) {
-                if layer.in_front {
-                    return None;
-                }
-                underlay = true;
-            }
-        }
+        let underlay = start != 0 || p.background.is_some() || has_master;
         let mut overlap = false;
+        active().then_some(())?;
         let mut underlay = if underlay {
             // Copy only a validated independent prefix or isolated bitmap.
             // Other layer boundaries retain the full reference graph.
@@ -1071,12 +1098,12 @@ impl MapScene {
         let mut text_commands = Vec::new();
         let mut text_ids = Vec::new();
         let mut vector_ids = Vec::new();
-        let glifo = std::env::var_os("TRACEDRAW_GLIFO").is_some_and(|v| v == "1");
+        let glifo = atlas_enabled(std::env::var_os("TRACEDRAW_GLIFO").as_deref());
         labels::with_publication(overlap, publish, || {
             let mut instances = Instances::default();
             let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
             let started = trace.then(std::time::Instant::now);
-            let unique = labels::visit(visible_suffix, glifo.then_some(&mut atlas), |s, path| {
+            let unique = labels::visit(visible_suffix, glifo.then_some(&mut atlas), active, |s, path| {
                 if let Some((cmd, style)) = prepare_instance(
                     s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances), path,
                 )? {
@@ -1106,6 +1133,7 @@ impl MapScene {
             drop(instances);
             Some(unique)
         })?;
+        active().then_some(())?;
         if styles.is_empty() && !empty_suffix && !has_matrix() {
             return None;
         }
@@ -1615,6 +1643,27 @@ mod tests {
         assert!(independent(&shape));
         shape.overprint_fill = true;
         assert!(!independent(&shape));
+    }
+
+    #[test]
+    fn only_visible_applicable_master_layers_affect_scene_preparation() {
+        let mut doc = Document::new("masters", Size::new(40., 40.));
+        let page = doc.pages[0].id;
+        doc.pages[0].layers[0].shapes.push(square(41, 20));
+        let mut master = Layer::new(doc.ids_mut().layer(), "master");
+        master.shapes.push(square(42, 30));
+        master.in_front = true;
+        master.scope = tracedraw_core::MasterScope::Even;
+        doc.master.push(master);
+        assert!(MapScene::new(&doc, page).unwrap().underlay().is_none());
+        let master = doc.master.last_mut().unwrap();
+        master.scope = tracedraw_core::MasterScope::Odd;
+        master.visible = false;
+        assert!(MapScene::new(&doc, page).unwrap().underlay().is_none());
+        doc.master.last_mut().unwrap().visible = true;
+        assert!(MapScene::new(&doc, page).is_none());
+        doc.master.last_mut().unwrap().in_front = false;
+        assert!(MapScene::new(&doc, page).unwrap().underlay().is_some());
     }
 
     #[test]

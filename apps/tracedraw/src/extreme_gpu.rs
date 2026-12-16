@@ -209,6 +209,60 @@ fn select_bitmap_mode(
 
 type RenderRequest = (ViewTransform, (u32, u32), Option<std::time::Instant>);
 
+// A wakeup represents one output slot. Replace the view only before
+// the worker claims it, never while drawing or after immediate reuse.
+#[derive(Default)]
+struct Mailbox(std::sync::Mutex<Option<(RenderRequest, bool)>>);
+
+struct Wake(Weak<Mailbox>);
+
+impl Mailbox {
+    fn enqueue(self: &Arc<Self>, request: RenderRequest, pinned: bool) -> Option<Wake> {
+        *self.0.try_lock().ok()? = Some((request, pinned));
+        Some(Wake(Arc::downgrade(self)))
+    }
+
+    fn update(&self, view: ViewTransform, size: (u32, u32)) {
+        // A contended slot is already being claimed. Never block the UI.
+        let Ok(mut slot) = self.0.try_lock() else { return };
+        let Some(((queued, target, sent), false)) = slot.as_mut() else { return };
+        if !exact_zoom_return(*queued, view, *target, size) {
+            *queued = view;
+            *target = size;
+            *sent = sent.map(|_| std::time::Instant::now());
+        }
+    }
+}
+
+impl Wake {
+    fn claim(&self) -> Option<RenderRequest> {
+        let mailbox = self.0.upgrade()?;
+        let mut slot = mailbox.0.lock().ok()?;
+        slot.take().map(|(request, _)| request)
+    }
+}
+
+#[test]
+fn queued_views_coalesce_until_claimed_but_pinned_returns_stay_exact() {
+    let mailbox = Arc::new(Mailbox::default());
+    let a = ViewTransform { zoom: 1., origin_x: 1., origin_y: 2., stretch_y: 1. };
+    let b = ViewTransform { zoom: 2., origin_x: 3., ..a };
+    let request = (a, (800, 600), None);
+    let wake = mailbox.enqueue(request, false).unwrap();
+    mailbox.update(b, (900, 600));
+    let (actual, size, _) = wake.claim().unwrap();
+    assert!(exact_zoom_return(actual, b, size, (900, 600)));
+    mailbox.update(a, (800, 600));
+    assert!(mailbox.0.lock().unwrap().is_none());
+    let pinned = mailbox.enqueue(request, true).unwrap();
+    mailbox.update(b, (900, 600));
+    let (actual, size, _) = pinned.claim().unwrap();
+    assert!(exact_zoom_return(actual, a, size, (800, 600)));
+    let stale = mailbox.enqueue(request, true).unwrap();
+    drop(mailbox);
+    assert!(stale.claim().is_none());
+}
+
 // A denied spare scene must not skip the one idle call which releases
 // pressure-sensitive GPU caches. Conversely, a stale healthy UI sample
 // must not admit guard work after the worker has measured low headroom.
@@ -249,7 +303,7 @@ impl Worker {
         mut self,
         page: PageId,
         ctx: &Context,
-        requests: mpsc::Receiver<RenderRequest>,
+        requests: mpsc::Receiver<Wake>,
         replies: mpsc::Sender<Ready>,
         prepared: Option<PreparedBase>,
         filter: (Arc<std::sync::OnceLock<zoom::Filter>>, wgpu::TextureFormat),
@@ -283,7 +337,7 @@ impl Worker {
         loop {
             // A new drag takes priority over speculative work. Never wait for
             // completion on the UI thread or submit a backlog of camera moves.
-            let (view, size, sent) = if warm_pending {
+            let wake = if warm_pending {
                 // Only warm after a submitted view and a quiet interval. The
                 // GL context is never used for this CPU source index.
                 match requests.recv_timeout(Duration::from_millis(350)) {
@@ -343,6 +397,7 @@ impl Worker {
             } else {
                 break;
             };
+            let Some((view, size, sent)) = wake.claim() else { break };
             suppressed = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
@@ -352,6 +407,7 @@ impl Worker {
                 .and_then(|base| {
                     resident_image(base, &self.device, &self.queue, c.zoom, self.viewport.images())
                 });
+            if wake.0.strong_count() == 0 { break; }
             let bitmap_us = sent.map_or(0, |t| t.elapsed().as_micros().saturating_sub(queue_us));
             let detail = window.as_ref().filter(|_| bitmap.is_none() && tracedraw_render::smooth_bitmaps());
             if select_bitmap_mode(
@@ -456,13 +512,13 @@ struct Session {
     previous: Option<ZoomReturn>,
     bitmap: Option<(Resident, TextureId)>,
     overview: Option<(Resident, TextureId)>,
-    _lifetime: Arc<()>,
     doc: Weak<Document>,
     page: PageId,
     revision: u64,
     size: (u32, u32),
     state: RenderState,
-    requests: mpsc::Sender<RenderRequest>,
+    requests: mpsc::Sender<Wake>,
+    mailbox: Arc<Mailbox>,
     replies: mpsc::Receiver<Ready>,
     ids: [Option<(TextureId, wgpu::TextureView)>; 2],
     filter: Arc<std::sync::OnceLock<zoom::Filter>>,
@@ -550,11 +606,18 @@ impl Session {
         loop {
             match self.replies.try_recv() {
                 Ok(frame) => {
-                    if let Some((texture, actual, _)) = &frame.top {
+                    if let Some((texture, actual, slot)) = &frame.top {
                         if (texture.width(), texture.height()) != self.size {
                             self.previous = None;
                         } else if self.front.is_some_and(|(_, v)| camera(v) != camera(*actual)) {
                             self.remember_zoom(*actual);
+                        } else if self.front.is_some_and(|(id, _)| {
+                            self.ids.get(*slot)
+                                .and_then(Option::as_ref).is_none_or(|(other, _)| id != *other)
+                        }) {
+                            // A queued gesture returned to the front view. Its
+                            // new slot has overwritten the saved zoom texture.
+                            self.previous = None;
                         }
                     }
                     self.window = frame.window;
@@ -600,20 +663,23 @@ impl Session {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if !self.pending && (size != self.size || self.front.is_none_or(|(_, v)| camera(v) != camera(view))) {
+        if self.pending {
+            self.mailbox.update(view, size);
+        } else if size != self.size || self.front.is_none_or(|(_, v)| camera(v) != camera(view)) {
             let sent = crate::raster::edge_trace_enabled().then(std::time::Instant::now);
             if sent.is_some() {
                 log::info!(target: "tracedraw::edge_trace", "extreme request ms={} camera={:?} size={size:?}",
                     crate::raster::edge_trace_ms(), camera(view));
             }
-            self.requests.send((view, size, sent)).ok()?;
-            self.pending = true;
             // The worker still advances its slot and acknowledges the request.
             // No other submission can overwrite this slot while pending.
-            if self.previous.as_ref().is_some_and(|saved| {
+            let pinned = self.previous.as_ref().is_some_and(|saved| {
                 exact_zoom_return(saved.top.1, view, self.size, size)
                     && (saved.bitmap.is_none() || tracedraw_render::smooth_bitmaps())
-            }) {
+            });
+            self.requests.send(self.mailbox.enqueue((view, size, sent), pinned)?).ok()?;
+            self.pending = true;
+            if pinned {
                 let saved = self.previous.take()?;
                 self.remember_zoom(view);
                 self.window = saved.window;
@@ -763,8 +829,8 @@ impl Canvas {
             let (tx, replies) = mpsc::channel();
             let device = state.device.clone();
             let queue = state.queue.clone();
-            let lifetime = Arc::new(());
-            let active = Arc::downgrade(&lifetime);
+            let mailbox = Arc::new(Mailbox::default());
+            let active = Arc::downgrade(&mailbox);
             let source = weak.clone();
             let filter = Arc::new(std::sync::OnceLock::new());
             let backend = state.adapter.get_info().backend;
@@ -803,7 +869,7 @@ impl Canvas {
                                     MapScene::mixed(&doc, page)
                                 }
                             } else {
-                                MapScene::new_with_underlay(&doc, page, |lower| {
+                                MapScene::while_active(&doc, page, || active.strong_count() != 0, |lower| {
                                     if active.strong_count() == 0 {
                                         return;
                                     }
@@ -842,13 +908,13 @@ impl Canvas {
                 previous: None,
                 bitmap: None,
                 overview: None,
-                _lifetime: lifetime,
                 doc: weak,
                 page,
                 revision,
                 size: (width, height),
                 state,
                 requests,
+                mailbox,
                 replies,
                 ids: [None, None],
                 filter,

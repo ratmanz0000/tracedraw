@@ -2919,11 +2919,13 @@ fn blur_by_pins(layer: &mut Pixmap, pins: &[(f64, f64, f64)], max: i32, draft: b
     let steps = max.min(6) as usize;
     let mut place = pinned_radius_map(w, h, pins);
     let mut used_steps = 0u8;
-    // Each pixel uses two adjacent steps. Bit 0 is the sharp image.
+    // An exact step has only one contributor. Bit 0 is the sharp image.
     for t in &mut place {
         *t = (*t / max as f32 * steps as f32).clamp(0.0, steps as f32);
-        let below = (t.floor() as usize).min(steps - 1);
-        used_steps |= 0b11 << below;
+        used_steps |= (1 << t.floor() as usize) | (1 << t.ceil() as usize);
+    }
+    if used_steps & !1 == 0 {
+        return;
     }
     let Some(mut cur) = Pixmap::new(layer.width(), layer.height()) else {
         return;
@@ -11523,7 +11525,7 @@ mod blur_buffer_tests {
 
     #[test]
     fn pinned_blur_computes_only_the_steps_its_pixels_use() {
-        for (radius, expected_steps) in [(0.0, 1), (3.5, 2), (6.0, 2)] {
+        for (radius, expected_steps) in [(0.0, 0), (3.0, 1), (3.5, 2), (6.0, 1)] {
             let mut layer = picture(23, 13);
             let mut expected = layer.clone();
             let pins = [(0.5, 0.5, radius)];

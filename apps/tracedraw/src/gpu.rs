@@ -62,7 +62,16 @@ impl Mode {
         let first = Mode::first(s);
         Mode::from_args(args)
             .or_else(|| failed.map(|f| f.next(first).unwrap_or(first)))
-            .or_else(|| Mode::from_name(&s.working_renderer).filter(|m| *m != first))
+            .or_else(|| {
+                // Give the new backend one attempt on profiles that previously
+                // fell back to Glow. An explicit retry or crash note wins above.
+                if cfg!(all(feature = "vello-draft", target_os = "windows"))
+                    && first == Mode::Hardware && !s.maps_vulkan_tried && s.working_renderer == "gl"
+                {
+                    return None;
+                }
+                Mode::from_name(&s.working_renderer).filter(|m| *m != first)
+            })
             .unwrap_or(first)
     }
 
@@ -574,7 +583,10 @@ fn note_presented(mode: Mode) {
     crate::native_splash::close();
     let mut s = crate::settings::Settings::load();
     let remember = remembered(mode, Mode::first(&s));
-    if s.working_renderer != remember {
+    let tried = cfg!(all(feature = "vello-draft", target_os = "windows"))
+        && s.hardware_acceleration && !s.maps_vulkan_tried;
+    if s.working_renderer != remember || tried {
+        s.maps_vulkan_tried |= tried;
         s.working_renderer = remember.to_string();
         s.save();
     }
@@ -1077,8 +1089,9 @@ pub fn options(
     let requested = if mode == Mode::Hardware && crate::extreme_gpu::enabled() {
         match std::env::var("TRACEDRAW_EXTREME_BACKEND").as_deref() {
             Ok("gl") => Some(eframe::wgpu::Backends::GL),
-            Ok("vulkan") => Some(eframe::wgpu::Backends::VULKAN),
-            _ => None,
+            Ok("auto") => None,
+            Ok("dx12") => Some(eframe::wgpu::Backends::DX12),
+            _ => Some(eframe::wgpu::Backends::VULKAN),
         }
     } else { None };
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
@@ -1527,6 +1540,13 @@ mod tests {
         let mut s = crate::settings::Settings::default();
         assert_eq!(Mode::for_start(&args, &s, None), Mode::Hardware);
         s.working_renderer = "gl".into();
+        #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+        {
+            assert_eq!(Mode::for_start(&args, &s, None), Mode::Hardware);
+            assert_eq!(Mode::for_start(&args, &s, Some(Mode::Hardware)), Mode::Gl);
+            assert_eq!(Mode::for_start(&[Mode::Gl.arg()], &s, None), Mode::Gl);
+        }
+        s.maps_vulkan_tried = true;
         assert_eq!(Mode::for_start(&args, &s, None), Mode::Gl);
         s.working_renderer.clear();
         s.hardware_acceleration = false;
@@ -1659,6 +1679,7 @@ mod tests {
         assert_eq!(remembered(Mode::Hardware, first), "");
         let mut later = s.clone();
         later.working_renderer = remembered(Mode::Gl, first).into();
+        later.maps_vulkan_tried = true;
         assert_eq!(Mode::for_start(&args, &later, None), Mode::Gl);
         // A later start that uses the remembered renderer, with nothing
         // failed, says nothing.

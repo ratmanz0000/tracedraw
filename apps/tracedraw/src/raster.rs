@@ -1368,6 +1368,38 @@ impl BandedPicture {
 
 
 #[cfg(not(target_arch = "wasm32"))]
+fn move_layer_pixels(
+    doc: &Document,
+    page: PageId,
+    opts: &RenderOptions,
+    lut: Option<&ProofLut>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<ColorImage> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pixmap = render_page_cancellable(doc, page, opts, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    try_to_image(&pixmap, lut)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cancelled_move_layer_never_supplies_pixels_for_the_next_view() {
+    use std::sync::atomic::AtomicBool;
+    let doc = Document::new("move", tracedraw_core::geometry::Size::new(20., 20.));
+    let page = doc.pages[0].id;
+    let opts = RenderOptions { width: 16, height: 16, ..Default::default() };
+    assert!(move_layer_pixels(&doc, page, &opts, None, &AtomicBool::new(true)).is_none());
+    let active = move_layer_pixels(&doc, page, &opts, None, &AtomicBool::new(false)).unwrap();
+    let expected = render_page(&doc, page, &opts).unwrap();
+    assert_eq!(active.pixels, try_to_image(&expected, None).unwrap().pixels);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn move_patches(
     doc: &Document,
     page: PageId,
@@ -1403,10 +1435,26 @@ fn move_patches(
             ].into_iter().filter(|[x, y, end_x, end_y]| x < end_x && y < end_y));
         }
     }
-    if areas.iter().map(|a| u64::from(a[2] - a[0]) * u64::from(a[3] - a[1])).sum::<u64>()
-        > (w as u64 * h as u64) / 4
-    {
-        return None;
+    let touched = areas.iter()
+        .map(|a| u64::from(a[2] - a[0]) * u64::from(a[3] - a[1]))
+        .sum::<u64>();
+    let pixels = w as u64 * h as u64;
+    if touched > pixels / 4 {
+        // A close-up move often exceeds a quarter of the viewport. Render
+        // one compact region instead of paying setup for up to five pieces.
+        let bounds = areas.iter().copied().reduce(|a, b| [
+            a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3]),
+        ])?;
+        let combined = u64::from(bounds[2] - bounds[0]) * u64::from(bounds[3] - bounds[1]);
+        if combined > pixels / 2 {
+            if edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "move patch fallback touched={touched} combined={combined} pixels={pixels}");
+            }
+            return None;
+        }
+        areas.clear();
+        areas.push(bounds);
     }
     let mut patches = Vec::with_capacity(areas.len());
     if !areas.is_empty() {
@@ -2769,7 +2817,7 @@ impl Raster {
         key: &Key,
         vt: ViewTransform,
         ids: &[ShapeId],
-        set: std::collections::HashSet<ShapeId>,
+        set: &std::collections::HashSet<ShapeId>,
     ) -> Option<&mut MoveLayers> {
         let base_key = Key {
             preview: None,
@@ -2778,7 +2826,7 @@ impl Raster {
         let current = self
             .move_layers
             .as_ref()
-            .is_some_and(|l| l.key == base_key && l.ids == set);
+            .is_some_and(|l| l.key == base_key && &l.ids == set);
         if !current {
             self.move_layers = None;
             let (w, h) = key.size;
@@ -2797,7 +2845,7 @@ impl Raster {
                 .unwrap_or(MoveLayersState::Refused);
             self.move_layers = Some(Box::new(MoveLayers {
                 key: base_key,
-                ids: set,
+                ids: set.clone(),
                 state,
                 last_move: None,
             }));
@@ -2842,7 +2890,7 @@ impl Raster {
                 return;
             }
             let set = ids.iter().copied().collect();
-            if let Some(layers) = self.ensure_move_layers(ctx, doc, page, key, vt, &ids, set) {
+            if let Some(layers) = self.ensure_move_layers(ctx, doc, page, key, vt, &ids, &set) {
                 layers.last_move = Some((tx, ty));
                 if matches!(layers.state, MoveLayersState::Drawing { .. }) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -2908,7 +2956,6 @@ impl Raster {
         if !no_window || !moves_only || key.focus.is_some() || self.follows_zoom || self.defer || self.texture.is_none() {
             return None;
         }
-        let set = set.clone();
         let shown_key = self.key.clone();
         let layers = self.ensure_move_layers(ctx, doc, page, key, vt, ids, set)?;
         layers.last_move = Some((tx, ty));
@@ -3021,23 +3068,22 @@ impl Raster {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gives_up = cancel.clone();
         let wake = ctx.clone();
-        let moved_ids = ids.to_vec();
         let started = start_worker("canvas-move-layers", move || {
             drop(stale);
-            if !tracedraw_render::moves_as_a_layer(&shared, page, &moved_ids, visible) {
+            let cancelled = || gives_up.load(std::sync::atomic::Ordering::Relaxed);
+            if cancelled() || !alone.focus.as_ref().is_some_and(|(moved_ids, _)| {
+                tracedraw_render::moves_as_a_layer(&shared, page, moved_ids, visible)
+            }) {
                 let _ = tx.send(None);
                 wake.request_repaint();
                 return;
             }
             let draw = |o: &RenderOptions| {
-                if gives_up.load(std::sync::atomic::Ordering::Relaxed) {
-                    return None;
-                }
-                let pixmap = render_page(&shared, page, o)?;
-                try_to_image(&pixmap, lut.as_deref())
+                move_layer_pixels(&shared, page, o, lut.as_deref(), &gives_up)
             };
             let out = draw(&without).and_then(|base| {
                 let moved = draw(&alone)?;
+                if cancelled() { return None; }
                 let reach = painted_reach(&moved);
                 Some((base, moved, reach))
             });
@@ -4420,6 +4466,11 @@ impl Raster {
                 }
                 Some((base, pixels, damage))
             });
+            if edge_trace_enabled() && (damage.is_some() || self.move_commit_revision == Some(key.revision)) {
+                log::info!(target: "tracedraw::edge_trace",
+                    "move plan revision={} damage={} zooming={zoom_now} progressive_pan={progressive_pan} mosaic={} flat={}",
+                    key.revision, damage.is_some(), mosaic_move.is_some(), move_reuse.is_some());
+            }
             let moving = ctx.input(|i| (i.pointer.any_down() && i.pointer.delta() != egui::Vec2::ZERO)
                 || i.smooth_scroll_delta != egui::Vec2::ZERO);
             let approx_area = if auto_preview && progressive_pan && zoom_target.is_none() && moving
@@ -4575,7 +4626,7 @@ impl Raster {
                             let trace = edge_trace_enabled();
                             let delivery = trace.then(web_time::Instant::now);
                             let mut sent = 0;
-                            visit_display_rows(y0, rows, lut, first_row, |y, part| {
+                            visit_display_rows(y0, rows, lut, first_row, &gives_up, |y, part| {
                                 if queue_preview(bands_tx, [0, y], part.clone(), false) {
                                     sent += 1;
                                     if trace && !first_sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -4629,7 +4680,10 @@ impl Raster {
                     log::info!(target: "tracedraw::edge_trace",
                         "render end ms={} job={trace_id} revision={trace_revision} ready={} pan_patches={from_patches} move_patches={from_move}", edge_trace_ms(), image.is_some());
                 }
-                let complete = image.is_some() && !gives_up.load(std::sync::atomic::Ordering::Relaxed);
+                // Keep the completion notification, but release stale pixels
+                // here instead of retaining them until the next UI poll.
+                let image = image.filter(|_| !gives_up.load(std::sync::atomic::Ordering::Relaxed));
+                let complete = image.is_some();
                 let _ = tx.send(image.map(|i| (i, t.elapsed().as_secs_f64(), stable_picture)));
                 drop(doc);
                 drop(stale);
@@ -5313,7 +5367,16 @@ impl Raster {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_move_seed(&self, page: PageId, revision: u64) -> bool {
-        self.move_seed.as_ref().is_some_and(|(key, _)| key.page == page && key.revision == revision)
+        // A committed pan may keep only disjoint pieces. The command
+        // must still capture the old document for mosaic_move_for.
+        let matches = |key: &Key| key.page == page && key.revision == revision;
+        self.move_seed.as_ref().is_some_and(|(key, _)| matches(key))
+            || (self.strict_sharp && !self.picture_failed && move_damage_enabled()
+                && self.composite_pan.as_ref().is_some_and(|frame| {
+                    matches(&frame.key) && !frame.pieces.is_empty()
+                        && self.wants_move_seed(&frame.key, Some(frame.area),
+                            u64::from(frame.key.size.0) * u64::from(frame.key.size.1))
+                }))
     }
 
     /// The last picture, where its part of the page now is on screen
@@ -6081,19 +6144,21 @@ impl Raster {
                 return Some((texture.id(), at));
             }
         }
-        if let Some((index, at)) = self.pan_regions.iter().enumerate().rev().find_map(|(index, level)| {
-            if self.key.as_ref()?.zoom != key.zoom {
-                return None;
-            }
-            sharp_region(&level.key, key, level.page_rect, view, ppp, viewport).map(|at| (index, at))
-        }) {
+        let pan = if self.key.as_ref().is_some_and(|old| old.zoom == key.zoom) {
+            self.pan_regions.iter().enumerate().rev().find_map(|(index, level)| {
+                sharp_region(&level.key, key, level.page_rect, view, ppp, viewport)
+                    .map(|at| (index, at))
+            })
+        } else {
+            None
+        };
+        if let Some((index, at)) = pan {
             let level = self.pan_regions.remove(index);
             self.park_underlay_pan(&level.key, Some(level.page_rect));
             // An oversized or wrapped outgoing pan is not a zoom level.
             self.key = None;
             self.texture = None;
-            let original = level.key.clone();
-            self.restore_level(level, &original);
+            self.restore_level(level);
             if edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace",
                     "underlay pan resident ms={} zoom={:.4}", edge_trace_ms(), key.zoom);
@@ -6107,8 +6172,7 @@ impl Raster {
             sharp_region(&level.key, key, level.page_rect, view, ppp, viewport).map(|at| (i, at))
         })?;
         let level = self.levels.remove(index);
-        let original = level.key.clone();
-        self.restore_level(level, &original);
+        self.restore_level(level);
         Some((self.texture.as_ref()?.id(), at))
     }
 
@@ -6126,20 +6190,22 @@ impl Raster {
         }) else {
             return false;
         };
-        let level = self.levels.remove(i);
+        let mut level = self.levels.remove(i);
         #[cfg(not(target_arch = "wasm32"))]
         if edge_trace_enabled() {
             log::info!(target: "tracedraw::edge_trace",
                 "restore level ms={} zoom={} offset={:?}", edge_trace_ms(), key.zoom, key.offset);
         }
-        self.restore_level(level, key);
+        // A tolerant view match must still record the exact requested view.
+        level.key = key.clone();
+        self.restore_level(level);
         true
     }
 
-    fn restore_level(&mut self, level: Level, key: &Key) {
+    fn restore_level(&mut self, level: Level) {
         if let (Some(t), Some(k), Some(r)) = (self.texture.take(), self.key.take(), self.page_rect)
         {
-            if !self.picture_failed && k.same_cache_family(key, true) {
+            if !self.picture_failed && k.same_cache_family(&level.key, true) {
                 let entry = self.parked_front_texture(k, t, r);
                 self.levels.push(entry);
             }
@@ -6150,7 +6216,7 @@ impl Raster {
         #[cfg(not(target_arch = "wasm32"))]
         { self.pan_pixels = None; }
         self.page_rect = Some(level.page_rect);
-        self.key = Some(key.clone());
+        self.key = Some(level.key);
         self.shown_fine = false;
         #[cfg(not(target_arch = "wasm32"))]
         if self.extreme_underlay {
@@ -6441,6 +6507,7 @@ fn visit_display_rows(
     pixmap: &tiny_skia::Pixmap,
     lut: Option<&ProofLut>,
     priority: u32,
+    cancel: &std::sync::atomic::AtomicBool,
     mut visit: impl FnMut(u32, std::sync::Arc<ColorImage>) -> Option<()>,
 ) -> Option<()> {
     let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
@@ -6466,13 +6533,38 @@ fn visit_display_rows(
         }
     });
     for chunk in std::iter::once(first).chain(neighbors) {
+        // A single raster band can span many display chunks. Stop before
+        // converting the next one when the view changes.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let top = chunk * rows;
         let bottom = top.saturating_add(rows).min(h);
         let at = y.checked_add(u32::try_from(top).ok()?)?;
         let part = try_image_rows(pixmap, top..bottom, lut)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         visit(at, std::sync::Arc::new(part))?;
     }
     Some(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cancelled_preview_stops_between_display_chunks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = AtomicBool::new(false);
+    let h = (PREVIEW_MAX_PIXELS / 1024 + 2) as u32;
+    let band = tiny_skia::Pixmap::new(1024, h).unwrap();
+    let mut delivered = 0;
+    let result = visit_display_rows(0, &band, None, 0, &cancel, |_, _| {
+        delivered += 1;
+        cancel.store(true, Ordering::Relaxed);
+        Some(())
+    });
+    assert!(result.is_none());
+    assert_eq!(delivered, 1);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -6505,7 +6597,7 @@ fn oversized_band_previews_its_priority_rows_first_without_changing_pixels() {
             pixel.copy_from_slice(&color(row).to_array());
         }
     }
-    visit_display_rows(y, &band, None, y + rows as u32 + 2, |top, part| {
+    visit_display_rows(y, &band, None, y + rows as u32 + 2, &Default::default(), |top, part| {
         assert!(queue_preview(&tx, [0, top], part, false));
         Some(())
     }).unwrap();
@@ -6539,7 +6631,7 @@ fn oversized_band_keeps_priority_preview_when_only_one_slot_is_free() {
     let band = tiny_skia::Pixmap::new(w as u32, (rows + 1) as u32).unwrap();
     let mut wakes = Vec::new();
     let mut exact = Vec::new();
-    visit_display_rows(0, &band, None, rows as u32, |top, part| {
+    visit_display_rows(0, &band, None, rows as u32, &Default::default(), |top, part| {
         if queue_preview(&tx, [0, top], part.clone(), false) {
             wakes.push(top);
         }
@@ -6554,6 +6646,66 @@ fn oversized_band_keeps_priority_preview_when_only_one_slot_is_free() {
     assert_eq!(*at, [0, rows as u32]);
     assert_eq!(part.size, [w, 1]);
     assert!(std::sync::Arc::ptr_eq(part, &exact[0].1));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_preview_band(
+    ctx: &Context,
+    incoming: &mut Option<TextureHandle>,
+    size: [usize; 2],
+    at: [usize; 2],
+    rows: std::sync::Arc<ColorImage>,
+    filter: TextureOptions,
+) -> Option<()> {
+    // A single band can cover the whole viewport. Upload it directly
+    // instead of allocating and uploading a blank image first.
+    if incoming.is_none() {
+        if at == [0, 0] && rows.size == size {
+            *incoming = Some(ctx.load_texture("page-bands", rows, filter));
+            return Some(());
+        }
+        *incoming = Some(ctx.load_texture("page-bands", transparent_picture(size)?, filter));
+    }
+    incoming.as_mut()?.set_partial(at, rows, filter);
+    Some(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_full_first_preview_band_needs_only_one_upload() {
+    let ctx = Context::default();
+    let mut texture = None;
+    let size = [16, 8];
+    let rows = std::sync::Arc::new(ColorImage::filled(size, egui::Color32::WHITE));
+    ctx.tex_manager().write().take_delta().clear();
+    upload_preview_band(&ctx, &mut texture, size, [0, 0], rows.clone(), CANVAS_FILTER).unwrap();
+    let id = texture.as_ref().unwrap().id();
+    let delta = ctx.tex_manager().write().take_delta();
+    let mut uploads = delta.set.iter().filter(|(key, _)| *key == id);
+    let (_, first) = uploads.next().unwrap();
+    assert_eq!(first.pos, None);
+    let egui::ImageData::Color(image) = &first.image;
+    assert!(std::sync::Arc::ptr_eq(image, &rows));
+    assert!(uploads.next().is_none());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn partial_first_preview_band_keeps_uncovered_pixels_transparent() {
+    let ctx = Context::default();
+    let mut texture = None;
+    let rows = std::sync::Arc::new(ColorImage::filled([8, 4], egui::Color32::WHITE));
+    upload_preview_band(&ctx, &mut texture, [16, 8], [4, 2], rows, CANVAS_FILTER).unwrap();
+    let id = texture.as_ref().unwrap().id();
+    let delta = ctx.tex_manager().write().take_delta();
+    let mut uploads = delta.set.iter().filter(|(key, _)| *key == id);
+    let (_, first) = uploads.next().unwrap();
+    assert_eq!(first.pos, None);
+    let egui::ImageData::Color(blank) = &first.image;
+    assert_eq!(blank.size, [16, 8]);
+    assert!(blank.pixels.iter().all(|p| *p == egui::Color32::TRANSPARENT));
+    assert_eq!(uploads.next().unwrap().1.pos, Some([4, 2]));
+    assert!(uploads.next().is_none());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6667,19 +6819,11 @@ impl Job {
                 }
                 continue;
             }
-            if self.incoming.is_none() {
-                let Some(pixels) = transparent_picture([w, h]) else {
-                    // Only the preview failed. The final picture still
-                    // goes through its own channel.
-                    self.bands = None;
-                    return;
-                };
-                self.incoming = Some(ctx.load_texture("page-bands", pixels, filter));
-            }
-            let Some(t) = self.incoming.as_mut() else {
+            if upload_preview_band(ctx, &mut self.incoming, [w, h], [x0, y0], rows, filter).is_none() {
+                // Only the preview failed. The final picture has its own channel.
+                self.bands = None;
                 return;
-            };
-            t.set_partial([x0, y0], rows, filter);
+            }
             let area = [x0 as u32, y0 as u32, x1 as u32, y1 as u32];
             if approximate {
                 self.approximate = Some(area);
@@ -6925,6 +7069,32 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_committed_pan_without_a_flat_image_can_seed_move_damage() {
+        let ctx = Context::default();
+        let doc = Document::new("move mosaic", Size::new(100.0, 50.0));
+        let view = View { zoom: 1.0, origin: egui::pos2(0.0, 64.0) };
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &view, screen, 0.0);
+        let key = Key { size: (64, 64), ..raster.key.clone().unwrap() };
+        let area = view.visible_page_rect(screen);
+        let pixels = std::sync::Arc::new(ColorImage::filled([64, 64], egui::Color32::GREEN));
+        let texture = ctx.load_texture("part", pixels.clone(), CANVAS_FILTER);
+        raster.main_viewport = Some(screen);
+        raster.strict_sharp = true;
+        raster.move_seed = None;
+        raster.composite_pan = Some(CompositePan {
+            key: key.clone(), area, pixels: None, painted: None,
+            pieces: vec![PanPiece { key: key.clone(), area, texture, pixels }],
+        });
+        assert!(raster.has_move_seed(key.page, key.revision));
+        assert!(!raster.has_move_seed(key.page, key.revision + 1));
+        raster.picture_failed = true;
+        assert!(!raster.has_move_seed(key.page, key.revision));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn four_k_zoom_survives_pressure(while_parking: RetentionBudget, while_returning: RetentionBudget) {
         let ctx = Context::default();
         let doc = Document::new("4K pressure", Size::new(100.0, 50.0));
@@ -7117,6 +7287,23 @@ mod tests {
         raster.trim_retained_textures();
         assert!(raster.pan_regions.is_empty());
         assert_eq!(raster.levels[0].texture.id(), overview);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tolerant_level_restore_records_the_requested_offset() {
+        let ctx = Context::default();
+        let doc = Document::new("restore", Size::new(100.0, 50.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+        let mut key = raster.key.clone().expect("picture key");
+        let texture = raster.texture.take().expect("texture");
+        let entry = raster.parked_texture(key.clone(), texture, raster.page_rect.expect("page"));
+        raster.levels.push(entry);
+        key.offset.x += 0.005;
+        assert!(raster.back_to_level(&key));
+        assert_eq!(raster.key.as_ref().map(|k| k.offset), Some(key.offset));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9130,6 +9317,26 @@ mod tests {
             assert!(row[..48].iter().all(|p| *p == egui::Color32::TRANSPARENT));
             assert!(row[48..].iter().all(|p| *p == egui::Color32::RED));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_close_up_move_uses_one_compact_patch_or_falls_back() {
+        use tracedraw_core::geometry::Rect as R;
+        let doc = Document::new("close move", Size::new(100., 100.));
+        let page = doc.pages[0].id;
+        let opts = RenderOptions {
+            width: 100, height: 100,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+            ..Default::default()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let draw = |damage| move_patches(&doc, page, &opts, damage, None, &cancel, None);
+        let first = R::new(10., 20., 80., 53.);
+        let patches = draw([first, R::new(12., 22., 82., 55.)]).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].pixels.size, [80, 43]);
+        assert!(draw([first, R::new(0., 0., 95., 95.)]).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

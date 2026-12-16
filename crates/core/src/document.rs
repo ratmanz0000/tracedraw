@@ -309,17 +309,37 @@ pub mod text_outline {
     }
 
     type PreviewLayout = fn(&TextRequest) -> (BezPath, GlyphLayout);
-    static PREVIEW_LAYOUT: OnceLock<PreviewLayout> = OnceLock::new();
+    type SharedPreview = fn(&TextRequest) -> (Arc<BezPath>, GlyphLayout);
+    enum PreviewProvider {
+        Owned(PreviewLayout),
+        Shared(SharedPreview),
+    }
+    static PREVIEW_LAYOUT: OnceLock<PreviewProvider> = OnceLock::new();
 
     /// Register a single-pass provider for GPU label previews.
     pub fn set_preview_layout(f: PreviewLayout) {
-        let _ = PREVIEW_LAYOUT.set(f);
+        let _ = PREVIEW_LAYOUT.set(PreviewProvider::Owned(f));
+    }
+
+    /// Register a provider that can share its outline across scene revisions.
+    pub fn set_shared_preview_layout(f: SharedPreview) {
+        let _ = PREVIEW_LAYOUT.set(PreviewProvider::Shared(f));
     }
 
     /// The complete fallback path and font positions from the same layout.
-    /// Per-letter paths and source strings are intentionally empty here.
+    pub fn shared_preview_layout(req: &TextRequest) -> Option<(Arc<BezPath>, GlyphLayout)> {
+        Some(match PREVIEW_LAYOUT.get()? {
+            PreviewProvider::Owned(f) => {
+                let (path, layout) = f(req);
+                (Arc::new(path), layout)
+            }
+            PreviewProvider::Shared(f) => f(req),
+        })
+    }
+
     pub fn preview_layout(req: &TextRequest) -> Option<(BezPath, GlyphLayout)> {
-        PREVIEW_LAYOUT.get().map(|f| f(req))
+        let (path, layout) = shared_preview_layout(req)?;
+        Some((Arc::unwrap_or_clone(path), layout))
     }
 
     type Glypher = fn(&TextRequest) -> GlyphLayout;

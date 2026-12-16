@@ -318,6 +318,7 @@ impl Store {
             index.active = Vec::new();
         }
         index.finished = Some(success);
+        drop(index);
         self.ready.notify_all();
     }
 
@@ -329,6 +330,19 @@ impl Store {
         Some(store)
     }
 
+    fn wait_for_progress<'a>(
+        &self,
+        index: std::sync::MutexGuard<'a, Index>,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<std::sync::MutexGuard<'a, Index>> {
+        // Publishing the requested row or finishing a build signals ready.
+        // Only an external cancellation flag can change without a signal.
+        if cancel.is_none() {
+            return self.ready.wait(index).ok();
+        }
+        self.ready.wait_timeout(index, Duration::from_millis(5)).ok().map(|(guard, _)| guard)
+    }
+
     fn wait_for_rows(&self, bottom: usize, cancel: Option<&AtomicBool>) -> Option<()> {
         let mut index = self.index.lock().ok()?;
         if index.rows >= bottom {
@@ -336,8 +350,7 @@ impl Store {
         }
         *index.waiting.entry(bottom).or_default() += 1;
         while index.rows < bottom && index.finished.is_none() && !crate::is_cancelled(cancel) {
-            // Observe cancellation even while the decoder is blocked.
-            index = self.ready.wait_timeout(index, Duration::from_millis(20)).ok()?.0;
+            index = self.wait_for_progress(index, cancel)?;
         }
         if let std::collections::btree_map::Entry::Occupied(mut entry) = index.waiting.entry(bottom) {
             if *entry.get() == 1 {
@@ -353,16 +366,21 @@ impl Store {
     fn wait_for_build(&self, cancel: Option<&AtomicBool>) -> Option<()> {
         let mut index = self.index.lock().ok()?;
         while index.finished.is_none() && !crate::is_cancelled(cancel) {
-            index = self
-                .ready
-                .wait_timeout(index, Duration::from_millis(20))
-                .ok()?
-                .0;
+            index = self.wait_for_progress(index, cancel)?;
         }
         (!crate::is_cancelled(cancel)).then_some(())
     }
 
-    fn decoded_tile(&self, tile: usize, size: usize) -> Option<Arc<Vec<u8>>> {
+    fn decoded_tile(
+        &self,
+        tile: usize,
+        size: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Arc<Vec<u8>>> {
+        // Cancellation belongs to the reader, never cache it in the shared slot.
+        if crate::is_cancelled(cancel) {
+            return None;
+        }
         let (offset, len) = *self.index.lock().ok()?.tiles.get(tile)?;
         let slot = self.decoded.lock().ok()?.slot(tile, size);
         slot.get_or_init(|| {
@@ -451,7 +469,7 @@ impl Store {
             for tx in x0 / SIDE..=(x1 - 1) / SIDE {
                 let bx = tx * SIDE;
                 let bw = (self.width - bx).min(SIDE);
-                let decoded = self.decoded_tile(ty * self.width.div_ceil(SIDE) + tx, bw * bh * 4)?;
+                let decoded = self.decoded_tile(ty * self.width.div_ceil(SIDE) + tx, bw * bh * 4, cancel)?;
                 let left = bx.max(x0);
                 let right = (bx + bw).min(x1);
                 let n = (right - left) * 4;
@@ -625,6 +643,9 @@ mod tests {
             index.disk_bytes = bytes.len() as u64;
             index.rows = SIDE;
         }
+        let cancelled = AtomicBool::new(true);
+        assert!(store.decoded_tile(0, SIDE * SIDE * 4, Some(&cancelled)).is_none());
+        assert!(store.decoded.lock().unwrap().slots.is_empty());
         let window = store.window([91, 127, 98, 149], None).expect("published window");
         assert_eq!(window.data(), rgba.repeat(7 * 22));
         let aligned = store.window_from([91, 127, 98, 149], [0, 0], None).expect("phase window");
@@ -728,6 +749,34 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_row_wait_does_not_cancel_other_readers() {
+        let store = Store::new(8, 8, 0).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = sync_channel(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = tx.send(store.wait_for_rows(1, Some(&cancel)));
+            });
+            let reader = scope.spawn(|| store.wait_for_rows(1, None));
+            let start = std::time::Instant::now();
+            while store.index.lock().unwrap().waiting.get(&1) != Some(&2)
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            cancel.store(true, Ordering::Relaxed);
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            let remaining = store.index.lock().unwrap().waiting.get(&1).copied();
+            store.publish_row(&[0; 32]).unwrap();
+            store.finish(true);
+            assert_eq!(result, Ok(None));
+            assert_eq!(remaining, Some(1));
+            assert_eq!(reader.join().unwrap(), Some(()));
+            assert!(store.index.lock().unwrap().waiting.is_empty());
+        });
+    }
+
+    #[test]
     fn a_different_mip_can_cancel_before_the_current_build_finishes() {
         let source: SharedBytes = vec![1].into();
         let first = Arc::new(Store::new(8, 8, 0).expect("first store"));
@@ -812,8 +861,8 @@ mod tests {
         for level in 0..=2 {
             let store = Store::build_complete(&png, 513, 259, level).unwrap();
             let size = SIDE.min(reference.width() as usize) * SIDE.min(reference.height() as usize) * 4;
-            let first = store.decoded_tile(0, size).unwrap();
-            assert!(Arc::ptr_eq(&first, &store.decoded_tile(0, size).unwrap()));
+            let first = store.decoded_tile(0, size, None).unwrap();
+            assert!(Arc::ptr_eq(&first, &store.decoded_tile(0, size, None).unwrap()));
             assert_eq!(first.get(..4), reference.data().get(..4));
             let bounds = [0, 0, reference.width() as usize, reference.height() as usize];
             assert_eq!(store.window(bounds, None).unwrap().data(), reference.data());

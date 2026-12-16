@@ -729,6 +729,9 @@ pub struct Settings {
     /// not ("software" or "gl"); cleared when the choice changes.
     #[serde(default)]
     pub working_renderer: String,
+    /// Distinguish an old fallback from a failed attempt with the new Vulkan default.
+    #[serde(default)]
+    pub maps_vulkan_tried: bool,
     /// The OpenGL renderer once read back drawn on this computer: later
     /// starts skip the check of its frames, so a slow first frame (a heavy
     /// drawing still loading) is never taken for a blind driver (#4236).
@@ -3870,6 +3873,7 @@ impl Default for Settings {
             gpu_adapter: String::new(),
             gpu_effects: false,
             working_renderer: String::new(),
+            maps_vulkan_tried: false,
             gl_drawn: false,
             system_title_bar: true,
             system_save_dialog: default_system_save_dialog(),

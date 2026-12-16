@@ -86,36 +86,110 @@ fn overview_fills_pan_gaps_without_double_blending() {
     assert_eq!(away[1].clip, base.clip);
 }
 
-// Try an existing complete CPU picture before the plain bitmap. It
-// already contains the marks and effects belonging to this snapshot.
-// Only uncovered regions may use this temporary reprojection.
-fn fill_cached_marks(background: &mut Vec<Piece>, raster: &Raster, view: &View, ppp: f32, rect: Rect) {
-    if raster.job.is_none() || background.iter().any(|p| p.at.intersect(p.clip).contains_rect(rect)) {
+// Bound temporary draw calls during a pan. If the limit is reached,
+// remaining gaps still have the plain bitmap underneath.
+const MAX_MARK_CLIPS: usize = 16;
+
+fn append_cached_marks(
+    pieces: &mut Vec<Piece>, marks_start: usize, rect: Rect, levels: impl Iterator<Item = Piece>,
+) {
+    let marks = pieces.iter().skip(marks_start);
+    if marks.clone().any(|p| p.at.intersect(p.clip).contains_rect(rect)) {
+        return;
+    }
+    let covered: Vec<_> = marks.map(|p| p.at.intersect(p.clip)).filter(|r| r.is_positive()).collect();
+    let mut gaps = crate::canvas::outside(rect, &covered);
+    let before = pieces.len();
+    let mut levels = levels;
+    while !gaps.is_empty() && pieces.len() - before < MAX_MARK_CLIPS {
+        let Some(piece) = levels.next() else { break };
+        let visible = piece.at.intersect(piece.clip);
+        // Subtract each accepted patch only from the gap that supplied it.
+        // Earlier levels retain priority, even for translucent marks.
+        for i in (0..gaps.len()).rev() {
+            let Some(&gap) = gaps.get(i) else { continue };
+            let clip = gap.intersect(visible);
+            if !clip.is_positive() {
+                continue;
+            }
+            pieces.push(Piece { clip, ..piece });
+            if pieces.len() - before == MAX_MARK_CLIPS {
+                return;
+            }
+            gaps.swap_remove(i);
+            if clip != gap {
+                gaps.extend(crate::canvas::outside(gap, &[clip]));
+            }
+        }
+    }
+}
+
+// A newer pan from another zoom must not cover a native-scale return.
+// Keep recency within each group and only visit fallbacks for remaining gaps.
+fn matching_scale_first<T>(
+    items: impl Iterator<Item = T> + Clone,
+    matches: impl Fn(&T) -> bool + Copy,
+) -> impl Iterator<Item = T> {
+    items.clone().filter(matches).chain(items.filter(move |item| !matches(item)))
+}
+
+#[test]
+fn cached_marks_prefer_native_scale_before_newer_reprojections() {
+    let cached = [(1, 2, 1), (2, 4, 2), (3, 4, 1), (4, 4, 2), (5, 8, 2)];
+    let ordered = matching_scale_first(cached.into_iter(), |&(_, z, dpi)| z == 4 && dpi == 2);
+    assert!(ordered.map(|(id, _, _)| id).eq([2, 4, 1, 3, 5]));
+}
+
+fn fill_cached_marks(
+    background: &mut Vec<Piece>, marks_start: usize, raster: &Raster, view: &View, ppp: f32, rect: Rect,
+) {
+    if raster.job.is_none() || (raster.pan_regions.is_empty() && raster.levels.is_empty()) {
         return;
     }
     let Some(key) = raster.key.as_ref() else { return };
     let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
-    for level in raster.pan_regions.iter().rev().chain(raster.levels.iter().rev()) {
+    let cached = raster.pan_regions.iter().rev().chain(raster.levels.iter().rev());
+    let levels = matching_scale_first(cached, |level| {
+        level.key.zoom == view.zoom && level.key.ppp == ppp
+    }).filter_map(|level| {
         if level.key.draft || !level.key.same_but_view(key, true)
             || level.other_textures().next().is_some()
             || level.texture.size() != [level.key.size.0 as usize, level.key.size.1 as usize]
         {
-            continue;
+            return None;
         }
         let at = super::exact_placement(&level.key, key, level.page_rect, view, ppp)
             .unwrap_or_else(|| view.rect_to_screen(level.page_rect));
-        if !at.is_finite() || !at.intersect(rect).is_positive() {
-            continue;
-        }
-        let before = background.len();
-        fill_gaps(background, Piece { id: level.texture.id(), at, clip: rect, uv: full });
-        if background.len() > before {
-            if super::edge_trace_enabled() {
-                log::info!(target: "tracedraw::edge_trace", "extreme cached marks ms={}", super::edge_trace_ms());
-            }
-            break;
-        }
+        (at.is_finite() && at.intersect(rect).is_positive())
+            .then(|| Piece { id: level.texture.id(), at, clip: rect, uv: full })
+    });
+    let before = background.len();
+    append_cached_marks(background, marks_start, rect, levels);
+    if background.len() > before && super::edge_trace_enabled() {
+        log::info!(target: "tracedraw::edge_trace", "extreme cached marks ms={} clips={}",
+            super::edge_trace_ms(), background.len() - before);
     }
+}
+
+#[test]
+fn cached_marks_ignore_bitmap_and_merge_complementary_levels_once() {
+    let rect = |x, y| Rect::from_min_max(pos2(x, 0.), pos2(y, 10.));
+    let piece = |id, a, b| Piece {
+        id: TextureId::Managed(id), at: rect(a, b), clip: rect(0., 100.),
+        uv: Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+    };
+    let mut parts = vec![piece(0, 0., 100.), piece(1, 40., 60.)];
+    let levels = [piece(2, 0., 50.), piece(3, 30., 100.), piece(4, 0., 100.)];
+    let mut candidates = levels.into_iter();
+    append_cached_marks(&mut parts, 1, rect(0., 100.), candidates.by_ref());
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[2].clip, rect(0., 40.));
+    assert_eq!(parts[3].clip, rect(60., 100.));
+    let mut strips = Vec::new();
+    append_cached_marks(&mut strips, 0, rect(0., 100.),
+        (0..100).map(|i| piece(2, i as f32, i as f32 + 1.)));
+    assert_eq!(strips.len(), MAX_MARK_CLIPS);
 }
 
 #[test]
@@ -347,8 +421,9 @@ impl Direct {
                 clip: rect,
             });
         }
-        let split = self.canvas.bitmap_window().is_some();
-        if let Some(source) = self.canvas.bitmap_window() {
+        let window = self.canvas.bitmap_window();
+        let split = window.is_some();
+        if let Some(source) = window {
             let detail = self.detail.get_or_insert_with(Box::default);
             detail.main_viewport = Some(rect);
             detail.extreme_underlay = true;
@@ -492,7 +567,7 @@ impl Direct {
             self.lower = None;
             // Only marks occlude cached marks. The bitmap plane must remain
             // underneath even when the transparent plane is incomplete.
-            let mut plane = if split { std::mem::take(&mut background) } else { Vec::new() };
+            let marks_start = background.len();
             let at = raster.align_pan_picture(tex, at, view, ppp);
             // A reused pan can have multiple textures. Paint each pixel only
             // once, otherwise translucent edges darken at strip boundaries.
@@ -528,11 +603,8 @@ impl Direct {
                 }
             }
             if bitmap.is_none() {
-                fill_cached_marks(&mut background, raster, view, ppp, rect);
-                if split {
-                    plane.append(&mut background);
-                    background = plane;
-                } else if let Some((id, bounds)) = self.canvas.overview() {
+                fill_cached_marks(&mut background, marks_start, raster, view, ppp, rect);
+                if let Some((id, bounds)) = self.canvas.overview().filter(|_| !split) {
                     let at = bitmap_rect(view, screen, ppp, bounds);
                     if at.is_finite() && at.is_positive() {
                         fill_gaps(&mut background, Piece {
@@ -588,6 +660,32 @@ impl Direct {
     }
 }
 
+// The UI already validated a local edit against the previous CPU picture.
+// Give its patch priority over starting another full spatial index.
+fn pending_move_handoff(
+    revision: u64,
+    displayed: Option<u64>,
+    damage: Option<u64>,
+    commit: Option<u64>,
+    running: Option<u64>,
+) -> bool {
+    displayed.and_then(|old| old.checked_add(1)) == Some(revision)
+        && (damage == Some(revision)
+            || (commit == Some(revision) && running == Some(revision)))
+}
+
+#[test]
+fn local_edit_yields_only_until_the_correct_cpu_picture_arrives() {
+    let old = Some(5);
+    let new = Some(6);
+    assert!(pending_move_handoff(6, old, new, new, None));
+    assert!(pending_move_handoff(6, old, None, new, new));
+    assert!(!pending_move_handoff(6, new, None, new, new));
+    assert!(!pending_move_handoff(6, old, None, new, None));
+    assert!(!pending_move_handoff(6, old, old, old, old));
+    assert!(!pending_move_handoff(6, None, new, new, None));
+}
+
 impl Raster {
     pub(super) fn direct_revision(&self) -> Option<u64> {
         let direct = self.extreme.as_ref()?;
@@ -636,6 +734,18 @@ impl Raster {
                     d.lower = None;
                 }
             }
+            return None;
+        }
+        if previous.is_none()
+            && self.zoom_target.is_none()
+            && pending_move_handoff(
+                revision,
+                self.key.as_ref().filter(|key| key.page == page).map(|key| key.revision),
+                self.move_damage.as_ref().map(|(rev, _)| *rev),
+                self.move_commit_revision,
+                self.job.as_ref().filter(|job| job.key.page == page).map(|job| job.key.revision),
+            )
+        {
             return None;
         }
         let doc = self.snapshot.as_ref()?;

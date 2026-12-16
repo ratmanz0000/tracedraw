@@ -118,10 +118,7 @@ pub fn install() {
         |req, key| fonts().measured_keyed(req, key).0,
     );
     tracedraw_core::document::text_outline::set_glyphs(|req| fonts().glyph_layout(req));
-    tracedraw_core::document::text_outline::set_preview_layout(|req| {
-        let layout = fonts().layout_with(req, GlyphMode::Preview, false);
-        (layout.path, layout.glyph_layout)
-    });
+    tracedraw_core::document::text_outline::set_shared_preview_layout(|req| fonts().preview_cached(req));
     tracedraw_core::document::text_outline::set_glyph_indices(|req| {
         fonts().resolve_glyph_indices(req)
     });
@@ -176,6 +173,8 @@ const OUTLINE_SHARDS: usize = 16;
 #[derive(Default)]
 struct OutlineShard {
     outlines: HashMap<TextKey, CachedOutline>,
+    // Metadata only. The existing outline cache owns the fallback path.
+    previews: HashMap<TextKey, (u64, Arc<GlyphLayout>)>,
     measures: HashMap<TextKey, Measure>,
 }
 
@@ -2002,6 +2001,35 @@ fn mirror_bracket(c: char) -> char {
     }
 }
 
+/// Runs arrive in logical order, including RTL runs. Count each prefix
+/// increment once. Restart if a caller revisits an earlier boundary.
+fn character_offsets(text: &str) -> impl FnMut(usize) -> usize + '_ {
+    let mut cursor = 0;
+    let mut count = 0;
+    move |offset| {
+        if offset < cursor {
+            cursor = 0;
+            count = 0;
+        }
+        if let Some(part) = text.get(cursor..offset) {
+            count += part.chars().count();
+            cursor = offset;
+        }
+        count
+    }
+}
+
+#[test]
+fn character_offsets_match_utf8_prefixes_in_logical_and_visual_order() {
+    let text = "Aह😀אב".repeat(80);
+    let mut offset = character_offsets(&text);
+    let boundaries = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len()));
+    for i in boundaries.clone().chain(boundaries.clone().rev()).chain(boundaries) {
+        assert_eq!(offset(i), text[..i].chars().count());
+    }
+    assert_eq!(character_offsets("")(0), 0);
+}
+
 /// `text` cut where its script changes (see [`script_of`]); what the
 /// scripts share goes with the run before it, or the first one at the
 /// start. Text with right-to-left letters stays whole: it is shaped as
@@ -3131,6 +3159,7 @@ impl FontSystem {
             if let Ok(mut c) = shard.write() {
                 let removed: usize = c.outlines.values().map(|(p, _, _)| p.elements().len().max(1)).sum();
                 c.outlines.clear();
+                c.previews.clear();
                 // A shard already cleared can be filled again while another
                 // is locked. Subtract only the outlines removed here.
                 if removed != 0 {
@@ -4644,6 +4673,7 @@ impl FontSystem {
                 return false;
             };
             if let Some((gone, _, _)) = shard.outlines.remove(&k) {
+                shard.previews.remove(&k);
                 self.cached_points
                     .fetch_sub(gone.elements().len().max(1), Ordering::Relaxed);
             }
@@ -4688,6 +4718,45 @@ impl FontSystem {
             }
         }
         m
+    }
+
+    // A move rebuilds the scene even when no text changed. Keep short
+    // labels with their exact outline, without evicting unrelated outlines.
+    fn preview_cached(&self, req: &TextRequest) -> (Arc<BezPath>, GlyphLayout) {
+        let key = Self::cache_key(req);
+        let generation = self.generation();
+        let shard = self.shard(key);
+        let hit = shard.read().ok().and_then(|c| {
+            let (epoch, layout) = c.previews.get(&key)?;
+            if *epoch != generation {
+                return None;
+            }
+            Some((c.outlines.get(&key)?.0.clone(), layout.clone()))
+        });
+        if let Some((path, layout)) = hit {
+            return (path, layout.as_ref().clone());
+        }
+        let laid = self.layout_with(req, GlyphMode::Preview, false);
+        let mut path = Arc::new(laid.path);
+        let glyphs = laid.glyph_layout;
+        if glyphs.glyphs.len() <= 8 && glyphs.rest.elements().is_empty()
+            && glyphs.glyphs.iter().all(|g| g.font.coords.is_empty() && g.path.elements().is_empty())
+        {
+            let bounds = (!path.elements().is_empty()).then(|| path.bounding_box());
+            if let Ok(mut c) = shard.write() {
+                if self.generation() == generation && c.previews.len() < 32_768 / OUTLINE_SHARDS
+                    && self.admit(&mut c, key, (path.clone(), bounds, laid.overflow), false)
+                {
+                    if let Some((existing, _, _)) = c.outlines.get(&key) {
+                        if existing == &path {
+                            path = existing.clone();
+                            c.previews.insert(key, (generation, Arc::new(glyphs.clone())));
+                        }
+                    }
+                }
+            }
+        }
+        (path, glyphs)
     }
 
     /// Cached outline and its box; shaping is expensive and the same text
@@ -4905,6 +4974,7 @@ impl FontSystem {
                 None => vec![(0..text.len(), None)],
             },
         };
+        let mut character_offset = character_offsets(text);
         for (run, level) in runs {
             let rtl = level.is_some_and(|l| l % 2 == 1);
             for (range, face) in self.coverage_runs(id, &text[run.clone()], span.bold, span.italic)
@@ -4920,7 +4990,7 @@ impl FontSystem {
                 };
                 for part in parts {
                     let part = range.start + part.start..range.start + part.end;
-                    let before = text[..part.start].chars().count();
+                    let before = character_offset(part.start);
                     out.extend(self.shape_with(
                         face,
                         span,
@@ -9693,6 +9763,30 @@ mod tests {
 
     fn has_fonts() -> bool {
         !fonts().families().is_empty()
+    }
+
+    #[test]
+    fn repeated_short_preview_reuses_the_outline_and_preserves_positions() {
+        let f = FontSystem::empty();
+        let para = ParagraphStyle::default();
+        let spans = [span("G 69")];
+        let req = TextRequest {
+            spans: &spans, frame: None, align: TextAlign::Left, para: &para, on_path: None,
+        };
+        let (first, a) = f.preview_cached(&req);
+        let (second, b) = f.preview_cached(&req);
+        assert_eq!(first.as_ref(), &f.layout(&req).path);
+        assert_eq!(a.glyphs.len(), b.glyphs.len());
+        for (left, right) in a.glyphs.iter().zip(&b.glyphs) {
+            assert_eq!((left.glyph_id, left.transform), (right.glyph_id, right.transform));
+        }
+        let key = FontSystem::cache_key(&req);
+        if f.shard(key).read().unwrap().previews.contains_key(&key) {
+            assert!(Arc::ptr_eq(&first, &second));
+        }
+        let changed = [span("G 70")];
+        let (other, _) = f.preview_cached(&TextRequest { spans: &changed, ..req });
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 
     #[test]
