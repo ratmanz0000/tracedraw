@@ -681,6 +681,14 @@ fn retained_texture_budget(_ctx: &Context) -> RetentionBudget {
     }
 }
 
+#[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+pub(crate) fn allow_spare_scene(ctx: &Context) -> bool {
+    #[cfg(not(test))]
+    { retained_texture_budget(ctx) >= RetentionBudget::Separate }
+    #[cfg(test)]
+    { let _ = ctx; true }
+}
+
 /// Which of the pictures (their zoom and the part of the page they show,
 /// page mm) to show for a view at `zoom` showing `visible`: among those
 /// that cover all of it, the nearest in zoom; `None` when none does

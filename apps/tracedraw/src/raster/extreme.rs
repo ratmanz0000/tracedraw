@@ -23,6 +23,7 @@ pub(super) struct Direct {
     canvas: extreme_gpu::Canvas,
     background: Layers<Document, Raster>,
     pub(super) shown_zoom: Option<f32>,
+    settled: Option<(View, Rect, f32)>,
     startup: Option<Instant>,
     waiting_for_underlay: bool,
     base_ready: Option<Instant>,
@@ -117,6 +118,7 @@ impl Direct {
             canvas: Default::default(),
             background: Layers::default(),
             shown_zoom: None,
+            settled: None,
             startup: Some(Instant::now()),
             waiting_for_underlay: false,
             base_ready: None,
@@ -142,6 +144,17 @@ impl Direct {
             && owner.key.is_none()
     }
 
+    // Only a front actually shown at native resolution may stand in for
+    // a pending discrete zoom. Never hold a pan or a resized viewport.
+    fn held(&self, view: &View, screen: Rect, ppp: f32, actual: ViewTransform) -> Option<View> {
+        let (old, rect, scale) = self.settled?;
+        let prior = camera(&old, screen, ppp);
+        (old.zoom < view.zoom && screen == rect && ppp == scale
+            && actual.zoom == prior.zoom && actual.origin_x == prior.origin_x
+            && actual.origin_y == prior.origin_y).then_some(old)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn frame(
         &mut self,
         ctx: &Context,
@@ -150,6 +163,7 @@ impl Direct {
         rect: Rect,
         owner: &Raster,
         cold: bool,
+        hold: bool,
     ) -> Option<(Frame, Option<f32>)> {
         let ppp = ctx.pixels_per_point();
         let screen = whole_device_pixels(rect, ppp);
@@ -192,6 +206,26 @@ impl Direct {
             // the worker finishes converting text and indexing the suffix.
             ctx.request_repaint_after(Duration::from_millis(80));
         }
+        // Submit to both workers at the requested camera, but compose all
+        // layers at the same previous camera until the new front arrives.
+        let requested = view;
+        let held = gpu.as_ref().and_then(|(_, actual)| {
+            if self.canvas.front_size() != Some((width, height)) {
+                return None;
+            }
+            let desired = camera(requested, screen, ppp);
+            if actual.zoom == desired.zoom && actual.origin_x == desired.origin_x
+                && actual.origin_y == desired.origin_y
+            {
+                self.settled = Some((*requested, screen, ppp));
+                return None;
+            }
+            if hold && owner.strict_sharp && owner.zoom_target.is_none() {
+                return self.held(requested, screen, ppp, *actual);
+            }
+            None
+        });
+        let view = held.as_ref().unwrap_or(requested);
         let mut background = Vec::new();
         let bitmap = self.canvas.bitmap();
         if let Some((id, bounds)) = bitmap {
@@ -247,7 +281,7 @@ impl Direct {
             raster.pan_reuse = owner.pan_reuse;
             raster.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
             raster.light_zoom = owner.light_zoom;
-            raster.zoom_target = owner.zoom_target;
+            raster.zoom_target = owner.zoom_target.or_else(|| held.map(|_| *requested));
             let picture = raster.texture(
                 ctx,
                 base,
@@ -387,6 +421,7 @@ impl Raster {
         rect: Rect,
         complex_effects: bool,
         eligible: bool,
+        hold: bool,
     ) -> Option<Frame> {
         let source = Source {
             sampling: (
@@ -398,25 +433,35 @@ impl Raster {
             revision,
             complex_effects,
         };
-        let previous = self.extreme.take();
+        let previous = self.extreme.take().filter(|d| d.source == source);
         if !eligible
             || self.live_region.is_some()
             || self.defer
             || self.follows_zoom
             || !extreme_gpu::enabled()
         {
+            // A transient editing overlay hides the picture. A changed
+            // source, cancellation or memory pressure still drops the worker.
+            if !eligible && !self.defer && !self.follows_zoom && self.live_region.is_none()
+                && extreme_gpu::enabled() && super::allow_spare_scene(ctx)
+            {
+                self.extreme = previous.filter(|d| d.startup.is_none() && !d.cpu_only);
+                if let Some(d) = &mut self.extreme {
+                    d.shown_zoom = None;
+                    d.settled = None;
+                }
+            }
             return None;
         }
         let doc = self.snapshot.as_ref()?;
         let mut direct = previous
-            .filter(|d| d.source == source)
             .unwrap_or_else(|| Box::new(Direct::new(source)));
         if direct.cpu_only {
             self.extreme = Some(direct);
             return None;
         }
         let cold = direct.reserve_startup(self, Instant::now());
-        let frame = direct.frame(ctx, doc, view, rect, self, cold);
+        let frame = direct.frame(ctx, doc, view, rect, self, cold, hold);
         let zoom = frame.as_ref().and_then(|(_, zoom)| *zoom);
         if frame.is_none() || zoom.is_some() {
             if let Some(start) = direct.startup.take() {
@@ -552,6 +597,44 @@ mod tests {
     }
 
     #[test]
+    fn native_hold_rejects_pan_resize_dpi_and_intermediate_fronts() {
+        let mut direct = Direct::new(Source {
+            sampling: (true, false), instance: 1, page: PageId(1), revision: 2,
+            complex_effects: false,
+        });
+        let rect = Rect::from_min_size(pos2(3., 4.), vec2(240., 200.));
+        let old = View { zoom: 2., origin: pos2(20., 40.) };
+        let mut next = old;
+        let front = camera(&old, rect, 1.5);
+        direct.settled = Some((old, rect, 1.5));
+        next.origin.x += 12.;
+        assert!(direct.held(&next, rect, 1.5, front).is_none());
+        next.zoom *= 2.;
+        assert!(direct.held(&next, rect, 1.5, front).is_some());
+        assert!(direct.held(&next, rect.expand(1.), 1.5, front).is_none());
+        assert!(direct.held(&next, rect, 2., front).is_none());
+        assert!(direct.held(&next, rect, 1.5, camera(&next, rect, 1.5)).is_none());
+    }
+
+    #[test]
+    fn hidden_scene_cannot_report_a_picture_or_cross_revisions() {
+        let source = Source {
+            sampling: (tracedraw_render::smooth_bitmaps(), tracedraw_render::sharpen_reduced()),
+            instance: 1, page: PageId(1), revision: 2, complex_effects: false,
+        };
+        let mut direct = Direct::new(source);
+        direct.startup = None;
+        direct.shown_zoom = Some(2.);
+        let mut raster = Raster { extreme: Some(Box::new(direct)), ..Default::default() };
+        for revision in [2, 3] {
+            assert!(raster.extreme_texture(&Context::default(), 1, source.page, revision,
+                &View::default(), Rect::NOTHING, false, false, false).is_none());
+            assert!(raster.direct_revision().is_none());
+            assert_eq!(raster.extreme.is_some(), revision == 2 && extreme_gpu::enabled());
+        }
+    }
+
+    #[test]
     fn leaving_direct_mode_drops_the_previous_picture() {
         let source = Source {
             sampling: (true, false),
@@ -575,6 +658,7 @@ mod tests {
                 2,
                 &View::default(),
                 Rect::NOTHING,
+                false,
                 false,
                 false
             )

@@ -1592,6 +1592,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         app.raster.borrow_mut().extreme_texture(
             painter.ctx(), app.engine.instance(), app.page, revision, view, rect,
             app.rasterize_complex_effects, eligible,
+            app.selection.is_empty() && matches!(app.drag, Drag::None),
         )
     };
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]

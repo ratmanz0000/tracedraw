@@ -230,6 +230,7 @@ impl Worker {
                 && cold_bands(threads, tracedraw_render::render_memory_headroom()),
         );
         let mut pressure_check = None;
+        let mut suppressed = false;
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
         let atlas = self.scene.atlas_enabled();
         let draw_atlas = |s: &mut _, resources: &mut _, w, h, c| {
@@ -239,7 +240,11 @@ impl Worker {
         loop {
             // A new drag takes priority over speculative work. Never wait for
             // completion on the UI thread or submit a backlog of camera moves.
-            let (view, size, sent) = if let Some(delay) = self.viewport.idle_delay() {
+            let (view, size, sent) = if let Some(delay) = self.viewport.idle_delay().filter(|_| {
+                // Reuse the CPU cache pressure watcher. Wait for a real
+                // request instead of waking every 60 ms to speculate.
+                !suppressed
+            }) {
                 match requests.recv_timeout(delay) {
                     Ok(view) => view,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -252,6 +257,14 @@ impl Worker {
                         } else {
                             None
                         };
+                        if !crate::raster::allow_spare_scene(ctx) {
+                            suppressed = true;
+                            // Give the viewport one chance to compact under
+                            // critical pressure before blocking on input.
+                            if !free.is_some_and(|bytes| bytes <= 384 << 20) {
+                                continue;
+                            }
+                        }
                         if atlas {
                             self.viewport.idle_step_atlas(&self.device, &self.queue, free, draw_atlas);
                         } else {
@@ -265,6 +278,7 @@ impl Worker {
             } else {
                 break;
             };
+            suppressed = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
             let bitmap = base
@@ -301,7 +315,8 @@ impl Worker {
             } else {
                 lower.clone()
             };
-            let allow_bands = self.scene.allow_parallel_bands(c.zoom);
+            let allow_bands = self.scene.allow_parallel_bands(c.zoom)
+                && crate::raster::allow_spare_scene(ctx);
             let before_render = sent.map(|t| t.elapsed().as_micros());
             let result = if atlas {
                 self.viewport.render_atlas_with_bands(
