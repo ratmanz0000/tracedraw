@@ -6695,13 +6695,16 @@ fn a_full_first_preview_band_needs_only_one_upload() {
     ctx.tex_manager().write().take_delta().clear();
     upload_preview_band(&ctx, &mut texture, size, [0, 0], rows.clone(), CANVAS_FILTER).unwrap();
     let id = texture.as_ref().unwrap().id();
-    let delta = ctx.tex_manager().write().take_delta();
+    let mut delta = ctx.tex_manager().write().take_delta();
     let mut uploads = delta.set.get(&id).expect("preview uploads").iter();
     let first = uploads.next().expect("first preview upload");
     assert_eq!(first.pos, None);
     let egui::ImageData::Color(image) = &first.image;
     assert!(std::sync::Arc::ptr_eq(image, &rows));
     assert!(uploads.next().is_none());
+    delta.clear();
+    drop(texture);
+    ctx.tex_manager().write().take_delta().clear();
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -6712,7 +6715,7 @@ fn partial_first_preview_band_keeps_uncovered_pixels_transparent() {
     let rows = std::sync::Arc::new(ColorImage::filled([8, 4], egui::Color32::WHITE));
     upload_preview_band(&ctx, &mut texture, [16, 8], [4, 2], rows, CANVAS_FILTER).unwrap();
     let id = texture.as_ref().unwrap().id();
-    let delta = ctx.tex_manager().write().take_delta();
+    let mut delta = ctx.tex_manager().write().take_delta();
     let mut uploads = delta.set.get(&id).expect("preview uploads").iter();
     let first = uploads.next().expect("first preview upload");
     assert_eq!(first.pos, None);
@@ -6721,6 +6724,9 @@ fn partial_first_preview_band_keeps_uncovered_pixels_transparent() {
     assert!(blank.pixels.iter().all(|p| *p == egui::Color32::TRANSPARENT));
     assert_eq!(uploads.next().unwrap().pos, Some([4, 2]));
     assert!(uploads.next().is_none());
+    delta.clear();
+    drop(texture);
+    ctx.tex_manager().write().take_delta().clear();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
