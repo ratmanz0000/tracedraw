@@ -22,6 +22,7 @@ pub(super) struct Direct {
     source: Source,
     canvas: extreme_gpu::Canvas,
     background: Layers<Document, Raster>,
+    detail: Option<Box<Raster>>,
     pub(super) shown_zoom: Option<f32>,
     settled: Option<(View, Rect, f32)>,
     lower: Option<(super::Key, Piece)>,
@@ -205,6 +206,7 @@ impl Direct {
             source,
             canvas: Default::default(),
             background: Layers::default(),
+            detail: None,
             shown_zoom: None,
             settled: None,
             lower: None,
@@ -345,6 +347,46 @@ impl Direct {
                 clip: rect,
             });
         }
+        let split = self.canvas.bitmap_window().is_some();
+        if let Some(source) = self.canvas.bitmap_window() {
+            let detail = self.detail.get_or_insert_with(Box::default);
+            detail.main_viewport = Some(rect);
+            detail.extreme_underlay = true;
+            detail.underlay_overview = true;
+            detail.snapshot = Some(Arc::clone(source));
+            detail.pan_reuse = owner.pan_reuse;
+            detail.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
+            detail.light_zoom = owner.light_zoom;
+            detail.zoom_target = owner.zoom_target;
+            let picture = detail.texture(ctx, source, page, view, rect, None, revision,
+                false, false, complex_effects, false, None, None);
+            detail.snapshot = None;
+            if detail.picture_failed {
+                return None;
+            }
+            if let Some((tex, at)) = picture {
+                let at = detail.align_pan_picture(tex, at, view, ppp);
+                let covered = detail.paint_other_pieces(tex, view, ppp, rect, &[], |id, at, clip| {
+                    background.push(Piece { id, at, clip, uv: detail.picture_uv(id) });
+                });
+                for clip in crate::canvas::outside(rect, &covered) {
+                    background.push(Piece { id: tex, at, clip, uv: detail.picture_uv(tex) });
+                }
+            }
+            if let Some((id, bounds)) = self.canvas.overview() {
+                let at = bitmap_rect(view, screen, ppp, bounds);
+                if at.is_finite() && at.is_positive() {
+                    fill_gaps(&mut background, Piece {
+                        id, at, clip: rect,
+                        uv: Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+                    });
+                }
+            }
+        } else if let Some(detail) = &mut self.detail {
+            if detail.job.is_some() {
+                detail.cancel_pending();
+            }
+        }
         if let Some(base) = self.canvas.underlay() {
             // Keep the lower layers' worker, pan cache and snapshot separate
             // from the full CPU fallback, even when the revision is identical.
@@ -380,7 +422,7 @@ impl Direct {
                 true
             });
             raster.main_viewport = Some(rect);
-            raster.transparent_base = bitmap.is_some();
+            raster.transparent_base = bitmap.is_some() || split;
             raster.extreme_underlay = true;
             raster.underlay_overview = bitmap.is_some() || self.canvas.overview().is_some();
             raster.snapshot = Some(Arc::clone(base));
@@ -436,7 +478,7 @@ impl Direct {
             if raster.picture_failed || raster.shown_revision() != Some(revision) {
                 return None;
             }
-            if let (Some(old), Some((top, _))) = (held, gpu) {
+            if let (Some(old), Some((top, _))) = (held.filter(|_| !split), gpu) {
                 if let Some(piece) = Self::saved_lower(raster, self.lower.as_ref()) {
                     if let (Some((_, bounds)), Some(layer)) = (bitmap, background.first_mut()) {
                         layer.at = bitmap_rect(&old, screen, ppp, bounds);
@@ -448,6 +490,9 @@ impl Direct {
                 }
             }
             self.lower = None;
+            // Only marks occlude cached marks. The bitmap plane must remain
+            // underneath even when the transparent plane is incomplete.
+            let mut plane = if split { std::mem::take(&mut background) } else { Vec::new() };
             let at = raster.align_pan_picture(tex, at, view, ppp);
             // A reused pan can have multiple textures. Paint each pixel only
             // once, otherwise translucent edges darken at strip boundaries.
@@ -484,7 +529,10 @@ impl Direct {
             }
             if bitmap.is_none() {
                 fill_cached_marks(&mut background, raster, view, ppp, rect);
-                if let Some((id, bounds)) = self.canvas.overview() {
+                if split {
+                    plane.append(&mut background);
+                    background = plane;
+                } else if let Some((id, bounds)) = self.canvas.overview() {
                     let at = bitmap_rect(view, screen, ppp, bounds);
                     if at.is_finite() && at.is_positive() {
                         fill_gaps(&mut background, Piece {

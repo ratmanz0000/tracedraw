@@ -482,6 +482,52 @@ fn reserve_build(cache: &mut Vec<Entry>, limit: u64, reserve: u64) -> Option<()>
     Some(())
 }
 
+static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, all(feature = "vello-draft", target_os = "windows")))]
+fn warm_candidate(width: u32, height: u32) -> bool {
+    let pixels = u64::from(width) * u64::from(height);
+    (64_000_000..=MAX_BYTES / 4).contains(&pixels)
+        && width as usize <= MAX_SIDE && height as usize <= MAX_SIDE
+}
+
+#[cfg(all(feature = "vello-draft", target_os = "windows"))]
+pub(crate) fn warm_source(source: &SharedBytes, width: u32, height: u32) {
+    if !enabled() || !warm_candidate(width, height)
+        || !crate::render_memory_headroom().is_some_and(|n| n >= 512 << 20)
+    {
+        return;
+    }
+    // Never wait for another source, evict another document or allocate a
+    // second index. The foreground reader can use stripes as they arrive.
+    let Ok(mut entries) = CACHE.try_lock() else { return };
+    if entries.len() >= MAX_STORES {
+        return;
+    }
+    let mut remaining = CACHE_DISK_BYTES - MAX_BYTES;
+    for (old, level, store) in entries.iter() {
+        if *level == 0 && SharedBytes::ptr_eq(old, source) {
+            return;
+        }
+        let Ok(index) = store.index.try_lock() else { return };
+        if index.finished.is_none() || index.disk_bytes > remaining {
+            return;
+        }
+        remaining -= index.disk_bytes;
+    }
+    if start_index(&mut entries, source, width, height, 0).is_some() {
+        log::trace!(target: "tracedraw::tile_cache", "idle bitmap index {width}x{height}");
+    }
+}
+
+#[test]
+fn warm_candidate_respects_disk_and_dimension_limits() {
+    assert!(warm_candidate(12000, 12000));
+    assert!(!warm_candidate(4096, 4096));
+    assert!(!warm_candidate(20000, 20000));
+    assert!(!warm_candidate(100000, 1000));
+}
+
 pub(crate) fn source_store(
     source: &SharedBytes,
     width: u32,
@@ -489,7 +535,6 @@ pub(crate) fn source_store(
     level: u32,
     cancel: Option<&AtomicBool>,
 ) -> Option<Arc<Store>> {
-    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
     source_store_in(&CACHE, source, width, height, level, cancel)
 }
 
@@ -532,23 +577,33 @@ fn source_store_in(
             building.wait_for_build(cancel)?;
             continue;
         }
-        reserve_build(&mut entries, CACHE_DISK_BYTES, MAX_BYTES)?;
-        let store = Arc::new(Store::new(width as usize, height as usize, level)?);
-        let build = Arc::clone(&store);
-        let png = source.clone();
-        std::thread::Builder::new()
-            .name("bitmap-tile-index".into())
-            .spawn(move || {
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    build.build(&png, width as usize, height as usize, level)
-                }));
-                build.finish(matches!(made, Ok(Some(()))));
-            })
-            .ok()?;
-        entries.push((source.clone(), level, Arc::clone(&store)));
-        return Some(store);
+        return start_index(&mut entries, source, width, height, level);
     }
     None
+}
+
+fn start_index(
+    entries: &mut Vec<Entry>,
+    source: &SharedBytes,
+    width: u32,
+    height: u32,
+    level: u32,
+) -> Option<Arc<Store>> {
+    reserve_build(entries, CACHE_DISK_BYTES, MAX_BYTES)?;
+    let store = Arc::new(Store::new(width as usize, height as usize, level)?);
+    let build = Arc::clone(&store);
+    let png = source.clone();
+    std::thread::Builder::new()
+        .name("bitmap-tile-index".into())
+        .spawn(move || {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build.build(&png, width as usize, height as usize, level)
+            }));
+            build.finish(matches!(made, Ok(Some(()))));
+        })
+        .ok()?;
+    entries.push((source.clone(), level, Arc::clone(&store)));
+    Some(store)
 }
 
 #[cfg(test)]

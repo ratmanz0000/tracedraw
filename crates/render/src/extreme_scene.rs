@@ -25,7 +25,39 @@ pub struct MapScene {
     paper: Option<Rect>,
     underlay: Option<Arc<Document>>,
     index: Index<'static>,
+    text: Option<TextLayer>,
     styles: Vec<Style>,
+}
+
+// Each index owns its commands. The original style ids also give the
+// painter order for translucent labels interleaved with linework.
+struct TextLayer {
+    index: Index<'static>,
+    text_ids: Vec<usize>,
+    vector_ids: Vec<usize>,
+}
+
+fn ordered_candidates<'a>(
+    vectors: &'a Index<'static>,
+    text: Option<&'a TextLayer>,
+    view: Bounds,
+    first: usize,
+) -> impl Iterator<Item = (usize, &'a Index<'static>, usize)> + 'a {
+    // The skipped effects prefix contains only vector commands.
+    let mut paths = vectors.query_from(view, first).filter_map(move |local| {
+        let id = if let Some(layer) = text { *layer.vector_ids.get(local)? } else { local };
+        Some((id, vectors, local))
+    }).peekable();
+    let mut labels = text.into_iter().flat_map(move |layer| {
+        layer.index.query_from(view, 0).filter_map(move |local| {
+            Some((*layer.text_ids.get(local)?, &layer.index, local))
+        })
+    }).peekable();
+    std::iter::from_fn(move || match (paths.peek(), labels.peek()) {
+        (Some(a), Some(b)) if a.0 < b.0 => paths.next(),
+        (_, Some(_)) => labels.next(),
+        _ => paths.next(),
+    })
 }
 
 /// Opaque full-page image below an independently compositable CPU layer.
@@ -189,6 +221,13 @@ impl BitmapBase {
             .first_mut()?
             .visible = visible;
         Some(())
+    }
+
+    /// Prepare the unfiltered source for compact windows at high zoom.
+    pub fn warm_source(&self) {
+        if self.original.is_none() {
+            crate::bitmap_tiles::warm_source(&self.png, self.size.0, self.size.1);
+        }
     }
 
     pub fn level(&self, zoom: f64, limit: u32) -> Option<u32> {
@@ -1029,6 +1068,9 @@ impl MapScene {
             }
         };
         let mut atlas = atlas::Labels::default();
+        let mut text_commands = Vec::new();
+        let mut text_ids = Vec::new();
+        let mut vector_ids = Vec::new();
         let glifo = std::env::var_os("TRACEDRAW_GLIFO").is_some_and(|v| v == "1");
         labels::with_publication(overlap, publish, || {
             let mut instances = Instances::default();
@@ -1038,8 +1080,20 @@ impl MapScene {
                 if let Some((cmd, style)) = prepare_instance(
                     s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances), path,
                 )? {
+                    let id = styles.len();
+                    if matches!(s.kind, ShapeKind::Text { .. }) {
+                        if text_ids.is_empty() {
+                            vector_ids.extend(0..id);
+                        }
+                        text_ids.push(id);
+                        text_commands.push(cmd);
+                    } else {
+                        if !text_ids.is_empty() {
+                            vector_ids.push(id);
+                        }
+                        commands.push(cmd);
+                    }
                     styles.push(style);
-                    commands.push(cmd);
                 }
                 Some(())
             })?;
@@ -1047,12 +1101,12 @@ impl MapScene {
                 let placed = styles.iter().filter(|s| s.shift != vello_extreme::kurbo::Vec2::ZERO).count();
                 log::info!(target: "tracedraw::edge_trace",
                     "extreme paths elapsed_ms={} shifted={} unique_outlines={} commands={}",
-                    started.elapsed().as_millis(), placed, unique + instances.0.len(), commands.len());
+                    started.elapsed().as_millis(), placed, unique + instances.0.len(), styles.len());
             }
             drop(instances);
             Some(unique)
         })?;
-        if commands.is_empty() && !empty_suffix && !has_matrix() {
+        if styles.is_empty() && !empty_suffix && !has_matrix() {
             return None;
         }
         Some(Self {
@@ -1061,6 +1115,11 @@ impl MapScene {
             paper: underlay.is_none().then_some(rect),
             underlay,
             index: Index::from_shared(commands.into()),
+            text: (!text_ids.is_empty()).then(|| TextLayer {
+                index: Index::from_shared(text_commands.into()),
+                text_ids,
+                vector_ids,
+            }),
             styles,
         })
     }
@@ -1168,8 +1227,8 @@ impl MapScene {
         let mut labels = 0usize;
         let mut label_us = 0u128;
         let mut run_start = None;
-        for id in self.index.query_from(view, first) {
-            let (Some(cmd), Some(style)) = (self.index.commands().get(id), self.styles.get(id))
+        for (id, index, local) in ordered_candidates(&self.index, self.text.as_ref(), view, first) {
+            let (Some(cmd), Some(style)) = (index.commands().get(local), self.styles.get(id))
             else {
                 continue;
             };
@@ -1267,13 +1326,13 @@ impl MapScene {
                     let visible = view.inflate(extent, extent);
                     // Choose the same page-space level before clipping each tile.
                     let source = if style.round_road {
-                        self.index.road_path(id, z).unwrap_or_else(|| cmd.path())
+                        index.road_path(local, z).unwrap_or_else(|| cmd.path())
                     } else if style.thin_road {
-                        self.index.thin_road_path(id, z).unwrap_or_else(|| cmd.path())
+                        index.thin_road_path(local, z).unwrap_or_else(|| cmd.path())
                     } else {
                         cmd.path()
                     };
-                    let clipped = self.index.clip(id, source, visible);
+                    let clipped = index.clip(local, source, visible);
                     let path = clipped.as_ref().unwrap_or(source);
                     if !path.elements().is_empty() {
                         scene.stroke_path(path);
@@ -1388,6 +1447,24 @@ mod tests {
         assert!(run.finish());
         assert!(!run.finish());
         assert!(run.set(ink, Rule::NonZero));
+    }
+
+    #[test]
+    fn independent_label_queries_keep_translucent_paint_order() {
+        use vello_extreme::kurbo::Shape as _;
+        let shape = |x: f64| Cmd::new(Bounds::new(x, 0., x + 1., 1.).to_path(0.1), 0.).unwrap();
+        let vectors = Index::from_shared(vec![shape(0.), shape(2.), shape(4.)].into());
+        let labels = TextLayer {
+            index: Index::from_shared(vec![shape(1.), shape(3.)].into()),
+            text_ids: vec![1, 3],
+            vector_ids: vec![0, 2, 4],
+        };
+        let view = Bounds::new(-1., -1., 6., 2.);
+        let ids = |first| ordered_candidates(&vectors, Some(&labels), view, first)
+            .map(|(id, _, local)| (id, local)).collect::<Vec<_>>();
+        assert_eq!(ids(0), [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)]);
+        assert_eq!(ids(1), [(1, 0), (2, 1), (3, 1), (4, 2)]);
+        assert_eq!(ordered_candidates(&vectors, None, view, 1).count(), 2);
     }
 
     #[test]

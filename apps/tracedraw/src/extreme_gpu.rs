@@ -60,6 +60,7 @@ struct Ready {
     // The first notification can carry just the immutable underlay and
     // its matching bitmap. It never acknowledges a camera request.
     top: Option<(wgpu::Texture, ViewTransform, usize)>,
+    window: Option<Arc<Document>>,
     underlay: Option<Arc<Document>>,
 }
 
@@ -106,7 +107,21 @@ fn resident_image(
     Some(Resident { texture, rect: base.rect, key })
 }
 
+// The source has passed BitmapBase's independent layer checks. Keep
+// the shared PNG, without cloning the layers above it.
+fn bitmap_page(doc: &Document, page: PageId) -> Option<Arc<Document>> {
+    let p = doc.page(page).ok()?;
+    let mut layer = p.layers.first()?.clone();
+    layer.visible = true;
+    let mut result = Document::new("bitmap", p.size);
+    let target = result.pages.first_mut()?;
+    target.id = page;
+    target.layers = vec![layer];
+    Some(Arc::new(result))
+}
+
 struct PreparedBase {
+    window: Option<Arc<Document>>,
     base: Option<BitmapBase>,
     images: ImagePyramid,
     separated: bool,
@@ -125,6 +140,7 @@ impl PreparedBase {
         });
         Self {
             base,
+            window: None,
             images: ImagePyramid::default(),
             separated: false,
         }
@@ -133,6 +149,7 @@ impl PreparedBase {
     fn publish(
         &mut self,
         lower: &mut Arc<Document>,
+        page: PageId,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         zoom: f64,
@@ -150,8 +167,14 @@ impl PreparedBase {
                 Some(bitmap)
             });
         self.separated = bitmap.is_some();
+        if bitmap.as_ref().is_some_and(|r| keep_overview(
+            u64::from(r.texture.width()) * u64::from(r.texture.height()), None,
+        )) && self.base.as_ref().is_some_and(|b| b.matrices(0).is_none()) {
+            self.window = bitmap_page(lower, page);
+        }
         Ready {
             top: None,
+            window: None,
             bitmap,
             underlay: Some(Arc::clone(lower)),
         }
@@ -235,6 +258,7 @@ impl Worker {
         let PreparedBase {
             base,
             images,
+            window,
             mut separated,
         } = prepared.unwrap_or_else(|| PreparedBase::new(lower.as_deref(), page));
         let mut alternate = None;
@@ -248,6 +272,8 @@ impl Worker {
         );
         let mut pressure_check = None;
         let mut suppressed = false;
+        let mut warm_pending = false;
+        let mut warm_done = window.is_none();
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
         let atlas = self.scene.atlas_enabled();
         let draw_atlas = |s: &mut _, resources: &mut _, w, h, c| {
@@ -257,7 +283,22 @@ impl Worker {
         loop {
             // A new drag takes priority over speculative work. Never wait for
             // completion on the UI thread or submit a backlog of camera moves.
-            let (view, size, sent) = if let Some(delay) = self.viewport.idle_delay().filter(|_| {
+            let (view, size, sent) = if warm_pending {
+                // Only warm after a submitted view and a quiet interval. The
+                // GL context is never used for this CPU source index.
+                match requests.recv_timeout(Duration::from_millis(350)) {
+                    Ok(view) => view,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        warm_pending = false;
+                        warm_done = true;
+                        if let Some(source) = base.as_ref() {
+                            source.warm_source();
+                        }
+                        continue;
+                    }
+                }
+            } else if let Some(delay) = self.viewport.idle_delay().filter(|_| {
                 // Reuse the CPU cache pressure watcher. Wait for a real
                 // request instead of waking every 60 ms to speculate.
                 !suppressed
@@ -312,12 +353,13 @@ impl Worker {
                     resident_image(base, &self.device, &self.queue, c.zoom, self.viewport.images())
                 });
             let bitmap_us = sent.map_or(0, |t| t.elapsed().as_micros().saturating_sub(queue_us));
+            let detail = window.as_ref().filter(|_| bitmap.is_none() && tracedraw_render::smooth_bitmaps());
             if select_bitmap_mode(
                 &mut lower,
                 &mut alternate,
                 base.as_ref(),
                 &mut separated,
-                bitmap.is_some(),
+                bitmap.is_some() || detail.is_some(),
             )
             .is_none()
             {
@@ -366,6 +408,7 @@ impl Worker {
             // The UI submits sampling on the same queue after this message.
             if replies
                 .send(Ready {
+                    window: detail.cloned(),
                     bitmap,
                     top: Some((frame.texture, view, frame.slot)),
                     underlay,
@@ -375,6 +418,7 @@ impl Worker {
                 break;
             }
             ctx.request_repaint();
+            warm_pending = !warm_done;
             // Compile off the UI thread after the first exact frame is available.
             // Other framebuffer formats keep egui's own gamma conversion.
             if !filter.1.is_srgb() && filter.0.get().is_none() {
@@ -390,6 +434,7 @@ impl Worker {
 struct ZoomReturn {
     top: (TextureId, ViewTransform),
     bitmap: Option<Resident>,
+    window: Option<Arc<Document>>,
     underlay: Option<Arc<Document>>,
 }
 
@@ -423,6 +468,7 @@ struct Session {
     filter: Arc<std::sync::OnceLock<zoom::Filter>>,
     scaled: Option<(TextureId, f32, egui::epaint::PaintCallback)>,
     front: Option<(TextureId, ViewTransform)>,
+    window: Option<Arc<Document>>,
     underlay: Option<Arc<Document>>,
     pending: bool,
     failed: bool,
@@ -492,6 +538,7 @@ impl Session {
         self.previous = self.front.filter(|(_, current)| current.zoom != next.zoom).map(|top| ZoomReturn {
             top,
             bitmap: self.bitmap.as_ref().map(|(resident, _)| resident.clone()),
+            window: self.window.clone(),
             underlay: self.underlay.clone(),
         });
     }
@@ -510,6 +557,7 @@ impl Session {
                             self.remember_zoom(*actual);
                         }
                     }
+                    self.window = frame.window;
                     self.set_base(frame.bitmap, frame.underlay);
                     let Some((texture, actual, slot)) = frame.top else {
                         // The scene is still being built. Consume the completed
@@ -568,6 +616,7 @@ impl Session {
             }) {
                 let saved = self.previous.take()?;
                 self.remember_zoom(view);
+                self.window = saved.window;
                 self.set_base(saved.bitmap, saved.underlay);
                 self.front = Some(saved.top);
                 if sent.is_some() {
@@ -602,6 +651,11 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
     shape.stroke = None;
     doc.pages[0].layers[0].shapes.push(shape);
     let base = BitmapBase::split(&doc, page).unwrap();
+    let mut hidden = Arc::new(doc.clone());
+    base.set_cpu_bitmap(&mut hidden, false).unwrap();
+    let isolated = bitmap_page(&hidden, page).unwrap();
+    assert_eq!(isolated.pages[0].layers, doc.pages[0].layers);
+    assert!(!hidden.pages[0].layers[0].visible);
     for early in [true, false] {
         let mut snapshot = Arc::new(doc.clone());
         base.set_cpu_bitmap(&mut snapshot, !early).unwrap();
@@ -653,6 +707,10 @@ impl Canvas {
         self.0
             .as_ref()
             .is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
+    }
+
+    pub(crate) fn bitmap_window(&self) -> Option<&Arc<Document>> {
+        self.0.as_ref()?.window.as_ref()
     }
 
     pub(crate) fn overview(&self) -> Option<(TextureId, tracedraw_core::geometry::Rect)> {
@@ -709,6 +767,7 @@ impl Canvas {
             let active = Arc::downgrade(&lifetime);
             let source = weak.clone();
             let filter = Arc::new(std::sync::OnceLock::new());
+            let backend = state.adapter.get_info().backend;
             let warm = (filter.clone(), state.target_format);
             let ctx = ctx.clone();
             std::thread::Builder::new()
@@ -749,7 +808,7 @@ impl Canvas {
                                         return;
                                     }
                                     let mut state = PreparedBase::new(Some(lower.as_ref()), page);
-                                    let early = state.publish(lower, &device, &queue, view.zoom);
+                                    let early = state.publish(lower, page, &device, &queue, view.zoom);
                                     if trace {
                                         log::info!(target: "tracedraw::edge_trace",
                                             "extreme early base revision={revision} elapsed_ms={} bitmap={}",
@@ -765,7 +824,8 @@ impl Canvas {
                         .filter(|_| active.strong_count() != 0)
                         .and_then(|s| Worker::new(device, queue, width, height, s));
                     drop(guard);
-                    if let Some(worker) = worker {
+                    if let Some(mut worker) = worker {
+                        worker.viewport.set_backend(backend);
                         if trace {
                             log::info!(target: "tracedraw::edge_trace",
                                 "extreme scene prepared revision={revision} elapsed_ms={}",
@@ -794,6 +854,7 @@ impl Canvas {
                 filter,
                 scaled: None,
                 front: None,
+                window: None,
                 underlay: None,
                 pending: false,
                 failed: false,
