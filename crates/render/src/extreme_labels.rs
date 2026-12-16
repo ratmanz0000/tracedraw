@@ -118,9 +118,23 @@ fn candidate(s: &Shape) -> Option<(Key<'_>, TextRequest<'_>)> {
 struct Label<'a> {
     request: TextRequest<'a>,
     command: Option<Cmd>,
+    preview: Option<Box<tracedraw_core::document::text_outline::GlyphLayout>>,
 }
 
 impl Label<'_> {
+    fn resolve(&mut self, atlas: bool) {
+        if atlas {
+            if let Some((path, glyphs)) =
+                tracedraw_core::document::text_outline::preview_layout(&self.request)
+            {
+                self.preview = Some(Box::new(glyphs));
+                self.prepare(|_| Some(Arc::new(path)));
+                return;
+            }
+        }
+        self.prepare(shared_outline);
+    }
+
     fn prepare(&mut self, lookup: impl FnOnce(&TextRequest) -> Option<Arc<BezPath>>) {
         self.command = lookup(&self.request)
             .filter(|p| !p.elements().is_empty())
@@ -155,6 +169,7 @@ impl<'a> Labels<'a> {
                 self.entries.push(Label {
                     request,
                     command: None,
+                    preview: None,
                 });
                 slot.insert(id);
                 Some(id)
@@ -172,6 +187,7 @@ impl<'a> Labels<'a> {
 /// order and each placement still charges its own full segment count.
 pub(super) fn visit<'a>(
     mut shapes: impl Iterator<Item = &'a Shape>,
+    mut atlas: Option<&mut super::atlas::Labels>,
     mut emit: impl FnMut(&'a Shape, Option<&Cmd>) -> Option<()>,
 ) -> Option<usize> {
     if std::env::var_os("TRACEDRAW_SCENE_GEOMETRY").is_some_and(|v| v == "0") {
@@ -202,6 +218,7 @@ pub(super) fn visit<'a>(
             timing[0] += at.elapsed().as_micros();
         }
         let fresh = labels.entries.get_mut(before..)?;
+        let use_atlas = atlas.is_some();
         // Even a mostly cached batch can contain expensive multiline
         // paragraphs. Schedule just the new requests rather than all slots.
         let workers = (fresh.len() >= 8 && PREVIEWS.load(Ordering::Relaxed) == 0).then(|| {
@@ -224,11 +241,20 @@ pub(super) fn visit<'a>(
             workers.install(|| {
                 fresh
                     .par_iter_mut()
-                    .for_each(|entry| entry.prepare(shared_outline))
+                    .for_each(|entry| entry.resolve(use_atlas))
             });
         } else {
+            for entry in fresh.iter_mut() {
+                entry.resolve(use_atlas);
+            }
+        }
+        // Convert only new labels. Drop transient layout metadata before
+        // starting the next batch and share the same font blob across runs.
+        if let Some(target) = atlas.as_deref_mut() {
             for entry in fresh {
-                entry.prepare(shared_outline);
+                if let (Some(cmd), Some(layout)) = (&entry.command, entry.preview.take()) {
+                    target.insert(cmd, *layout);
+                }
             }
         }
         if let Some(at) = preparing {
@@ -400,7 +426,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut count = 0;
-        let done = visit(shapes.iter(), |s, path| {
+        let done = visit(shapes.iter(), None, |s, path| {
             assert_eq!(s.id, ShapeId(count));
             assert!(path.is_none());
             count += 1;

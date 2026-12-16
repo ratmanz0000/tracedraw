@@ -1,6 +1,6 @@
 //! Optional GPU text for translated, single-face labels.
 use std::{collections::HashMap, sync::Arc};
-use tracedraw_core::document::text_outline::{GlyphLayout, TextRequest, glyphs};
+use tracedraw_core::document::text_outline::GlyphLayout;
 use vello_extreme::{
     Resources, Scene,
     kurbo::Affine,
@@ -60,10 +60,10 @@ pub(super) struct Labels {
 
 impl Labels {
     // The command index owns the same immutable Arc paths for this scene's lifetime.
-    pub(super) fn insert(&mut self, cmd: &vello_extreme::Cmd, req: TextRequest<'_>) {
+    pub(super) fn insert(&mut self, cmd: &vello_extreme::Cmd, layout: GlyphLayout) {
         let key = std::ptr::from_ref(cmd.path()) as usize;
         if let std::collections::hash_map::Entry::Vacant(slot) = self.runs.entry(key) {
-            let result = glyphs(&req).and_then(|layout| run(layout, &mut self.fonts));
+            let result = run(layout, &mut self.fonts);
             self.eligible += usize::from(result.is_some());
             slot.insert(result);
         }

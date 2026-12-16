@@ -1034,15 +1034,10 @@ impl MapScene {
             let mut instances = Instances::default();
             let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
             let started = trace.then(std::time::Instant::now);
-            let unique = labels::visit(visible_suffix, |s, path| {
+            let unique = labels::visit(visible_suffix, glifo.then_some(&mut atlas), |s, path| {
                 if let Some((cmd, style)) = prepare_instance(
                     s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances), path,
                 )? {
-                    if glifo && path.is_some() && style.shift != vello_extreme::kurbo::Vec2::ZERO {
-                        if let Some(req) = tracedraw_core::document::text_outline::TextRequest::from_kind(&s.kind) {
-                            atlas.insert(&cmd, req);
-                        }
-                    }
                     styles.push(style);
                     commands.push(cmd);
                 }

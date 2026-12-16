@@ -231,6 +231,11 @@ impl Worker {
         );
         let mut pressure_check = None;
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
+        let atlas = self.scene.atlas_enabled();
+        let draw_atlas = |s: &mut _, resources: &mut _, w, h, c| {
+            self.scene.draw_atlas(s, resources, w, h, c);
+            Ok(())
+        };
         loop {
             // A new drag takes priority over speculative work. Never wait for
             // completion on the UI thread or submit a backlog of camera moves.
@@ -247,7 +252,11 @@ impl Worker {
                         } else {
                             None
                         };
-                        self.viewport.idle_step(&self.device, &self.queue, free, draw);
+                        if atlas {
+                            self.viewport.idle_step_atlas(&self.device, &self.queue, free, draw_atlas);
+                        } else {
+                            self.viewport.idle_step(&self.device, &self.queue, free, draw);
+                        }
                         continue;
                     }
                 }
@@ -294,11 +303,10 @@ impl Worker {
             };
             let allow_bands = self.scene.allow_parallel_bands(c.zoom);
             let before_render = sent.map(|t| t.elapsed().as_micros());
-            let result = if self.scene.atlas_enabled() {
-                self.viewport.render_atlas(&self.device, &self.queue, size, c, |s, res, w, h, camera| {
-                    self.scene.draw_atlas(s, res, w, h, camera);
-                    Ok(())
-                })
+            let result = if atlas {
+                self.viewport.render_atlas_with_bands(
+                    &self.device, &self.queue, size, c, allow_bands, draw_atlas,
+                )
             } else {
                 self.viewport.render_with_bands(
                     &self.device, &self.queue, size, c, allow_bands, draw,
@@ -311,7 +319,7 @@ impl Worker {
                 let viewport_us = sent.elapsed().as_micros().saturating_sub(before);
                 let underlay_us = before.saturating_sub(queue_us + bitmap_us);
                 log::info!(target: "tracedraw::edge_trace",
-                    "extreme viewport zoom={} bands_allowed={allow_bands} underlay_us={underlay_us} viewport_us={viewport_us}", c.zoom);
+                    "extreme viewport zoom={} bands_allowed={allow_bands} atlas={atlas} underlay_us={underlay_us} viewport_us={viewport_us}", c.zoom);
                 log::info!(target: "tracedraw::edge_trace",
                     "extreme submit camera={c:?} slot={} reuse={} work={:?} mip={:?} queue_us={queue_us} bitmap_us={bitmap_us} total_us={}",
                     frame.slot, frame.reused, frame.work, bitmap.as_ref().map(|b| b.key), sent.elapsed().as_micros());

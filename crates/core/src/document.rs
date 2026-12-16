@@ -308,6 +308,20 @@ pub mod text_outline {
         pub rest: BezPath,
     }
 
+    type PreviewLayout = fn(&TextRequest) -> (BezPath, GlyphLayout);
+    static PREVIEW_LAYOUT: OnceLock<PreviewLayout> = OnceLock::new();
+
+    /// Register a single-pass provider for GPU label previews.
+    pub fn set_preview_layout(f: PreviewLayout) {
+        let _ = PREVIEW_LAYOUT.set(f);
+    }
+
+    /// The complete fallback path and font positions from the same layout.
+    /// Per-letter paths and source strings are intentionally empty here.
+    pub fn preview_layout(req: &TextRequest) -> Option<(BezPath, GlyphLayout)> {
+        PREVIEW_LAYOUT.get().map(|f| f(req))
+    }
+
     type Glypher = fn(&TextRequest) -> GlyphLayout;
     static GLYPHER: OnceLock<Glypher> = OnceLock::new();
 

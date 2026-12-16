@@ -118,6 +118,10 @@ pub fn install() {
         |req, key| fonts().measured_keyed(req, key).0,
     );
     tracedraw_core::document::text_outline::set_glyphs(|req| fonts().glyph_layout(req));
+    tracedraw_core::document::text_outline::set_preview_layout(|req| {
+        let layout = fonts().layout_with(req, GlyphMode::Preview, false);
+        (layout.path, layout.glyph_layout)
+    });
     tracedraw_core::document::text_outline::set_glyph_indices(|req| {
         fonts().resolve_glyph_indices(req)
     });
@@ -2470,7 +2474,7 @@ pub struct TextLayout {
     /// and the pen position before each of its characters (for carets).
     pub lines: Vec<LineBox>,
     /// The glyphs as fonts draw them and the other marks, filled in by
-    /// [`FontSystem::glyph_layout`] only.
+    /// [`FontSystem::glyph_layout`] or the GPU preview provider.
     glyph_layout: GlyphLayout,
     /// Vertical text: `path`, `bounds` and the glyphs are laid out in
     /// columns (down from the top right, columns going left), while
@@ -5675,7 +5679,7 @@ impl FontSystem {
 
     /// Full layout of a text object.
     pub fn layout(&self, req: &TextRequest) -> TextLayout {
-        self.layout_with(req, false, false)
+        self.layout_with(req, GlyphMode::Outline, false)
     }
 
     /// [`FontSystem::layout`], shared: the same text asked for again
@@ -5724,7 +5728,7 @@ impl FontSystem {
     /// [`FontSystem::layout`] places its outline, and its other marks
     /// (underlines, strike lines, added hyphens) as curves.
     pub fn glyph_layout(&self, req: &TextRequest) -> GlyphLayout {
-        self.layout_with(req, true, false).glyph_layout
+        self.layout_with(req, GlyphMode::Export, false).glyph_layout
     }
 
     /// [`FontSystem::layout`] of the part of a paragraph text its frame
@@ -5734,7 +5738,7 @@ impl FontSystem {
     /// the whole layout; `lines`, `baselines` and `bounds` end at that
     /// line. For a frame being resized, laid out anew every frame (#1327).
     pub fn layout_fitted(&self, req: &TextRequest) -> TextLayout {
-        self.layout_with(req, false, true)
+        self.layout_with(req, GlyphMode::Outline, true)
     }
 
     /// True when the glyphs of `req` are shaped and kept (see
@@ -5745,7 +5749,7 @@ impl FontSystem {
         self.shaped.lock().is_ok_and(|c| c.contains_key(&key))
     }
 
-    fn layout_with(&self, req: &TextRequest, collect: bool, fitted_only: bool) -> TextLayout {
+    fn layout_with(&self, req: &TextRequest, collect: GlyphMode, fitted_only: bool) -> TextLayout {
         if req.para.type_block && req.frame.is_some() && req.on_path.is_none() {
             if let Some((spans, para)) = self.type_block(req) {
                 let block = TextRequest {
@@ -5763,7 +5767,7 @@ impl FontSystem {
             let mut best = 1.0;
             for _ in 0..14 {
                 let mid = (lo + hi) / 2.0;
-                let l = self.layout_scaled(req, mid, false, fitted_only);
+                let l = self.layout_scaled(req, mid, GlyphMode::Outline, fitted_only);
                 if l.overflow {
                     hi = mid;
                 } else {
@@ -5878,7 +5882,7 @@ impl FontSystem {
                 para: &plain,
                 on_path: None,
             };
-            self.layout_scaled(&r, 1.0, false, false).bounds.width().max(0.0)
+            self.layout_scaled(&r, 1.0, GlyphMode::Outline, false).bounds.width().max(0.0)
         };
         let size_of = |a: usize, b: usize| -> f64 {
             chars[a..b]
@@ -5986,7 +5990,7 @@ impl FontSystem {
                 para: &plain,
                 on_path: None,
             };
-            let l = self.layout_scaled(&r, 1.0, false, false);
+            let l = self.layout_scaled(&r, 1.0, GlyphMode::Outline, false);
             l.lines
                 .first()
                 .and_then(|x| Some(x.ends.last()? - x.starts.first()?))
@@ -6044,7 +6048,7 @@ impl FontSystem {
                 para: &block_para,
                 on_path: None,
             };
-            !self.layout_scaled(&r, 1.0, false, true).overflow
+            !self.layout_scaled(&r, 1.0, GlyphMode::Outline, true).overflow
         };
         for (_, _, lines) in sets.iter().take(8) {
             let spans = build(lines, 0.99);
@@ -6357,7 +6361,7 @@ impl FontSystem {
         &self,
         req: &TextRequest,
         size_scale: f64,
-        collect: bool,
+        collect: GlyphMode,
         fitted_only: bool,
     ) -> TextLayout {
         let spans = req.spans;
@@ -7433,7 +7437,7 @@ impl FontSystem {
                 if line.glyphs.last().is_none_or(|g| span_drawn(g.span)) {
                     let gp = orient_rest(Affine::translate((pen, y)) * h.path.clone());
                     line_path.extend(gp.elements().iter().copied());
-                    if collect {
+                    if collect != GlyphMode::Outline {
                         line_glyphs.rest.extend(gp.elements().iter().copied());
                     }
                 }
@@ -7466,7 +7470,7 @@ impl FontSystem {
                 for r in decoration_rects(style, a, b, anchor, sm.size, under, adjust.thickness_scale()) {
                     let rp = wound_like(orient_rest(r.to_path(0.01)), glyph_area);
                     line_path.extend(rp.elements().iter().copied());
-                    if collect {
+                    if collect != GlyphMode::Outline {
                         line_glyphs.rest.extend(rp.elements().iter().copied());
                     }
                 }
@@ -8428,7 +8432,7 @@ fn place_on_path(
     tp: &TextOnPath,
     align: TextAlign,
     spans: &[TextSpan],
-    collect: bool,
+    collect: GlyphMode,
     glyphs: &mut GlyphLayout,
 ) -> (BezPath, Option<PathPlacement>) {
     let mut out = BezPath::new();
@@ -8502,10 +8506,17 @@ fn place_on_path(
     (out, Some(placement))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GlyphMode {
+    Outline,
+    Preview,
+    Export,
+}
+
 /// Add glyph `g`, placed by `a`, to the glyph layout when glyphs are
 /// collected: as a font glyph, or as curves when it has no font glyph.
-fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
-    if !collect {
+fn place_glyph(collect: GlyphMode, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
+    if collect == GlyphMode::Outline {
         return;
     }
 
@@ -8514,10 +8525,10 @@ fn place_glyph(collect: bool, a: Affine, g: &Glyph, out: &mut GlyphLayout) {
             font: src.font.clone(),
             glyph_id: src.gid,
             transform: a * src.local,
-            text: src.text.clone(),
+            text: if collect == GlyphMode::Export { src.text.clone() } else { String::new() },
             span: g.span,
             char_idx: g.char_idx,
-            path: a * g.path.as_ref().clone(),
+            path: if collect == GlyphMode::Export { a * g.path.as_ref().clone() } else { BezPath::new() },
             exact: src.exact,
         }),
         None => extend_moved(&mut out.rest, a, &g.path),
@@ -9682,6 +9693,29 @@ mod tests {
 
     fn has_fonts() -> bool {
         !fonts().families().is_empty()
+    }
+
+    #[test]
+    fn preview_keeps_exact_fallback_and_export_positions_without_letter_paths() {
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let spans = [span("Road 4172")];
+        let req = TextRequest {
+            spans: &spans,
+            frame: None,
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        };
+        let preview = f.layout_with(&req, GlyphMode::Preview, false);
+        let full = f.glyph_layout(&req);
+        assert_eq!(preview.path, f.layout(&req).path);
+        assert_eq!(preview.glyph_layout.rest, full.rest);
+        assert_eq!(preview.glyph_layout.glyphs.len(), full.glyphs.len());
+        for (p, g) in preview.glyph_layout.glyphs.iter().zip(full.glyphs) {
+            assert_eq!((p.glyph_id, p.transform, p.exact), (g.glyph_id, g.transform, g.exact));
+            assert!(p.path.elements().is_empty() && p.text.is_empty());
+        }
     }
 
     /// #4172: the text drawn and the caret's layout of it are laid out
