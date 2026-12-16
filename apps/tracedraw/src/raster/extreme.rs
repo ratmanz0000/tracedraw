@@ -22,6 +22,7 @@ pub(super) struct Direct {
     source: Source,
     canvas: extreme_gpu::Canvas,
     background: Layers<Document, Raster>,
+    carry: Option<UnderlaySeed>,
     detail: Option<Box<Raster>>,
     pub(super) shown_zoom: Option<f32>,
     settled: Option<(View, Rect, f32)>,
@@ -274,12 +275,115 @@ fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry:
     Rect::from_min_max(at(r.x0, r.y1), at(r.x1, r.y0))
 }
 
+// The previous GPU front, queues and spatial indexes never cross revisions.
+pub(super) struct UnderlaySeed {
+    doc: Arc<Document>,
+    key: super::Key,
+    area: tracedraw_core::geometry::Rect,
+    pixels: Arc<egui::ColorImage>,
+}
+
+impl UnderlaySeed {
+    fn take(old: &mut Direct, source: Source) -> Option<Self> {
+        if old.source.revision.checked_add(1) != Some(source.revision)
+            || (Source { revision: source.revision, ..old.source }) != source
+            || old.startup.is_some() || old.cpu_only
+        {
+            return None;
+        }
+        let doc = old.canvas.underlay()?.clone();
+        let raster = old.background.select(&doc, false, |_| false);
+        let (key, pixels) = raster.move_seed.take()?;
+        let texture = raster.texture.as_ref()?;
+        if key.page != source.page || key.revision != old.source.revision
+            || raster.key.as_ref() != Some(&key) || !raster.extreme_underlay
+            || raster.job.is_some() || raster.picture_failed || raster.composite_pan.is_some()
+            || !raster.pan_fragments.is_empty() || raster.pan_texture.matches(texture.id())
+            || texture.size() != pixels.size || pixels.size != [key.size.0 as usize, key.size.1 as usize]
+            || raster.pan_pixels.as_ref().is_some_and(|(_, stable)| *stable)
+        {
+            return None;
+        }
+        Some(Self { doc, key, area: raster.page_rect?, pixels })
+    }
+
+    pub(super) fn matches(&self, next: &super::Key, area: tracedraw_core::geometry::Rect) -> bool {
+        let mut expected = self.key.clone();
+        expected.revision = next.revision;
+        self.key.revision.checked_add(1) == Some(next.revision)
+            && expected == *next && area == self.area
+    }
+
+    pub(super) fn patch(
+        self, doc: &Document, opts: &super::RenderOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<egui::ColorImage> {
+        let mut pixels = Arc::try_unwrap(self.pixels).ok()?;
+        let mut old = Arc::try_unwrap(self.doc).ok()?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+        let damage = single_translation(&mut old, doc, self.key.page)?;
+        drop(old);
+        let patches = super::move_patches(doc, self.key.page, opts, damage, None, cancel, None)?;
+        super::apply_move_patches(&mut pixels, &patches)?;
+        Some(pixels)
+    }
+}
+
+// On the CPU worker, normalize a single changed transform in the exclusively
+// owned snapshot. Derived Document equality covers other layers, background,
+// styles, metadata and master pages. Restore before measuring both reaches.
+fn single_translation(
+    old: &mut Document, new: &Document, page: PageId,
+) -> Option<[tracedraw_core::geometry::Rect; 2]> {
+    let before = old.page_mut(page).ok()?;
+    let after = new.page(page).ok()?;
+    let (layer, index, from, to, id) = before.layers.iter().zip(&after.layers).enumerate()
+        .find_map(|(layer, (a, b))| {
+            if !a.visible || !b.visible { return None; }
+            a.shapes.iter().zip(&b.shapes).enumerate().find_map(|(index, (x, y))| {
+                (x.visible && y.visible && x.transform != y.transform).then_some((layer, index, x.transform, y.transform, x.id))
+            })
+        })?;
+    let [_, _, _, _, x, y] = from.as_coeffs();
+    let [_, _, _, _, u, v] = to.as_coeffs();
+    let shift = super::Affine::translate((u - x, v - y));
+    if shift * from != to { return None; }
+    before.layers.get_mut(layer)?.shapes.get_mut(index)?.transform = to;
+    let same = &*old == new;
+    old.page_mut(page).ok()?.layers.get_mut(layer)?.shapes.get_mut(index)?.transform = from;
+    if !same { return None; }
+    super::translation_damage(old, new, page, id, shift)
+}
+
+#[test]
+fn underlay_requires_one_translation_and_identical_background() {
+    use tracedraw_core::{Color, Fill, Shape, ShapeId, ShapeKind, geometry::Size};
+    let mut old = Document::new("move", Size::new(100., 100.));
+    let page = old.pages[0].id;
+    let mut shape = Shape::new(ShapeId(42), ShapeKind::Rect {
+        rect: tracedraw_core::geometry::Rect::new(10., 20., 17., 25.),
+        radius: 0., corners: None,
+    });
+    shape.fill = Fill::Solid(Color::Gray { v: 0.2 });
+    shape.stroke = None;
+    old.pages[0].layers[0].shapes.push(shape);
+    let mut new = old.clone();
+    new.pages[0].layers[0].shapes[0].transform_by(super::Affine::translate((1., 0.)));
+    assert!(single_translation(&mut old, &new, page).is_some());
+    new.pages[0].background = Some(Fill::Solid(Color::Gray { v: 0.4 }));
+    assert!(single_translation(&mut old, &new, page).is_none());
+    new.pages[0].background = None;
+    new.pages[0].layers[0].shapes[0].transform_by(super::Affine::scale(2.));
+    assert!(single_translation(&mut old, &new, page).is_none());
+}
+
 impl Direct {
     fn new(source: Source) -> Self {
         Self {
             source,
             canvas: Default::default(),
             background: Layers::default(),
+            carry: None,
             detail: None,
             shown_zoom: None,
             settled: None,
@@ -406,6 +510,9 @@ impl Direct {
         // the GPU is displaying an older frame. Decide on reuse after its
         // poll, once we know which texture IDs still belong to that view.
         let has_lower = self.canvas.underlay().is_some();
+        if !has_lower && gpu.is_some() {
+            self.carry = None;
+        }
         let view = if has_lower { requested } else { held.as_ref().unwrap_or(requested) };
         let mut background = Vec::new();
         let bitmap = self.canvas.bitmap();
@@ -496,6 +603,9 @@ impl Direct {
                 old.levels.clear();
                 true
             });
+            if let Some(seed) = self.carry.take() {
+                raster.underlay_seed = Some(seed);
+            }
             raster.main_viewport = Some(rect);
             raster.transparent_base = bitmap.is_some() || split;
             raster.extreme_underlay = true;
@@ -715,7 +825,16 @@ impl Raster {
             revision,
             complex_effects,
         };
-        let previous = self.extreme.take().filter(|d| d.source == source);
+        let mut prior = self.extreme.take();
+        let carry = if eligible && self.zoom_target.is_none()
+            && prior.as_ref().is_some_and(|old| self.move_commit == Some((old.source.revision, revision)))
+            && super::allow_spare_scene(ctx)
+        {
+            prior.as_mut().and_then(|old| UnderlaySeed::take(old, source))
+        } else {
+            None
+        };
+        let previous = prior.filter(|d| d.source == source);
         if !eligible
             || self.live_region.is_some()
             || self.defer
@@ -750,7 +869,11 @@ impl Raster {
         }
         let doc = self.snapshot.as_ref()?;
         let mut direct = previous
-            .unwrap_or_else(|| Box::new(Direct::new(source)));
+            .unwrap_or_else(|| {
+                let mut direct = Box::new(Direct::new(source));
+                direct.carry = carry;
+                direct
+            });
         if direct.cpu_only {
             self.extreme = Some(direct);
             return None;
@@ -771,6 +894,7 @@ impl Raster {
                     direct.cpu_only = true;
                     direct.canvas = extreme_gpu::Canvas::default();
                     direct.background = Layers::default();
+                    direct.carry = None;
                 }
                 if super::edge_trace_enabled() {
                     let result = if frame.is_none() { "fallback" } else { "ready" };

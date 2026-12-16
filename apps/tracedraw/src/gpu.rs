@@ -499,6 +499,32 @@ pub fn watch(shown: bool, waited: std::time::Duration, next: Option<Mode>) -> Wa
     next.map_or(Watch::Last, Watch::Next)
 }
 
+// Reject forwarded files only while another renderer takes over. A
+// failed spawn must leave the original instance able to receive files.
+fn try_handoff(decline: Option<&AtomicBool>, spawn: impl FnOnce() -> bool) -> bool {
+    let changed = decline.filter(|flag| !flag.swap(true, Ordering::SeqCst));
+    if spawn() {
+        return true;
+    }
+    if let Some(flag) = changed {
+        flag.store(false, Ordering::SeqCst);
+    }
+    false
+}
+
+#[test]
+fn failed_handoff_restores_only_its_own_decline_flag() {
+    let flag = AtomicBool::new(false);
+    assert!(!try_handoff(Some(&flag), || {
+        assert!(flag.load(Ordering::SeqCst));
+        false
+    }));
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(try_handoff(Some(&flag), || true));
+    assert!(!try_handoff(Some(&flag), || false));
+    assert!(flag.load(Ordering::SeqCst));
+}
+
 /// Watch this start: a renderer that hangs inside the graphics driver
 /// never returns to hand over to the next one, so after `WINDOW_WAIT`
 /// without a frame on the screen (no window, or a window that stays
@@ -533,13 +559,10 @@ pub fn watch_start(
                             "no frame on the screen after {}s with {mode:?}; starting again with {n:?}",
                             WINDOW_WAIT.as_secs()
                         );
-                        if let Some(d) = &decline {
-                            d.store(true, Ordering::SeqCst);
-                        }
                         // The splash says another way is tried and stays
                         // until the new start shows its own (#4321).
                         crate::native_splash::set_status(crate::native_splash::Status::TryingAnother);
-                        if spawn_with(n, &args) {
+                        if try_handoff(decline.as_deref(), || spawn_with(n, &args)) {
                             std::thread::sleep(crate::native_splash::HAND_OVER);
                             std::process::exit(0);
                         }

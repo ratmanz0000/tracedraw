@@ -1393,18 +1393,22 @@ fn apply(
         // Scripts commit through run_batch, bypassing App::run. Keep the
         // same old and new bounds for a single object or group translation.
         #[cfg(not(target_arch = "wasm32"))]
-        let before = single_translation(&commands).and_then(|(id, shift)| {
+        let before = single_translation(&commands).filter(|_| app.page == page).map(|(id, shift)| {
             let rev = app.engine.revision();
-            (app.page == page && app.raster.borrow().has_move_seed(page, rev))
-                .then(|| (app.engine.shared_document(), rev, id, shift))
+            let old = app.raster.borrow().has_move_seed(page, rev).then(|| app.engine.shared_document());
+            (old, rev, id, shift)
         });
         let result = app.engine.run_batch(label, &commands);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((old, rev, id, shift)) = before {
             let now = app.engine.revision();
             if result.is_ok() && rev.checked_add(1) == Some(now) {
-                let damage = crate::raster::translation_damage(&old, app.doc(), page, id, shift);
-                app.raster.borrow_mut().move_damage = damage.map(|area| (now, area));
+                let damage = old.and_then(|old| {
+                    crate::raster::translation_damage(&old, app.doc(), page, id, shift)
+                });
+                let mut raster = app.raster.borrow_mut();
+                raster.move_commit = Some((rev, now));
+                raster.move_damage = damage.map(|area| (now, area));
             }
         }
         if let Err(e) = result {

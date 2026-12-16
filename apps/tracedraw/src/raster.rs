@@ -757,6 +757,8 @@ pub struct Raster {
     transparent_base: bool,
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
     extreme: Option<Box<extreme::Direct>>,
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    underlay_seed: Option<extreme::UnderlaySeed>,
     // The normal canvas and the isolated group must never write to the
     // same texture. Keep just one return point, even for nested groups.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4401,6 +4403,9 @@ impl Raster {
             // Keep the geometry of the immutable snapshot across all three paths.
             let shared_underlay = self.extreme_underlay && !progressive_pan && !auto_preview
                 && window.is_none() && opts.preview.is_none() && opts.focus.is_none();
+            #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+            let underlay_seed = self.underlay_seed.take().filter(|seed|
+                shared_underlay && lut.is_none() && seed.matches(&key, picture_rect));
             let prepared = ((shared_underlay || progressive_zoom || progressive_pan || auto_preview)
                 && opts.preview.is_none() && opts.focus.is_none())
                 .then(|| self.progressive_page.get_or_insert_with(|| {
@@ -4589,6 +4594,16 @@ impl Raster {
                     let (frame, damage) = mosaic_move?;
                     frame.paint(doc.clone(), page, &opts, damage, lut.as_deref(), &gives_up)
                         .map(JobPicture::MovedParts)
+                });
+                #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+                let moved = moved.or_else(|| {
+                    let seed = underlay_seed?;
+                    let patched = seed.patch(&doc, &opts, &gives_up);
+                    if edge_trace_enabled() {
+                        log::info!(target: "tracedraw::edge_trace",
+                            "underlay patch job={trace_id} revision={trace_revision} reused={}", patched.is_some());
+                    }
+                    patched.map(JobPicture::Whole)
                 });
                 let from_move = moved.is_some();
                 let from_patches = reused.is_some();
