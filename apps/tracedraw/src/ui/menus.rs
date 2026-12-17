@@ -5224,6 +5224,14 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
                 app.dialog = d;
             }
         }
+        // Scale the selection, or everything on the page, to fill the
+        // page (#6181).
+        if item(ui, "menu.object.fit_to_page", "", has) {
+            app.fit_to_page(false);
+        }
+        if item(ui, "menu.object.fit_all_to_page", "", true) {
+            app.fit_to_page(true);
+        }
     });
     if item(ui, "menu.object.clear_transformations", "", has) {
         app.clear_transformations();
@@ -6923,6 +6931,10 @@ fn window_menu(app: &mut App, ui: &mut Ui) {
             ),
             ("menu.window.workspace_lite", crate::app::Workspace::Lite),
             (
+                "menu.window.workspace_essential",
+                crate::app::Workspace::Essential,
+            ),
+            (
                 "menu.window.workspace_classic",
                 crate::app::Workspace::Classic,
             ),
@@ -7526,6 +7538,8 @@ mod empty_context_submenu_tests {
             "menu.window.workspace_export",
             "menu.window.workspace_import",
             "bars.customize_options",
+            "bars.item_properties",
+            "bars.tool_options",
         ] {
             preferences.set_visible("toolbar", key, false);
         }

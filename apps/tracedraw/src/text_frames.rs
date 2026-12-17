@@ -252,6 +252,7 @@ struct ShownFramesKey {
     page: tracedraw_core::PageId,
     editing: Option<tracedraw_core::ShapeId>,
     show_all: bool,
+    follows_shape: bool,
 }
 
 pub(crate) struct ShownFramesCache {
@@ -279,6 +280,10 @@ pub struct ShownFrame {
     /// The frame holds no text, none flows into it and it is not being
     /// edited: the screen shows a hint in it (#2524).
     pub empty_hint: bool,
+    /// Options > Text: the frame's edge drawn along the outline of the
+    /// shape its lines stay inside (#6381), page space, one point list
+    /// for each part of the outline; none draws the box.
+    pub outline: Option<Vec<Vec<Point>>>,
 }
 
 impl ShownFrame {
@@ -867,6 +872,7 @@ impl App {
             page: self.page,
             editing: self.text_edit.as_ref().map(|te| te.shape),
             show_all: self.settings.show_text_frames,
+            follows_shape: self.settings.frame_follows_shape,
         };
         let mut cache = self.shown_text_frames_cache.borrow_mut();
         if let Some(entry) = cache.as_ref().filter(|entry| {
@@ -881,6 +887,47 @@ impl App {
             frames: frames.clone(),
         });
         frames
+    }
+
+    /// The outline of the shape a paragraph frame's lines stay inside
+    /// (Put Text Inside Shape, `ParagraphStyle::inside`), on the page and
+    /// flattened, moved by `preview` while the frame is dragged (#6381).
+    /// None for a frame with no such shape, or one that is gone.
+    pub(crate) fn inside_shape_outline(
+        &self,
+        s: &Shape,
+        preview: Option<Affine>,
+    ) -> Option<Vec<Vec<Point>>> {
+        let ShapeKind::Text { para, frame: Some(_), .. } = &s.kind else {
+            return None;
+        };
+        let host = self.doc().find_shape(para.inside?)?;
+        let mut path = host.page_path();
+        if let Some(t) = preview {
+            path = t * path;
+        }
+        let mut parts: Vec<Vec<Point>> = Vec::new();
+        tracedraw_core::geometry::flatten(&path, 0.05, &mut |el| {
+            use tracedraw_core::geometry::PathEl;
+            match el {
+                PathEl::MoveTo(p) => parts.push(vec![p]),
+                PathEl::LineTo(p) => {
+                    if let Some(last) = parts.last_mut() {
+                        last.push(p);
+                    }
+                }
+                PathEl::ClosePath => {
+                    if let Some(last) = parts.last_mut() {
+                        if let Some(&first) = last.first() {
+                            last.push(first);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+        parts.retain(|p| p.len() > 1);
+        (!parts.is_empty()).then_some(parts)
     }
 
     pub fn shown_text_frames_in(&self, preview: Option<Affine>, seen: Option<Rect>) -> Vec<ShownFrame> {
@@ -927,6 +974,11 @@ impl App {
             let receives = self.prev_frame(s.id).is_some();
             let empty = matches!(&s.kind, ShapeKind::Text { spans, .. }
                 if spans.iter().all(|sp| sp.text.is_empty()));
+            let outline = if self.settings.frame_follows_shape {
+                self.inside_shape_outline(s, preview.filter(|_| selected))
+            } else {
+                None
+            };
             out.push(ShownFrame {
                 id: s.id,
                 linked: self.next_frame(s.id).is_some(),
@@ -937,6 +989,7 @@ impl App {
                 editing: editing == Some(s.id),
                 overflow: std::cell::Cell::new(None),
                 resize,
+                outline,
             });
         });
         out

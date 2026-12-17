@@ -27,7 +27,14 @@ Window > Panels > Color, Shift+F11, and Outline Colour (Shift+F12).
   inks over K 100 (at most 300 % ink), and the ring sits on any CMYK
   colour's inks (black ink for the height, the strongest of C, M and Y
   for the width) and reaches every edge. In the other models the square
-  is the screen's saturation and brightness.
+  is the screen's saturation and brightness. In RGB the square, the hue
+  strip and the wheel show each point as its colour shows on screen, so
+  through the RGB colour profile when one is chosen, as the swatches do.
+  This is on by default and can be switched off under Options > Edit.
+  The RGB marker and editable hexadecimal value use the working RGB channels.
+  Switching the display profile leaves those channels unchanged
+  (#6064,
+  `ui::color_docker::tests::the_viewer_paints_rgb_through_the_screen_conversion`).
 - Color wheel (gear menu, off at first, #5664): the viewer becomes a
   ring of hues round a triangle whose corners are the pure hue, white
   and black. Hue 0 (red) points up and the hues go round clockwise; the

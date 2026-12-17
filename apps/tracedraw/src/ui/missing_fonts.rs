@@ -23,9 +23,11 @@ use tracedraw_core::Command;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub missing: String,
-    /// The installed font drawing its text when the dialog opened.
+    /// The installed font that draws its text when no stand-in is
+    /// chosen for the session.
     pub automatic: Option<String>,
-    /// The font chosen to draw it (the automatic one to start with).
+    /// The font chosen to draw it (the one drawing it when the dialog
+    /// opened to start with).
     pub chosen: String,
 }
 
@@ -62,10 +64,17 @@ impl MissingFontsState {
         let rows = missing
             .iter()
             .map(|m| {
+                // The automatic font without the stand-in chosen for the
+                // session, which the list starts at: OK left as it is
+                // keeps that choice (#6441: it went back to automatic).
                 let automatic = fonts.automatic_substitute(m);
+                let chosen = fonts
+                    .substitute(m)
+                    .or_else(|| automatic.clone())
+                    .unwrap_or_default();
                 Row {
                     missing: m.clone(),
-                    chosen: fonts.chosen_substitute(m).or_else(|| automatic.clone()).unwrap_or_default(),
+                    chosen,
                     automatic,
                 }
             })
@@ -490,15 +499,29 @@ mod tests {
         );
         assert_eq!(app.missing_fonts, vec!["Nowhere Grotesk 4202".to_string()]);
         assert!(app.status.contains(&other), "{}", app.status);
-        let mut second = MissingFontsState::new("second.tdraw".into(), 0, &app.missing_fonts);
-        assert_eq!(second.rows[0].chosen, other);
-        assert_eq!(second.rows[0].automatic, st.rows[0].automatic);
-        app.apply_font_choices(&second);
-        let fonts = tracedraw_text::fonts();
-        assert_eq!(fonts.chosen_substitute("Nowhere Grotesk 4202"), Some(other));
-        second.rows[0].chosen = second.rows[0].automatic.clone().unwrap_or_default();
-        app.apply_font_choices(&second);
-        assert!(fonts.chosen_substitute("Nowhere Grotesk 4202").is_none());
+        // Asked again (a second drawing with the family): the list shows
+        // the font chosen, and OK as it is keeps it (#6441: it went back
+        // to the automatic one).
+        app.show_open_notes("c.tdraw".into(), 0);
+        let Dialog::MissingFonts(st) = &app.dialog else {
+            panic!("asked");
+        };
+        assert_eq!(st.rows[0].chosen, other);
+        assert_ne!(st.rows[0].automatic.as_ref(), Some(&other));
+        let st = st.clone();
+        app.apply_font_choices(&st);
+        assert_eq!(
+            tracedraw_text::fonts().chosen_substitute("Nowhere Grotesk 4202"),
+            Some(other.clone())
+        );
+        // The automatic one chosen on purpose goes back to it.
+        let mut st = st;
+        st.rows[0].chosen = st.rows[0].automatic.clone().unwrap_or_default();
+        app.apply_font_choices(&st);
+        assert!(tracedraw_text::fonts()
+            .chosen_substitute("Nowhere Grotesk 4202")
+            .is_none());
+        tracedraw_text::fonts().set_substitute("Nowhere Grotesk 4202", None);
     }
 
     /// The dialog has a choice of its own in Options > Global > Warnings:

@@ -1424,7 +1424,14 @@ pub fn choose_effect(app: &mut App, id: &str) {
     if spec.params.is_empty() && id != "tone_curve" {
         app.add_bitmap_effect(new_effect(id));
     } else {
-        app.dialog = crate::ui::dialogs::Dialog::Effect(EffectState::new(id));
+        let mut st = EffectState::new(id);
+        // Options: the settings given last time with OK (#6104).
+        if app.settings.fx_remember_last {
+            if let Some(last) = app.settings.fx_last.get(id) {
+                st.effect.params = last.clone();
+            }
+        }
+        app.dialog = crate::ui::dialogs::Dialog::Effect(st);
     }
 }
 

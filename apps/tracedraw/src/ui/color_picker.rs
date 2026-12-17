@@ -325,8 +325,12 @@ fn hue_inks(h: f32) -> [f32; 3] {
 /// Where the viewer shows `c` (hue, saturation, brightness), the way
 /// back of [`from_viewer`] for the colour's edit model: in CMYK its inks
 /// (black ink sets the height, the strongest of C, M and Y the width,
-/// their balance the hue), else its screen look.
+/// their balance the hue), in RGB the original working-space channels,
+/// and in other models the screen appearance.
 pub fn viewer_point(c: Color) -> (f32, f32, f32) {
+    if let Color::Rgb { r, g, b } = c {
+        return tracedraw_core::color::rgb_to_hsb(unit(r), unit(g), unit(b));
+    }
     if edit_model(c) == "CMYK" {
         if let Color::Cmyk { c, m, y, k } = c.process().convert_to("CMYK") {
             let (c, m, y) = (unit(c), unit(m), unit(y));
@@ -891,6 +895,26 @@ pub fn precise_editor(ui: &mut Ui, id: Id, c: &mut Color, before: Color) -> bool
     changed
 }
 
+/// Hex entry uses working RGB. A display profile must not feed back
+/// into the model when the user accepts an unchanged field.
+pub(crate) fn editor_hex(c: Color) -> String {
+    if let Color::Rgb { r, g, b } = c {
+        let [r, g, b] = [r, g, b].map(|v| (unit(v) * 255.0).round() as u8);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        c.to_hex()
+    }
+}
+
+#[test]
+fn working_rgb_is_preserved_by_hex_and_picker_coordinates() {
+    for (c, code) in [(Color::rgb8(54, 76, 159), "#364c9f"), (Color::rgb8(255, 128, 0), "#ff8000")] {
+        assert_eq!(editor_hex(c), code);
+        let (h, s, b) = viewer_point(c);
+        assert_eq!(editor_hex(from_viewer(h, s, b, "RGB")), code);
+    }
+}
+
 /// The colour's hexadecimal code, typed or pasted: "#364C9F", "364c9f"
 /// or "#36f" sets the colour when Enter is pressed or the field is left;
 /// anything else leaves it. While the field has the focus it keeps what
@@ -903,9 +927,9 @@ pub fn hex_field(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
     let focused = ui.memory(|m| m.has_focus(edit_id));
     let mut text = if focused {
         ui.data(|d| d.get_temp::<String>(buffer_id))
-            .unwrap_or_else(|| c.to_hex())
+            .unwrap_or_else(|| editor_hex(*c))
     } else {
-        c.to_hex()
+        editor_hex(*c)
     };
     let r = ui
         .horizontal(|ui| {
@@ -948,7 +972,7 @@ pub fn hex_field(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
             } else {
                 typed.convert_to(model)
             };
-            if nc.to_hex() != c.to_hex() || nc.model_name() != c.model_name() {
+            if editor_hex(nc) != editor_hex(*c) || nc.model_name() != c.model_name() {
                 *c = nc;
                 changed = true;
             }

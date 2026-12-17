@@ -66,6 +66,8 @@ pub(crate) fn children(scene: &str, parent: &str) -> &'static [&'static str] {
             "context.wrap_offset",
         ],
         ("toolbar", "bars.customize") => &[
+            "bars.item_properties",
+            "bars.tool_options",
             "bars.default_button_size",
             "bars.toolbox_toolbar",
             "menu.window.workspace",

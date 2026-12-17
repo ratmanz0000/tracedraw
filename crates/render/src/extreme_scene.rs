@@ -1235,6 +1235,10 @@ impl MapScene {
 
         let new = &after.page(page).ok()?.layers;
         let prefix = &lower.page(page).ok()?.layers;
+        // A table of contents can depend on positions outside the damage.
+        if lower.layers_for_page(page).ok()?.iter().any(|l| l.shapes.iter().any(|s| s.holds_toc())) {
+            return None;
+        }
         // The same boundary rule as build(). A pure translation preserves
         // stroke widths, but reject any support change explicitly.
         let end = new.iter().rposition(|l| {
@@ -1747,6 +1751,9 @@ mod tests {
             revision: 1, target: ShapeId(102), layer: moved.pages[0].layers[1].id, index: 0,
             before: Affine::IDENTITY, after: Affine::translate((0.1, 0.)),
         };
+        let (layer, _) = crate::compact_move_bounds(lower, &moved, page, change).unwrap();
+        assert_eq!(layer, 1);
+        assert!(crate::compact_move_bounds(&moved, &moved, page, change).is_none());
         let refreshed = MapScene::translated_underlay(change, &moved, page, lower).unwrap();
         assert_eq!(refreshed.pages[0].layers[1], moved.pages[0].layers[1]);
         assert!(refreshed.pages[0].layers[2].shapes.is_empty());

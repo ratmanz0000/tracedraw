@@ -485,6 +485,12 @@ impl App {
     /// pages the pictures on every page take the effect too, in the same
     /// step.
     pub fn commit_bitmap_effect(&mut self, st: &EffectState) {
+        // Kept for the next time the dialog opens, when asked (#6104).
+        if self.settings.fx_remember_last {
+            self.settings
+                .fx_last
+                .insert(st.effect.id.clone(), st.effect.params.clone());
+        }
         let recorded = self.commit_bitmap_effect_here(st);
         if st.all_pages && st.edit.is_none() {
             self.add_bitmap_effect_on_all_pages(st.effect.clone(), recorded);

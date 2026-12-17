@@ -170,7 +170,8 @@ pub fn draw_preview(app: &App, painter: &Painter) {
         .iter()
         .map(|p| app.view.to_screen(*p))
         .collect();
-    pts.push(app.view.to_screen(at));
+    let constrain = painter.ctx().input(|i| app.constrain_held(&i.modifiers));
+    pts.push(app.view.to_screen(app.callout_point(at, constrain)));
     painter.add(egui::Shape::line(pts, Stroke::new(1.0, blue)));
 }
 

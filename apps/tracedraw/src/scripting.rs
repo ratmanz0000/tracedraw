@@ -3323,6 +3323,27 @@ mod tests {
         assert_eq!(a.engine.undo_label(), Some("Script"));
     }
 
+    /// #6393: a script that only reads works on the drawing as the app
+    /// holds it, with no copy made of it, and counts a page's objects
+    /// without listing them; one that changes the drawing still works on
+    /// a copy of its own, the app's drawing untouched until it is done.
+    #[test]
+    fn a_script_that_only_reads_makes_no_copy_of_the_drawing() {
+        use std::sync::Arc;
+        let mut a = app();
+        let five = "for (let i = 0; i < 5; i++) ActiveLayer.CreateRectangle(i * 12, 0, 10, 10);";
+        run(&mut a, five).expect("drawn");
+        let reads = "print(ActivePage.Shapes.Count);";
+        let reads = evaluate(host_for(&a, Trust::User), reads, None, None).expect("ran");
+        assert!(Arc::ptr_eq(&reads.inner.doc, &a.engine.shared_document()));
+        assert_eq!(reads.inner.output, vec!["5".to_string()]);
+        let writes = "ActiveLayer.CreateEllipse(0, 50, 10, 10);";
+        let writes = evaluate(host_for(&a, Trust::User), writes, None, None).expect("ran");
+        assert!(!Arc::ptr_eq(&writes.inner.doc, &a.engine.shared_document()));
+        assert_eq!(a.doc().pages[0].layers[0].shapes.len(), 5);
+        assert_eq!(writes.inner.doc.pages[0].layers[0].shapes.len(), 6);
+    }
+
     #[test]
     fn the_readme_example_draws_a_fan_of_bars() {
         // The JavaScript shown in README.md, word for word.
@@ -3874,6 +3895,33 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["um".to_string(), "two".to_string()]);
+    }
+
+    /// A range holding a group replaces in the texts the group holds
+    /// (#6439: both were skipped).
+    #[test]
+    fn replace_text_in_a_range_reaches_into_its_groups() {
+        let mut a = app();
+        run(
+            &mut a,
+            "const a = ActiveLayer.CreateArtisticText(0, 0, 'one', 'Arial', 12);\n\
+             const b = ActiveLayer.CreateArtisticText(0, 40, 'done', 'Arial', 12);\n\
+             new ShapeRange([a.id, b.id]).Group();\n\
+             ActiveLayer.CreateArtisticText(0, 80, 'one', 'Arial', 12);\n\
+             const g = ActiveLayer.Shapes.Item(1);\n\
+             print(new ShapeRange([g.id]).ReplaceText('one', 'um'));",
+        )
+        .map(|out| assert_eq!(out[0], "2", "both texts of the group"))
+        .unwrap();
+        let shapes = &a.doc().pages[0].layers[0].shapes;
+        let loose = shapes
+            .iter()
+            .find_map(|s| match &s.kind {
+                ShapeKind::Text { spans, .. } => Some(spans[0].text.clone()),
+                _ => None,
+            })
+            .expect("the loose text");
+        assert_eq!(loose, "one", "outside the range");
     }
 
     /// A range replaces only what it holds.

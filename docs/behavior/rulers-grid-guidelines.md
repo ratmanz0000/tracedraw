@@ -199,7 +199,9 @@ scale is the whole drawing's (#3450,
   `guidelines_copy_paste_in_place_and_take_the_transformations_docker`).
 - A click on the only selected guideline shows its rotation handles: a
   pivot where it was clicked and two curved arrows 70 px along it.
-  Dragging an arrow turns the guideline about the pivot in whole degrees;
+  Dragging an arrow turns the guideline about the pivot in whole degrees,
+  or with Shift held to the pointer's own angle (#5847,
+  `pick_drag_tests::shift_turns_a_guideline_to_any_angle_while_rotating`);
   0 and 180 make it horizontal, 90 and 270 vertical. The pivot (the
   pointer shows the move arrows over it) can be dragged anywhere: it
   snaps as a drawing tool's point does (to objects' nodes and other

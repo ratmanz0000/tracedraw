@@ -23,6 +23,11 @@ pub mod picture_crop;
 pub mod plt;
 pub mod pmd_import;
 pub mod psd;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub mod scratch_stream;
 pub mod svg;
 pub mod svg_import;
 mod svg_text;

@@ -1796,7 +1796,8 @@ impl App {
     /// Options > Text > Spelling > Underline in every text (#5822): the
     /// underlines of the misspelled words of every text on the page in
     /// view, whatever tool is in use, the text being typed left out (it
-    /// has its own). Worked out once per drawing revision and page; only
+    /// has its own). Worked out once per drawing revision, page and fonts'
+    /// generation; only
     /// drawn on screen, never printed or exported.
     pub fn page_misspelled_marks(&self) -> std::rc::Rc<Vec<(Point, Point, f64)>> {
         let prefs = &self.settings.spelling;

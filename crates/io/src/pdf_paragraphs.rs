@@ -223,7 +223,15 @@ impl Block {
         }
         let first = self.first().clone();
         if self.lines.len() == 1 {
-            let lined = if (line.u - first.u).abs() < LINE_UP_MM {
+            // Arabic or Hebrew lines start at their right edge: lined up
+            // there, they are a right-to-left paragraph, whatever their
+            // left ends do (#6486). Taken for an indented first line, a
+            // justified paragraph whose lines end a little apart on the
+            // left broke into frames of two or three lines.
+            let rtl = has_rtl(&first.text()) && has_rtl(&line.text());
+            let lined = if rtl && (line.right - first.right).abs() < LINE_UP_MM {
+                Some((Lined::Right, 0.0))
+            } else if (line.u - first.u).abs() < LINE_UP_MM {
                 Some((Lined::Left, 0.0))
             } else if first.u - line.u > LINE_UP_MM && first.u - line.u < 4.0 * em {
                 // An indented first line.
@@ -1042,6 +1050,22 @@ fn frame_of(
             }
         }
         Lined::Centre => TextAlign::Center,
+        // Right-to-left lines that also reach the left edge, but where a
+        // paragraph ends, are justified (#6486). A word processor leaves
+        // their left ends a little apart, more than left-to-right ones.
+        Lined::Right if has_rtl(&first.text()) => {
+            let left = first.right - width;
+            let full: Vec<f64> = (0..block.lines.len() - 1)
+                .filter(|&i| !block.ends_paragraph(i, width))
+                .map(|i| block.lines[i].u)
+                .collect();
+            let reach = full.iter().filter(|&&u| u - left < 0.4 * em).count();
+            if full.len() >= 2 && reach == full.len() {
+                TextAlign::Justify
+            } else {
+                TextAlign::Right
+            }
+        }
         Lined::Right => TextAlign::Right,
     };
     // Tries: the lines run on with the file's breaks found again by the
@@ -1338,6 +1362,51 @@ mod tests {
         let (mut p, mut widths) = page(&[("word", 20.0, 250.0, 10.0), ("other", 20.0, 260.0, 10.0)]);
         join_line_pieces(&mut p.shapes, &mut widths, &HashMap::new());
         assert_eq!(texts(&p).len(), 2);
+    }
+
+    /// Arabic lines lined up on their right edge, their left ends a
+    /// little apart as a word processor justifies them, make one
+    /// justified frame (#6486): taken for an indented first line, the
+    /// paragraph broke into frames of two or three lines.
+    #[test]
+    fn justified_arabic_lines_make_one_frame() {
+        let w = "\u{627}\u{644}\u{642}\u{648}\u{629} ";
+        let full = w.repeat(9);
+        let end = w.repeat(2);
+        let lefts = [31.84, 30.57, 30.66, 31.93, 30.57, 30.66, 31.84];
+        let mut rows: Vec<(String, f64, f64, f64)> = lefts
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| {
+                (
+                    full.trim_end().to_string(),
+                    l,
+                    250.0 - 4.9 * i as f64,
+                    184.3 - l,
+                )
+            })
+            .collect();
+        rows.push((end.trim_end().to_string(), 155.3, 250.0 - 4.9 * 7.0, 29.0));
+        let rows: Vec<(&str, f64, f64, f64)> = rows
+            .iter()
+            .map(|(t, x, y, w)| (t.as_str(), *x, *y, *w))
+            .collect();
+        let (p, widths) = page(&rows);
+        let mut pages = vec![p];
+        make_paragraphs(&mut pages, &widths, &HashMap::new());
+        assert_eq!(pages[0].shapes.len(), 1, "{:?}", texts(&pages[0]));
+        let ShapeKind::Text {
+            frame: Some(f),
+            align,
+            ..
+        } = &pages[0].shapes[0].kind
+        else {
+            panic!("not a frame");
+        };
+        assert_eq!(*align, TextAlign::Justify);
+        // The frame ends on the lines' right edge.
+        let right = (pages[0].shapes[0].transform * Point::new(f.width, 0.0)).x;
+        assert!((right - 184.3).abs() < 0.5, "{right}");
     }
 
     /// The pieces a line is drawn in, cut in the middle of words, become

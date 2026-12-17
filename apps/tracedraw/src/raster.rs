@@ -708,6 +708,25 @@ impl RetentionPressure {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn curve_budget(budget: RetentionBudget) -> usize {
+    match budget {
+        RetentionBudget::Critical => 0,
+        RetentionBudget::Reduced => 8 << 20,
+        RetentionBudget::Separate => 24 << 20,
+        RetentionBudget::Shared => 64 << 20,
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn curve_retention_yields_to_visible_textures() {
+    use RetentionBudget::*;
+    assert_eq!(curve_budget(Critical), 0);
+    assert!(curve_budget(Reduced) < curve_budget(Separate));
+    assert!(curve_budget(Separate) < curve_budget(Shared));
+}
+
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
 fn retained_texture_budget(_ctx: &Context) -> RetentionBudget {
     // Read /proc or ask the OS off the frame thread. One watcher serves all
@@ -728,6 +747,8 @@ fn retained_texture_budget(_ctx: &Context) -> RetentionBudget {
                             tracedraw_render::render_memory_headroom().map(|bytes| bytes as u64),
                             cfg!(target_pointer_width = "64"),
                         );
+                        let available = curve_budget(budget).saturating_sub(DRAG_BYTES.load(Ordering::Relaxed));
+                        tracedraw_render::set_quick_curve_budget(available);
                         if BUDGET.swap(budget as u8, Ordering::Relaxed) != budget as u8 {
                             ctx.request_repaint();
                         }
@@ -1000,11 +1021,10 @@ pub struct Raster {
     /// picture of it is followed by a full-quality one once the view
     /// rests (#4902).
     draft_fills: Option<(u64, PageId, tracedraw_render::DraftQuality, bool)>,
-    /// What the page's objects cover (page mm), with the revision it was
-    /// measured at: a page beside the current one shows its objects off
-    /// the page too, and measuring them every frame would cost time
-    /// (#2055).
-    pub content: Option<(u64, Option<tracedraw_core::geometry::Rect>)>,
+    /// What the page's objects cover (page mm), keyed by revision and
+    /// page: navigating to another spread can reuse the current raster
+    /// for a different page without changing the drawing.
+    pub content: Option<(u64, PageId, Option<tracedraw_core::geometry::Rect>)>,
     /// The copy of the drawing the last render on a thread took, with
     /// its revision: the next renders of the same drawing (every step of
     /// a zoom) share it instead of copying the drawing again on the
@@ -1277,6 +1297,39 @@ struct MoveLayers {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static DRAG_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DragPlanes {
+    background: TextureHandle,
+    foreground: TextureHandle,
+    shift: (i64, i64),
+    bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DragPlanes {
+    fn drop(&mut self) {
+        DRAG_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drag_bytes([w, h]: [usize; 2], [l, t, r, b]: [usize; 4], limit: usize) -> Option<usize> {
+    if l >= r || t >= b || r > w || b > h { return None; }
+    let bytes = w.checked_mul(h)?.checked_add((r - l).checked_mul(b - t)?)?.checked_mul(4)?;
+    (bytes <= limit).then_some(bytes)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn drag_budget_counts_cropped_alpha_and_rejects_overflow() {
+    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], 424), Some(424));
+    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], 423), None);
+    assert_eq!(drag_bytes([usize::MAX, 2], [0, 0, 1, 1], usize::MAX), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::large_enum_variant)]
 enum MoveLayersState {
     /// The drag cannot be shown so: drawn as before.
@@ -1295,6 +1348,7 @@ enum MoveLayersState {
         /// the shift it was laid with, so the next frame only redraws
         /// where the objects were and where they go.
         shown: Option<(Key, i64, i64)>,
+        planes: Option<DragPlanes>,
     },
 }
 
@@ -1474,7 +1528,7 @@ fn cancelled_move_layer_never_supplies_pixels_for_the_next_view() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn move_areas(
+fn disjoint_move_areas(
     opts: &RenderOptions,
     damage: [tracedraw_core::geometry::Rect; 2],
 ) -> Option<Vec<[u32; 4]>> {
@@ -1504,10 +1558,18 @@ fn move_areas(
             ].into_iter().filter(|[x, y, end_x, end_y]| x < end_x && y < end_y));
         }
     }
+    Some(areas)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn move_areas(
+    opts: &RenderOptions, damage: [tracedraw_core::geometry::Rect; 2],
+) -> Option<Vec<[u32; 4]>> {
+    let mut areas = disjoint_move_areas(opts, damage)?;
     let touched = areas.iter()
         .map(|a| u64::from(a[2] - a[0]) * u64::from(a[3] - a[1]))
         .sum::<u64>();
-    let pixels = w as u64 * h as u64;
+    let pixels = u64::from(opts.width) * u64::from(opts.height);
     if touched > pixels / 4 {
         // A close-up move often exceeds a quarter of the viewport. Render
         // one compact region instead of paying setup for up to five pieces.
@@ -1516,6 +1578,7 @@ fn move_areas(
         ])?;
         let combined = u64::from(bounds[2] - bounds[0]) * u64::from(bounds[3] - bounds[1]);
         if combined > pixels / 2 {
+            if touched <= pixels / 2 { return Some(areas); }
             if edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace",
                     "move patch fallback touched={touched} combined={combined} pixels={pixels}");
@@ -1541,17 +1604,12 @@ fn move_patches(
     let areas = move_areas(opts, damage)?;
     let mut patches = Vec::with_capacity(areas.len());
     if !areas.is_empty() {
-        tracedraw_render::visit_pan_patches(doc, page, opts, &areas, cancel, prepared, |[x, y], patch| {
-            let [x0, y0, x1, y1] = *areas.get(patches.len())?;
-            if [x, y] != [x0, y0] || [patch.width(), patch.height()] != [x1 - x0, y1 - y0] {
-                return None;
-            }
+        tracedraw_render::visit_move_tiles(doc, page, opts, &areas, cancel, prepared, |[x, y], patch| {
             patches.push(MovePatch { at: [x as usize, y as usize], pixels: try_to_image(&patch, lut)? });
             Some(())
         })?;
     }
-    (patches.len() == areas.len() && !cancel.load(std::sync::atomic::Ordering::Relaxed))
-        .then_some(patches)
+    (!cancel.load(std::sync::atomic::Ordering::Relaxed)).then_some(patches)
 }
 
 /// Update the CPU seed on the render thread. The same patches are later
@@ -2959,6 +3017,7 @@ impl Raster {
                         moved,
                         reach,
                         shown: None,
+                        planes: None,
                     };
                 }
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -3027,6 +3086,25 @@ impl Raster {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn paint_move_planes(&self, painter: &egui::Painter, id: TextureId, at: Rect, clip: Rect) -> bool {
+        let Some(MoveLayersState::Ready { reach, planes: Some(pair), .. }) =
+            self.move_layers.as_ref().map(|layers| &layers.state) else { return false; };
+        if id != pair.background.id() { return false; }
+        let [w, h] = pair.background.size();
+        let [fw, fh] = pair.foreground.size();
+        let sx = at.width() / w as f32;
+        let sy = at.height() / h as f32;
+        let offset = egui::vec2((reach[0] as f32 + pair.shift.0 as f32) * sx,
+            (reach[1] as f32 + pair.shift.1 as f32) * sy);
+        let dest = Rect::from_min_size(at.min + offset, egui::vec2(fw as f32 * sx, fh as f32 * sy));
+        let painter = painter.with_clip_rect(clip.intersect(at));
+        let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        painter.image(id, at, uv, egui::Color32::WHITE);
+        painter.image(pair.foreground.id(), dest, uv, egui::Color32::WHITE);
+        true
+    }
+
     /// A frame of a live move shown from [`MoveLayers`] (#5757): when
     /// the drag only moves (no scale, turn or slant), the picture shown is
     /// of the same view, and [`tracedraw_render::moves_as_a_layer`] says
@@ -3056,10 +3134,16 @@ impl Raster {
         if !no_window || !moves_only || key.focus.is_some() || self.follows_zoom || self.defer || self.texture.is_none() {
             return None;
         }
+        #[cfg(not(test))]
+        let limit = if self.drag_backdrop_enabled && self.strict_sharp {
+            curve_budget(retained_texture_budget(ctx))
+        } else { 0 };
+        #[cfg(test)]
+        let limit = 0;
         let shown_key = self.key.clone();
         let layers = self.ensure_move_layers(ctx, doc, page, key, vt, ids, set)?;
         layers.last_move = Some((tx, ty));
-        let MoveLayersState::Ready { base, moved, reach, shown } = &mut layers.state else {
+        let MoveLayersState::Ready { base, moved, reach, shown, planes } = &mut layers.state else {
             return None;
         };
         let (w, h) = (key.size.0 as usize, key.size.1 as usize);
@@ -3067,6 +3151,34 @@ impl Raster {
             return None;
         }
         let (dx, dy) = device_shift(vt, tx, ty);
+        use std::sync::atomic::Ordering::Relaxed;
+        let device = screen.size() * ctx.pixels_per_point();
+        if limit == 0 || DRAG_BYTES.load(Relaxed) > limit || w.max(h) > ctx.input(|i| i.max_texture_side)
+            || (device.x - w as f32).abs() > 0.5
+            || (device.y - h as f32).abs() > 0.5 {
+            *planes = None;
+        } else if planes.is_none() {
+            if let Some(bytes) = drag_bytes(base.size, *reach, limit) {
+                if let Some(crop) = crop_pan_viewport(moved, reach.map(|v| v as u32)) {
+                    if DRAG_BYTES.fetch_update(Relaxed, Relaxed, |used| {
+                        used.checked_add(bytes).filter(|&sum| sum <= limit)
+                    }).is_ok() {
+                        *planes = Some(DragPlanes {
+                            background: ctx.load_texture("Drag base", base.clone(), TextureOptions::NEAREST),
+                            foreground: ctx.load_texture("Drag object", crop, TextureOptions::NEAREST),
+                            shift: (dx, dy), bytes,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(pair) = planes {
+            pair.shift = (dx, dy);
+            *shown = None;
+            let id = pair.background.id();
+            if let Some(job) = self.job.take() { job.cancel.store(true, Relaxed); }
+            return Some((id, screen));
+        }
         let now = placed(*reach, dx, dy, w, h);
         // Over the last of these frames, still shown: only where the
         // objects were and where they are now.
@@ -9672,7 +9784,11 @@ mod tests {
         let patches = draw([first, R::new(12., 22., 82., 55.)]).unwrap();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].pixels.size, [80, 43]);
-        assert!(draw([first, R::new(0., 0., 95., 95.)]).is_none());
+        let large = [first, R::new(0., 0., 95., 95.)];
+        assert!(draw(large).is_none());
+        assert!(!disjoint_move_areas(&opts, large).unwrap().is_empty());
+        let distant = [R::new(0., 0., 35., 35.), R::new(65., 65., 100., 100.)];
+        assert_eq!(draw(distant).unwrap().len(), 2);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

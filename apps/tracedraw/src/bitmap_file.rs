@@ -2047,6 +2047,68 @@ mod tests {
     use tracedraw_core::geometry::Rect;
     use tracedraw_core::{Command, ShapeId};
 
+    /// A Lab TIFF whose strips lie apart, padding between them, reads
+    /// each strip from its own offset (#6601: the rows were read as one
+    /// run from the first strip, taking the padding for pixels).
+    #[test]
+    fn a_lab_tiff_with_strips_apart_reads_each_strip_from_its_place() {
+        // Two rows of two pixels, L* a* b*: a strip a row, 6 bytes of
+        // padding between them.
+        let rows: [[u8; 6]; 2] = [[255, 0, 0, 128, 0, 0], [0, 0, 0, 64, 40, 216]];
+        let mut out = b"II*\0\0\0\0\0".to_vec();
+        let bits_at = out.len() as u32;
+        for _ in 0..3 {
+            out.extend_from_slice(&8u16.to_le_bytes());
+        }
+        let first = out.len() as u32;
+        out.extend_from_slice(&rows[0]);
+        out.extend_from_slice(&[0xAA; 6]);
+        let second = out.len() as u32;
+        out.extend_from_slice(&rows[1]);
+        let offsets_at = out.len() as u32;
+        out.extend_from_slice(&first.to_le_bytes());
+        out.extend_from_slice(&second.to_le_bytes());
+        let counts_at = out.len() as u32;
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        let ifd = out.len() as u32;
+        out[4..8].copy_from_slice(&ifd.to_le_bytes());
+        let tags: [(u16, u16, u32, u32); 10] = [
+            (256, 4, 1, 2),
+            (257, 4, 1, 2),
+            (258, 3, 3, bits_at),
+            (259, 3, 1, 1),
+            (262, 3, 1, 8),
+            (273, 4, 2, offsets_at),
+            (277, 3, 1, 3),
+            (278, 4, 1, 1),
+            (279, 4, 2, counts_at),
+            (284, 3, 1, 1),
+        ];
+        out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for (tag, ty, count, value) in tags {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let back = read_lab_tiff(&out, u64::MAX).expect("the strips read");
+        assert_eq!(back.mode, FileMode::Lab);
+        let want = |px: &[u8]| {
+            let [r, g, b] = crate::bitmap_modes::lab_to_rgb([
+                f32::from(px[0]) * 100.0 / 255.0,
+                f32::from(px[1] as i8),
+                f32::from(px[2] as i8),
+            ]);
+            image::Rgba([r, g, b, 255])
+        };
+        assert_eq!(*back.rgba.get_pixel(0, 0), want(&rows[0][0..3]));
+        assert_eq!(*back.rgba.get_pixel(1, 0), want(&rows[0][3..6]));
+        assert_eq!(*back.rgba.get_pixel(0, 1), want(&rows[1][0..3]));
+        assert_eq!(*back.rgba.get_pixel(1, 1), want(&rows[1][3..6]));
+    }
+
     /// A little-endian TIFF of uncompressed strips: `spp` samples of
     /// `bps` bits, `photometric`, chunky or planar, with `extra` as its
     /// ExtraSamples, `rows` rows a strip (#4036).

@@ -1059,9 +1059,9 @@ class ShapeRange extends __Geo {
 }
 // A live collection of shapes (a layer's, a page's, a group's).
 class Shapes {
-  constructor(source) { this.src = source; }
+  constructor(source, count) { this.src = source; this.count = count; }
   get _list() { return this.src(); }
-  get Count() { return this._list.length; }
+  get Count() { return this.count ? this.count() : this._list.length; }
   Item(IndexOrName) { return __itemOf(this._list, IndexOrName); }
   All() { return new ShapeRange(this._list); }
   Range(IndexArray) { const l = this._list; return new ShapeRange([].concat(IndexArray).map(i => l[i - 1]).filter(i => i !== undefined)); }
@@ -1273,7 +1273,7 @@ class Page {
   get _p() { return __call('vg_page', { page: this.id }); }
   get Layers() { return new Layers(this.id); }
   get AllLayers() { const p = this._p; const ids = p.layers.concat(p.master); return { Count: ids.length, Item: (i) => new Layer(ids[i - 1]), [Symbol.iterator]: () => __iter(ids.map(i => new Layer(i))) }; }
-  get Shapes() { const id = this.id; return new Shapes(() => __call('page_shapes', { page: id }).ids); }
+  get Shapes() { const id = this.id; return new Shapes(() => __call('page_shapes', { page: id }).ids, () => __call('page_shape_count', { page: id }).count); }
   get SelectableShapes() {
     const id = this.id;
     return new Shapes(() => __call('vg_page', { page: id }).layers

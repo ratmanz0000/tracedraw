@@ -28,6 +28,12 @@ pub(crate) const HISTORY_LEN: usize = 10;
 /// version being built.
 pub(crate) const RELEASES: &[Release] = &[
     Release {
+        version: "0.61.1",
+        date: "2026-12-16",
+        title: "welcome.news.v0_61_1_title",
+        body: "welcome.news.v0_61_1_body",
+    },
+    Release {
         version: "0.61.0",
         date: "2026-12-15",
         title: "welcome.news.v0_61_0_title",
@@ -80,12 +86,6 @@ pub(crate) const RELEASES: &[Release] = &[
         date: "2026-12-01",
         title: "welcome.news.v0_56_0_title",
         body: "welcome.news.v0_56_0_body",
-    },
-    Release {
-        version: "0.55.1",
-        date: "2026-12-01",
-        title: "welcome.news.v0_55_1_title",
-        body: "welcome.news.v0_55_1_body",
     },
 ];
 
@@ -324,7 +324,27 @@ fn recent_documents(app: &mut App, ui: &mut Ui, phone: bool) {
     let table = !phone && ui.available_width() >= TABLE_MIN_WIDTH && !recent.is_empty();
     let tz = jiff::tz::TimeZone::system();
     let look = RowLook { table, tz: &tz };
-    if phone {
+    if app.settings.recent_as_tiles && !recent.is_empty() {
+        // Options > General: large thumbnails in a grid (D#5496).
+        let mut tiles = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                for p in &recent {
+                    actions.push((recent_tile(app, ui, p), p));
+                }
+            });
+        };
+        if phone {
+            tiles(ui);
+        } else {
+            let height = (ui.available_height() - clear - 12.0).max(RECENT_TILE.y);
+            egui::ScrollArea::vertical()
+                .id_salt("welcome_recent_list")
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, tiles);
+        }
+    } else if phone {
         for p in &recent {
             actions.push((recent_row(app, ui, p, &look), p));
         }
@@ -391,6 +411,10 @@ const WELCOME_SIDE_MARGIN: f32 = 24.0;
 const RECENT_ROW: egui::Vec2 = egui::vec2(380.0, 56.0);
 /// The recent documents' thumbnail.
 const RECENT_THUMB: egui::Vec2 = egui::vec2(64.0, 48.0);
+/// The size of a recent document's tile in the grid (D#5496).
+const RECENT_TILE: egui::Vec2 = egui::vec2(168.0, 158.0);
+/// The tile's thumbnail.
+const TILE_THUMB: egui::Vec2 = egui::vec2(160.0, 120.0);
 /// The room the remove button takes at a row's right.
 const RECENT_X: f32 = 20.0;
 /// The width from which the recent documents show as a table (#1675).
@@ -580,14 +604,28 @@ fn recent_row(app: &mut App, ui: &mut Ui, path: &std::path::Path, look: &RowLook
             Tokens::text_dim(),
         );
     }
+    let xr = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - X / 2.0 - 4.0, rect.center().y),
+        egui::vec2(X, X),
+    );
+    recent_actions(app, ui, path, resp, on_row.then_some(xr), exists)
+}
+
+/// What the pointer asks of a recent document's row or tile: the x at
+/// `remove` (shown while the pointer is on it), Remove from List in the
+/// right-click menu, or a click that opens it.
+fn recent_actions(
+    app: &mut App,
+    ui: &mut Ui,
+    path: &std::path::Path,
+    resp: egui::Response,
+    remove: Option<egui::Rect>,
+    exists: bool,
+) -> RecentAction {
     let mut action = RecentAction::None;
     // The x shows only while the pointer is on the row; added after the
     // row, it takes the click before the row does.
-    if on_row {
-        let xr = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - X / 2.0 - 4.0, rect.center().y),
-            egui::vec2(X, X),
-        );
+    if let Some(xr) = remove {
         let x = ui
             .interact(xr, remove_recent_id(path), egui::Sense::click())
             .rich_tip(crate::ui::tips::keyed("welcome.remove_recent"));
@@ -635,6 +673,70 @@ fn recent_row(app: &mut App, ui: &mut Ui, path: &std::path::Path, look: &RowLook
     action
 }
 
+/// One recent drawing as a tile of the grid: a large thumbnail (a blank
+/// page when it has none) over its name; a missing file is greyed out.
+/// The x at the top right and the right-click menu take it off the list
+/// as on a row.
+fn recent_tile(app: &mut App, ui: &mut Ui, path: &std::path::Path) -> RecentAction {
+    let exists = crate::file_presence::exists(path, Some(ui.ctx()));
+    let thumb = if exists {
+        app.recent_thumbnail(ui.ctx(), path)
+    } else {
+        None
+    };
+    let (rect, _) = ui.allocate_exact_size(RECENT_TILE, egui::Sense::hover());
+    let resp = ui.interact(rect, recent_row_id(path), egui::Sense::click());
+    let on_tile = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    if exists && on_tile {
+        painter.rect_filled(rect, 2.0, Tokens::tool_hover());
+    }
+    let frame = egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), TILE_THUMB);
+    painter.rect_filled(frame, 0.0, egui::Color32::WHITE);
+    if let Some(t) = &thumb {
+        let size = t.size_vec2();
+        let scale = (TILE_THUMB.x / size.x.max(1.0)).min(TILE_THUMB.y / size.y.max(1.0));
+        let r = egui::Rect::from_center_size(frame.center(), size * scale);
+        painter.image(
+            t.id(),
+            r,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    painter.rect_stroke(
+        frame,
+        0.0,
+        egui::Stroke::new(1.0, Tokens::border()),
+        egui::StrokeKind::Inside,
+    );
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let color = if exists {
+        Tokens::text()
+    } else {
+        Tokens::text_dim()
+    };
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(frame.left(), frame.bottom()),
+        egui::pos2(frame.right(), rect.bottom()),
+    );
+    painter.with_clip_rect(clip).text(
+        egui::pos2(frame.center().x, frame.bottom() + 6.0),
+        egui::Align2::CENTER_TOP,
+        name,
+        egui::FontId::proportional(12.0),
+        color,
+    );
+    let xr = egui::Rect::from_min_size(
+        egui::pos2(frame.right() - RECENT_X - 2.0, frame.top() + 2.0),
+        egui::vec2(RECENT_X, RECENT_X),
+    );
+    recent_actions(app, ui, path, resp, on_tile.then_some(xr), exists)
+}
+
 fn workspace(app: &mut App, ui: &mut Ui) {
     ui.horizontal_top(|ui| {
         ui.add_space(24.0);
@@ -650,6 +752,11 @@ fn workspace(app: &mut App, ui: &mut Ui) {
                     crate::app::Workspace::Lite,
                     "menu.window.workspace_lite",
                     "welcome.ws_lite_desc",
+                ),
+                (
+                    crate::app::Workspace::Essential,
+                    "menu.window.workspace_essential",
+                    "welcome.ws_essential_desc",
                 ),
                 (
                     crate::app::Workspace::Classic,

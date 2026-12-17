@@ -445,6 +445,7 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     crate::pixel_edit_app::draw(app, painter);
     let doc: &Document = app.doc();
     draw_text_frames(app, painter, preview);
+    draw_typed_measure(app, painter);
 
     // The objects drawn where the drag takes them: a dashed frame stays
     // at the selection's box as it was, to judge the change by (#3949).
@@ -486,6 +487,7 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     draw_grid_axis_controls(app, painter);
     draw_anchors(app, painter);
     draw_fountain_handles(app, painter);
+    draw_transparency_slider(app, painter);
     draw_pattern_handles(app, painter);
     draw_shadow_handles(app, painter);
     draw_shadow_edge_hint(app, painter);
@@ -524,6 +526,16 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
         if let Some(p) = app.pointer_page {
             draw_text_tool_path_hover(app, painter, p);
         }
+    }
+    // 3-Point Curve by clicks (#6287): the chord from its first click to
+    // the pointer, until the second click.
+    if let (Some(a), Some(b), Drag::None) = (app.three_point_first, app.pointer_page, &app.drag) {
+        haloed_polyline(
+            painter,
+            &[view.to_screen(a), view.to_screen(b)],
+            false,
+            Color32::BLACK,
+        );
     }
     // 3-point tools: base segment waiting for the third click, previewed to the pointer.
     if let (Some((a, b)), Some(c)) = (app.three_point_base, app.pointer_page) {
@@ -1470,6 +1482,11 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         tracedraw_render::set_wire_layer_colors(app.settings.wire_layer_colors);
         app.raster.borrow_mut().invalidate();
     }
+    // Wireframe without the steps of blends and contours (#6180).
+    if tracedraw_render::simple_wireframe() != app.settings.simple_wireframe {
+        tracedraw_render::set_simple_wireframe(app.settings.simple_wireframe);
+        app.raster.borrow_mut().invalidate();
+    }
     // Long curves drawn simplified while the view moves (#4925).
     if tracedraw_render::quick_curves() != app.settings.quick_curves {
         tracedraw_render::set_quick_curves(app.settings.quick_curves);
@@ -1752,9 +1769,13 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             }
         }
     }
-    let mut live_ready = false;
     #[cfg(not(target_arch = "wasm32"))]
-    let replayed = !direct_active && strict_sharp && {
+    let moved_on_gpu = main.is_some_and(|(id, at)| app.raster.borrow().paint_move_planes(painter, id, at, rect));
+    #[cfg(target_arch = "wasm32")]
+    let moved_on_gpu = false;
+    let mut live_ready = moved_on_gpu;
+    #[cfg(not(target_arch = "wasm32"))]
+    let replayed = !moved_on_gpu && !direct_active && strict_sharp && {
         let raster = app.raster.borrow();
         raster.cached_mosaic(view, painter.ctx().pixels_per_point(), rect).is_some_and(|clips| {
             for &(tex, at, clip) in clips {
@@ -1764,7 +1785,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         })
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if !direct_active && strict_sharp && !replayed {
+    if !moved_on_gpu && !direct_active && strict_sharp && !replayed {
         let ppp = painter.ctx().pixels_per_point();
         let mut raster = app.raster.borrow_mut();
         let full = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -1898,7 +1919,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     if replayed || (!strict_sharp && main.is_some() && !app.raster.borrow().drawing()) {
         app.raster.borrow_mut().opening_preview = None;
     }
-    if let Some((tex, at)) = main.filter(|_| !strict_sharp) {
+    if let Some((tex, at)) = main.filter(|_| !strict_sharp && !moved_on_gpu) {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut cover_border = !app.raster.borrow().picture_at_zoom(view.zoom);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2330,10 +2351,14 @@ fn dashed_selection_line(painter: &Painter, pts: &[Pos2]) {
 /// default outline (at least one pixel wide; the selection colour when new
 /// objects get no outline), so the preview looks like the result.
 /// Over it, a black line on a white one, so the shape's edge shows on
-/// any outline and any colour under it (#670).
+/// any outline and any colour under it (#670). In Wireframe the outline
+/// is one pixel wide, as the shape will show once drawn (#6516).
 fn draw_creation_preview(app: &App, painter: &Painter, path: &BezPath) {
     let view = &app.view;
     let stroke = match &app.default_stroke() {
+        // Wireframe draws every outline one pixel wide: the shape being
+        // drawn too, not at its outline's width (#6516).
+        Some(s) if app.wireframe => EStroke::new(1.0, to_color32(s.color)),
         Some(s) => EStroke::new((s.width as f32 * view.zoom).max(1.0), to_color32(s.color)),
         None => EStroke::new(1.0, Tokens::SELECTION),
     };
@@ -2836,6 +2861,33 @@ fn draw_pattern_handles(app: &App, painter: &Painter) {
         painter.circle_filled(q, 4.5, Color32::WHITE);
         painter.circle_stroke(q, 4.5, line);
     }
+}
+
+/// The on-page transparency slider under the selection (an option,
+/// #6412): a track that fills from the left as the amount grows, a round
+/// knob at the amount, and the amount in percent beside it.
+fn draw_transparency_slider(app: &App, painter: &Painter) {
+    let Some((a, b, amount)) = app.transparency_slider() else {
+        return;
+    };
+    let line = EStroke::new(1.0, Tokens::SELECTION);
+    let track = egui::Rect::from_min_max(a - egui::vec2(0.0, 2.5), b + egui::vec2(0.0, 2.5));
+    painter.rect_filled(track, 2.0, Color32::WHITE);
+    let knob = egui::pos2(a.x + (b.x - a.x) * (amount / 100.0) as f32, a.y);
+    painter.rect_filled(
+        egui::Rect::from_min_max(track.min, egui::pos2(knob.x, track.max.y)),
+        2.0,
+        Color32::from_gray(90),
+    );
+    painter.rect_stroke(track, 2.0, line, egui::StrokeKind::Outside);
+    painter.circle(knob, 6.0, Color32::WHITE, line);
+    painter.text(
+        egui::pos2(b.x + 10.0, b.y),
+        egui::Align2::LEFT_CENTER,
+        format!("{amount:.0}%"),
+        egui::FontId::proportional(12.0),
+        Tokens::SELECTION,
+    );
 }
 
 /// Interactive Fill: the fill's nodes as the reference shows them (#330):
@@ -3828,6 +3880,21 @@ fn draw_along_path(app: &App, painter: &Painter, start: Point, current: Point) {
     for (pts, _) in flatten(&line, &app.view) {
         dashed_polyline(painter, &pts, stroke, 4.0, 3.0);
     }
+    // The text's middle held on one of the path's centres (#6488).
+    if let Some(mark) = app.along_path_centre_mark(start, current) {
+        let at = app.view.to_screen(mark);
+        let red = Color32::from_rgb(220, 30, 30);
+        painter.circle_stroke(at, 5.0, EStroke::new(3.0, Color32::from_white_alpha(220)));
+        painter.circle_stroke(at, 5.0, EStroke::new(1.5, red));
+        painter.line_segment(
+            [at - egui::vec2(8.0, 0.0), at + egui::vec2(8.0, 0.0)],
+            EStroke::new(1.0, red),
+        );
+        painter.line_segment(
+            [at - egui::vec2(0.0, 8.0), at + egui::vec2(0.0, 8.0)],
+            EStroke::new(1.0, red),
+        );
+    }
     if let Some(ft) = app.along_path_settings(start, current) {
         let u = app.units;
         let text = format!(
@@ -4494,6 +4561,33 @@ fn draw_pending_text_link(app: &App, painter: &Painter, pointer: Option<Pos2>) {
     painter.circle_filled(from, 2.5, Tokens::SELECTION);
 }
 
+/// A measure being typed while drawing (#6290), in a small box beside
+/// the pointer, with the drawing's unit when none was typed.
+fn draw_typed_measure(app: &App, painter: &Painter) {
+    if !app.typing_measure() {
+        return;
+    }
+    let Some(at) = app.pointer_page.map(|p| app.view.to_screen(p)) else {
+        return;
+    };
+    let text = format!("{} ({})", app.typed_measure.replace('\t', "; "), app.units.id());
+    let galley = painter.layout_no_wrap(
+        text,
+        egui::FontId::proportional(12.0),
+        Color32::BLACK,
+    );
+    let pos = at + egui::vec2(16.0, 16.0);
+    let r = ERect::from_min_size(pos, galley.size()).expand2(egui::vec2(5.0, 3.0));
+    painter.rect(
+        r,
+        3.0,
+        Color32::from_rgb(255, 255, 225),
+        EStroke::new(1.0, Color32::from_gray(90)),
+        epaint::StrokeKind::Inside,
+    );
+    painter.galley(pos, galley, Color32::BLACK);
+}
+
 /// The hint an empty paragraph text frame shows on screen, in grey in
 /// the middle of the frame: what to do with it. Only where the frame is
 /// large enough on screen to hold it; never printed or exported, as the
@@ -4563,13 +4657,19 @@ fn draw_text_frames(app: &App, painter: &Painter, preview: Option<Affine>) {
         let color = text_frame_color(f, overflow);
         if outline {
             // Keep the uncut path so the dash phase does not shift when panning.
-            egui::Shape::dashed_line_many(
-                &[pts[0], pts[1], pts[2], pts[3], pts[0]],
-                EStroke::new(1.0, color),
-                4.0,
-                3.0,
-                &mut dashes,
-            );
+            let stroke = EStroke::new(1.0, color);
+            if let Some(parts) = &f.outline {
+                for part in parts {
+                    let line: Vec<_> = part.iter().map(|p| app.view.to_screen(*p)).collect();
+                    if line.len() > 1 && line.iter().all(|p| p.is_finite()) {
+                        egui::Shape::dashed_line_many(&line, stroke, 4.0, 3.0, &mut dashes);
+                    }
+                }
+            } else {
+                egui::Shape::dashed_line_many(
+                    &[pts[0], pts[1], pts[2], pts[3], pts[0]], stroke, 4.0, 3.0, &mut dashes,
+                );
+            }
             painter.extend(dashes.drain(..));
             if f.empty_hint {
                 draw_empty_frame_hint(painter, &pts);
@@ -7919,6 +8019,36 @@ mod tests {
         child.transform_by(placement);
         assert_eq!(outlines, flatten_with(&child.page_path(), tolerance, |p| p));
         assert_ne!(outlines, flatten_with(&scaled_existing, tolerance, |p| p));
+    }
+
+    /// In Wireframe the shape being drawn shows its outline one pixel
+    /// wide, as it will once drawn; zoomed in, it showed at the outline's
+    /// width (#6516).
+    #[test]
+    fn the_shape_being_drawn_in_wireframe_has_a_thin_outline() {
+        let ctx = egui::Context::default();
+        let mut app = App::headless();
+        app.view.zoom = 60.0;
+        let path = tracedraw_core::geometry::Shape::to_path(&Rect::new(0.0, 0.0, 10.0, 10.0), 0.1);
+        let mut widest = |app: &App| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_creation_preview(app, ui.painter(), &path);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Path(p) => Some(p.stroke.width),
+                    egui::Shape::LineSegment { stroke, .. } => Some(stroke.width),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let w = app.default_stroke().map_or(0.0, |s| s.width as f32 * 60.0);
+        assert!(w > 2.0, "wider than a pixel at this zoom: {w}");
+        assert!(widest(&app) > 2.0, "the outline's width in the normal view");
+        app.wireframe = true;
+        assert!(widest(&app) <= HALO_WIDTH, "{}", widest(&app));
     }
 
     /// Options > Display can hide the dashed outlines a selected clip

@@ -2266,6 +2266,22 @@ mod tests {
         assert!(st.prefs.marks.color_bars);
     }
 
+    /// A range far past the last page is cut to the pages there are, at
+    /// once, and a range naming none of them is refused (#6596).
+    #[test]
+    fn a_range_past_the_last_page_is_quick_and_one_naming_none_is_refused() {
+        let start = std::time::Instant::now();
+        assert_eq!(parse_pages("2-4000000000, 1", 2), vec![1, 0]);
+        assert!(start.elapsed().as_secs_f64() < 0.5, "{:?}", start.elapsed());
+        let app = app_with_two_pages();
+        let mut st = PublishState::new(&app);
+        st.pages = Pages::Range;
+        st.range = "3-4".into();
+        assert_eq!(st.problem(2), Some("publish.need_pages"));
+        st.range = "2-4".into();
+        assert_ne!(st.problem(2), Some("publish.need_pages"));
+    }
+
     #[test]
     fn page_ranges_are_clipped_before_pdf_validation_and_selection() {
         let app = app_with_two_pages();

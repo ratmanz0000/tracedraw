@@ -449,7 +449,9 @@ pub fn for_tool_with_ctrl(
             return ToolCursor::System(resize_icon(*handle));
         }
         if let Some(h) = pos
-            .filter(|_| matches!(app.drag, Drag::None) && app.three_point_base.is_none())
+            .filter(|_| matches!(app.drag, Drag::None)
+                    && app.three_point_base.is_none()
+                    && app.three_point_first.is_none())
             .and_then(|at| app.handle_at(at))
         {
             return ToolCursor::System(resize_icon(h));
@@ -500,6 +502,19 @@ pub fn for_tool_with_ctrl(
         // tool's sign (a click starts a new text, a drag a frame).
         Tool::Text if over_text(app, pos) => ToolCursor::IBeam,
         Tool::Text => ToolCursor::Badge(Tool::Text),
+        // A table's row or column pointer (#6359).
+        Tool::Pick
+            if pos.is_some_and(|at| {
+                app.any_table_header_at(app.view.to_page(at)).is_some()
+            }) =>
+        {
+            match pos.and_then(|at| app.any_table_header_at(app.view.to_page(at))) {
+                Some((_, tracedraw_core::table::TableHit::RowHeader(_))) => {
+                    ToolCursor::TableArrow { down: false }
+                }
+                _ => ToolCursor::TableArrow { down: true },
+            }
+        }
         Tool::Pick | Tool::FreeformPick if app.settings.crosshair_cursor => ToolCursor::Cross,
         Tool::Pick | Tool::FreeformPick => ToolCursor::System(egui::CursorIcon::Default),
         Tool::Shape => shape_cursor(app, pos),

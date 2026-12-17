@@ -256,6 +256,24 @@ pub fn store_install() -> bool {
     false
 }
 
+/// The page Help > Updates opens in a copy that its store updates. An
+/// Android copy installed by hand from the release page's APK is not on
+/// Google Play, whose page then said there was no such item (D#6540): it
+/// opens the release page instead, to download the newer APK from.
+#[cfg(target_os = "android")]
+pub fn store_page() -> &'static str {
+    if crate::android::installer::from_play() {
+        STORE_PAGE
+    } else {
+        RELEASES_PAGE
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn store_page() -> &'static str {
+    STORE_PAGE
+}
+
 /// The processor whose release files update this copy: its own
 /// (`arch`, as `std::env::consts::ARCH`), except a 32-bit Windows copy
 /// on a 64-bit (x86_64) Windows, which moves to the x86_64 build. The

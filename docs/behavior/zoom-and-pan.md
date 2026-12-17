@@ -104,7 +104,10 @@
   The strips of the edge are drawn together with the page's object boxes
   worked out once (`tracedraw_render::render_page_parts`, #5460), so an
   object that cannot reach a strip is passed over, and so is a plain
-  polygon with a flat shadow when neither it nor its shadow reaches it;
+  polygon with a flat shadow when neither it nor its shadow reaches it,
+  also when it has a live contour and nothing of its steps reaches it
+  either (#6297,
+  `render::tests::offscreen_contoured_shadows_are_left_out_without_changing_a_pixel`);
   a strip as large as a picture drawn in bands is drawn in bands
   (`render::tests::parts_skip_shadowed_polygons_that_cannot_reach_them`).
 - Light zoom (Options > Tools > Zoom/Pan, off at first; Help >

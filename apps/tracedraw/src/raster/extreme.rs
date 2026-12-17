@@ -412,6 +412,7 @@ struct ReturnFrame {
     pixels: Arc<egui::ColorImage>,
 }
 
+#[derive(Clone)]
 struct Translation {
     location: (usize, usize, tracedraw_core::ShapeId),
     from: super::Affine,
@@ -421,6 +422,9 @@ struct Translation {
 
 #[derive(Clone)]
 pub(super) struct UnderlaySeed {
+    // The certified path stores the previous identity without keeping
+    // its geometry alive. doc then owns the matching destination.
+    certified: Option<(std::sync::Weak<Document>, Translation)>,
     crop: Option<[u32; 4]>,
     incoming: ReturnSlot,
     outgoing: ReturnSlot,
@@ -452,6 +456,7 @@ impl UnderlaySeed {
             return None;
         }
         Some(Self {
+            certified: None,
             doc, key: key.clone(), area: raster.page_rect?, pixels: pixels.clone(), crop: None,
             incoming: old.undo_pixels.clone(), outgoing: Default::default(),
         })
@@ -531,14 +536,18 @@ impl UnderlaySeed {
     ) -> Option<(egui::ColorImage, &'static str)> {
         use std::sync::atomic::Ordering;
         if cancel.load(Ordering::Relaxed) { return None; }
-        // Exact equality also covers a move confined to an isolated GPU suffix.
-        if self.doc == *doc {
-            return Some((Arc::unwrap_or_clone(self.pixels), "unchanged"));
-        }
-        let change = single_translation(&self.doc, doc, self.key.page, !opts.wireframe)?;
+        let (source, change) = if let Some(proof) = self.certified {
+            if !Arc::ptr_eq(&self.doc, doc) || opts.wireframe { return None; }
+            proof
+        } else {
+            if self.doc == *doc {
+                return Some((Arc::unwrap_or_clone(self.pixels), "unchanged"));
+            }
+            (Arc::downgrade(&self.doc), single_translation(&self.doc, doc, self.key.page, !opts.wireframe)?)
+        };
         if cancel.load(Ordering::Relaxed) { return None; }
         let reverse = self.incoming.get().filter(|prior| {
-            prior.destination.ptr_eq(&Arc::downgrade(&self.doc))
+            prior.destination.ptr_eq(&source)
                 && prior.key.revision.checked_add(1) == Some(self.key.revision)
                 && prior.key.same_but_revision(&self.key) && prior.area == self.area
                 && prior.change.location == change.location
@@ -556,26 +565,38 @@ impl UnderlaySeed {
         if let Some(prior) = reverse {
             return Some((prior.pixels.as_ref().clone(), "reverse"));
         }
-        let areas = super::move_areas(opts, damage)?;
+        let areas = super::disjoint_move_areas(opts, damage)?;
         let mut image = Arc::unwrap_or_clone(pixels);
         if areas.is_empty() { return Some((image, "offscreen")); }
         let start = areas.iter().map(|a| a[1]).min()?;
         let end = areas.iter().map(|a| a[3]).max()?;
-        let rows = tracedraw_render::render_underlay_damage(
-            doc, page, opts, &areas, cancel, prepared,
-        )?;
-        if cancel.load(Ordering::Relaxed) { return None; }
-        let mut touched = 0u64;
-        for [x, y, right, bottom] in areas {
-            let clip = tiny_skia::IntRect::from_xywh(
-                i32::try_from(x).ok()?, i32::try_from(y - start).ok()?, right - x, bottom - y,
-            )?;
-            let patch = super::MovePatch {
-                at: [x as usize, y as usize],
-                pixels: super::try_to_image(&rows.clone_rect(clip)?, None)?,
-            };
-            super::apply_move_patches(&mut image, &[patch])?;
-            touched += u64::from(right - x) * u64::from(bottom - y);
+        let left = areas.iter().map(|a| a[0]).min()?;
+        let right = areas.iter().map(|a| a[2]).max()?;
+        let touched = areas.iter().map(|a| u64::from(a[2] - a[0]) * u64::from(a[3] - a[1])).sum::<u64>();
+        // Avoid allocating a mostly empty rectangle for a long diagonal move.
+        // Nearby regions share the page search and overlapping effect halos.
+        let envelope = u64::from(right - left) * u64::from(end - start);
+        let batch = if envelope > touched.saturating_mul(4) { 1 } else { areas.len() };
+        let [w, h] = image.size;
+        for regions in areas.chunks(batch) {
+            let ox = regions.iter().map(|a| a[0]).min()?;
+            let oy = regions.iter().map(|a| a[1]).min()?;
+            let tile = tracedraw_render::render_underlay_tile(doc, page, opts, regions, cancel, prepared)?;
+            let stride = tile.width() as usize;
+            for &[x, y, r, b] in regions {
+                if r as usize > w || b as usize > h { return None; }
+                let width = (r - x) as usize;
+                for line in y..b {
+                    if cancel.load(Ordering::Relaxed) { return None; }
+                    let src = ((line - oy) as usize * stride + (x - ox) as usize) * 4;
+                    let at = (line as usize).checked_mul(w)?.checked_add(x as usize)?;
+                    let dst = image.pixels.get_mut(at..at.checked_add(width)?)?;
+                    // Both surfaces store premultiplied RGBA. Copy into the
+                    // private seed, never composite a second time over it.
+                    bytemuck::cast_slice_mut::<egui::Color32, u8>(dst)
+                        .copy_from_slice(tile.data().get(src..src + width * 4)?);
+                }
+            }
         }
         if super::edge_trace_enabled() {
             log::info!(target: "tracedraw::edge_trace",
@@ -612,7 +633,7 @@ fn test_seed(
 ) -> UnderlaySeed {
     let [w, h] = pixels.size;
     UnderlaySeed {
-        doc, pixels, crop: None, incoming: Default::default(), outgoing: Default::default(),
+        certified: None, doc, pixels, crop: None, incoming: Default::default(), outgoing: Default::default(),
         area: tracedraw_core::geometry::Rect::new(0., 0., w as f64, h as f64),
         key: super::Key {
             page, revision, zoom: 1., ppp: 1., size: (w as u32, h as u32),
@@ -717,6 +738,18 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
             seed.incoming = history.clone();
             seed
         };
+        let certified = || {
+            let mut seed = undo();
+            let change = single_translation(&new, &old, page, true).unwrap();
+            seed.certified = Some((Arc::downgrade(&new), change));
+            seed.doc = old.clone();
+            seed
+        };
+        let (restored, mode) = certified().update(&old, &opts, &cancel, None).unwrap();
+        assert_eq!(mode, "reverse");
+        assert!(restored.pixels == pixels.pixels);
+        let unrelated_copy = Arc::new((*old).clone());
+        assert!(certified().update(&unrelated_copy, &opts, &cancel, None).is_none());
         // The same key and inverse transform can occur on a different snapshot.
         let mut unrelated = undo();
         let mut other_old = old.clone();
@@ -1540,7 +1573,31 @@ impl Raster {
                         && change.revision == revision && self.zoom_target.is_none()
                         && old.canvas.can_transfer()
                     {
-                        if old.canvas.reuse_upper(doc, change, page) {
+                        // The bridge, seed and renderer must describe the same
+                        // snapshot. Drop the extra strong reference before the
+                        // worker tries to reuse its unique layer allocation.
+                        let proof = direct.carry.as_mut().and_then(|seed| {
+                            if !Arc::ptr_eq(&seed.doc, old.canvas.underlay()?) || seed.key.wireframe {
+                                return None;
+                            }
+                            let (layer, damage) = tracedraw_render::compact_move_bounds(&seed.doc, doc, page, change)?;
+                            let source = Arc::downgrade(&seed.doc);
+                            seed.doc = doc.clone();
+                            Some((source, Translation {
+                                location: (layer, change.index, change.target),
+                                from: change.before, to: change.after, damage,
+                            }))
+                        });
+                        let reused = old.canvas.reuse_upper(doc, change, page);
+                        if let Some(proof) = proof {
+                            if let (Some(seed), Some(next)) = (&mut direct.carry, old.canvas.underlay().filter(|_| !old.canvas.failed())) {
+                                seed.doc = next.clone();
+                                if reused { seed.certified = Some(proof); }
+                            } else {
+                                direct.carry = None;
+                            }
+                        }
+                        if reused {
                             if let Some(window) = old.canvas.bitmap_window() {
                                 old.transferred_window = Arc::downgrade(window);
                             }

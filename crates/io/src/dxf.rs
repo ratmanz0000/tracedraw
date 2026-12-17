@@ -1673,7 +1673,13 @@ impl Writer<'_> {
                 }
                 DxfCurves::Splines => {
                     for sub in cubic_subpaths(&path) {
-                        self.spline(&sub, s.color, w);
+                        // Straight lines only: a polyline of the nodes, as
+                        // exact, and read as lines by every cutter (#6451).
+                        if let Some((pts, closed)) = straight_nodes(&sub) {
+                            self.lwpolyline(&pts, closed, s.color, w);
+                        } else {
+                            self.spline(&sub, s.color, w);
+                        }
                     }
                 }
             }
@@ -1792,6 +1798,33 @@ fn decode_unicode_escapes(s: &str) -> String {
 struct CubicSubpath {
     segments: Vec<[Point; 4]>,
     closed: bool,
+}
+
+/// The nodes of a subpath made of straight lines only (each segment's
+/// handles on the line between its ends), with whether it is closed;
+/// `None` when a segment bends.
+fn straight_nodes(sub: &CubicSubpath) -> Option<(Vec<Point>, bool)> {
+    let straight = |[a, b, c, d]: [Point; 4]| {
+        let v = d - a;
+        let len2 = v.hypot2();
+        if len2 < 1e-18 {
+            return (b - a).hypot() < 1e-9 && (c - a).hypot() < 1e-9;
+        }
+        [b, c].iter().all(|p| {
+            let w = *p - a;
+            let t = w.dot(v) / len2;
+            (-1e-9..=1.0 + 1e-9).contains(&t) && v.cross(w).abs() / len2.sqrt() < 1e-9
+        })
+    };
+    if !sub.segments.iter().all(|s| straight(*s)) {
+        return None;
+    }
+    let mut pts = vec![sub.segments.first()?[0]];
+    pts.extend(sub.segments.iter().map(|s| s[3]));
+    if sub.closed && pts.len() > 1 && (pts[pts.len() - 1] - pts[0]).hypot() < 1e-9 {
+        pts.pop();
+    }
+    Some((pts, sub.closed))
 }
 
 /// The subpaths of `path` as cubic segments (#4012). A closed subpath
@@ -3186,5 +3219,45 @@ mod export_view_tests {
         doc.pages[0].layers.push(hidden);
         let out = page_to_dxf(&doc, 0);
         assert!(!out.contains("HATCH"), "{out}");
+    }
+
+    /// Straight lines go out as polylines of their nodes in every curve
+    /// mode (#6451): written as splines, a cutter read a straight line
+    /// as a quarter of itself, and other programs showed extra nodes.
+    #[test]
+    fn straight_lines_stay_polylines_with_exact_curves() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let mut line = tracedraw_core::BezPath::new();
+        line.move_to((20.0, 20.0));
+        line.line_to((120.0, 20.0));
+        let mut boxed = tracedraw_core::BezPath::new();
+        boxed.move_to((0.0, 0.0));
+        boxed.line_to((10.0, 0.0));
+        boxed.line_to((10.0, 10.0));
+        boxed.line_to((0.0, 10.0));
+        boxed.close_path();
+        for (i, (p, closed)) in [(line, false), (boxed, true)].into_iter().enumerate() {
+            let mut s = Shape::new(
+                tracedraw_core::ShapeId(i as u64 + 1),
+                ShapeKind::Path { path: p, closed },
+            );
+            s.fill = Fill::None;
+            s.stroke = Some(tracedraw_core::Stroke::new(Color::BLACK, 0.5));
+            doc.layer_mut(layer).unwrap().shapes.push(s);
+        }
+        let opts = DxfOptions {
+            curves: DxfCurves::Splines,
+            ..Default::default()
+        };
+        let out = page_to_dxf_with(&doc, 0, &opts);
+        assert!(!out.contains("SPLINE"), "{out}");
+        assert_eq!(out.matches("LWPOLYLINE").count(), 2, "{out}");
+        assert!(out.contains(" 90\n2\n 70\n0\n"), "{out}");
+        assert!(out.contains(" 90\n4\n 70\n1\n"), "{out}");
+        // A bent curve beside them is still one exact spline.
+        doc.layer_mut(layer).unwrap().shapes.push(curve(3, false));
+        let out = page_to_dxf_with(&doc, 0, &opts);
+        assert_eq!(out.matches("\nSPLINE\n").count(), 1, "{out}");
     }
 }

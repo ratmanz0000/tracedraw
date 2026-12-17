@@ -1,5 +1,5 @@
 //! The letters of the glyphs of a Devanagari font a PDF embeds, learned
-//! from the same font installed on the system (#1806).
+//! from the font itself or a matching installed face (#1806).
 //!
 //! A PDF from an office word processor shows Hindi as glyph numbers of
 //! the font and gives their characters in a `ToUnicode` map that is often
@@ -20,8 +20,11 @@
 //! the same number of glyphs and units per em, and for the glyphs the
 //! file uses the same advance and the same bounding box.
 //!
-//! What a font taught is kept for the next file (a few thousand short
-//! texts are laid out the first time).
+//! An embedded face that keeps its Devanagari substitutions and basic
+//! consonants can also shape the probes itself when no installed match
+//! is found. These probes stay within that face rather than going through
+//! the system font selection. What an installed font taught is kept for
+//! the next file.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -91,6 +94,7 @@ fn shape(
     bold: bool,
     italic: bool,
     text: &str,
+    fonts: Option<&tracedraw_text::FontSystem>,
 ) -> Option<Vec<(u16, String, GlyphFont)>> {
     let spans = [TextSpan {
         bold,
@@ -98,13 +102,17 @@ fn shape(
         ..TextSpan::new(text, family, 12.0)
     }];
     let para = ParagraphStyle::default();
-    let layout = text_outline::glyphs(&TextRequest {
+    let request = TextRequest {
         spans: &spans,
         frame: None,
         align: TextAlign::Left,
         para: &para,
         on_path: None,
-    })?;
+    };
+    let layout = match fonts {
+        Some(fonts) => fonts.glyph_layout(&request),
+        None => text_outline::glyphs(&request)?,
+    };
     Some(
         layout
             .glyphs
@@ -158,15 +166,16 @@ fn units() -> Vec<String> {
     out
 }
 
-/// The installed font the probes are laid out in.
-struct Installed<'a> {
+/// The exact face the probes are laid out in.
+struct ProbeFont<'a> {
     family: &'a str,
     bold: bool,
     italic: bool,
     font: GlyphFont,
+    fonts: Option<&'a tracedraw_text::FontSystem>,
 }
 
-impl Installed<'_> {
+impl ProbeFont<'_> {
     /// The glyph has no outline and no advance.
     fn blank(&self, glyph: u16) -> bool {
         let id = ttf_parser::GlyphId(glyph);
@@ -188,7 +197,7 @@ impl Installed<'_> {
                 .map(|p| p.1.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let glyphs = shape(self.family, self.bold, self.italic, &text)?;
+            let glyphs = shape(self.family, self.bold, self.italic, &text, self.fonts)?;
             let mut groups: Vec<Option<Vec<u16>>> = vec![Some(Vec::new())];
             for (id, chars, from) in glyphs {
                 if chars == " " {
@@ -486,7 +495,10 @@ fn learn_signs(known: &mut HashMap<u16, String>, r: &[u16], base: &[u16], signs:
 /// What the installed font teaches, from the cache or asked now, with
 /// conjuncts of three letters tried when some glyph of `used` (glyphs of
 /// the installed font) is still without a text.
-fn learned_from(installed: &Installed, used: &[u16]) -> Option<Arc<Learned>> {
+fn learned_from(installed: &ProbeFont, used: &[u16]) -> Option<Arc<Learned>> {
+    // Embedded font data is scoped to the import; its address is not an
+    // identity that can be used for later documents.
+    let cacheable = installed.fonts.is_none();
     let key = (
         Arc::as_ptr(&installed.font.data) as usize,
         installed.font.data.len(),
@@ -504,12 +516,14 @@ fn learned_from(installed: &Installed, used: &[u16]) -> Option<Arc<Learned>> {
         cache.retain(|(k, _)| *k != key);
         cache.push((key, l.clone()));
     };
-    let mut learned = match cached(key) {
+    let mut learned = match cacheable.then(|| cached(key)).flatten() {
         Some(l) => l,
         None => {
             let l = installed.learn()?;
             let l = Arc::new(l);
-            store(key, &l);
+            if cacheable {
+                store(key, &l);
+            }
             l
         }
     };
@@ -524,7 +538,9 @@ fn learned_from(installed: &Installed, used: &[u16]) -> Option<Arc<Learned>> {
         let mut l = (*learned).clone();
         installed.learn_deep(&mut l, &left);
         learned = Arc::new(l);
-        store(key, &learned);
+        if cacheable {
+            store(key, &learned);
+        }
     }
     Some(learned)
 }
@@ -639,16 +655,17 @@ pub(crate) fn glyph_texts_renumbered(
     let mut found = None;
     'find: for family in families {
         for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
-            let Some(glyphs) = shape(family, bold, italic, "\u{0915}") else {
+            let Some(glyphs) = shape(family, bold, italic, "\u{0915}", None) else {
                 return HashMap::new();
             };
             if let [(_, _, font)] = glyphs.as_slice() {
                 if let Some(same) = renumbered(embedded, font, used) {
-                    let installed = Installed {
+                    let installed = ProbeFont {
                         family,
                         bold,
                         italic,
                         font: font.clone(),
+                        fonts: None,
                     };
                     found = Some((installed, same));
                     break 'find;
@@ -678,40 +695,69 @@ pub(crate) fn glyph_texts_renumbered(
     texts
 }
 
-/// The text of each glyph of `used` (glyph ids of the embedded TrueType
-/// font `embedded`, those that show Devanagari) that the installed font
-/// of one of `families` draws some Devanagari text with. Empty when
-/// there is no text engine, the font is not installed, or the installed
-/// one is another font.
+/// The text of each Devanagari glyph in `used`. Probe a matching installed
+/// face first so later imports can reuse its results. A complete embedded
+/// face can answer the probes itself if the installed family is different.
 pub(crate) fn glyph_texts(
-    embedded: &ttf_parser::Face<'_>,
+    embedded: &[u8],
     families: &[String],
     used: &[u16],
 ) -> HashMap<u16, String> {
-    // The installed font, in the style the file embeds.
-    let mut found = None;
-    'find: for family in families {
+    if used.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(face) = ttf_parser::Face::parse(embedded, 0) else {
+        return HashMap::new();
+    };
+    if let Some(font) = matching_font(&face, families, used, None) {
+        return known_texts(&font, used);
+    }
+
+    let deva = ttf_parser::Tag::from_bytes(b"deva");
+    let dev2 = ttf_parser::Tag::from_bytes(b"dev2");
+    let has_substitutions = face
+        .tables()
+        .gsub
+        .is_some_and(|gsub| gsub.scripts.find(deva).is_some() || gsub.scripts.find(dev2).is_some());
+    // Most subsets cannot form the probes. Leave them to outline and map
+    // recovery; only try fonts that keep the shaping table and consonants.
+    if !has_substitutions || !('\u{0915}'..='\u{0939}').all(|ch| face.glyph_index(ch).is_some()) {
+        return HashMap::new();
+    }
+
+    let fonts = tracedraw_text::FontSystem::empty();
+    let families = fonts.add_fonts(vec![embedded.to_vec()]);
+    matching_font(&face, &families, used, Some(&fonts))
+        .map_or_else(HashMap::new, |font| known_texts(&font, used))
+}
+
+fn matching_font<'a>(
+    face: &ttf_parser::Face,
+    families: &'a [String],
+    used: &[u16],
+    fonts: Option<&'a tracedraw_text::FontSystem>,
+) -> Option<ProbeFont<'a>> {
+    for family in families {
         for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
-            let Some(glyphs) = shape(family, bold, italic, "\u{0915}") else {
-                return HashMap::new();
-            };
+            let glyphs = shape(family, bold, italic, "\u{0915}", fonts)?;
             if let [(_, _, font)] = glyphs.as_slice() {
-                if same_font(embedded, font, used) {
-                    found = Some(Installed {
+                if same_font(face, font, used) {
+                    return Some(ProbeFont {
                         family,
                         bold,
                         italic,
                         font: font.clone(),
+                        fonts,
                     });
-                    break 'find;
                 }
             }
         }
     }
-    let Some(installed) = found else {
-        return HashMap::new();
-    };
-    let Some(learned) = learned_from(&installed, used) else {
+    None
+}
+
+fn known_texts(font: &ProbeFont, used: &[u16]) -> HashMap<u16, String> {
+    let Some(learned) = learned_from(font, used) else {
         return HashMap::new();
     };
     let used: HashSet<u16> = used.iter().copied().collect();
@@ -724,7 +770,7 @@ pub(crate) fn glyph_texts(
     // A glyph that draws nothing and takes no room stands for nothing,
     // whatever the map gave it.
     for g in used {
-        if installed.blank(g) {
+        if font.blank(g) {
             texts.insert(g, String::new());
         }
     }
@@ -767,6 +813,27 @@ mod tests {
         let at = hmtx.as_ptr() as usize - NOTO_DEVA.as_ptr() as usize + 4 * usize::from(ka);
         other[at] ^= 1;
         assert!(!same_font(&face, &font(&other), &[ka]));
+    }
+
+    #[test]
+    fn a_complete_embedded_face_recovers_a_conjunct_without_an_installed_match() {
+        let fonts = tracedraw_text::FontSystem::empty();
+        let families = fonts.add_fonts(vec![NOTO_DEVA.to_vec()]);
+        let family = families.first().expect("the embedded family");
+        let text = "क्ष";
+        let drawn = shape(family, false, false, text, Some(&fonts)).expect("shapes");
+        let [(glyph, _, _)] = drawn.as_slice() else {
+            panic!("the test font draws the conjunct as one glyph: {drawn:?}");
+        };
+
+        assert_eq!(
+            glyph_texts(NOTO_DEVA, &[], &[*glyph])
+                .get(glyph)
+                .map(String::as_str),
+            Some(text)
+        );
+        assert!(glyph_texts(QUICKSAND, &[], &[*glyph]).is_empty());
+        assert!(glyph_texts(&NOTO_DEVA[..16], &[], &[*glyph]).is_empty());
     }
 
     /// A font cut down with its glyphs numbered anew (#5603): each glyph

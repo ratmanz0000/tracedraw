@@ -622,7 +622,26 @@ impl<'a> Checker<'a> {
             }
             _ => None,
         };
-        if let Some((inner, outer)) = geometry {
+        // A hidden v22 bitmap can carry its original transform beside a
+        // placeholder box at the page centre, as it will not be drawn.
+        let hidden_bitmap_placeholder = self.v == 22
+            && kind == crate::parse::OBJ_BITMAP
+            && c.find(b"flgs").is_some_and(|f| {
+                self.data(f)
+                    .get(1)
+                    .is_some_and(|byte| byte & crate::parse::OBJECT_HIDDEN != 0)
+            })
+            && c.find(b"bbox").is_some_and(|b| {
+                let data = self.data(b);
+                [Some(-2), Some(2), Some(2), Some(-2)]
+                    == [
+                        i32_at(data, 0),
+                        i32_at(data, 4),
+                        i32_at(data, 8),
+                        i32_at(data, 12),
+                    ]
+            });
+        if let Some((inner, outer)) = geometry.filter(|_| !hidden_bitmap_placeholder) {
             self.boxes(c, place, through, inner, outer, outline_mm);
         }
         // Text.

@@ -6,8 +6,9 @@
 
 pub use tracedraw_cdr_format::container::*;
 
-use std::io::Read;
+use std::io::{Read, Seek};
 use tracedraw_core::Color;
+use zip::ZipArchive;
 
 /// Embedded members larger than this are skipped (fonts are far smaller;
 /// this keeps a damaged size from taking all memory).
@@ -19,7 +20,12 @@ pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::
     if container.kind == ContainerKind::Riff {
         return None;
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    zip_page_preview(&mut ZipArchive::new(std::io::Cursor::new(bytes)).ok()?)
+}
+
+pub(crate) fn zip_page_preview<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Option<crate::spot::Preview> {
     for name in ["previews/page1.png", "metadata/thumbnails/page1.bmp"] {
         let Ok(f) = archive.by_name(name) else {
             continue;
@@ -47,9 +53,11 @@ pub fn previews_show_spreads(bytes: &[u8], container: &Container) -> bool {
     if container.kind == ContainerKind::Riff {
         return false;
     }
-    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
-        return false;
-    };
+    ZipArchive::new(std::io::Cursor::new(bytes))
+        .is_ok_and(|mut archive| zip_previews_show_spreads(&mut archive))
+}
+
+pub(crate) fn zip_previews_show_spreads<R: Read + Seek>(archive: &mut ZipArchive<R>) -> bool {
     let mut size = |name: &str| -> Option<(u32, u32)> {
         let f = archive.by_name(name).ok()?;
         let mut head = [0u8; 24];
@@ -90,11 +98,16 @@ pub fn primary_color_mode(
     bytes: &[u8],
     container: &Container,
 ) -> Option<tracedraw_core::document::PrimaryColorMode> {
-    use tracedraw_core::document::PrimaryColorMode;
     if container.kind == ContainerKind::Riff {
         return None;
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    zip_primary_color_mode(&mut ZipArchive::new(std::io::Cursor::new(bytes)).ok()?)
+}
+
+pub(crate) fn zip_primary_color_mode<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Option<tracedraw_core::document::PrimaryColorMode> {
+    use tracedraw_core::document::PrimaryColorMode;
     let f = archive.by_name("color/color.xml").ok()?;
     let mut xml = String::new();
     f.take(MAX_PROFILE).read_to_string(&mut xml).ok()?;
@@ -118,7 +131,12 @@ pub fn cmyk_profile(
     if container.kind == ContainerKind::Riff {
         return None;
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    zip_cmyk_profile(&mut ZipArchive::new(std::io::Cursor::new(bytes)).ok()?)
+}
+
+pub(crate) fn zip_cmyk_profile<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Option<tracedraw_core::DocumentProfile> {
     let mut names: Vec<String> = archive
         .file_names()
         .filter_map(|n| n.ok())
@@ -168,15 +186,19 @@ pub fn embedded_fonts(
     bytes: &[u8],
     container: &Container,
 ) -> (Vec<tracedraw_core::DocumentFont>, Vec<String>) {
+    if container.kind == ContainerKind::Riff {
+        return Default::default();
+    }
+    ZipArchive::new(std::io::Cursor::new(bytes))
+        .map(|mut archive| zip_embedded_fonts(&mut archive))
+        .unwrap_or_default()
+}
+
+pub(crate) fn zip_embedded_fonts<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> (Vec<tracedraw_core::DocumentFont>, Vec<String>) {
     let mut fonts: Vec<tracedraw_core::DocumentFont> = Vec::new();
     let mut notes = Vec::new();
-    if container.kind == ContainerKind::Riff {
-        return (fonts, notes);
-    }
-    let cursor = std::io::Cursor::new(bytes);
-    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
-        return (fonts, notes);
-    };
     // Next to each font, newer files keep pictures of it and a sample
     // ("embedding0.png", "embedding0-Extended.png",
     // "embedding0.sample.curve"): not fonts, left alone.
@@ -239,10 +261,14 @@ pub fn document_palette(bytes: &[u8], container: &Container) -> Vec<(String, Col
     if container.kind == ContainerKind::Riff {
         return Vec::new();
     }
-    let cursor = std::io::Cursor::new(bytes);
-    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
-        return Vec::new();
-    };
+    ZipArchive::new(std::io::Cursor::new(bytes))
+        .map(|mut archive| zip_document_palette(&mut archive))
+        .unwrap_or_default()
+}
+
+pub(crate) fn zip_document_palette<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Vec<(String, Color)> {
     let mut xml = String::new();
     for name in ["color/docPalette.xml", "color/DocumentPalette.xml"] {
         if let Ok(f) = archive.by_name(name) {
@@ -431,7 +457,12 @@ pub fn document_info(bytes: &[u8], container: &Container) -> Option<DocumentInfo
     if container.kind == ContainerKind::Riff {
         return None;
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    zip_document_info(&mut ZipArchive::new(std::io::Cursor::new(bytes)).ok()?)
+}
+
+pub(crate) fn zip_document_info<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Option<DocumentInfo> {
     let f = archive.by_name("META-INF/metadata.xml").ok()?;
     let mut xml = String::new();
     f.take(MAX_PROFILE).read_to_string(&mut xml).ok()?;

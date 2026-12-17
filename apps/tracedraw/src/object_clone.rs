@@ -436,6 +436,78 @@ impl App {
         }
     }
 
+    /// The clone of `master` rebuilt when the master turned from a plain
+    /// object into a clip frame or back (#6454): a clone follows a clip
+    /// frame as a whole, in the frame's place, so its own place moves
+    /// from the object to the frame (`C F^-1`) or back (`C F`). An outline
+    /// or fill the clone had of its own stays on its object. `None` when
+    /// the two are still of the same sort.
+    fn rewrap_clone(
+        &mut self,
+        master: &Shape,
+        clone: &Shape,
+        state: &[(Prop, Follow)],
+    ) -> Option<Shape> {
+        let is_clip = |s: &Shape| matches!(s.kind, ShapeKind::ClipFrame { .. });
+        let is_group = |s: &Shape| matches!(s.kind, ShapeKind::Group { .. });
+        if is_clip(master) == is_clip(clone) || is_group(master) || is_group(clone) {
+            return None;
+        }
+        let own = |p: Prop| state.iter().any(|(q, f)| *q == p && *f == Follow::Own);
+        let mut out = clone.clone();
+        if let ShapeKind::ClipFrame { frame, .. } = &master.kind {
+            let f = frame.transform;
+            if f.determinant().abs() < 1e-12 {
+                return None;
+            }
+            let mut kind = fresh_kind(&master.kind, &mut self.engine);
+            if let ShapeKind::ClipFrame { frame, .. } = &mut kind {
+                if own(Prop::Fill) {
+                    frame.fill = clone.fill.clone();
+                }
+                if own(Prop::Outline) {
+                    frame.stroke = clone.stroke.clone();
+                }
+            }
+            out.kind = kind;
+            out.transform = clone.transform * f.inverse();
+            out.fill = master.fill.clone();
+            out.stroke = master.stroke.clone();
+            out.node_types = master.node_types.clone();
+        } else {
+            let ShapeKind::ClipFrame { frame, .. } = &clone.kind else {
+                return None;
+            };
+            let f = frame.transform;
+            out.kind = master.kind.clone();
+            out.transform = clone.transform * f;
+            out.fill = if own(Prop::Fill) {
+                frame.fill.clone()
+            } else {
+                master.fill.clone()
+            };
+            out.stroke = if own(Prop::Outline) {
+                frame.stroke.clone()
+            } else {
+                master.stroke.clone()
+            };
+            out.node_types = master.node_types.clone();
+        }
+        let next: Vec<(Prop, Follow)> = props_of(master)
+            .iter()
+            .map(|p| {
+                let f = if own(*p) && *p != Prop::Shape {
+                    Follow::Own
+                } else {
+                    Follow::Linked(hash_prop(master, *p), hash_prop(&out, *p))
+                };
+                (*p, f)
+            })
+            .collect();
+        out.data = link_data(&clone.data, master.id, &next);
+        Some(out)
+    }
+
     /// After a recorded step: clones whose own value changed keep it from
     /// now on; masters whose value changed pass it on to their clones. The
     /// changes join the step just recorded. Nothing happens after an undo
@@ -464,6 +536,15 @@ impl App {
             let Some(master) = self.doc().find_shape(master_id).cloned() else {
                 continue;
             };
+            // The master became a clip frame (Place Inside Frame) or a
+            // plain object again (Extract Contents): the clone does the
+            // same where it stands, holding what the master holds.
+            if let Some(rewrapped) = self.rewrap_clone(&master, &clone, &state) {
+                cmds.push(Command::ReplaceShapes {
+                    replacements: vec![(clone_id, rewrapped)],
+                });
+                continue;
+            }
             let mut after = clone.clone();
             let mut new_state = Vec::with_capacity(state.len());
             let mut changed = false;
@@ -833,6 +914,94 @@ mod tests {
             fill: red(),
         });
         assert_eq!(fill_of(&app, clone), red());
+    }
+
+    /// Objects placed inside a master show inside its clones too
+    /// (#6454), where each clone stands, also once the master was moved.
+    #[test]
+    fn objects_placed_inside_a_master_show_inside_its_clones() {
+        let mut app = App::headless();
+        let master = rect(&mut app, 10.0);
+        app.run(Command::TransformShapes {
+            shapes: vec![master],
+            transform: tracedraw_core::Affine::translate((5.0, 0.0)),
+        });
+        let clone = cloned(&mut app, master);
+        let dot = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(18.0, 18.0, 22.0, 22.0),
+                arc: None,
+            })
+            .expect("ellipse");
+        app.sync_object_clones();
+        let mb = app.doc().find_shape(master).expect("master").bounds();
+        let cb = app.doc().find_shape(clone).expect("clone").bounds();
+        app.place_inside(vec![dot], master);
+        app.sync_object_clones();
+        let m = app.doc().find_shape(master).expect("master");
+        let c = app.doc().find_shape(clone).expect("clone");
+        let ShapeKind::ClipFrame { contents, .. } = &c.kind else {
+            panic!("the clone holds what the master holds: {:?}", c.kind);
+        };
+        assert_eq!(contents.len(), 1);
+        assert!((m.bounds().center().x - mb.center().x).abs() < 1e-6);
+        let cb2 = c.bounds();
+        assert!(
+            (cb2.center().x - cb.center().x).abs() < 1e-6,
+            "{cb:?} {cb2:?}"
+        );
+        assert!((cb2.width() - cb.width()).abs() < 1e-6, "{cb:?} {cb2:?}");
+        assert_eq!(app.clone_master_of(clone), Some(master));
+        // What it holds lies in the clone as in the master, shifted alike.
+        let inner = |s: &Shape| match &s.kind {
+            ShapeKind::ClipFrame { contents, .. } => (s.transform * contents[0].transform)
+                .transform_rect_bbox(match &contents[0].kind {
+                    ShapeKind::Ellipse { rect, .. } => *rect,
+                    _ => panic!("ellipse"),
+                }),
+            _ => panic!("clip frame"),
+        };
+        let shift = cb.center() - mb.center();
+        let (mi, ci) = (inner(m), inner(c));
+        assert!(
+            ((ci.center() - mi.center()) - shift).hypot() < 1e-6,
+            "{mi:?} {ci:?}"
+        );
+        // More objects placed inside follow too.
+        let more = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(20.0, 20.0, 24.0, 24.0),
+                arc: None,
+            })
+            .expect("ellipse");
+        app.sync_object_clones();
+        app.place_inside(vec![more], master);
+        app.sync_object_clones();
+        let c = app.doc().find_shape(clone).expect("clone");
+        let ShapeKind::ClipFrame { contents, .. } = &c.kind else {
+            panic!("clip frame");
+        };
+        assert_eq!(contents.len(), 2);
+        // Extract Contents: the clone is its plain self again, in place.
+        app.run(Command::ExtractContents { clip: master });
+        app.sync_object_clones();
+        let c = app.doc().find_shape(clone).expect("clone");
+        assert!(matches!(c.kind, ShapeKind::Rect { .. }), "{:?}", c.kind);
+        let cb3 = c.bounds();
+        assert!(
+            (cb3.center().x - cb.center().x).abs() < 1e-6,
+            "{cb:?} {cb3:?}"
+        );
+        // And still follows the master's fill.
+        app.run(Command::SetFill {
+            shapes: vec![master],
+            fill: red(),
+        });
+        app.sync_object_clones();
+        assert_eq!(fill_of(&app, clone), red());
+        // One Undo takes the fill back from both.
+        app.undo();
+        assert_eq!(fill_of(&app, clone), Fill::None);
     }
 
     #[test]

@@ -22,4 +22,5 @@ bitmap effects. It is one undo step.
   Black and White is 1-bit and has no transparency, so it always comes out
   on white and the box can't be ticked.
 
-The dialog box shows how large the bitmap will be, uncompressed.
+The dialog box shows how large the bitmap will be, uncompressed, in KB and,
+from 1 MB, in MB.

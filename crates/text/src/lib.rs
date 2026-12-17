@@ -639,6 +639,20 @@ pub fn split_weight(family: &str) -> Option<(&str, u16)> {
         .map(|w| (head2, w))
 }
 
+/// The family a name stands for when it is a family with its weight
+/// ("Titillium Web SemiBold") or with "Regular" ("Genora Sans Regular",
+/// how a `.cdr` file names a family's regular face): `None` for other
+/// names. "Regular" stays apart from [`split_weight`], which also names
+/// the faces of a family in the font bars.
+fn weight_base(family: &str) -> Option<&str> {
+    if let Some((base, _)) = split_weight(family) {
+        return Some(base);
+    }
+    let (head, last) = family.trim_end().rsplit_once(' ')?;
+    let head = head.trim_end();
+    (last.eq_ignore_ascii_case("regular") && !head.is_empty()).then_some(head)
+}
+
 /// The weight a face's PostScript name gives after its hyphen
 /// ("WeissenhofGrotesk-Bold" 700, "-Regular" 400, "-MediumItalic" 500);
 /// `None` when the name has no hyphen or no weight word there.
@@ -1769,7 +1783,7 @@ fn script_of(c: char) -> Option<u8> {
 /// A letter of a right-to-left script (Hebrew, Arabic and their forms,
 /// Syriac, Thaana, N'Ko, and the historic and newer ones in the planes
 /// above: Adlam, Hanifi Rohingya and others).
-fn right_to_left(c: char) -> bool {
+pub fn right_to_left(c: char) -> bool {
     matches!(
         c as u32,
         0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
@@ -1894,6 +1908,61 @@ fn display_order(glyphs: &[Glyph]) -> Option<Vec<usize>> {
 /// when the text holds no right-to-left letter.
 pub fn seen_order(text: &str) -> Option<String> {
     seen_units(text, false)
+}
+
+/// A displayed character and the location and direction of its source
+/// character. The index counts characters in the original string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenChar {
+    pub ch: char,
+    pub index: usize,
+    pub rtl: bool,
+}
+
+/// Like [`seen_order`], keeping each character's original index so an editor
+/// can use the display order for its caret and the original order for edits.
+pub fn seen_chars(text: &str) -> Option<Vec<SeenChar>> {
+    if !text.chars().any(right_to_left) {
+        return None;
+    }
+    use unicode_bidi::{BidiInfo, Level};
+    let info = BidiInfo::new(text, None);
+    let chars: Vec<_> = text.char_indices().collect();
+    let mut levels: Vec<_> = chars
+        .iter()
+        .map(|(byte, _)| info.levels.get(*byte).copied().unwrap_or_else(Level::ltr))
+        .collect();
+    let base = if begins_right_to_left(text) {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    };
+    // Trailing spaces belong to the line's base direction, as in seen_order.
+    for ((_, ch), level) in chars.iter().zip(levels.iter_mut()).rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        *level = base;
+    }
+    Some(
+        BidiInfo::reorder_visual(&levels)
+            .into_iter()
+            .filter_map(|index| {
+                let ch = chars.get(index)?.1;
+                let rtl = levels.get(index)?.is_rtl();
+                Some(SeenChar {
+                    ch: if rtl { mirror_bracket(ch) } else { ch },
+                    index,
+                    rtl,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Whether the first strong letter sets a right-to-left base direction.
+pub fn begins_right_to_left(text: &str) -> bool {
+    text.chars().find_map(strong_direction) == Some(true)
 }
 
 /// One line of `text` as it is seen, for a toolkit that shapes each run
@@ -3273,7 +3342,7 @@ impl FontSystem {
         if self.has_exact_family(family) || self.request_offered(family) {
             return;
         }
-        let base = split_weight(family).map(|(b, _)| b);
+        let base = weight_base(family);
         for name in base.into_iter().chain(substitutes(base.unwrap_or(family))) {
             if self.has_exact_family(name) || self.request_offered(name) {
                 return;
@@ -4206,7 +4275,7 @@ impl FontSystem {
         families.iter().any(|f| f == family)
             // A face named by its family and weight ("Titillium Web
             // SemiBold") is drawn by the family.
-            || split_weight(family).is_some_and(|(base, _)| families.iter().any(|f| f == base))
+            || weight_base(family).is_some_and(|base| families.iter().any(|f| f == base))
     }
 
     /// Pick a face for a span: the family itself, else a stand-in (see
@@ -4316,7 +4385,7 @@ impl FontSystem {
         };
         let target = target_weight(family, bold);
         let weight = fontdb::Weight(target);
-        let base = split_weight(family).map(|(b, _)| b);
+        let base = weight_base(family);
         // The stand-in the user chose comes first (#936).
         let chosen = if use_session { self.chosen_substitute(family) } else { None };
         let mut fams: Vec<fontdb::Family> = chosen
@@ -4426,7 +4495,7 @@ impl FontSystem {
         // A family named with its weight ("Titillium Web SemiBold") whose
         // faces are not listed under that name: the face of the family
         // nearest that weight (bold text at least bold).
-        let (base, _) = split_weight(family)?;
+        let base = weight_base(family)?;
         let q = fontdb::Query {
             families: &[fontdb::Family::Name(base)],
             weight,
@@ -13858,6 +13927,24 @@ mod tests {
     }
 
     #[test]
+    fn a_family_named_with_regular_is_the_family() {
+        // A `.cdr` file names the regular face "Genora Sans Regular"; the
+        // installed family is "Genora Sans", so it is not missing.
+        let f = system_with(&[SELAWIK]);
+        assert!(f.has_family("Selawik Regular"));
+        assert_eq!(f.substitute("Selawik Regular"), None);
+        assert_eq!(
+            f.face_for("Selawik Regular", false, false),
+            f.face_for("Selawik", false, false)
+        );
+        assert!(f.face_for("Selawik Regular", true, false).is_some());
+        assert!(!f.has_family("Missing Regular"));
+        assert!(!f.has_family("Regular"));
+        // The bars still name a regular face by its family alone.
+        assert_eq!(split_weight("Selawik Regular"), None);
+    }
+
+    #[test]
     fn a_drawing_brings_every_face_of_a_family() {
         const SELAWIK_BOLD: &[u8] =
             include_bytes!("../../../apps/tracedraw/assets/fonts/Selawik-Bold.ttf");
@@ -14922,6 +15009,8 @@ mod tests {
         assert_eq!(f.generation(), after);
         assert_eq!(f.chosen_substitute("Gone Grotesk").as_deref(), Some(other));
         assert_eq!(f.substitute("Gone Grotesk").as_deref(), Some(other));
+        // The automatic one is still known (#6441).
+        assert_eq!(f.automatic_substitute("Gone Grotesk").as_deref(), Some(auto.as_str()));
         // Bold text of the family too, and other families are not touched.
         assert!(f.face_for("Gone Grotesk", true, false).is_some());
         assert_eq!(f.substitute("Other Gone").as_deref(), Some(auto.as_str()));

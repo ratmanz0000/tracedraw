@@ -216,6 +216,24 @@ fn frame_bounds(app: &App, size: egui::Vec2) -> tracedraw_core::geometry::Rect {
     )
 }
 
+/// Move the full-screen preview's drawing by `delta` interface points,
+/// the way the pointer moved (#6273): the drawing follows the pointer,
+/// and the page stops filling the screen on its own.
+pub(crate) fn pan_preview(app: &mut App, delta: egui::Vec2) {
+    if delta == egui::Vec2::ZERO || !delta.x.is_finite() || !delta.y.is_finite() {
+        return;
+    }
+    if let Some(session) = &mut app.preview_session {
+        let zoom = session.zoom.max(1e-6);
+        let dx = -f64::from(delta.x) / zoom;
+        let dy = f64::from(delta.y) / zoom;
+        let b = session.bounds;
+        session.bounds =
+            tracedraw_core::geometry::Rect::new(b.x0 + dx, b.y0 + dy, b.x1 + dx, b.y1 + dy);
+        session.fit_page = false;
+    }
+}
+
 /// How long, in seconds, the preview waits at most for the window to say
 /// it fills the screen before it draws the drawing (#3830).
 const FULL_SCREEN_WAIT: f64 = 0.5;
@@ -298,6 +316,19 @@ pub fn fullscreen(app: &mut App, ui: &mut Ui) {
     if !keys.is_empty() {
         let size = ctx.content_rect().size();
         apply_preview_keys(app, &keys, size);
+    }
+    // Options > Display > Full-screen preview: the middle button drags
+    // the drawing about (#6273).
+    let middle_pan = app.settings.preview_middle_pan && !app.preview_selected_only;
+    if middle_pan {
+        let delta = ctx.input(|i| {
+            if i.pointer.middle_down() {
+                i.pointer.delta()
+            } else {
+                egui::Vec2::ZERO
+            }
+        });
+        pan_preview(app, delta);
     }
     // The page filling the screen, when the option asks for it: the
     // page's middle in the screen's, as large as the screen lets it.
@@ -486,8 +517,17 @@ pub fn fullscreen(app: &mut App, ui: &mut Ui) {
                 painter.galley(hint_pos, hint, egui::Color32::from_gray(200));
             }
         });
+    // With the middle button moving the drawing, only the other buttons
+    // close the preview.
     let exit = ctx.input(|i| {
-        i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::F9) || i.pointer.any_click()
+        i.key_pressed(egui::Key::Escape)
+            || i.key_pressed(egui::Key::F9)
+            || if middle_pan {
+                i.pointer.button_clicked(egui::PointerButton::Primary)
+                    || i.pointer.button_clicked(egui::PointerButton::Secondary)
+            } else {
+                i.pointer.any_click()
+            }
     });
     if exit {
         end(app, &ctx);

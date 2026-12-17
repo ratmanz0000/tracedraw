@@ -52,7 +52,7 @@ mod work_queue;
 #[cfg(not(target_arch = "wasm32"))]
 mod tile_fill;
 mod quick_curves;
-pub use quick_curves::{quick_curves, set_quick_curves, with_quick_curves_here};
+pub use quick_curves::{quick_curves, set_quick_curve_budget, set_quick_curves, with_quick_curves_here};
 mod text_strips;
 pub use text_strips::{set_tiny_text_strips, tiny_text_strips, with_tiny_text_strips_here};
 pub use image_cache::{set_sharpen_reduced, set_smooth_bitmaps, sharpen_reduced, smooth_bitmaps};
@@ -785,6 +785,36 @@ pub fn wire_layer_colors() -> bool {
     WIRE_LAYER_COLORS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static SIMPLE_WIREFRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Options > Display > "Simple wireframe" (#6180): Wireframe draws only
+/// the objects a blend, contour or extrusion is made from, not the steps
+/// or the body the effect adds. Off at first.
+pub fn set_simple_wireframe(on: bool) {
+    SIMPLE_WIREFRAME.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether Wireframe leaves out what blends, contours and extrusions add
+/// (#6180).
+pub fn simple_wireframe() -> bool {
+    SIMPLE_WIREFRAME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the objects `shape`'s effects add are left out: in a simple
+/// wireframe (`wireframe` and `simple`), the steps of a blend or contour
+/// and the body of an extrusion (#6180).
+fn leaves_steps_out(wireframe: bool, simple: bool, shape: &Shape) -> bool {
+    use tracedraw_core::live::Effect;
+    wireframe
+        && simple
+        && shape.effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Blend { .. } | Effect::Contour { .. } | Effect::Extrude { .. }
+        )
+        })
+}
+
 /// Runs bitmap effects over straight (not premultiplied) RGBA pixels of
 /// `width` x `height`, in place. The renderer has no bitmap effects of its
 /// own: the application that has them registers this for the Bitmap
@@ -1280,6 +1310,35 @@ fn damage_reach(
         };
     }
     bounds_walk(s, parent, map, symbols)
+}
+
+/// Only for a top-level translation certified by the document engine.
+/// Evaluate the two painted extents with separate caches for the same id.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compact_move_bounds(
+    before: &Document, doc: &Document, page: PageId, change: tracedraw_core::MoveChange,
+) -> Option<(usize, [Rect; 2])> {
+    let layers = &doc.page(page).ok()?.layers;
+    let layer = layers.iter().position(|l| l.id == change.layer && l.visible)?;
+    let previous_layer = before.page(page).ok()?.layers.get(layer)?;
+    if previous_layer.id != change.layer || !previous_layer.visible { return None; }
+    let previous = previous_layer.shapes.get(change.index)?;
+    if previous.id != change.target || previous.transform != change.before { return None; }
+    let current = layers.get(layer)?.shapes.get(change.index)?;
+    if current.id != change.target || current.transform != change.after
+        || !change.before.is_finite() || !change.after.is_finite()
+        || change.before.as_coeffs().get(..4) != change.after.as_coeffs().get(..4)
+        || current.wrap_text || current.holds_toc() || current.page_number.is_some()
+    {
+        return None;
+    }
+    let bounds = |s: &Shape| {
+        match damage_reach(s, Affine::IDENTITY, &mut PageBounds::default(), &doc.symbols, true) {
+            Reach::Inside(r) if r.is_finite() => Some(r),
+            _ => None,
+        }
+    };
+    Some((layer, [bounds(previous)?, bounds(current)?]))
 }
 
 /// Enable tight bounds only for padded damage outside wireframe mode.
@@ -3456,6 +3515,53 @@ pub fn visit_pan_patches(
     visit_pan_regions(doc, page, opts, patches, cancel, prepared, None, None, None, ready)
 }
 
+/// Split ordinary move patches before painting. Stable pan already uses its
+/// own world-aligned grid and must keep the same phase as its source frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn visit_move_tiles(
+    doc: &Document, page: PageId, opts: &RenderOptions, areas: &[[u32; 4]],
+    cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>,
+    mut ready: impl FnMut([u32; 2], Pixmap) -> Option<()>,
+) -> Option<()> {
+    if areas.len() > 24 || opts.supersample.factor() > 1 || is_cancelled(Some(cancel))
+        || u64::from(opts.width) * u64::from(opts.height) > MAX_PIXELS {
+        return None;
+    }
+    let stable = prepared.is_some_and(|p| p.matches(doc, page) && p.stable_pan.is_some());
+    let mut batch = Vec::with_capacity(24);
+    let mut flush = |regions: &[[u32; 4]]| {
+        let mut expected = regions.iter();
+        visit_pan_patches(doc, page, opts, regions, cancel, prepared, |at, patch| {
+            let &[x, y, r, b] = expected.next()?;
+            if at != [x, y] || patch.width() != r - x || patch.height() != b - y {
+                return None;
+            }
+            ready(at, patch)
+        })?;
+        expected.next().is_none().then_some(())
+    };
+    for &[l, t, r, b] in areas {
+        if l >= r || t >= b || r > opts.width || b > opts.height { return None; }
+        let mut y = t;
+        while y < b {
+            let end_y = if stable { b } else { y.saturating_add(MOVE_SIDE).min(b) };
+            let mut x = l;
+            while x < r {
+                let end_x = if stable { r } else { x.saturating_add(MOVE_SIDE).min(r) };
+                batch.push([x, y, end_x, end_y]);
+                if batch.len() == 24 {
+                    flush(&batch)?;
+                    batch.clear();
+                }
+                x = end_x;
+            }
+            y = end_y;
+        }
+    }
+    if !batch.is_empty() { flush(&batch)?; }
+    (!is_cancelled(Some(cancel))).then_some(())
+}
+
 /// Publish each completed tile intersection before rendering the next one.
 /// Regions are visited in caller order. With a non-stable prepared page,
 /// each region is still published as one patch.
@@ -3732,6 +3838,33 @@ pub fn render_underlay_damage(
     doc: &Document, page: PageId, opts: &RenderOptions, areas: &[[u32; 4]],
     cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>,
 ) -> Option<Pixmap> {
+    damage_surface(doc, page, opts, areas, cancel, prepared, false)
+}
+
+/// A compact rectangle at the minimum x and y of the damaged areas.
+/// As with render_underlay_damage, only pixels inside those areas are valid.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_underlay_tile(
+    doc: &Document, page: PageId, opts: &RenderOptions, areas: &[[u32; 4]],
+    cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>,
+) -> Option<Pixmap> {
+    damage_surface(doc, page, opts, areas, cancel, prepared, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct DamageWindow<'a> {
+    areas: &'a [[u32; 4]],
+    rows: (u32, u32),
+    search: (u32, u32),
+    output: (u32, u32),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn damage_surface(
+    doc: &Document, page: PageId, opts: &RenderOptions, areas: &[[u32; 4]],
+    cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>, compact: bool,
+) -> Option<Pixmap> {
     if areas.iter().any(|&[x, y, r, b]| x >= r || y >= b || r > opts.width || b > opts.height) {
         return None;
     }
@@ -3739,7 +3872,10 @@ pub fn render_underlay_damage(
     let end = areas.iter().map(|a| a[3]).max()?;
     let left = areas.iter().map(|a| a[0]).min()?.saturating_sub(4);
     let right = areas.iter().map(|a| a[2]).max()?.saturating_add(4).min(opts.width);
-    let rows = (start, end, left, right);
+    let output = if compact {
+        (areas.iter().map(|a| a[0]).min()?, areas.iter().map(|a| a[2]).max()?)
+    } else { (0, opts.width) };
+    let rows = DamageWindow { areas: if compact { areas } else { &[] }, rows: (start, end), search: (left, right), output };
     if start >= end || end > opts.height || opts.width == 0 || is_cancelled(Some(cancel))
         || opts.preview.is_some() || opts.focus.is_some() || opts.supersample.factor() > 1
         || u64::from(opts.width) * u64::from(opts.height) > MAX_PIXELS
@@ -3752,9 +3888,61 @@ pub fn render_underlay_damage(
     render_page_in_bands_with_backdrop(doc, page, opts, Some(cancel), None, prepared, Some(rows))
         .or_else(|| {
             if is_cancelled(Some(cancel)) { return None; }
-            let rect = tiny_skia::IntRect::from_xywh(0, i32::try_from(start).ok()?, opts.width, end - start)?;
+            let rect = tiny_skia::IntRect::from_xywh(i32::try_from(output.0).ok()?, i32::try_from(start).ok()?, output.1 - output.0, end - start)?;
             render_page_whole(doc, page, opts, Some(cancel))?.clone_rect(rect)
         })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn damage_search_bands(bands: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    bands.iter().map(|&(a, b, start, end)| {
+        (a, b, start.max(a.saturating_sub(4)), end.min(b.saturating_add(4)))
+    }).collect()
+}
+
+/// Core pixels are disjoint. Only the padded scratch surfaces overlap.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+struct DamageTile {
+    core: [u32; 4],
+    scratch: [u32; 4],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const MOVE_SIDE: u32 = 512;
+
+/// Merge intersections in the same grid cell so that adjacent pieces of a
+/// diagonal move share a single raster origin. Never fill the gap between
+/// distant cells. The parent band already includes its vertical effect halo.
+#[cfg(not(target_arch = "wasm32"))]
+fn damage_tiles(
+    areas: &[[u32; 4]], (top, bottom, ry0, ry1): (u32, u32, u32, u32),
+    width: u32, margin: u32,
+) -> Vec<DamageTile> {
+    let mut cells = std::collections::BTreeMap::<(u32, u32), [u32; 4]>::new();
+    for &[l, t, r, b] in areas {
+        let (t, b) = (t.max(top), b.min(bottom));
+        if t >= b || l >= r { continue; }
+        for iy in t / MOVE_SIDE..= (b - 1) / MOVE_SIDE {
+            for ix in l / MOVE_SIDE..= (r - 1) / MOVE_SIDE {
+                let (x, y) = (ix * MOVE_SIDE, iy * MOVE_SIDE);
+                let part = [l.max(x), t.max(y), r.min(x.saturating_add(MOVE_SIDE)), b.min(y.saturating_add(MOVE_SIDE))];
+                cells.entry((iy, ix)).and_modify(|a| {
+                    *a = [a[0].min(part[0]), a[1].min(part[1]), a[2].max(part[2]), a[3].max(part[3])];
+                }).or_insert(part);
+            }
+        }
+    }
+    let low = |v: u32| v.saturating_sub(margin) / BAND_ALIGN * BAND_ALIGN;
+    let high = |v: u32| v.saturating_add(margin).div_ceil(BAND_ALIGN).saturating_mul(BAND_ALIGN);
+    cells.into_values().map(|core @ [l, t, r, b]| {
+        let (y, end) = if ry1 - ry0 <= MOVE_SIDE {
+            (ry0, ry1)
+        } else {
+            (low(t).max(ry0), high(b).min(ry1))
+        };
+        DamageTile { core, scratch: [low(l), y, high(r).min(width), end] }
+    }).collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3765,11 +3953,13 @@ fn render_page_in_bands_with_backdrop(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     backdrop: Option<&DragBackdrop>,
     prepared: Option<&ProgressivePage>,
-    rows: Option<(u32, u32, u32, u32)>,
+    rows: Option<DamageWindow<'_>>,
 ) -> Option<Pixmap> {
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     let cores = work_queue::limit() as u32;
-    if cores < 2 || !(250_000..=MAX_PIXELS).contains(&(u64::from(w) * u64::from(h))) || h < BAND_ALIGN * 4 {
+    let can_split = cores >= 2 && (250_000..=MAX_PIXELS).contains(&(u64::from(w) * u64::from(h)))
+        && h >= BAND_ALIGN * 4;
+    if !can_split && rows.is_none() {
         return None;
     }
     let layers = match prepared {
@@ -3803,8 +3993,17 @@ fn render_page_in_bands_with_backdrop(
     if lens {
         return None;
     }
-    let mut bands = band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom))?;
-    let (start_row, end_row, left, right) = rows.unwrap_or((0, h, 0, w));
+    // A large blur can forbid splitting altogether. Keep the full original
+    // surface in that case, but still cull candidates to the damaged area.
+    let mut bands = match band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom)) {
+        Some(layout) if can_split => layout,
+        _ if rows.is_some() => vec![(0, h, 0, h)],
+        _ => return None,
+    };
+    let DamageWindow { areas, rows: (start_row, end_row), search: (left, right), output: (x0, x1) } =
+        rows
+            .unwrap_or(DamageWindow { areas: &[], rows: (0, h), search: (0, w), output: (0, w) });
+    let output_width = x1 - x0;
     if rows.is_some() {
         bands.retain(|&(a, b, _, _)| a < end_row && b > start_row);
         // Only trim the copy range. The rasterizer still sees the original
@@ -3814,9 +4013,21 @@ fn render_page_in_bands_with_backdrop(
             *b = (*b).min(end_row);
         }
     }
-    let largest = render_memory::surface_bytes(w, bands.iter().map(|&(_, _, a, b)| b - a).max()?)?;
+    let tiles = if areas.is_empty() {
+        None
+    } else {
+        let margin = blur_margin(blur_mm, opts.view.zoom);
+        Some(bands.iter().map(|&band| damage_tiles(areas, band, w, margin)).collect::<Vec<_>>())
+    };
+    let largest = if let Some(plan) = &tiles {
+        let [l, t, r, b] = plan.iter().flatten().map(|tile| tile.scratch)
+            .max_by_key(|&[l, t, r, b]| u64::from(r - l) * u64::from(b - t))?;
+        render_memory::surface_bytes(r - l, b - t)?
+    } else {
+        render_memory::surface_bytes(w, bands.iter().map(|&(_, _, a, b)| b - a).max()?)?
+    };
     let (per_batch, _reservation) =
-        render_memory::reserve_band_batch(render_memory::surface_bytes(w, end_row - start_row)?, largest, bands.len())?;
+        render_memory::reserve_band_batch(render_memory::surface_bytes(output_width, end_row - start_row)?, largest, bands.len())?;
     let backdrop = backdrop
         .filter(|_| {
             let rows: u64 = bands.iter().map(|&(_, _, a, b)| u64::from(b - a)).sum();
@@ -3848,19 +4059,30 @@ fn render_page_in_bands_with_backdrop(
         local_boxes = page_bounds_cache_in_view(&layers, cancel, visible, &doc.symbols)?;
         &local_boxes
     };
-    // Narrow only the candidate search. Keep the original pixel lattice,
-    // band origins and clip edges for curves, effects and patterned fills.
+    // Search once per band. The tile surface uses an aligned device offset
+    // and its own effect halo, never a scaled copy of a previous frame.
     let mut query = opts.clone();
     query.view.origin_x -= f64::from(left);
     query.width = right - left;
-    let shapes = band_shapes(&doc.symbols, &layers, &query, &bands, boxes, cancel, None, None)?;
+    // Search painted extents, including cast shadows, against the output
+    // rows. The draw and bitmap preparation still use the untrimmed bands.
+    // Keep an antialiasing guard even when the damage touches a band seam.
+    let clipped;
+    let search = if rows.is_some() {
+        clipped = damage_search_bands(&bands);
+        clipped.as_slice()
+    } else {
+        bands.as_slice()
+    };
+    let shapes = band_shapes(&doc.symbols, &layers, &query, search, boxes, cancel, None, None)?;
     let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, per_batch));
-    let mut out = render_memory::allocate(w, end_row - start_row)?;
-    let row = w as usize * 4;
+    let mut out = render_memory::allocate(output_width, end_row - start_row)?;
+    let row = output_width as usize * 4;
     let mut remaining = out.data_mut();
     let cpu = work_queue::admit(per_batch, cancel)?;
     let per_batch = cpu.count();
-    if backdrop.is_none() {
+    // Full-width bitmap prefetch would decode regions skipped by the tiles.
+    if backdrop.is_none() && tiles.is_none() {
         if let Some(lists) = shapes.as_deref() {
             image_cache::with_frame_image(&lease, || {
                 image_cache::batch::prepare(lists, &bands, opts, cancel, per_batch);
@@ -3882,12 +4104,39 @@ fn render_page_in_bands_with_backdrop(
             let layers = layers.as_slice();
             let implicit_drag = backdrop.is_none() && o.preview.as_ref().is_some_and(|p| p.scene.is_some());
             let candidates = shapes.as_ref().filter(|_| !implicit_drag).map(|lists| lists[i].as_slice());
+            let tile_row = tiles.as_ref().and_then(|plan| plan.get(i));
             let lease = &lease;
             #[cfg(test)]
             let scratch = SCRATCH_COUNT.with(|slot| slot.borrow().clone());
             tasks.push(move || {
                 #[cfg(test)]
                 let _scratch = ScratchScope::enter(scratch);
+                if let Some(tile_row) = tile_row {
+                    return image_cache::with_frame_image(lease, || {
+                        for tile in tile_row {
+                            if is_cancelled(cancel) { return None; }
+                            let [l, t, r, b] = tile.core;
+                            let [x, y, end_x, end_y] = tile.scratch;
+                            o.width = end_x - x;
+                            o.height = end_y - y;
+                            o.view.origin_x = opts.view.origin_x - f64::from(x);
+                            o.view.origin_y = opts.view.origin_y - f64::from(y);
+                            let part = render_page_whole_seeded(
+                                doc, page, &o, cancel, Some(boxes), candidates, Some(layers), None,
+                                PaintSurface::Reserved, false, None,
+                            )?;
+                            // Replace premultiplied pixels once, including zero alpha.
+                            // The halo must never be blended over adjacent tiles.
+                            let bytes = (r - l) as usize * 4;
+                            for line in t..b {
+                                let src = ((line - y) as usize * o.width as usize + (l - x) as usize) * 4;
+                                let at = (line - y0) as usize * row + (l - x0) as usize * 4;
+                                dst.get_mut(at..at + bytes)?.copy_from_slice(part.data().get(src..src + bytes)?);
+                            }
+                        }
+                        Some(())
+                    });
+                }
                 let part = image_cache::with_frame_image(lease, || {
                     let band = backdrop.map(|(cache, cut, pos)| (cache, cut, (ry0, ry1), Some(pos)));
                     render_page_whole_seeded(
@@ -4748,6 +4997,8 @@ fn plain_vector_outline_reach(stroke: Option<&Stroke>) -> Option<f64> {
 #[cfg(test)]
 thread_local! {
     static PATHS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Page-space copies made of the objects' paths (#6280).
+    static PAGE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -5739,7 +5990,9 @@ impl Renderer<'_> {
             if self.flags.complex_effects && !self.flags.wireframe && shape.opacity > 0.0 {
                 self.draw_outer_shadows(shape, &ev.main, parent);
             }
-            for mut b in ev.below {
+            // Simple wireframe: the steps and bodies stay out (#6180).
+            let simple = leaves_steps_out(self.flags.wireframe, simple_wireframe(), shape);
+            for mut b in ev.below.into_iter().filter(|_| !simple) {
                 b.effects.clear();
                 if whole {
                     b.shadow = None;
@@ -5880,7 +6133,28 @@ impl Renderer<'_> {
                     self.draw_inner_shadow(&lit, parent, ish);
                 }
             }
-            for mut a in ev.above {
+            // Simple wireframe: a blend's end object that lives in the
+            // effect is still drawn, alone (#6180).
+            let ends: Vec<Shape> = if simple {
+                shape
+                    .effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        tracedraw_core::live::Effect::Blend {
+                            end, end_id: None, ..
+                        } => Some((**end).clone()),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for mut e in ends {
+                e.effects.clear();
+                e.shadow = None;
+                self.draw_shape(&e, parent);
+            }
+            for mut a in ev.above.into_iter().filter(|_| !simple) {
                 // A mirrored copy keeps its transparency or lens (#2121).
                 a.effects.retain(|e| {
                     matches!(
@@ -6268,14 +6542,19 @@ impl Renderer<'_> {
         }
         #[cfg(test)]
         PATHS_DRAWN.with(|n| n.set(n.get() + 1));
-        let mut page_path = page_outline(local, transform);
-        if self.flags.draft && matches!(shape.kind, ShapeKind::Path { .. })
-            && self.flags.draft_quality.quick_curves
-        {
-            if let Some(simple) = quick_curves::simplified(&page_path, self.screen) {
-                page_path = std::borrow::Cow::Owned(simple);
-            }
-        }
+        let page_path = page_outline(local, transform);
+        // Long curves drawn as coarser straight pieces in the quick
+        // pictures of a moving view, when Options asks (#4925); the
+        // pieces are kept for the next ones (#6464).
+        let quick = (self.flags.draft
+            && matches!(shape.kind, ShapeKind::Path { .. })
+            && self.flags.draft_quality.quick_curves)
+        .then(|| quick_curves::simplified(&page_path, self.screen))
+        .flatten();
+        let page_path = match &quick {
+            Some(quick) => std::borrow::Cow::Borrowed(quick.as_ref()),
+            None => page_path,
+        };
         let Some(sk) = to_sk_path_in(self.screen, &page_path) else {
             return;
         };
@@ -11842,7 +12121,7 @@ mod blur_buffer_tests {
                 let mut after = before.clone();
                 reference_box_blur(&mut before, r, passes);
                 box_blur_passes(&mut after, r, passes);
-                assert_eq!(before.data(), after.data(), "{w}×{h}, {r}, {passes}");
+                assert_eq!(before.data(), after.data(), "{w}Г—{h}, {r}, {passes}");
             }
         }
     }
@@ -11862,7 +12141,7 @@ mod blur_buffer_tests {
                     let mut after = before.clone();
                     reference_pinned_blur(&mut before, pins, max);
                     blur_by_pins(&mut after, pins, max, false);
-                    assert_eq!(before.data(), after.data(), "{w}×{h}, {max}, {pins:?}");
+                    assert_eq!(before.data(), after.data(), "{w}Г—{h}, {max}, {pins:?}");
                 }
             }
         }
@@ -13367,6 +13646,8 @@ fn page_outline(
     if transform == Affine::IDENTITY {
         local
     } else {
+        #[cfg(test)]
+        PAGE_COPIES.with(|n| n.set(n.get() + 1));
         std::borrow::Cow::Owned(transform * local.as_ref())
     }
 }
@@ -15135,6 +15416,114 @@ mod tests {
     }
 
 
+    /// #6297: a band left out for an object with a contour and a flat
+    /// shadow is the band drawn without leaving anything out, wherever it
+    /// falls: on the steps alone, on the shadow alone, at sharp corners,
+    /// at fractional scales, or past all of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn offscreen_contoured_shadows_are_left_out_without_changing_a_pixel() {
+        use tracedraw_core::{geometry::Vec2, live::Effect, style::LineJoin};
+
+        let contour = |outside: bool, both: bool, corners| Effect::Contour {
+            steps: 2,
+            // Wide enough for the steps to pass the object's own margin.
+            offset: 5.0,
+            outside,
+            to_center: false,
+            both,
+            fill_to: Color::WHITE,
+            outline_to: Some(Color::rgb8(200, 40, 40)),
+            fill_end_to: None,
+            color_blend: 0,
+            corners,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        };
+        let make = |id, kind, offset, miter_limit, effect| {
+            let mut shape = Shape::new(ShapeId(id), kind);
+            shape.fill = Fill::Solid(Color::rgb8(90, 120, 190));
+            let mut stroke = Stroke::new(Color::BLACK, 1.2);
+            stroke.join = LineJoin::Miter;
+            stroke.miter_limit = miter_limit;
+            shape.stroke = Some(stroke);
+            shape.effects = vec![effect];
+            shape.shadow = Some(tracedraw_core::Shadow { offset, blur: 1.5, ..Default::default() });
+            shape
+        };
+        let rect = |x: f64, y: f64| Rect::new(x, y, x + 12.0, y + 9.0);
+        let triangle = ShapeKind::Polygon {
+            rect: Rect::new(60.0, 20.0, 66.0, 44.0),
+            points: 3,
+            sharpness: 0.0,
+            complex: None,
+            twist: 0.0,
+            bend: 0.0,
+        };
+        let mut turned = make(
+            802,
+            ShapeKind::Ellipse { rect: rect(70.0, 68.0), arc: None },
+            Vec2::new(-4.0, 3.0),
+            90.0,
+            contour(true, true, None),
+        );
+        turned.transform = Affine::rotate_about(0.6, Point::new(76.0, 72.5));
+        let (doc, page) = doc_with(vec![
+            make(
+                801,
+                ShapeKind::Rect { rect: rect(12.0, 60.0), radius: 0.0, corners: None },
+                Vec2::new(30.0, -22.0),
+                90.0,
+                contour(true, false, None),
+            ),
+            turned,
+            make(803, triangle, Vec2::new(14.0, 6.0), 8.0, contour(true, false, Some(tracedraw_core::shaping::Join::Miter))),
+        ]);
+        let layers = doc.layers_drawn_for_page(page).expect("layers");
+        let bounds = page_bounds_cache(&layers, None).expect("bounds");
+        let (mut left_out, mut drawn, mut inked) = (0, 0, 0);
+        for zoom in [1.25, 3.3] {
+            let (width, height) = (24, 16);
+            let across = (100.0 * zoom / f64::from(width)).ceil() as i32;
+            let down = (100.0 * zoom / f64::from(height)).ceil() as i32;
+            for row in 0..down {
+                for column in 0..across {
+                    let opts = RenderOptions {
+                        width,
+                        height,
+                        view: ViewTransform {
+                            zoom,
+                            origin_x: -f64::from(column) * f64::from(width),
+                            origin_y: 100.0 * zoom - f64::from(row) * f64::from(height),
+                            stretch_y: 1.0,
+                        },
+                        complex_effects: true,
+                        paper: false,
+                        ..Default::default()
+                    };
+                    let candidates = band_shapes(
+                        &doc.symbols, &layers, &opts, &[(0, height, 0, height)],
+                        &bounds, None, None, None,
+                    ).expect("not cancelled").expect("bands indexed");
+                    let paint = |candidates: Option<&[&Shape]>| {
+                        SIGHT_TESTS.with(|n| n.set(0));
+                        let picture = render_page_whole_with_backdrop(
+                            &doc, page, &opts, None, Some(&bounds), candidates, Some(&layers), None,
+                        ).expect("band");
+                        (picture, SIGHT_TESTS.with(|n| n.get()))
+                    };
+                    let (reference, all) = paint(None);
+                    let (culled, asked) = paint(Some(&candidates[0]));
+                    assert_eq!(culled.data(), reference.data(), "zoom {zoom}, band {column},{row}");
+                    left_out += all - asked;
+                    drawn += asked;
+                    inked += usize::from(reference.data().iter().any(|&channel| channel != 0));
+                }
+            }
+        }
+        assert!(left_out > 0 && drawn > 0 && inked > 0, "{left_out} {drawn} {inked}");
+    }
+
     #[test]
     fn one_bit_pictures_are_known_by_their_png() {
         // #2922: blown up, they keep hard edges.
@@ -15632,7 +16021,72 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn move_tiles_skip_distant_gaps_and_keep_halos_aligned() {
+        let tiles = damage_tiles(&[[20, 40, 60, 80], [3510, 510, 3590, 530]], (0, 2160, 0, 2160), 3840, 48);
+        assert_eq!(tiles.len(), 5);
+        let mut pixels = 0;
+        for tile in tiles {
+            let [x, y, r, b] = tile.scratch;
+            let [l, t, right, bottom] = tile.core;
+            assert_eq!((x % BAND_ALIGN, y % BAND_ALIGN), (0, 0));
+            assert!(x <= l.saturating_sub(48) && y <= t.saturating_sub(48));
+            assert!(r >= right + 48 && b >= bottom + 48);
+            assert!(r - x < 256 && b - y < 256);
+            pixels += (right - l) * (bottom - t);
+        }
+        assert_eq!(pixels, 40 * 40 + 80 * 20);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn translucent_group_shadow_matches_full_frame_across_both_tile_axes() {
+        let mut child = Shape::new(ShapeId(721), ShapeKind::Rect {
+            rect: Rect::new(470., 474., 550., 544.), radius: 0., corners: None,
+        });
+        child.stroke = None;
+        child.fill = Fill::Solid(Color::rgb8(32, 90, 160));
+        child.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(10., -8.),
+            blur: 6., opacity: 0.6, color: Color::BLACK, ..Default::default()
+        });
+        let mut group = Shape::new(ShapeId(720), ShapeKind::Group { children: vec![child] });
+        group.opacity = 0.65;
+        group.transform = Affine::translate((3., -2.));
+        let (doc, page) = doc_with(vec![group]);
+        let opts = RenderOptions {
+            width: 1024, height: 1024, paper: false,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 1024., stretch_y: 1. },
+            ..Default::default()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let full = render_page_cancellable(&doc, page, &opts, &cancel).unwrap();
+        let area = [[420, 420, 620, 620]];
+        let patch = render_underlay_tile(&doc, page, &opts, &area, &cancel, None).unwrap();
+        assert!((1..255).contains(&patch.pixel(92, 92).unwrap().alpha()));
+        for y in 0..200 {
+            for x in 0..200 {
+                assert_eq!(patch.pixel(x, y), full.pixel(420 + x, 420 + y), "{x},{y}");
+            }
+        }
+        let mut count = 0;
+        visit_move_tiles(&doc, page, &opts, &[[0, 0, 1024, 1024]], &cancel, None, |[x, y], part| {
+            assert_eq!((part.width(), part.height()), (512, 512));
+            let clip = tiny_skia::IntRect::from_xywh(x as i32, y as i32, 512, 512)?;
+            assert_eq!(part.data(), full.clone_rect(clip)?.data());
+            count += 1;
+            Some(())
+        }).unwrap();
+        assert_eq!(count, 4);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(render_underlay_tile(&doc, page, &opts, &area, &cancel, None).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn underlay_damage_keeps_full_stride_and_curve_coverage() {
+        assert_eq!(damage_search_bands(&[(2, 120, 0, 600), (120, 596, 0, 598)]),
+            vec![(2, 120, 0, 124), (120, 596, 116, 598)]);
+        assert_eq!(damage_search_bands(&[(192, 425, 0, 617)]), vec![(192, 425, 188, 429)]);
         let (doc, page) = doc_with([(601, 18.25), (602, 350.125), (603, 660.75)].into_iter().map(|(id, x)| {
             let mut shape = Shape::new(ShapeId(id), ShapeKind::Rect {
                 rect: Rect::new(x, 20.5, x + 80.5, 500.25), radius: 8.0, corners: None,
@@ -15649,11 +16103,15 @@ mod tests {
         let full = render_underlay_rows(&doc, page, &opts, (0, 600), &cancel, None).expect("full");
         let areas = [[345, 90, 380, 320], [399, 350, 440, 590]];
         let rows = render_underlay_damage(&doc, page, &opts, &areas, &cancel, None).expect("damage");
+        let tile = render_underlay_tile(&doc, page, &opts, &areas, &cancel, None).expect("tile");
+        assert_eq!((tile.width(), tile.height()), (95, 500));
         assert_eq!(rows.width(), 800);
         for [x, y, r, b] in areas {
             for row in y..b {
                 let span = |line: u32| ((line * 800 + x) * 4) as usize..((line * 800 + r) * 4) as usize;
                 assert_eq!(full.data()[span(row)], rows.data()[span(row - 90)]);
+                let offset = (((row - 90) * 95 + x - 345) * 4) as usize;
+                assert_eq!(full.data()[span(row)], tile.data()[offset..offset + ((r - x) * 4) as usize]);
             }
         }
         assert!(render_underlay_damage(&doc, page, &opts, &[], &cancel, None).is_none());
@@ -20474,6 +20932,66 @@ mod tests {
     }
 
     #[test]
+    fn gradient_dither_blocks_match_scalar_noise_at_every_coverage() {
+        const WIDTH: usize = 4112;
+        const MASK_WIDTH: usize = 4102;
+        const HEIGHT: usize = 257;
+        let (left, top) = (3, 1);
+        let (ox, oy) = (-71, 93);
+        let mut mask = tiny_skia::Mask::new(MASK_WIDTH as u32, HEIGHT as u32).unwrap();
+        for (y, row) in mask.data_mut().chunks_exact_mut(MASK_WIDTH).enumerate() {
+            let cover = y.wrapping_sub(top) as u8;
+            row.fill(cover);
+            // Also exercise blocks with mixed coverage and a partial final block.
+            row[left + 2] ^= 128;
+            row[MASK_WIDTH - 2] ^= 128;
+        }
+        let mut actual = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+        for (i, pixel) in actual.data_mut().chunks_exact_mut(4).enumerate() {
+            let alpha = [0, 127, 255][i % 3];
+            pixel.copy_from_slice(&[0, alpha / 2, alpha, alpha]);
+        }
+        let mut expected = actual.clone();
+        for (y, row) in expected
+            .data_mut()
+            .chunks_exact_mut(WIDTH * 4)
+            .enumerate()
+            .skip(top)
+        {
+            for (x, pixel) in row
+                .chunks_exact_mut(4)
+                .enumerate()
+                .take(MASK_WIDTH)
+                .skip(left)
+            {
+                let cover = mask.data()[y * MASK_WIDTH + x];
+                let alpha = i32::from(pixel[3]);
+                if cover == 0 || alpha == 0 {
+                    continue;
+                }
+                let (px, py) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
+                let mut z = px.wrapping_mul(0x8DA6_B343) ^ py.wrapping_mul(0xD816_3841);
+                z ^= z >> 13;
+                z = z.wrapping_mul(0x9E37_79B1);
+                z ^= z >> 16;
+                let noise = ((z & 0xFF) as i32 - 128) * 2 * i32::from(cover) / (128 * 255);
+                for channel in &mut pixel[..3] {
+                    *channel = (i32::from(*channel) + noise).clamp(0, alpha) as u8;
+                }
+            }
+        }
+        apply_gradient_dither(&mut actual, &mask, (ox, oy), [left as u32, top as u32]);
+        for (y, (actual, expected)) in actual
+            .data()
+            .chunks_exact(WIDTH * 4)
+            .zip(expected.data().chunks_exact(WIDTH * 4))
+            .enumerate()
+        {
+            assert!(actual == expected, "dither differs at row {y}");
+        }
+    }
+
+    #[test]
     fn dithered_curves_match_a_full_mask_at_fractional_and_clipped_edges() {
         let mut curve = BezPath::new();
         curve.move_to((0.17, 5.93));
@@ -23655,6 +24173,53 @@ mod culling_tests {
         assert_eq!(PATHS_DRAWN.with(|n| n.get()), 400);
     }
 
+    /// #6280: a curve with no transform is drawn from its own stored
+    /// path, with no page-space copy made of it; a moved one is copied
+    /// moved, and both draw the same.
+    #[test]
+    fn a_curve_with_no_transform_is_drawn_from_its_own_path() {
+        let curve = |transform: Affine| {
+            let mut path = BezPath::new();
+            path.move_to((10.0, 10.0));
+            path.curve_to((40.0, 0.0), (60.0, 90.0), (90.0, 80.0));
+            path.line_to((20.0, 70.0));
+            path.close_path();
+            let mut s = Shape::new(
+                tracedraw_core::ShapeId(1),
+                ShapeKind::Path { path, closed: true },
+            );
+            s.fill = tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK);
+            s.stroke = Some(tracedraw_core::Stroke::new(
+                tracedraw_core::Color::BLACK,
+                1.0,
+            ));
+            s.transform = transform;
+            s
+        };
+        let opts = RenderOptions {
+            width: 100,
+            height: 100,
+            ..RenderOptions::default()
+        };
+        let draw = |s: Shape| {
+            let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
+            let page = doc.pages[0].id;
+            doc.pages[0].layers[0].shapes = vec![s];
+            PAGE_COPIES.with(|n| n.set(0));
+            let pm = render_page_whole(&doc, page, &opts, None).expect("render");
+            (pm, PAGE_COPIES.with(|n| n.get()))
+        };
+        let (still, copies) = draw(curve(Affine::IDENTITY));
+        assert_eq!(copies, 0);
+        let mut moved = curve(Affine::translate((5.0, 0.0)));
+        if let ShapeKind::Path { path, .. } = &mut moved.kind {
+            path.apply_affine(Affine::translate((-5.0, 0.0)));
+        }
+        let (same, copies) = draw(moved);
+        assert_eq!(copies, 1);
+        assert_eq!(still.data(), same.data());
+    }
+
     /// A clip frame's contents are put together on a layer the size of
     /// the frame's box, not of the whole canvas (#2522): the contents
     /// outside the box are left out as off screen, and the picture is
@@ -26203,5 +26768,46 @@ mod holo_tests {
         let pm = render_page_whole(&doc, page, &opts, None).expect("render");
         assert_eq!(PATHS_DRAWN.with(|n| n.get()), 1);
         assert!(pm.pixels().iter().any(|p| p.alpha() > 0 && p.alpha() < 255));
+    }
+}
+
+#[cfg(test)]
+mod simple_wireframe_tests {
+    use super::*;
+
+    /// Simple wireframe (#6180) leaves out what a contour, blend or
+    /// extrusion adds, only in Wireframe and only when asked; other
+    /// effects keep what they draw.
+    #[test]
+    fn simple_wireframe_leaves_out_only_the_steps() {
+        let mut s = Shape::new(
+            ShapeId(1),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        assert!(!leaves_steps_out(true, true, &s), "no effect");
+        s.effects.push(tracedraw_core::live::Effect::Feather { radius: 1.0 });
+        assert!(!leaves_steps_out(true, true, &s), "a feather is no step");
+        s.effects.push(tracedraw_core::live::Effect::Contour {
+            steps: 2,
+            offset: 1.0,
+            outside: true,
+            to_center: false,
+            both: false,
+            fill_to: Color::WHITE,
+            outline_to: None,
+            fill_end_to: None,
+            color_blend: 0,
+            corners: None,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        });
+        assert!(leaves_steps_out(true, true, &s));
+        assert!(!leaves_steps_out(true, false, &s), "the option is off at first");
+        assert!(!leaves_steps_out(false, true, &s), "only in Wireframe");
+        assert!(!simple_wireframe(), "off at first");
     }
 }

@@ -376,13 +376,16 @@ pub fn decode_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
+    if info.color_type == png::ColorType::Rgba {
+        buf.truncate(info.buffer_size());
+        return Some((w, h, buf));
+    }
     let n = (w as usize) * (h as usize);
     let line = info.line_size;
     let mut out = Vec::with_capacity(n * 4);
     for row in 0..h as usize {
         let data = &buf[row * line..(row + 1) * line];
         match info.color_type {
-            png::ColorType::Rgba => out.extend_from_slice(&data[..w as usize * 4]),
             png::ColorType::Rgb => {
                 for p in data[..w as usize * 3].chunks_exact(3) {
                     out.extend_from_slice(&[p[0], p[1], p[2], 255]);
@@ -398,7 +401,7 @@ pub fn decode_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                     out.extend_from_slice(&[g, g, g, 255]);
                 }
             }
-            png::ColorType::Indexed => return None,
+            png::ColorType::Indexed | png::ColorType::Rgba => return None,
         }
     }
     Some((w, h, out))

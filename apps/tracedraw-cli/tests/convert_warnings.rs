@@ -4,6 +4,37 @@
 use std::process::Command;
 
 #[test]
+fn a_missing_cdr_data_stream_is_logged() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let path = std::env::temp_dir().join(format!("tracedraw-missing-{}.cdr", std::process::id()));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create drawing"));
+    let opts = SimpleFileOptions::default();
+    zip.start_file("content/root.dat", opts)
+        .expect("drawing member");
+    zip.write_all(b"RIFF\x04\0\0\0CDRN").expect("RIFF");
+    zip.start_file("content/dataFileList.dat", opts)
+        .expect("stream list");
+    zip.write_all(b"Missing.dat\n").expect("stream name");
+    drop(zip.finish().expect("finish drawing"));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tracedraw-cli"))
+        .arg("info")
+        .arg(&path)
+        .env("RUST_LOG", "warn")
+        .output()
+        .expect("read drawing");
+    let _ = std::fs::remove_file(path);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("data stream Missing.dat listed but missing"),
+        "{err}"
+    );
+}
+
+#[test]
 fn converting_a_cdr_file_reports_the_reader_warnings() {
     let dir = std::env::temp_dir().join(format!("tracedraw-cli-warn-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");

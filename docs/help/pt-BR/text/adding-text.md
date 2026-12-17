@@ -43,6 +43,10 @@ caracteres que você não mudou mantêm a formatação.
 | <kbd>Shift+F3</kbd> | muda maiúsculas e minúsculas (veja [Ferramentas de escrita](writing-tools.md#change-case)) |
 | Clique duplo | seleciona uma palavra |
 
+Com [[options.alt_arrows_scroll_typing]] ligado nas opções (desligado de
+início), <kbd>Alt</kbd> com uma seta rola a tela enquanto você digita, com
+<kbd>Shift</kbd> mais longe, e o cursor de digitação fica onde está.
+
 Um novo alinhamento mantém o texto artístico no lugar, no ponto de referência
 dos campos X e Y da barra de propriedades; em um quadro, ele vale para os
 parágrafos do cursor.

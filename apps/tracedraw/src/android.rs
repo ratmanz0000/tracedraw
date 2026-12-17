@@ -922,3 +922,30 @@ pub mod screen_insets {
         .flatten()
     }
 }
+
+/// Where the app was installed from (D#6540): Google Play updates its own
+/// copy; a copy installed by hand from the APK on the release page is not
+/// on Play, whose page answers that there is no such item.
+pub mod installer {
+    use super::*;
+    use jni::objects::JString;
+    use jni::{jni_sig, jni_str};
+
+    /// Whether Google Play installed this copy.
+    pub fn from_play() -> bool {
+        with_activity("installer", |env, activity| {
+            let result = env
+                .call_method(
+                    activity,
+                    jni_str!("getInstaller"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            let s: JString = env.cast_local::<JString>(result)?;
+            Ok(string_of(env, &s))
+        })
+        .flatten()
+        .is_some_and(|name| name == "com.android.vending")
+    }
+}

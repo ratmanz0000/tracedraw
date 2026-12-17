@@ -2085,7 +2085,7 @@ mod tests {
     fn row_decoding_matches_the_regular_png_decoder() {
         use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba};
 
-        for (width, height) in [(1, 5), (5, 1), (5, 7)] {
+        for (width, height) in [(1, 5), (5, 1), (5, 7), (257, 3)] {
             for color in [Rgb, Grayscale, GrayscaleAlpha, Rgba] {
                 let source = rows_png(width, height, color, false);
                 let expected = Pixmap::decode_png(&source).expect("regular decode");
@@ -2098,6 +2098,39 @@ mod tests {
                 assert_eq!(image.data(), expected.data(), "cancellable {color:?}");
             }
         }
+    }
+
+    #[test]
+    fn rgb_png_transparency_keys_are_preserved() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 3, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_trns(vec![0, 255, 0, 0, 0, 128]);
+            let mut writer = encoder.write_header().expect("PNG header");
+            writer
+                .write_image_data(&[255, 0, 128, 255, 0, 127, 0, 255, 0])
+                .expect("PNG pixels");
+        }
+        let image = decode_png_for_cache(&bytes).expect("cache decode");
+        assert_eq!(
+            image.data(),
+            &[0, 0, 0, 0, 255, 0, 127, 255, 0, 255, 0, 255]
+        );
+        let expected = Pixmap::decode_png(&bytes).expect("regular decode");
+        assert_eq!(image.data(), expected.data());
+    }
+
+    #[test]
+    fn rgb_row_decoding_rejects_an_invalid_idat_checksum() {
+        let mut source = rows_png(5, 7, png::ColorType::Rgb, false);
+        let idat = source
+            .windows(4)
+            .position(|chunk| chunk == b"IDAT")
+            .expect("IDAT");
+        let len = u32::from_be_bytes(source[idat - 4..idat].try_into().expect("chunk length"));
+        source[idat + 4 + len as usize] ^= 1;
+        assert!(decode_png_for_cache(&source).is_none());
     }
 
     #[test]

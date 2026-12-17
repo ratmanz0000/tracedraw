@@ -50,6 +50,8 @@ camadas selecionadas juntas.
 - Clique com o botão direito em uma camada para [[docker.rename]],
   [[docker.move_up]], [[docker.move_down]] e [[docker.delete_layer]]. Uma
   página sempre mantém uma camada.
+- [[docker.delete_empty_layers]], no mesmo menu, remove de todas as páginas
+  cada camada sem objetos. Camadas bloqueadas e camadas mestras permanecem.
 - [[docker.delete]], embaixo do painel, exclui os objetos selecionados, ou a
   camada ativa quando nada está selecionado.
 

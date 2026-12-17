@@ -1,7 +1,8 @@
 //! Container detection: bare RIFF, or ZIP wrapping a RIFF stream.
 
 use crate::{Error, Result};
-use std::io::Read;
+use std::io::{self, Read, Seek, Write};
+use zip::ZipArchive;
 
 /// CDR major version, as encoded in the RIFF form type (`CDR9`,
 /// `CDRA` = 10, ... `CDRE` = 14, `CDRH` = 17, `CDRJ` = 18,
@@ -96,54 +97,62 @@ pub fn detect(bytes: &[u8]) -> Result<Container> {
     }
     if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
         let cursor = std::io::Cursor::new(bytes);
-        let mut archive = zip::ZipArchive::new(cursor)?;
-        let member = RIFF_MEMBERS
-            .iter()
-            .find(|m| archive.by_name(m).is_ok())
-            .map(|m| m.to_string())
-            .or_else(|| {
-                archive
-                    .file_names()
-                    .filter_map(|n| n.ok())
-                    .find(|n| n.to_ascii_lowercase().ends_with("riffdata.cdr"))
-                    .map(String::from)
-            })
-            .ok_or_else(|| {
-                Error::UnsupportedContainer("ZIP without a riffData.cdr member".into())
-            })?;
-        let mut head = [0u8; 12];
-        {
-            let mut f = archive.by_name(&member)?;
-            f.read_exact(&mut head).map_err(|_| Error::Truncated(0))?;
-        }
-        if &head[0..4] != b"RIFF" {
-            return Err(Error::UnsupportedContainer(format!(
-                "{member} is not a RIFF stream"
-            )));
-        }
-        let form: [u8; 4] = head[8..12].try_into().map_err(|_| Error::NotCdr)?;
-        let version = Version::from_form_type(&form).ok_or(Error::NotCdr)?;
-        // version 16+: the order of external data streams.
-        let mut data_files = Vec::new();
-        if let Ok(mut list) = archive.by_name(DATA_FILE_LIST) {
-            let mut text = String::new();
-            if list.read_to_string(&mut text).is_ok() {
-                data_files = text
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-            }
-        }
-        return Ok(Container {
-            kind: ContainerKind::Zip {
-                riff_member: member,
-                data_files,
-            },
-            version,
-        });
+        return detect_zip(&mut ZipArchive::new(cursor)?);
     }
     Err(Error::NotCdr)
+}
+
+/// Identify a drawing in an already open ZIP archive.
+pub fn detect_zip<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Container> {
+    let member = RIFF_MEMBERS
+        .iter()
+        .find(|m| archive.by_name(m).is_ok())
+        .map(|m| m.to_string())
+        .or_else(|| {
+            archive
+                .file_names()
+                .filter_map(|n| n.ok())
+                .find(|n| n.to_ascii_lowercase().ends_with("riffdata.cdr"))
+                .map(String::from)
+        })
+        .ok_or_else(|| Error::UnsupportedContainer("ZIP without a riffData.cdr member".into()))?;
+    let mut head = [0u8; 12];
+    archive
+        .by_name(&member)?
+        .read_exact(&mut head)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::Truncated(0)
+            } else {
+                Error::Io(e)
+            }
+        })?;
+    if &head[0..4] != b"RIFF" {
+        return Err(Error::UnsupportedContainer(format!(
+            "{member} is not a RIFF stream"
+        )));
+    }
+    let form: [u8; 4] = head[8..12].try_into().map_err(|_| Error::NotCdr)?;
+    let version = Version::from_form_type(&form).ok_or(Error::NotCdr)?;
+    // Version 16+: the order of external data streams.
+    let mut data_files = Vec::new();
+    if let Ok(mut list) = archive.by_name(DATA_FILE_LIST) {
+        let mut text = String::new();
+        if list.read_to_string(&mut text).is_ok() {
+            data_files = text
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+    }
+    Ok(Container {
+        kind: ContainerKind::Zip {
+            riff_member: member,
+            data_files,
+        },
+        version,
+    })
 }
 
 thread_local! {
@@ -182,12 +191,12 @@ pub fn is_damage(e: &std::io::Error) -> bool {
 /// A member `name` whose reading stopped with `e` after `read` bytes:
 /// kept (noted as damaged) when damaged streams are accepted and some of
 /// it was read; else the error, [`Error::Damaged`] for a damaged member.
-fn keep_damaged(name: &str, e: &std::io::Error, read: &[u8]) -> Result<()> {
+fn keep_damaged(name: &str, e: &std::io::Error, read: u64) -> Result<()> {
     if !is_damage(e) {
         return Err(Error::Io(std::io::Error::new(e.kind(), e.to_string())));
     }
-    if accepting_damaged() && !read.is_empty() {
-        log::warn!("{name} is damaged ({e}); {} bytes read kept", read.len());
+    if accepting_damaged() && read != 0 {
+        log::warn!("{name} is damaged ({e}); {read} bytes read kept");
         DAMAGED.with(|d| d.borrow_mut().push(format!("{name}: {e}")));
         return Ok(());
     }
@@ -200,28 +209,29 @@ pub fn riff_stream(bytes: &[u8], container: &Container) -> Result<Vec<u8>> {
         ContainerKind::Riff => Ok(bytes.to_vec()),
         ContainerKind::Zip { riff_member, .. } => {
             let cursor = std::io::Cursor::new(bytes);
-            let mut archive = zip::ZipArchive::new(cursor)?;
-            let f = archive.by_name(riff_member)?;
-            // Read as far as the archive declares, within the ceiling, as
-            // the data streams are: a book of some 300 pages in a 1 GB
-            // file keeps more than 512 MB of records, and a fixed 512 MB
-            // cut the stream there, so the pages after it were lost and
-            // the last one read was cut short (#2833). The size the
-            // archive claims is not trusted for the allocation, and a
-            // member inflating past it stops at 512 MB or at that size,
-            // whichever is larger.
-            let declared = f.size();
-            let limit = member_limit(declared);
-            let mut out = Vec::with_capacity(declared.min(MAX_STREAM) as usize);
-            if let Err(e) = f.take(limit).read_to_end(&mut out) {
-                keep_damaged(riff_member, &e, &out)?;
-            }
-            if cut_short(out.len() as u64, limit, declared) {
-                log::warn!("{riff_member} inflates past {limit} bytes; cut off there");
-            }
-            Ok(out)
+            zip_riff_stream(&mut ZipArchive::new(cursor)?, riff_member)
         }
     }
+}
+
+/// Read the named RIFF stream from an already open ZIP archive.
+pub fn zip_riff_stream<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    riff_member: &str,
+) -> Result<Vec<u8>> {
+    let f = archive.by_name(riff_member)?;
+    // The stream may legitimately exceed 512 MB (#2833). Cap inflation
+    // without using the declared size for an unbounded allocation.
+    let declared = f.size();
+    let limit = member_limit(declared);
+    let mut out = Vec::with_capacity(declared.min(MAX_STREAM) as usize);
+    if let Err(e) = f.take(limit).read_to_end(&mut out) {
+        keep_damaged(riff_member, &e, out.len() as u64)?;
+    }
+    if cut_short(out.len() as u64, limit, declared) {
+        log::warn!("{riff_member} inflates past {limit} bytes; cut off there");
+    }
+    Ok(out)
 }
 
 /// The external data streams of an version 16+ file, in `dataFileList.dat` order.
@@ -230,15 +240,31 @@ pub fn external_streams(bytes: &[u8], container: &Container) -> Vec<Vec<u8>> {
     let ContainerKind::Zip { data_files, .. } = &container.kind else {
         return Vec::new();
     };
+    match ZipArchive::new(std::io::Cursor::new(bytes)) {
+        Ok(mut archive) => zip_external_streams(&mut archive, data_files),
+        Err(_) => data_files.iter().map(|_| Vec::new()).collect(),
+    }
+}
+
+/// Read the external streams using one already open ZIP archive.
+pub fn zip_external_streams<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    data_files: &[String],
+) -> Vec<Vec<u8>> {
     data_files
         .iter()
-        .map(|name| {
-            external_member(bytes, container, name).unwrap_or_else(|| {
-                log::warn!("data stream {name} listed but missing from the archive");
-                Vec::new()
-            })
-        })
+        .map(|name| zip_external_member_or_empty(archive, name))
         .collect()
+}
+
+fn zip_external_member_or_empty<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Vec<u8> {
+    zip_external_member(archive, name).unwrap_or_else(|| {
+        log::warn!("data stream {name} listed but missing from the archive");
+        Vec::new()
+    })
 }
 
 /// Read an external data member (`content/data/<name>`) from a ZIP file.
@@ -248,13 +274,19 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
         return None;
     }
     let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).ok()?;
-    let candidates = [
+    zip_external_member(&mut ZipArchive::new(cursor).ok()?, name)
+}
+
+fn data_member_names(name: &str) -> [String; 3] {
+    [
         format!("content/data/{name}"),
         format!("content/{name}"),
         name.to_string(),
-    ];
-    for c in candidates {
+    ]
+}
+
+fn zip_external_member<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
+    for c in data_member_names(name) {
         if let Ok(f) = archive.by_name(&c) {
             // The member's own size, as the archive declares it, within
             // the ceiling: a drawing of large bitmaps declares its
@@ -267,7 +299,7 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
             let read = match f.take(limit).read_to_end(&mut out) {
                 Ok(_) => true,
                 // A damaged data stream: what was read, when asked for.
-                Err(e) => accepting_damaged() && keep_damaged(&c, &e, &out).is_ok(),
+                Err(e) => accepting_damaged() && keep_damaged(&c, &e, out.len() as u64).is_ok(),
             };
             if read {
                 if cut_short(out.len() as u64, limit, declared) {
@@ -278,6 +310,134 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
         }
     }
     None
+}
+
+/// An OS adapter that stores bytes from a writer callback and returns an
+/// immutable view. The format reader itself only deals in safe byte slices.
+pub type StoreStream =
+    fn(u64, &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<bytes::Bytes>;
+
+/// The external streams a desktop can move to disk before parsing. Each
+/// entry keeps its original index, including missing or duplicate names.
+pub struct StreamPlan {
+    members: Vec<Option<(String, u64)>>,
+    total: u64,
+    disk: bool,
+}
+
+const DISK_MEMBER: u64 = 64 << 20;
+
+impl StreamPlan {
+    pub fn new<R: Read + Seek>(
+        archive: &mut ZipArchive<R>,
+        riff: &str,
+        names: &[String],
+        free: u64,
+        can_store: bool,
+    ) -> Result<Self> {
+        let mut size = |name: &str| {
+            archive
+                .by_name(name)
+                .ok()
+                .map(|f| f.size().min(member_limit(f.size())))
+        };
+        let main = size(riff).unwrap_or(0);
+        let members: Vec<_> = names
+            .iter()
+            .map(|name| {
+                data_member_names(name)
+                    .into_iter()
+                    .find_map(|n| size(&n).map(|s| (n, s)))
+            })
+            .collect();
+        let total = members
+            .iter()
+            .flatten()
+            .fold(main, |n, (_, s)| n.saturating_add(*s));
+        // Leave space for decoded pictures and the document model. When
+        // available memory is unknown (CLI), spill only very large packages.
+        let threshold = if free == 0 { 1 << 30 } else { free / 2 };
+        let disk = can_store
+            && total > threshold
+            && members.iter().flatten().any(|(_, s)| *s >= DISK_MEMBER);
+        let resident = if disk {
+            members
+                .iter()
+                .flatten()
+                .filter(|(_, s)| *s < DISK_MEMBER)
+                .fold(main, |n, (_, s)| n.saturating_add(*s))
+        } else {
+            total
+        };
+        check_stream_size(resident, free)?;
+        Ok(Self {
+            members,
+            total,
+            disk,
+        })
+    }
+
+    pub fn read<R: Read + Seek>(
+        &self,
+        archive: &mut ZipArchive<R>,
+        names: &[String],
+        free: u64,
+        store: Option<StoreStream>,
+    ) -> Result<Vec<bytes::Bytes>> {
+        let mut streams = Vec::with_capacity(names.len());
+        for (name, member) in names.iter().zip(&self.members) {
+            if let (Some(write), Some((path, size))) = (store, member) {
+                if self.disk && *size >= DISK_MEMBER {
+                    let member = archive.by_name(path)?;
+                    let declared = member.size();
+                    let limit = member_limit(declared);
+                    // When the last byte fills the declared length, the ZIP
+                    // reader checks its checksum on one final read at EOF.
+                    let mut source = member.take(limit + u64::from(declared == limit));
+                    let mut read = 0u64;
+                    let mut damaged = None;
+                    let mut started = false;
+                    let out = write(*size, &mut |dst| {
+                        started = true;
+                        let mut block = [0; 64 * 1024];
+                        loop {
+                            let n = match source.read(&mut block) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    damaged = keep_damaged(path, &e, read).err();
+                                    break;
+                                }
+                            };
+                            let keep = n.min(limit.saturating_sub(read) as usize);
+                            dst.write_all(&block[..keep])?;
+                            read += keep as u64;
+                        }
+                        Ok(())
+                    });
+                    if let Some(error) = damaged {
+                        return Err(error);
+                    }
+                    match out {
+                        Ok(bytes) => {
+                            if cut_short(bytes.len() as u64, limit, declared) {
+                                log::warn!("{path} inflates past {limit} bytes; cut off there");
+                            }
+                            streams.push(bytes);
+                            continue;
+                        }
+                        // An unavailable scratch filesystem can use the old
+                        // reader if the entire package passed its RAM guard.
+                        Err(_) if !started && free != 0 && self.total <= free => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            streams.push(zip_external_member_or_empty(archive, name).into());
+        }
+        Ok(streams)
+    }
 }
 
 /// How many bytes the package's streams take once inflated, by the sizes
@@ -297,6 +457,15 @@ pub fn inflated_size(bytes: &[u8], container: &Container) -> u64 {
     let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
         return 0;
     };
+    zip_inflated_size(&mut archive, riff_member, data_files)
+}
+
+/// Declared inflated sizes of the streams in an already open ZIP archive.
+pub fn zip_inflated_size<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    riff_member: &str,
+    data_files: &[String],
+) -> u64 {
     let mut size = |name: &str| {
         archive
             .by_name(name)
@@ -305,12 +474,7 @@ pub fn inflated_size(bytes: &[u8], container: &Container) -> u64 {
     };
     let mut total = size(riff_member).unwrap_or(0);
     for name in data_files {
-        let candidates = [
-            format!("content/data/{name}"),
-            format!("content/{name}"),
-            name.to_string(),
-        ];
-        let found = candidates.iter().find_map(|c| size(c));
+        let found = data_member_names(name).iter().find_map(|c| size(c));
         total = total.saturating_add(found.unwrap_or(0));
     }
     total
@@ -325,8 +489,12 @@ pub fn room_for_streams(bytes: &[u8], container: &Container, free: u64) -> Resul
     if free == 0 {
         return Ok(());
     }
-    let need = inflated_size(bytes, container);
-    if need > free {
+    check_stream_size(inflated_size(bytes, container), free)
+}
+
+/// Check the combined stream size against known available memory.
+pub fn check_stream_size(need: u64, free: u64) -> Result<()> {
+    if free != 0 && need > free {
         return Err(Error::NeedsMemory { need, free });
     }
     Ok(())
@@ -339,7 +507,19 @@ pub fn own_member(bytes: &[u8], container: &Container, name: &str, limit: u64) -
     if container.kind == ContainerKind::Riff {
         return None;
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    zip_own_member(
+        &mut ZipArchive::new(std::io::Cursor::new(bytes)).ok()?,
+        name,
+        limit,
+    )
+}
+
+/// Read a member by its exact name from an already open ZIP archive.
+pub fn zip_own_member<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Option<Vec<u8>> {
     let f = archive.by_name(name).ok()?;
     if f.size() > limit {
         log::warn!("{name} declares {} bytes; left out", f.size());

@@ -6548,6 +6548,34 @@ mod tests {
             .collect()
     }
 
+    /// A picture marked to overprint leaves each plate as it is beneath
+    /// it where its pixels carry none of that plate's ink (#6478): a
+    /// magenta picture over yellow is clear on the yellow plate, not a
+    /// hole of paper; on the magenta plate it prints as before. A
+    /// picture that doesn't overprint still knocks out.
+    #[test]
+    fn an_overprinting_picture_leaves_the_plates_without_its_ink_alone() {
+        use tracedraw_core::picture_inks::PictureInk;
+        let process: Vec<PictureInk> = (0..4).map(PictureInk::Process).collect();
+        let mut doc = picture_doc(
+            2,
+            &[236, 0, 140, 255, 236, 0, 140, 255],
+            Some((process, vec![0, 0, 255, 255, 0, 0, 0, 0])),
+        );
+        let alpha = |doc: &Document| -> Vec<Vec<u8>> {
+            plate_pixels(doc)
+                .iter()
+                .map(|p| p.iter().map(|q| q[3]).collect())
+                .collect()
+        };
+        assert_eq!(alpha(&doc)[2], [255, 255], "knocks out yellow");
+        doc.pages[0].layers[0].shapes[0].overprint_fill = true;
+        let a = alpha(&doc);
+        assert_eq!(a[1], [255, 255], "magenta prints");
+        assert_eq!(a[2], [0, 0], "yellow left alone");
+        assert_eq!(a[0], [0, 0], "cyan left alone");
+    }
+
     /// Separations split pictures into their inks (#1659): a CMYK
     /// picture prints each ink it holds on its plate, an RGB or grey one
     /// is converted to CMYK, a spot channel goes to its spot plate, and

@@ -25,6 +25,9 @@ use tracedraw_core::{
 /// the Options pick distance widens it (#2731: the handles were hard to
 /// take, above all by touch).
 pub const HANDLE_PX: f64 = 12.0;
+/// The steps handle keeps the steps at least this many screen pixels
+/// apart (#6546).
+const MIN_STEP_PX: f64 = 3.0;
 
 /// Side of the offset handle's square, screen pixels, at least: a larger
 /// node size in Options makes it larger (#2731).
@@ -90,10 +93,25 @@ impl ContourHandles {
     /// sets the distance from the edge (the steps kept), the steps handle
     /// the number of steps that fit in that distance (the last step kept).
     pub fn dragged(&self, s: &ContourSettings, h: ContourHandle, p: Point) -> ContourSettings {
+        self.dragged_within(s, h, p, 0.0)
+    }
+
+    /// [`Self::dragged`], the steps handle kept at least `min_step` (mm)
+    /// from the edge: each step that far apart at the least.
+    pub fn dragged_within(
+        &self,
+        s: &ContourSettings,
+        h: ContourHandle,
+        p: Point,
+        min_step: f64,
+    ) -> ContourSettings {
         let mut s = s.clamped();
         // Along the line, from the edge, at least a hundredth of a
         // millimetre a step.
-        let t = (p.x - self.anchor.x) * self.dir;
+        let mut t = (p.x - self.anchor.x) * self.dir;
+        if h == ContourHandle::Steps {
+            t = t.max(min_step);
+        }
         let n = f64::from(s.steps.max(1));
         match (h, s.direction) {
             (ContourHandle::Offset, ContourDirection::ToCenter) => s.offset = t.max(0.01),
@@ -337,15 +355,22 @@ impl App {
         Some(ContourHandles::of(id, &st, b))
     }
 
-    /// The contour handle under page point `p` (the steps handle wins
-    /// over the offset handle when they meet).
+    /// The contour handle under page point `p`: the nearer one when both
+    /// are within reach, the offset handle when they lie on each other.
+    /// The steps handle won whenever it was within reach: with one step,
+    /// or steps a few pixels apart, a press on the end of the line took
+    /// the steps handle, a drag out did nothing and a drag in made
+    /// hundreds of steps, which held the program for minutes on text
+    /// (#6546).
     pub fn contour_handle_at(&self, p: Point) -> Option<ContourHandle> {
         let h = self.contour_handles()?;
-        let tol = (HANDLE_PX / f64::from(self.view.zoom.max(1e-6))).max(self.line_pick_tol());
-        if h.steps.is_some_and(|q| (q - p).hypot() <= tol) {
-            return Some(ContourHandle::Steps);
+        let px = 1.0 / f64::from(self.view.zoom.max(1e-6));
+        let tol = (HANDLE_PX * px).max(self.line_pick_tol());
+        let to_end = (h.end - p).hypot();
+        match h.steps.map(|q| (q - p).hypot()) {
+            Some(d) if d <= tol && (to_end > tol || d < to_end - px) => Some(ContourHandle::Steps),
+            _ => (to_end <= tol).then_some(ContourHandle::Offset),
         }
-        ((h.end - p).hypot() <= tol).then_some(ContourHandle::Offset)
     }
 
     /// Handle `handle` dragged to `p`: the contour follows live. The first
@@ -356,7 +381,11 @@ impl App {
             return;
         };
         let s = self.contour_handles_settings(h.id);
-        let next = h.dragged(&s, handle, p);
+        // Steps closer than a few pixels can't be told apart, and each one
+        // more is a contour worked out at every move: pulled onto the
+        // edge, the handle made up to 999 of them (#6546).
+        let min_step = MIN_STEP_PX / f64::from(self.view.zoom.max(1e-6));
+        let next = h.dragged_within(&s, handle, p, min_step);
         if next == s && begun {
             return;
         }
@@ -1108,6 +1137,56 @@ mod tests {
         app.tool = crate::tools::Tool::Contour;
         app.clear_contour();
         assert!(app.contour_handles().is_none());
+    }
+
+    /// Where the two handles lie on each other (one step, or steps a few
+    /// pixels apart) a press takes the offset handle, and the steps handle
+    /// pulled onto the edge keeps its steps a few pixels apart (#6546: a
+    /// press on the end of the line took the steps handle, and a drag in
+    /// made hundreds of steps that held the program for minutes).
+    #[test]
+    fn handles_lying_on_each_other_take_the_offset_and_steps_stay_apart() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        app.tool = crate::tools::Tool::Contour;
+        app.select(vec![id]);
+        app.contour.steps = 1;
+        app.contour.offset = 0.5;
+        app.add_contour();
+        let px = 1.0 / f64::from(app.view.zoom.max(1e-6));
+        // One step: both handles at (20.5, 10).
+        let h = app.contour_handles().expect("handles");
+        assert_eq!(h.steps, Some(h.end));
+        assert_eq!(
+            app.contour_handle_at(Point::new(20.5, 10.0)),
+            Some(ContourHandle::Offset)
+        );
+        // Three steps a pixel apart: the end of the line is the offset
+        // handle, the steps handle only where it is clearly nearer.
+        app.contour.steps = 3;
+        app.contour.offset = px;
+        app.apply_contour_settings();
+        let h = app.contour_handles().expect("handles");
+        assert_eq!(app.contour_handle_at(h.end), Some(ContourHandle::Offset));
+        let near_steps = Point::new(h.steps.expect("steps handle").x - 4.0 * px, 10.0);
+        assert_eq!(
+            app.contour_handle_at(near_steps),
+            Some(ContourHandle::Steps)
+        );
+        // The steps handle pulled onto the edge: steps 3 pixels apart at
+        // the least, not 999.
+        app.contour.steps = 2;
+        app.contour.offset = 30.0 * px;
+        app.apply_contour_settings();
+        app.drag_contour_handle(ContourHandle::Steps, Point::new(20.0, 10.0), false);
+        let Some(Effect::Contour {
+            offset, steps: n, ..
+        }) = contour_of(&app, id)
+        else {
+            panic!("a contour");
+        };
+        assert_eq!(n, 20);
+        assert!((offset - 3.0 * px).abs() < 1e-9);
     }
 
     #[test]

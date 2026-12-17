@@ -151,6 +151,8 @@ fn parse_here(svg: &str, ids: &mut IdSource) -> std::result::Result<Imported, St
     }
     let split = split_style_sheets(svg);
     let svg: &str = &split;
+    let light = light_scheme_colours(svg);
+    let svg: &str = &light;
     let opt = usvg::Options::default();
     let named = mark_names(svg);
     let svg: &str = &named.svg;
@@ -188,6 +190,56 @@ fn parse_here(svg: &str, ids: &mut IdSource) -> std::result::Result<Imported, St
         shapes,
         size: Size::new(size.width() as f64 * PX_TO_MM, height_px * PX_TO_MM),
     })
+}
+
+/// Each CSS `light-dark(a, b)` colour of `svg` as its first colour, the
+/// one for a light page: diagram editors write their fills and outlines
+/// so, after the plain attribute, and the SVG reader took the value it
+/// could not read as black, so white boxes behind labels came in black,
+/// and an outline given only that way was lost (#6553). A source with
+/// none is given back unchanged.
+fn light_scheme_colours(svg: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    const CALL: &str = "light-dark(";
+    if !svg.contains(CALL) {
+        return Cow::Borrowed(svg);
+    }
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(at) = rest.find(CALL) {
+        out.push_str(&rest[..at]);
+        let args = &rest[at + CALL.len()..];
+        // The call's end and its first argument's, past nested brackets
+        // such as rgb(...).
+        let mut depth = 0usize;
+        let mut first_end = None;
+        let mut end = None;
+        for (i, c) in args.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    end = Some(i);
+                    break;
+                }
+                ')' => depth -= 1,
+                ',' if depth == 0 && first_end.is_none() => first_end = Some(i),
+                '"' | '\'' | '<' | '>' | ';' => break,
+                _ => {}
+            }
+        }
+        match (first_end, end) {
+            (Some(f), Some(e)) => {
+                out.push_str(args[..f].trim());
+                rest = &args[e + 1..];
+            }
+            _ => {
+                out.push_str(CALL);
+                rest = args;
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// Style sheets longer than this are cut into several (see
@@ -1865,6 +1917,29 @@ mod tests {
         let pic = pic.expect("the picture comes in");
         assert_eq!(tracedraw_core::png_repair::with_sound_checksums(&pic), None);
         assert!(image::load_from_memory(&pic).is_ok());
+    }
+
+    /// #6553: colours given as `light-dark(light, dark)` in a style, as
+    /// diagram editors write them over the plain attribute, come in as
+    /// their light colour; the reader took them as black, so white label
+    /// boxes came in black and an outline given only so was lost.
+    #[test]
+    fn light_dark_colours_come_in_as_their_light_colour() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80" viewBox="0 0 100 80"><rect x="10" y="10" width="30" height="20" fill="#FFFFFF" style="fill: light-dark(rgb(255, 255, 255), rgb(18, 18, 18));"/><path d="M10 50 H90" fill="none" style="stroke: light-dark(rgb(0, 176, 80), rgb(11, 162, 80)); stroke-width: 5"/></svg>"##;
+        let mut ids = IdSource::default();
+        let out = parse(svg, &mut ids).expect("parses");
+        assert_eq!(out.shapes.len(), 2);
+        let rgb = |c: tracedraw_core::Color| c.to_rgb8();
+        match &out.shapes[0].fill {
+            tracedraw_core::Fill::Solid(c) => assert_eq!(rgb(*c), [255, 255, 255]),
+            f => panic!("a white fill, not {f:?}"),
+        }
+        let st = out.shapes[1].stroke.as_ref().expect("the green outline");
+        assert_eq!(rgb(st.color), [0, 176, 80]);
+        assert_eq!(
+            light_scheme_colours("a light-dark(red, blue) b light-dark(x"),
+            "a red b light-dark(x"
+        );
     }
 
     /// `stroke-dashoffset` starts the dashes that far along the pattern;

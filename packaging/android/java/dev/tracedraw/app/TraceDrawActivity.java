@@ -983,6 +983,28 @@ public class TraceDrawActivity extends NativeActivity {
         return screenInsets;
     }
 
+    // ----- where the app was installed from (D#6540) --------------------------
+
+    /**
+     * The package that installed the app ("com.android.vending" for Google
+     * Play), or "" when it was installed by hand (the APK of the release
+     * page, adb) or the system does not say.
+     */
+    @SuppressWarnings("deprecation")
+    public String getInstaller() {
+        try {
+            String name;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                name = getPackageManager().getInstallSourceInfo(getPackageName()).getInstallingPackageName();
+            } else {
+                name = getPackageManager().getInstallerPackageName(getPackageName());
+            }
+            return name == null ? "" : name;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     // ----- accessibility settings (#1412) -------------------------------------
 
     /**

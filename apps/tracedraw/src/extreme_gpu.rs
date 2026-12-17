@@ -238,10 +238,16 @@ type RenderRequest = (ViewTransform, (u32, u32), Option<std::time::Instant>);
 #[derive(Default)]
 struct Mailbox(
     std::sync::Mutex<Option<(RenderRequest, bool)>>,
-    std::sync::Mutex<Option<Arc<Document>>>,
 );
 
 struct Wake(Weak<Mailbox>);
+
+// Share the camera FIFO without pinning intermediate document revisions.
+// A later move may supersede the weak reference before the worker wakes.
+enum WorkItem {
+    Camera(Wake),
+    Lower(Weak<Document>),
+}
 
 impl Mailbox {
     fn enqueue(self: &Arc<Self>, request: RenderRequest, pinned: bool) -> Option<Wake> {
@@ -330,12 +336,13 @@ impl Worker {
         mut self,
         page: PageId,
         ctx: &Context,
-        requests: mpsc::Receiver<Wake>,
+        requests: mpsc::Receiver<WorkItem>,
         replies: mpsc::Sender<Ready>,
         prepared: Option<PreparedBase>,
         filter: (Arc<std::sync::OnceLock<zoom::Filter>>, wgpu::TextureFormat),
     ) -> Viewport {
         let mut lower = self.scene.take_underlay();
+        let mut pending_lower = None;
         let PreparedBase {
             base,
             images,
@@ -425,19 +432,23 @@ impl Worker {
             } else {
                 break;
             };
+            let wake = match wake {
+                WorkItem::Camera(wake) => wake,
+                WorkItem::Lower(source) => {
+                    // Release both stale bitmap modes even if no further
+                    // camera input arrives. Do not render or claim a slot.
+                    lower = None;
+                    pending_lower = Some(source);
+                    alternate = None;
+                    reduced = [None, None];
+                    continue;
+                }
+            };
             let Some((view, size, sent)) = wake.claim() else { break };
-            // Lower-only edits do not issue a camera request. Before the
-            // next pan or zoom, discard the alternate snapshot from the
-            // preceding revision and use the last published replacement.
-            let Some(mailbox) = wake.0.upgrade() else { break };
-            let Ok(mut replacement) = mailbox.1.lock() else { break };
-            if let Some(updated) = replacement.take() {
-                lower = Some(updated);
-                alternate = None;
-                reduced = [None, None];
+            if let Some(source) = pending_lower.take() {
+                let Some(current) = source.upgrade() else { break };
+                lower = Some(current);
             }
-            drop(replacement);
-            drop(mailbox);
             suppressed = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
@@ -731,11 +742,12 @@ struct Session {
     doc: Weak<Document>,
     fonts: Option<u64>,
     retired: Option<mpsc::Receiver<Viewport>>,
+    last_lower_move: Option<tracedraw_core::MoveChange>,
     page: PageId,
     revision: u64,
     size: (u32, u32),
     state: RenderState,
-    requests: mpsc::Sender<Wake>,
+    requests: mpsc::Sender<WorkItem>,
     mailbox: Arc<Mailbox>,
     replies: mpsc::Receiver<Ready>,
     ids: [Option<(TextureId, wgpu::TextureView)>; 4],
@@ -933,7 +945,7 @@ impl Session {
                 self.previous.as_ref(), &self.preserved, view, self.size, size,
             ).cloned();
             let pinned = hit.is_some();
-            self.requests.send(self.mailbox.enqueue((view, size, sent), pinned)?).ok()?;
+            self.requests.send(WorkItem::Camera(self.mailbox.enqueue((view, size, sent), pinned)?)).ok()?;
             self.pending = true;
             if let Some(saved) = hit {
                 self.remember_zoom(view);
@@ -981,6 +993,13 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
     changed.pages[0].layers[0].shapes[0].opacity = 0.5;
     assert!(matching_window(&changed, page, &isolated).is_none());
     assert!(!hidden.pages[0].layers[0].visible);
+    let stale = Arc::new(doc.clone());
+    let (tx, rx) = mpsc::channel();
+    assert!(tx.send(WorkItem::Lower(Arc::downgrade(&stale))).is_ok());
+    assert!(tx.send(WorkItem::Lower(Arc::downgrade(&hidden))).is_ok());
+    drop(stale);
+    assert!(matches!(rx.try_recv(), Ok(WorkItem::Lower(d)) if d.upgrade().is_none()));
+    assert!(matches!(rx.try_recv(), Ok(WorkItem::Lower(d)) if d.upgrade().is_some_and(|v| Arc::ptr_eq(&v, &hidden))));
     for early in [true, false] {
         let mut snapshot = Arc::new(doc.clone());
         base.set_cpu_bitmap(&mut snapshot, !early).unwrap();
@@ -1038,11 +1057,32 @@ impl Canvas {
     pub(crate) fn reuse_upper(&mut self, doc: &Arc<Document>, change: tracedraw_core::MoveChange, page: PageId) -> bool {
         let revision = change.revision;
         let Some(s) = self.0.as_mut().filter(|s| s.page == page) else { return false };
-        let Some(lower) = s.underlay.as_ref() else { return false };
-        let Some(updated) = MapScene::translated_underlay(change, doc, page, lower) else { return false };
-        let Ok(mut replacement) = s.mailbox.1.try_lock() else { return false };
-        *replacement = Some(updated.clone());
-        s.underlay = Some(updated);
+        if s.revision.checked_add(1) != Some(revision) { return false; }
+        let Some(lower) = s.underlay.as_mut() else { return false };
+        let repeated = s.last_lower_move.is_some_and(|prev| {
+            prev.revision == s.revision && prev.target == change.target
+                && prev.layer == change.layer && prev.index == change.index
+                && prev.after == change.before && change.after.is_finite()
+                && change.before.as_coeffs().get(..4) == change.after.as_coeffs().get(..4)
+        });
+        if repeated && Arc::strong_count(lower) == 1 {
+            // The same isolated shape has already passed the split proof.
+            // Preserve the layer's chosen bitmap visibility. make_mut also
+            // detaches weak keys, so no earlier revision aliases this one.
+            let Ok(p) = Arc::make_mut(lower).page_mut(page) else { return false };
+            let Some(shape) = p.layers.iter_mut().find(|l| l.id == change.layer)
+                .and_then(|l| l.shapes.get_mut(change.index)) else { return false };
+            if shape.id != change.target || shape.transform != change.before { return false; }
+            shape.transform = change.after;
+        } else {
+            let Some(updated) = MapScene::translated_underlay(change, doc, page, lower) else { return false };
+            *lower = updated;
+        }
+        if s.requests.send(WorkItem::Lower(Arc::downgrade(lower))).is_err() {
+            s.failed = true;
+            return false;
+        }
+        s.last_lower_move = Some(change);
         s.previous = None;
         s.preserved = [None, None];
         s.doc = Arc::downgrade(doc);
@@ -1279,6 +1319,7 @@ impl Canvas {
                 doc: weak,
                 fonts,
                 retired: Some(retired),
+                last_lower_move: None,
                 page,
                 revision,
                 size: (width, height),

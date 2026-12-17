@@ -80,7 +80,9 @@ One window, 760 px wide, the same on every system:
   taken leaves the entry as it was and says so.
 - **File name**: the drawing's file name, else its title, else
   "Graphic1", with the type's extension; a name typed with either
-  extension, or none, gets the chosen type's.
+  extension, or none, gets the chosen type's. Hebrew and Arabic names read
+  right to left in the field while editing, and the file name keeps the typed
+  character order (#6139).
 - **Save as type**: TraceDraw (`*.tdraw`, the native JSON format, which
   keeps everything) or CDR files (`*.cdr`). It starts at `.cdr` for a
   drawing that came from or was saved to a `.cdr` file, and for a

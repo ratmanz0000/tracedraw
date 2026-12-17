@@ -473,6 +473,49 @@ pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// Native scratch backing for large CDR picture streams.
+pub(crate) fn cdr_store() -> Option<tracedraw_cdr::container::StoreStream> {
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    {
+        Some(tracedraw_io::scratch_stream::store)
+    }
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos", windows)
+    )))]
+    {
+        None
+    }
+}
+
+/// Open a CDR from the native file, or from the bytes supplied by a
+/// browser upload or an Android document provider.
+pub(crate) fn open_cdr(
+    path: &Path,
+    anyway: bool,
+) -> tracedraw_cdr::Result<(tracedraw_core::Document, tracedraw_cdr::ParseReport)> {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    {
+        tracedraw_cdr::open_with_storage(path, anyway, cdr_store())
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    {
+        let bytes = read(path)?;
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        if anyway {
+            tracedraw_cdr::open_bytes_damaged(&bytes, title)
+        } else {
+            tracedraw_cdr::open_bytes(&bytes, title)
+        }
+    }
+}
+
 /// The first `n` bytes of a file (fewer when it is shorter; empty when
 /// it cannot be read), to tell what it holds without reading it all.
 pub fn head(path: impl AsRef<Path>, n: usize) -> Vec<u8> {
@@ -2200,6 +2243,49 @@ pub fn picker_filters_by_type(user_agent: &str, platform: &str, touch_points: u3
     named || (mac && touch_points > 1) || user_agent.contains("Android")
 }
 
+/// `path` named for the file type chosen in a Save dialog's list, as the
+/// system dialogs that change the extension with the type do (#6485): a
+/// name ending in another listed type's extension takes the chosen
+/// type's, one with no listed extension gets it added. A type of any
+/// file ("*"), or one not listed, leaves the name as typed.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn with_chosen_type(
+    path: PathBuf,
+    filters: &[(String, Vec<String>)],
+    chosen: Option<&str>,
+) -> PathBuf {
+    let Some((_, exts)) = filters
+        .iter()
+        .find(|(name, _)| Some(name.as_str()) == chosen)
+    else {
+        return path;
+    };
+    let Some(first) = exts.first().filter(|e| !e.is_empty() && *e != "*") else {
+        return path;
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let listed = |e: &str| exts.iter().any(|x| x.eq_ignore_ascii_case(e));
+    match ext {
+        Some(e) if listed(&e) => path,
+        Some(e)
+            if filters
+                .iter()
+                .any(|(_, xs)| xs.iter().any(|x| x.eq_ignore_ascii_case(&e))) =>
+        {
+            path.with_extension(first)
+        }
+        _ => {
+            let mut name = path.into_os_string();
+            name.push(".");
+            name.push(first);
+            PathBuf::from(name)
+        }
+    }
+}
+
 /// A file dialog description, the same in both builds.
 #[derive(Debug, Clone, Default)]
 pub struct Dialog {
@@ -2570,7 +2656,36 @@ impl Dialog {
             let _ = self.native_dialog();
             std::future::ready(test_save::ask(self).into_iter().collect())
         }
-        #[cfg(not(test))]
+        // The desktop portal's dialog, asked directly to learn the file
+        // type chosen in its list (#6485); the crate's dialog where there
+        // is no portal.
+        #[cfg(all(unix, not(any(target_os = "macos", test))))]
+        {
+            let request = crate::portal_save::SaveRequest {
+                title: self.title.clone().unwrap_or_default(),
+                filters: self.filters.clone(),
+                file_name: self.file_name.clone(),
+                directory: self.directory.clone(),
+            };
+            let fallback = self.native_dialog();
+            async move {
+                match crate::portal_save::save(&request) {
+                    Some(answer) => answer
+                        .map(|(path, chosen)| {
+                            with_chosen_type(path, &request.filters, chosen.as_deref())
+                        })
+                        .into_iter()
+                        .collect(),
+                    None => fallback
+                        .save_file()
+                        .await
+                        .into_iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect(),
+                }
+            }
+        }
+        #[cfg(not(any(test, all(unix, not(target_os = "macos")))))]
         {
             let future = self.native_dialog().save_file();
             async move {
@@ -2861,6 +2976,44 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn the_type_chosen_in_the_save_dialog_names_the_file() {
+        let filters = vec![
+            ("SVG".to_string(), vec!["svg".to_string()]),
+            ("PNG".to_string(), vec!["png".to_string()]),
+            (
+                "JPEG".to_string(),
+                vec!["jpg".to_string(), "jpeg".to_string()],
+            ),
+            ("All files".to_string(), vec!["*".to_string()]),
+        ];
+        let named = |name: &str, chosen: Option<&str>| {
+            with_chosen_type(PathBuf::from("/d").join(name), &filters, chosen)
+        };
+        // PNG chosen while the name still ends in .svg (#6485).
+        assert_eq!(
+            named("desenho.svg", Some("PNG")),
+            PathBuf::from("/d/desenho.png")
+        );
+        assert_eq!(
+            named("desenho.png", Some("SVG")),
+            PathBuf::from("/d/desenho.svg")
+        );
+        // A name already of the chosen type, in any case, stays.
+        assert_eq!(named("a.JPEG", Some("JPEG")), PathBuf::from("/d/a.JPEG"));
+        assert_eq!(named("a.svg", Some("SVG")), PathBuf::from("/d/a.svg"));
+        // No listed extension: the chosen type's is added.
+        assert_eq!(named("plano", Some("PNG")), PathBuf::from("/d/plano.png"));
+        assert_eq!(
+            named("plano v1.2", Some("PNG")),
+            PathBuf::from("/d/plano v1.2.png")
+        );
+        // Any file, a type not listed or no answer: the name as typed.
+        assert_eq!(named("a.svg", Some("All files")), PathBuf::from("/d/a.svg"));
+        assert_eq!(named("a.svg", Some("TIFF")), PathBuf::from("/d/a.svg"));
+        assert_eq!(named("a.svg", None), PathBuf::from("/d/a.svg"));
+    }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     #[test]

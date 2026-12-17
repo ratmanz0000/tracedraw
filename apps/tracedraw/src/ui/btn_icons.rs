@@ -455,6 +455,7 @@ fn exact(key: &str) -> Option<Src> {
         "docker.font_axes_reset" => Src::Glyph(Glyph::FontManager),
         "docker.select_layer_objects" => Src::Glyph(Glyph::SelectAll),
         "docker.delete_layer"
+        | "docker.delete_empty_layers"
         | "docker.collapse_layers"
         | "docker.expand_layers"
         | "docker.layers_start_collapsed"

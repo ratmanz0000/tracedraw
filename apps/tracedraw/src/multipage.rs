@@ -561,6 +561,7 @@ impl App {
     pub fn drawing_under_way(&self) -> bool {
         self.curve.as_ref().is_some_and(|c| !c.nodes.is_empty())
             || self.three_point_base.is_some()
+            || self.three_point_first.is_some()
             || !self.dimension_points.is_empty()
             || !matches!(self.drag, crate::app::Drag::None)
     }
@@ -1177,10 +1178,10 @@ pub fn draw_other_pages(
             // change of the drawing.
             let revision = app.engine.revision();
             let content = match raster.content {
-                Some((r, c)) if r == revision => c,
+                Some((r, page, c)) if r == revision && page == id => c,
                 _ => {
                     let c = app.page_content_bounds(id);
-                    raster.content = Some((revision, c));
+                    raster.content = Some((revision, id, c));
                     c
                 }
             };
@@ -2084,6 +2085,63 @@ mod tests {
         assert!(over.iter().all(|c| c.width() < 0.5 * paper.width()), "{over:?}");
     }
 
+    #[test]
+    fn artwork_on_the_facing_page_stays_visible_after_turning_the_spread() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        for _ in 0..3 {
+            app.add_page();
+        }
+        app.goto_page(2);
+        let w = app.page_rect().width();
+        let rect = Rect::new(w + 30.0, 30.0, w + 50.0, 50.0);
+        let mut pixels = tiny_skia::Pixmap::new(2, 2).expect("pixels");
+        pixels.fill(tiny_skia::Color::BLACK);
+        app.new_shape(tracedraw_core::ShapeKind::Bitmap {
+            rect,
+            width_px: 2,
+            height_px: 2,
+            png: pixels.encode_png().expect("PNG").into(),
+            fx: None,
+        })
+        .expect("bitmap");
+        app.goto_page(0);
+        app.set_facing_pages(true, PageSide::Left);
+        let revision = app.engine.revision();
+
+        // Viewing the first spread caches the empty second page's bounds.
+        // Its raster becomes current, is reused for page 3, then becomes
+        // a side raster again when page 4 is activated.
+        frame_at(&ctx, &mut app, 0.0);
+        app.goto_page(1);
+        app.goto_page(2);
+        frame_at(&ctx, &mut app, 0.1);
+        assert!(app.multipage_press(app.view.to_screen(Point::new(w + 10.0, 70.0))));
+        assert_eq!(app.page_index(), 3);
+        assert_eq!(app.engine.revision(), revision);
+
+        let screen = app.canvas_rect;
+        let paper = app.view.rect_to_screen(app.page_rect());
+        let bitmap = app.view.to_screen(rect.center() - Vec2::new(w, 0.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.2),
+            ..Default::default()
+        };
+        let mut painted = Vec::new();
+        let _ = ctx.run_ui(input, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            painted = draw_other_pages(&app, &painter, screen, web_time::Instant::now(), false);
+        });
+        assert!(
+            painted.iter().any(|(_, at, clip)| {
+                at.contains(bitmap) && clip.intersect(paper).contains(bitmap)
+            }),
+            "the bitmap must be painted over the right page: {painted:?}"
+        );
+    }
+
     /// The other page of the spread becomes current where it is, from
     /// the page tabs and navigator or a press on it, the view not moving;
     /// a press on the current page's object where it reaches over the
@@ -2636,7 +2694,7 @@ mod tests {
             .borrow()
             .get(&second)
             .and_then(|r| r.content);
-        assert_eq!(kept.map(|(r, _)| r), Some(rev));
+        assert_eq!(kept, Some((rev, second, Some(content))));
     }
 
     /// Each open drawing keeps its own pictures of its other pages: the

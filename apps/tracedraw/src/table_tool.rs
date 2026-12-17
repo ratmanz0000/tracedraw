@@ -322,6 +322,49 @@ impl App {
         self.set_table_cells(id, cells);
     }
 
+    /// Options > Tools > Table: the row or column pointer (or the corner)
+    /// of any table on the page at `p`, selected or not (#6359): the arrow
+    /// that shows just outside a table's left or top edge. None while the
+    /// option is off, as at first: only the selected table has them.
+    pub fn any_table_header_at(&self, p: Point) -> Option<(ShapeId, TableHit)> {
+        if !self.settings.table_arrows_any {
+            return None;
+        }
+        let tol = REACH_PX / self.view.zoom.max(1e-3) as f64;
+        fn walk(
+            s: &tracedraw_core::document::Shape,
+            above: Affine,
+            p: Point,
+            tol: f64,
+        ) -> Option<(ShapeId, TableHit)> {
+            if !s.visible {
+                return None;
+            }
+            let tf = above * s.transform;
+            match &s.kind {
+                ShapeKind::Table(t) => {
+                    let h = t.hit(tf.inverse() * p, tol / scale_of(&tf))?;
+                    matches!(h, TableHit::RowHeader(_) | TableHit::ColHeader(_) | TableHit::Corner)
+                        .then_some((s.id, h))
+                }
+                ShapeKind::Group { children } => {
+                    children.iter().rev().find_map(|c| walk(c, tf, p, tol))
+                }
+                _ => None,
+            }
+        }
+        self.page_layers()
+            .into_iter()
+            .rev()
+            .filter(|l| l.visible && !l.locked)
+            .find_map(|l| {
+                l.shapes
+                    .iter()
+                    .rev()
+                    .find_map(|s| walk(s, Affine::IDENTITY, p, tol))
+            })
+    }
+
     /// A click on the corner or on a row or column pointer: every cell, the
     /// row or the column (with `extend`, the rows or columns from the
     /// active one to it).
@@ -586,6 +629,8 @@ impl App {
             let s = self.table_shape(id)?;
             matches!(s.kind, ShapeKind::Table(_)).then_some((id, s.transform))
         });
+        // Any table's pointers when Options asks (#6359).
+        let hit = hit.or_else(|| self.any_table_header_at(p));
         if response.clicked_by(PointerButton::Primary) {
             if let Some((id, h)) = hit {
                 if !matches!(h, TableHit::ColLine(_) | TableHit::RowLine(_)) {
@@ -714,6 +759,12 @@ impl App {
                 Some(TableHit::Corner) => return ToolCursor::TableArrow { down: true },
                 None => {}
             }
+        }
+        // Any table's pointers when Options asks (#6359).
+        match self.any_table_header_at(p).map(|(_, h)| h) {
+            Some(TableHit::RowHeader(_)) => return ToolCursor::TableArrow { down: false },
+            Some(_) => return ToolCursor::TableArrow { down: true },
+            None => {}
         }
         let over = self.table_under(p).is_some();
         if over {

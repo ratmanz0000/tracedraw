@@ -1185,6 +1185,45 @@ impl App {
         self.guide_rotate = None;
     }
 
+    /// Turn the guideline of a rotation drag to the pointer at `p`: in
+    /// whole degrees, or with `whole_degrees` off (Shift held, #5847) at
+    /// the pointer's own angle.
+    pub fn rotate_guide_to(&mut self, p: Point, whole_degrees: bool) {
+        let Drag::RotateGuide {
+            index,
+            pivot,
+            start,
+            grab,
+            ..
+        } = self.drag.clone()
+        else {
+            return;
+        };
+        let v: Vec2 = p - pivot;
+        if v.hypot() <= 1e-9 {
+            return;
+        }
+        // The pointer's angle is the line's; the line turns about the
+        // pivot by as much, so one off the pivot keeps its distance from
+        // it (#1850).
+        let mut a = v.y.atan2(v.x).to_degrees();
+        if whole_degrees {
+            a = a.round();
+        }
+        let turn = (a - grab).to_radians();
+        let (o, d) = start.line.point_and_direction();
+        let foot = o + d * (pivot - o).dot(d);
+        let at = Affine::rotate_about(turn, pivot) * foot;
+        let angle = start.line.angle() + (a - grab);
+        self.drag = Drag::RotateGuide {
+            index,
+            pivot,
+            guide: start.with_line(start.line.rotated_to(angle, at)),
+            start,
+            grab,
+        };
+    }
+
     /// Follow the pointer while a guideline is dragged: a moved guideline
     /// keeps its offset from the pointer and snaps to the grid, the page
     /// and objects; a rotated one turns about its pivot in whole degrees.
@@ -1237,33 +1276,7 @@ impl App {
                     delta,
                 };
             }
-            Drag::RotateGuide {
-                index,
-                pivot,
-                start,
-                grab,
-                ..
-            } => {
-                let v: Vec2 = p - pivot;
-                if v.hypot() > 1e-9 {
-                    // The pointer's angle in whole degrees is the line's;
-                    // the line turns about the pivot by as much, so one
-                    // off the pivot keeps its distance from it (#1850).
-                    let a = v.y.atan2(v.x).to_degrees().round();
-                    let turn = (a - grab).to_radians();
-                    let (o, d) = start.line.point_and_direction();
-                    let foot = o + d * (pivot - o).dot(d);
-                    let at = Affine::rotate_about(turn, pivot) * foot;
-                    let angle = start.line.angle() + (a - grab);
-                    self.drag = Drag::RotateGuide {
-                        index,
-                        pivot,
-                        guide: start.with_line(start.line.rotated_to(angle, at)),
-                        start,
-                        grab,
-                    };
-                }
-            }
+            Drag::RotateGuide { .. } => self.rotate_guide_to(p, true),
             Drag::GuidePivot => {
                 // Snaps as a drawing tool's point does: to objects and
                 // their nodes, the page, the grid and guidelines.

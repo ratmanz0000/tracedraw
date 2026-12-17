@@ -1834,6 +1834,12 @@ pub enum Dialog {
         version: u16,
     },
     ConfirmClose,
+    /// The original CDR contains details this drawing could not keep.
+    ConfirmCdrOverwrite {
+        path: std::path::PathBuf,
+    },
+    /// A drawing could not be read, including from the Welcome Screen.
+    OpenDrawingError(String),
     /// A `.cdr` file refused as damaged (#4332): said plainly, with an
     /// offer to open it anyway, reading what can be read.
     DamagedFile {
@@ -2086,6 +2092,18 @@ fn desktop_app_message(app: &mut App, ctx: &egui::Context, text: &str, close: &m
     *close = true;
 }
 
+/// The size of the bitmap Convert to Bitmap makes (#5989): whole KB under
+/// a megabyte, then MB with two decimals (1 MB is 1024 KB, as the KB are
+/// counted).
+fn uncompressed_size_text(bytes: u64) -> String {
+    let kb = bytes.div_ceil(1024);
+    if kb < 1024 {
+        format!("{kb} KB")
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// Convert to Bitmap: Resolution (a list and a value), Color mode,
 /// Dithered (256 colours or fewer), Always overprint black,
 /// Anti-aliasing, Transparent background and the uncompressed size.
@@ -2177,13 +2195,17 @@ fn convert_fields(app: &App, ui: &mut Ui, o: &mut crate::bitmap_modes::ConvertOp
     if let Some(b) = app.convert_to_bitmap_area() {
         let w = (b.width() / 25.4 * o.dpi).ceil().max(1.0) as u64;
         let h = (b.height() / 25.4 * o.dpi).ceil().max(1.0) as u64;
-        let kb = o.bytes(w, h).div_ceil(1024);
+        let size = if app.settings.bitmap_size_in_mb {
+            uncompressed_size_text(o.bytes(w, h))
+        } else {
+            format!("{} KB", o.bytes(w, h).div_ceil(1024))
+        };
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(trf(
                 "dialog.uncompressed_size",
                 &[
-                    ("size", &format!("{kb} KB")),
+                    ("size", &size),
                     ("w", &w.to_string()),
                     ("h", &h.to_string()),
                 ],
@@ -2450,7 +2472,8 @@ pub(crate) fn help_ok_cancel(ui: &mut Ui, close: &mut bool) -> (bool, bool) {
 /// The keyboard in the Change Case dialog's choices (#2304): the dialog
 /// opens with the chosen one focused, so the arrows pick another at once
 /// (Up and Left the one before, Down and Right the one after, going round
-/// at the ends) and Enter applies it, as a group of options does.
+/// at the ends), S/L/U/T jump directly to Sentence, Lower, Upper and Title
+/// case, and Enter applies the chosen option.
 fn case_radio_keys(
     ui: &mut Ui,
     ids: &[egui::Id],
@@ -2470,6 +2493,32 @@ fn case_radio_keys(
     if last.is_none_or(|l| l + 1 < pass) {
         ui.memory_mut(|m| m.request_focus(chosen_id));
         return;
+    }
+    let letter = ui.input_mut(|i| {
+        if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt {
+            return None;
+        }
+        [
+            (egui::Key::S, crate::ops2::CaseMode::Sentence),
+            (egui::Key::L, crate::ops2::CaseMode::Lower),
+            (egui::Key::U, crate::ops2::CaseMode::Upper),
+            (egui::Key::T, crate::ops2::CaseMode::Title),
+        ]
+        .into_iter()
+        .find_map(|(key, m)| i.consume_key(egui::Modifiers::NONE, key).then_some(m))
+    });
+    if let Some(target) = letter {
+        if let Some(next) = modes.iter().position(|&m| m == target) {
+            *mode = target;
+            if let Some(&next_id) = ids.get(next) {
+                ui.memory_mut(|m| {
+                    m.request_focus(next_id);
+                    m.move_focus(egui::FocusDirection::None);
+                });
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
     }
     let focused = ui.memory(|m| m.focused());
     if !ids.iter().any(|id| Some(*id) == focused) {
@@ -3587,6 +3636,34 @@ pub fn show(app: &mut App, ctx: &Context) {
         }
         Dialog::DocumentProperties(st) => {
             crate::ui::doc_properties::dialog(app, ctx, st, &mut close)
+        }
+        Dialog::ConfirmCdrOverwrite { path } => {
+            let (replace, cancel) = (tr("dialog.replace"), tr("dialog.cancel"));
+            match crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Question,
+                &tr("dialog.replace_incomplete_cdr"),
+                &[&replace, &cancel],
+            ) {
+                Some(0) => {
+                    app.save_to_confirmed(path.clone(), false);
+                    close = true;
+                }
+                Some(_) => close = true,
+                None => {}
+            }
+        }
+        Dialog::OpenDrawingError(message) => {
+            if crate::ui::chrome::message_box(
+                ctx,
+                crate::ui::chrome::MessageIcon::Info,
+                message,
+                &[&tr("dialog.ok")],
+            )
+            .is_some()
+            {
+                close = true;
+            }
         }
         Dialog::DamagedFile { path, reason } => {
             let name = path
@@ -11082,6 +11159,19 @@ pub(crate) mod tests {
         });
     }
 
+    /// #5989: Convert to Bitmap's size estimate is in KB under a
+    /// megabyte and in MB with two decimals from there.
+    #[test]
+    fn the_bitmap_size_shows_megabytes_from_one_megabyte() {
+        use super::uncompressed_size_text as text;
+        assert_eq!(text(1), "1 KB");
+        assert_eq!(text(7934 * 1024), "7.75 MB");
+        assert_eq!(text(1023 * 1024), "1023 KB");
+        assert_eq!(text(1024 * 1024), "1.00 MB");
+        assert_eq!(text(1024 * 1024 + 1), "1.00 MB");
+        assert_eq!(text(3 * 1024 * 1024 + 512 * 1024), "3.50 MB");
+    }
+
     /// #4837: the Print dialog's Preview pane button shows the sheets as
     /// they print beside the settings, a sheet at a time, built again
     /// when the drawing changes; turned off, the pane and its sheets go.
@@ -11607,7 +11697,11 @@ pub(crate) mod tests {
             }),
             Dialog::DocumentProperties(Box::default()),
             Dialog::OldCdrVersion { version: 9 },
+            Dialog::OpenDrawingError("Could not open a drawing".into()),
             Dialog::ConfirmClose,
+            Dialog::ConfirmCdrOverwrite {
+                path: "/nowhere/art.cdr".into(),
+            },
             Dialog::DamagedFile {
                 path: "/nowhere/art.cdr".into(),
                 reason: "content/riffData.cdr: Invalid checksum".into(),
@@ -11843,6 +11937,59 @@ pub(crate) mod tests {
         assert_eq!(mode(&app), Some(CaseMode::Sentence), "Down goes round");
         frame_texts(&ctx, &mut app, press(egui::Key::Enter));
         assert!(mode(&app).is_none(), "Enter applies and closes");
+    }
+
+    /// Pressing T, U, L or S in Change Case switches to Title, Upper,
+    /// Lower or Sentence case and moves focus to that choice; Enter then
+    /// applies it to the selected text.
+    #[test]
+    fn change_case_letter_keys_pick_the_case_and_enter_applies() {
+        use crate::ops2::CaseMode;
+        use tracedraw_core::document::ShapeKind;
+        let ctx = Context::default();
+        let mut app = App::headless();
+        tracedraw_text::install();
+        app.start_text(tracedraw_core::Point::new(20.0, 100.0), None);
+        app.text_insert("hello world");
+        let id = app.text_edit.as_ref().expect("editing").shape;
+        app.finish_text();
+        app.select(vec![id]);
+        app.dialog = Dialog::ChangeCase(CaseMode::Sentence);
+        let mode = |app: &App| match app.dialog {
+            Dialog::ChangeCase(m) => Some(m),
+            _ => None,
+        };
+        let press = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        for _ in 0..3 {
+            frame_texts(&ctx, &mut app, Vec::new());
+        }
+        frame_texts(&ctx, &mut app, press(egui::Key::U));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Upper));
+        frame_texts(&ctx, &mut app, press(egui::Key::L));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Lower));
+        frame_texts(&ctx, &mut app, press(egui::Key::S));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Sentence));
+        frame_texts(&ctx, &mut app, press(egui::Key::T));
+        frame_texts(&ctx, &mut app, Vec::new());
+        assert_eq!(mode(&app), Some(CaseMode::Title));
+        frame_texts(&ctx, &mut app, press(egui::Key::Enter));
+        assert!(mode(&app).is_none(), "Enter applies and closes");
+        let text = match &app.doc().find_shape(id).expect("text").kind {
+            ShapeKind::Text { spans, .. } => tracedraw_core::spans_text(spans),
+            _ => String::new(),
+        };
+        assert_eq!(text, "Hello World");
     }
 
     /// Text > Tabs on a paragraph frame just drawn (no text yet, being

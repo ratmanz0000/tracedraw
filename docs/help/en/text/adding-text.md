@@ -43,6 +43,10 @@ not change keep their formatting.
 | <kbd>Shift+F3</kbd> | change case (see [Proofing](writing-tools.md#change-case)) |
 | Double-click | select a word |
 
+With [[options.alt_arrows_scroll_typing]] on in the options (off at first),
+<kbd>Alt</kbd> with an arrow key scrolls the view while you type, with
+<kbd>Shift</kbd> further, and the typing cursor stays where it is.
+
 A new alignment keeps artistic text in place at the reference point of the X
 and Y fields of the property bar; in a frame it applies to the paragraphs at
 the caret.

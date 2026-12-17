@@ -933,8 +933,23 @@ impl App {
             return false;
         }
         let lines = self.builder_lines();
-        part_at_cut(&areas, &lines, &open, p).is_none()
-            && self.builder_free_room(&areas, &open, &lines, p).is_some()
+        if part_at_cut(&areas, &lines, &open, p).is_some() {
+            return false;
+        }
+        // A room the selected open curves cut, or close a place in, is
+        // theirs: dropping the selection there dropped the curves too, and
+        // the click made the whole room of the guidelines or the page's
+        // edges instead of the part the tool showed (#6472).
+        let size = |q: &BezPath| tracedraw_core::shaping::filled_area(q, Default::default());
+        match (
+            self.builder_free_room(&areas, &open, &lines, p),
+            self.builder_free_room(&areas, &[], &lines, p),
+        ) {
+            (Some(cut), Some(whole)) => {
+                (size(&cut) - size(&whole)).abs() <= 1e-6 * size(&whole).max(1.0)
+            }
+            _ => false,
+        }
     }
 
     /// Add the part under `p` to the drag's parts, once.
@@ -3045,6 +3060,66 @@ mod tests {
             .builder_part_at(Point::new(r.x0 + 1.0, r.center().y))
             .expect("half the page");
         assert!((area(&half) - r.area() / 2.0).abs() < 1e-3, "{}", area(&half));
+    }
+
+    /// #6472: with Use Page on and only open curves selected, closing in
+    /// a band inside the page, a click on the page round the band makes
+    /// the room the tool showed, the band left out: the click dropped the
+    /// selection as if the room were off it, and made the whole page.
+    #[test]
+    fn use_page_with_open_curves_makes_the_room_shown() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let r = app.page_rect();
+        let c = r.center();
+        let mut ids = Vec::new();
+        // Four lines a little past each other at the corners, as drawn.
+        for (a, b) in [
+            ((c.x - 32.0, c.y - 30.0), (c.x + 32.0, c.y - 30.0)),
+            ((c.x + 30.0, c.y - 32.0), (c.x + 30.0, c.y + 32.0)),
+            ((c.x + 32.0, c.y + 30.0), (c.x - 32.0, c.y + 30.0)),
+            ((c.x - 30.0, c.y + 32.0), (c.x - 30.0, c.y - 32.0)),
+        ] {
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.line_to(b);
+            let id = app.engine.new_shape_id();
+            let shape = Shape::new(
+                id,
+                ShapeKind::Path {
+                    path,
+                    closed: false,
+                },
+            );
+            app.run(Command::AddShape { layer, shape });
+            ids.push(id);
+        }
+        app.select(ids.clone());
+        app.group_selection();
+        app.set_tool(Tool::ShapeBuilder);
+        app.builder.use_page = true;
+        let p = Point::new(r.x0 + 10.0, r.y0 + 10.0);
+        let shown = area(&app.builder_part_at(p).expect("the page round the band"));
+        assert!((shown - (r.area() - 3600.0)).abs() < 1.0, "{shown}");
+        assert!(!app.builder_off_selection(p), "the curves stay picked");
+        let top = |app: &App| -> Vec<ShapeId> {
+            app.doc()
+                .all_layers()
+                .flat_map(|l| l.shapes.iter().map(|s| s.id))
+                .collect()
+        };
+        let before = top(&app);
+        app.builder.parts.clear();
+        app.builder_take(p);
+        app.builder_finish(false);
+        let made: Vec<_> = top(&app)
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .filter_map(|id| app.doc().find_shape(id))
+            .map(|s| area(&s.page_path()))
+            .collect();
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!((made[0] - shown).abs() < 0.01 * shown, "{made:?}");
     }
 
     /// #5037: with Use Page on, the page's edges cut only along the

@@ -12,8 +12,13 @@ field names as a guide.
 
 - `tracedraw-<version>-android-arm64-v8a-debug.apk` (tablets and
   phones) and `tracedraw-<version>-android-x86_64-debug.apk` (Chromebooks
-  with Intel or AMD processors, emulators): debug-signed, for
-  `adb install` with "install from unknown sources". Never upload them.
+  with Intel or AMD processors, emulators), for `adb install` or
+  "install from unknown sources". Never upload them. With the four
+  secrets below set they are signed with the same upload key as the
+  bundle, so each release's APK installs over the last one (the name
+  keeps `-debug`, so links to it still work); without them they are
+  signed with a debug key made on the build machine, and an APK of
+  another run only installs after removing the one on the device.
 - `tracedraw-<version>-android-release.aab`: the Android App Bundle for
   Play, with both libraries (Play hands each device its own), signed with the upload key when the four secrets below are set in
   the repository (Settings > Secrets and variables > Actions). Without

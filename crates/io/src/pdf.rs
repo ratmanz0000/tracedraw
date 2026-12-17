@@ -247,9 +247,62 @@ struct Pdf {
     bad_fonts: Vec<(usize, u32, fonts::SlotKind)>,
     report: PdfReport,
     images: PdfImages,
+    /// Whether CMYK (process or ink) and RGB colours were painted since
+    /// it was last cleared: what a transparency group holds (#6462).
+    painted: std::cell::Cell<Painted>,
+}
+
+/// The colours a stretch of page content paints (#6462).
+#[derive(Clone, Copy, Default)]
+struct Painted {
+    cmyk: bool,
+    rgb: bool,
+}
+
+impl Painted {
+    fn and(self, other: Painted) -> Painted {
+        Painted {
+            cmyk: self.cmyk || other.cmyk,
+            rgb: self.rgb || other.rgb,
+        }
+    }
 }
 
 impl Pdf {
+    /// Note the colour space a colour operator `op` paints in.
+    fn note_painted(&self, op: &str) {
+        let mut p = self.painted.get();
+        match op.rsplit(' ').next() {
+            Some("k" | "K" | "scn" | "SCN") => p.cmyk = true,
+            Some("rg" | "RG") => p.rgb = true,
+            _ => {}
+        }
+        self.painted.set(p);
+    }
+
+    /// Note a picture or a shading painted in the colour space `cs`.
+    fn note_space(&self, cs: &str) {
+        let mut p = self.painted.get();
+        match cs {
+            "/DeviceCMYK" => p.cmyk = true,
+            "/DeviceRGB" => p.rgb = true,
+            _ => {}
+        }
+        self.painted.set(p);
+    }
+
+    /// The blending space of a transparency group that painted `p`:
+    /// CMYK in a CMYK file, and in a plain one when the group paints
+    /// only CMYK colours and inks. A group of CMYK black blended in RGB
+    /// came out of a RIP as a washed-out four-colour grey (#6462).
+    fn group_space(&self, p: Painted) -> &'static str {
+        if self.cmyk_only || (p.cmyk && !p.rgb) {
+            "/DeviceCMYK"
+        } else {
+            "/DeviceRGB"
+        }
+    }
+
     fn add(&mut self, body: Vec<u8>) -> usize {
         self.objects.push(body);
         self.objects.len()
@@ -270,6 +323,7 @@ impl Pdf {
                 format!(" /SMask {id} 0 R")
             })
             .unwrap_or_default();
+        self.note_space(self.color_space());
         if self.cmyk_only {
             let cmyk = rgb_to_cmyk_bytes(rgb);
             let data = flate(&cmyk);
@@ -687,7 +741,9 @@ impl PageWriter<'_> {
                 };
             }
         }
-        color_op_in(c.process(), fill, self.pdf.cmyk_only)
+        let op = color_op_in(c.process(), fill, self.pdf.cmyk_only);
+        self.pdf.note_painted(&op);
+        op
     }
 
     fn path_ops(&mut self, path: &tracedraw_core::BezPath) {
@@ -805,6 +861,12 @@ impl PageWriter<'_> {
                 if func.is_empty() {
                     func = self.fountain_function(ft, cmyk);
                 }
+                // A spot ink's separation counts as CMYK, its alternate.
+                self.pdf.note_space(if cmyk || !space.starts_with('/') {
+                    "/DeviceCMYK"
+                } else {
+                    "/DeviceRGB"
+                });
                 // Nodes placed freely (Interactive Fill): a unit shading
                 // drawn through the fill's own frame.
                 if let Some(frame) = ft.frame(bounds) {
@@ -1024,21 +1086,16 @@ impl PageWriter<'_> {
             c => c,
         };
         let cmyk_only = self.pdf.cmyk_only;
+        let op = |c: Color| {
+            let op = color_op_in(plain(c), true, cmyk_only);
+            self.pdf.note_painted(&op);
+            op
+        };
         let mut body = String::new();
         if let Some(bg) = p.background {
-            let _ = writeln!(
-                body,
-                "{} 0 0 {} {} re f",
-                color_op_in(plain(bg), true, cmyk_only),
-                f(w),
-                f(h)
-            );
+            let _ = writeln!(body, "{} 0 0 {} {} re f", op(bg), f(w), f(h));
         }
-        let _ = writeln!(
-            body,
-            "{}",
-            color_op_in(plain(p.foreground), true, cmyk_only)
-        );
+        let _ = writeln!(body, "{}", op(p.foreground));
         // The tile's paths through `path_ops`, which writes in points.
         let saved = std::mem::take(&mut self.content);
         for path in &tile.paths {
@@ -1515,6 +1572,7 @@ impl PageWriter<'_> {
                 } else {
                     self.pdf.color_space()
                 };
+                self.pdf.note_space(cs);
                 if channels == 3 && self.pdf.cmyk_only {
                     data = rgb_to_cmyk_bytes(&data);
                     channels = 4;
@@ -1589,8 +1647,11 @@ impl PageWriter<'_> {
             return;
         }
         let saved = std::mem::take(&mut self.content);
+        let outside = self.pdf.painted.take();
         self.shape(part, parent);
         let body = std::mem::replace(&mut self.content, saved);
+        let inside = self.pdf.painted.replace(outside);
+        self.pdf.painted.set(outside.and(inside));
         let res = resource_dict(
             &self.shadings,
             &self.patterns,
@@ -1606,7 +1667,7 @@ impl PageWriter<'_> {
             f(m.y0 * MM_PT),
             f(m.x1 * MM_PT),
             f(m.y1 * MM_PT),
-            self.pdf.color_space()
+            self.pdf.group_space(inside)
         );
         let form = if self.pdf.images.compress_content {
             let data = flate(body.as_bytes());
@@ -3078,6 +3139,7 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         bad_fonts: Vec::new(),
         report: PdfReport::default(),
         images: opts.images,
+        painted: Default::default(),
     };
     // PDF/X wants every font in the file.
     let text_mode = (!opts.text.as_curves).then_some(TextMode {
@@ -4472,6 +4534,43 @@ mod tests {
         let flat = crate::svg::tests::doc_with_targeted_transparency(2);
         let text = String::from_utf8_lossy(&document_to_pdf(&flat)).into_owned();
         assert!(!text.contains("/SMask << /S /Luminosity"), "{text}");
+    }
+
+    /// #6462: in a plain PDF a transparency group that paints only CMYK
+    /// colours blends in CMYK: blended in RGB, a CMYK black came out of a
+    /// RIP as a washed-out four-colour grey. A group of RGB colours stays
+    /// RGB.
+    #[test]
+    fn a_group_of_cmyk_colours_blends_in_cmyk() {
+        let group_space = |cmyk: bool| {
+            let mut doc = crate::svg::tests::doc_with_targeted_transparency(2);
+            let layer = doc.pages[0].layers[0].id;
+            let s = &mut doc.layer_mut(layer).unwrap().shapes[0];
+            if cmyk {
+                let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+                s.fill = Fill::Solid(cmyk(0.0, 0.0, 0.0, 1.0));
+                if let Some(st) = s.stroke.as_mut() {
+                    st.color = cmyk(0.6, 0.4, 0.4, 1.0);
+                }
+            }
+            s.effects = vec![tracedraw_core::live::Effect::Transparency {
+                mask: Fill::Fountain(tracedraw_core::Fountain::two(
+                    FountainKind::Linear,
+                    Color::WHITE,
+                    Color::BLACK,
+                    0.0,
+                )),
+                merge: tracedraw_core::live::MergeMode::Normal,
+                target: 2,
+            }];
+            let text = String::from_utf8_lossy(&document_to_pdf(&doc)).into_owned();
+            let group = "/Group << /S /Transparency /I true /CS ";
+            let at = text.find(group).expect("the group");
+            text[at..].split(" >>").next().unwrap_or("").to_string()
+        };
+        let (cmyk, rgb) = (group_space(true), group_space(false));
+        assert!(cmyk.ends_with("/DeviceCMYK"), "{cmyk}");
+        assert!(rgb.ends_with("/DeviceRGB"), "{rgb}");
     }
 
     /// d#2596: a see-through object with a drop shadow fades as one
@@ -6488,6 +6587,7 @@ pub(crate) mod text_tests {
             bad_fonts: Vec::new(),
             report: PdfReport::default(),
             images: PdfImages::default(),
+            painted: Default::default(),
         };
         let mut w = PageWriter {
             content: String::new(),

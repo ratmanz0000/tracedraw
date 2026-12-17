@@ -449,7 +449,7 @@ pub(crate) fn named_library_colours(
     out: &mut std::collections::BTreeMap<u16, (String, [f32; 4])>,
 ) {
     let mut at = 0;
-    while let Some(i) = find(&data[at..], b"SPOT,") {
+    while let Some(i) = memchr::memmem::find(&data[at..], b"SPOT,") {
         let start = at + i;
         at = start + 5;
         let end = data[start..]
@@ -486,10 +486,6 @@ pub(crate) fn named_library_colours(
         out.entry(number)
             .or_insert_with(|| (name.to_string(), [c, m, y, k]));
     }
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// A document palette colour as the drawing keeps it: a tint of a named

@@ -46,6 +46,8 @@ layer menu then act on all the selected layers together.
 - Right-click a layer for [[docker.rename]], [[docker.move_up]],
   [[docker.move_down]] and [[docker.delete_layer]]. A page always keeps one
   layer.
+- [[docker.delete_empty_layers]], in the same menu, removes every layer with
+  no objects, on all pages. Locked layers and master layers stay.
 - [[docker.delete]] at the bottom of the panel deletes the selected objects,
   or the active layer when nothing is selected.
 

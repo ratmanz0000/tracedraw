@@ -10300,6 +10300,38 @@ fn enveloped_artistic_text_is_written_as_enveloped_text() {
     }
 }
 
+#[test]
+fn cdr_22_keeps_rgb_values_even_under_transparent_pixels() {
+    use tracedraw_core::bitmap_warp::{decode_rgba, encode_rgba};
+
+    // Two rows give the writer opaque, partially transparent and fully
+    // transparent pixels, including colors a premultiplied pixmap rounds.
+    let pixels = [
+        255, 140, 19, 255, 61, 117, 243, 21, 33, 99, 171, 0, 13, 127, 77, 128, 11, 255, 63, 1, 11,
+        89, 250, 200,
+    ];
+    let mut doc = doc_with(Vec::new());
+    let id = doc.ids_mut().shape();
+    doc.pages[0].layers[0].shapes.push(Shape::new(
+        id,
+        ShapeKind::Bitmap {
+            rect: Rect::new(0.0, 0.0, 30.0, 20.0),
+            width_px: 3,
+            height_px: 2,
+            png: encode_rgba(3, 2, &pixels).unwrap().into(),
+            fx: None,
+        },
+    ));
+    let bytes = document_to_cdr_version(&doc, 22);
+    let (read, report) = crate::open_bytes(&bytes, "back").unwrap();
+    assert_eq!(report.version, Some(crate::Version(22)));
+    assert_eq!(report.skipped_objects, 0);
+    let ShapeKind::Bitmap { png, .. } = &read.pages[0].layers[0].shapes[0].kind else {
+        panic!("expected the saved bitmap");
+    };
+    assert_eq!(decode_rgba(png).unwrap(), (3, 2, pixels.to_vec()));
+}
+
 /// A picture in a frame given a transparency keeps it when saved: the
 /// clip frame's opacity, and its graded transparency from version 16,
 /// go to the container, whose transparency covers the picture. The
@@ -12240,6 +12272,99 @@ fn transparency_merge_modes_are_written_from_16() {
     }
 }
 
+#[test]
+fn a_hidden_v22_bitmap_keeps_its_transform_without_enlarging_the_bounds() {
+    let mut doc = doc_with(Vec::new());
+    let id = doc.ids_mut().shape();
+    let mut picture = Shape::new(
+        id,
+        ShapeKind::Bitmap {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+            width_px: 2,
+            height_px: 2,
+            png: tracedraw_core::bitmap_warp::encode_rgba(2, 2, &[255; 16])
+                .unwrap()
+                .into(),
+            fx: None,
+        },
+    );
+    picture.visible = false;
+    picture.transform = Affine::translate((-600.0, 40.0));
+    doc.pages[0].layers[0].shapes.push(picture);
+    let file = without_own_members(&document_to_cdr_version(&doc, 22));
+    let (_, tree, riff) = chunk_ids(&file);
+    let mut object = None;
+    tree.root.walk(&mut |c, _| {
+        if c.is(b"obj ") {
+            object = Some(c);
+        }
+    });
+    let object = object.expect("hidden bitmap");
+    let flags = tree.data(&riff, object.find(b"flgs").unwrap());
+    assert_eq!(flags, &[0, 3, 0, 8]);
+    let bbox = tree.data(&riff, object.find(b"bbox").unwrap());
+    let expected: Vec<_> = [-2i32, 2, 2, -2]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    assert_eq!(bbox, expected);
+    let (read, _) = crate::open_bytes(&file, "back").unwrap();
+    let mut restored = read.pages[0].layers[0].shapes[0].clone();
+    assert!(!restored.visible);
+    restored.visible = true;
+    assert!((restored.bounds().x0 + 600.0).abs() < 0.01);
+    assert!((restored.bounds().y0 - 40.0).abs() < 0.01);
+    let findings = crate::check::check_bytes(&file).unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_clear_curve_uses_the_version_22_uniform_lens() {
+    let mut doc = doc_with(Vec::new());
+    let id = doc.ids_mut().shape();
+    let mut curve = Shape::new(
+        id,
+        ShapeKind::Path {
+            path: Rect::new(10.0, 10.0, 40.0, 40.0).to_path(0.01),
+            closed: true,
+        },
+    );
+    curve.fill = Fill::Solid(Color::Gray { v: 0.0 });
+    curve.opacity = 0.0;
+    doc.pages[0].layers[0].shapes.push(curve);
+    let file = without_own_members(&document_to_cdr_version(&doc, 22));
+    let (_, tree, riff) = chunk_ids(&file);
+    let mut object = None;
+    tree.root.walk(&mut |c, _| {
+        if c.is(b"obj ") {
+            object = Some(c);
+        }
+    });
+    let object = object.expect("transparent curve");
+    let flags = tree.data(&riff, object.find(b"flgs").unwrap());
+    assert_eq!(flags, &[0, 2, 8, 8]);
+    let lgob = object.find(b"lgob").unwrap();
+    assert!(lgob.find(b"ttil").is_some());
+    let args = loda_args(tree.data(&riff, lgob.find(b"loda").unwrap()));
+    let arg = |tag| args.iter().find(|(id, _)| *id == tag).unwrap().1.as_slice();
+    let record = arg(ARG_OPACITY);
+    assert_eq!(record.len(), 125);
+    assert_eq!(record[8], 5);
+    assert_eq!(&record[13..69], &[0; 56]);
+    assert_eq!(&record[69..77], &100f64.to_le_bytes());
+    assert_eq!(&record[77..85], &100f64.to_le_bytes());
+    assert_eq!(&record[85..113], &[0; 28]);
+    assert_ne!(&record[113..117], arg(ARG_FILL));
+    let style: serde_json::Value = serde_json::from_slice(&arg(ARG_STYLE_STRING)[8..]).unwrap();
+    let mask = &style["transparency"];
+    assert_eq!(mask["appliesTo"], "0");
+    assert_eq!(mask["startTransparency"], "1");
+    assert_eq!(mask["endTransparency"], "1");
+    assert_eq!(mask["uniformTransparency"], "1");
+    let (read, _) = crate::open_bytes(&file, "back").unwrap();
+    assert_eq!(read.pages[0].layers[0].shapes[0].opacity, 0.0);
+}
+
 /// #5873: in versions 13 to 15 the graded transparency record's box is
 /// in the object's own space, as its two points: it was the page box, so
 /// on an object scaled down the points of a linear run fell outside it,
@@ -12473,7 +12598,7 @@ fn dashed_outline_is_in_the_style_string() {
     st.dash = vec![3.0, 1.0];
     st.cap = LineCap::Butt;
     st.join = LineJoin::Miter;
-    let json = object_style_json(Ver(27), &Fill::None, Some(&st), 1.0, None, false, false, 0);
+    let json = object_style_json(Ver(27), &Fill::None, Some(&st), 1.0, None, false, false, 0, false);
     assert!(json.contains(r#""dashDotSpec":"2,3,1""#), "{json}");
     // #5944: every member the program's own files give an outlined
     // object, in their order, with `type` 0; with the dashes, ends and
@@ -12506,7 +12631,7 @@ fn dashed_outline_is_in_the_style_string() {
     st.dash.clear();
     st.cap = LineCap::Round;
     st.join = LineJoin::Bevel;
-    let json = object_style_json(Ver(27), &Fill::None, Some(&st), 1.0, None, false, false, 0);
+    let json = object_style_json(Ver(27), &Fill::None, Some(&st), 1.0, None, false, false, 0, false);
     assert!(json.contains(r#""dashDotSpec":"0""#), "{json}");
     assert!(json.contains(r#""endCaps":"1""#), "{json}");
     assert!(json.contains(r#""joinType":"2""#), "{json}");

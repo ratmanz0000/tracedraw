@@ -552,3 +552,8 @@ Two options on the Edit page, off at first:
   selected characters themselves, nothing moves; a press let go without
   a drag puts the caret there
   (`selected_characters_are_dragged_to_another_place_when_asked`).
+- **Alt+arrows scroll the view while typing** (off,
+  `alt_arrows_scroll_typing`, #5954): while a text is edited, Alt with an
+  arrow key scrolls the view as on the page, Alt+Shift four times as far,
+  and the typing cursor stays where it is. Off, the keys move the cursor
+  (`pick_drag_tests::alt_arrows_scroll_the_view_while_typing`).

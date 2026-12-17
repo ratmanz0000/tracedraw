@@ -469,8 +469,10 @@ their own crypt filter and signature contents are left alone.
   order. The installed font is asked only when it is the embedded one:
   the same number of glyphs and units per em, and the same advance and
   bounding box for the glyphs the file uses (up to 64 of them); what a
-  font taught is kept while the program runs. Without the font
-  installed the file opens as before.
+  font taught is kept while the program runs. When the embedded font keeps
+  its Devanagari substitutions and consonants, it can supply the glyph texts
+  itself if there is no matching installed face. Another version of the same
+  font family may assign different numbers to those glyphs.
 
   The 44 words the reporter listed as still wrong, and all 67 words of
   the reporter's file with the 12 the map holds nowhere, then come in as
@@ -478,7 +480,8 @@ their own crypt filter and signature contents are left alone.
   `the_words_reported_as_wrong_import_as_typed_with_the_font_installed`,
   `every_word_of_a_scrambled_file_imports_as_typed_with_the_font_installed`;
   `pdf_indic::tests`). These tests write the file with the test's
-  Devanagari font, which the tests also install; the reporter's own file
+  Devanagari font in an isolated font system, so the embedded bytes and the
+  glyph numbers always come from the same face. The reporter's own file
   uses a system font we cannot ship or install here, so it was not
   opened with its font.
 

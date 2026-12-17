@@ -75,8 +75,10 @@ pub fn dialog_topic(d: &Dialog, options: OptionsPage) -> &'static str {
         }
         Dialog::EditFill(_) => "color/fills#edit-fill",
         Dialog::TableCount(_) | Dialog::EmbeddedSpreadsheet(_) => "objects/tables",
-        Dialog::OldCdrVersion { .. } => "get-started/open-and-save#save-as",
-        Dialog::DamagedFile { .. } => "get-started/open-and-save",
+        Dialog::OldCdrVersion { .. } | Dialog::ConfirmCdrOverwrite { .. } => {
+            "get-started/open-and-save#save-as"
+        }
+        Dialog::DamagedFile { .. } | Dialog::OpenDrawingError(_) => "get-started/open-and-save",
         Dialog::NewRangeLayer(_) => "objects/objects-and-layers#range-pages",
         Dialog::LayerProperties(st) if st.use_page_range => "objects/objects-and-layers#range-pages",
         Dialog::RenameLayer { .. }

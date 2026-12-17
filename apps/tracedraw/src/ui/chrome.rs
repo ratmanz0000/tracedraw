@@ -52,6 +52,7 @@ pub fn dialog(ctx: &Context, id: &str, title: &str, size: Vec2, add: impl FnOnce
                     .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
+                hold_body(ui, egui::Id::new(id));
                 ui.set_min_size(shown);
                 let (bar, _) =
                     ui.allocate_exact_size(Vec2::new(shown.x, TITLE_BAR), Sense::hover());
@@ -109,6 +110,7 @@ pub fn dialog(ctx: &Context, id: &str, title: &str, size: Vec2, add: impl FnOnce
                 .inner_margin(Margin::ZERO),
         )
         .show(ctx, |ui| {
+            hold_body(ui, egui::Id::new(id));
             ui.set_min_size(size);
             let (bar, _) = ui.allocate_exact_size(Vec2::new(size.x, TITLE_BAR), Sense::hover());
             if title_bar(ui, bar, title, id) {
@@ -521,6 +523,7 @@ impl Window {
             .map_or(0.0, |(_, w)| w);
         let mut width_now = 0.0;
         window.show(ctx, |ui| {
+            hold_body(ui, self.id);
             ui.spacing_mut().item_spacing.y = 6.0;
             let min_w = title_width(ui, &self.title).max(280.0);
             ui.set_min_width(min_w.max(widest));
@@ -643,6 +646,7 @@ impl Window {
             }
         }
         window.show(ctx, |ui| {
+            hold_body(ui, self.id);
             ui.spacing_mut().item_spacing.y = 6.0;
             let min_w = title_width(ui, &self.title).max(min.x);
             ui.set_min_width(min_w);
@@ -1111,6 +1115,29 @@ fn message_job(ui: &Ui, text: &str) -> egui::text::LayoutJob {
         }
     }
     job
+}
+
+/// Only the title bar moves a dialog (#6473): the window under it is
+/// dragged from anywhere on its surface (it has no title bar of egui's
+/// own), so a drag that began on a button, a label or the empty body
+/// carried the whole dialog along. The body, as laid out last frame,
+/// takes such drags first; the widgets drawn on it after this still get
+/// their own.
+fn hold_body(ui: &mut Ui, id: egui::Id) {
+    let Some(r) = ui
+        .ctx()
+        .memory(|m| m.area_rect(id))
+        .filter(|r| r.is_finite())
+    else {
+        return;
+    };
+    let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_BAR), r.max);
+    if body.height() > 0.0 {
+        // Not focusable: Tab still goes from field to field. Part of
+        // the window, as its move handle is.
+        ui.interact(body, id.with("chrome_body_hold"), Sense::DRAG)
+            .widget_info(|| egui::WidgetInfo::new(egui::WidgetType::Window));
+    }
 }
 
 /// The white title bar: title at the left, the close button at the right.
@@ -1634,6 +1661,75 @@ mod tests {
         assert!(
             (again.center() - screen.center()).length() < 2.0,
             "{again:?}"
+        );
+    }
+
+    /// Only the title bar moves a dialog: a drag that starts on one of its
+    /// buttons or on the empty body leaves it where it is (#6473), as a
+    /// drag on the title bar still moves it.
+    #[test]
+    fn a_drag_inside_a_dialog_leaves_it_in_place() {
+        let ctx = crate::theme::ui_context();
+        set_center_dialogs(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let button = std::cell::Cell::new(Rect::NOTHING);
+        let run = |ctx: &Context, events: Vec<egui::Event>| -> Option<Rect> {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut rect = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                window("Held")
+                    .show(ui.ctx(), |ui| {
+                        button.set(ui.button("OK").rect);
+                        ui.add_space(80.0);
+                    })
+                    .map(|_| ());
+                rect = ui
+                    .ctx()
+                    .memory(|m| m.area_rect(egui::Id::new(("chrome_dialog", "Held".to_string()))));
+            });
+            out.textures_delta.clear();
+            rect
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let drag = |from: Pos2| {
+            let to = from + Vec2::new(150.0, 90.0);
+            run(&ctx, vec![egui::Event::PointerMoved(from)]);
+            run(&ctx, vec![press(from, true)]);
+            for i in 1..=5 {
+                let p = from + (to - from) * (i as f32 / 5.0);
+                run(&ctx, vec![egui::Event::PointerMoved(p)]);
+            }
+            run(&ctx, vec![press(to, false)]);
+            run(&ctx, Vec::new()).expect("shown")
+        };
+        for _ in 0..3 {
+            run(&ctx, Vec::new());
+        }
+        let r = run(&ctx, Vec::new()).expect("shown");
+        let on_button = drag(button.get().center());
+        assert!(
+            (on_button.min - r.min).length() < 0.5,
+            "a drag from the button moved it: {r:?} -> {on_button:?}"
+        );
+        let empty = Pos2::new(r.center().x, r.bottom() - 30.0);
+        let on_body = drag(empty);
+        assert!(
+            (on_body.min - r.min).length() < 0.5,
+            "a drag from the body moved it: {r:?} -> {on_body:?}"
+        );
+        let moved = drag(Pos2::new(r.left() + 40.0, r.top() + TITLE_BAR / 2.0));
+        assert!(
+            (moved.min - (r.min + Vec2::new(150.0, 90.0))).length() < 3.0,
+            "the title bar still moves it: {r:?} -> {moved:?}"
         );
     }
 

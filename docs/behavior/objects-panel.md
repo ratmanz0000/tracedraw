@@ -144,6 +144,11 @@ the right.
   emptied); Properties: name, Show/hide, Print and export, Lock and, for
   a master layer, Show On and In front, changed together on OK; then
   Delete Layer. Each is one undo step (#1477).
+- Delete Empty Layers, below Delete Layer, removes the layers with no
+  objects from every page in one undo step; locked layers and master
+  layers stay, and a page keeps a layer, the bottom one when all of its
+  layers are empty. It is greyed with none to remove (#5825,
+  `objects_docker::tests::delete_empty_layers_keeps_the_filled_and_locked_ones`).
 - An object's context menu is the drawing's own object menu for it,
   whatever tool is on (#2601): the object is selected first unless it is
   part of the selection (then the menu is for the whole selection), and a

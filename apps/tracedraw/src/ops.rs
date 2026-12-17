@@ -415,6 +415,48 @@ impl App {
         self.align_with(how, crate::ops2::AlignTo::PageCenter);
     }
 
+    /// Object > Align and Distribute > Fit to Page (#6181): the selected
+    /// objects (`all` false), or every object of the page that Select All
+    /// reaches (`all` true), scaled together in proportion until they
+    /// fill the page across or down, whichever comes first, and centred
+    /// on it. Their places among each other stay. Nothing happens when
+    /// nothing is there or it has no size.
+    pub fn fit_to_page(&mut self, all: bool) {
+        let ids: Vec<ShapeId> = if all {
+            self.selectable_ids()
+        } else {
+            self.selected_shapes().iter().map(|s| s.id).collect()
+        };
+        let mut area: Option<Rect> = None;
+        for id in &ids {
+            if let Some(s) = self.doc().find_shape(*id) {
+                let b = self.align_box(s);
+                if b.is_finite() {
+                    area = Some(area.map_or(b, |m| m.union(b)));
+                }
+            }
+        }
+        let Some(m) = area else {
+            return;
+        };
+        let page = self.edited_clip_frame_box().unwrap_or_else(|| self.page_rect());
+        let k = fit_scale(m, page);
+        let Some(k) = k else {
+            return;
+        };
+        let t = Affine::translate(page.center().to_vec2())
+            * Affine::scale(k)
+            * Affine::translate(-m.center().to_vec2());
+        let cmds = [Command::TransformShapes {
+            shapes: ids.clone(),
+            transform: t,
+        }];
+        let _ = self.run_batch_keeping_lines("Fit to Page", &cmds);
+        if all {
+            self.select(ids);
+        }
+    }
+
     /// The line Align Text Baselines (`top` false) or Align Text Tops
     /// (`top` true) lines `s` up by, as a height on the page (#5192): a
     /// text's first baseline, or the top of its first line (the font's
@@ -5302,4 +5344,17 @@ pub(crate) fn text_scale_ratio(a: &[f64; 6], b: &[f64; 6]) -> Option<f64> {
         .zip(&b[..4])
         .all(|(a, b)| (a * k - b).abs() < 1e-6 * nb.max(1.0));
     (even && k.is_finite() && k > 0.0).then_some(k)
+}
+
+/// The scale that makes `area` as large as `page` lets it, in proportion
+/// (#6181); none for an area or page without size.
+pub(crate) fn fit_scale(area: Rect, page: Rect) -> Option<f64> {
+    let (w, h) = (area.width(), area.height());
+    let k = match (w > 1e-9, h > 1e-9) {
+        (true, true) => (page.width() / w).min(page.height() / h),
+        (true, false) => page.width() / w,
+        (false, true) => page.height() / h,
+        (false, false) => return None,
+    };
+    (k.is_finite() && k > 0.0).then_some(k)
 }

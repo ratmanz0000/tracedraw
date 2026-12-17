@@ -4872,7 +4872,7 @@ impl<'a> Importer<'a> {
         let texts = if renumbered {
             crate::pdf_indic::glyph_texts_renumbered(&font.face, &families, &used)
         } else {
-            crate::pdf_indic::glyph_texts(&font.face, &families, &used)
+            crate::pdf_indic::glyph_texts(font.face.raw_face().data, &families, &used)
         };
         for code in codes {
             if let Some(t) = font.gid_of(code).and_then(|g| texts.get(&g)) {

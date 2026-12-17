@@ -185,13 +185,20 @@ pub const HIDDEN_TOOLS: &[&str] = &[
 
 /// Whether the Simple interface leaves `tool` out of the toolbox.
 pub fn hides_tool(app: &App, id: &str) -> bool {
-    app.settings.simple_interface && HIDDEN_TOOLS.contains(&id)
+    simple_on(app) && HIDDEN_TOOLS.contains(&id)
+}
+
+/// Whether the menus and toolbox are the Simple interface's: its own
+/// switch, or the Essential workspace, which always has them.
+pub fn simple_on(app: &App) -> bool {
+    app.settings.simple_interface
+        || (app.workspace == crate::app::Workspace::Essential && !app.custom_workspace_on)
 }
 
 /// While the menu bar is drawn in the Simple interface: the rows it
 /// leaves out (none in the full interface).
 pub fn menu_scope(app: &App) -> Option<crate::ui::context_menu_filter::Scope> {
-    app.settings.simple_interface.then(|| {
+    simple_on(app).then(|| {
         crate::ui::context_menu_filter::Scope::hiding(
             "menubar",
             HIDDEN_MENU_ROWS.iter().map(|k| (*k).to_owned()).collect(),

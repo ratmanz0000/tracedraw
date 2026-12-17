@@ -518,6 +518,9 @@ struct FileObj {
 
 // ----- scanner -----------------------------------------------------------------
 
+/// Marks a name written `//name` until the interpreter looks it up.
+const IMMEDIATE: char = '\u{1}';
+
 struct Scanner<'a> {
     src: &'a [u8],
     pos: usize,
@@ -616,7 +619,11 @@ impl<'a> Scanner<'a> {
                     self.pos += 1;
                 }
                 let name = String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
-                let _ = imm;
+                if imm {
+                    // `//name`: looked up as it is read, see
+                    // [`Interp::immediate`].
+                    return Token::Obj(Obj::Name(Rc::from(format!("{IMMEDIATE}{name}")), false));
+                }
                 Token::Obj(Obj::Name(Rc::from(name.as_str()), false))
             }
             b')' => {
@@ -1364,6 +1371,15 @@ impl<'a> Interp<'a> {
         for n in names {
             d.map.insert(Rc::from(*n), Obj::Op(n));
         }
+        // The language level as a number, as printers keep it: prologs
+        // test it with `systemdict/languagelevel get 2 ge`, and as an
+        // operator there it failed and their Level 2 set-up with it (#6440).
+        d.map.insert(Rc::from("languagelevel"), Obj::Int(3));
+        // Level 2's dictionary of shared fonts: font set-ups open it with
+        // `begin` and close it with their other dictionaries; missing, the
+        // closing `end` took the drawing's own procedures away (#6440).
+        d.map
+            .insert(Rc::from("SharedFontDirectory"), Obj::Dict(mk_dict()));
         // Standard dictionaries and fonts.
         d.map
             .insert(Rc::from("FontDirectory"), Obj::Dict(mk_dict()));
@@ -1443,11 +1459,14 @@ impl<'a> Interp<'a> {
                     self.push(p);
                 }
                 Token::ProcEnd => {}
-                Token::Obj(o) => match self.execute_token(o) {
-                    Flow::Normal => {}
-                    Flow::Exit => {}
-                    Flow::Stop => {}
-                },
+                Token::Obj(o) => {
+                    let o = self.immediate(o);
+                    match self.execute_token(o) {
+                        Flow::Normal => {}
+                        Flow::Exit => {}
+                        Flow::Stop => {}
+                    }
+                }
             }
         }
     }
@@ -1483,13 +1502,33 @@ impl<'a> Interp<'a> {
                     let inner = self.read_proc(depth + 1);
                     items.push(inner);
                 }
-                Token::Obj(o) => items.push(o),
+                Token::Obj(o) => {
+                    let o = self.immediate(o);
+                    items.push(o)
+                }
             }
             if items.len() > 1 << 20 {
                 break;
             }
         }
         mk_array(items, true)
+    }
+
+    /// A name written `//name` stands for its value where it is read
+    /// (procedures use `//Core begin` to open their own
+    /// dictionary wherever they run); taken for the literal name, the
+    /// `begin` failed and the matching `end` closed the drawing's
+    /// dictionary instead (#6440). A name not yet defined is looked up
+    /// when it runs. Anything else comes back as it is.
+    fn immediate(&self, o: Obj) -> Obj {
+        match &o {
+            Obj::Name(n, false) if n.starts_with(IMMEDIATE) => {
+                let name = &n[IMMEDIATE.len_utf8()..];
+                self.lookup(name)
+                    .unwrap_or_else(|| Obj::Name(Rc::from(name), true))
+            }
+            _ => o,
+        }
     }
 
     /// A token from the program: executable names run, everything else
@@ -2681,6 +2720,7 @@ impl<'a> Interp<'a> {
                             Token::ProcEnd => self.push(Obj::Bool(false)),
                             Token::Obj(o) => {
                                 let rest = text[sc.pos.min(text.len())..].to_vec();
+                                let o = self.immediate(o);
                                 self.push(mk_str(&rest));
                                 self.push(o);
                                 self.push(Obj::Bool(true));
@@ -2949,6 +2989,42 @@ impl<'a> Interp<'a> {
                 let Some(fname) = key_of(&name) else {
                     return Flow::Normal;
                 };
+                // SubFileDecode with its end-of-data count and string
+                // (`currentfile 0 (marker) /SubFileDecode filter`): the
+                // data runs to the marker. Programs put metadata packets
+                // there and skip them with `flushfile`; taking the count
+                // and marker for the source ran the packet's text as
+                // program (#6440).
+                if fname.as_ref() == "SubFileDecode" {
+                    let n = self.stack.len();
+                    // An empty marker with no count passes everything
+                    // (a procedure wrapped as a file): left as it was.
+                    let marked = n >= 3
+                        && matches!(self.stack[n - 3], Obj::File(_) | Obj::Str(_))
+                        && match (&self.stack[n - 2], &self.stack[n - 1]) {
+                            (Obj::Int(c), Obj::Str(e)) => !e.borrow().is_empty() || *c > 0,
+                            _ => false,
+                        };
+                    if marked {
+                        if let (Obj::Int(count), Obj::Str(eod)) =
+                            (self.stack[n - 2].clone(), self.stack[n - 1].clone())
+                        {
+                            let eod = eod.borrow().clone();
+                            self.stack.truncate(n - 2);
+                            let src = need!(self.pop());
+                            let data = self.sub_file(&src, count.max(0) as usize, &eod);
+                            let f = Rc::new(RefCell::new(FileObj {
+                                buf: data,
+                                pos: 0,
+                                main: false,
+                                closed: false,
+                                pending_filter: None,
+                            }));
+                            self.push(Obj::File(f));
+                            return Flow::Normal;
+                        }
+                    }
+                }
                 // Optional parameter dictionary before the source.
                 let mut src = need!(self.pop());
                 if let Obj::Dict(_) = src {
@@ -3904,10 +3980,19 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
-                Token::Obj(o) => match stack.last_mut() {
-                    Some(parent) => parent.push(o),
-                    None => out.push(o),
-                },
+                Token::Obj(o) => {
+                    // No dictionaries here: `//name` is looked up when it runs.
+                    let o = match o {
+                        Obj::Name(n, false) if n.starts_with(IMMEDIATE) => {
+                            Obj::Name(Rc::from(&n[IMMEDIATE.len_utf8()..]), true)
+                        }
+                        o => o,
+                    };
+                    match stack.last_mut() {
+                        Some(parent) => parent.push(o),
+                        None => out.push(o),
+                    }
+                }
             }
             if out.len() > 1 << 20 {
                 break;
@@ -4336,6 +4421,59 @@ impl<'a> Interp<'a> {
 
     // ----- files -----
 
+    /// The data of a SubFileDecode filter on `src`: up to the
+    /// `count + 1`th `eod` (taken from the source with it), or `count`
+    /// bytes when `eod` is empty. Read from the program itself, the
+    /// program goes on after the marker.
+    fn sub_file(&mut self, src: &Obj, count: usize, eod: &[u8]) -> Vec<u8> {
+        let main =
+            matches!(src, Obj::File(f) if f.borrow().main && f.borrow().pending_filter.is_none());
+        let rest: Vec<u8> = match src {
+            Obj::File(_) if main => {
+                if matches!(
+                    self.scanner.peek(),
+                    Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t')
+                ) {
+                    self.scanner.pos += 1;
+                }
+                self.scanner.src[self.scanner.pos.min(self.scanner.src.len())..].to_vec()
+            }
+            Obj::File(f) => {
+                self.materialize(f);
+                let fb = f.borrow();
+                fb.buf[fb.pos.min(fb.buf.len())..].to_vec()
+            }
+            Obj::Str(s) => s.borrow().clone(),
+            _ => Vec::new(),
+        };
+        let (take, used) = if eod.is_empty() {
+            let n = count.min(rest.len());
+            (n, n)
+        } else {
+            let mut from = 0;
+            let mut seen = 0;
+            loop {
+                match rest[from..].windows(eod.len()).position(|w| w == eod) {
+                    Some(i) if seen < count => {
+                        seen += 1;
+                        from += i + eod.len();
+                    }
+                    Some(i) => break (from + i, from + i + eod.len()),
+                    None => break (rest.len(), rest.len()),
+                }
+            }
+        };
+        match src {
+            Obj::File(_) if main => self.scanner.pos += used,
+            Obj::File(f) => {
+                let mut fb = f.borrow_mut();
+                fb.pos = (fb.pos + used).min(fb.buf.len());
+            }
+            _ => {}
+        }
+        rest[..take].to_vec()
+    }
+
     /// Decode a lazy filter on the main file now (first read).
     fn materialize(&mut self, f: &Rc<RefCell<FileObj>>) {
         let pending = f.borrow().pending_filter.clone();
@@ -4473,7 +4611,7 @@ impl<'a> Interp<'a> {
             return match self.scanner.next() {
                 Token::Eof | Token::ProcEnd => None,
                 Token::ProcStart => Some(self.read_proc(0)),
-                Token::Obj(o) => Some(o),
+                Token::Obj(o) => Some(self.immediate(o)),
             };
         }
         let text = {
@@ -4486,7 +4624,7 @@ impl<'a> Interp<'a> {
         match t {
             Token::Eof | Token::ProcEnd => None,
             Token::ProcStart => Some(mk_array(Vec::new(), true)),
-            Token::Obj(o) => Some(o),
+            Token::Obj(o) => Some(self.immediate(o)),
         }
     }
 
@@ -5939,5 +6077,41 @@ mod tests {
         assert!(imp.shapes[2].stroke.is_none() && imp.shapes[3].stroke.is_some());
         assert!(imp.shapes[4].stroke.is_none());
         assert!(imp.shapes[5].stroke.is_some() && matches!(imp.shapes[5].fill, Fill::None));
+    }
+
+    /// A prolog in the style of print drivers' procedure sets (#6440):
+    /// procedures open their own dictionary with `//Name begin`, the font
+    /// set-up opens and closes `SharedFontDirectory` with them, Level 2
+    /// is tested with `systemdict/languagelevel get`, and a metadata
+    /// packet is skipped with a SubFileDecode filter to its marker. Each
+    /// went wrong, and the drawing's procedures were gone by the time its
+    /// shapes came.
+    #[test]
+    fn a_driver_style_prolog_leaves_the_drawing_its_procedures() {
+        let imp = run(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 100\n\
+             /Core 10 dict def Core begin\n\
+             /Level2? systemdict/languagelevel known dup {pop systemdict/languagelevel get 2 ge} if def\n\
+             /blue {Level2? {0 0 1 setrgbcolor} {1 0 0 setrgbcolor} ifelse} def\n\
+             /paint {//Core begin blue fill end} def\n\
+             /fonts {SharedFontDirectory begin} def /fontsend {end} def\n\
+             end\n\
+             Core begin\n\
+             fonts fontsend\n\
+             currentfile 0 (%  &&end packet&&) /SubFileDecode filter flushfile\n\
+             <packet> ( { unbalanced text end } } end end\n\
+             %  &&end packet&&\n\
+             newpath 10 10 moveto 50 10 lineto 50 50 lineto closepath paint\n\
+             newpath 60 10 moveto 90 10 lineto 90 50 lineto closepath paint\n\
+             end\nshowpage\n",
+        );
+        assert_eq!(imp.shapes.len(), 2, "{:?}", imp.warnings);
+        for s in &imp.shapes {
+            let tracedraw_core::Fill::Solid(c) = &s.fill else {
+                panic!("{:?}", s.fill);
+            };
+            let [r, g, b] = c.to_rgb8();
+            assert!(r < 10 && g < 10 && b > 245, "{c:?}");
+        }
     }
 }

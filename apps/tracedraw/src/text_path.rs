@@ -629,7 +629,10 @@ impl App {
         };
         ft.on_path.offset += ds;
         if self.settings.path_text_centre_snap {
-            let tol = 8.0 / f64::from(self.view.zoom.max(1e-3));
+            // Held while the pointer stays within 20 pixels of the centre,
+            // so the text locks there until pulled away; 8 pixels gave only
+            // a slight tug (#6488).
+            let tol = 20.0 / f64::from(self.view.zoom.max(1e-3));
             if let Some(shift) = self.centre_snap_shift(&ft, tol) {
                 ft.on_path.offset += shift;
             }
@@ -650,6 +653,25 @@ impl App {
     /// the path's top, bottom, left or right (on the page), when it is
     /// within `tol` mm of one of them.
     pub(crate) fn centre_snap_shift(&self, ft: &FittedText, tol: f64) -> Option<f64> {
+        self.centre_snap(ft, tol).map(|(shift, _)| shift)
+    }
+
+    /// Where on the page a fitted text dragged along its path sits on one
+    /// of the path's centres, with centre snapping on: the mark the drag
+    /// shows there (#6488).
+    pub fn along_path_centre_mark(&self, start: Point, current: Point) -> Option<Point> {
+        if !self.settings.path_text_centre_snap {
+            return None;
+        }
+        let ft = self.along_path_settings(start, current)?;
+        let (_, at) = self.centre_snap(&ft, 0.05)?;
+        let (q, _) = ft.on_path.baseline().at(at)?;
+        Some(ft.to_page * q)
+    }
+
+    /// [`Self::centre_snap_shift`] and how far along the path the centre
+    /// it snaps to lies.
+    fn centre_snap(&self, ft: &FittedText, tol: f64) -> Option<(f64, f64)> {
         let s = self.doc().find_shape(ft.id)?;
         let ShapeKind::Text { spans, para, .. } = &s.kind else {
             return None;
@@ -700,16 +722,12 @@ impl App {
             }
         }
         ext.iter()
-            .map(|(_, at)| {
+            .map(|&(_, at)| {
                 let d = (at - mid).rem_euclid(total);
-                if d > total / 2.0 {
-                    d - total
-                } else {
-                    d
-                }
+                (if d > total / 2.0 { d - total } else { d }, at)
             })
-            .filter(|d| d.abs() <= tol)
-            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .filter(|(d, _)| d.abs() <= tol)
+            .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
     }
 
     /// What a drag along the path shows: the letters' outline and the
@@ -1105,6 +1123,55 @@ mod tests {
         // extremes nothing is near.
         ft.on_path.offset += 30.0;
         assert!(app.centre_snap_shift(&ft, 3.0).is_none());
+    }
+
+    /// #6488: dragged round a circle with centre snapping on, the text is
+    /// held on a centre while the pointer stays within 20 pixels of it
+    /// (8 gave only a slight tug), and a mark shows where it is held.
+    #[test]
+    fn text_dragged_round_a_circle_is_held_on_a_centre_with_a_mark() {
+        tracedraw_text::install();
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let mut app = App::headless();
+        app.view.zoom = 4.0;
+        app.settings.path_text_centre_snap = true;
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(60.0, 110.0, 160.0, 210.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.start_text(Point::new(10.0, 20.0), None);
+        app.text_insert("CENTRE");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.fit_text_to_path();
+        app.selection = vec![t];
+        let ft = app.fitted_text().expect("fitted");
+        let d0 = app.centre_snap_shift(&ft, 1e9).expect("an extreme");
+        // 4 mm (16 pixels) past a centre: held there.
+        app.edit_fitted_text(|op, _| op.offset += d0 + 4.0);
+        let p = Point::new(110.0, 110.0);
+        let before = app.fitted_text().expect("fitted").on_path.offset;
+        let held = app.along_path_settings(p, p).expect("drag").on_path.offset;
+        assert!((held - (before - 4.0)).abs() < 0.6, "{held} from {before}");
+        let mark = app.along_path_centre_mark(p, p).expect("a mark");
+        let centre = Point::new(110.0, 160.0);
+        let off = mark - centre;
+        assert!(
+            (off.x.abs() - 50.0).abs() < 0.5 && off.y.abs() < 0.5
+                || (off.y.abs() - 50.0).abs() < 0.5 && off.x.abs() < 0.5,
+            "on the circle's top, bottom or a side: {mark:?}"
+        );
+        // 8 mm (32 pixels) past it: free, and no mark.
+        app.edit_fitted_text(|op, _| op.offset += 4.0);
+        let before = app.fitted_text().expect("fitted").on_path.offset;
+        let free = app.along_path_settings(p, p).expect("drag").on_path.offset;
+        assert!((free - before).abs() < 1e-9);
+        assert!(app.along_path_centre_mark(p, p).is_none());
     }
 
     /// Text centred on the bottom of a circle stays centred there when it

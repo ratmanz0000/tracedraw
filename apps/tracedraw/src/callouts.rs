@@ -657,7 +657,8 @@ impl App {
     /// the elbow (or a click on each), then a click where the text goes.
     pub fn callout_input(&mut self, response: &egui::Response, p: Point) {
         use egui::PointerButton;
-        let p = self.snap_point(p);
+        let constrain = response.ctx.input(|i| self.constrain_held(&i.modifiers));
+        let p = self.callout_point(self.snap_point(p), constrain);
         if response.drag_started_by(PointerButton::Primary) && self.dimension_points.is_empty() {
             // Where the button went down, not where the drag was seen.
             let origin = response
@@ -682,6 +683,42 @@ impl App {
         if response.clicked_by(PointerButton::Primary) {
             self.callout_click(p);
         }
+    }
+
+    /// Where the callout's next point goes for the pointer at `p`: with
+    /// the constrain key held, in steps of the constrain angle from the
+    /// point placed last, as a line drawn with the curve tools (#6506).
+    pub fn callout_point(&self, p: Point, constrain: bool) -> Point {
+        match self.dimension_points.last() {
+            Some(last) if constrain => {
+                crate::interaction::constrain_from(*last, p, self.constrain_step())
+            }
+            _ => p,
+        }
+    }
+
+    /// The objects to delete for `shapes`: a callout's text takes its
+    /// whole callout with it (#6506). Before, the leader stayed behind
+    /// alone, so the callout seemed impossible to delete.
+    pub fn with_whole_callouts(&self, shapes: Vec<ShapeId>) -> Vec<ShapeId> {
+        let mut out: Vec<ShapeId> = Vec::with_capacity(shapes.len());
+        for id in shapes {
+            let text = self
+                .doc()
+                .find_shape(id)
+                .is_some_and(|s| matches!(s.kind, ShapeKind::Text { .. }));
+            let callout = self
+                .doc()
+                .ancestors(id)
+                .last()
+                .copied()
+                .filter(|g| text && self.doc().find_shape(*g).and_then(Callout::of).is_some());
+            let id = callout.unwrap_or(id);
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
     }
 
     /// A click of the 3-point callout tool at `p` (page space).
@@ -956,6 +993,71 @@ mod tests {
         // The tool keeps the last style for the next callout.
         assert_eq!(app.callout_style.shape, CalloutShape::Underline);
         assert_eq!(app.callout_style_shown().shape, CalloutShape::Underline);
+    }
+
+    /// Deleting a callout's text, or leaving it empty, takes the whole
+    /// callout; a callout deleted while its text is typed ends the
+    /// typing; the constrain key steps the leader's angles (#6506).
+    #[test]
+    fn a_callout_goes_whole_and_its_leader_keeps_to_the_constrain_angle() {
+        let count = |app: &App| {
+            app.doc()
+                .all_layers()
+                .map(|l| l.shapes.len())
+                .sum::<usize>()
+        };
+        let mut app = App::headless();
+        app.tool = Tool::Callout;
+        app.callout_click(Point::new(10.0, 10.0));
+        app.callout_click(Point::new(30.0, 30.0));
+        app.callout_click(Point::new(50.0, 30.0));
+        let text = app.text_edit.as_ref().expect("typing").shape;
+        app.finish_text();
+        assert_eq!(count(&app), 1);
+        // The text selected (as Esc leaves it) and deleted.
+        app.select(vec![text]);
+        app.delete_selection();
+        assert_eq!(count(&app), 0, "the leader went with its text");
+        app.undo();
+        assert_eq!(count(&app), 1);
+        // Its leader alone goes on its own.
+        let g = the_callout(&app);
+        let (_, _, _) = parts_of(&app, g);
+        let Some(ShapeKind::Group { children }) = app.doc().find_shape(g).map(|s| s.kind.clone())
+        else {
+            panic!("group");
+        };
+        app.select(vec![children[0].id]);
+        app.delete_selection();
+        assert!(app.doc().find_shape(text).is_some());
+        app.undo();
+        // Its text emptied and left: the callout goes.
+        app.begin_text_edit(text);
+        set_text(&mut app, text, "");
+        app.finish_text();
+        assert_eq!(count(&app), 0, "an emptied callout went");
+        app.undo();
+        app.undo();
+        assert_eq!(count(&app), 1);
+        // The callout deleted while its text is typed: the typing ends.
+        app.begin_text_edit(text);
+        app.select(vec![g]);
+        app.delete_selection();
+        assert_eq!(count(&app), 0);
+        assert!(app.text_edit.is_none());
+        // Ctrl (the constrain key) steps the elbow and the end.
+        app.settings.constrain_angle = 15.0;
+        app.dimension_points = vec![Point::new(0.0, 0.0)];
+        let q = app.callout_point(Point::new(30.0, 12.0), true);
+        let a = q.y.atan2(q.x).to_degrees();
+        assert!((a / 15.0 - (a / 15.0).round()).abs() < 1e-6, "{a}");
+        assert_eq!(
+            app.callout_point(Point::new(30.0, 12.0), false),
+            Point::new(30.0, 12.0)
+        );
+        app.dimension_points.push(q);
+        let r = app.callout_point(q + tracedraw_core::geometry::Vec2::new(40.0, 3.0), true);
+        assert!((r.y - q.y).abs() < 1e-9, "{q:?} {r:?}");
     }
 
     #[test]

@@ -54,8 +54,13 @@ time of writing).
   `tracedraw-*-windows-*-setup.exe`, as
   `packaging/windows/signpath/installer.xml` does.
 - Not signed: the uninstaller the installer writes (it is never
-  downloaded, so SmartScreen does not check it) and the macOS and Linux
-  packages.
+  downloaded, so SmartScreen does not check it) and the Linux packages.
+- The macOS app is signed ad hoc by `packaging/macos/build-dmg.sh`
+  (`codesign --sign -`: the helper and the Quick Look extension first, then
+  the bundle), which needs no developer account. Apple silicon then runs
+  it and the bundle verifies, but without a paid developer account it
+  cannot be notarized: the first launch still asks, right-click > Open
+  (macOS 15 or later: System Settings > Privacy & Security > Open Anyway).
 
 Signing runs for version tags (`v*`). Builds of `main` (the nightly) are
 signed too when the repository variable `SIGN_NIGHTLY` is `true`; with

@@ -138,13 +138,27 @@ fn latin_text_exported_has_no_actual_text() {
     assert_eq!(imported_texts(&bytes), ["Hello World"]);
 }
 
+/// Shape a synthetic PDF with the same face whose bytes it embeds. The
+/// system may have another release of that family with different glyph ids.
+fn fixture_fonts() -> &'static tracedraw_text::FontSystem {
+    static FIXTURE: std::sync::OnceLock<tracedraw_text::FontSystem> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let fonts = tracedraw_text::FontSystem::empty();
+        assert!(fonts
+            .add_fonts(vec![NOTO_DEVA.to_vec()])
+            .iter()
+            .any(|family| family == DEVA));
+        fonts
+    })
+}
+
 /// The glyphs `text` lays out to in the Devanagari font, in drawn order,
 /// each with the characters the shaper gives it (the first glyph of a
 /// cluster holds the cluster's characters, the others none).
 fn glyphs(text: &str) -> Vec<(u16, String)> {
     let spans = [TextSpan::new(text, DEVA, 24.0)];
     let para = ParagraphStyle::default();
-    fonts()
+    fixture_fonts()
         .glyph_layout(&TextRequest {
             spans: &spans,
             frame: None,

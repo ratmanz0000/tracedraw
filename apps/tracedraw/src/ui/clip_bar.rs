@@ -58,10 +58,35 @@ fn selected_clip(app: &App) -> Option<tracedraw_core::ShapeId> {
     }
 }
 
+/// The clip frames selected, when the selection is two or more of them
+/// and nothing else (up to 500, so a large selection costs little).
+fn selected_clips(app: &App) -> Vec<tracedraw_core::ShapeId> {
+    if app.selection.len() < 2 || app.selection.len() > 500 {
+        return Vec::new();
+    }
+    let shapes = app.selected_shapes();
+    if shapes
+        .iter()
+        .all(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+    {
+        shapes.iter().map(|s| s.id).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn show(app: &mut App, ctx: &Context) {
     let editing = app.clip_frame_edit.is_some();
     let clip = selected_clip(app);
-    if !editing && (clip.is_none() || app.tool != crate::tools::Tool::Pick) {
+    // Several clip frames picked: Fit Contents fits each (#6414).
+    let several = if editing || clip.is_some() {
+        Vec::new()
+    } else {
+        selected_clips(app)
+    };
+    if !editing
+        && (clip.is_none() && several.is_empty() || app.tool != crate::tools::Tool::Pick)
+    {
         return;
     }
     let at = app.canvas_rect.min + egui::vec2(14.0, 14.0);
@@ -92,6 +117,10 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 return;
                             }
                             ui.separator();
+                        }
+                        if !several.is_empty() {
+                            fit_menu(app, ui, &several);
+                            return;
                         }
                         let Some(clip) = clip else {
                             return;
@@ -132,28 +161,32 @@ pub fn show(app: &mut App, ctx: &Context) {
                             app.toggle_clip_frame_lock();
                         }
                         ui.separator();
-                        let resp = ui.add(
-                            crate::ui::btn_icons::Ib::with_text(
-                                "clip.fit_contents",
-                                RichText::new(format!("{} \u{23F7}", tr("clip.fit_contents")))
-                                    .color(Tokens::text()),
-                            )
-                            .frame(false),
-                        );
-                        egui::Popup::menu(&resp)
-                            .id(egui::Id::new("clip_fit_menu"))
-                            .style(crate::ui::menus::menu_popup_style)
-                            .show(|ui| {
-                                crate::ui::menus::body(ui, |ui| {
-                                    for mode in FitContents::ALL {
-                                        if crate::ui::menus::item(ui, mode.key(), "", true) {
-                                            app.fit_clip_contents(clip, mode);
-                                        }
-                                    }
-                                })
-                            });
+                        fit_menu(app, ui, &[clip]);
                     });
                 });
+        });
+}
+
+/// The Fit Contents button and its list, fitting each of `clips`.
+fn fit_menu(app: &mut App, ui: &mut egui::Ui, clips: &[tracedraw_core::ShapeId]) {
+    let resp = ui.add(
+        crate::ui::btn_icons::Ib::with_text(
+            "clip.fit_contents",
+            RichText::new(format!("{} \u{23F7}", tr("clip.fit_contents"))).color(Tokens::text()),
+        )
+        .frame(false),
+    );
+    egui::Popup::menu(&resp)
+        .id(egui::Id::new("clip_fit_menu"))
+        .style(crate::ui::menus::menu_popup_style)
+        .show(|ui| {
+            crate::ui::menus::body(ui, |ui| {
+                for mode in FitContents::ALL {
+                    if crate::ui::menus::item(ui, mode.key(), "", true) {
+                        app.fit_clips_contents(clips, mode);
+                    }
+                }
+            })
         });
 }
 

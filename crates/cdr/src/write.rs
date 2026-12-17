@@ -424,6 +424,8 @@ const ARG_CLIP_ZERO: u32 = 40200;
 /// container's flags (0x10), as a version 27 file holds them.
 const CLIP_GROUP_FLAGS: [u8; 4] = [0, 8, 0x80, 0x10];
 const CLIP_CONTAINER_FLAG: u8 = 0x10;
+/// The version 22 curves with a fully transparent uniform lens set this bit.
+const CLEAR_CURVE_FLAG: u8 = 0x08;
 /// The flags of a drawing's own layer (byte 3: a layer; byte 0 the kind,
 /// byte 2 set on a master layer).
 const PLAIN_LAYER_FLAGS: [u8; 4] = [0, 0, 0, 0x98];
@@ -3720,8 +3722,9 @@ pub(crate) fn bmp_record_with(
     size_mm: (f64, f64),
     inks: Option<&[u8]>,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let pm = tiny_skia::Pixmap::decode_png(png).ok()?;
-    let (w, h) = (pm.width(), pm.height());
+    // The CDR record stores color and alpha separately. A render pixmap
+    // premultiplies RGB, losing the original colors at low alpha.
+    let (w, h, rgba) = tracedraw_core::bitmap_warp::decode_rgba(png)?;
     if w == 0 || h == 0 {
         return None;
     }
@@ -3729,9 +3732,8 @@ pub(crate) fn bmp_record_with(
     let (model, bpp) = if inks.is_some() { (3, 32) } else { (1, 24) };
     let stride = (w as usize * bpp as usize).div_ceil(32) * 4;
     let mut pixels = vec![0u8; stride * h as usize];
-    let src = pm.pixels();
     let mask_stride = (w as usize).div_ceil(4) * 4;
-    let see_through = src.iter().any(|p| p.alpha() < 255);
+    let see_through = rgba.chunks_exact(4).any(|p| p[3] < 255);
     let mut mask = vec![
         0u8;
         if see_through {
@@ -3740,15 +3742,12 @@ pub(crate) fn bmp_record_with(
             0
         }
     ];
-    for row in 0..h as usize {
+    for (row, source_row) in rgba.chunks_exact(w as usize * 4).enumerate() {
         let at = (h as usize - 1 - row) * stride;
         let mask_at = (h as usize - 1 - row) * mask_stride;
-        for x in 0..w as usize {
-            let Some(p) = src.get(row * w as usize + x).map(|p| p.demultiply()) else {
-                continue;
-            };
+        for (x, p) in source_row.chunks_exact(4).enumerate() {
             if let Some(m) = mask.get_mut(mask_at + x) {
-                *m = p.alpha();
+                *m = p[3];
             }
             match inks {
                 Some(ink) => {
@@ -3762,7 +3761,7 @@ pub(crate) fn bmp_record_with(
                 }
                 None => {
                     if let Some(px) = pixels.get_mut(at + x * 3..at + x * 3 + 3) {
-                        px.copy_from_slice(&[p.blue(), p.green(), p.red()]);
+                        px.copy_from_slice(&[p[2], p[1], p[0]]);
                     }
                 }
             }
@@ -4332,6 +4331,7 @@ fn object_style_json(
     text: bool,
 
     merge: i64,
+    clear_curve: bool,
 ) -> String {
     // A nonzero fill rule is `winding` "1" in the fill (#1919); even-odd,
     // the default, is left out as most files do.
@@ -4372,6 +4372,14 @@ fn object_style_json(
     };
     let transparency = if let Some(g) = graded.and_then(|g| graded_transparency_json(g, merge)) {
         g
+    } else if clear_curve {
+        concat!(
+            r#"{"appliesTo":"0","endTransparency":"1","fill":{"overprint":"0","#,
+            r#""primaryColor":"RGB255,USER,0,0,0,100,00000000-0000-0000-0000-000000000000","#,
+            r#""screenSpec":"0,0,45000000,60,0","type":"1"},"mode":"0","#,
+            r#""startTransparency":"1","uniformTransparency":"1"}"#
+        )
+        .to_string()
     } else if opacity < 0.999 || merge != 0 {
         // A uniform transparency: a `fill` of type 1 in the section, as
         // the files of version 24 hold one (#1706), with the amount; the
@@ -6867,6 +6875,7 @@ impl<'a> Writer<'a> {
         // An object with a transparency record has a `ttil` beside its
         // `ftil`, as in the files (#1706).
         let mut ttil = false;
+        let mut clear_curve = false;
         let mut args: Vec<(u32, Vec<u8>)> = vec![
             (ARG_COORDS, coords),
             (ARG_FILL, fill_id.to_le_bytes().to_vec()),
@@ -6883,6 +6892,8 @@ impl<'a> Writer<'a> {
                 .merges
                 .get(&s.id)
                 .map_or(0, |m| crate::parse::merge_mode_code(*m));
+            clear_curve =
+                v.0 == 22 && kind == OBJ_CURVE && s.opacity == 0.0 && graded.is_none() && merge == 0;
             let mut json = object_style_json(
                 v,
                 &record_fill,
@@ -6892,6 +6903,7 @@ impl<'a> Writer<'a> {
                 nonzero,
                 text.is_some(),
                 merge,
+                clear_curve,
             );
             if let Some((_, character, _)) = &text {
                 // Text objects keep their character settings there too.
@@ -6911,7 +6923,12 @@ impl<'a> Writer<'a> {
             // program that reads them hold every one there (#5125): a
             // graded transparency in the style string alone opened
             // opaque in it.
-            if let Some(record) = self.transparency_record(s, transform, fill_id) {
+            let record = if clear_curve {
+                Some(self.clear_curve_record())
+            } else {
+                self.transparency_record(s, transform, fill_id)
+            };
+            if let Some(record) = record {
                 args.push((ARG_OPACITY, record));
                 ttil = true;
             }
@@ -6990,8 +7007,14 @@ impl<'a> Writer<'a> {
         if s.locked {
             flags[0] |= crate::parse::OBJECT_LOCKED;
         }
+        if !s.visible && v.0 >= 21 {
+            flags[1] |= crate::parse::OBJECT_HIDDEN;
+        }
         if container.is_some() {
-            flags[2] = CLIP_CONTAINER_FLAG;
+            flags[2] |= CLIP_CONTAINER_FLAG;
+        }
+        if clear_curve {
+            flags[2] |= CLEAR_CURVE_FLAG;
         }
         if text.is_some() {
             body.push(chunk(b"spnd", self.next_spnd.to_le_bytes().to_vec()));
@@ -7000,7 +7023,20 @@ impl<'a> Writer<'a> {
                 flags[3] = 9;
             }
         }
-        body.extend(self.head(flags, page_box, outline, centre));
+        // Hidden v22 bitmaps carry a tiny box at the page centre. Their
+        // real coordinates and matrix still place them when shown again.
+        let recorded_box = if !s.visible && v.0 == 22 && kind == OBJ_BITMAP {
+            let edge = 2.0 / UNITS_PER_MM;
+            Rect::new(
+                centre.x - edge,
+                centre.y - edge,
+                centre.x + edge,
+                centre.y + edge,
+            )
+        } else {
+            page_box
+        };
+        body.extend(self.head(flags, recorded_box, outline, centre));
         let recenter = Affine::translate(-centre.to_vec2());
         let mut trfl = vec![chunk(b"trfd", trfd(v, recenter * transform))];
         // A text's envelope written as the files' own (#2432): after the
@@ -7035,8 +7071,29 @@ impl<'a> Writer<'a> {
         }
         Placed {
             nodes: vec![list(b"obj ", body)],
-            bounds: Some(page_box),
+            bounds: Some(recorded_box),
         }
+    }
+
+    /// Version 22's fully transparent uniform record. Both endpoints are
+    /// 100%, the mask names its own RGB black fill, and the fields used
+    /// for graded transparency and later uniform records are zero.
+    fn clear_curve_record(&mut self) -> Vec<u8> {
+        let black = self.fill_id(&Fill::Solid(Color::rgb8(0, 0, 0)));
+        let mut record = Buf::default();
+        record
+            .u32(0x514)
+            .u32(117)
+            .u8(5)
+            .u32(self.next_transparency)
+            .zeros(56)
+            .f64(100.0)
+            .f64(100.0)
+            .zeros(28)
+            .u32(black)
+            .zeros(8);
+        self.next_transparency += 1;
+        record.done()
     }
 
     /// Argument 8000 of a version 16+ object with a transparency (#5125):

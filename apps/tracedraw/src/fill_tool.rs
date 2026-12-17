@@ -1078,6 +1078,61 @@ pub fn node_bar(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// The on-page transparency slider's track, in screen points (#6412).
+pub const SLIDER_WIDTH: f32 = 120.0;
+/// How far under the selection's box the slider's track lies.
+pub const SLIDER_GAP: f32 = 22.0;
+
+impl App {
+    /// Options > Display, on-page transparency slider (#6412): with the
+    /// Transparency tool and a selection that has no transparency or an
+    /// even one (no gradient, pattern or texture mask shown), the slider's
+    /// track under the selection (left and right ends, on the screen) and
+    /// the amount it shows in percent. None while the option is off.
+    pub fn transparency_slider(&self) -> Option<(egui::Pos2, egui::Pos2, f64)> {
+        if !self.settings.transparency_slider || self.tool != crate::tools::Tool::Transparency {
+            return None;
+        }
+        if self.selected_fountain().is_some() {
+            return None;
+        }
+        let ts = self.selection_transparency();
+        if ts.is_empty() || ts.iter().any(|t| t.kind > 1) {
+            return None;
+        }
+        let amount = ts.iter().find(|t| t.kind == 1).map_or(0.0, |t| t.amount);
+        let b = self.selection_bounds()?;
+        let bottom = self
+            .view
+            .to_screen(Point::new(b.x0, b.y0))
+            .y
+            .max(self.view.to_screen(Point::new(b.x1, b.y1)).y);
+        let mid = self.view.to_screen(b.center()).x;
+        let y = bottom + SLIDER_GAP;
+        let half = SLIDER_WIDTH / 2.0;
+        Some((egui::pos2(mid - half, y), egui::pos2(mid + half, y), amount))
+    }
+
+    /// The amount the slider gives at screen point `at`: along its track,
+    /// 0 at the left end, 100 at the right; None when `at` is not on the
+    /// track (within a few points of it) or there is no slider.
+    pub fn transparency_slider_at(&self, at: egui::Pos2) -> Option<f64> {
+        let (a, b, _) = self.transparency_slider()?;
+        let on = at.y >= a.y - 8.0 && at.y <= a.y + 8.0 && at.x >= a.x - 8.0 && at.x <= b.x + 8.0;
+        on.then(|| self.transparency_slider_amount(at))
+    }
+
+    /// The amount at screen point `at`, held to the track's ends, in
+    /// whole percent.
+    pub fn transparency_slider_amount(&self, at: egui::Pos2) -> f64 {
+        let Some((a, b, _)) = self.transparency_slider() else {
+            return 0.0;
+        };
+        let t = ((at.x - a.x) / (b.x - a.x)).clamp(0.0, 1.0) as f64;
+        (t * 100.0).round()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

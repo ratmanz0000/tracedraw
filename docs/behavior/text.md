@@ -1304,7 +1304,10 @@ style. A family name ending in a weight ("Titillium Web SemiBold",
 "Lato Light", "Semi Bold" written apart too) that no font lists is
 drawn with the family's face nearest that weight, and is not reported
 missing (the notice on opening, the Font Manager and the fonts docker
-check the family without the weight, #892). Drawn that way, through the family without the weight or a
+check the family without the weight, #892). A family name ending in
+"Regular" ("Genora Sans Regular", as a `.cdr` file names the regular face of
+a family) is that family too, found and not reported missing, drawn in its
+regular face (`tests::a_family_named_with_regular_is_the_family`). Drawn that way, through the family without the weight or a
 stand-in, the weight in the name carries on everywhere: a variable font
 draws at it on its weight axis ("Quicksand SemiBold" at 600), a family
 with only a regular face draws a weight from 600 up thickened as bold
@@ -1807,7 +1810,12 @@ stand-in next to each missing family: "Arial (Liberation Sans)".
   `ops2::tests::text_on_a_straight_line_stands_on_it_from_the_start`,
   `ops2::tests::the_text_tool_on_a_paths_outline_starts_text_on_it`).
 - Change Case opens a dialog with Sentence case, lowercase, UPPERCASE,
-  Title Case and tOGGLE cASE; it needs a text selected. The runs of a
+  Title Case and tOGGLE cASE; it needs a text selected. Inside the
+  dialog, `S`, `L`, `U` and `T` switch directly to Sentence, lowercase,
+  UPPERCASE and Title Case, arrow keys step between the options, and
+  `Enter` applies the selected mode
+  (`ui::dialogs::tests::change_case_letter_keys_pick_the_case_and_enter_applies`).
+  The runs of a
   text (its parts in their own fonts, sizes, colours or bold) change as
   one text: a bold word in the middle of a sentence keeps its small
   letter in Sentence case, and a word in two looks takes one capital in

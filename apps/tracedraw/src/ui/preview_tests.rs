@@ -611,3 +611,56 @@ fn the_preview_can_fill_the_screen_with_the_page() {
     let session = app.preview_session.as_ref().expect("previewing");
     assert!((session.zoom - fit * 2.0).abs() < 1e-9);
 }
+
+fn button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// Options > Display > Full-screen preview > Move with the middle button
+/// (#6273): a middle-button drag moves the drawing and keeps the preview
+/// open; off, as at first, a click of any button still closes it.
+#[test]
+fn the_middle_button_moves_the_full_screen_preview_when_asked() {
+    use egui::PointerButton::Middle;
+    let (ctx, mut app) = setup();
+    app.settings.preview_middle_pan = true;
+    frame(&ctx, &mut app, WINDOW, false, vec![key(Key::F9, true)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![key(Key::F9, false)]);
+    assert!(app.fullscreen_preview);
+    let before = app.preview_session.as_ref().expect("preview").bounds;
+    let zoom = app.preview_session.as_ref().expect("preview").zoom;
+    let a = egui::pos2(700.0, 450.0);
+    let b = egui::pos2(800.0, 400.0);
+    frame(&ctx, &mut app, WINDOW, true, vec![Event::PointerMoved(a)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![button(a, Middle, true)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![Event::PointerMoved(b)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![button(b, Middle, false)]);
+    assert!(app.fullscreen_preview, "a middle drag keeps the preview open");
+    let after = app.preview_session.as_ref().expect("preview").bounds;
+    // The drawing followed the pointer: 100 points right, 50 up.
+    assert!((after.x0 - (before.x0 - 100.0 / zoom)).abs() < 1e-6, "{before:?} {after:?}");
+    assert!((after.y0 - (before.y0 - 50.0 / zoom)).abs() < 1e-6, "{before:?} {after:?}");
+    // A middle click where it was pressed does not close it either.
+    frame(&ctx, &mut app, WINDOW, true, vec![button(b, Middle, true)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![button(b, Middle, false)]);
+    assert!(app.fullscreen_preview);
+    // A left click still does.
+    frame(&ctx, &mut app, WINDOW, true, vec![button(b, egui::PointerButton::Primary, true)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![button(b, egui::PointerButton::Primary, false)]);
+    assert!(!app.fullscreen_preview);
+
+    // Off: a middle click closes the preview as before, nothing moves.
+    let (ctx, mut app) = setup();
+    assert!(!app.settings.preview_middle_pan);
+    frame(&ctx, &mut app, WINDOW, false, vec![key(Key::F9, true)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![key(Key::F9, false)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![Event::PointerMoved(a)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![button(a, Middle, true)]);
+    frame(&ctx, &mut app, WINDOW, true, vec![button(a, Middle, false)]);
+    assert!(!app.fullscreen_preview);
+}

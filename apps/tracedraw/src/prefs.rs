@@ -1354,6 +1354,11 @@ pub struct CurvePrefs {
     /// shared evenly along the span (#5381). Off at first: the usual
     /// curve, its bend gathered where the third point is.
     pub three_point_round: bool,
+    /// 3-Point Curve: the chord is two clicks instead of a drag, the
+    /// third click bends the curve (#6287). Off at first: the chord is
+    /// dragged. A drag still draws the chord either way.
+    #[serde(default)]
+    pub three_point_clicks: bool,
     /// The key held to keep the next segment (and a pulled handle) to
     /// steps of the constrain angle while a curve is drawn.
     #[serde(default)]
@@ -1490,6 +1495,7 @@ impl Default for CurvePrefs {
             pen_auto_add_delete: true,
             three_point_join_any_end: false,
             three_point_round: false,
+            three_point_clicks: false,
             constrain_key: ConstrainKey::Shift,
             shift_straight: false,
             pen_pressure: true,

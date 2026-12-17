@@ -147,6 +147,23 @@ mod tests {
             "pub const STORE_PAGE: &str = \"https://play.google.com/store/apps/details?id=dev.tracedraw.app\";"
         ));
         assert!(MANIFEST.contains("package=\"dev.tracedraw.app\""));
+        // A copy installed by hand from the release page's APK is not on
+        // Play, whose page said there was no such item (D#6540): it opens
+        // the release page instead.
+        let page = updates
+            .split("#[cfg(target_os = \"android\")]\npub fn store_page() -> &'static str {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("an Android store_page");
+        assert!(page.contains("crate::android::installer::from_play()"));
+        assert!(page.contains("RELEASES_PAGE"));
+        assert!(ACTIVITY.contains("public String getInstaller()"));
+        assert!(ACTIVITY.contains("getInstallSourceInfo(getPackageName())"));
+        let android = include_str!("android.rs");
+        assert!(android.contains("jni_str!(\"getInstaller\")"));
+        assert!(android.contains("name == \"com.android.vending\""));
+        let app = include_str!("app.rs");
+        assert!(app.contains("self.open_url(crate::updates::store_page());"));
     }
 
     const EMULATOR_CHECK: &str = include_str!("../../../scripts/android/emulator_check.sh");

@@ -226,24 +226,30 @@ fn hsb_square(p: &Painter, r: Rect, hue: f32, n: usize) {
 
 /// The screen colours of the viewer's square for `hue` in `model`, as an
 /// `(n + 1)` x `(n + 1)` grid of vertex colours, row by row from the top:
-/// in CMYK the look of the inks each point gives (#907), else the
-/// saturation and brightness of the hue.
+/// in CMYK the look of the inks each point gives (#907), in RGB that of
+/// its colour through the RGB profile (#6064), else the saturation and
+/// brightness of the hue.
 fn square_colors(hue: f32, model: &str, n: usize) -> Vec<Color32> {
     let n = n.max(1);
-    let cmyk = model == "CMYK";
     let mut out = Vec::with_capacity((n + 1) * (n + 1));
     for j in 0..=n {
         for i in 0..=n {
             let s = i as f32 / n as f32;
             let v = 1.0 - j as f32 / n as f32;
-            out.push(to32(if cmyk {
-                crate::ui::color_picker::from_viewer(hue, s, v, model).to_rgb_f32()
-            } else {
-                tracedraw_core::color::hsb_to_rgb(hue, s, v)
-            }));
+            out.push(viewer_look(hue, s, v, model));
         }
     }
     out
+}
+
+// A weak identity cannot alias a recycled address and does not keep
+// a previous document's profile or its transform tables alive.
+fn same_profile<T>(saved: &Option<std::sync::Weak<T>>, active: &Option<std::sync::Arc<T>>) -> bool {
+    match (saved, active) {
+        (Some(a), Some(b)) => a.ptr_eq(&std::sync::Arc::downgrade(b)),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// The colours of the square `id` for `hue` in `model`, kept between
@@ -256,22 +262,29 @@ fn cached_square_colors(
     model: &str,
     n: usize,
 ) -> std::sync::Arc<Vec<Color32>> {
-    let cmyk = model == "CMYK";
-    let engine = if cmyk {
-        tracedraw_core::color::engine::icc().map_or(0usize, |e| std::sync::Arc::as_ptr(&e) as usize)
-    } else {
-        0
+    // The models shown through the profiles: a change of profile
+    // recomputes their squares.
+    let managed = match model {
+        "CMYK" => 1u8,
+        "RGB" if rgb_through_profile() => 2,
+        _ => 0,
     };
-    let key = (hue.to_bits(), cmyk, n, engine);
-    type Cached = (u32, bool, usize, usize);
+    let engine = (managed > 0).then(tracedraw_core::color::engine::icc).flatten();
+    let key = (hue.to_bits(), managed, n);
+    type Cached = (
+        (u32, u8, usize),
+        Option<std::sync::Weak<tracedraw_core::color::IccEngine>>,
+        std::sync::Arc<Vec<Color32>>,
+    );
     let id = id.with("colors");
-    if let Some((k, c)) = ui.data(|d| d.get_temp::<(Cached, std::sync::Arc<Vec<Color32>>)>(id)) {
-        if k == key {
+    if let Some((k, saved, c)) = ui.data(|d| d.get_temp::<Cached>(id)) {
+        if k == key && same_profile(&saved, &engine) {
             return c;
         }
     }
     let c = std::sync::Arc::new(square_colors(hue, model, n));
-    ui.data_mut(|d| d.insert_temp(id, (key, c.clone())));
+    let saved = engine.as_ref().map(std::sync::Arc::downgrade);
+    ui.data_mut(|d| d.insert_temp::<Cached>(id, (key, saved, c.clone())));
     c
 }
 
@@ -305,17 +318,13 @@ fn color_square(p: &Painter, r: Rect, colors: &[Color32], n: usize) {
 }
 
 /// The hue strip, red at the top through the spectrum to red again: each
-/// hue's pure screen colour, or in CMYK the look of its solid inks.
+/// hue's pure colour as `viewer_look` shows it in `model`.
 fn hue_strip(p: &Painter, r: Rect, model: &str) {
     let mut mesh = Mesh::default();
     let n = 36u32;
     for k in 0..=n {
         let t = k as f32 / n as f32;
-        let c = to32(if model == "CMYK" {
-            crate::ui::color_picker::from_viewer(t * 360.0, 1.0, 1.0, model).to_rgb_f32()
-        } else {
-            tracedraw_core::color::hsb_to_rgb(t * 360.0, 1.0, 1.0)
-        });
+        let c = viewer_look(t * 360.0, 1.0, 1.0, model);
         let y = r.top() + r.height() * t;
         mesh.colored_vertex(Pos2::new(r.left(), y), c);
         mesh.colored_vertex(Pos2::new(r.right(), y), c);
@@ -457,10 +466,37 @@ fn triangle_sb(t: [Pos2; 3], p: Pos2) -> (f32, f32) {
 }
 
 /// The screen look of hue `h`, saturation `s`, brightness `b` in
-/// `model`: in CMYK the look of the inks the point gives.
+/// `model`: in CMYK the look of the inks the point gives, in RGB that of
+/// the colour it gives, both as the swatches show it, so through the
+/// colour profiles (#6064).
 fn viewer_look(h: f32, s: f32, b: f32, model: &str) -> Color32 {
-    to32(if model == "CMYK" {
-        crate::ui::color_picker::from_viewer(h, s, b, model).to_rgb_f32()
+    viewer_look_through(h, s, b, model, rgb_through_profile(), Color::to_rgb_f32)
+}
+
+/// Options > Edit "RGB colour viewer through the colour profile"
+/// (#6064), copied here each frame: off, RGB keeps the plain square.
+static RGB_THROUGH_PROFILE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_rgb_through_profile(on: bool) {
+    RGB_THROUGH_PROFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn rgb_through_profile() -> bool {
+    RGB_THROUGH_PROFILE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`viewer_look`] with the screen conversion `screen`.
+fn viewer_look_through(
+    h: f32,
+    s: f32,
+    b: f32,
+    model: &str,
+    rgb_profile: bool,
+    screen: impl Fn(Color) -> [f32; 3],
+) -> Color32 {
+    to32(if model == "CMYK" || (rgb_profile && model == "RGB") {
+        screen(crate::ui::color_picker::from_viewer(h, s, b, model))
     } else {
         tracedraw_core::color::hsb_to_rgb(h, s, b)
     })
@@ -592,7 +628,7 @@ fn harmonies_row(app: &mut App, ui: &mut Ui, c: Color) -> Option<Color> {
         for (i, hc) in colors.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
             swatch(ui.painter(), r, Some(*hc), false);
-            let resp = resp.rich_tip_with(|| hc.to_hex());
+            let resp = resp.rich_tip_with(|| crate::ui::color_picker::editor_hex(*hc));
             if resp.clicked() && i > 0 {
                 out = Some(hc.convert_to(model));
             }
@@ -677,8 +713,7 @@ fn rail_colors(
     use std::sync::Arc;
     // RGB, CMYK and Lab (and a spot colour, shown by its CMYK) reach the
     // screen through the profiles: their rails are kept for the engine
-    // they were worked out with. The cache holds that engine, so a new
-    // one can never get its address.
+    // they were worked out with, without pinning the old engine.
     let engine = if matches!(
         base,
         Color::Rgb { .. } | Color::Cmyk { .. } | Color::Lab { .. } | Color::Spot { .. }
@@ -687,21 +722,19 @@ fn rail_colors(
     } else {
         None
     };
-    type Key = ((u8, [u32; 4]), usize, u32, u32);
+    type Key = ((u8, [u32; 4]), usize, u32, u32, u32);
     type Cached = (
         Key,
-        Option<Arc<tracedraw_core::color::IccEngine>>,
+        Option<std::sync::Weak<tracedraw_core::color::IccEngine>>,
         Arc<Vec<Color32>>,
     );
-    let key: Key = (color_bits(base), i, lo.to_bits(), hi.to_bits());
+    let gain = if matches!(base, Color::Gray { .. }) {
+        tracedraw_core::color::engine::gray_dot_gain().to_bits()
+    } else { 0 };
+    let key: Key = (color_bits(base), i, lo.to_bits(), hi.to_bits(), gain);
     let id = id.with("rail");
     if let Some((k, e, c)) = ui.data(|d| d.get_temp::<Cached>(id)) {
-        let same_engine = match (&e, &engine) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if k == key && same_engine {
+        if k == key && same_profile(&e, &engine) {
             return c;
         }
     }
@@ -712,7 +745,8 @@ fn rail_colors(
         })
         .collect();
     let c = Arc::new(colors);
-    ui.data_mut(|d| d.insert_temp::<Cached>(id, (key, engine, c.clone())));
+    let saved = engine.as_ref().map(Arc::downgrade);
+    ui.data_mut(|d| d.insert_temp::<Cached>(id, (key, saved, c.clone())));
     c
 }
 
@@ -1366,12 +1400,12 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
         fill_outline_swatch(ui, c, outline, overprint).rich_tip_with(|| {
             format!(
                 "{}\n{}",
-                trf("docker.swatch_fill", &[("c", &c.to_hex())]),
+                trf("docker.swatch_fill", &[("c", &crate::ui::color_picker::editor_hex(c))]),
                 trf(
                     "docker.swatch_outline",
                     &[(
                         "c",
-                        &outline.map_or_else(|| tr("docker.fill_none"), |o| o.to_hex())
+                        &outline.map_or_else(|| tr("docker.fill_none"), |o| crate::ui::color_picker::editor_hex(o))
                     )],
                 ),
             )
@@ -1423,7 +1457,7 @@ fn actions(app: &mut App, ui: &mut Ui, c: Color) {
     });
     if let Some(ec) = app.eyedropper_color {
         if ui
-            .add(crate::ui::btn_icons::Ib::with_text("docker.use_sampled", trf("docker.use_sampled", &[("c", &ec.to_hex())])).small())
+            .add(crate::ui::btn_icons::Ib::with_text("docker.use_sampled", trf("docker.use_sampled", &[("c", &crate::ui::color_picker::editor_hex(ec))])).small())
             .rich_tip(crate::ui::tips::keyed("docker.use_sampled_tip"))
             .clicked()
         {
@@ -1496,7 +1530,7 @@ fn more_actions(app: &mut App, ui: &mut Ui, c: Color, has: bool) {
 fn spot_ink_name(app: &App, c: Color) -> String {
     let typed = app.color_docker.new_ink.trim();
     let base = if typed.is_empty() {
-        c.to_hex()
+        crate::ui::color_picker::editor_hex(c)
     } else {
         typed.to_string()
     };
@@ -2006,6 +2040,38 @@ pub(crate) mod tests {
         let rgb = square_colors(0.0, "RGB", n);
         assert_eq!(rgb[n * (n + 1)], Color32::BLACK);
         assert_eq!(rgb[n], Color32::from_rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn viewer_cache_does_not_retain_or_confuse_profiles() {
+        use std::sync::Arc;
+        let a = Arc::new(1u8);
+        let saved = Some(Arc::downgrade(&a));
+        assert!(same_profile(&saved, &Some(a.clone())));
+        assert!(!same_profile(&saved, &Some(Arc::new(1))));
+        drop(a);
+        assert!(saved.as_ref().and_then(|p| p.upgrade()).is_none());
+        assert!(!same_profile(&saved, &None));
+        assert!(same_profile::<u8>(&None, &None));
+    }
+
+    /// #6064: the viewer paints an RGB or CMYK point as its colour shows
+    /// on screen, so through the colour profile, as the swatches do.
+    #[test]
+    fn the_viewer_paints_rgb_through_the_screen_conversion() {
+        // Stands for a profile: red and green change places.
+        let screen = |c: Color| {
+            let [r, g, b] = c.to_rgb_f32();
+            [g, r, b]
+        };
+        let red = Color32::from_rgb(255, 0, 0);
+        let green = Color32::from_rgb(0, 255, 0);
+        assert_eq!(viewer_look_through(0.0, 1.0, 1.0, "RGB", true, screen), green);
+        // With the option off, RGB keeps the plain square.
+        assert_eq!(viewer_look_through(0.0, 1.0, 1.0, "RGB", false, screen), red);
+        // HSB and the other models keep the plain square of the hue.
+        assert_eq!(viewer_look_through(0.0, 1.0, 1.0, "HSB", true, screen), red);
+        assert_eq!(viewer_look_through(0.0, 1.0, 1.0, "Gray", true, screen), red);
     }
 
     /// The docker's viewer makes a colour of the chosen model, and in
