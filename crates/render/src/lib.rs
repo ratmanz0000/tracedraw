@@ -3935,6 +3935,28 @@ fn damage_tiles(
     }
     let low = |v: u32| v.saturating_sub(margin) / BAND_ALIGN * BAND_ALIGN;
     let high = |v: u32| v.saturating_add(margin).div_ceil(BAND_ALIGN).saturating_mul(BAND_ALIGN);
+    // A cut through a wide curve changes edge quantisation. When the
+    // horizontal scratch work already covers the entire band, keep the
+    // original raster coordinates. Check the union in either move direction.
+    let mut spans: Vec<_> = areas.iter().filter(|a| a[1] < bottom && top < a[3])
+        .map(|a| (a[0], a[2])).collect();
+    spans.sort_unstable();
+    if let Some(&(first, _)) = spans.first() {
+        let mut end = first;
+        for (l, r) in spans {
+            if l > end { break; }
+            end = end.max(r);
+        }
+        let cuts = (end.saturating_sub(1) / MOVE_SIDE).saturating_sub(first / MOVE_SIDE);
+        let cost = high(end).min(width).saturating_sub(low(first))
+            .saturating_add(cuts.saturating_mul(margin).saturating_mul(2));
+        if cost >= width {
+            let core = cells.into_values().reduce(|a, b| [
+                a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3]),
+            ]);
+            return core.map(|core| DamageTile { core, scratch: [0, ry0, width, ry1] }).into_iter().collect();
+        }
+    }
     cells.into_values().map(|core @ [l, t, r, b]| {
         let (y, end) = if ry1 - ry0 <= MOVE_SIDE {
             (ry0, ry1)
@@ -16035,6 +16057,15 @@ mod tests {
             pixels += (right - l) * (bottom - t);
         }
         assert_eq!(pixels, 40 * 40 + 80 * 20);
+        let wide = damage_tiles(&[[8, 171, 1090, 404]], (171, 320, 144, 336), 1109, 16);
+        assert_eq!(wide.len(), 1);
+        assert_eq!(wide[0].scratch, [0, 144, 1109, 336]);
+        let reverse = damage_tiles(&[[55, 171, 1109, 404], [8, 171, 55, 404]], (171, 320, 144, 336), 1109, 16);
+        assert_eq!(reverse.len(), 1);
+        assert_eq!(reverse[0].scratch, wide[0].scratch);
+        let far = damage_tiles(&[[0, 175, 20, 180], [1090, 175, 1109, 180]], (171, 320, 144, 336), 1109, 16);
+        assert_eq!(far.len(), 2);
+        assert!(far.iter().all(|tile| tile.scratch[2] - tile.scratch[0] < 64));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
