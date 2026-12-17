@@ -1461,7 +1461,7 @@ impl ProgressivePage {
         let pixels = u64::from(opts.width.max(1)) * u64::from(opts.height.max(1));
         if pixels > MAX_PIXELS { return None; }
         let image = render_page_in_bands_with_backdrop(
-            doc, self.page, opts, Some(cancel), None, Some(self),
+            doc, self.page, opts, Some(cancel), None, Some(self), None,
         ).or_else(|| {
             if is_cancelled(Some(cancel)) { return None; }
             render_page_whole(doc, self.page, opts, Some(cancel))
@@ -2137,7 +2137,7 @@ fn render_page_until_with_backdrop(
     }
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(p) = render_page_in_bands_with_backdrop(doc, page, opts, cancel, backdrop, None) {
+    if let Some(p) = render_page_in_bands_with_backdrop(doc, page, opts, cancel, backdrop, None, None) {
         return (!cancelled()).then_some(p);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -3711,7 +3711,33 @@ fn render_page_in_bands(
     opts: &RenderOptions,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Pixmap> {
-    render_page_in_bands_with_backdrop(doc, page, opts, cancel, None, None)
+    render_page_in_bands_with_backdrop(doc, page, opts, cancel, None, None, None)
+}
+
+/// Paint the requested rows with the same clipping edges, pixel lattice and
+/// band origins as a full underlay. Shifting a path to a smaller local
+/// surface can change anti-alias coverage at the edge of a curve.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_underlay_rows(
+    doc: &Document, page: PageId, opts: &RenderOptions, rows: (u32, u32),
+    cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>,
+) -> Option<Pixmap> {
+    let (start, end) = rows;
+    if start >= end || end > opts.height || opts.width == 0 || is_cancelled(Some(cancel))
+        || opts.preview.is_some() || opts.focus.is_some() || opts.supersample.factor() > 1
+        || u64::from(opts.width) * u64::from(opts.height) > MAX_PIXELS
+    {
+        return None;
+    }
+    #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+    let _preview = extreme_scene::preparing_underlay();
+    let prepared = prepared.filter(|p| p.matches(doc, page) && p.stable_pan.is_none());
+    render_page_in_bands_with_backdrop(doc, page, opts, Some(cancel), None, prepared, Some(rows))
+        .or_else(|| {
+            if is_cancelled(Some(cancel)) { return None; }
+            let rect = tiny_skia::IntRect::from_xywh(0, i32::try_from(start).ok()?, opts.width, end - start)?;
+            render_page_whole(doc, page, opts, Some(cancel))?.clone_rect(rect)
+        })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3722,6 +3748,7 @@ fn render_page_in_bands_with_backdrop(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     backdrop: Option<&DragBackdrop>,
     prepared: Option<&ProgressivePage>,
+    rows: Option<(u32, u32)>,
 ) -> Option<Pixmap> {
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     let cores = work_queue::limit() as u32;
@@ -3759,10 +3786,20 @@ fn render_page_in_bands_with_backdrop(
     if lens {
         return None;
     }
-    let bands = band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom))?;
+    let mut bands = band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom))?;
+    let (start_row, end_row) = rows.unwrap_or((0, h));
+    if rows.is_some() {
+        bands.retain(|&(a, b, _, _)| a < end_row && b > start_row);
+        // Only trim the copy range. The rasterizer still sees the original
+        // band including the same blur margin on each side.
+        for (a, b, _, _) in &mut bands {
+            *a = (*a).max(start_row);
+            *b = (*b).min(end_row);
+        }
+    }
     let largest = render_memory::surface_bytes(w, bands.iter().map(|&(_, _, a, b)| b - a).max()?)?;
     let (per_batch, _reservation) =
-        render_memory::reserve_band_batch(render_memory::surface_bytes(w, h)?, largest, bands.len())?;
+        render_memory::reserve_band_batch(render_memory::surface_bytes(w, end_row - start_row)?, largest, bands.len())?;
     let backdrop = backdrop
         .filter(|_| {
             let rows: u64 = bands.iter().map(|&(_, _, a, b)| u64::from(b - a)).sum();
@@ -3796,7 +3833,7 @@ fn render_page_in_bands_with_backdrop(
     };
     let shapes = band_shapes(&doc.symbols, &layers, opts, &bands, boxes, cancel, None, None)?;
     let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, per_batch));
-    let mut out = render_memory::allocate(w, h)?;
+    let mut out = render_memory::allocate(w, end_row - start_row)?;
     let row = w as usize * 4;
     let mut remaining = out.data_mut();
     let cpu = work_queue::admit(per_batch, cancel)?;

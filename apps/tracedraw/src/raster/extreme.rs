@@ -553,14 +553,31 @@ impl UnderlaySeed {
         if let Some(prior) = reverse {
             return Some((prior.pixels.as_ref().clone(), "reverse"));
         }
-        let patches = super::move_patches(doc, page, opts, damage, None, cancel, prepared)?;
-        if super::edge_trace_enabled() {
-            let touched: usize = patches.iter().map(|p| p.pixels.pixels.len()).sum();
-            log::info!(target: "tracedraw::edge_trace",
-                "underlay partial touched={touched} pixels={}", pixels.pixels.len());
-        }
+        let areas = super::move_areas(opts, damage)?;
         let mut image = Arc::unwrap_or_clone(pixels);
-        super::apply_move_patches(&mut image, &patches)?;
+        if areas.is_empty() { return Some((image, "offscreen")); }
+        let start = areas.iter().map(|a| a[1]).min()?;
+        let end = areas.iter().map(|a| a[3]).max()?;
+        let rows = tracedraw_render::render_underlay_rows(
+            doc, page, opts, (start, end), cancel, prepared,
+        )?;
+        if cancel.load(Ordering::Relaxed) { return None; }
+        let mut touched = 0u64;
+        for [x, y, right, bottom] in areas {
+            let clip = tiny_skia::IntRect::from_xywh(
+                i32::try_from(x).ok()?, i32::try_from(y - start).ok()?, right - x, bottom - y,
+            )?;
+            let patch = super::MovePatch {
+                at: [x as usize, y as usize],
+                pixels: super::try_to_image(&rows.clone_rect(clip)?, None)?,
+            };
+            super::apply_move_patches(&mut image, &[patch])?;
+            touched += u64::from(right - x) * u64::from(bottom - y);
+        }
+        if super::edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace",
+                "underlay partial touched={touched} pixels={} rows={start}..{end}", image.pixels.len());
+        }
         Some((image, "partial"))
     }
 }
@@ -683,9 +700,14 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         let first = test_seed(old.clone(), pixels.clone(), page, 1);
         let history = first.outgoing.clone();
         let prepared = tracedraw_render::ProgressivePage::new(new.clone(), page);
+        let rows = tracedraw_render::render_underlay_rows(
+            &new, page, &opts, (171, 404), &cancel, Some(&prepared),
+        ).unwrap();
+        let full = render(&new);
+        assert!(super::to_image(&rows, None).pixels == full.pixels[171 * 1109..404 * 1109]);
         let (moved, mode) = first.update(&new, &opts, &cancel, Some(&prepared)).unwrap();
         assert_eq!(mode, "partial");
-        assert!(moved.pixels == render(&new).pixels);
+        assert!(moved.pixels == full.pixels);
         let moved = Arc::new(moved);
         let undo = || {
             let mut seed = test_seed(new.clone(), moved.clone(), page, 2);

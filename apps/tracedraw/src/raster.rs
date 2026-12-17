@@ -1474,15 +1474,10 @@ fn cancelled_move_layer_never_supplies_pixels_for_the_next_view() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn move_patches(
-    doc: &Document,
-    page: PageId,
+fn move_areas(
     opts: &RenderOptions,
     damage: [tracedraw_core::geometry::Rect; 2],
-    lut: Option<&ProofLut>,
-    cancel: &std::sync::atomic::AtomicBool,
-    prepared: Option<&tracedraw_render::ProgressivePage>,
-) -> Option<Vec<MovePatch>> {
+) -> Option<Vec<[u32; 4]>> {
     let w = opts.width as usize;
     let h = opts.height as usize;
     if !damage.iter().all(|r| r.is_finite()) {
@@ -1530,6 +1525,20 @@ fn move_patches(
         areas.clear();
         areas.push(bounds);
     }
+    Some(areas)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn move_patches(
+    doc: &Document,
+    page: PageId,
+    opts: &RenderOptions,
+    damage: [tracedraw_core::geometry::Rect; 2],
+    lut: Option<&ProofLut>,
+    cancel: &std::sync::atomic::AtomicBool,
+    prepared: Option<&tracedraw_render::ProgressivePage>,
+) -> Option<Vec<MovePatch>> {
+    let areas = move_areas(opts, damage)?;
     let mut patches = Vec::with_capacity(areas.len());
     if !areas.is_empty() {
         tracedraw_render::visit_pan_patches(doc, page, opts, &areas, cancel, prepared, |[x, y], patch| {
