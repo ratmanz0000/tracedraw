@@ -552,6 +552,7 @@ fn map_presentation() {
     let mut canvas = Canvas::default();
     let mut ids = Vec::new();
     let mut bases = Vec::new();
+    let labels = std::sync::Arc::new(std::sync::Mutex::new(LabelCache::default()));
     for c in [home, views[1], home, Camera { zoom: 0.7, ..home }, home] {
         let view = ViewTransform {
             zoom: c.zoom,
@@ -561,7 +562,7 @@ fn map_presentation() {
         };
         let start = Instant::now();
         loop {
-            if let Some((id, actual)) = canvas.texture(&ctx, &doc, page, 1, 1379, 658, view) {
+            if let Some((id, actual)) = canvas.texture(&ctx, &doc, page, 1, 1379, 658, view, labels.clone()) {
                 if camera(actual) == c {
                     ids.push(id);
                     if d.limits().max_texture_dimension_2d >= 3000 {
