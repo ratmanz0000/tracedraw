@@ -7209,9 +7209,12 @@ mod tests {
         let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3840.0, 2160.0));
         let a = View { zoom: 1.0, origin: egui::pos2(0.0, 2160.0) };
         let area = a.visible_page_rect(viewport);
-        let mut raster = Raster { strict_sharp: true, main_viewport: Some(viewport), ..Default::default() };
+        // Obtain a real key on a small surface before switching to the 4K
+        // viewport. A 64x64 setup frame cannot cover the full 4K canvas.
+        let mut raster = Raster { strict_sharp: true, ..Default::default() };
         let small = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
         pass(&ctx, &mut raster, &doc, &a, small, 0.0);
+        raster.main_viewport = Some(viewport);
         let view_key = Key { size: (3840, 2160), ..raster.key.clone().unwrap() };
         let bounds = [[0, 0, 1920, 1080], [1920, 0, 3840, 1080],
             [0, 1080, 1920, 2160], [1920, 1080, 3840, 2160]];
