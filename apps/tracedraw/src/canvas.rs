@@ -1618,6 +1618,10 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     let direct_active = direct.is_some();
     #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
     let direct_active = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if direct_active && !matches!(app.drag, Drag::Move { .. }) {
+        app.raster.borrow_mut().finish_direct_move();
+    }
     let retained = app.node_drag_revision().and_then(|revision| {
         app.raster.borrow().node_drag_picture(app.page, revision, view)
     });
@@ -1773,6 +1777,9 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     let moved_on_gpu = main.is_some_and(|(id, at)| app.raster.borrow().paint_move_planes(painter, id, at, rect));
     #[cfg(target_arch = "wasm32")]
     let moved_on_gpu = false;
+    if moved_on_gpu {
+        crate::multipage::paint_over_current_page(painter, paper, &over_page);
+    }
     let mut live_ready = moved_on_gpu;
     #[cfg(not(target_arch = "wasm32"))]
     let replayed = !moved_on_gpu && !direct_active && strict_sharp && {

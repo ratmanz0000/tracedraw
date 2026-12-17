@@ -48,6 +48,10 @@ pub use road_strokes::StablePanGeometry;
 #[cfg(not(target_arch = "wasm32"))]
 mod stable_pan;
 #[cfg(not(target_arch = "wasm32"))]
+mod move_planes;
+#[cfg(not(target_arch = "wasm32"))]
+pub use move_planes::{MovePlanes, render_move_planes};
+#[cfg(not(target_arch = "wasm32"))]
 mod work_queue;
 #[cfg(not(target_arch = "wasm32"))]
 mod tile_fill;

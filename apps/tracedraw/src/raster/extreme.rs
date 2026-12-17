@@ -400,7 +400,7 @@ fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry:
 }
 
 // The previous GPU front, queues and spatial indexes never cross revisions.
-// One prior image only. A worker may publish to its own successor,
+// One prior change only. A worker may publish to its own successor,
 // never to a later revision or back into the active scene.
 type ReturnSlot = Arc<std::sync::OnceLock<ReturnFrame>>;
 
@@ -409,7 +409,7 @@ struct ReturnFrame {
     key: super::Key,
     area: tracedraw_core::geometry::Rect,
     change: Translation,
-    pixels: Arc<egui::ColorImage>,
+    patches: Vec<super::MovePatch>,
 }
 
 #[derive(Clone)]
@@ -556,18 +556,34 @@ impl UnderlaySeed {
         let damage = change.damage;
         let page = self.key.page;
         let pixels = self.pixels;
-        // Keep the validated source even if the new area needs a full draw.
-        // The next seed can only come from a completed matching picture.
-        let _ = self.outgoing.set(ReturnFrame {
-            destination: Arc::downgrade(doc),
-            key: self.key, area: self.area, change, pixels: pixels.clone(),
-        });
-        if let Some(prior) = reverse {
-            return Some((prior.pixels.as_ref().clone(), "reverse"));
-        }
         let areas = super::disjoint_move_areas(opts, damage)?;
+        // Store only pixels that this move can replace. The previous and next
+        // bounds include painted effects, and their overlap is captured once.
+        // Failure to allocate optional history must not fail the current draw.
+        let saved = areas.iter().map(|&rect| {
+            Some(super::MovePatch {
+                at: [rect[0] as usize, rect[1] as usize],
+                pixels: super::crop_pan_viewport(&pixels, rect)?,
+            })
+        }).collect::<Option<Vec<_>>>();
+        let finish = |image, mode: &'static str| {
+            if cancel.load(Ordering::Relaxed) { return None; }
+            if let Some(patches) = saved {
+                let _ = self.outgoing.set(ReturnFrame {
+                    destination: Arc::downgrade(doc),
+                    key: self.key, area: self.area, change, patches,
+                });
+            }
+            Some((image, mode))
+        };
         let mut image = Arc::unwrap_or_clone(pixels);
-        if areas.is_empty() { return Some((image, "offscreen")); }
+        if let Some(prior) = reverse {
+            // Replace premultiplied pixels, including zero alpha. Compositing
+            // them again would leave trails at soft edges and old shadows.
+            super::apply_move_patches(&mut image, &prior.patches)?;
+            return finish(image, "reverse");
+        }
+        if areas.is_empty() { return finish(image, "offscreen"); }
         let start = areas.iter().map(|a| a[1]).min()?;
         let end = areas.iter().map(|a| a[3]).max()?;
         let left = areas.iter().map(|a| a[0]).min()?;
@@ -602,7 +618,7 @@ impl UnderlaySeed {
             log::info!(target: "tracedraw::edge_trace",
                 "underlay partial touched={touched} pixels={} rows={start}..{end}", image.pixels.len());
         }
-        Some((image, "partial"))
+        finish(image, "partial")
     }
 }
 
@@ -806,11 +822,21 @@ fn underlay_requires_one_translation_and_identical_background() {
     let pixels = Arc::new(render(&old));
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let seed = test_seed(snapshot.clone(), pixels.clone(), page, 1);
-    let (patched, mode) = seed.update(&Arc::new(new.clone()), &opts, &cancel, None)
+    let history = seed.outgoing.clone();
+    let destination = Arc::new(new.clone());
+    let (patched, mode) = seed.update(&destination, &opts, &cancel, None)
         .expect("the previous frame still owns both snapshots");
     assert_eq!(mode, "partial");
     assert_eq!(patched.pixels, render(&new).pixels);
     assert_eq!(pixels.pixels, render(&old).pixels);
+    let patches = &history.get().unwrap().patches;
+    let saved = patches.iter().map(|p| p.pixels.pixels.len()).sum::<usize>();
+    assert!(saved > 0 && saved < pixels.pixels.len() / 4);
+    let mut undo = test_seed(destination, Arc::new(patched), page, 2);
+    undo.incoming = history;
+    let (restored, mode) = undo.update(&snapshot, &opts, &cancel, None).unwrap();
+    assert_eq!(mode, "reverse");
+    assert_eq!(restored.pixels, pixels.pixels);
     assert!(*snapshot == old);
     new.pages[0].background = Some(Fill::Solid(Color::Gray { v: 0.4 }));
     assert!(single_translation(&old, &new, page, true).is_none());
@@ -1422,6 +1448,13 @@ impl Raster {
     pub(crate) fn has_move_bridge(&self, revision: u64) -> bool {
         self.extreme.as_ref().is_some_and(|d| {
             d.move_to == Some(revision) || (d.source.revision == revision && d.bridge.is_some())
+        })
+    }
+
+    pub(super) fn exact_drag_source(&self, page: PageId, revision: u64, view: &View, ppp: f32) -> bool {
+        self.extreme.as_ref().is_some_and(|scene| {
+            scene.source.page == page && scene.source.revision == revision
+                && self.main_viewport.is_some_and(|rect| scene.move_picture(view, rect, ppp).is_some())
         })
     }
 
