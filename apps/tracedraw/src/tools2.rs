@@ -1180,7 +1180,6 @@ impl App {
 }
 
 /// Even-odd containment of the filled path.
-#[cfg(test)]
 pub fn point_in_path(path: &BezPath, p: Point) -> bool {
     crate::interaction::fill_contains(path, p, tracedraw_core::shaping::FillRule::EvenOdd, true)
 }
