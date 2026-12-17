@@ -10,13 +10,26 @@ pub struct MovePlanes {
     pub upper: Option<Pixmap>,
 }
 
-fn independent(shape: &Shape, depth: usize) -> bool {
+fn independent(shape: &Shape, depth: usize, stationary: bool) -> bool {
+    use tracedraw_core::live::Effect;
     if !shape.visible {
         return true;
     }
+    // The static overlay keeps its page coordinates. Its contour, unpinned
+    // blur and grain read only the object's own pixels or geometry. Unknown
+    // contour reach can put even distant objects in every candidate list.
+    let local = match shape.effects.as_slice() {
+        [] => true,
+        [Effect::Contour { steps: 1..=8, to_center: false, .. }]
+        | [Effect::Grain { .. }] => stationary,
+        [Effect::GaussianBlur { radius, pins }] => {
+            stationary && radius.is_finite() && pins.is_empty()
+        }
+        _ => false,
+    };
     if depth >= 64
         || shape.wrap_text
-        || !shape.effects.is_empty()
+        || !local
         || shape.overprint_fill
         || shape.overprint_outline
         || shape.opacity_mask.is_some()
@@ -37,9 +50,9 @@ fn independent(shape: &Shape, depth: usize) -> bool {
         }
     }
     match &shape.kind {
-        ShapeKind::Group { children } => children.iter().all(|s| independent(s, depth + 1)),
+        ShapeKind::Group { children } => children.iter().all(|s| independent(s, depth + 1, stationary)),
         ShapeKind::ClipFrame { frame, contents } => {
-            independent(frame, depth + 1) && contents.iter().all(|s| independent(s, depth + 1))
+            independent(frame, depth + 1, stationary) && contents.iter().all(|s| independent(s, depth + 1, stationary))
         }
         ShapeKind::Table(_) | ShapeKind::SymbolInstance { .. } => false,
         _ => true,
@@ -95,10 +108,19 @@ pub fn render_move_planes(
         .iter()
         .take_while(|s| selection.contains(&s.id))
         .count();
-    if len != ids.len() || len != selection.len() || !rest.iter().all(|s| independent(s, 0)) {
+    let (middle, above) = rest.split_at(len);
+    if len != ids.len() || len != selection.len() {
+        log::info!(target: "tracedraw::edge_trace", "move planes refused selection run={len}");
         return None;
     }
-    let (middle, above) = rest.split_at(len);
+    for (list, stationary) in [(middle, false), (above, true)] {
+        if let Some(shape) = list.iter().find(|s| !independent(s, 0, stationary)) {
+            log::info!(target: "tracedraw::edge_trace",
+                "move planes refused id={:?} stationary={stationary} effects={}",
+                shape.id, shape.effects.len());
+            return None;
+        }
+    }
     let count = if above.is_empty() { 2 } else { 3 };
     let bytes = render_memory::surface_bytes(opts.width, opts.height)?.checked_mul(count)?;
     let _reservation = render_memory::reserve(bytes)?;
@@ -161,6 +183,54 @@ mod tests {
         shape.fill = Fill::Solid(color);
         shape.stroke = None;
         shape
+    }
+
+    #[test]
+    fn move_planes_keep_upper_map_effects() {
+        use tracedraw_core::live::Effect;
+        let mut doc = Document::new("preview", Size::new(100., 100.));
+        let page = doc.pages[0].id;
+        let mut cover = rectangle(103, 50., Color::rgb8(170, 40, 20));
+        cover.opacity = 0.6;
+        cover.shadow = Some(tracedraw_core::Shadow {
+            color: Color::BLACK,
+            merge: MergeMode::Multiply,
+            ..Default::default()
+        });
+        let opts = RenderOptions {
+            width: 100,
+            height: 100,
+            paper: true,
+            complex_effects: true,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+            ..Default::default()
+        };
+        for effect in [
+            Effect::Contour {
+                steps: 2, offset: 0.12, outside: true, to_center: false, both: false,
+                fill_to: Color::BLACK, outline_to: None, fill_end_to: None, color_blend: 0,
+                corners: None, accel_objects: 0.0, accel_colors: 0.0,
+            },
+            Effect::GaussianBlur { radius: 1., pins: vec![] },
+            Effect::Grain { amount: 0.2, size: 1., mono: false, seed: 8 },
+        ] {
+            cover.effects = vec![effect];
+            assert!(!independent(&cover, 0, false));
+            doc.pages[0].layers[0].shapes = vec![
+                rectangle(102, 20., Color::rgb8(20, 80, 130)), cover.clone(),
+            ];
+            let planes = render_move_planes(
+                &doc, page, &opts, &[ShapeId(102)], &AtomicBool::new(false),
+            ).unwrap();
+            let mut composed = planes.base;
+            composite_layer(&mut composed, &planes.moved, (7, 0), MergeMode::Normal);
+            composite_layer(&mut composed, planes.upper.as_ref().unwrap(), (0, 0), MergeMode::Normal);
+            doc.pages[0].layers[0].shapes[0].transform = Affine::translate((7., 0.));
+            let full = render_page(&doc, page, &opts).unwrap();
+            for (a, b) in composed.data().iter().zip(full.data()) {
+                assert!(a.abs_diff(*b) <= 2, "premultiplied channel {a} vs {b}");
+            }
+        }
     }
 
     #[test]

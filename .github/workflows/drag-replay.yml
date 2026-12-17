@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: ['7082110e4210b6cc3c16a9f066612969a357723f', '2f3d07dc7ac14b95d8c31e4e3c55db7c5c5efaa6']
+        revision: ['${{ github.sha }}']
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'

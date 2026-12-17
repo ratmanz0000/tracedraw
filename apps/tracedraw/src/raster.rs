@@ -3337,7 +3337,12 @@ impl Raster {
                 let reach = painted_reach(&moved);
                 if reach == [0; 4] { return None; }
                 let upper = match planes.upper {
-                    Some(pixels) => Some(convert(pixels)?),
+                    // Conservative bounds can leave a completely empty overlay.
+                    // Avoid retaining and uploading a viewport of transparent pixels.
+                    Some(pixels) if pixels.pixels().iter().any(|p| p.alpha() != 0) => {
+                        Some(convert(pixels)?)
+                    }
+                    Some(_) => None,
                     None => None,
                 };
                 (!cancelled()).then_some((base, moved, upper, reach))
