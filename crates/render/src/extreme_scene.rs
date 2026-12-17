@@ -1194,6 +1194,83 @@ impl MapScene {
         })
     }
 
+    /// Only an engine-certified compact translation can cross revisions.
+    /// Do not hold the old engine snapshot: doing so defeats in-place Undo.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn upper_damage(doc: &Document, page: PageId, change: tracedraw_core::MoveChange) -> Option<Rect> {
+        let layers = &doc.page(page).ok()?.layers;
+        let at = layers.iter().position(|l| l.id == change.layer && l.visible)?;
+        let shape = layers.get(at)?.shapes.get(change.index)?;
+        let [a,b,c,d,x,y] = change.before.as_coeffs();
+        let [e,f,g,h,u,v] = change.after.as_coeffs();
+        if [a,b,c,d] != [e,f,g,h] || !change.before.is_finite() || !change.after.is_finite()
+            || shape.id != change.target || shape.transform != change.after
+            || !shape.visible || !independent(shape) || shape.wrap_text || !doc.master.is_empty()
+            || layers.get(at..)?.iter().filter(|l| l.visible).flat_map(|l| &l.shapes)
+                .any(|s| s.visible && (!supported(s) || s.content_link.is_some() || s.live_area.is_some()))
+        {
+            return None;
+        }
+        super::moved_reach_with(doc, &[change.target], Affine::translate((x-u,y-v)), Affine::IDENTITY, false)
+    }
+
+    /// The caller checks engine instance, adjacent revisions and camera identity.
+    pub fn translated_underlay(
+        change: tracedraw_core::MoveChange,
+        after: &Document,
+        page: PageId,
+        lower: &Arc<Document>,
+    ) -> Option<Arc<Document>> {
+        fn isolated(s: &Shape, depth: usize) -> bool {
+            if depth >= 32 || s.wrap_text || s.content_link.is_some() || s.live_area.is_some()
+                || s.page_number.is_some() || s.toc.is_some()
+            {
+                return false;
+            }
+            match &s.kind {
+                ShapeKind::Group { children } => children.iter().all(|c| isolated(c, depth + 1)),
+                _ => independent(s),
+            }
+        }
+
+        let new = &after.page(page).ok()?.layers;
+        let prefix = &lower.page(page).ok()?.layers;
+        // The same boundary rule as build(). A pure translation preserves
+        // stroke widths, but reject any support change explicitly.
+        let end = new.iter().rposition(|l| {
+            l.visible && l.shapes.iter().any(|s| s.visible && !supported(s))
+        })? + 1;
+        let upper = new.get(end..)?;
+        if !upper.iter().any(|l| l.visible && l.shapes.iter().any(|s| s.visible))
+            || prefix.get(end..)?.iter().any(|l| l.visible || !l.shapes.is_empty())
+            || upper.iter().filter(|l| l.visible).flat_map(|l| &l.shapes).any(|s| {
+                s.visible && (s.content_link.is_some() || s.live_area.is_some())
+            })
+        {
+            return None;
+        }
+        let layer = new.get(..end)?.iter().position(|l| l.visible && l.id == change.layer)?;
+        if layer == 0 { return None; }
+        let prior = prefix.get(layer)?;
+        let a = prior.shapes.get(change.index)?;
+        let b = new.get(layer)?.shapes.get(change.index)?;
+        if prior.id != change.layer || !prior.visible || !a.visible || !b.visible
+            || a.id != change.target || b.id != a.id
+            || a.transform != change.before || b.transform != change.after
+            || !a.transform.is_finite() || !b.transform.is_finite()
+            || a.transform.as_coeffs().get(..4) != b.transform.as_coeffs().get(..4)
+            || supported(a) != supported(b) || !isolated(a, 0) || !isolated(b, 0)
+        {
+            return None;
+        }
+        // Match the prefix-only copy in build(), including nested groups.
+        // Keep the bitmap visibility chosen for the current GPU size limit.
+        BitmapBase::split_impl(after, page, true, Some(end))?;
+        let mut next = after.clone_with_layer_prefix(page, end)?;
+        next.page_mut(page).ok()?.layers.first_mut()?.visible = prefix.first()?.visible;
+        Some(Arc::new(next))
+    }
+
     pub fn underlay(&self) -> Option<&Arc<Document>> {
         self.underlay.as_ref()
     }
@@ -1664,6 +1741,20 @@ mod tests {
         assert!(lower.pages[0].layers[2].shapes.is_empty());
         assert_eq!(doc.pages[0].layers[2].shapes.len(), 1);
         assert!(BitmapBase::split_filters(lower, page).is_none());
+        let mut moved = doc.clone();
+        moved.pages[0].layers[1].shapes[0].transform = Affine::translate((0.1, 0.));
+        let change = tracedraw_core::MoveChange {
+            revision: 1, target: ShapeId(102), layer: moved.pages[0].layers[1].id, index: 0,
+            before: Affine::IDENTITY, after: Affine::translate((0.1, 0.)),
+        };
+        let refreshed = MapScene::translated_underlay(change, &moved, page, lower).unwrap();
+        assert_eq!(refreshed.pages[0].layers[1], moved.pages[0].layers[1]);
+        assert!(refreshed.pages[0].layers[2].shapes.is_empty());
+        let inverse = tracedraw_core::MoveChange { before: change.after, after: change.before, ..change };
+        assert_eq!(MapScene::translated_underlay(inverse, &doc, page, &refreshed).as_ref(), Some(lower));
+        assert!(MapScene::translated_underlay(inverse, &moved, page, lower).is_none());
+        moved.pages[0].layers[1].shapes[0].wrap_text = true;
+        assert!(MapScene::translated_underlay(change, &moved, page, lower).is_none());
         doc.pages[0].layers[1].shapes[0].overprint_fill = true;
         let full = MapScene::new(&doc, page).unwrap();
         let hidden = &full.underlay().unwrap().pages[0].layers[2];

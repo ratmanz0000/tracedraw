@@ -558,8 +558,8 @@ impl UnderlaySeed {
         if areas.is_empty() { return Some((image, "offscreen")); }
         let start = areas.iter().map(|a| a[1]).min()?;
         let end = areas.iter().map(|a| a[3]).max()?;
-        let rows = tracedraw_render::render_underlay_rows(
-            doc, page, opts, (start, end), cancel, prepared,
+        let rows = tracedraw_render::render_underlay_damage(
+            doc, page, opts, &areas, cancel, prepared,
         )?;
         if cancel.load(Ordering::Relaxed) { return None; }
         let mut touched = 0u64;
@@ -1402,6 +1402,7 @@ impl Raster {
         rect: Rect,
         complex_effects: bool,
         eligible: bool,
+        change: Option<tracedraw_core::MoveChange>,
         hold: bool,
         dragging: bool,
     ) -> Option<Frame> {
@@ -1507,6 +1508,22 @@ impl Raster {
                 direct.carry = carry;
                 if let Some(labels) = labels {
                     direct.labels = labels;
+                }
+                // Only the engine can certify a single compact edit. The
+                // bridge already matched the instance, page, camera and settings.
+                if let (Some(old), Some(change)) = (bridge.as_mut(), change) {
+                    if old.source.revision.checked_add(1) == Some(revision)
+                        && change.revision == revision && self.zoom_target.is_none()
+                        && old.canvas.can_transfer()
+                    {
+                        if old.canvas.reuse_upper(doc, change, page) {
+                            direct.canvas = std::mem::take(&mut old.canvas);
+                        } else if let Some(bounds) = tracedraw_render::extreme_scene::MapScene::upper_damage(
+                            doc, page, change,
+                        ) {
+                            direct.canvas.inherit_region(&mut old.canvas, bounds);
+                        }
+                    }
                 }
                 direct.bridge = bridge;
                 direct
@@ -1789,7 +1806,7 @@ mod tests {
         let mut raster = Raster { extreme: Some(Box::new(direct)), ..Default::default() };
         for revision in [2, 3] {
             assert!(raster.extreme_texture(&Context::default(), 1, source.page, revision,
-                &View::default(), Rect::NOTHING, false, false, false, false).is_none());
+                &View::default(), Rect::NOTHING, false, false, None, false, false).is_none());
             assert!(raster.direct_revision().is_none());
             assert_eq!(raster.extreme.is_some(), revision == 2 && extreme_gpu::enabled());
         }
@@ -1821,6 +1838,7 @@ mod tests {
                 Rect::NOTHING,
                 false,
                 false,
+                None,
                 false,
                 false
             )

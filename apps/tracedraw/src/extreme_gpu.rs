@@ -236,7 +236,10 @@ type RenderRequest = (ViewTransform, (u32, u32), Option<std::time::Instant>);
 // A wakeup represents one output slot. Replace the view only before
 // the worker claims it, never while drawing or after immediate reuse.
 #[derive(Default)]
-struct Mailbox(std::sync::Mutex<Option<(RenderRequest, bool)>>);
+struct Mailbox(
+    std::sync::Mutex<Option<(RenderRequest, bool)>>,
+    std::sync::Mutex<Option<Arc<Document>>>,
+);
 
 struct Wake(Weak<Mailbox>);
 
@@ -331,7 +334,7 @@ impl Worker {
         replies: mpsc::Sender<Ready>,
         prepared: Option<PreparedBase>,
         filter: (Arc<std::sync::OnceLock<zoom::Filter>>, wgpu::TextureFormat),
-    ) {
+    ) -> Viewport {
         let mut lower = self.scene.take_underlay();
         let PreparedBase {
             base,
@@ -423,6 +426,18 @@ impl Worker {
                 break;
             };
             let Some((view, size, sent)) = wake.claim() else { break };
+            // Lower-only edits do not issue a camera request. Before the
+            // next pan or zoom, discard the alternate snapshot from the
+            // preceding revision and use the last published replacement.
+            let Some(mailbox) = wake.0.upgrade() else { break };
+            let Ok(mut replacement) = mailbox.1.lock() else { break };
+            if let Some(updated) = replacement.take() {
+                lower = Some(updated);
+                alternate = None;
+                reduced = [None, None];
+            }
+            drop(replacement);
+            drop(mailbox);
             suppressed = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
@@ -530,6 +545,7 @@ impl Worker {
                 ctx.request_repaint();
             }
         }
+        self.viewport
     }
 }
 
@@ -713,6 +729,8 @@ struct Session {
     bitmap: Option<(Resident, TextureId)>,
     overview: Option<(Resident, TextureId)>,
     doc: Weak<Document>,
+    fonts: Option<u64>,
+    retired: Option<mpsc::Receiver<Viewport>>,
     page: PageId,
     revision: u64,
     size: (u32, u32),
@@ -980,9 +998,97 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
 }
 
 #[derive(Default)]
-pub(crate) struct Canvas(Option<Session>);
+pub(crate) struct Canvas(Option<Session>, Option<Transfer>);
+
+struct Transfer {
+    viewport: mpsc::Receiver<Viewport>,
+    device: wgpu::Device,
+    page: PageId,
+    fonts: Option<u64>,
+    damage: tracedraw_render::extreme::kurbo::Rect,
+}
+
+fn font_generation() -> Option<u64> {
+    tracedraw_text::fonts_loaded().then(|| tracedraw_text::fonts().generation())
+}
+
+fn world_damage(r: tracedraw_core::geometry::Rect) -> Option<tracedraw_render::extreme::kurbo::Rect> {
+    // Vello's spatial cache uses world coordinates with Y increasing downwards.
+    (r.is_finite() && r.x0 < r.x1 && r.y0 < r.y1).then(|| {
+        tracedraw_render::extreme::kurbo::Rect::new(r.x0, -r.y1, r.x1, -r.y0)
+    })
+}
+
+#[test]
+fn region_damage_flips_world_y_and_rejects_invalid_input() {
+    use tracedraw_core::geometry::Rect;
+    let r = world_damage(Rect::new(1., -3., 4., 9.)).unwrap();
+    assert_eq!((r.x0, r.y0, r.x1, r.y1), (1., -9., 4., 3.));
+    assert!(world_damage(Rect::new(0., 1., 0., 2.)).is_none());
+    assert!(world_damage(Rect::new(0., 1., f64::INFINITY, 2.)).is_none());
+}
 
 impl Canvas {
+    pub(crate) fn can_transfer(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| !s.pending && !s.failed && s.front.is_some()
+            && s.fonts == font_generation()
+            && std::env::var_os("TRACEDRAW_EXTREME_MIXED").as_deref() != Some(std::ffi::OsStr::new("1")))
+    }
+
+    pub(crate) fn reuse_upper(&mut self, doc: &Arc<Document>, change: tracedraw_core::MoveChange, page: PageId) -> bool {
+        let revision = change.revision;
+        let Some(s) = self.0.as_mut().filter(|s| s.page == page) else { return false };
+        let Some(lower) = s.underlay.as_ref() else { return false };
+        let Some(updated) = MapScene::translated_underlay(change, doc, page, lower) else { return false };
+        let Ok(mut replacement) = s.mailbox.1.try_lock() else { return false };
+        *replacement = Some(updated.clone());
+        s.underlay = Some(updated);
+        s.previous = None;
+        s.preserved = [None, None];
+        s.doc = Arc::downgrade(doc);
+        s.revision = revision;
+        if crate::raster::edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace", "extreme retained upper revision={revision}");
+        }
+        true
+    }
+
+    // Caller proves that only the painted region changed. Keep the old
+    // bridge readable while the new scene is built on its own worker.
+    pub(crate) fn inherit_region(&mut self, old: &mut Canvas, damage: tracedraw_core::geometry::Rect) {
+        let Some(damage) = world_damage(damage) else { return };
+        let Some(s) = old.0.as_mut() else { return };
+        if s.failed || s.pending || s.scaled.is_some() || s.retired.is_none() { return; }
+        let Some((front, _)) = s.front else { return };
+        // Freeze the bridge's live output before the viewport changes owners.
+        // Slots two and three are already independent of the viewport.
+        if let Some((_, binding)) = s.ids.iter_mut().take(2).flatten().find(|(id, _)| *id == front) {
+            let src = binding.texture();
+            let frozen = s.state.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Retired canvas bridge"),
+                size: src.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: src.format(),
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let mut encoder = s.state.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(src.as_image_copy(), frozen.as_image_copy(), src.size());
+            s.state.queue.submit([encoder.finish()]);
+            *binding = frozen.create_view(&Default::default());
+            s.state.renderer.write().update_egui_texture_from_wgpu_texture(
+                &s.state.device, binding, wgpu::FilterMode::Linear, front,
+            );
+        }
+        let Some(viewport) = s.retired.take() else { return };
+        s.requests = mpsc::channel().0;
+        self.1 = Some(Transfer {
+            viewport, damage, page: s.page, device: s.state.device.clone(), fonts: s.fonts,
+        });
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.0.as_ref().is_some_and(|session| session.failed)
     }
@@ -1069,6 +1175,9 @@ impl Canvas {
         }) {
             self.0 = None;
             let (requests, rx) = mpsc::channel();
+            let (retire, retired) = mpsc::channel();
+            let fonts = font_generation();
+            let transfer = self.1.take().filter(|t| t.page == page && t.device == state.device && t.fonts == fonts);
             let (tx, replies) = mpsc::channel();
             let device = state.device.clone();
             let queue = state.queue.clone();
@@ -1134,7 +1243,18 @@ impl Canvas {
                             }
                         })
                         .filter(|_| active.strong_count() != 0)
-                        .and_then(|s| Worker::new(device, queue, width, height, s));
+                        .and_then(|scene| {
+                            if let Some(t) = transfer.filter(|t| t.fonts == font_generation()) {
+                                if let Ok(mut viewport) = t.viewport.try_recv() {
+                                    viewport.invalidate_region(t.damage);
+                                    if trace {
+                                        log::info!(target: "tracedraw::edge_trace", "extreme regional revision={revision}");
+                                    }
+                                    return Some(Worker { device, queue, viewport, scene });
+                                }
+                            }
+                            Worker::new(device, queue, width, height, scene)
+                        });
                     drop(guard);
                     if let Some(mut worker) = worker {
                         worker.viewport.set_backend(backend);
@@ -1143,7 +1263,8 @@ impl Canvas {
                                 "extreme scene prepared revision={revision} elapsed_ms={}",
                                 started.elapsed().as_millis());
                         }
-                        worker.run(page, &ctx, rx, tx, prepared, warm);
+                        let viewport = worker.run(page, &ctx, rx, tx, prepared, warm);
+                        let _ = retire.send(viewport);
                     } else {
                         drop(tx);
                     }
@@ -1156,6 +1277,8 @@ impl Canvas {
                 bitmap: None,
                 overview: None,
                 doc: weak,
+                fonts,
+                retired: Some(retired),
                 page,
                 revision,
                 size: (width, height),

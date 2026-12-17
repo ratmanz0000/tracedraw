@@ -1592,6 +1592,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         app.raster.borrow_mut().extreme_texture(
             painter.ctx(), app.engine.instance(), app.page, revision, view, rect,
             app.rasterize_complex_effects, eligible,
+            revision.checked_sub(1).and_then(|r| app.engine.move_change_since(r)),
             app.selection.is_empty() && matches!(app.drag, Drag::None),
             matches!(app.drag, Drag::Move { .. }),
         )

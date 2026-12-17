@@ -3722,7 +3722,24 @@ pub fn render_underlay_rows(
     doc: &Document, page: PageId, opts: &RenderOptions, rows: (u32, u32),
     cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>,
 ) -> Option<Pixmap> {
-    let (start, end) = rows;
+    render_underlay_damage(doc, page, opts, &[[0, rows.0, opts.width, rows.1]], cancel, prepared)
+}
+
+/// Full-stride rows starting at the minimum requested y. Only pixels
+/// inside the supplied half-open damage rectangles are valid.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_underlay_damage(
+    doc: &Document, page: PageId, opts: &RenderOptions, areas: &[[u32; 4]],
+    cancel: &std::sync::atomic::AtomicBool, prepared: Option<&ProgressivePage>,
+) -> Option<Pixmap> {
+    if areas.iter().any(|&[x, y, r, b]| x >= r || y >= b || r > opts.width || b > opts.height) {
+        return None;
+    }
+    let start = areas.iter().map(|a| a[1]).min()?;
+    let end = areas.iter().map(|a| a[3]).max()?;
+    let left = areas.iter().map(|a| a[0]).min()?.saturating_sub(4);
+    let right = areas.iter().map(|a| a[2]).max()?.saturating_add(4).min(opts.width);
+    let rows = (start, end, left, right);
     if start >= end || end > opts.height || opts.width == 0 || is_cancelled(Some(cancel))
         || opts.preview.is_some() || opts.focus.is_some() || opts.supersample.factor() > 1
         || u64::from(opts.width) * u64::from(opts.height) > MAX_PIXELS
@@ -3748,7 +3765,7 @@ fn render_page_in_bands_with_backdrop(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     backdrop: Option<&DragBackdrop>,
     prepared: Option<&ProgressivePage>,
-    rows: Option<(u32, u32)>,
+    rows: Option<(u32, u32, u32, u32)>,
 ) -> Option<Pixmap> {
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     let cores = work_queue::limit() as u32;
@@ -3787,7 +3804,7 @@ fn render_page_in_bands_with_backdrop(
         return None;
     }
     let mut bands = band_layout(h, cores, blur_margin(blur_mm, opts.view.zoom))?;
-    let (start_row, end_row) = rows.unwrap_or((0, h));
+    let (start_row, end_row, left, right) = rows.unwrap_or((0, h, 0, w));
     if rows.is_some() {
         bands.retain(|&(a, b, _, _)| a < end_row && b > start_row);
         // Only trim the copy range. The rasterizer still sees the original
@@ -3831,7 +3848,12 @@ fn render_page_in_bands_with_backdrop(
         local_boxes = page_bounds_cache_in_view(&layers, cancel, visible, &doc.symbols)?;
         &local_boxes
     };
-    let shapes = band_shapes(&doc.symbols, &layers, opts, &bands, boxes, cancel, None, None)?;
+    // Narrow only the candidate search. Keep the original pixel lattice,
+    // band origins and clip edges for curves, effects and patterned fills.
+    let mut query = opts.clone();
+    query.view.origin_x -= f64::from(left);
+    query.width = right - left;
+    let shapes = band_shapes(&doc.symbols, &layers, &query, &bands, boxes, cancel, None, None)?;
     let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, per_batch));
     let mut out = render_memory::allocate(w, end_row - start_row)?;
     let row = w as usize * 4;
@@ -15606,6 +15628,35 @@ mod tests {
             });
             assert_eq!(actual.data(), expected.data(), "x={x}, width={width}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn underlay_damage_keeps_full_stride_and_curve_coverage() {
+        let (doc, page) = doc_with([(601, 18.25), (602, 350.125), (603, 660.75)].into_iter().map(|(id, x)| {
+            let mut shape = Shape::new(ShapeId(id), ShapeKind::Rect {
+                rect: Rect::new(x, 20.5, x + 80.5, 500.25), radius: 8.0, corners: None,
+            });
+            shape.fill = Fill::Solid(Color::BLACK);
+            shape
+        }).collect());
+        let opts = RenderOptions {
+            width: 800, height: 600,
+            view: ViewTransform { zoom: 1.0, origin_x: 0.25, origin_y: 600.0, stretch_y: 1.0 },
+            ..Default::default()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let full = render_underlay_rows(&doc, page, &opts, (0, 600), &cancel, None).expect("full");
+        let areas = [[345, 90, 380, 320], [399, 350, 440, 590]];
+        let rows = render_underlay_damage(&doc, page, &opts, &areas, &cancel, None).expect("damage");
+        assert_eq!(rows.width(), 800);
+        for [x, y, r, b] in areas {
+            for row in y..b {
+                let span = |line: u32| ((line * 800 + x) * 4) as usize..((line * 800 + r) * 4) as usize;
+                assert_eq!(full.data()[span(row)], rows.data()[span(row - 90)]);
+            }
+        }
+        assert!(render_underlay_damage(&doc, page, &opts, &[], &cancel, None).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
