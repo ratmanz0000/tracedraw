@@ -923,6 +923,7 @@ impl Direct {
             height,
             camera(target, screen, ppp),
             self.labels.clone(),
+            self.bridge.as_ref().and_then(|old| old.canvas.bitmap_window()).cloned(),
         );
         if gpu.is_none() {
             if !cold || !self.canvas.awaiting_first() {
@@ -1035,6 +1036,35 @@ impl Direct {
             fill_gaps(&mut background, piece);
         }
         if let Some(source) = window.filter(|_| returning.is_none()) {
+            if self.detail.is_none() {
+                self.detail = self.bridge.as_deref().and_then(|old| {
+                    if !Arc::ptr_eq(old.canvas.bitmap_window()?, source) { return None; }
+                    let previous = old.detail.as_deref()?;
+                    let texture = previous.texture.as_ref()?;
+                    let mut key = previous.key.clone()?;
+                    if key.page != page || key.revision != old.source.revision
+                        || key.preview.is_some() || key.focus.is_some() || key.draft
+                        || previous.picture_failed || previous.job.is_some()
+                        || previous.composite_pan.is_some() || !previous.pan_fragments.is_empty()
+                        || previous.pan_texture.matches(texture.id())
+                        || texture.size() != [key.size.0 as usize, key.size.1 as usize]
+                    {
+                        return None;
+                    }
+                    key.revision = revision;
+                    if super::edge_trace_enabled() {
+                        log::info!(target: "tracedraw::edge_trace",
+                            "underlay retained bitmap window revision={revision}");
+                    }
+                    // Keep the old bridge intact. The new raster still checks
+                    // camera and display quality before accepting this front.
+                    Some(Box::new(Raster {
+                        texture: Some(texture.clone()), key: Some(key),
+                        page_rect: Some(previous.page_rect?), picture_page: Some(page),
+                        shown_fine: previous.shown_fine, ..Default::default()
+                    }))
+                });
+            }
             let detail = self.detail.get_or_insert_with(Box::default);
             detail.main_viewport = Some(rect);
             detail.extreme_underlay = true;
@@ -1394,15 +1424,22 @@ impl Raster {
                 && (self.move_commit == Some((old.source.revision, revision))
                     || old.move_to == Some(revision))
         }).map(|old| old.labels.clone());
+        let ppp = ctx.pixels_per_point();
         let carry = if eligible && self.zoom_target.is_none()
-            && prior.as_ref().is_some_and(|old| self.move_commit == Some((old.source.revision, revision)))
-            && super::allow_spare_scene(ctx)
+            && prior.as_ref().is_some_and(|old| self.move_commit == Some((old.source.revision, revision))
+                || old.move_to == Some(revision))
         {
-            prior.as_mut().and_then(|old| UnderlaySeed::take(old, source))
+            let spare = super::allow_spare_scene(ctx);
+            prior.as_mut().and_then(|old| {
+                // A visible bridge already owns this snapshot. Allow one
+                // small return image even without budget for an extra scene.
+                if !spare && old.move_picture(view, rect, ppp).is_none() { return None; }
+                let seed = UnderlaySeed::take(old, source)?;
+                (spare || seed.pixels.pixels.len() <= 1024 * 1024).then_some(seed)
+            })
         } else {
             None
         };
-        let ppp = ctx.pixels_per_point();
         let mut bridge = None;
         if eligible && prior.as_ref().is_some_and(|old| {
             (self.move_commit == Some((old.source.revision, revision)) || old.move_to == Some(revision))

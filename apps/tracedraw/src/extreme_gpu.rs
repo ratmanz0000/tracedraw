@@ -122,6 +122,16 @@ fn bitmap_page(doc: &Document, page: PageId) -> Option<Arc<Document>> {
     Some(Arc::new(result))
 }
 
+// A move can start a new scene at a zoom where the full bitmap cannot
+// reside on the GPU. Reuse the independent window only after verifying
+// the new layer, including the image bytes, transform and effects.
+fn matching_window(
+    lower: &Document, page: PageId, previous: &Arc<Document>,
+) -> Option<Arc<Document>> {
+    let current = bitmap_page(lower, page)?;
+    (current.page(page).ok()? == previous.page(page).ok()?).then(|| previous.clone())
+}
+
 struct PreparedBase {
     window: Option<Arc<Document>>,
     base: Option<BitmapBase>,
@@ -155,6 +165,7 @@ impl PreparedBase {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         zoom: f64,
+        prior_window: Option<&Arc<Document>>,
     ) -> Ready {
         // Decide bitmap visibility before sharing the snapshot. The worker
         // keeps this exact Arc and resident cache, even if a later zoom
@@ -168,7 +179,17 @@ impl PreparedBase {
                 base.set_cpu_bitmap(lower, false)?;
                 Some(bitmap)
             });
-        self.separated = bitmap.is_some();
+        let window = prior_window.and_then(|previous| {
+            let base = self.base.as_ref()?;
+            if bitmap.is_some() || !tracedraw_render::smooth_bitmaps() || base.matrices(0).is_some() {
+                return None;
+            }
+            let window = matching_window(lower, page, previous)?;
+            base.set_cpu_bitmap(lower, false)?;
+            Some(window)
+        });
+        self.separated = bitmap.is_some() || window.is_some();
+        self.window = window.clone();
         if bitmap.as_ref().is_some_and(|r| keep_overview(
             u64::from(r.texture.width()) * u64::from(r.texture.height()), None,
         )) && self.base.as_ref().is_some_and(|b| b.matrices(0).is_none()) {
@@ -177,7 +198,7 @@ impl PreparedBase {
         Ready {
             preserved: None,
             top: None,
-            window: None,
+            window,
             bitmap,
             underlay: Some(Arc::clone(lower)),
         }
@@ -937,6 +958,10 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
     base.set_cpu_bitmap(&mut hidden, false).unwrap();
     let isolated = bitmap_page(&hidden, page).unwrap();
     assert_eq!(isolated.pages[0].layers, doc.pages[0].layers);
+    assert!(Arc::ptr_eq(&matching_window(&doc, page, &isolated).unwrap(), &isolated));
+    let mut changed = doc.clone();
+    changed.pages[0].layers[0].shapes[0].opacity = 0.5;
+    assert!(matching_window(&changed, page, &isolated).is_none());
     assert!(!hidden.pages[0].layers[0].visible);
     for early in [true, false] {
         let mut snapshot = Arc::new(doc.clone());
@@ -1019,6 +1044,7 @@ impl Canvas {
         height: u32,
         view: ViewTransform,
         labels: Arc<std::sync::Mutex<LabelCache>>,
+        prior_window: Option<Arc<Document>>,
     ) -> Option<(TextureId, ViewTransform)> {
         if view.stretch_y != 1.
             || !view.zoom.is_finite()
@@ -1094,7 +1120,7 @@ impl Canvas {
                                         return;
                                     }
                                     let mut state = PreparedBase::new(Some(lower.as_ref()), page);
-                                    let early = state.publish(lower, page, &device, &queue, view.zoom);
+                                    let early = state.publish(lower, page, &device, &queue, view.zoom, prior_window.as_ref());
                                     if trace {
                                         log::info!(target: "tracedraw::edge_trace",
                                             "extreme early base revision={revision} elapsed_ms={} bitmap={}",

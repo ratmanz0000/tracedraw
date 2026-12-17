@@ -562,7 +562,7 @@ fn map_presentation() {
         };
         let start = Instant::now();
         loop {
-            if let Some((id, actual)) = canvas.texture(&ctx, &doc, page, 1, 1379, 658, view, labels.clone()) {
+            if let Some((id, actual)) = canvas.texture(&ctx, &doc, page, 1, 1379, 658, view, labels.clone(), None) {
                 if camera(actual) == c {
                     ids.push(id);
                     if d.limits().max_texture_dimension_2d >= 3000 {
