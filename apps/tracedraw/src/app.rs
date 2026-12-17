@@ -7765,7 +7765,7 @@ impl App {
                     {
                         return None;
                     }
-                    tracedraw_render::moved_reach(self.doc(), &[id], Affine::IDENTITY, Affine::IDENTITY)
+                    tracedraw_render::moved_reach_with(self.doc(), &[id], Affine::IDENTITY, Affine::IDENTITY, !self.wireframe)
                 }).flatten();
                 Some((old, reach, self.engine.revision(), id, *transform))
             }
@@ -7901,11 +7901,11 @@ impl App {
             let now = self.engine.revision();
             if revision.checked_add(1) == Some(now) {
                 let damage = if let Some(old) = old {
-                    crate::raster::translation_damage(&old, self.doc(), self.page, id, transform)
+                    crate::raster::translation_damage_with(&old, self.doc(), self.page, id, transform, !self.wireframe)
                 } else if self.engine.last_move_since(revision) == Some(id) {
                     reach.and_then(|a| {
-                        let b = tracedraw_render::moved_reach(
-                            self.doc(), &[id], Affine::IDENTITY, Affine::IDENTITY,
+                        let b = tracedraw_render::moved_reach_with(
+                            self.doc(), &[id], Affine::IDENTITY, Affine::IDENTITY, !self.wireframe,
                         )?;
                         Some([a, b])
                     })

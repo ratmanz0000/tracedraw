@@ -1193,6 +1193,12 @@ pub fn render_page_progressive(
 /// shadow, a fill drawn on a coarser grid, a table of contents.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn redraw_region(before: &Document, after: &Document, page: PageId) -> Option<Rect> {
+    redraw_region_with(before, after, page, false)
+}
+
+/// With device pixel padding and no wireframe, plain fills need no outline margin.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn redraw_region_with(before: &Document, after: &Document, page: PageId, tight: bool) -> Option<Rect> {
     let changed = after.drawn_changes_on_page(before, page)?;
     if !page_redraws_in_parts(before, page) || !page_redraws_in_parts(after, page) {
         return None;
@@ -1201,7 +1207,7 @@ pub fn redraw_region(before: &Document, after: &Document, page: PageId) -> Optio
     let mut region: Option<Rect> = None;
     for (was, now) in changed {
         for (s, symbols) in [(was, &before.symbols), (now, &after.symbols)] {
-            match bounds_walk(s, Affine::IDENTITY, &mut map, symbols) {
+            match damage_reach(s, Affine::IDENTITY, &mut map, symbols, tight) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere | Reach::Mask(_) => return None,
@@ -1239,13 +1245,55 @@ pub fn page_redraws_in_parts_with(doc: &Document, page: PageId, quality: DraftQu
 /// them paints past its box (an effect, a shadow) or is not found.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn moved_reach(doc: &Document, ids: &[ShapeId], from: Affine, to: Affine) -> Option<Rect> {
+    moved_reach_with(doc, ids, from, to, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn plain_geometry(s: &Shape) -> bool {
+    s.stroke.is_none() && s.extra_strokes.is_empty()
+        && s.effects.is_empty() && s.shadow.is_none()
+        && s.raster_fx.is_none() && s.opacity_mask.is_none()
+        && s.group_look.is_none() && s.fill_looks.is_none()
+        && s.extra_fills.is_empty() && s.style.is_none()
+        && s.scale_grid.is_none() && s.spline.is_none()
+        && s.common_shape.is_none() && s.qr.is_none()
+        && match &s.kind {
+            ShapeKind::Group { children } => !children.is_empty() && children.iter().all(plain_geometry),
+            ShapeKind::Rect { .. } | ShapeKind::Polygon { .. } => matches!(s.fill, tracedraw_core::Fill::Solid(_)),
+            _ => false,
+        }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn damage_reach(
+    s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[tracedraw_core::Symbol], tight: bool,
+) -> Reach {
+    if !s.visible {
+        return Reach::Nothing;
+    }
+    if tight && plain_geometry(s) {
+        let b = parent.transform_rect_bbox(s.bounds());
+        return if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) {
+            Reach::Inside(b)
+        } else {
+            Reach::Anywhere
+        };
+    }
+    bounds_walk(s, parent, map, symbols)
+}
+
+/// Enable tight bounds only for padded damage outside wireframe mode.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn moved_reach_with(
+    doc: &Document, ids: &[ShapeId], from: Affine, to: Affine, tight: bool,
+) -> Option<Rect> {
     let mut map = PageBounds::default();
     let mut region: Option<Rect> = None;
     for id in ids {
         let shape = doc.find_shape(*id)?;
         let parent = doc.parent_transform(*id)?;
-        for t in [from, to] {
-            match bounds_walk(shape, t * parent, &mut map, &doc.symbols) {
+        for t in std::iter::once(from).chain((from != to).then_some(to)) {
+            match damage_reach(shape, t * parent, &mut map, &doc.symbols, tight) {
                 Reach::Nothing => {}
                 Reach::Inside(r) => region = Some(region.map_or(r, |g| g.union(r))),
                 Reach::Anywhere | Reach::Mask(_) => return None,
@@ -23812,6 +23860,41 @@ mod band_tests {
     use super::*;
     use tracedraw_core::document::{Shape, ShapeKind};
     use tracedraw_core::geometry::BezPath;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tight_drag_and_commit_agree_but_wireframe_and_outlines_keep_their_margin() {
+        use tracedraw_core::{Color, Fill, Stroke};
+        let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100., 100.));
+        let page = doc.pages[0].id;
+        let id = tracedraw_core::ShapeId(20);
+        let mut child = Shape::new(tracedraw_core::ShapeId(21), ShapeKind::Rect {
+            rect: Rect::new(10., 12., 14., 15.), radius: 0., corners: None,
+        });
+        child.fill = Fill::Solid(Color::BLACK);
+        child.stroke = None;
+        child.transform = Affine::translate((2., 3.));
+        let mut group = Shape::new(id, ShapeKind::Group { children: vec![child] });
+        group.stroke = None;
+        doc.pages[0].layers[0].shapes = vec![group];
+        let shift = Affine::translate((6., 2.));
+        let mut after = doc.clone();
+        after.pages[0].layers[0].shapes[0].transform = shift;
+        let expected = Rect::new(12., 15., 22., 20.);
+        let drag = |doc: &Document, tight| {
+            moved_reach_with(doc, &[id], Affine::IDENTITY, shift, tight).unwrap()
+        };
+        assert_eq!(drag(&doc, true), expected);
+        assert_eq!(redraw_region_with(&doc, &after, page, true), Some(expected));
+        let wireframe = drag(&doc, false);
+        assert_eq!(wireframe, expected.inflate(1., 1.));
+        assert_eq!(redraw_region_with(&doc, &after, page, false), Some(wireframe));
+        if let ShapeKind::Group { children } = &mut doc.pages[0].layers[0].shapes[0].kind {
+            children[0].stroke = Some(Stroke::new(Color::BLACK, 2.));
+        }
+        assert_eq!(drag(&doc, true), drag(&doc, false));
+        assert!(drag(&doc, true).width() > wireframe.width());
+    }
 
     /// A small object moved: drawing again only the part
     /// [`redraw_region`] gives, over the picture from before the move,

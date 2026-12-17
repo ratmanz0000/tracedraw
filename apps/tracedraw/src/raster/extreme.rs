@@ -31,6 +31,7 @@ pub(super) struct Direct {
     labels: Arc<std::sync::Mutex<tracedraw_render::extreme_scene::LabelCache>>,
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
+    undo_pixels: ReturnSlot,
     detail: Option<Box<Raster>>,
     // Identity only. The canvas owns and invalidates the actual mip.
     resident_zoom: Option<(TextureId, f64)>,
@@ -396,7 +397,30 @@ fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry:
 }
 
 // The previous GPU front, queues and spatial indexes never cross revisions.
+// One prior image only. A worker may publish to its own successor,
+// never to a later revision or back into the active scene.
+type ReturnSlot = Arc<std::sync::OnceLock<ReturnFrame>>;
+
+struct ReturnFrame {
+    destination: std::sync::Weak<Document>,
+    key: super::Key,
+    area: tracedraw_core::geometry::Rect,
+    change: Translation,
+    pixels: Arc<egui::ColorImage>,
+}
+
+struct Translation {
+    location: (usize, usize, tracedraw_core::ShapeId),
+    from: super::Affine,
+    to: super::Affine,
+    damage: [tracedraw_core::geometry::Rect; 2],
+}
+
+#[derive(Clone)]
 pub(super) struct UnderlaySeed {
+    crop: Option<[u32; 4]>,
+    incoming: ReturnSlot,
+    outgoing: ReturnSlot,
     doc: Arc<Document>,
     key: super::Key,
     area: tracedraw_core::geometry::Rect,
@@ -413,10 +437,10 @@ impl UnderlaySeed {
         }
         let doc = old.canvas.underlay()?.clone();
         let raster = old.background.select(&doc, false, |_| false);
-        let (key, pixels) = raster.move_seed.take()?;
+        let (key, pixels) = raster.move_seed.as_ref()?;
         let texture = raster.texture.as_ref()?;
         if key.page != source.page || key.revision != old.source.revision
-            || raster.key.as_ref() != Some(&key) || !raster.extreme_underlay
+            || raster.key.as_ref() != Some(key) || !raster.extreme_underlay
             || raster.job.is_some() || raster.picture_failed || raster.composite_pan.is_some()
             || !raster.pan_fragments.is_empty() || raster.pan_texture.matches(texture.id())
             || texture.size() != pixels.size || pixels.size != [key.size.0 as usize, key.size.1 as usize]
@@ -424,47 +448,127 @@ impl UnderlaySeed {
         {
             return None;
         }
-        Some(Self { doc, key, area: raster.page_rect?, pixels })
+        Some(Self {
+            doc, key: key.clone(), area: raster.page_rect?, pixels: pixels.clone(), crop: None,
+            incoming: old.undo_pixels.clone(), outgoing: Default::default(),
+        })
     }
 
-    pub(super) fn matches(&self, next: &super::Key, area: tracedraw_core::geometry::Rect) -> bool {
+    pub(super) fn matches(&mut self, next: &super::Key, area: tracedraw_core::geometry::Rect) -> bool {
         let mut expected = self.key.clone();
         expected.revision = next.revision;
-        self.key.revision.checked_add(1) == Some(next.revision)
-            && expected == *next && area == self.area
+        expected.size = next.size;
+        if self.key.revision.checked_add(1) != Some(next.revision) || expected != *next {
+            return false;
+        }
+        if self.key.size == next.size {
+            return self.area == area;
+        }
+        // Key offsets exclude the render margin. Only the snapped picture
+        // origin and extent change when the cold viewport drops that margin.
+        let (w, h) = self.key.size;
+        let (nw, nh) = next.size;
+        let pad = w.saturating_sub(nw) / 2;
+        let scale = f64::from(next.zoom * next.ppp);
+        if pad == 0 || pad > 256 || nw == 0 || nh == 0
+            || w.checked_sub(2 * pad) != Some(nw) || h.checked_sub(2 * pad) != Some(nh)
+            || !scale.is_finite() || scale <= 0.0
+        {
+            return false;
+        }
+        let x = (-area.x0 * scale).round();
+        let y = (area.y1 * scale).round();
+        let bounds = |m: u32, width: u32, height: u32| {
+            let ox = x + f64::from(m);
+            let oy = y + f64::from(m);
+            tracedraw_core::geometry::Rect::new(
+                -ox / scale, (oy - f64::from(height)) / scale,
+                (f64::from(width) - ox) / scale, oy / scale,
+            )
+        };
+        if !x.is_finite() || !y.is_finite()
+            || x != f64::from(next.offset.x * next.ppp).round()
+            || y != f64::from(next.offset.y * next.ppp).round()
+            || bounds(0, nw, nh) != area
+            || bounds(pad, w, h) != self.area
+        {
+            return false;
+        }
+        self.crop = Some([pad, pad, w - pad, h - pad]);
+        self.key.size = next.size;
+        self.area = area;
+        true
     }
 
     pub(super) fn patch(
-        self, doc: &Document, opts: &super::RenderOptions,
+        mut self, doc: &Arc<Document>, opts: &super::RenderOptions,
+        prepared: Option<&tracedraw_render::ProgressivePage>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<egui::ColorImage> {
-        patch_underlay(self.doc, self.pixels, self.key.page, doc, opts, cancel)
+        if let Some(crop) = self.crop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            let image = super::crop_pan_viewport(&self.pixels, crop)?;
+            if super::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "underlay crop from={:?} to={:?}", self.pixels.size, image.size);
+            }
+            self.pixels = Arc::new(image);
+        }
+        self.update(doc, opts, cancel, prepared).map(|(image, mode)| {
+            if super::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace", "underlay reuse mode={mode}");
+            }
+            image
+        })
+    }
+
+    fn update(
+        self, doc: &Arc<Document>, opts: &super::RenderOptions,
+        cancel: &std::sync::atomic::AtomicBool, prepared: Option<&tracedraw_render::ProgressivePage>,
+    ) -> Option<(egui::ColorImage, &'static str)> {
+        use std::sync::atomic::Ordering;
+        if cancel.load(Ordering::Relaxed) { return None; }
+        // Exact equality also covers a move confined to an isolated GPU suffix.
+        if self.doc == *doc {
+            return Some((Arc::unwrap_or_clone(self.pixels), "unchanged"));
+        }
+        let change = single_translation(&self.doc, doc, self.key.page, !opts.wireframe)?;
+        if cancel.load(Ordering::Relaxed) { return None; }
+        let reverse = self.incoming.get().filter(|prior| {
+            prior.destination.ptr_eq(&Arc::downgrade(&self.doc))
+                && prior.key.revision.checked_add(1) == Some(self.key.revision)
+                && prior.key.same_but_revision(&self.key) && prior.area == self.area
+                && prior.change.location == change.location
+                && prior.change.to == change.from && prior.change.from == change.to
+        });
+        let damage = change.damage;
+        let page = self.key.page;
+        let pixels = self.pixels;
+        // Keep the validated source even if the new area needs a full draw.
+        // The next seed can only come from a completed matching picture.
+        let _ = self.outgoing.set(ReturnFrame {
+            destination: Arc::downgrade(doc),
+            key: self.key, area: self.area, change, pixels: pixels.clone(),
+        });
+        if let Some(prior) = reverse {
+            return Some((prior.pixels.as_ref().clone(), "reverse"));
+        }
+        let patches = super::move_patches(doc, page, opts, damage, None, cancel, prepared)?;
+        if super::edge_trace_enabled() {
+            let touched: usize = patches.iter().map(|p| p.pixels.pixels.len()).sum();
+            log::info!(target: "tracedraw::edge_trace",
+                "underlay partial touched={touched} pixels={}", pixels.pixels.len());
+        }
+        let mut image = Arc::unwrap_or_clone(pixels);
+        super::apply_move_patches(&mut image, &patches)?;
+        Some((image, "partial"))
     }
 }
 
-fn patch_underlay(
-    old: Arc<Document>, pixels: Arc<egui::ColorImage>, page: PageId,
-    doc: &Document, opts: &super::RenderOptions, cancel: &std::sync::atomic::AtomicBool,
-) -> Option<egui::ColorImage> {
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-    // The previous frame can still be displayed during a move. Keep its
-    // snapshot intact, and defer any shared pixel copy until patches succeed.
-    let mut old = Arc::unwrap_or_clone(old);
-    let damage = single_translation(&mut old, doc, page)?;
-    drop(old);
-    let patches = super::move_patches(doc, page, opts, damage, None, cancel, None)?;
-    let mut pixels = Arc::unwrap_or_clone(pixels);
-    super::apply_move_patches(&mut pixels, &patches)?;
-    Some(pixels)
-}
-
-// On the CPU worker, normalize a single changed transform in the exclusively
-// owned snapshot. Derived Document equality covers other layers, background,
-// styles, metadata and master pages. Restore before measuring both reaches.
 fn single_translation(
-    old: &mut Document, new: &Document, page: PageId,
-) -> Option<[tracedraw_core::geometry::Rect; 2]> {
-    let before = old.page_mut(page).ok()?;
+    old: &Document, new: &Document, page: PageId, tight: bool,
+) -> Option<Translation> {
+    let before = old.page(page).ok()?;
     let after = new.page(page).ok()?;
     let (layer, index, from, to, id) = before.layers.iter().zip(&after.layers).enumerate()
         .find_map(|(layer, (a, b))| {
@@ -477,11 +581,144 @@ fn single_translation(
     let [_, _, _, _, u, v] = to.as_coeffs();
     let shift = super::Affine::translate((u - x, v - y));
     if shift * from != to { return None; }
-    before.layers.get_mut(layer)?.shapes.get_mut(index)?.transform = to;
-    let same = &*old == new;
-    old.page_mut(page).ok()?.layers.get_mut(layer)?.shapes.get_mut(index)?.transform = from;
-    if !same { return None; }
-    super::translation_damage(old, new, page, id, shift)
+    if !old.equal_except_transform(new, page, layer, index) { return None; }
+    let damage = super::translation_damage_with(old, new, page, id, shift, tight)?;
+    Some(Translation { location: (layer, index, id), from, to, damage })
+}
+
+#[cfg(test)]
+fn test_seed(
+    doc: Arc<Document>, pixels: Arc<egui::ColorImage>, page: PageId, revision: u64,
+) -> UnderlaySeed {
+    let [w, h] = pixels.size;
+    UnderlaySeed {
+        doc, pixels, crop: None, incoming: Default::default(), outgoing: Default::default(),
+        area: tracedraw_core::geometry::Rect::new(0., 0., w as f64, h as f64),
+        key: super::Key {
+            page, revision, zoom: 1., ppp: 1., size: (w as u32, h as u32),
+            offset: vec2(0., 0.), draft: false,
+            quality: super::ViewQuality::current(false, false, false),
+            preview: None, focus: None, pixels: None, wireframe: false,
+            simulate_overprints: false, complex_effects: false, proof: false,
+        },
+    }
+}
+
+#[test]
+fn underlay_drops_only_exact_device_pixel_margins_on_the_worker() {
+    use tracedraw_core::geometry::{Rect as BoxMm, Size};
+    let doc = Arc::new(Document::new("crop", Size::new(20., 20.)));
+    let mut image = egui::ColorImage::filled([1169, 677], egui::Color32::WHITE);
+    image[(30, 30)] = egui::Color32::RED;
+    image[(1138, 646)] = egui::Color32::BLUE;
+    let mut source = test_seed(doc.clone(), Arc::new(image), doc.pages[0].id, 1);
+    source.key.offset = vec2(12., 400.);
+    source.key.zoom = 477.5;
+    let z = f64::from(source.key.zoom);
+    source.area = BoxMm::new(-42. / z, -247. / z, 1127. / z, 430. / z);
+    let next = super::Key { revision: 2, size: (1109, 617), ..source.key.clone() };
+    let area = BoxMm::new(-12. / z, -217. / z, 1097. / z, 400. / z);
+    let mut job = source.clone();
+    assert!(!job.matches(&next, BoxMm::new(-11. / z, -217. / z, 1098. / z, 400. / z)));
+    assert!(!job.matches(&super::Key { revision: 3, ..next.clone() }, area));
+    assert!(!job.matches(&super::Key { offset: vec2(12.25, 400.), ..next.clone() }, area));
+    assert!(!job.matches(&super::Key { wireframe: true, ..next.clone() }, area));
+    assert!(!job.matches(&super::Key { size: (1108, 617), ..next.clone() }, area));
+    assert!(job.matches(&next, area));
+    assert!(Arc::ptr_eq(&source.pixels, &job.pixels));
+    let opts = super::RenderOptions {
+        width: 1109, height: 617,
+        view: ViewTransform { zoom: z, origin_x: 12., origin_y: 400., stretch_y: 1. },
+        ..Default::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    assert!(job.clone().patch(&doc, &opts, None, &cancelled).is_none());
+    let result = job.patch(&doc, &opts, None, &cancel).unwrap();
+    assert_eq!(result.size, [1109, 617]);
+    assert_eq!(result[(0, 0)], egui::Color32::RED);
+    assert_eq!(result[(1108, 616)], egui::Color32::BLUE);
+    assert_eq!(source.pixels.size, [1169, 677]);
+}
+
+#[test]
+fn close_up_underlay_reuses_only_exact_reverse_moves() {
+    use tracedraw_core::{Color, Fill, Shape, ShapeId, ShapeKind, geometry::{Rect as BoxMm, Size}};
+    let polygon = |id, x, opacity| {
+        let mut shape = Shape::new(ShapeId(id), ShapeKind::Polygon {
+            rect: BoxMm::new(x, 0., x + 1.8, 1.1), points: 5, sharpness: 0.,
+            complex: None, bend: 0., twist: 0.,
+        });
+        shape.stroke = None;
+        shape.fill = Fill::Solid(Color::Gray { v: 0.3 });
+        shape.opacity = opacity;
+        shape
+    };
+    for (kind, zoom) in [
+        (ShapeKind::Rect { rect: BoxMm::new(0., 0., 2.25, 0.47), radius: 0.24, corners: None }, 477.5),
+        (ShapeKind::Group { children: vec![polygon(43, 0., 1.), polygon(44, 3.5, 0.78)] }, 207.44033813476563),
+    ] {
+        let mut old = Document::new("close up", Size::new(20., 20.));
+        let page = old.pages[0].id;
+        let mut shape = Shape::new(ShapeId(42), kind);
+        shape.stroke = None;
+        shape.fill = Fill::Solid(Color::Gray { v: 0.2 });
+        old.pages[0].layers[0].shapes.push(shape);
+        let mut new = old.clone();
+        new.pages[0].layers[0].shapes[0].transform_by(super::Affine::translate((0.1, 0.)));
+        let opts = super::RenderOptions {
+            width: 1109, height: 617,
+            view: ViewTransform { zoom, origin_x: 12., origin_y: 400., stretch_y: 1. },
+            ..Default::default()
+        };
+        let render = |doc: &Document| {
+            super::to_image(&tracedraw_render::render_page(doc, page, &opts).unwrap(), None)
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pixels = Arc::new(render(&old));
+        let old = Arc::new(old);
+        let new = Arc::new(new);
+        let conservative = single_translation(&old, &new, page, false).unwrap();
+        assert!(super::move_patches(&new, page, &opts, conservative.damage, None, &cancel, None).is_none());
+        let first = test_seed(old.clone(), pixels.clone(), page, 1);
+        let history = first.outgoing.clone();
+        let prepared = tracedraw_render::ProgressivePage::new(new.clone(), page);
+        let (moved, mode) = first.update(&new, &opts, &cancel, Some(&prepared)).unwrap();
+        assert_eq!(mode, "partial");
+        assert!(moved.pixels == render(&new).pixels);
+        let moved = Arc::new(moved);
+        let undo = || {
+            let mut seed = test_seed(new.clone(), moved.clone(), page, 2);
+            seed.incoming = history.clone();
+            seed
+        };
+        // The same key and inverse transform can occur on a different snapshot.
+        let mut unrelated = undo();
+        let mut other_old = old.clone();
+        let background = Fill::Solid(Color::Gray { v: 0.7 });
+        Arc::make_mut(&mut other_old).pages[0].background = Some(background.clone());
+        Arc::make_mut(&mut unrelated.doc).pages[0].background = Some(background);
+        unrelated.pixels = Arc::new(render(&unrelated.doc));
+        let (patched, mode) = unrelated.update(&other_old, &opts, &cancel, None).unwrap();
+        assert_eq!(mode, "partial");
+        assert_eq!(patched.pixels, render(&other_old).pixels);
+
+        let mut different = undo();
+        different.key.offset.x += 1.;
+        assert_eq!(different.update(&old, &opts, &cancel, None).unwrap().1, "partial");
+        let undo = undo();
+        let reverse = undo.outgoing.clone();
+        let (restored, mode) = undo.update(&old, &opts, &cancel, None).unwrap();
+        assert_eq!(mode, "reverse");
+        assert!(restored.pixels == pixels.pixels);
+        let mut redo = test_seed(old.clone(), Arc::new(restored), page, 3);
+        redo.incoming = reverse;
+        let (again, mode) = redo.update(&new, &opts, &cancel, None).unwrap();
+        assert_eq!(mode, "reverse");
+        assert!(again.pixels == moved.pixels);
+        let same = test_seed(old.clone(), pixels, page, 5);
+        assert_eq!(same.update(&old, &opts, &cancel, None).unwrap().1, "unchanged");
+    }
 }
 
 #[test]
@@ -498,7 +735,7 @@ fn underlay_requires_one_translation_and_identical_background() {
     old.pages[0].layers[0].shapes.push(shape);
     let mut new = old.clone();
     new.pages[0].layers[0].shapes[0].transform_by(super::Affine::translate((1., 0.)));
-    assert!(single_translation(&mut old, &new, page).is_some());
+    assert!(single_translation(&old, &new, page, true).is_some());
     let opts = super::RenderOptions {
         width: 100, height: 100,
         view: super::ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
@@ -510,16 +747,21 @@ fn underlay_requires_one_translation_and_identical_background() {
     let snapshot = Arc::new(old.clone());
     let pixels = Arc::new(render(&old));
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let patched = patch_underlay(snapshot.clone(), pixels.clone(), page, &new, &opts, &cancel)
+    let seed = test_seed(snapshot.clone(), pixels.clone(), page, 1);
+    let (patched, mode) = seed.update(&Arc::new(new.clone()), &opts, &cancel, None)
         .expect("the previous frame still owns both snapshots");
+    assert_eq!(mode, "partial");
     assert_eq!(patched.pixels, render(&new).pixels);
     assert_eq!(pixels.pixels, render(&old).pixels);
     assert!(*snapshot == old);
     new.pages[0].background = Some(Fill::Solid(Color::Gray { v: 0.4 }));
-    assert!(single_translation(&mut old, &new, page).is_none());
+    assert!(single_translation(&old, &new, page, true).is_none());
     new.pages[0].background = None;
+    new.pages[0].layers[0].shapes[0].opacity = 0.5;
+    assert!(!old.equal_except_transform(&new, page, 0, 0));
+    new.pages[0].layers[0].shapes[0].opacity = old.pages[0].layers[0].shapes[0].opacity;
     new.pages[0].layers[0].shapes[0].transform_by(super::Affine::scale(2.));
-    assert!(single_translation(&mut old, &new, page).is_none());
+    assert!(single_translation(&old, &new, page, true).is_none());
 }
 
 // While the worker switches from windowed detail back to a known
@@ -562,6 +804,7 @@ impl Direct {
             labels: Default::default(),
             background: Layers::default(),
             carry: None,
+            undo_pixels: Default::default(),
             detail: None,
             resident_zoom: None,
             shown_zoom: None,
@@ -1199,6 +1442,9 @@ impl Raster {
         let mut direct = previous
             .unwrap_or_else(|| {
                 let mut direct = Box::new(Direct::new(source));
+                if let Some(seed) = &carry {
+                    direct.undo_pixels = seed.outgoing.clone();
+                }
                 direct.carry = carry;
                 if let Some(labels) = labels {
                     direct.labels = labels;

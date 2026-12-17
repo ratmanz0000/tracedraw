@@ -2012,8 +2012,8 @@ pub(crate) fn move_damage_enabled() -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn translation_damage(
-    before: &Document, after: &Document, page: PageId, id: ShapeId, transform: Affine,
+pub(crate) fn translation_damage_with(
+    before: &Document, after: &Document, page: PageId, id: ShapeId, transform: Affine, tight: bool,
 ) -> Option<[tracedraw_core::geometry::Rect; 2]> {
     let [a, b, c, d, x, y] = transform.as_coeffs();
     if [a, b, c, d] != [1.0, 0.0, 0.0, 1.0] || !x.is_finite() || !y.is_finite() {
@@ -2050,7 +2050,7 @@ pub(crate) fn translation_damage(
         return None;
     }
     let reach = |doc: &Document| {
-        tracedraw_render::moved_reach(doc, &[id], Affine::IDENTITY, Affine::IDENTITY)
+        tracedraw_render::moved_reach_with(doc, &[id], Affine::IDENTITY, Affine::IDENTITY, tight)
     };
     Some([reach(before)?, reach(after)?])
 }
@@ -2797,13 +2797,13 @@ impl Raster {
             return None;
         }
         let before = before.upgrade()?;
-        let mut region = tracedraw_render::redraw_region(&before, doc, key.page)?;
+        let mut region = tracedraw_render::redraw_region_with(&before, doc, key.page, !key.wireframe)?;
         if let Some((ids, transform)) = &shown.preview {
             // The last displayed drag position can lie outside both the
             // start and the final position when the pointer reverses.
             let ids = ids.iter().copied().collect::<Vec<_>>();
-            region = region.union(tracedraw_render::moved_reach(
-                &before, &ids, Affine::IDENTITY, Affine::new(*transform),
+            region = region.union(tracedraw_render::moved_reach_with(
+                &before, &ids, Affine::IDENTITY, Affine::new(*transform), !key.wireframe,
             )?);
         }
         let grow = 2.0 / vt.zoom.max(1e-9);
@@ -2872,7 +2872,7 @@ impl Raster {
         if !ok {
             return None;
         }
-        let region = tracedraw_render::moved_reach(doc, ids, from, *to)?;
+        let region = tracedraw_render::moved_reach_with(doc, ids, from, *to, !key.wireframe)?;
         let grow = 2.0 / vt.zoom.max(1e-9);
         let region = region.inflate(grow, grow);
         let (w, h) = key.size;
@@ -4536,8 +4536,15 @@ impl Raster {
             let shared_underlay = self.extreme_underlay && !progressive_pan && !auto_preview
                 && window.is_none() && opts.preview.is_none() && opts.focus.is_none();
             #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
-            let underlay_seed = self.underlay_seed.take().filter(|seed|
-                shared_underlay && lut.is_none() && seed.matches(&key, picture_rect));
+            let underlay_seed = self.underlay_seed.clone().filter(|_| shared_underlay && lut.is_none())
+                .and_then(|mut seed| {
+                    let matches = seed.matches(&key, picture_rect);
+                    if edge_trace_enabled() {
+                        log::info!(target: "tracedraw::edge_trace",
+                            "underlay source revision={} matches={matches}", key.revision);
+                    }
+                    matches.then_some(seed)
+                });
             let prepared = ((shared_underlay || progressive_zoom || progressive_pan || auto_preview)
                 && opts.preview.is_none() && opts.focus.is_none())
                 .then(|| self.progressive_page.get_or_insert_with(|| {
@@ -4730,7 +4737,7 @@ impl Raster {
                 #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
                 let moved = moved.or_else(|| {
                     let seed = underlay_seed?;
-                    let patched = seed.patch(&doc, &opts, &gives_up);
+                    let patched = seed.patch(&doc, &opts, prepared.as_deref(), &gives_up);
                     if edge_trace_enabled() {
                         log::info!(target: "tracedraw::edge_trace",
                             "underlay patch job={trace_id} revision={trace_revision} reused={}", patched.is_some());
@@ -6050,6 +6057,12 @@ impl Raster {
             && (self.strict_sharp || l.key.zoom != key.zoom
                 || l.key.draft != key.draft || l.key.quality != key.quality));
         self.trim_retained_textures();
+        // A cancelled worker or an incompatible preview must not consume
+        // the only previous underlay. Release it on accepted replacement.
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        if self.extreme_underlay && key.preview.is_none() && key.focus.is_none() && !key.draft {
+            self.underlay_seed = None;
+        }
         self.key = Some(key);
         self.failed_key = None;
         self.picture_failed = false;
@@ -9678,7 +9691,7 @@ mod tests {
         let transform = Affine::translate((1.0, 0.0));
         let mut new = old.clone();
         new.pages[0].layers[0].shapes[0].transform_by(transform);
-        let damage = translation_damage(&old, &new, page, id, transform).unwrap();
+        let damage = translation_damage_with(&old, &new, page, id, transform, false).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let patches = move_patches(&new, page, &opts, damage, None, &cancel, None).unwrap();
         assert!(!patches.is_empty());
@@ -9687,7 +9700,7 @@ mod tests {
         let full = to_image(&tracedraw_render::render_page(&new, page, &opts).unwrap(), None);
         assert_eq!(patched.pixels, full.pixels);
         new.pages[0].layers[0].shapes[0].opacity = 0.5;
-        assert!(translation_damage(&old, &new, page, id, transform).is_none());
+        assert!(translation_damage_with(&old, &new, page, id, transform, false).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

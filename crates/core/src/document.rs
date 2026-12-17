@@ -9037,6 +9037,49 @@ impl Document {
             .ok_or(Error::PageNotFound(id))
     }
 
+    /// Compare snapshots while ignoring only one top-level object's transform.
+    /// The other objects and their order must match, even with duplicate ids.
+    pub fn equal_except_transform(
+        &self, other: &Self, page: PageId, layer: usize, shape: usize,
+    ) -> bool {
+        // Exhaustive patterns force new fields to participate in the comparison.
+        macro_rules! equal_except {
+            ($ty:ident, $a:expr, $b:expr, $skip:ident, $($field:ident),+ $(,)?) => {{
+                let $ty { $skip: _, $($field),+ } = $a;
+                $($field == &$b.$field)&&+
+            }};
+        }
+        fn pair<'a, T: PartialEq>(a: &'a [T], b: &'a [T], index: usize) -> Option<(&'a T, &'a T)> {
+            let (left, x, right) = (a.get(..index)?, a.get(index)?, a.get(index + 1..)?);
+            let (prefix, y, suffix) = (b.get(..index)?, b.get(index)?, b.get(index + 1..)?);
+            (left == prefix && right == suffix).then_some((x, y))
+        }
+
+        let Some(index) = self.pages.iter().position(|p| p.id == page) else { return false };
+        let Some((p, q)) = pair(&self.pages, &other.pages, index) else { return false };
+        let Some((l, m)) = pair(&p.layers, &q.layers, layer) else { return false };
+        let Some((a, b)) = pair(&l.shapes, &m.shapes, shape) else { return false };
+        equal_except!(
+            Document, self, other, pages,
+            title, ids, master, master_guides, master_guides_hidden, page_guides_hidden,
+            object_styles, defaults, color_styles, symbols, metadata, palette, palette_names,
+            time_tracker, saved_view, selection_groups, fonts, cmyk_profile, inks, comments,
+            gk42, data, layer_colors, find_hint,
+        ) && equal_except!(Page, p, q, layers, id, name, size, guides, background)
+            && equal_except!(
+                Layer, l, m, shapes, id, name, visible, printable, locked, scope, page_range,
+                in_front, desktop, guides,
+            )
+            && equal_except!(
+                Shape, a, b, transform, id, name, kind, fill, bitmap_alpha_fill, original_tiff,
+                stroke, visible, locked, opacity, shadow, overprint_fill, overprint_outline,
+                link, data, page_number, effects, wrap_text, wrap_style, style, node_types,
+                spline, spline_fixed, common_shape, uid, opacity_mask, group_look, scale_grid,
+                parked_effects, cmyk_bitmap, picture_inks, extra_fills, extra_strokes,
+                fill_looks, raster_fx, qr, fill_rule, content_link, toc_level, toc, live_area,
+            )
+    }
+
     pub fn page_mut(&mut self, id: PageId) -> Result<&mut Page> {
         self.pages
             .iter_mut()

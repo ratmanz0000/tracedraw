@@ -1404,7 +1404,7 @@ fn apply(
             let now = app.engine.revision();
             if result.is_ok() && rev.checked_add(1) == Some(now) {
                 let damage = old.and_then(|old| {
-                    crate::raster::translation_damage(&old, app.doc(), page, id, shift)
+                    crate::raster::translation_damage_with(&old, app.doc(), page, id, shift, !app.wireframe)
                 });
                 let mut raster = app.raster.borrow_mut();
                 raster.move_commit = Some((rev, now));
