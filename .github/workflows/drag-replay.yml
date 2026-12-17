@@ -1,0 +1,51 @@
+name: Isolated drag comparison
+on:
+  push:
+    branches: [codex/matrix-windows-14]
+    paths: ['.github/workflows/drag-replay.yml', 'scripts/drag_replay.rs']
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'ratmanz0000/tracedraw'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: ['7082110e4210b6cc3c16a9f066612969a357723f', '2f3d07dc7ac14b95d8c31e4e3c55db7c5c5efaa6']
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          path: subject
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Add identical pointer replay to the disposable checkout only
+        shell: pwsh
+        run: |
+          Copy-Item scripts/drag_replay.rs subject/apps/tracedraw/src/
+          $file = 'subject/apps/tracedraw/src/lib.rs'
+          $src = Get-Content -Raw $file
+          $marker = 'system_chars::take_into(raw_input);'
+          if ($src.Split($marker, [StringSplitOptions]::None).Count -ne 2) { throw 'unexpected input hook' }
+          $src.Replace($marker, "drag_replay::feed(ctx, raw_input);`n        $marker") + "`nmod drag_replay;`n" | Set-Content $file -Encoding utf8
+      - name: Build the test executable
+        working-directory: subject
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p tracedraw --bin tracedraw --features vello-draft -j 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: replay-${{ matrix.revision }}
+          path: subject/target/x86_64-pc-windows-msvc/release/tracedraw.exe
+          retention-days: 3
+          if-no-files-found: error
