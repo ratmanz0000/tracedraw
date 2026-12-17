@@ -33,6 +33,9 @@ pub(super) struct Direct {
     carry: Option<UnderlaySeed>,
     undo_pixels: ReturnSlot,
     detail: Option<Box<Raster>>,
+    // Moving Canvas into the next revision must not lose the identity
+    // of the detail pixels still displayed by the bridge.
+    transferred_window: std::sync::Weak<Document>,
     // Identity only. The canvas owns and invalidates the actual mip.
     resident_zoom: Option<(TextureId, f64)>,
     pub(super) shown_zoom: Option<f32>,
@@ -809,7 +812,27 @@ fn returning_mip_requires_a_live_registration_and_the_exact_device_scale() {
     assert!(!returning_mip(None, id, 0.5, 8.0));
 }
 
+#[test]
+fn transferred_bitmap_matches_only_the_original_window() {
+    let doc = Arc::new(Document::new("window", tracedraw_core::geometry::Size::new(10., 10.)));
+    let mut old = Direct::new(Source {
+        sampling: (true, false), instance: 1, page: PageId(1), revision: 1, complex_effects: false,
+    });
+    assert!(!old.matches_window(&doc));
+    old.transferred_window = Arc::downgrade(&doc);
+    assert!(old.matches_window(&doc));
+    assert!(!old.matches_window(&Arc::new((*doc).clone())));
+    assert_eq!(Arc::strong_count(&doc), 1);
+}
+
 impl Direct {
+    fn matches_window(&self, source: &Arc<Document>) -> bool {
+        self.canvas.bitmap_window().map_or_else(
+            || self.transferred_window.ptr_eq(&Arc::downgrade(source)),
+            |window| Arc::ptr_eq(window, source),
+        )
+    }
+
     fn move_picture(&self, view: &View, rect: Rect, ppp: f32) -> Option<&Frame> {
         let (old, area, scale, frame) = self.last.as_ref()?;
         (old.zoom == view.zoom && old.origin == view.origin && rect == *area && *scale == ppp)
@@ -828,6 +851,7 @@ impl Direct {
             carry: None,
             undo_pixels: Default::default(),
             detail: None,
+            transferred_window: Default::default(),
             resident_zoom: None,
             shown_zoom: None,
             settled: None,
@@ -1038,7 +1062,7 @@ impl Direct {
         if let Some(source) = window.filter(|_| returning.is_none()) {
             if self.detail.is_none() {
                 self.detail = self.bridge.as_deref().and_then(|old| {
-                    if !Arc::ptr_eq(old.canvas.bitmap_window()?, source) { return None; }
+                    if !old.matches_window(source) { return None; }
                     let previous = old.detail.as_deref()?;
                     let texture = previous.texture.as_ref()?;
                     let mut key = previous.key.clone()?;
@@ -1517,6 +1541,9 @@ impl Raster {
                         && old.canvas.can_transfer()
                     {
                         if old.canvas.reuse_upper(doc, change, page) {
+                            if let Some(window) = old.canvas.bitmap_window() {
+                                old.transferred_window = Arc::downgrade(window);
+                            }
                             direct.canvas = std::mem::take(&mut old.canvas);
                         } else if let Some(bounds) = tracedraw_render::extreme_scene::MapScene::upper_damage(
                             doc, page, change,
