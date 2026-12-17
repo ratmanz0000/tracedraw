@@ -7693,13 +7693,32 @@ impl App {
     }
 
     pub fn run(&mut self, cmd: Command) {
+        if matches!(&cmd, Command::TransformShapes { shapes, transform }
+            if shapes.len() == 1 && transform.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0])
+        {
+            self.release_move_snapshots();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let move_before = match &cmd {
             Command::TransformShapes { shapes, transform } if
                 shapes.len() == 1 && transform.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0]
                 && self.raster.borrow().has_move_seed(self.page, self.engine.revision()) =>
             {
-                Some((self.engine.shared_document(), self.engine.revision(), shapes[0], *transform))
+                let id = shapes[0];
+                // A renderer snapshot here would force copy-on-write for a
+                // matrix-only move. Preserve just the old paint extent.
+                let compact = self.engine.can_compact_move(id);
+                let old = (!compact).then(|| self.engine.shared_document());
+                let reach = compact.then(|| {
+                    let layers = self.doc().layers_for_page(self.page).ok()?;
+                    if layers.iter().flat_map(|l| &l.shapes).any(|s|
+                        s.holds_toc() || (s.id == id && (s.wrap_text || s.page_number.is_some())))
+                    {
+                        return None;
+                    }
+                    tracedraw_render::moved_reach(self.doc(), &[id], Affine::IDENTITY, Affine::IDENTITY)
+                }).flatten();
+                Some((old, reach, self.engine.revision(), id, *transform))
             }
             _ => None,
         };
@@ -7755,12 +7774,26 @@ impl App {
         let keep = self.edited_lines_kept(std::slice::from_ref(&cmd));
         let live_groups = self.live_groups_moved_in(&cmd);
         #[cfg(not(target_arch = "wasm32"))]
+        let move_trace = (matches!(&cmd, Command::TransformShapes { .. })
+            && crate::raster::edge_trace_enabled()).then(|| {
+            let doc = self.engine.shared_document();
+            (self.engine.revision(), std::sync::Arc::strong_count(&doc) - 1,
+                std::time::Instant::now())
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         let visibility_revision = matches!(&cmd, Command::SetLayerVisible { .. })
             .then(|| self.engine.revision());
         if let Err(e) = self.engine.run(&cmd) {
             self.status = format!("{}: {e}", cmd.label());
             self.repeat_refs.clear();
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((revision, owners, began)) = move_trace {
+            log::info!(target: "tracedraw::edge_trace",
+                "transform engine us={} compact={} owners={} revision={}",
+                began.elapsed().as_micros(), self.engine.last_move_since(revision).is_some(),
+                owners, self.engine.revision());
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(before) = visibility_revision.filter(|&r| r != self.engine.revision()) {
@@ -7819,10 +7852,21 @@ impl App {
         }
         self.repeat_refs.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((old, revision, id, transform)) = move_before {
+        if let Some((old, reach, revision, id, transform)) = move_before {
             let now = self.engine.revision();
             if revision.checked_add(1) == Some(now) {
-                let damage = crate::raster::translation_damage(&old, self.doc(), self.page, id, transform);
+                let damage = if let Some(old) = old {
+                    crate::raster::translation_damage(&old, self.doc(), self.page, id, transform)
+                } else if self.engine.last_move_since(revision) == Some(id) {
+                    reach.and_then(|a| {
+                        let b = tracedraw_render::moved_reach(
+                            self.doc(), &[id], Affine::IDENTITY, Affine::IDENTITY,
+                        )?;
+                        Some([a, b])
+                    })
+                } else {
+                    None
+                };
                 self.raster.borrow_mut().move_damage = damage.map(|damage| (now, damage));
             }
         }
@@ -10795,7 +10839,12 @@ impl App {
         // before swapping the document rather than looking it up afterwards.
         let resume_pen = self.pen_step_shown_on_current_page(step);
         let at = self.page_index_now();
-        let before = self.engine.shared_document();
+        let moved = self.engine.undo_move_target();
+        if moved.is_some() {
+            self.release_move_snapshots();
+        }
+        let before = (moved.is_none() && self.settings.undo_selects_changed)
+            .then(|| self.engine.shared_document());
         #[cfg(not(target_arch = "wasm32"))]
         let revision = self.engine.revision();
         let undone = match self.engine.undo() {
@@ -10824,7 +10873,7 @@ impl App {
                 self.resume_pen_step(step, true);
             }
             self.sync_layer_ranges(None);
-            self.select_changed_by_history(&before);
+            self.select_changed_by_history(before.as_deref(), moved);
         }
     }
 
@@ -10846,7 +10895,12 @@ impl App {
             self.prepare_shared_layer_editing();
         }
         let at = self.page_index_now();
-        let before = self.engine.shared_document();
+        let moved = self.engine.redo_move_target();
+        if moved.is_some() {
+            self.release_move_snapshots();
+        }
+        let before = (moved.is_none() && self.settings.undo_selects_changed)
+            .then(|| self.engine.shared_document());
         #[cfg(not(target_arch = "wasm32"))]
         let revision = self.engine.revision();
         let redone = match self.engine.redo() {
@@ -10872,7 +10926,7 @@ impl App {
                 self.resume_pen_step(self.engine.last_step_id(), false);
             }
             self.sync_layer_ranges(None);
-            self.select_changed_by_history(&before);
+            self.select_changed_by_history(before.as_deref(), moved);
         }
     }
 
@@ -10882,19 +10936,37 @@ impl App {
     /// a selection holding everything that changed, or inside it (a member
     /// of a group), stays, and so do layers picked in the Objects panel.
     /// Options > General > "Select what Undo changes" turns it off.
-    fn select_changed_by_history(&mut self, before: &tracedraw_core::Document) {
+    fn select_changed_by_history(
+        &mut self,
+        before: Option<&tracedraw_core::Document>,
+        moved: Option<ShapeId>,
+    ) {
         if !self.settings.undo_selects_changed
             || self.curve.is_some()
             || !self.selected_layers.is_empty()
         {
             return;
         }
-        let doc = self.engine.shared_document();
-        let changed: Vec<ShapeId> = self
-            .selectable_ids()
-            .into_iter()
-            .filter(|id| before.find_shape(*id) != doc.find_shape(*id))
-            .collect();
+        let doc = self.doc();
+        let changed: Vec<ShapeId> = if let Some(id) = moved {
+            if self.selection.contains(&id) || self.outside_clip_edit(id) {
+                return;
+            }
+            let Ok((layer, shape)) = doc.shape(id) else { return };
+            if crate::select_similar::holds_locked(shape)
+                || !self.page_layers().iter().any(|l| l.id == layer.id && !l.locked && self.layer_in_reach(l.id))
+            {
+                return;
+            }
+            vec![id]
+        } else if let Some(before) = before {
+            self.selectable_ids()
+                .into_iter()
+                .filter(|id| before.find_shape(*id) != doc.find_shape(*id))
+                .collect()
+        } else {
+            return;
+        };
         if changed.is_empty() {
             return;
         }
@@ -18498,6 +18570,29 @@ mod undo_selection_tests {
         app.select(vec![]);
         app.undo();
         assert!(app.selection.is_empty(), "off: Undo leaves the selection alone");
+    }
+
+    #[test]
+    fn compact_move_history_releases_cached_document_and_respects_selection_option() {
+        let mut app = App::headless();
+        let id = rect(&mut app, 20.);
+        app.select(vec![id]);
+        app.settings.undo_selects_changed = false;
+        let old = app.doc().shape(id).unwrap().1.transform;
+        let ptr = app.doc().pages[0].layers[0].shapes.as_ptr();
+        app.raster.borrow_mut().snapshot = Some(app.engine.shared_document());
+        app.nudge(Vec2::new(4., -2.));
+        assert_eq!(app.engine.undo_move_target(), Some(id));
+        let moved = app.doc().shape(id).unwrap().1.transform;
+        assert_ne!(old, moved);
+        app.select(Vec::new());
+        app.undo();
+        assert_eq!(app.doc().shape(id).unwrap().1.transform, old);
+        assert!(app.selection.is_empty());
+        app.redo();
+        assert_eq!(app.doc().shape(id).unwrap().1.transform, moved);
+        assert!(app.selection.is_empty());
+        assert_eq!(ptr, app.doc().pages[0].layers[0].shapes.as_ptr());
     }
 }
 

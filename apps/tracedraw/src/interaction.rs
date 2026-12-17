@@ -569,6 +569,14 @@ pub(crate) struct PickBlocks {
 
 const PICK_BLOCK: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuideTarget {
+    Guide,
+    Selection,
+    Outline,
+    NearbyOutline,
+}
+
 #[test]
 fn picking_keeps_order_and_invalidates_cached_rejections_after_edit() {
     let mut app = App::headless();
@@ -965,24 +973,25 @@ impl App {
             if skip(s.id) {
                 continue;
             }
-            // The cheap reject first, from boxes measured once per change
-            // of the drawing (#3559): `shape_hit` starts with the same
-            // ask but works the box out per object per pointer move. Not
-            // while a symmetry group is edited: its members are picked,
-            // and their boxes are not the group's.
-            if members.is_none() {
-                if let Some(b) = self.plain_bounds_cached(s) {
-                    let half = outline_reach(s, s.transform);
-                    if !b.inflate(tol + half, tol + half).contains(p) {
-                        continue;
-                    }
-                }
-            }
-            if self.shape_hit(s, p, tol) {
+            if self.pick_shape_hit(s, p, tol, members.is_none()) {
                 return Some(self.blend_end_under_steps(s, p, tol, &skip).unwrap_or(s.id));
             }
         }
         None
+    }
+
+    // The cached reject is valid outside symmetry editing, where a
+    // member may be picked beyond the group's own bounds.
+    fn pick_shape_hit(&self, s: &tracedraw_core::Shape, p: Point, tol: f64, cached: bool) -> bool {
+        if cached {
+            if let Some(b) = self.plain_bounds_cached(s) {
+                let half = outline_reach(s, s.transform);
+                if !b.inflate(tol + half, tol + half).contains(p) {
+                    return false;
+                }
+            }
+        }
+        self.shape_hit(s, p, tol)
     }
 
     /// A press on the steps of the blend that `s` starts, away from `s`
@@ -1039,33 +1048,57 @@ impl App {
     /// symmetry is edited, as [`Self::hit_test`].
     pub fn pick_at(&self, p: Point) -> Option<ShapeId> {
         crate::frame_mark("before object pick");
-        let hit = self.hit_test(p);
-        crate::frame_mark("object hit test");
         if self.focus_shape_on_page().is_some() || self.symmetry_edit.is_some() {
+            let hit = self.hit_test(p);
+            crate::frame_mark("object hit test");
             return hit;
         }
-        let shadowed = |id: ShapeId| {
-            let top = self.doc().top_level_of(id).unwrap_or(id);
-            self.doc()
-                .find_shape(top)
-                .is_some_and(|s| s.shadow.is_some_and(|sh| sh.opacity > 0.0))
-        };
-        if hit.is_some_and(shadowed) {
+        // Keep references only to casters above the first hit. In the
+        // common case there is no allocation, second scan or ID lookup.
+        let tol = self.object_pick_tol();
+        let mut casters = Vec::new();
+        let mut hit = None;
+        let mut blend = false;
+        for s in self.pick_candidates(p, tol, true) {
+            let casts = s.shadow.is_some_and(|sh| sh.opacity > 0.0);
+            if self.pick_shape_hit(s, p, tol, true) {
+                if let Some(end) = self.blend_end_under_steps(s, p, tol, &|_| false) {
+                    // The endpoint can be behind the start. Preserve the
+                    // exact stack order for this exceptional pick.
+                    hit = Some(end);
+                    blend = true;
+                } else {
+                    hit = Some(s.id);
+                    if casts {
+                        casters.clear();
+                    }
+                }
+                break;
+            }
+            if casts {
+                casters.push(s);
+            }
+        }
+        crate::frame_mark("object hit test");
+        if !blend && casters.is_empty() {
+            return hit;
+        }
+        if blend && hit.and_then(|id| self.doc().find_shape(id))
+            .is_some_and(|s| s.shadow.is_some_and(|sh| sh.opacity > 0.0))
+        {
             return hit;
         }
         let mut shadows = self.pick_shadows.borrow_mut();
         shadows.prepare(self.engine.instance(), self.engine.revision());
-        let result = self.pick_candidates(p, self.object_pick_tol(), true)
-            .find_map(|s| {
-                if Some(s.id) == hit {
-                    hit
-                } else {
-                    shadows.covers(s, p).then_some(s.id)
-                }
-            })
-            .or(hit);
+        let result = if blend {
+            self.pick_candidates(p, tol, true)
+                .take_while(|s| Some(s.id) != hit)
+                .find(|s| shadows.covers(s, p))
+        } else {
+            casters.into_iter().find(|s| shadows.covers(s, p))
+        };
         crate::frame_mark("shadow hit test");
-        result
+        result.map(|s| s.id).or(hit)
     }
 
     /// `s` (in page space) is under `p` within `tol` page units: text,
@@ -1457,15 +1490,19 @@ impl App {
         let Some(top) = self.pick_at(p) else {
             return Vec::new();
         };
+        self.hit_chain_from(top, p)
+    }
+
+    fn hit_chain_from(&self, top: ShapeId, p: Point) -> Vec<ShapeId> {
         let tol = self.object_pick_tol();
         let mut chain = vec![top];
         let Ok((_, s)) = self.doc().shape(top) else {
             return chain;
         };
-        let mut current = s.clone();
-        while let Some(c) = self.children_hit(&current, p, tol).into_iter().next() {
+        let mut child = self.children_hit(s, p, tol).into_iter().next();
+        while let Some(c) = child {
             chain.push(c.id);
-            current = c;
+            child = self.children_hit(&c, p, tol).into_iter().next();
         }
         chain
     }
@@ -1487,15 +1524,21 @@ impl App {
         if self.guide_rotate.is_some() && (self.guide_rotate_handle_at(p) || self.guide_pivot_at(p)) {
             return true;
         }
-        if self.over_selection(p) == Some(true) {
-            return false;
+        self.guide_target(p) == GuideTarget::Guide
+    }
+
+    /// Resolve guide priority and selection feedback from the same hit.
+    pub(crate) fn guide_target(&self, p: Point) -> GuideTarget {
+        let chain = self.hit_chain(p);
+        if chain.iter().any(|id| self.selection.contains(id)) {
+            return GuideTarget::Selection;
         }
         let fill_open = self.doc().metadata.fill_open_curves;
         // As far from the outline as the guideline itself is picked: a
         // line on a guideline is taken wherever the guideline would be
         // (#4651: a click just beside a thin line took the guideline).
         let tol = self.object_pick_tol().max(crate::guides::GUIDE_PICK_PX / self.view.zoom.max(1e-6) as f64);
-        let near = self.hit_chain(p).last().copied().or_else(|| {
+        let near = chain.last().copied().or_else(|| {
             self.page_layers()
                 .into_iter()
                 .rev()
@@ -1527,7 +1570,14 @@ impl App {
                     .segments()
                     .any(|seg| seg.nearest(p, 1e-6).distance_sq.sqrt() <= tol)
             });
-        !on_outline
+        if !on_outline {
+            GuideTarget::Guide
+        } else if chain.is_empty() {
+            // Within the wider guide tolerance but outside the object tolerance.
+            GuideTarget::NearbyOutline
+        } else {
+            GuideTarget::Outline
+        }
     }
 
     /// Whether a Pick press at `p` lands on what is selected: `None`
@@ -1538,8 +1588,11 @@ impl App {
         if self.selection.is_empty() {
             return self.hit_test(p).map(|_| false);
         }
-        let chain = self.hit_chain(p);
-        (!chain.is_empty()).then(|| chain.iter().any(|id| self.selection.contains(id)))
+        let top = self.pick_at(p)?;
+        if self.selection.contains(&top) {
+            return Some(true);
+        }
+        Some(self.hit_chain_from(top, p).iter().skip(1).any(|id| self.selection.contains(id)))
     }
 
     /// Whether a selected object lies under `p`, also one hidden behind

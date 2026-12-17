@@ -38,6 +38,72 @@ use tracedraw_render::{
     render_page_cancellable, render_page_on_one_thread_cancellable, visit_progressive_page,
 };
 
+impl crate::app::App {
+    /// Drop UI references to the document before an in-place translation.
+    /// Keep displayed pixels and all worker-owned snapshots alive. A busy
+    /// worker still forces copy-on-write, protecting its immutable input.
+    pub(crate) fn release_move_snapshots(&self) {
+        let doc = self.engine.document();
+        if let Ok(mut snap) = self.page_snapshot.try_borrow_mut() {
+            if snap.as_ref().is_some_and(|(_, d)| std::ptr::eq(d.as_ref(), doc)) {
+                *snap = None;
+            }
+        }
+        if let Ok(mut raster) = self.raster.try_borrow_mut() {
+            raster.release_move_sources(doc, self.page);
+        }
+        if let Ok(mut pages) = self.page_rasters.try_borrow_mut() {
+            for (&page, raster) in pages.iter_mut() {
+                raster.release_move_sources(doc, page);
+            }
+        }
+    }
+}
+
+impl Raster {
+    fn release_move_sources(&mut self, doc: &Document, _page: PageId) {
+        if self.snapshot.as_deref().is_some_and(|d| std::ptr::eq(d, doc)) {
+            self.snapshot = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.progressive_page.as_ref().is_some_and(|p| p.matches(doc, _page)) {
+                self.progressive_page = None;
+            }
+            // A drag backdrop is private to the just-completed preview.
+            self.drag_backdrop = None;
+            self.drag_backdrop_blocked = false;
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn releasing_move_sources_keeps_worker_and_other_documents_alive() {
+    use std::sync::Arc;
+    let app = crate::app::App::headless();
+    let worker = app.engine.shared_document();
+    let owners = Arc::strong_count(&worker);
+    let other = Arc::new((*worker).clone());
+    *app.page_snapshot.borrow_mut() = Some((app.engine.revision(), worker.clone()));
+    {
+        let mut raster = app.raster.borrow_mut();
+        raster.snapshot = Some(worker.clone());
+        raster.progressive_page = Some(Arc::new(tracedraw_render::ProgressivePage::new(
+            worker.clone(), app.page,
+        )));
+        raster.drag_backdrop = Some(Arc::new(tracedraw_render::DragBackdrop::new(
+            worker.clone(), app.page, &RenderOptions::default(),
+        )));
+    }
+    app.release_move_snapshots();
+    assert_eq!(Arc::strong_count(&worker), owners);
+    assert!(std::ptr::eq(worker.as_ref(), app.engine.document()));
+    app.raster.borrow_mut().snapshot = Some(other.clone());
+    app.release_move_snapshots();
+    assert_eq!(Arc::strong_count(&other), 2);
+}
+
 /// How long the view must rest, seconds, before a moved view is
 /// rendered anew instead of showing the last render moved into place.
 pub const SETTLE_SECONDS: f64 = 0.12;

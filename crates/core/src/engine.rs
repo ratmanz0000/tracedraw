@@ -1,12 +1,8 @@
 //! The engine owns a document and its history.
 //!
-//! History is snapshot-based: each step keeps one copy of the drawing, the
-//! state on the other side of it (on the undo stack the drawing before the
-//! step, on the redo stack the drawing after it). Undo and Redo swap that
-//! copy with the drawing, so they copy nothing, and an edit copies the
-//! drawing once (#345: two or three copies per edit made every change of
-//! a large drawing slow). A delta-based history can replace it later
-//! without changing this API.
+//! Most steps swap a snapshot with the drawing (#345). A translation
+//! with no dependent edits stores only the exact affine on the other
+//! side of the step. Mixed groups expand such a step before merging.
 //!
 //! The drawing and the copies are shared ([`Arc`]): a render on another
 //! thread takes the drawing as it stands for nothing
@@ -19,6 +15,21 @@ use crate::{Document, Error, Result};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
+enum HistoryState {
+    Snapshot(Arc<Document>),
+    Move(ShapeId, crate::Affine),
+}
+
+impl HistoryState {
+    fn target(&self) -> Option<ShapeId> {
+        match self {
+            Self::Move(id, _) => Some(*id),
+            Self::Snapshot(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct HistoryEntry {
     label: &'static str,
     /// The step's identity, unique in this engine (see
@@ -26,7 +37,7 @@ struct HistoryEntry {
     id: u64,
     /// The drawing on the other side of the step: before it on the undo
     /// stack, after it on the redo stack.
-    other: Arc<Document>,
+    other: HistoryState,
     /// About how much memory `other` holds of its own (see
     /// [`snapshot_bytes`]), for the history's memory limit.
     bytes: usize,
@@ -34,6 +45,8 @@ struct HistoryEntry {
 
 #[derive(Debug)]
 pub struct Engine {
+    last_move: Option<(u64, ShapeId)>,
+    independent_text: std::sync::atomic::AtomicU64,
     doc: Arc<Document>,
     /// Result of the latest read-only selection command, consumed by its view.
     selection_result: Option<Vec<ShapeId>>,
@@ -265,6 +278,8 @@ impl Default for Engine {
 impl Engine {
     pub fn new(doc: Document) -> Self {
         let mut e = Engine {
+            last_move: None,
+            independent_text: std::sync::atomic::AtomicU64::new(u64::MAX),
             doc: Arc::new(doc),
             selection_result: None,
             undo: Vec::new(),
@@ -402,6 +417,8 @@ impl Engine {
     pub fn replace(&mut self, doc: Document) {
         self.selection_result = None;
         self.doc = Arc::new(doc);
+        self.last_move = None;
+        self.independent_text.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         self.ids_ahead = None;
         let uid_state = &mut self.uid_state;
         let doc = Arc::make_mut(&mut self.doc);
@@ -416,6 +433,100 @@ impl Engine {
         self.revision += 1;
         self.saved_revision = self.revision;
         self.step_revision = u64::MAX;
+    }
+
+    /// The only field changed by a compact move is the top-level affine.
+    /// Exclude carried gradients, effects and any document in which
+    /// settling a transform could change another object's text.
+    pub fn can_compact_move(&self, id: ShapeId) -> bool {
+        use crate::{Shape, ShapeKind};
+        use std::sync::atomic::Ordering::Relaxed;
+        fn plain(s: &Shape) -> bool {
+            s.effects.is_empty() && s.parked_effects.is_empty()
+                && !matches!(s.fill, crate::Fill::Fountain(_))
+                && match &s.kind {
+                    ShapeKind::Group { children } => children.iter().all(plain),
+                    ShapeKind::ClipFrame { .. } => false,
+                    _ => true,
+                }
+        }
+        fn independent(s: &Shape) -> bool {
+            match &s.kind {
+                ShapeKind::Text { frame, on_path, .. } => frame.is_none()
+                    && on_path.as_ref().is_none_or(|path| path.source.is_none())
+                    && s.content_link.is_none(),
+                ShapeKind::Group { children } => children.iter().all(independent),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    independent(frame) && contents.iter().all(independent)
+                }
+                _ => true,
+            }
+        }
+        if !self.doc.shape(id).is_ok_and(|(_, s)| plain(s)) {
+            return false;
+        }
+        if self.independent_text.load(Relaxed) != self.revision {
+            if !self.doc.all_layers().all(|l| l.shapes.iter().all(independent)) {
+                return false;
+            }
+            self.independent_text.store(self.revision, Relaxed);
+        }
+        true
+    }
+
+    pub fn undo_move_target(&self) -> Option<ShapeId> {
+        self.undo.last()?.other.target()
+    }
+
+    pub fn redo_move_target(&self) -> Option<ShapeId> {
+        self.redo.last().or_else(|| self.held_redo().last())?.other.target()
+    }
+
+    pub fn last_move_since(&self, revision: u64) -> Option<ShapeId> {
+        self.last_move.and_then(|(end, id)| {
+            (revision.checked_add(1) == Some(end) && self.revision == end).then_some(id)
+        })
+    }
+
+    fn note_move(&mut self, id: ShapeId) {
+        self.last_move = Some((self.revision, id));
+        self.independent_text.store(self.revision, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn compact_bytes(&self) -> usize {
+        if self.max_history_bytes == usize::MAX || self.preview.is_some() {
+            0
+        } else {
+            std::mem::size_of::<HistoryEntry>()
+        }
+    }
+
+    /// A subsequent amendment or mixed group can change anything. Rebuild
+    /// the state before the first move from the nearest later snapshot.
+    fn expand_move(&mut self, first: usize) {
+        let Some(entries) = self.undo.get(first..) else { return };
+        if entries.first().and_then(|e| e.other.target()).is_none() {
+            return;
+        }
+        let count = entries.iter().take_while(|e| e.other.target().is_some()).count();
+        let source = match entries.get(count).map(|e| &e.other) {
+            Some(HistoryState::Snapshot(d)) => d,
+            _ => &self.doc,
+        };
+        let mut doc = (**source).clone();
+        for e in entries.iter().take(count).rev() {
+            if let HistoryState::Move(id, transform) = &e.other {
+                if let Ok(s) = doc.shape_mut(*id) {
+                    s.transform = *transform;
+                }
+            }
+        }
+        self.undone_bytes = None;
+        let bytes = self.bytes_of(&doc);
+        if let Some(entry) = self.undo.get_mut(first) {
+            entry.other = HistoryState::Snapshot(Arc::new(doc));
+            entry.bytes = bytes;
+        }
     }
 
     /// Apply a command and record it. A failing command leaves the document
@@ -449,6 +560,30 @@ impl Engine {
             return cmd.apply(self.doc_mut());
         }
         let before_rev = self.revision;
+        if let Command::TransformShapes { shapes, transform } = cmd {
+            let [a, b, c, d, x, y] = transform.as_coeffs();
+            if let Some(target) = shapes.first().filter(|id| {
+                shapes.len() == 1
+                    && [a, b, c, d] == [1., 0., 0., 1.]
+                    && x.is_finite()
+                    && y.is_finite()
+                    && self.can_compact_move(**id)
+            }) {
+                let old = self.doc.shape(*target)?.1.transform;
+                // No text flow target, linked text, new IDs or carried effects.
+                cmd.apply(self.doc_mut())?;
+                let id = self.next_step;
+                self.next_step += 1;
+                self.undone_bytes = None;
+                self.undo.push(HistoryEntry {
+                    label, id, other: HistoryState::Move(*target, old), bytes: self.compact_bytes(),
+                });
+                self.finish_step();
+                self.note_single_shape_edit(*target, before_rev);
+                self.note_move(*target);
+                return Ok(());
+            }
+        }
         let isolated = isolated_text_shape(&self.doc, cmd);
         let single = isolated.or_else(|| single_shape_paint_or_link(&self.doc, cmd));
         let palette_only = matches!(cmd, Command::SetDocumentPalette { .. });
@@ -469,7 +604,7 @@ impl Engine {
         self.undo.push(HistoryEntry {
             label,
             id,
-            other: before,
+            other: HistoryState::Snapshot(before),
             bytes,
         });
         self.finish_step();
@@ -526,7 +661,7 @@ impl Engine {
         self.undo.push(HistoryEntry {
             label,
             id,
-            other: before,
+            other: HistoryState::Snapshot(before),
             bytes,
         });
         self.finish_step();
@@ -552,6 +687,7 @@ impl Engine {
         if self.undo.is_empty() {
             return self.run(cmd);
         }
+        self.expand_move(self.undo.len() - 1);
         let before_rev = self.revision;
         // Isolated text edits (typing characters or changing span styles on an
         // unlinked, non-wrapping text object) cannot fail once the shape is
@@ -641,6 +777,7 @@ impl Engine {
                 return self.amend(cmd);
             }
         }
+        self.expand_move(self.undo.len() - 1);
         // One curve's outline replaced: changed in place, as in
         // [`Self::amend`] (#4904).
         if let [cmd] = cmds {
@@ -704,6 +841,12 @@ impl Engine {
         };
         if let Some(first) = first.filter(|&i| i < self.undo.len()) {
             let last = self.undo.last().map(|e| e.id).unwrap_or(0);
+            if self.undo.len() > first + 1 {
+                let target = self.undo.get(first).and_then(|e| e.other.target());
+                if target.is_some() && self.undo.iter().skip(first + 1).any(|e| e.other.target() != target) {
+                    self.expand_move(first);
+                }
+            }
             self.undo.truncate(first + 1);
             if let Some(e) = self.undo.last_mut() {
                 e.label = label;
@@ -727,7 +870,7 @@ impl Engine {
     /// Put `snapshot` in place of the drawing, keeping the id counters, the
     /// time tracker and the saved view (they never rewind); the drawing it replaced is
     /// returned, for the other stack.
-    fn swap_in(&mut self, snapshot: Arc<Document>) -> Arc<Document> {
+    fn swap_in(&mut self, snapshot: HistoryState) -> HistoryState {
         let mut slot = snapshot;
         self.swap_slot(&mut slot);
         slot
@@ -735,8 +878,22 @@ impl Engine {
 
     /// [`Self::swap_in`] with the copy in `slot`, which then holds the
     /// drawing it replaced.
-    fn swap_slot(&mut self, slot: &mut Arc<Document>) {
+    fn swap_slot(&mut self, slot: &mut HistoryState) {
         self.selection_result = None;
+        let slot = match slot {
+            HistoryState::Snapshot(doc) => doc,
+            HistoryState::Move(id, transform) => {
+                // Mixed groups and amendments expand their first move before
+                // any other change, so this ID is present on both sides.
+                if let Ok(shape) = self.doc_mut().shape_mut(*id) {
+                    std::mem::swap(&mut shape.transform, transform);
+                    self.revision += 1;
+                    self.single_shape_run = None;
+                    self.note_move(*id);
+                }
+                return;
+            }
+        };
         let ids = self.ids_ahead.take().unwrap_or_else(|| self.doc.ids().clone());
         let tracker = self.doc.time_tracker.clone();
         let saved_view = self.doc.saved_view;
@@ -767,7 +924,7 @@ impl Engine {
     pub fn undo(&mut self) -> Result<&'static str> {
         let mut e = self.undo.pop().ok_or(Error::NothingToUndo)?;
         self.swap_slot(&mut e.other);
-        self.undone_bytes = Some(e.bytes);
+        self.undone_bytes = e.other.target().is_none().then_some(e.bytes);
         let label = e.label;
         self.redo.push(e);
         Ok(label)
@@ -876,8 +1033,10 @@ impl Engine {
                 .map_or(self.undo.len(), |i| i + 1),
         };
         for i in first..self.undo.len() {
-            let snapshot = Arc::clone(&self.undo[i].other);
-            let bytes = self.bytes_of(&snapshot);
+            let bytes = match &self.undo[i].other {
+                HistoryState::Snapshot(d) => self.bytes_of(&Arc::clone(d)),
+                HistoryState::Move(_, _) => self.compact_bytes(),
+            };
             self.undo[i].bytes = bytes;
         }
         self.trim_history();
@@ -1207,6 +1366,25 @@ mod tests {
             transform: Affine::translate((5.0, 0.0)),
         })
         .unwrap();
+        assert_eq!(refreshes_for_test(true), 0, "no frame can depend on this move");
+        let text = e.new_shape_id();
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(text, ShapeKind::Text {
+                spans: vec![crate::document::TextSpan::new("text", "Sans", 12.0)],
+                origin: crate::Point::new(0., 0.),
+                frame: Some(crate::Size::new(50., 10.)),
+                align: crate::document::TextAlign::Left,
+                para: Default::default(),
+                on_path: None,
+            }),
+        }).unwrap();
+        refreshes_for_test(true);
+        assert!(!e.can_compact_move(id));
+        e.run(&Command::TransformShapes {
+            shapes: vec![id],
+            transform: Affine::translate((5.0, 0.0)),
+        }).unwrap();
         assert_eq!(refreshes_for_test(true), 1, "a move still refreshes");
         e.run_batch(
             "Fill and move",
@@ -1223,6 +1401,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refreshes_for_test(true), 1, "one mover refreshes a batch");
+    }
+
+    #[test]
+    fn compact_moves_keep_the_layer_and_restore_exact_group_transforms() {
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let id = e.new_shape_id();
+        let child = Shape::new(e.new_shape_id(), ShapeKind::Group { children: vec![] });
+        let shape = Shape::new(id, ShapeKind::Group { children: vec![child] });
+        e.run(&Command::AddShape { layer, shape }).unwrap();
+        let ptr = |e: &Engine| e.document().pages[0].layers[0].shapes.as_ptr();
+        let base = ptr(&e);
+        let cmd = Command::TransformShapes { shapes: vec![id], transform: crate::Affine::translate((0.1, 0.2)) };
+        let rev = e.revision();
+        let mark = e.begin_group();
+        e.run(&cmd).unwrap();
+        e.end_group(mark, "Move");
+        assert_eq!(e.last_move_since(rev), Some(id));
+        assert_eq!(e.undo_move_target(), Some(id));
+        e.undo().unwrap();
+        assert_eq!(e.redo_move_target(), Some(id));
+        assert_eq!(e.document().shape(id).unwrap().1.transform, crate::Affine::IDENTITY);
+        e.redo().unwrap();
+        assert_eq!(ptr(&e), base);
+        let moved = e.document().clone();
+        e.begin_preview();
+        e.run(&cmd).unwrap();
+        e.withdraw_preview();
+        assert_eq!(e.document(), &moved);
+        let mark = e.begin_group();
+        e.run(&cmd).unwrap();
+        e.run(&Command::SetTitle { title: "changed".into() }).unwrap();
+        e.end_group(mark, "Mixed");
+        e.undo().unwrap();
+        assert_eq!(e.document(), &moved);
+        e.run(&cmd).unwrap();
+        e.amend(&Command::SetTitle { title: "amended".into() }).unwrap();
+        e.undo().unwrap();
+        assert_eq!(e.document(), &moved);
     }
 
     /// #3440: the drawing a render takes is shared, not copied, and an
@@ -1851,7 +2068,21 @@ mod tests {
             (a.clone(), b.clone())
         };
         let (now_a, now_b) = pictures(e.document());
-        let (was_a, was_b) = pictures(&e.undo[1].other);
+        e.undo().unwrap();
+        let (was_a, was_b) = pictures(e.document());
+        e.redo().unwrap();
+        // Also exercise ordinary history, whose retained snapshot must
+        // share the bytes with the current picture as before.
+        e.run(&Command::TransformShapes {
+            shapes: vec![id],
+            transform: crate::Affine::rotate(0.25),
+        }).unwrap();
+        let HistoryState::Snapshot(snapshot) = &e.undo.last().unwrap().other else {
+            panic!("expected a snapshot for rotation");
+        };
+        let (snap_a, snap_b) = pictures(snapshot);
+        assert!(SharedBytes::ptr_eq(&now_a, &snap_a));
+        assert!(SharedBytes::ptr_eq(&now_b, &snap_b));
         assert!(SharedBytes::ptr_eq(&now_a, &png));
         assert!(SharedBytes::ptr_eq(&now_a, &was_a));
         assert!(SharedBytes::ptr_eq(&now_b, &was_b));
@@ -1930,7 +2161,7 @@ mod tests {
             engine.undo.push(HistoryEntry {
                 label: "test",
                 id,
-                other: snapshot.clone(),
+                other: HistoryState::Snapshot(snapshot.clone()),
                 bytes: 100,
             });
         }

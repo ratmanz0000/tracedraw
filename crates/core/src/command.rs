@@ -1643,11 +1643,11 @@ impl Command {
                 // or a clip frame takes it in its parent's space.
                 let mut local = Vec::with_capacity(shapes.len());
                 for id in shapes {
-                    any(doc, *id)?;
+                    // Both lookups validate the target before any mutation.
                     let (t, parent) = if doc.shape(*id).is_ok() {
                         (*transform, Affine::IDENTITY)
                     } else {
-                        let parent = doc.parent_transform(*id).unwrap_or(Affine::IDENTITY);
+                        let parent = doc.parent_transform(*id).ok_or(Error::ShapeNotFound(*id))?;
                         let det = parent.determinant();
                         if !det.is_finite() || det.abs() < 1e-12 {
                             return Err(Error::ShapeNotFound(*id));
@@ -3524,6 +3524,22 @@ fn take_out(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transform_checks_all_targets_before_moving_any() {
+        let mut doc = Document::new("t", Size::new(100.0, 100.0));
+        let id = ShapeId(1);
+        doc.pages[0].layers[0].shapes.push(Shape::new(
+            id,
+            ShapeKind::Group { children: Vec::new() },
+        ));
+        let cmd = Command::TransformShapes {
+            shapes: vec![id, ShapeId(2)],
+            transform: Affine::translate((3.0, 1.0)),
+        };
+        assert!(matches!(cmd.apply(&mut doc), Err(Error::ShapeNotFound(_))));
+        assert_eq!(doc.shape(id).unwrap().1.transform, Affine::IDENTITY);
+    }
+
     /// Master pages (#4733): A for every page with facing left and right
     /// layers, B based on A; a page shows only its own master page's
     /// layers and the master layers of no master page; pages added after

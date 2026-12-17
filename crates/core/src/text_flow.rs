@@ -410,6 +410,16 @@ fn collect<'a>(shapes: &'a [Shape], parent: Affine, visible: bool, out: &mut Vec
     }
 }
 
+// Match the targets of store, including nested frames. Without a
+// target even a wrap obstacle cannot change any stored flow.
+fn has_flow_target(shapes: &[Shape]) -> bool {
+    shapes.iter().any(|s| match &s.kind {
+        ShapeKind::Text { frame: Some(_), on_path: None, .. } => true,
+        ShapeKind::Group { children } => has_flow_target(children),
+        _ => false,
+    })
+}
+
 fn layers_items(layers: &[Layer]) -> Vec<Item<'_>> {
     let mut out = Vec::new();
     for l in layers {
@@ -627,25 +637,19 @@ impl Document {
         #[cfg(test)]
         refreshes_for_test_bump();
         let start = self.metadata.grid.baseline_start;
-        let mut all: Vec<Vec<Option<FrameFlow>>> = Vec::new();
-        for page in &self.pages {
-            all.push(flows(
-                &layers_items(&page.layers),
-                Some(page.size.height),
-                start,
-            ));
-        }
-        let master = flows(&layers_items(&self.master), None, start);
-        for (page, f) in self.pages.iter_mut().zip(all) {
-            let mut it = f.into_iter();
-            for l in &mut page.layers {
+        let refresh = |layers: &mut [Layer], height| {
+            if !layers.iter().any(|l| has_flow_target(&l.shapes)) {
+                return;
+            }
+            let mut it = flows(&layers_items(layers), height, start).into_iter();
+            for l in layers {
                 store(&mut l.shapes, &mut it);
             }
+        };
+        for page in &mut self.pages {
+            refresh(&mut page.layers, Some(page.size.height));
         }
-        let mut it = master.into_iter();
-        for l in &mut self.master {
-            store(&mut l.shapes, &mut it);
-        }
+        refresh(&mut self.master, None);
     }
 }
 
@@ -797,6 +801,12 @@ mod tests {
             },
         );
         below.wrap_text = true;
+        assert!(!has_flow_target(std::slice::from_ref(&below)));
+        let nested = Shape::new(
+            ShapeId(6),
+            ShapeKind::Group { children: vec![frame.clone()] },
+        );
+        assert!(has_flow_target(&[nested]));
         let mut above = below.clone();
         above.id = ShapeId(3);
         let mut off = above.clone();

@@ -241,31 +241,45 @@ fn pick_cursor(app: &App, pos: Option<Pos2>) -> Option<ToolCursor> {
     }
     // A guideline over an object that is not selected takes the press,
     // so its arrows show there (#2640).
-    let guides = app.page_guides();
-    let guide = app
-        .guide_at(p)
-        .and_then(|i| guides.get(i))
+    let guide = app.guide_at(p)
+        .and_then(|i| app.page_guide_slice().get(i))
         .filter(|g| !g.locked);
     if app.selection.is_empty() {
         return guide.map(|g| across_guide(&g.line));
     }
-    if let Some(g) = guide.filter(|_| app.guide_wins_press(p)) {
-        return Some(across_guide(&g.line));
+    if let Some(g) = guide {
+        use crate::interaction::GuideTarget;
+        return match app.guide_target(p) {
+            GuideTarget::Guide | GuideTarget::NearbyOutline => Some(across_guide(&g.line)),
+            GuideTarget::Selection => Some(moving),
+            GuideTarget::Outline => None,
+        };
     }
-    // Over an object: the move arrows only where a press would move what
-    // is selected already (the object or one of its parts); over another
-    // object the plain arrow, as a press there picks it first (#885).
-    // With nothing selected the arrows never show over an object, so the
-    // page is searched for one only where a guideline's arrows could
-    // show instead (#4520).
-    if app.selection.is_empty() && app.guide_at(p).is_none() {
-        return None;
+    cursor_over_selection(app, p).then_some(moving)
+}
+
+// A background tile or a blinking caret may request another frame without
+// changing the pointer target. Cache only feedback, never a press or drop.
+// The selection cache already tracks the document, revision, page and IDs.
+fn cursor_over_selection(app: &App, p: tracedraw_core::geometry::Point) -> bool {
+    let query = || app.over_selection(p) == Some(true);
+    if app.selection.is_empty() || app.clip_frame_edit.is_some()
+        || !app.focus.is_empty() || app.symmetry_edit.is_some()
+    {
+        return query();
     }
-    if let Some(selected) = app.over_selection(p) {
-        return selected.then_some(moving);
+    let layer = (!app.settings.edit_across_layers).then(|| app.active_layer());
+    let key = (p, app.view.zoom, app.object_pick_tol(), layer, app.wireframe,
+        app.settings.text_on_letters, app.settings.treat_all_filled);
+    let entry = app.from_selection("pick_cursor_hover", |_| std::cell::Cell::new(None));
+    if let Some((previous, hit)) = entry.get() {
+        if previous == key {
+            return hit;
+        }
     }
-    let g = guides.get(app.guide_at(p)?)?;
-    (!g.locked).then(|| across_guide(&g.line))
+    let hit = query();
+    entry.set(Some((key, hit)));
+    hit
 }
 
 /// The arrows for moving a guideline: up and down for a horizontal one,
@@ -2491,6 +2505,30 @@ mod tests {
         assert_eq!(with_builder_minus(&app, plain, true), plain);
         assert!(has_cross_hair(ToolCursor::BuilderMinus));
         assert_eq!(system_icon(ToolCursor::BuilderMinus), egui::CursorIcon::Crosshair);
+    }
+
+    #[test]
+    fn cursor_hit_follows_position_selection_and_document_edits() {
+        use tracedraw_core::geometry::{Affine, Point, Rect};
+        let mut app = App::headless();
+        let id = app.new_shape(tracedraw_core::ShapeKind::Rect {
+            rect: Rect::new(0., 0., 20., 20.),
+            radius: 0.,
+            corners: None,
+        }).unwrap();
+        app.select(vec![id]);
+        let p = Point::new(0., 10.);
+        assert!(cursor_over_selection(&app, p));
+        assert_eq!(app.guide_target(p), crate::interaction::GuideTarget::Selection);
+        assert!(cursor_over_selection(&app, p));
+        assert!(!cursor_over_selection(&app, Point::new(200., 10.)));
+        assert!(cursor_over_selection(&app, p));
+        app.transform_selection(Affine::translate((200., 0.)));
+        assert!(!cursor_over_selection(&app, p));
+        let moved = Point::new(200., 10.);
+        assert!(cursor_over_selection(&app, moved));
+        app.select(Vec::new());
+        assert!(!cursor_over_selection(&app, moved));
     }
 
     #[test]

@@ -321,6 +321,37 @@ impl Frame {
     }
 }
 
+impl Frame {
+    // Keep the old layers only outside native bands. Drawing a transparent
+    // replacement over the old page would leave the moved object visible.
+    fn reveal_move_bands(&mut self, old: &Self, viewport: Rect) {
+        let Some((Some(top), bands)) = self.early.take() else {
+            *self = old.clone();
+            return;
+        };
+        let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
+        let mut pieces = Vec::new();
+        let mut append = |frame: &Self, front: Option<TextureId>, clip: Rect| {
+            for piece in &frame.background {
+                let clip = clip.intersect(piece.clip);
+                if clip.is_positive() {
+                    pieces.push(Piece { clip, ..*piece });
+                }
+            }
+            if let Some(id) = front {
+                pieces.push(Piece { id, at: frame.at, uv: full, clip });
+            }
+        };
+        for clip in crate::canvas::outside(viewport, &bands) {
+            append(old, old.top, clip);
+        }
+        for clip in bands {
+            append(self, Some(top), clip);
+        }
+        self.background = pieces;
+    }
+}
+
 fn camera(view: &View, rect: Rect, ppp: f32) -> ViewTransform {
     let offset = (view.origin - rect.min) * ppp;
     ViewTransform {
@@ -655,7 +686,7 @@ impl Direct {
         let native_front = gpu.and_then(|(id, actual)| {
             let desired = camera(view, screen, ppp);
             (cold
-                && owner.opening_preview.is_some()
+                && (owner.opening_preview.is_some() || self.bridge.is_some())
                 && self.canvas.front_size() == Some((width, height))
                 && actual.zoom == desired.zoom
                 && actual.origin_x == desired.origin_x
@@ -1158,11 +1189,16 @@ impl Raster {
             {
                 direct.last = Some((*view, rect, ppp, image.clone()));
             }
-        } else if frame.as_ref().is_some_and(|(f, _)| f.top.is_none()) {
+        } else if self.opening_preview.is_none()
+            && frame.as_ref().is_some_and(|(f, _)| f.top.is_none())
+        {
             // While the replacement scene is cold the old picture is just a
             // backdrop. It must never acknowledge the new document revision.
             if let Some(old) = direct.bridge.as_deref().and_then(|d| d.move_picture(view, rect, ppp)) {
-                frame = Some((old.clone(), None));
+                if let Some((pending, _)) = frame.as_mut() {
+                    pending.reveal_move_bands(old, rect);
+                }
+                ctx.request_repaint_after(Duration::from_millis(32));
             }
         }
         let zoom = frame.as_ref().and_then(|(_, zoom)| *zoom);
@@ -1346,6 +1382,28 @@ mod tests {
         assert!(direct.held(&next, rect.expand(1.), 1.5, front).is_none());
         assert!(direct.held(&next, rect, 2., front).is_none());
         assert!(direct.held(&next, rect, 1.5, camera(&next, rect, 1.5)).is_none());
+    }
+
+    #[test]
+    fn move_bands_replace_both_old_layers_without_double_blending() {
+        let at = Rect::from_min_size(pos2(0., 0.), vec2(100., 60.));
+        let band = Rect::from_min_size(at.min, vec2(100., 30.));
+        let layer = |id| Piece { id: TextureId::User(id), at, uv: at, clip: at };
+        let old = Frame {
+            background: vec![layer(1)], top: Some(TextureId::User(2)),
+            early: None, enlarged: None, at,
+        };
+        let mut pending = Frame {
+            background: vec![layer(3)], top: None, enlarged: None, at,
+            early: Some((Some(TextureId::User(4)), vec![band])),
+        };
+        pending.reveal_move_bands(&old, at);
+        let ids = |y| pending.background.iter()
+            .filter(|p| p.clip.contains(pos2(50., y)))
+            .map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(15.), vec![TextureId::User(3), TextureId::User(4)]);
+        assert_eq!(ids(45.), vec![TextureId::User(1), TextureId::User(2)]);
+        assert!(pending.top.is_none());
     }
 
     #[test]

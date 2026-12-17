@@ -262,13 +262,14 @@ impl App {
     /// The guidelines being edited: the active page's own, or the master
     /// page's (every page shows them, #1928) while those are chosen.
     pub fn page_guides(&self) -> Vec<Guide> {
+        self.page_guide_slice().to_vec()
+    }
+
+    pub(crate) fn page_guide_slice(&self) -> &[Guide] {
         if self.edit_master_guides {
-            return self.doc().master_guides.clone();
+            return &self.doc().master_guides;
         }
-        self.doc()
-            .page(self.page)
-            .map(|p| p.guides.clone())
-            .unwrap_or_default()
+        self.doc().page(self.page).map(|p| p.guides.as_slice()).unwrap_or_default()
     }
 
     /// The guidelines not being edited that the active page shows: the
@@ -335,7 +336,7 @@ impl App {
             return None;
         }
         let tol = PICK_PX / self.view.zoom.max(1e-6) as f64;
-        self.page_guides()
+        self.page_guide_slice()
             .iter()
             .rposition(|g| !g.hidden && g.distance(p).abs() <= tol)
     }

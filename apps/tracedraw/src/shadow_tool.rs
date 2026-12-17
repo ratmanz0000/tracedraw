@@ -1275,6 +1275,48 @@ mod tests {
         assert_eq!(per.edge, ShadowEdge::Bottom);
     }
 
+    #[test]
+    fn distant_shadow_in_a_full_block_stops_at_the_first_solid_hit() {
+        let (mut app, below) = app_with_rect();
+        for _ in 0..62 {
+            app.new_shape(ShapeKind::Rect {
+                rect: Rect::new(150., 20., 170., 40.),
+                radius: 0.,
+                corners: None,
+            })
+            .expect("filler");
+        }
+        let caster = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(100., 20., 120., 40.),
+                radius: 0.,
+                corners: None,
+            })
+            .expect("caster");
+        app.select(vec![caster]);
+        app.apply_fill(Fill::Solid(Color::rgb8(255, 0, 0)));
+        app.set_shadow(
+            Some(Shadow {
+                offset: Vec2::new(-60., 20.),
+                ..Shadow::default()
+            }),
+            false,
+        );
+        let p = Point::new(50., 50.);
+        assert_eq!(app.hit_test(p), Some(below));
+        assert_eq!(app.pick_at(p), Some(caster));
+        let cover = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(40., 40., 60., 60.),
+                radius: 0.,
+                corners: None,
+            })
+            .expect("cover");
+        app.select(vec![cover]);
+        app.apply_fill(Fill::Solid(Color::rgb8(0, 0, 255)));
+        assert_eq!(app.pick_at(p), Some(cover));
+    }
+
     /// A shadow is picked with its object (#935): where it lies over an
     /// object beneath, it wins, as it is drawn over that object; outside
     /// its silhouette (the feathered fringe included) nothing is picked;

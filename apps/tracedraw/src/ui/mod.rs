@@ -1598,6 +1598,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
             }
         }
     }
+    let moving = matches!(app.drag, crate::app::Drag::Move { .. });
     if two_fingers.is_none()
         && !rulers::ruler_drag(app, ui)
         && !app.comments_pointer(&response)
@@ -1674,7 +1675,19 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         let cursor = if text_drop_target.is_some() {
             cursors::ToolCursor::System(egui::CursorIcon::PointingHand)
         } else {
-            let c = cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, pos);
+            // Present the drop before a cold hover query on the new revision.
+            // The actual pointer position still drives drawing and input.
+            let hover = if moving && matches!(app.drag, crate::app::Drag::None)
+                && matches!(app.tool, crate::tools::Tool::Pick | crate::tools::Tool::FreeformPick)
+            {
+                ui.ctx().request_repaint();
+                None
+            } else {
+                pos
+            };
+            crate::frame_mark("before cursor");
+            let c = cursors::for_tool_with_ctrl(app, shift, ctrl, primary, middle, hover);
+            crate::frame_mark("cursor feedback");
             cursors::with_builder_minus(app, c, alt)
         };
         if app.settings.crosshair_to_edges
