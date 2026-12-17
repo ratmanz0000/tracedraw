@@ -1593,6 +1593,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             painter.ctx(), app.engine.instance(), app.page, revision, view, rect,
             app.rasterize_complex_effects, eligible,
             app.selection.is_empty() && matches!(app.drag, Drag::None),
+            matches!(app.drag, Drag::Move { .. }),
         )
     };
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
@@ -1835,6 +1836,23 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
                 painter.with_clip_rect(part).image(tex, at, raster.picture_uv(tex), Color32::WHITE);
             }
             covered.push(visible);
+        }
+        // The previous GPU scene may be the only complete picture during
+        // a drag or its commit. Never paint it over a finished CPU band.
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        if !complete && no_focus && app.text_edit.is_none() && !clean_sheet
+            && (matches!(app.drag, Drag::Move { .. })
+                || raster.move_commit_revision == Some(revision)
+                || raster.has_move_bridge(revision)
+                || raster.move_commit.is_some_and(|(_, to)| to == revision))
+        {
+            for part in outside(rect, &covered) {
+                if raster.paint_move_fallback(
+                    &painter.with_clip_rect(part), app.engine.instance(), app.page, revision, view, rect,
+                ) {
+                    covered.push(part);
+                }
+            }
         }
         // Only fill uncovered paper. A translucent pixel must be drawn once.
         if let Some((tex, at)) = backdrop.filter(|_| app.text_edit.is_none()

@@ -92,6 +92,7 @@ mod tests {
                 );
             }
         }
+        let cargo = CARGO.replace("\r\n", "\n");
         for needed in [
             "[lib]\ndoctest = false",
             "[target.'cfg(target_os = \"android\")'.dependencies]",
@@ -102,7 +103,7 @@ mod tests {
             "[target.'cfg(not(target_os = \"android\"))'.dependencies]\nrfd.workspace = true",
             "[target.'cfg(not(any(target_arch = \"wasm32\", target_os = \"android\")))'.dependencies]\narboard",
         ] {
-            assert!(CARGO.contains(needed), "Cargo.toml lacks {needed:?}");
+            assert!(cargo.contains(needed), "Cargo.toml lacks {needed:?}");
         }
         // CI builds the APK and the bundle with the runner's NDK, keeps
         // both and hands the script the signing secrets.
@@ -136,7 +137,7 @@ mod tests {
     /// Updates opens its Play page, named by the manifest's package.
     #[test]
     fn play_updates_the_android_app() {
-        let updates = include_str!("updates.rs");
+        let updates = include_str!("updates.rs").replace("\r\n", "\n");
         let android = updates
             .split("#[cfg(target_os = \"android\")]\npub fn store_install() -> bool {")
             .nth(1)
@@ -155,7 +156,8 @@ mod tests {
     /// does not stay up, crashed or left its window blank.
     #[test]
     fn ci_starts_the_apk_on_an_emulator() {
-        let job = CI
+        let ci = CI.replace("\r\n", "\n");
+        let job = ci
             .split("\n  android-emulator:\n")
             .nth(1)
             .and_then(|rest| rest.split("\n\n  ").next())

@@ -1042,11 +1042,13 @@ fn warm_candidate(width: u32, height: u32) -> bool {
 
 #[cfg(all(feature = "vello-draft", target_os = "windows"))]
 pub(crate) fn warm_source(source: &SharedBytes, width: u32, height: u32) {
-    if !enabled() || !warm_candidate(width, height)
-        || !crate::render_memory_headroom().is_some_and(|n| n >= 512 << 20)
-    {
+    if !enabled() || !warm_candidate(width, height) {
         return;
     }
+    // Sample before taking OPENING. A system memory query can block.
+    let Some(staging) = idle_staging(width as usize, crate::render_memory_headroom()) else {
+        return;
+    };
     // Never wait for another source, evict another document or allocate a
     // second index. The foreground reader can use stripes as they arrive.
     let Ok(_opening) = OPENING.try_lock() else {return;};
@@ -1061,9 +1063,38 @@ pub(crate) fn warm_source(source: &SharedBytes, width: u32, height: u32) {
         }
     }
     drop(entries);
-    if start_index(&CACHE, source, width, height, 0, true).is_some() {
+    if start_index(&CACHE, source, width, height, 0, Some(staging)).is_some() {
         log::trace!(target: "tracedraw::tile_cache", "idle bitmap index {width}x{height}");
     }
+}
+
+// The idle decoder streams rows directly to disk. Size its two live
+// stripes from the source width, not the decoded size of the whole image.
+// Leave seven eighths of the measured room for interactive work. Allow
+// for PNG scanlines, deflate scratch, index entries and buffered writes.
+#[cfg(any(test, all(feature = "vello-draft", target_os = "windows")))]
+fn idle_staging(width: usize, free: Option<usize>) -> Option<usize> {
+    if !(1..=MAX_SIDE).contains(&width) {
+        return None;
+    }
+    let scratch = (4 << 20) + width * 32;
+    let stripes = (free? / 8).checked_sub(scratch)?.min(STAGED_BYTES);
+    (stripes >= width * 8 * (SIDE / 8)).then_some(stripes)
+}
+
+#[test]
+fn warm_candidate_streams_two_stripes_under_memory_pressure() {
+    let width = 12_000;
+    let free = 204_382_208;
+    let staging = idle_staging(width, Some(free)).unwrap();
+    assert!(staging < width * 8 * SIDE);
+    assert!(staging >= width * 8 * (SIDE / 8));
+    assert!(staging < free / 8);
+    assert_eq!(idle_staging(width, Some(1 << 30)), Some(STAGED_BYTES));
+    assert_eq!(idle_staging(width, None), None);
+    assert_eq!(idle_staging(width, Some(32 << 20)), None);
+    assert_eq!(idle_staging(MAX_SIDE, Some(96 << 20)), None);
+    assert_eq!(idle_staging(usize::MAX, Some(usize::MAX)), None);
 }
 
 #[test]
@@ -1212,7 +1243,7 @@ fn source_store_in(
             opening = Some(OPENING.lock().ok()?);
             continue;
         }
-        return start_index(cache, source, width, height, level, false);
+        return start_index(cache, source, width, height, level, None);
     }
     None
 }
@@ -1223,9 +1254,18 @@ fn start_index(
     width: u32,
     height: u32,
     level: u32,
-    idle: bool,
+    idle_limit: Option<usize>,
 ) -> Option<Arc<Store>> {
     let mut store = Store::new(width as usize, height as usize, level)?;
+    let idle = idle_limit.is_some();
+    if let Some(limit) = idle_limit {
+        let row_pair = store.width.checked_mul(8)?;
+        store.staging = store.staging.min(limit);
+        store.stripe_height = (store.staging / row_pair).min(SIDE);
+        if store.stripe_height < SIDE / 8 {
+            return None;
+        }
+    }
     let free = disk::free_bytes()?;
     let mut guard = if idle {
         cache.try_lock().ok()?

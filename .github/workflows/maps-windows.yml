@@ -21,6 +21,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # Debug menu tests construct several editor instances on a test thread.
+      RUST_MIN_STACK: '8388608'
       TRACEDRAW_TEST_LANG: en
     steps:
       - uses: actions/checkout@v4

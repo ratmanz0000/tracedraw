@@ -139,16 +139,52 @@ pub fn shadow_box(s: &Shape) -> Rect {
 /// fringe left out. Text, groups, tables, bitmaps, clip frames and
 /// symbols cast it from anywhere in their box, as they are picked
 /// themselves. A shadow with no opacity is not there to pick.
+#[cfg(test)]
 pub fn shadow_covers(s: &Shape, p: Point) -> bool {
-    use tracedraw_core::geometry::Shape as _;
-    let Some(sh) = s.shadow.filter(|sh| sh.opacity > 0.0) else {
-        return false;
-    };
-    let path = s.shadow_outline();
-    let b = path.bounding_box();
-    if !(Shadow { blur: 0.0, ..sh }).bounds(b).contains(p) {
-        return false;
+    PickShadows::default().covers(s, p)
+}
+
+/// Only top-level document shapes are passed here. Cache the silhouette
+/// reject box, never the outline or a final hit. A document may contain
+/// duplicate imported IDs, so distinguish the actual shape locations.
+#[derive(Default)]
+pub(crate) struct PickShadows {
+    key: (u64, u64),
+    bounds: std::collections::HashMap<usize, Rect>,
+}
+
+impl PickShadows {
+    pub(crate) fn prepare(&mut self, instance: u64, revision: u64) {
+        if self.key != (instance, revision) {
+            self.key = (instance, revision);
+            self.bounds.clear();
+        }
     }
+
+    pub(crate) fn covers(&mut self, s: &Shape, p: Point) -> bool {
+        let Some(sh) = s.shadow.filter(|sh| sh.opacity > 0.0) else {
+            return false;
+        };
+        let key = std::ptr::from_ref(s) as usize;
+        let previous = self.bounds.get(&key);
+        if previous.is_some_and(|bounds| !bounds.contains(p)) {
+            return false;
+        }
+        let path = s.shadow_outline();
+        let b = tracedraw_core::geometry::Shape::bounding_box(&path);
+        if previous.is_none() {
+            let bounds = (Shadow { blur: 0.0, ..sh }).bounds(b);
+            self.bounds.insert(key, bounds);
+            if !bounds.contains(p) {
+                return false;
+            }
+        }
+        shadow_path_covers(s, sh, p, path, b)
+    }
+}
+
+fn shadow_path_covers(s: &Shape, sh: Shadow, p: Point, path: tracedraw_core::BezPath, b: Rect) -> bool {
+    use tracedraw_core::geometry::Shape as _;
     let t = sh.silhouette_transform(b);
     let boxed = matches!(
         s.kind,
@@ -1267,6 +1303,8 @@ mod tests {
         // The shadow covers 40 to 60 by 40 to 60, over the rectangle below.
         let on_both = Point::new(50.0, 50.0);
         assert_eq!(app.hit_test(on_both), Some(below));
+        assert_eq!(app.pick_at(on_both), Some(top));
+        assert_eq!(app.pick_shadows.borrow().bounds.len(), 1);
         assert_eq!(app.pick_at(on_both), Some(top));
         // The rectangle below where no shadow is, and the top object itself.
         assert_eq!(app.pick_at(Point::new(30.0, 70.0)), Some(below));

@@ -333,6 +333,27 @@ fn long_outline(s: &Shape) -> bool {
     n >= PIECES_FROM
 }
 
+// Keep contiguous blocks to preserve drawing order for equal-distance
+// snap targets. Blocks never span two layers. No document references live
+// past a query, and a new revision discards all previous extents.
+const SNAP_BLOCK: usize = 32;
+
+#[derive(Debug, Clone)]
+pub(crate) struct SnapBlocks {
+    key: (u64, u64, tracedraw_core::PageId, bool),
+    bounds: std::rc::Rc<Vec<Option<Rect>>>,
+}
+
+fn block_bounds(bounds: impl Iterator<Item = Rect>) -> Option<Rect> {
+    let mut bounds = bounds;
+    let first = bounds.next()?;
+    let valid = |r: Rect| r.is_finite() && r.x0 <= r.x1 && r.y0 <= r.y1;
+    if !valid(first) {
+        return None;
+    }
+    bounds.try_fold(first, |all, next| valid(next).then(|| all.union(next)))
+}
+
 /// The alignment targets of the last frame and what they were built from.
 #[derive(Debug, Clone)]
 pub struct AlignCache {
@@ -465,11 +486,10 @@ impl App {
                 Some(s) => s.contains(id),
                 None => exclude.contains(id),
             };
-            for sh in self
-                .page_layers()
-                .into_iter()
-                .filter(|l| l.visible)
-                .flat_map(|l| &l.shapes)
+            for sh in self.snap_shapes(near.map(|r| {
+                let reach = tol.max(self.guide_snap_tolerance());
+                r.inflate(reach, reach)
+            }))
             {
                 if excluded(&sh.id) || (clean_sheet && self.outside_clip_edit(sh.id)) {
                     continue;
@@ -884,6 +904,40 @@ impl App {
         }
     }
 
+    fn snap_shapes(&self, near: Option<Rect>) -> impl Iterator<Item = &Shape> {
+        let layers = self.page_layers();
+        let key = (self.engine.instance(), self.engine.revision(), self.page,
+            self.settings.snap.symmetry_copies);
+        let index = near.filter(|r| r.is_finite()).and_then(|_| {
+            let mut cache = self.snap_blocks.try_borrow_mut().ok()?;
+            if let Some(current) = cache.as_ref().filter(|c| c.key == key) {
+                return Some(current.bounds.clone());
+            }
+            if layers.iter().filter(|l| l.visible).map(|l| l.shapes.len()).sum::<usize>() < 512 {
+                return None;
+            }
+            let bounds = std::rc::Rc::new(layers.iter().filter(|l| l.visible)
+                .flat_map(|l| l.shapes.chunks(SNAP_BLOCK))
+                .map(|block| block_bounds(block.iter().map(|s| self.snap_bounds(s))))
+                .collect::<Vec<_>>());
+            *cache = Some(SnapBlocks { key, bounds: bounds.clone() });
+            Some(bounds)
+        });
+        layers.into_iter().filter(|l| l.visible)
+            .flat_map(|l| l.shapes.chunks(SNAP_BLOCK))
+            .enumerate()
+            .filter_map(move |(i, block)| {
+                if let (Some(area), Some(Some(b))) = (near, index.as_ref().and_then(|v| v.get(i))) {
+                    // Include touching edges and zero-width shapes.
+                    if b.x1 < area.x0 || b.x0 > area.x1 || b.y1 < area.y0 || b.y0 > area.y1 {
+                        return None;
+                    }
+                }
+                Some(block)
+            })
+            .flatten()
+    }
+
     fn snap_geometry(&self, p: Point, tol: f64, exclude: &[ShapeId]) -> Vec<Geo> {
         let mut g = Vec::new();
         if self.snap.page {
@@ -921,11 +975,7 @@ impl App {
             } else {
                 Vec::new()
             };
-            for sh in self
-                .page_layers()
-                .into_iter()
-                .filter(|l| l.visible)
-                .flat_map(|l| &l.shapes)
+            for sh in self.snap_shapes(Some(Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol)))
             {
                 if excluded(&sh.id) || !sh.visible || (clean_sheet && self.outside_clip_edit(sh.id))
                 {
@@ -1582,11 +1632,7 @@ impl App {
             }
         }
         let clean_sheet = self.symbol_edit_index().is_some();
-        for sh in self
-            .page_layers()
-            .into_iter()
-            .filter(|l| l.visible)
-            .flat_map(|l| &l.shapes)
+        for sh in self.snap_shapes(Some(Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol)))
         {
             if !sh.visible
                 || (clean_sheet && self.outside_clip_edit(sh.id))
@@ -4299,5 +4345,19 @@ fn no_id(s: &mut Shape) {
             contents.iter_mut().for_each(no_id);
         }
         _ => {}
+    }
+}
+
+
+#[cfg(test)]
+mod snap_block_tests {
+    use super::*;
+
+    #[test]
+    fn block_union_includes_points_and_never_culls_invalid_bounds() {
+        let a = Rect::new(2., 1., 2., 1.);
+        let b = Rect::new(-4., 0., -2., 5.);
+        assert_eq!(block_bounds([a, b].into_iter()), Some(Rect::new(-4., 0., 2., 5.)));
+        assert!(block_bounds([a, Rect::new(f64::NAN, 0., 1., 2.)].into_iter()).is_none());
     }
 }

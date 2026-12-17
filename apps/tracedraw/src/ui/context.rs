@@ -1724,7 +1724,7 @@ pub(crate) fn run_menu_row(
     fresh: &dyn Fn() -> App,
     menu: fn(&mut App, &mut Ui, &mut bool),
     key: &str,
-) -> Option<App> {
+) -> Option<Box<App>> {
     let ctx = egui::Context::default();
     let run = |app: &mut App, target: usize| {
         crate::ui::menus::replay::start(target);
@@ -1742,9 +1742,10 @@ pub(crate) fn run_menu_row(
         out.textures_delta.clear();
         crate::ui::menus::replay::finish()
     };
-    let (_, rows) = run(&mut fresh(), usize::MAX);
+    // Keep repeated menu replay results off the small Windows test stack.
+    let (_, rows) = run(&mut Box::new(fresh()), usize::MAX);
     (0..rows).find_map(|t| {
-        let mut app = fresh();
+        let mut app = Box::new(fresh());
         let (hit, _) = run(&mut app, t);
         (hit.as_deref() == Some(key)).then_some(app)
     })

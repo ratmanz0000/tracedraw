@@ -230,11 +230,10 @@ pub fn document_path(uri: &str, name: &str) -> PathBuf {
 /// The content URI of a path made by [`document_path`]; `None` for any
 /// other path.
 pub fn document_uri(path: &Path) -> Option<String> {
-    let rest = path
-        .to_str()?
-        .strip_prefix(DOCUMENT_ROOT)?
-        .strip_prefix('/')?;
-    let (escaped, _name) = rest.split_once('/')?;
+    // document_path joins components with the host separator, even
+    // when the simulated provider is running on Windows.
+    let rest = path.strip_prefix(DOCUMENT_ROOT).ok()?.to_str()?;
+    let (escaped, _name) = rest.split_once(std::path::is_separator)?;
     let mut uri = String::with_capacity(escaped.len());
     let mut chars = escaped.chars();
     while let Some(c) = chars.next() {
@@ -1650,7 +1649,9 @@ pub fn parse_bookmarks(text: &str) -> Vec<(String, PathBuf)> {
                 None => (line, ""),
             };
             let path = PathBuf::from(percent_decode(uri.strip_prefix("file://")?));
-            if !path.is_absolute() {
+            // GTK stores Unix paths. A slash-rooted path need not have
+            // a drive prefix on the host reading the bookmarks.
+            if !path.starts_with("/") && !path.is_absolute() {
                 return None;
             }
             let name = if label.is_empty() {
@@ -3330,6 +3331,7 @@ mod tests {
         assert!(path.starts_with(DOCUMENT_ROOT));
         assert!(is_document_path(&path));
         assert_eq!(document_uri(&path).as_deref(), Some(uri));
+        assert_eq!(document_uri(Path::new("/content/content:%2F%2Fx/a.svg")).as_deref(), Some("content://x"));
         assert_eq!(canonical(&path), path);
         // A name with a slash cannot become a folder; an empty one is named.
         assert_eq!(
@@ -3546,7 +3548,7 @@ mod tests {
         ] {
             let (_, text) = sources
                 .iter()
-                .find(|(p, _)| p.ends_with(&format!("/{name}")))
+                .find(|(p, _)| Path::new(p).file_name().is_some_and(|n| n == name))
                 .expect(name);
             assert!(text.contains("FolderUse::"), "{name}");
         }
@@ -3657,18 +3659,25 @@ mod tests {
         let run_media = root.join("run/media/ana");
         let mnt = root.join("mnt");
         let gvfs = root.join("gvfs");
+        // NTFS reserves colons. Check the real GVFS name separately
+        // below without creating it as a directory on Windows.
+        let share = gvfs.join(if cfg!(windows) {
+            "smb-share-server=nas,share=photos"
+        } else {
+            "smb-share:server=nas,share=photos"
+        });
         for d in [
             user_media.join("USB STICK"),
             user_media.join(".hidden"),
             run_media.join("CARD"),
             mnt.join("backup"),
-            gvfs.join("smb-share:server=nas,share=photos"),
+            share.clone(),
         ] {
             std::fs::create_dir_all(&d).expect("folder");
         }
         let table = format!(
             "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 {}/USB\\040STICK vfat rw 0 0\nproc /proc proc rw 0 0\n",
-            user_media.display()
+            user_media.to_string_lossy().replace('\\', "\\134").replace(' ', "\\040")
         );
         assert_eq!(
             parse_mount_points(&table)[1],
@@ -3691,7 +3700,7 @@ mod tests {
                 user_media.join("USB STICK"),
                 run_media.join("CARD"),
                 mnt.join("backup"),
-                gvfs.join("smb-share:server=nas,share=photos"),
+                share,
             ]
         );
         assert_eq!(drive_name(&user_media.join("USB STICK")), "USB STICK");

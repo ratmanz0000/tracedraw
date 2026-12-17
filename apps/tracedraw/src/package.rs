@@ -836,6 +836,9 @@ mod tests {
             assert!(report.contains(family));
         }
         // Opened again, the fonts of its Fonts folder are loaded first.
+        // The package only creates Fonts when it copies a face. A host
+        // without any of the optional families still needs this fixture.
+        std::fs::create_dir_all(folder.join(FONTS)).expect("fixture font directory");
         let font = folder.join(FONTS).join("Selawik-Bold-copy.ttf");
         std::fs::write(&font, include_bytes!("../assets/fonts/Selawik-Bold.ttf"))
             .expect("font written");

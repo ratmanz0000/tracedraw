@@ -19292,6 +19292,7 @@ fn zooming_out_shows_the_whole_page_small_where_the_picture_does_not_reach() {
     app.view.zoom_at(at, FACTOR);
     // One frame at the real time; what it painted with `texture`, as
     // (clip, rectangle) pairs.
+    let initial_time = ctx.input(|i| i.time);
     let start = std::time::Instant::now();
     let painted = |app: &mut App, texture: Option<egui::TextureId>| {
         let input = egui::RawInput {
@@ -19299,7 +19300,7 @@ fn zooming_out_shows_the_whole_page_small_where_the_picture_does_not_reach() {
                 Pos2::ZERO,
                 egui::vec2(1600.0, 1000.0),
             )),
-            time: Some(start.elapsed().as_secs_f64()),
+            time: Some(initial_time + start.elapsed().as_secs_f64()),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
@@ -19314,7 +19315,10 @@ fn zooming_out_shows_the_whole_page_small_where_the_picture_does_not_reach() {
     let mut ready = false;
     for _ in 0..600 {
         painted(&mut app, None);
-        if app.raster.borrow().has_backdrop(revision) && !app.raster.borrow().drawing() {
+        if app.raster.borrow().has_backdrop(revision)
+            && !app.raster.borrow().drawing()
+            && app.raster.borrow().picture_zoom() == Some(app.view.zoom)
+        {
             ready = true;
             break;
         }
@@ -19396,10 +19400,14 @@ fn zooming_out_shows_what_is_drawn_beside_the_page_at_once() {
         "{area:?}"
     );
     app.zoom_to_page();
+    // Fit is applied by the next layout pass. Apply it before computing
+    // the wider view, or the pending fit will undo the half-scale zoom.
+    until_the_page_is_drawn(&ctx, &mut app);
     app.view.zoom_at(app.canvas_rect.center(), 0.5);
     until_the_page_is_drawn(&ctx, &mut app);
     let at = app.canvas_rect.center();
     app.view.zoom_at(at, 8.0);
+    let initial_time = ctx.input(|i| i.time);
     let start = std::time::Instant::now();
     let painted = |app: &mut App, texture: Option<egui::TextureId>| {
         let input = egui::RawInput {
@@ -19407,7 +19415,7 @@ fn zooming_out_shows_what_is_drawn_beside_the_page_at_once() {
                 Pos2::ZERO,
                 egui::vec2(1600.0, 1000.0),
             )),
-            time: Some(start.elapsed().as_secs_f64()),
+            time: Some(initial_time + start.elapsed().as_secs_f64()),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| crate::ui::root(app, ui));
@@ -19421,7 +19429,10 @@ fn zooming_out_shows_what_is_drawn_beside_the_page_at_once() {
     let mut ready = false;
     for _ in 0..600 {
         painted(&mut app, None);
-        if app.raster.borrow().has_backdrop(revision) && !app.raster.borrow().drawing() {
+        if app.raster.borrow().has_backdrop(revision)
+            && !app.raster.borrow().drawing()
+            && app.raster.borrow().picture_zoom() == Some(app.view.zoom)
+        {
             ready = true;
             break;
         }

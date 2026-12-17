@@ -5493,7 +5493,11 @@ impl FontSystem {
         }
         let rtl = buffer.direction() == rustybuzz::Direction::RightToLeft;
         let level = level.unwrap_or(u8::from(rtl));
-        let glyphs = rustybuzz::shape(&hb, &features, buffer);
+        let glyphs = if features.is_empty() && !face.is_variable() {
+            shape_static_run(&data, index, &hb, buffer)
+        } else {
+            rustybuzz::shape(&hb, &features, buffer)
+        };
         let infos = glyphs.glyph_infos();
         let positions = glyphs.glyph_positions();
         let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -8576,6 +8580,52 @@ fn place_on_path(
     (out, Some(placement))
 }
 
+// Adjacent labels often differ only by a number. Reuse the shaper's
+// instructions, never glyphs or positions. A weak reference prevents
+// identity reuse without retaining the font data after a font reload.
+fn shape_static_run(
+    data: &Arc<Vec<u8>>,
+    index: u32,
+    face: &rustybuzz::Face<'_>,
+    buffer: rustybuzz::UnicodeBuffer,
+) -> rustybuzz::GlyphBuffer {
+    struct LastPlan {
+        data: std::sync::Weak<Vec<u8>>,
+        index: u32,
+        direction: rustybuzz::Direction,
+        script: rustybuzz::Script,
+        plan: rustybuzz::ShapePlan,
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Box<LastPlan>>> = const { std::cell::RefCell::new(None) };
+    }
+    let script = buffer.script();
+    let direction = buffer.direction();
+    if script == rustybuzz::script::UNKNOWN || direction == rustybuzz::Direction::Invalid
+        || buffer.language().is_some()
+    {
+        return rustybuzz::shape(face, &[], buffer);
+    }
+    LAST.with(|slot| {
+        let Ok(mut last) = slot.try_borrow_mut() else {
+            return rustybuzz::shape(face, &[], buffer);
+        };
+        if let Some(old) = last.as_ref() {
+            if old.index == index && old.script == script && old.direction == direction
+                && old.data.as_ptr() == Arc::as_ptr(data)
+            {
+                return rustybuzz::shape_with_plan(face, &old.plan, buffer);
+            }
+        }
+        let plan = rustybuzz::ShapePlan::new(face, direction, Some(script), None, &[]);
+        let glyphs = rustybuzz::shape_with_plan(face, &plan, buffer);
+        *last = Some(Box::new(LastPlan {
+            data: Arc::downgrade(data), index, direction, script, plan,
+        }));
+        glyphs
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum GlyphMode {
     Outline,
@@ -9763,6 +9813,26 @@ mod tests {
 
     fn has_fonts() -> bool {
         !fonts().families().is_empty()
+    }
+
+    #[test]
+    fn repeated_short_preview_shaping_matches_fresh_plans() {
+        let data = Arc::new(include_bytes!("../../../apps/tracedraw/assets/fonts/Selawik-Regular.ttf").to_vec());
+        let face = rustybuzz::Face::from_slice(&data, 0).unwrap();
+        for text in ["Road 12", "Road 18", "42", "AV", "Улица", "مرحبا", "Road 12"] {
+            let make = || {
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(text);
+                buffer.guess_segment_properties();
+                buffer
+            };
+            let expected = rustybuzz::shape(&face, &[], make());
+            let actual = shape_static_run(&data, 0, &face, make());
+            let items = |g: &rustybuzz::GlyphBuffer| g.glyph_infos().iter().zip(g.glyph_positions())
+                .map(|(i, p)| (i.glyph_id, i.cluster, p.x_advance, p.y_advance, p.x_offset, p.y_offset))
+                .collect::<Vec<_>>();
+            assert_eq!(items(&actual), items(&expected));
+        }
     }
 
     #[test]

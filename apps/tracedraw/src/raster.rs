@@ -767,6 +767,8 @@ pub struct Raster {
     focus_session: Option<Box<FocusSession>>,
     #[cfg(not(target_arch = "wasm32"))]
     focus_cover: Option<Box<FocusCover>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    canvas_instance: Option<u64>,
     picture_page: Option<PageId>,
     #[cfg(not(target_arch = "wasm32"))]
     awaiting_page: bool,
@@ -3235,7 +3237,10 @@ impl Raster {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_group_focus(&mut self, active: bool, drawing: u64, page: PageId, revision: u64) {
         let source = (drawing, page);
-        if self.focus_session.as_ref().is_some_and(|s| s.source != source) {
+        // Page and revision numbers repeat between documents.
+        if self.canvas_instance.replace(drawing).is_some_and(|old| old != drawing)
+            || self.focus_session.as_ref().is_some_and(|s| s.source != source)
+        {
             self.focus_session = None;
             self.invalidate();
             self.texture = None;
@@ -3257,6 +3262,7 @@ impl Raster {
             self.rested = None;
             let mut normal = Box::<Raster>::default();
             std::mem::swap(self, &mut normal);
+            self.canvas_instance = Some(drawing);
             self.renders = normal.renders;
             self.backdrops = normal.backdrops;
             self.turns = normal.turns;
@@ -5346,9 +5352,7 @@ impl Raster {
                 self.sharp_frame = Some(frame);
             }
         } else if let Some(frame) = &self.move_frame {
-            if frame.viewport == wanted && frame.ppp == ppp
-                && frame.view.zoom == view.zoom && frame.view.origin == view.origin
-                && frame.key.page == key.page
+            if frame.key.page == key.page && frame.key.pixels == key.pixels
                 && ((live_move && frame.key.revision == key.revision)
                     || self.move_commit_revision == Some(key.revision)
                     || self.history_handoff == Some(key.revision))
@@ -5358,7 +5362,15 @@ impl Raster {
                 && frame.key.quality == key.quality
                 && frame.key.focus == key.focus
             {
-                let fallback = frame.textures.iter().map(|(t, at)| (t.id(), *at)).collect();
+                // The camera may move between release and completion.
+                // A reprojection never counts as exact coverage.
+                let fallback = if frame.viewport == wanted && frame.ppp == ppp
+                    && frame.view.zoom == view.zoom && frame.view.origin == view.origin
+                {
+                    frame.textures.iter().map(|(t, at)| (t.id(), *at)).collect()
+                } else {
+                    frame.projected(*view, wanted).collect()
+                };
                 return (if live_move { Vec::new() } else { regions }, fallback);
             }
             self.move_frame = None;
@@ -6181,6 +6193,17 @@ impl Raster {
     #[cfg(test)]
     pub fn forget_kept_zooms(&mut self) {
         self.levels.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // A first visit must not inherit fragments of the fitted page.
+            // Keep the currently shown picture and its same-scale pieces.
+            let zoom = self.requested_picture.as_ref().map(|key| key.zoom);
+            self.pan_regions.retain(|r| Some(r.key.zoom) == zoom);
+            self.pan_fragments.retain(|r| Some(r.key.zoom) == zoom);
+            if self.zoom_bands.as_ref().is_some_and(|b| Some(b.key.zoom) != zoom) {
+                self.zoom_bands = None;
+            }
+        }
     }
 
     /// Keep both endpoints when a multi-step pan visits an intermediate texture. Never
@@ -8867,6 +8890,40 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn move_release_reprojects_only_inside_the_original_document_and_page() {
+        let ctx = Context::default();
+        let doc = Document::new("move", Size::new(100.0, 50.0));
+        let page = doc.pages[0].id;
+        let view = View::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0));
+        let mut raster = Raster::default();
+        raster.sync_group_focus(false, 10, page, 1);
+        let (id, _) = pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        raster.strict_frame(&view, 1.0, rect);
+        raster.retain_before_move_commit(1);
+        let mut moved = view;
+        moved.pan(egui::vec2(4., 1.));
+        moved.zoom_at(rect.center(), 1.25);
+        let mut committed = raster.requested_picture.clone().expect("request");
+        committed.revision = 2;
+        committed.zoom = moved.zoom;
+        raster.move_commit_revision = Some(2);
+        raster.requested_picture = Some(committed.clone());
+        let (exact, fallback) = raster.strict_frame(&moved, 1.0, rect);
+        assert!(exact.is_empty());
+        assert_eq!(fallback, vec![(id, moved.rect_to_screen(view.visible_page_rect(rect)))]);
+        let retained = raster.move_frame.clone();
+        committed.page = PageId(page.0 + 1);
+        raster.requested_picture = Some(committed);
+        assert!(raster.strict_frame(&moved, 1.0, rect).1.is_empty());
+        raster.move_frame = retained;
+        raster.sync_group_focus(false, 11, page, 2);
+        assert!(raster.move_frame.is_none() && raster.move_commit_revision.is_none());
+        assert!(raster.strict_frame(&moved, 1.0, rect).1.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn a_move_keeps_the_last_picture_until_the_committed_revision_is_drawn() {
         let ctx = Context::default();
         let doc = Document::new("move", Size::new(100.0, 50.0));
@@ -9267,10 +9324,35 @@ mod tests {
             b.pan(delta);
             raster.last_seconds = 0.0;
             let time = 1.0 + i as f64;
-            let (b_tex, _) = pass(&ctx, &mut raster, &doc, &b, sheet, time);
+            // A newly exposed area is asynchronous. During this first
+            // visit the previous texture may still be presented, or the
+            // viewport may have moved entirely off it.
+            let start = std::time::Instant::now();
+            let (b_tex, b_at) = loop {
+                let now = time + start.elapsed().as_secs_f64();
+                let mut picture = None;
+                let input = egui::RawInput { time: Some(now), ..Default::default() };
+                let _ = test_frame(&ctx, input, |ui| {
+                    picture = raster.texture(ui.ctx(), &doc, doc.pages[0].id, &b, sheet,
+                        None, 1, false, false, false, false, None, None);
+                });
+                if !raster.drawing() {
+                    if let Some(ready) = picture {
+                        break ready;
+                    }
+                }
+                assert!(start.elapsed().as_secs() < 10, "pan did not settle at {delta:?}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(b_at.contains_rect(viewport));
             assert_ne!(b_tex, a_tex);
             let renders = raster.render_count();
-            let (restored, at) = pass(&ctx, &mut raster, &doc, &a, sheet, time + 0.01);
+            let ((restored, at), mut delta) = pass_with_delta(
+                &ctx, &mut raster, &doc, &a, sheet, time + start.elapsed().as_secs_f64() + 0.01,
+            );
+            let uploads = delta.set.len();
+            delta.clear();
+            assert_eq!(uploads, 0, "a resident return must not upload a picture");
             assert_eq!(restored, a_tex);
             assert_eq!(raster.render_count(), renders);
             assert!(at.contains_rect(viewport));

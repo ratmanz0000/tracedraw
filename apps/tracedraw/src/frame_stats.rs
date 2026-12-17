@@ -262,7 +262,9 @@ pub fn end(ctx: &egui::Context, began: Instant) {
             .unwrap_or("renderer unknown");
         let line = SLOW_FRAMES.with(|s| s.borrow_mut().frame(now, built, waited, &steps, renderer));
         if let Some(line) = line {
-            log::info!("{line}");
+            // Desktop launchers may keep warnings only. Slow reports are
+            // already rate limited and contain no drawing contents.
+            log::warn!("{line}");
         }
     }
     if ON.with(|on| on.get()) != Some(true) {

@@ -524,11 +524,26 @@ struct ReturnAnchors {
     saved: [Option<(Camera, wgpu::Texture)>; 2],
 }
 
-fn anchor_fits(size: (u32, u32), free: Option<usize>) -> bool {
-    // At most 16 MiB for both RGBA8 snapshots. Skip expensive 4K copies.
-    let pixels = u64::from(size.0) * u64::from(size.1);
-    (1..=2 * 1024 * 1024).contains(&pixels)
-        && free.is_some_and(|bytes| bytes >= 512 << 20)
+// Budget the exact RGBA8 viewport rather than rejecting every machine
+// below a fixed free-memory threshold. Include row and allocation padding
+// conservatively. Both saved slots have the same dimensions until resize.
+fn anchor_bytes((width, height): (u32, u32)) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = (width as usize).checked_mul(4)?.checked_next_multiple_of(256)?;
+    stride.checked_mul(height as usize)?.checked_next_multiple_of(64 << 10)
+}
+
+fn anchor_fits(size: (u32, u32), saved: usize, free: Option<usize>) -> bool {
+    let (Some(bytes), Some(free)) = (anchor_bytes(size), free) else {
+        return false;
+    };
+    // Limit both snapshots together to about 4% of current physical and
+    // commit headroom, including any still-live first snapshot. Even with
+    // abundant RAM cap the working set at two 4K frames.
+    let budget = (free / 24).min(64 << 20);
+    saved < 2 && bytes <= budget / (saved + 1)
 }
 
 impl ReturnAnchors {
@@ -559,9 +574,13 @@ impl ReturnAnchors {
         if self.live.iter().flatten().any(|(c, _)| *c == target)
             || self.saved.iter().flatten().any(|(c, _)| c.zoom == old.zoom)
             || self.saved.iter().all(Option::is_some)
-            || !anchor_fits(self.size, tracedraw_render::render_memory_headroom())
             || !src.usage().contains(wgpu::TextureUsages::COPY_SRC)
             || src.format() != wgpu::TextureFormat::Rgba8Unorm
+            || !anchor_fits(
+                self.size,
+                self.saved.iter().flatten().count(),
+                tracedraw_render::render_memory_headroom(),
+            )
         {
             return None;
         }
@@ -586,12 +605,29 @@ impl ReturnAnchors {
 
 #[test]
 fn exact_zoom_return_caps_both_anchors_under_pressure() {
-    let room = 512 << 20;
-    assert!(anchor_fits((1109, 617), Some(room)));
-    assert!(!anchor_fits((1109, 617), Some(room - 1)));
-    assert!(!anchor_fits((1109, 617), None));
-    assert!(!anchor_fits((3840, 2160), Some(room)));
-    assert!(!anchor_fits((u32::MAX, u32::MAX), Some(room)));
+    let map = (1109, 617);
+    let room = anchor_bytes(map).unwrap() * 24;
+    assert!(anchor_fits(map, 0, Some(room)));
+    assert!(!anchor_fits(map, 0, Some(room - 1)));
+    assert!(!anchor_fits(map, 0, None));
+    assert!(!anchor_fits((3840, 2160), 0, Some(room)));
+    assert!(!anchor_fits((u32::MAX, u32::MAX), 0, Some(usize::MAX)));
+    assert!(!anchor_fits((0, 617), 0, Some(room)));
+    assert!(!anchor_fits(map, 1, Some(room)));
+    assert!(anchor_fits(map, 1, Some(2 * room)));
+    assert!(!anchor_fits(map, 2, Some(usize::MAX)));
+    assert!(anchor_fits((3840, 2160), 1, Some(2usize << 30)));
+    assert!(!anchor_fits((7680, 4320), 0, Some(usize::MAX)));
+}
+
+#[test]
+fn exact_zoom_return_keeps_the_map_overview_with_limited_headroom() {
+    // Headroom observed when the map first displaced its overview.
+    let map = (1109, 617);
+    assert_eq!(anchor_bytes(map), Some(44 * 65536));
+    assert!(anchor_fits(map, 0, Some(388_190_208)));
+    assert!(anchor_fits(map, 1, Some(475_742_208)));
+    assert!(!anchor_fits(map, 0, Some(35_360_768)));
 }
 
 // Metadata for the other output already owned by the viewport or anchors.

@@ -20,6 +20,13 @@ struct Source {
 
 pub(super) struct Direct {
     source: Source,
+    // Keep registrations alive together with the frame, never cache bare ids
+    // after the owner has polled another camera or released its textures.
+    last: Option<(View, Rect, f32, Frame)>,
+    bridge: Option<Box<Direct>>,
+    // The damage worker consumes move_commit before the next UI pass.
+    // Keep its validated destination until the replacement takes ownership.
+    move_to: Option<u64>,
     canvas: extreme_gpu::Canvas,
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
@@ -35,6 +42,7 @@ pub(super) struct Direct {
     cpu_only: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     background: Vec<Piece>,
     top: Option<TextureId>,
@@ -481,9 +489,18 @@ fn returning_mip_requires_a_live_registration_and_the_exact_device_scale() {
 }
 
 impl Direct {
+    fn move_picture(&self, view: &View, rect: Rect, ppp: f32) -> Option<&Frame> {
+        let (old, area, scale, frame) = self.last.as_ref()?;
+        (old.zoom == view.zoom && old.origin == view.origin && rect == *area && *scale == ppp)
+            .then_some(frame)
+    }
+
     fn new(source: Source) -> Self {
         Self {
             source,
+            last: None,
+            bridge: None,
+            move_to: None,
             canvas: Default::default(),
             background: Layers::default(),
             carry: None,
@@ -991,6 +1008,30 @@ fn local_edit_yields_only_until_the_correct_cpu_picture_arrives() {
 }
 
 impl Raster {
+    pub(crate) fn has_move_bridge(&self, revision: u64) -> bool {
+        self.extreme.as_ref().is_some_and(|d| {
+            d.move_to == Some(revision) || (d.source.revision == revision && d.bridge.is_some())
+        })
+    }
+
+    pub(crate) fn paint_move_fallback(
+        &self, painter: &Painter, instance: u64, page: PageId, revision: u64, view: &View, rect: Rect,
+    ) -> bool {
+        let Some(active) = self.extreme.as_ref() else { return false };
+        if active.source.page != page || active.source.instance != instance
+            || (active.source.revision != revision
+                && active.move_to != Some(revision)
+                && self.move_commit != Some((active.source.revision, revision)))
+        {
+            return false;
+        }
+        let old = active.bridge.as_deref().unwrap_or(active);
+        let Some(frame) = old.move_picture(view, rect, painter.ctx().pixels_per_point()) else {
+            return false;
+        };
+        frame.clone().paint(painter, rect, None)
+    }
+
     pub(super) fn direct_revision(&self) -> Option<u64> {
         let direct = self.extreme.as_ref()?;
         direct.shown_zoom.map(|_| direct.source.revision)
@@ -1008,6 +1049,7 @@ impl Raster {
         complex_effects: bool,
         eligible: bool,
         hold: bool,
+        dragging: bool,
     ) -> Option<Frame> {
         let source = Source {
             sampling: (
@@ -1028,6 +1070,20 @@ impl Raster {
         } else {
             None
         };
+        let ppp = ctx.pixels_per_point();
+        let mut bridge = None;
+        if eligible && prior.as_ref().is_some_and(|old| {
+            (self.move_commit == Some((old.source.revision, revision)) || old.move_to == Some(revision))
+                && old.source.revision != revision
+                && Source { revision, ..old.source } == source
+                && old.move_picture(view, rect, ppp).is_some()
+        }) {
+            bridge = prior.take();
+            if let Some(old) = &mut bridge {
+                old.move_to = Some(revision);
+                old.shown_zoom = None;
+            }
+        }
         let previous = prior.filter(|d| d.source == source);
         if !eligible
             || self.live_region.is_some()
@@ -1037,7 +1093,14 @@ impl Raster {
         {
             // A transient editing overlay hides the picture. A changed
             // source, cancellation or memory pressure still drops the worker.
-            if !eligible && !self.defer && !self.follows_zoom && self.live_region.is_none()
+            if bridge.is_some() && extreme_gpu::enabled() {
+                self.extreme = bridge;
+            } else if dragging && extreme_gpu::enabled() {
+                self.extreme = previous.filter(|d| d.last.is_some() || d.bridge.is_some());
+                if let Some(d) = &mut self.extreme {
+                    d.shown_zoom = None;
+                }
+            } else if !eligible && !self.defer && !self.follows_zoom && self.live_region.is_none()
                 && extreme_gpu::enabled() && super::allow_spare_scene(ctx)
             {
                 self.extreme = previous.filter(|d| d.startup.is_none() && !d.cpu_only);
@@ -1059,21 +1122,49 @@ impl Raster {
                 self.job.as_ref().filter(|job| job.key.page == page).map(|job| job.key.revision),
             )
         {
+            self.extreme = bridge;
             return None;
         }
-        let doc = self.snapshot.as_ref()?;
+        let Some(doc) = self.snapshot.as_ref() else {
+            self.extreme = previous.or(bridge);
+            return None;
+        };
         let mut direct = previous
             .unwrap_or_else(|| {
                 let mut direct = Box::new(Direct::new(source));
                 direct.carry = carry;
+                direct.bridge = bridge;
                 direct
             });
+        if self.key.as_ref().is_some_and(|key| key.page == page && key.revision == revision
+            && key.preview.is_none() && self.texture.is_some() && !self.picture_failed)
+        {
+            direct.bridge = None;
+        }
         if direct.cpu_only {
             self.extreme = Some(direct);
             return None;
         }
         let cold = direct.reserve_startup(self, Instant::now());
-        let frame = direct.frame(ctx, doc, view, rect, self, cold, hold);
+        direct.last = None;
+        let mut frame = direct.frame(ctx, doc, view, rect, self, cold, hold);
+        if let Some((image, Some(zoom))) = frame.as_ref() {
+            direct.bridge = None;
+            if *zoom == view.zoom && image.top.is_some() && image.enlarged.is_none()
+                && direct.settled.is_some_and(|(v, screen, scale)| {
+                    v.zoom == view.zoom && v.origin == view.origin
+                        && screen == whole_device_pixels(rect, ppp) && scale == ppp
+                })
+            {
+                direct.last = Some((*view, rect, ppp, image.clone()));
+            }
+        } else if frame.as_ref().is_some_and(|(f, _)| f.top.is_none()) {
+            // While the replacement scene is cold the old picture is just a
+            // backdrop. It must never acknowledge the new document revision.
+            if let Some(old) = direct.bridge.as_deref().and_then(|d| d.move_picture(view, rect, ppp)) {
+                frame = Some((old.clone(), None));
+            }
+        }
         let zoom = frame.as_ref().and_then(|(_, zoom)| *zoom);
         if frame.is_none() || zoom.is_some() {
             if let Some(start) = direct.startup.take() {
@@ -1258,6 +1349,33 @@ mod tests {
     }
 
     #[test]
+    fn move_backdrop_is_scoped_to_the_original_device_view() {
+        let source = Source {
+            sampling: (true, false),
+            instance: 1, page: PageId(1), revision: 2, complex_effects: false,
+        };
+        let mut direct = Direct::new(source);
+        let view = View { zoom: 3., origin: pos2(5., 10.) };
+        let rect = Rect::from_min_size(pos2(1., 2.), vec2(100., 60.));
+        let image = Frame {
+            background: Vec::new(), top: Some(TextureId::User(7)), early: None,
+            enlarged: None, at: rect,
+        };
+        direct.last = Some((view, rect, 1.25, image));
+        assert!(direct.move_picture(&view, rect, 1.25).is_some());
+        assert!(direct.move_picture(&view, rect, 1.).is_none());
+        assert!(direct.move_picture(&view, rect.expand(1.), 1.25).is_none());
+        assert!(direct.move_picture(&View { zoom: 2., ..view }, rect, 1.25).is_none());
+        assert!(direct.move_picture(&View { origin: pos2(6., 10.), ..view }, rect, 1.25).is_none());
+        let mut next = Direct::new(Source { revision: 3, ..source });
+        next.bridge = Some(Box::new(direct));
+        let raster = Raster { extreme: Some(Box::new(next)), ..Default::default() };
+        assert_eq!(raster.direct_revision(), None);
+        assert!(raster.has_move_bridge(3));
+        assert!(!raster.has_move_bridge(4));
+    }
+
+    #[test]
     fn hidden_scene_cannot_report_a_picture_or_cross_revisions() {
         let source = Source {
             sampling: (tracedraw_render::smooth_bitmaps(), tracedraw_render::sharpen_reduced()),
@@ -1269,7 +1387,7 @@ mod tests {
         let mut raster = Raster { extreme: Some(Box::new(direct)), ..Default::default() };
         for revision in [2, 3] {
             assert!(raster.extreme_texture(&Context::default(), 1, source.page, revision,
-                &View::default(), Rect::NOTHING, false, false, false).is_none());
+                &View::default(), Rect::NOTHING, false, false, false, false).is_none());
             assert!(raster.direct_revision().is_none());
             assert_eq!(raster.extreme.is_some(), revision == 2 && extreme_gpu::enabled());
         }
@@ -1299,6 +1417,7 @@ mod tests {
                 2,
                 &View::default(),
                 Rect::NOTHING,
+                false,
                 false,
                 false,
                 false

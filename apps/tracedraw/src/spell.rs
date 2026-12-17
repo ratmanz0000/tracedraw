@@ -806,6 +806,13 @@ mod tests {
     /// (#4539).
     #[test]
     fn misspelled_words_are_found_by_their_ranges() {
+        // An installed checker can accept uppercase acronyms even when
+        // the editor has not been asked to skip them. Exercise the range
+        // and skip logic with the same words on every host.
+        configure(SpellConfig {
+            folder: None,
+            disabled: vec![SYSTEM_CHECKER.to_string()],
+        });
         let text = "the qzxvbnm casa, 'zzqx' NASAQ zq2w";
         let r = misspelled_ranges(text, false, false);
         let words: Vec<String> = r

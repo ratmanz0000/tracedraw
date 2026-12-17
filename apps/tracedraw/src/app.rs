@@ -1760,6 +1760,9 @@ pub struct App {
     /// and the selection they were gathered for (see
     /// [`App::selected_rc`]).
     pub selected_cache: std::cell::RefCell<Option<SelectedCache>>,
+    selection_locks: std::cell::RefCell<Option<SelectionLocks>>,
+    pub(crate) pick_blocks: std::cell::RefCell<crate::interaction::PickBlocks>,
+    pub(crate) pick_shadows: std::cell::RefCell<crate::shadow_tool::PickShadows>,
     /// Where the page's paragraph text frames and empty clip frames
     /// are, for the frames and marks drawn over the canvas, kept while
     /// the drawing and page stay the same.
@@ -1878,6 +1881,7 @@ pub struct App {
     /// The snap points the pointer acquired, newest first: dynamic guides
     /// come from them.
     pub guide_anchors: std::cell::RefCell<Vec<Point>>,
+    pub(crate) snap_blocks: std::cell::RefCell<Option<crate::snap::SnapBlocks>>,
     /// The other objects' boxes for alignment guides, kept while the
     /// drawing, the page, the view and the objects left out stay the same.
     pub align_cache: std::cell::RefCell<Option<crate::snap::AlignCache>>,
@@ -3480,6 +3484,11 @@ pub struct SelectedCache {
         std::cell::RefCell<std::collections::HashMap<&'static str, std::rc::Rc<dyn std::any::Any>>>,
 }
 
+struct SelectionLocks {
+    key: (u64, u64),
+    ids: std::rc::Rc<std::collections::HashSet<ShapeId>>,
+}
+
 /// An action Edit > Repeat can repeat.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Repeatable {
@@ -4122,6 +4131,9 @@ impl App {
             pins_preview: false,
             fx_preview: Default::default(),
             selected_cache: std::cell::RefCell::new(None),
+            selection_locks: Default::default(),
+            pick_blocks: Default::default(),
+            pick_shadows: Default::default(),
             canvas_markers: Default::default(),
             mesh_grid_cache: Default::default(),
             canvas_outline_cache: Default::default(),
@@ -4158,6 +4170,7 @@ impl App {
             snap_outline: Default::default(),
             live_guides: Default::default(),
             guide_anchors: Default::default(),
+            snap_blocks: Default::default(),
             align_cache: Default::default(),
             snap_pieces: Default::default(),
             corners: Default::default(),
@@ -7402,12 +7415,15 @@ impl App {
     /// in the Objects docker).
     pub fn selection_nested(&self) -> bool {
         let doc = self.doc();
-        if self.selection.len() <= 8 {
-            return self.selection.iter().any(|id| doc.is_nested(*id));
+        if self.selection.is_empty() {
+            return false;
         }
         // One pass over the layers rather than a search per object (#367),
         // and only once for the selection: the canvas asks every frame.
         *self.from_selection("nested", |_| {
+            if self.selection.len() <= 8 {
+                return self.selection.iter().any(|id| doc.is_nested(*id));
+            }
             let on_layer: std::collections::HashSet<ShapeId> = doc
                 .all_layers()
                 .flat_map(|l| l.shapes.iter().map(|s| s.id))
@@ -7428,10 +7444,15 @@ impl App {
     /// contour...) included, a blend's steps not (they lie between its
     /// start and end objects, see [`Self::own_visual_bounds`]).
     pub fn selection_bounds(&self) -> Option<Rect> {
-        self.selected_bounds()
-            .iter()
-            .copied()
-            .reduce(|a, b| a.union(b))
+        if self.selection.is_empty() {
+            return None;
+        }
+        if self.selection.len() == 1 {
+            return self.selected_bounds().first().copied();
+        }
+        *self.from_selection("selection_union", |_| {
+            self.selected_bounds().iter().copied().reduce(|a, b| a.union(b))
+        })
     }
 
     /// The boxes ([`Self::own_visual_bounds`]) of each of
@@ -8215,7 +8236,7 @@ impl App {
         // file is imported. Imported objects locked in a .cdr came in
         // selected and could then be moved and edited (#2347).
         if !ids.is_empty() {
-            let locked = self.locked_ids();
+            let locked = self.selection_locks();
             if !locked.is_empty() {
                 ids.retain(|id| !locked.contains(id));
             }
@@ -8238,6 +8259,14 @@ impl App {
     /// every group or clip frame holding one, which a move or a change
     /// would carry along (#2901): none of them is ever selected.
     pub fn locked_ids(&self) -> std::collections::HashSet<ShapeId> {
+        self.selection_locks().as_ref().clone()
+    }
+
+    pub(crate) fn selection_locks(&self) -> std::rc::Rc<std::collections::HashSet<ShapeId>> {
+        let key = (self.engine.instance(), self.engine.revision());
+        if let Some(cached) = self.selection_locks.borrow().as_ref().filter(|c| c.key == key) {
+            return cached.ids.clone();
+        }
         fn all(s: &Shape, out: &mut std::collections::HashSet<ShapeId>) {
             out.insert(s.id);
             match &s.kind {
@@ -8274,7 +8303,9 @@ impl App {
         for s in self.doc().all_layers().flat_map(|l| &l.shapes) {
             walk(s, &mut out);
         }
-        out
+        let ids = std::rc::Rc::new(out);
+        self.selection_locks.replace(Some(SelectionLocks { key, ids: ids.clone() }));
+        ids
     }
 
     // ----- object creation ---------------------------------------------------
@@ -15455,7 +15486,13 @@ mod tests {
         assert!(app.opening.is_none());
         assert!(app.opening_next.is_empty());
         assert_eq!(app.docs.len(), before + 3, "{}", app.status);
-        assert_eq!(app.opened_from.as_ref(), Some(&paths[2]));
+        // Windows canonical paths include a verbatim prefix.
+        assert_eq!(app.opened_from, Some(crate::files::canonical(&paths[2])));
+        for (index, path) in paths.iter().enumerate() {
+            assert_eq!(app.tab_with_file(path), Some(before + index));
+        }
+        // Release any Windows file holds before removing the fixtures.
+        drop(app);
         for path in paths {
             std::fs::remove_file(path).expect("remove test CDR");
         }
@@ -15654,11 +15691,13 @@ mod tests {
             app.doc().find_shape(locked).expect("locked").bounds(),
             before
         );
+        let locks = app.selection_locks();
         // Picked in the Objects docker or by id: nothing selected.
         for id in [locked, group, inner] {
             app.select(vec![id]);
             assert!(app.selection.is_empty(), "{id:?} selected");
         }
+        assert!(std::rc::Rc::ptr_eq(&locks, &app.selection_locks()));
         // Unlocked, it is picked as before.
         app.run(Command::SetLocked {
             shapes: vec![locked],
@@ -15666,6 +15705,7 @@ mod tests {
         });
         app.select(vec![locked]);
         assert_eq!(app.selection, vec![locked]);
+        assert!(!std::rc::Rc::ptr_eq(&locks, &app.selection_locks()));
     }
 
     /// A PDF's spot inks come with it: opened, the drawing has them;
@@ -16469,6 +16509,11 @@ mod tests {
             .collect();
         assert_eq!(*a, slow, "the same objects as one by one");
         assert!(app.selection_nested());
+        let union = app.selected_bounds().iter().copied().reduce(|a, b| a.union(b));
+        assert_eq!(app.selection_bounds(), union);
+        assert_eq!(*app.from_selection("selection_union", |_| -> Option<Rect> {
+            panic!("selection bounds should already be cached")
+        }), union);
         // A change of the drawing: gathered again, with the change.
         app.run(Command::SetOpacity {
             shapes: vec![ids[5]],
@@ -16483,6 +16528,13 @@ mod tests {
         app.select(ids[2..12].to_vec());
         assert_eq!(app.selected_rc().len(), 10);
         assert!(!app.selection_nested());
+        assert_ne!(app.selection_bounds(), union);
+        app.select(vec![ids[0]]);
+        assert!(app.selection_nested());
+        app.select(vec![ids[2]]);
+        assert!(!app.selection_nested());
+        app.select(vec![]);
+        assert_eq!(app.selection_bounds(), None);
     }
 
     #[test]

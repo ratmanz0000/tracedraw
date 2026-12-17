@@ -559,6 +559,82 @@ pub(crate) fn outline_reach(s: &tracedraw_core::Shape, to_page: Affine) -> f64 {
     }
 }
 
+// Compute a block only after the pointer search reaches it. A hit at
+// the front of a large drawing must not index the entire document.
+#[derive(Default)]
+pub(crate) struct PickBlocks {
+    version: (u64, u64),
+    bounds: std::collections::HashMap<(usize, usize), (Option<Rect>, bool)>,
+}
+
+const PICK_BLOCK: usize = 32;
+
+#[test]
+fn picking_keeps_order_and_invalidates_cached_rejections_after_edit() {
+    let mut app = App::headless();
+    let add = |app: &mut App, x| app.new_shape(ShapeKind::Rect {
+        rect: Rect::new(x, 0., x + 20., 20.),
+        radius: 0.,
+        corners: None,
+    }).unwrap();
+    let bottom = add(&mut app, 0.);
+    for _ in 0..PICK_BLOCK {
+        add(&mut app, 200.);
+    }
+    let p = Point::new(0., 10.);
+    assert_eq!(app.hit_test(p), Some(bottom));
+    assert_eq!(app.hit_test(p), Some(bottom));
+    let top = add(&mut app, 0.);
+    assert_eq!(app.hit_test(p), Some(top));
+    assert_eq!(app.hit_test_where(p, |id| id == top), Some(bottom));
+}
+
+impl App {
+    fn pick_candidates(&self, p: Point, tol: f64, shadows: bool)
+        -> impl Iterator<Item = &tracedraw_core::Shape>
+    {
+        let version = (self.engine.instance(), self.engine.revision());
+        let mut index = self.pick_blocks.try_borrow_mut().ok();
+        if let Some(cache) = index.as_mut() {
+            if cache.version != version {
+                cache.version = version;
+                cache.bounds.clear();
+            }
+        }
+        let symmetry = self.symmetry_edit.is_some();
+        self.page_layers().into_iter().rev()
+            .filter(move |l| l.visible && !l.locked && self.layer_in_reach(l.id))
+            .flat_map(|l| l.shapes.chunks(PICK_BLOCK).rev())
+            .filter(move |block| {
+                let Some(cache) = index.as_mut() else { return true };
+                if symmetry || block.len() < PICK_BLOCK {
+                    return true;
+                }
+                let key = (block.as_ptr() as usize, block.len());
+                let (bounds, shadowed) = cache.bounds.entry(key).or_insert_with(|| {
+                    let shadowed = block.iter().any(|s| s.shadow.is_some_and(|v| v.opacity > 0.));
+                    let mut bounds: Option<Rect> = None;
+                    for shape in block.iter().filter(|s| !s.locked && s.visible) {
+                        // Symbols and live effects need the full hit test.
+                        let Some(b) = self.plain_bounds_cached(shape) else { return (None, shadowed) };
+                        let half = outline_reach(shape, shape.transform);
+                        if !b.is_finite() || !half.is_finite() || b.x0 > b.x1 || b.y0 > b.y1 {
+                            return (None, shadowed);
+                        }
+                        let b = b.inflate(half, half);
+                        bounds = Some(bounds.map_or(b, |prev| prev.union(b)));
+                    }
+                    (bounds, shadowed)
+                });
+                (shadows && *shadowed) || bounds.is_none_or(|b| {
+                    p.x >= b.x0 - tol && p.x <= b.x1 + tol && p.y >= b.y0 - tol && p.y <= b.y1 + tol
+                })
+            })
+            .flat_map(|block| block.iter().rev())
+            .filter(move |s| !s.locked && s.visible && !self.outside_clip_edit(s.id))
+    }
+}
+
 impl App {
     /// The Distribute keys, each pressed with Shift: the letters of the
     /// Align keys for the same edge or centre, P and A for the gaps.
@@ -872,13 +948,7 @@ impl App {
         // Editing a symmetry group: its members are picked, not the
         // group, and never through a copy.
         let members = self.symmetry_members_on_page();
-        for s in self
-            .page_layers()
-            .into_iter()
-            .rev()
-            .filter(|l| l.visible && !l.locked && self.layer_in_reach(l.id))
-            .flat_map(|l| l.shapes.iter().rev())
-            .filter(|s| !s.locked && s.visible && !self.outside_clip_edit(s.id))
+        for s in self.pick_candidates(p, tol, false)
         {
             if let Some((g, inside)) = &members {
                 if s.id == *g {
@@ -968,7 +1038,9 @@ impl App {
     /// another never jumps to a neighbour. In focus mode and while a
     /// symmetry is edited, as [`Self::hit_test`].
     pub fn pick_at(&self, p: Point) -> Option<ShapeId> {
+        crate::frame_mark("before object pick");
         let hit = self.hit_test(p);
+        crate::frame_mark("object hit test");
         if self.focus_shape_on_page().is_some() || self.symmetry_edit.is_some() {
             return hit;
         }
@@ -981,20 +1053,19 @@ impl App {
         if hit.is_some_and(shadowed) {
             return hit;
         }
-        self.page_layers()
-            .into_iter()
-            .rev()
-            .filter(|l| l.visible && !l.locked && self.layer_in_reach(l.id))
-            .flat_map(|l| l.shapes.iter().rev())
-            .filter(|s| !s.locked && s.visible && !self.outside_clip_edit(s.id))
+        let mut shadows = self.pick_shadows.borrow_mut();
+        shadows.prepare(self.engine.instance(), self.engine.revision());
+        let result = self.pick_candidates(p, self.object_pick_tol(), true)
             .find_map(|s| {
                 if Some(s.id) == hit {
                     hit
                 } else {
-                    crate::shadow_tool::shadow_covers(s, p).then_some(s.id)
+                    shadows.covers(s, p).then_some(s.id)
                 }
             })
-            .or(hit)
+            .or(hit);
+        crate::frame_mark("shadow hit test");
+        result
     }
 
     /// `s` (in page space) is under `p` within `tol` page units: text,
@@ -1719,7 +1790,7 @@ impl App {
     /// objects inside it, so nothing is selected twice over.
     pub fn select_add(&mut self, id: ShapeId) {
         // Shift+click adds no locked object either (#2901).
-        if self.locked_ids().contains(&id) {
+        if self.selection_locks().contains(&id) {
             return;
         }
         let above = self.doc().ancestors(id);
@@ -3911,6 +3982,7 @@ impl App {
                 *start_geometry = Some(g);
             }
         }
+        crate::frame_mark("before moving selection");
         let snapped_move = match &self.drag {
             Drag::Move {
                 start,
@@ -3932,8 +4004,10 @@ impl App {
                     Some(false) => d.x = 0.0,
                     None => {}
                 }
+                crate::frame_mark("before move snapping");
                 let mut t =
                     self.snap_move_from(*source, *start_bounds, d, start_geometry.as_deref());
+                crate::frame_mark("move snapping");
                 match axis {
                     Some(true) => t.y = 0.0,
                     Some(false) => t.x = 0.0,
@@ -5632,6 +5706,7 @@ impl App {
                         crate::raster::edge_trace_ms(), self.engine.revision(),
                         union / area(self.canvas_rect).max(1.0));
                 }
+                crate::frame_mark("commit selection move");
                 // The next picture may draw again only what the move
                 // changed (#4556).
                 let rev_after = self.engine.revision();
