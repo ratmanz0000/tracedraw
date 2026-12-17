@@ -7609,6 +7609,36 @@ impl App {
         s.with_symbols_drawn(&self.doc().symbols)
     }
 
+    /// Keep the geometry of unrelated objects across a proven top-level
+    /// translation. Group members can also have cached page-space bounds.
+    pub(crate) fn refresh_visual_cache(
+        &self,
+        cache: &mut (u64, std::collections::HashMap<ShapeId, Rect>),
+    ) {
+        let revision = self.engine.revision();
+        if cache.0 == revision {
+            return;
+        }
+        fn forget(s: &Shape, bounds: &mut std::collections::HashMap<ShapeId, Rect>) {
+            bounds.remove(&s.id);
+            if let ShapeKind::Group { children } = &s.kind {
+                for child in children {
+                    forget(child, bounds);
+                }
+            }
+        }
+        let target = self.engine.move_change_since(cache.0).and_then(|change| {
+            self.doc().layer(change.layer).ok()?.shapes.get(change.index)
+                .filter(|s| s.id == change.target)
+        });
+        if let Some(shape) = target {
+            forget(shape, &mut cache.1);
+        } else {
+            cache.1.clear();
+        }
+        cache.0 = revision;
+    }
+
     /// The geometric bounds of `s`, a top-level object of the current
     /// page straight from `page_layers`, measured once per change of the
     /// drawing (#3559): hit testing and snapping ask for the box of
@@ -7622,12 +7652,8 @@ impl App {
         if s.has_live_effects() || Self::holds_symbol_instance(s) {
             return None;
         }
-        let revision = self.engine.revision();
         let mut cache = self.visual_cache.try_borrow_mut().ok()?;
-        if cache.0 != revision {
-            cache.0 = revision;
-            cache.1.clear();
-        }
+        self.refresh_visual_cache(&mut cache);
         Some(*cache.1.entry(s.id).or_insert_with(|| s.bounds()))
     }
 
@@ -7646,14 +7672,10 @@ impl App {
         if let Some(own) = self.without_edited_symmetry(s) {
             return own.visual_bounds();
         }
-        let revision = self.engine.revision();
         let Ok(mut cache) = self.visual_cache.try_borrow_mut() else {
             return s.visual_bounds();
         };
-        if cache.0 != revision {
-            cache.0 = revision;
-            cache.1.clear();
-        }
+        self.refresh_visual_cache(&mut cache);
         if let Some(b) = cache.1.get(&s.id) {
             return *b;
         }
@@ -10847,6 +10869,8 @@ impl App {
             .then(|| self.engine.shared_document());
         #[cfg(not(target_arch = "wasm32"))]
         let revision = self.engine.revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = crate::raster::edge_trace_enabled().then(std::time::Instant::now);
         let undone = match self.engine.undo() {
             Ok(l) => {
                 self.status = crate::i18n::trf("status.undo_n", &[("l", l)]);
@@ -10858,6 +10882,13 @@ impl App {
             }
         };
         self.engine.document().retain_existing(&mut self.selection);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(start) = started {
+            log::info!(target: "tracedraw::edge_trace",
+                "undo with selection retention us={} compact={} revision={}",
+                start.elapsed().as_micros(), self.engine.move_change_since(revision).is_some(),
+                self.engine.revision());
+        }
         if undone {
             self.settle_page_after_history(at);
             #[cfg(not(target_arch = "wasm32"))]
@@ -10903,6 +10934,8 @@ impl App {
             .then(|| self.engine.shared_document());
         #[cfg(not(target_arch = "wasm32"))]
         let revision = self.engine.revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = crate::raster::edge_trace_enabled().then(std::time::Instant::now);
         let redone = match self.engine.redo() {
             Ok(l) => {
                 self.status = crate::i18n::trf("status.redo_n", &[("l", l)]);
@@ -10914,6 +10947,13 @@ impl App {
             }
         };
         self.engine.document().retain_existing(&mut self.selection);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(start) = started {
+            log::info!(target: "tracedraw::edge_trace",
+                "redo with selection retention us={} compact={} revision={}",
+                start.elapsed().as_micros(), self.engine.move_change_since(revision).is_some(),
+                self.engine.revision());
+        }
         if redone {
             self.settle_page_after_history(at);
             #[cfg(not(target_arch = "wasm32"))]

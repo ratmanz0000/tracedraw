@@ -564,7 +564,7 @@ pub(crate) fn outline_reach(s: &tracedraw_core::Shape, to_page: Affine) -> f64 {
 #[derive(Default)]
 pub(crate) struct PickBlocks {
     version: (u64, u64),
-    bounds: std::collections::HashMap<(usize, usize), (Option<Rect>, bool)>,
+    bounds: std::collections::HashMap<(tracedraw_core::LayerId, usize), (Option<Rect>, bool)>,
 }
 
 const PICK_BLOCK: usize = 32;
@@ -597,6 +597,38 @@ fn picking_keeps_order_and_invalidates_cached_rejections_after_edit() {
     assert_eq!(app.hit_test_where(p, |id| id == top), Some(bottom));
 }
 
+#[test]
+fn pick_blocks_keep_unmoved_bounds_across_shared_moves_and_history() {
+    let mut app = App::headless();
+    let add = |app: &mut App| app.new_shape(ShapeKind::Rect {
+        rect: Rect::new(0., 0., 20., 20.),
+        radius: 0.,
+        corners: None,
+    }).unwrap();
+    let fixed = add(&mut app);
+    for _ in 1..(2 * PICK_BLOCK - 1) {
+        add(&mut app);
+    }
+    let moved = add(&mut app);
+    let at = Point::new(200., 10.);
+    assert_eq!(app.hit_test(at), None);
+    assert_eq!(app.pick_blocks.borrow().bounds.len(), 2);
+    let snapshot = app.engine.shared_document();
+    app.engine.run(&tracedraw_core::Command::TransformShapes {
+        shapes: vec![moved],
+        transform: Affine::translate((200., 0.)),
+    }).unwrap();
+    assert_eq!(app.hit_test(at), Some(moved));
+    // The top block produced the hit. The lower block was never revisited.
+    assert_eq!(app.pick_blocks.borrow().bounds.len(), 2);
+    assert!(app.visual_cache.borrow().1.contains_key(&fixed));
+    assert_eq!(snapshot.shape(moved).unwrap().1.transform, Affine::IDENTITY);
+    app.engine.undo().unwrap();
+    assert_eq!(app.hit_test(at), None);
+    app.engine.redo().unwrap();
+    assert_eq!(app.hit_test(at), Some(moved));
+}
+
 impl App {
     fn pick_candidates(&self, p: Point, tol: f64, shadows: bool)
         -> impl Iterator<Item = &tracedraw_core::Shape>
@@ -605,21 +637,32 @@ impl App {
         let mut index = self.pick_blocks.try_borrow_mut().ok();
         if let Some(cache) = index.as_mut() {
             if cache.version != version {
+                // A compact move preserves layer membership and ordering,
+                // even if a render snapshot forced a new allocation.
+                let changed = (cache.version.0 == version.0)
+                    .then(|| self.engine.move_change_since(cache.version.1))
+                    .flatten();
+                if let Some(change) = changed {
+                    cache.bounds.remove(&(change.layer, change.index / PICK_BLOCK));
+                } else {
+                    cache.bounds.clear();
+                }
                 cache.version = version;
-                cache.bounds.clear();
             }
         }
         let symmetry = self.symmetry_edit.is_some();
         self.page_layers().into_iter().rev()
             .filter(move |l| l.visible && !l.locked && self.layer_in_reach(l.id))
-            .flat_map(|l| l.shapes.chunks(PICK_BLOCK).rev())
-            .filter(move |block| {
+            .flat_map(|l| {
+                l.shapes.chunks(PICK_BLOCK).enumerate().rev()
+                    .map(move |(i, block)| ((l.id, i), block))
+            })
+            .filter(move |(key, block)| {
                 let Some(cache) = index.as_mut() else { return true };
                 if symmetry || block.len() < PICK_BLOCK {
                     return true;
                 }
-                let key = (block.as_ptr() as usize, block.len());
-                let (bounds, shadowed) = cache.bounds.entry(key).or_insert_with(|| {
+                let (bounds, shadowed) = cache.bounds.entry(*key).or_insert_with(|| {
                     let shadowed = block.iter().any(|s| s.shadow.is_some_and(|v| v.opacity > 0.));
                     let mut bounds: Option<Rect> = None;
                     for shape in block.iter().filter(|s| !s.locked && s.visible) {
@@ -638,7 +681,7 @@ impl App {
                     p.x >= b.x0 - tol && p.x <= b.x1 + tol && p.y >= b.y0 - tol && p.y <= b.y1 + tol
                 })
             })
-            .flat_map(|block| block.iter().rev())
+            .flat_map(|(_, block)| block.iter().rev())
             .filter(move |s| !s.locked && s.visible && !self.outside_clip_edit(s.id))
     }
 }

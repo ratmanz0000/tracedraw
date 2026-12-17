@@ -84,6 +84,28 @@ fn independent(s: &Shape) -> bool {
         && s.effects.iter().all(|fx| matches!(fx, Effect::Contour { .. } | Effect::GaussianBlur { .. } | Effect::Grain { .. }))
 }
 
+// A group can stay on the CPU without retaining the GPU suffix. This
+// checks references only. It must not relax bitmap compositing eligibility.
+fn independent_group_block(s: &Shape, depth: usize) -> bool {
+    if depth >= 32 || s.content_link.is_some() || s.live_area.is_some()
+        || s.toc.is_some() || s.page_number.is_some()
+    {
+        return false;
+    }
+    match &s.kind {
+        ShapeKind::Group { children } => {
+            s.effects.is_empty() && s.shadow.is_none() && s.group_look.is_none()
+                && s.opacity_mask.is_none() && s.raster_fx.is_none()
+                && s.extra_fills.is_empty() && s.extra_strokes.is_empty()
+                && !s.overprint_fill && !s.overprint_outline
+                && matches!(s.fill, Fill::None | Fill::Solid(_))
+                && s.stroke.as_ref().is_none_or(|p| p.fill.is_none() && p.painterly.is_none())
+                && children.iter().all(|c| independent_group_block(c, depth + 1))
+        }
+        _ => independent(s),
+    }
+}
+
 fn bitmap_matrices(
     effects: &[tracedraw_core::BitmapEffect],
 ) -> Option<Vec<vello_extreme::ColorMatrix>> {
@@ -199,7 +221,9 @@ impl BitmapBase {
                 .iter()
                 .filter(|l| l.visible)
                 .flat_map(|l| &l.shapes)
-                .any(|s| s.visible && !independent(s))
+                .any(|s| s.visible && !independent(s)
+                    && !(end.is_some() && matches!(s.kind, ShapeKind::Group { .. })
+                        && independent_group_block(s, 0)))
         {
             return None;
         }
@@ -1611,6 +1635,23 @@ mod tests {
         }).unwrap();
         assert_eq!(with_vectors.styles.len(), 1);
         assert_eq!(doc.pages[0].layers[1].shapes.len(), 1);
+        let mut middle = Layer::new(doc.ids_mut().layer(), "group");
+        middle.shapes.push(Shape::new(ShapeId(102), ShapeKind::Group {
+            children: vec![square(103, 40), square(104, 90)],
+        }));
+        doc.pages[0].layers.insert(1, middle);
+        let split = MapScene::new(&doc, page).unwrap();
+        let lower = split.underlay().unwrap();
+        assert_eq!(lower.pages[0].layers[1], doc.pages[0].layers[1]);
+        assert!(lower.pages[0].layers[2].shapes.is_empty());
+        assert_eq!(doc.pages[0].layers[2].shapes.len(), 1);
+        assert!(BitmapBase::split_filters(lower, page).is_none());
+        doc.pages[0].layers[1].shapes[0].overprint_fill = true;
+        let full = MapScene::new(&doc, page).unwrap();
+        let hidden = &full.underlay().unwrap().pages[0].layers[2];
+        assert!(!hidden.visible);
+        assert_eq!(hidden.shapes.len(), 1);
+        doc.pages[0].layers.remove(1);
         doc.pages[0].layers.pop();
         if let ShapeKind::Bitmap {
             fx: Some(stack), ..

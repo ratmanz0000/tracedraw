@@ -913,6 +913,28 @@ impl App {
             if let Some(current) = cache.as_ref().filter(|c| c.key == key) {
                 return Some(current.bounds.clone());
             }
+            if let Some(current) = cache.as_mut().filter(|c|
+                (c.key.0, c.key.2, c.key.3) == (key.0, key.2, key.3))
+            {
+                if let Some(change) = self.engine.move_change_since(current.key.1) {
+                    let mut offset = 0;
+                    for layer in layers.iter().filter(|l| l.visible) {
+                        if layer.id == change.layer {
+                            let n = change.index / SNAP_BLOCK;
+                            if let (Some(block), Some(slot)) = (
+                                layer.shapes.chunks(SNAP_BLOCK).nth(n),
+                                std::rc::Rc::make_mut(&mut current.bounds).get_mut(offset + n),
+                            ) {
+                                *slot = block_bounds(block.iter().map(|s| self.snap_bounds(s)));
+                                current.key = key;
+                                return Some(current.bounds.clone());
+                            }
+                            break;
+                        }
+                        offset += layer.shapes.len().div_ceil(SNAP_BLOCK);
+                    }
+                }
+            }
             if layers.iter().filter(|l| l.visible).map(|l| l.shapes.len()).sum::<usize>() < 512 {
                 return None;
             }
@@ -1149,14 +1171,10 @@ impl App {
         if !matches!(s.kind, ShapeKind::SymbolInstance { .. }) {
             return s.bounds();
         }
-        let revision = self.engine.revision();
         let Ok(mut cache) = self.visual_cache.try_borrow_mut() else {
             return self.visual_bounds(s);
         };
-        if cache.0 != revision {
-            cache.0 = revision;
-            cache.1.clear();
-        }
+        self.refresh_visual_cache(&mut cache);
         if let Some(b) = cache.1.get(&s.id) {
             return *b;
         }
@@ -4352,6 +4370,31 @@ fn no_id(s: &mut Shape) {
 #[cfg(test)]
 mod snap_block_tests {
     use super::*;
+
+    #[test]
+    fn snap_blocks_follow_compact_translation_and_history() {
+        use tracedraw_core::{Affine, Command, Document, Engine, ShapeId, ShapeKind};
+        let mut app = App::headless();
+        let mut doc = Document::default();
+        let id = ShapeId(1000);
+        doc.pages[0].layers[0].shapes = (1000..1512).map(|n| Shape::new(
+            ShapeId(n), ShapeKind::Rect {
+                rect: Rect::new(0., 0., 10., 10.), radius: 0., corners: None,
+            },
+        )).collect();
+        app.page = doc.pages[0].id;
+        app.engine = Engine::new(doc);
+        let near = Some(Rect::new(201., 0., 210., 10.));
+        assert_eq!(app.snap_shapes(near).count(), 0);
+        app.engine.run(&Command::TransformShapes {
+            shapes: vec![id], transform: Affine::translate((200., 0.)),
+        }).unwrap();
+        assert!(app.snap_shapes(near).any(|s| s.id == id));
+        app.engine.undo().unwrap();
+        assert_eq!(app.snap_shapes(near).count(), 0);
+        app.engine.redo().unwrap();
+        assert!(app.snap_shapes(near).any(|s| s.id == id));
+    }
 
     #[test]
     fn block_union_includes_points_and_never_culls_invalid_bounds() {

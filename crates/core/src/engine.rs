@@ -14,6 +14,8 @@ use crate::id::ShapeId;
 use crate::{Document, Error, Result};
 use std::sync::Arc;
 
+mod move_dependencies;
+
 #[derive(Debug, Clone)]
 enum HistoryState {
     Snapshot(Arc<Document>),
@@ -43,10 +45,22 @@ struct HistoryEntry {
     bytes: usize,
 }
 
+/// A verified top-level move. Positions are stable only for this single
+/// revision transition, including its undo or redo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoveChange {
+    pub revision: u64,
+    pub target: ShapeId,
+    pub layer: crate::LayerId,
+    pub index: usize,
+    pub before: crate::Affine,
+    pub after: crate::Affine,
+}
+
 #[derive(Debug)]
 pub struct Engine {
-    last_move: Option<(u64, ShapeId)>,
-    independent_text: std::sync::atomic::AtomicU64,
+    last_move: Option<MoveChange>,
+    move_dependencies: std::sync::Mutex<move_dependencies::Index>,
     doc: Arc<Document>,
     /// Result of the latest read-only selection command, consumed by its view.
     selection_result: Option<Vec<ShapeId>>,
@@ -279,7 +293,7 @@ impl Engine {
     pub fn new(doc: Document) -> Self {
         let mut e = Engine {
             last_move: None,
-            independent_text: std::sync::atomic::AtomicU64::new(u64::MAX),
+            move_dependencies: Default::default(),
             doc: Arc::new(doc),
             selection_result: None,
             undo: Vec::new(),
@@ -418,7 +432,7 @@ impl Engine {
         self.selection_result = None;
         self.doc = Arc::new(doc);
         self.last_move = None;
-        self.independent_text.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        self.move_dependencies = Default::default();
         self.ids_ahead = None;
         let uid_state = &mut self.uid_state;
         let doc = Arc::make_mut(&mut self.doc);
@@ -435,43 +449,13 @@ impl Engine {
         self.step_revision = u64::MAX;
     }
 
-    /// The only field changed by a compact move is the top-level affine.
-    /// Exclude carried gradients, effects and any document in which
-    /// settling a transform could change another object's text.
+    /// An isolated top-level translation changes only the stored affine.
+    /// A poisoned dependency cache always falls back to a full snapshot.
     pub fn can_compact_move(&self, id: ShapeId) -> bool {
-        use crate::{Shape, ShapeKind};
-        use std::sync::atomic::Ordering::Relaxed;
-        fn plain(s: &Shape) -> bool {
-            s.effects.is_empty() && s.parked_effects.is_empty()
-                && !matches!(s.fill, crate::Fill::Fountain(_))
-                && match &s.kind {
-                    ShapeKind::Group { children } => children.iter().all(plain),
-                    ShapeKind::ClipFrame { .. } => false,
-                    _ => true,
-                }
-        }
-        fn independent(s: &Shape) -> bool {
-            match &s.kind {
-                ShapeKind::Text { frame, on_path, .. } => frame.is_none()
-                    && on_path.as_ref().is_none_or(|path| path.source.is_none())
-                    && s.content_link.is_none(),
-                ShapeKind::Group { children } => children.iter().all(independent),
-                ShapeKind::ClipFrame { frame, contents } => {
-                    independent(frame) && contents.iter().all(independent)
-                }
-                _ => true,
-            }
-        }
-        if !self.doc.shape(id).is_ok_and(|(_, s)| plain(s)) {
-            return false;
-        }
-        if self.independent_text.load(Relaxed) != self.revision {
-            if !self.doc.all_layers().all(|l| l.shapes.iter().all(independent)) {
-                return false;
-            }
-            self.independent_text.store(self.revision, Relaxed);
-        }
-        true
+        let Ok((_, shape)) = self.doc.shape(id) else { return false };
+        let Ok(mut index) = self.move_dependencies.lock() else { return false };
+        index.prepare(&self.doc, self.revision);
+        index.allows(shape)
     }
 
     pub fn undo_move_target(&self) -> Option<ShapeId> {
@@ -483,14 +467,24 @@ impl Engine {
     }
 
     pub fn last_move_since(&self, revision: u64) -> Option<ShapeId> {
-        self.last_move.and_then(|(end, id)| {
-            (revision.checked_add(1) == Some(end) && self.revision == end).then_some(id)
+        self.move_change_since(revision).map(|change| change.target)
+    }
+
+    /// Consumers must also match the engine instance before reusing caches.
+    pub fn move_change_since(&self, revision: u64) -> Option<MoveChange> {
+        self.last_move.filter(|change| {
+            revision.checked_add(1) == Some(change.revision) && self.revision == change.revision
         })
     }
 
-    fn note_move(&mut self, id: ShapeId) {
-        self.last_move = Some((self.revision, id));
-        self.independent_text.store(self.revision, std::sync::atomic::Ordering::Relaxed);
+    fn note_move(&mut self, id: ShapeId, before: crate::Affine) {
+        self.last_move = self.doc.locate(id).ok().and_then(|(layer, index)| {
+            let after = self.doc.shape(id).ok()?.1.transform;
+            Some(MoveChange { revision: self.revision, target: id, layer, index, before, after })
+        });
+        if let Ok(index) = self.move_dependencies.get_mut() {
+            index.advance(self.revision);
+        }
     }
 
     fn compact_bytes(&self) -> usize {
@@ -580,7 +574,7 @@ impl Engine {
                 });
                 self.finish_step();
                 self.note_single_shape_edit(*target, before_rev);
-                self.note_move(*target);
+                self.note_move(*target, old);
                 return Ok(());
             }
         }
@@ -889,7 +883,7 @@ impl Engine {
                     std::mem::swap(&mut shape.transform, transform);
                     self.revision += 1;
                     self.single_shape_run = None;
-                    self.note_move(*id);
+                    self.note_move(*id, *transform);
                 }
                 return;
             }
@@ -1380,6 +1374,19 @@ mod tests {
             }),
         }).unwrap();
         refreshes_for_test(true);
+        assert!(e.can_compact_move(id), "an unrelated frame does not follow the rectangle");
+        e.run(&Command::TransformShapes {
+            shapes: vec![id],
+            transform: Affine::translate((5.0, 0.0)),
+        }).unwrap();
+        assert_eq!(e.undo_move_target(), Some(id));
+        assert_eq!(refreshes_for_test(true), 0);
+        // Now introduce a real dependency and check that even a previously
+        // compact target takes the full text-flow path.
+        let mut doc = e.document().clone();
+        doc.shape_mut(id).unwrap().wrap_text = true;
+        e.replace(doc);
+        refreshes_for_test(true);
         assert!(!e.can_compact_move(id));
         e.run(&Command::TransformShapes {
             shapes: vec![id],
@@ -1419,6 +1426,11 @@ mod tests {
         e.run(&cmd).unwrap();
         e.end_group(mark, "Move");
         assert_eq!(e.last_move_since(rev), Some(id));
+        let change = e.move_change_since(rev).unwrap();
+        assert_eq!((change.target, change.layer, change.index), (id, layer, 0));
+        assert_eq!(change.before, crate::Affine::IDENTITY);
+        assert_eq!(change.after, e.document().shape(id).unwrap().1.transform);
+        assert!(e.move_change_since(e.revision()).is_none());
         assert_eq!(e.undo_move_target(), Some(id));
         e.undo().unwrap();
         assert_eq!(e.redo_move_target(), Some(id));
