@@ -56,6 +56,8 @@ fn camera(view: ViewTransform) -> Camera {
 }
 
 struct Ready {
+    // A handle to the same immutable texture retained by the worker.
+    preserved: Option<(Camera, usize, wgpu::Texture)>,
     bitmap: Option<Resident>,
     // The first notification can carry just the immutable underlay and
     // its matching bitmap. It never acknowledges a camera request.
@@ -173,6 +175,7 @@ impl PreparedBase {
             self.window = bitmap_page(lower, page);
         }
         Ready {
+            preserved: None,
             top: None,
             window: None,
             bitmap,
@@ -326,6 +329,7 @@ impl Worker {
         );
         let mut pressure_check = None;
         let mut suppressed = false;
+        let mut anchors = ReturnAnchors::default();
         let mut warm_pending = false;
         let mut warm_done = window.is_none();
         let draw = |s: &mut _, w, h, c| self.scene.draw(s, w, h, c);
@@ -437,6 +441,27 @@ impl Worker {
             } else {
                 lower.clone()
             };
+            // Resolve all lower layers for this exact camera before publishing
+            // an anchor. The live viewport and its next slot stay untouched.
+            anchors.resize(size);
+            if let Some((slot, texture)) = anchors.get(c) {
+                if let Some(sent) = sent {
+                    log::info!(target: "tracedraw::edge_trace",
+                        "extreme anchor camera={c:?} slot={slot} total_us={}", sent.elapsed().as_micros());
+                }
+                if replies.send(Ready {
+                    preserved: None,
+                    window: detail.cloned(),
+                    bitmap,
+                    top: Some((texture, view, slot)),
+                    underlay,
+                }).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                continue;
+            }
+            let preserved = anchors.before_write(&self.device, &self.queue, c);
             let allow_bands = self.scene.allow_parallel_bands(c.zoom)
                 && crate::raster::allow_spare_scene(ctx);
             let before_render = sent.map(|t| t.elapsed().as_micros());
@@ -461,9 +486,11 @@ impl Worker {
                     "extreme submit camera={c:?} slot={} reuse={} work={:?} mip={:?} queue_us={queue_us} bitmap_us={bitmap_us} total_us={}",
                     frame.slot, frame.reused, frame.work, bitmap.as_ref().map(|b| b.key), sent.elapsed().as_micros());
             }
+            anchors.record(frame.slot, c, &frame.texture);
             // The UI submits sampling on the same queue after this message.
             if replies
                 .send(Ready {
+                    preserved,
                     window: detail.cloned(),
                     bitmap,
                     top: Some((frame.texture, view, frame.slot)),
@@ -485,8 +512,91 @@ impl Worker {
     }
 }
 
-// Metadata for the other output already owned by the two-slot viewport.
+// Slots 0 and 1 belong to the viewport. Before a third distinct camera
+// overwrites one, preserve the first origin of up to two zoom levels.
+// Slots 2 and 3 are immutable until resize or session replacement. This
+// keeps egui registrations valid even when a newer gesture is in flight.
+#[derive(Default)]
+struct ReturnAnchors {
+    size: (u32, u32),
+    live: [Option<(Camera, wgpu::Texture)>; 2],
+    next: usize,
+    saved: [Option<(Camera, wgpu::Texture)>; 2],
+}
+
+fn anchor_fits(size: (u32, u32), free: Option<usize>) -> bool {
+    // At most 16 MiB for both RGBA8 snapshots. Skip expensive 4K copies.
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    (1..=2 * 1024 * 1024).contains(&pixels)
+        && free.is_some_and(|bytes| bytes >= 512 << 20)
+}
+
+impl ReturnAnchors {
+    fn resize(&mut self, size: (u32, u32)) {
+        if self.size != size {
+            *self = Self { size, ..Self::default() };
+        }
+    }
+
+    fn get(&self, camera: Camera) -> Option<(usize, wgpu::Texture)> {
+        self.saved.iter().enumerate().find_map(|(index, entry)| {
+            let (old, texture) = entry.as_ref()?;
+            (*old == camera).then(|| (index + 2, texture.clone()))
+        })
+    }
+
+    fn record(&mut self, slot: usize, camera: Camera, texture: &wgpu::Texture) {
+        if let Some(entry) = self.live.get_mut(slot) {
+            *entry = Some((camera, texture.clone()));
+            self.next = slot ^ 1;
+        }
+    }
+
+    fn before_write(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: Camera,
+    ) -> Option<(Camera, usize, wgpu::Texture)> {
+        let (old, src) = self.live.get(self.next)?.as_ref()?;
+        if self.live.iter().flatten().any(|(c, _)| *c == target)
+            || self.saved.iter().flatten().any(|(c, _)| c.zoom == old.zoom)
+            || self.saved.iter().all(Option::is_some)
+            || !anchor_fits(self.size, tracedraw_render::render_memory_headroom())
+            || !src.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            || src.format() != wgpu::TextureFormat::Rgba8Unorm
+        {
+            return None;
+        }
+        let (index, entry) = self.saved.iter_mut().enumerate().find(|(_, e)| e.is_none())?;
+        let dst = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("map return anchor"),
+            size: src.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: src.format(),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
+        queue.submit([encoder.finish()]);
+        *entry = Some((*old, dst.clone()));
+        Some((*old, index + 2, dst))
+    }
+}
+
+#[test]
+fn exact_zoom_return_caps_both_anchors_under_pressure() {
+    let room = 512 << 20;
+    assert!(anchor_fits((1109, 617), Some(room)));
+    assert!(!anchor_fits((1109, 617), Some(room - 1)));
+    assert!(!anchor_fits((1109, 617), None));
+    assert!(!anchor_fits((3840, 2160), Some(room)));
+    assert!(!anchor_fits((u32::MAX, u32::MAX), Some(room)));
+}
+
+// Metadata for the other output already owned by the viewport or anchors.
 // The bitmap handle refers to the original mip, never a copy of its pixels.
+#[derive(Clone)]
 struct ZoomReturn {
     top: (TextureId, ViewTransform),
     bitmap: Option<Resident>,
@@ -496,6 +606,38 @@ struct ZoomReturn {
 
 fn exact_zoom_return(previous: ViewTransform, view: ViewTransform, size: (u32, u32), target: (u32, u32)) -> bool {
     size == target && camera(previous) == camera(view) && previous.stretch_y == view.stretch_y
+}
+
+fn matching_return<'a>(
+    previous: Option<&'a ZoomReturn>,
+    preserved: &'a [Option<ZoomReturn>; 2],
+    view: ViewTransform,
+    size: (u32, u32),
+    target: (u32, u32),
+) -> Option<&'a ZoomReturn> {
+    previous.into_iter().chain(preserved.iter().flatten()).find(|saved| {
+        exact_zoom_return(saved.top.1, view, size, target)
+            && (saved.bitmap.is_none() || tracedraw_render::smooth_bitmaps())
+    })
+}
+
+#[test]
+fn exact_zoom_return_after_two_pans_uses_the_preserved_registration() {
+    let view = ViewTransform { zoom: 9., origin_x: 30., origin_y: 60., stretch_y: 1. };
+    let make = |id, x| ZoomReturn {
+        top: (TextureId::User(id), ViewTransform { origin_x: x, ..view }),
+        bitmap: None,
+        window: None,
+        underlay: None,
+    };
+    let size = (1109, 617);
+    let previous = make(1, 557.);
+    let saved = [None, Some(make(3, 30.))];
+    let get = |v, target| matching_return(Some(&previous), &saved, v, size, target).map(|r| r.top.0);
+    assert_eq!(get(view, size), Some(TextureId::User(3)));
+    assert_eq!(get(previous.top.1, size), Some(TextureId::User(1)));
+    assert_eq!(get(ViewTransform { origin_x: 31., ..view }, size), None);
+    assert_eq!(get(view, (1108, 617)), None);
 }
 
 #[test]
@@ -510,6 +652,7 @@ fn exact_zoom_return_rejects_shift_and_resize() {
 
 struct Session {
     previous: Option<ZoomReturn>,
+    preserved: [Option<ZoomReturn>; 2],
     bitmap: Option<(Resident, TextureId)>,
     overview: Option<(Resident, TextureId)>,
     doc: Weak<Document>,
@@ -520,7 +663,7 @@ struct Session {
     requests: mpsc::Sender<Wake>,
     mailbox: Arc<Mailbox>,
     replies: mpsc::Receiver<Ready>,
-    ids: [Option<(TextureId, wgpu::TextureView)>; 2],
+    ids: [Option<(TextureId, wgpu::TextureView)>; 4],
     filter: Arc<std::sync::OnceLock<zoom::Filter>>,
     scaled: Option<(TextureId, f32, egui::epaint::PaintCallback)>,
     front: Option<(TextureId, ViewTransform)>,
@@ -559,6 +702,15 @@ impl Drop for Session {
 
 impl Session {
     fn set_base(&mut self, bitmap: Option<Resident>, underlay: Option<Arc<Document>>) {
+        // A windowed bitmap keeps the resident mip bound as an overview.
+        // Promote that binding before releasing a temporary large bridge.
+        if self.bitmap.is_none() && self.overview.as_ref().zip(bitmap.as_ref())
+            .is_some_and(|((old, _), next)| old.texture == next.texture)
+        {
+            self.bitmap = self.overview.take();
+            self.underlay = underlay;
+            return;
+        }
         if self.bitmap.as_ref().map(|(r, _)| &r.texture)
             != bitmap.as_ref().map(|r| &r.texture)
         {
@@ -603,8 +755,19 @@ impl Session {
         self.underlay = underlay;
     }
 
+    fn register_top(&mut self, slot: usize, texture: &wgpu::Texture) -> Option<TextureId> {
+        let (id, _) = self.ids.get_mut(slot)?.get_or_insert_with(|| {
+            let v = texture.create_view(&Default::default());
+            let id = self.state.renderer.write().register_native_texture(
+                &self.state.device, &v, wgpu::FilterMode::Linear,
+            );
+            (id, v)
+        });
+        Some(*id)
+    }
+
     fn remember_zoom(&mut self, next: ViewTransform) {
-        self.previous = self.front.filter(|(_, current)| current.zoom != next.zoom).map(|top| ZoomReturn {
+        self.previous = self.front.filter(|(_, current)| camera(*current) != camera(next)).map(|top| ZoomReturn {
             top,
             bitmap: self.bitmap.as_ref().map(|(resident, _)| resident.clone()),
             window: self.window.clone(),
@@ -619,9 +782,22 @@ impl Session {
         loop {
             match self.replies.try_recv() {
                 Ok(frame) => {
+                    // Capture the old binding before remember_zoom replaces it.
+                    // Keep only a small resident mip or a windowed source.
+                    if let Some((old, slot, texture)) = frame.preserved {
+                        if let Some(mut saved) = self.previous.as_ref().filter(|prev| {
+                            camera(prev.top.1) == old && prev.bitmap.as_ref().is_none_or(|b| {
+                                u64::from(b.texture.width()) * u64::from(b.texture.height()) <= 1024 * 1024
+                            })
+                        }).cloned() {
+                            saved.top.0 = self.register_top(slot, &texture)?;
+                            *self.preserved.get_mut(slot.checked_sub(2)?)? = Some(saved);
+                        }
+                    }
                     if let Some((texture, actual, slot)) = &frame.top {
                         if (texture.width(), texture.height()) != self.size {
                             self.previous = None;
+                            self.preserved = [None, None];
                         } else if self.front.is_some_and(|(_, v)| camera(v) != camera(*actual)) {
                             self.remember_zoom(*actual);
                         } else if self.front.is_some_and(|(id, _)| {
@@ -655,16 +831,8 @@ impl Session {
                         self.scaled = None;
                         self.size = received;
                     }
-                    let (id, _) = self.ids.get_mut(slot)?.get_or_insert_with(|| {
-                        let v = texture.create_view(&Default::default());
-                        let id = self.state.renderer.write().register_native_texture(
-                            &self.state.device,
-                            &v,
-                            wgpu::FilterMode::Linear,
-                        );
-                        (id, v)
-                    });
-                    self.front = Some((*id, actual));
+                    let id = self.register_top(slot, &texture)?;
+                    self.front = Some((id, actual));
                     break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -684,16 +852,15 @@ impl Session {
                 log::info!(target: "tracedraw::edge_trace", "extreme request ms={} camera={:?} size={size:?}",
                     crate::raster::edge_trace_ms(), camera(view));
             }
-            // The worker still advances its slot and acknowledges the request.
+            // The worker still acknowledges this camera and resolves its lower layers.
             // No other submission can overwrite this slot while pending.
-            let pinned = self.previous.as_ref().is_some_and(|saved| {
-                exact_zoom_return(saved.top.1, view, self.size, size)
-                    && (saved.bitmap.is_none() || tracedraw_render::smooth_bitmaps())
-            });
+            let hit = matching_return(
+                self.previous.as_ref(), &self.preserved, view, self.size, size,
+            ).cloned();
+            let pinned = hit.is_some();
             self.requests.send(self.mailbox.enqueue((view, size, sent), pinned)?).ok()?;
             self.pending = true;
-            if pinned {
-                let saved = self.previous.take()?;
+            if let Some(saved) = hit {
                 self.remember_zoom(view);
                 self.window = saved.window;
                 self.set_base(saved.bitmap, saved.underlay);
@@ -919,6 +1086,7 @@ impl Canvas {
                 .ok()?;
             self.0 = Some(Session {
                 previous: None,
+                preserved: [None, None],
                 bitmap: None,
                 overview: None,
                 doc: weak,
@@ -929,7 +1097,7 @@ impl Canvas {
                 requests,
                 mailbox,
                 replies,
-                ids: [None, None],
+                ids: std::array::from_fn(|_| None),
                 filter,
                 scaled: None,
                 front: None,

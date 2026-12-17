@@ -587,4 +587,16 @@ fn map_presentation() {
         assert_eq!(bases[0], bases[4]);
     }
     assert!(expected == pixels(&d, &q, &output));
+    if let Some(session) = canvas.0.as_mut() {
+        if let Some((resident, id)) = session.bitmap.clone() {
+            session.window = Some(doc.clone());
+            session.set_base(None, session.underlay.clone());
+            if session.overview.as_ref().is_some_and(|(r, _)| r.texture == resident.texture) {
+                session.window = None;
+                session.set_base(Some(resident), session.underlay.clone());
+                assert_eq!(session.bitmap.as_ref().map(|(_, key)| *key), Some(id));
+                assert!(session.overview.is_none());
+            }
+        }
+    }
 }

@@ -7232,6 +7232,8 @@ mod tests {
         raster.trim_retained_textures();
         let cached = raster.levels.last().unwrap();
         assert!(cached.pixels.is_none() && cached.pieces.is_empty());
+        assert_eq!(cached.display_pieces.len() + 1, ids.len());
+        assert!(raster.job.is_none(), "the setup worker must have finished");
         assert_eq!(cached.bytes, 3840 * 2160 * 4);
         ctx.tex_manager().write().take_delta().clear();
 
@@ -8587,6 +8589,28 @@ mod tests {
         rect: Rect,
         time: f64,
     ) -> (TextureId, Rect) {
+        // Cold main-canvas requests queue a worker even in a headless frame.
+        // Wait only for fixture setup. A return to a cached view must still
+        // succeed on the first pass and expose all of its upload operations.
+        #[cfg(not(target_arch = "wasm32"))]
+        if raster.main_viewport.is_some() && raster.requested_picture.is_none()
+            && raster.texture.is_none() && raster.levels.is_empty() && raster.pan_regions.is_empty()
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let mut picture = None;
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let _ = test_frame(ctx, input, |ui| {
+                    picture = raster.texture(ui.ctx(), doc, doc.pages[0].id, view, rect,
+                        None, 1, false, false, false, false, None, None);
+                });
+                if let Some(picture) = picture {
+                    return picture;
+                }
+                assert!(std::time::Instant::now() < deadline, "cold fixture texture never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let (picture, mut delta) = pass_with_delta(ctx, raster, doc, view, rect, time);
         delta.clear();
         picture
@@ -8623,7 +8647,13 @@ mod tests {
                 None,
             );
         });
-        (out.expect("texture"), full.textures_delta)
+        let mut delta = full.textures_delta;
+        let Some(picture) = out else {
+            // A second panic in TexturesDelta::drop aborts the test runner.
+            delta.clear();
+            panic!("expected an immediately available texture");
+        };
+        (picture, delta)
     }
 
     /// The picture's edges sit on whole device pixels, also when the canvas

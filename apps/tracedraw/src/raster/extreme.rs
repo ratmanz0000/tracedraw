@@ -24,6 +24,8 @@ pub(super) struct Direct {
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
     detail: Option<Box<Raster>>,
+    // Identity only. The canvas owns and invalidates the actual mip.
+    resident_zoom: Option<(TextureId, f64)>,
     pub(super) shown_zoom: Option<f32>,
     settled: Option<(View, Rect, f32)>,
     lower: Option<(super::Key, Piece)>,
@@ -36,9 +38,9 @@ pub(super) struct Direct {
 pub(crate) struct Frame {
     background: Vec<Piece>,
     top: Option<TextureId>,
-    // A completed GPU front can join exact CPU bands before the whole
-    // underlay is ready. These clips never count as a finished frame.
-    early: Option<(TextureId, Vec<Rect>)>,
+    // Exact CPU bands can arrive before the GPU text. Keep the file
+    // picture outside their coverage until the whole scene is ready.
+    early: Option<(Option<TextureId>, Vec<Rect>)>,
     enlarged: Option<egui::epaint::PaintCallback>,
     at: Rect,
 }
@@ -211,6 +213,42 @@ fn cached_marks_fill_only_the_exposed_strip_before_the_plain_bitmap() {
     assert_eq!((parts[2].id, parts[2].clip), (TextureId::Managed(3), rect(70., 100.)));
 }
 
+// Without a matching GPU front, a transparent vector band alone could
+// erase the map. Only replace the file picture where the bitmap is ready.
+fn opening_band_clips(
+    viewport: Rect,
+    has_front: bool,
+    bitmap: Option<Rect>,
+    bands: impl IntoIterator<Item = Rect>,
+) -> Vec<Rect> {
+    let limit = match (has_front, bitmap) {
+        (true, _) => viewport,
+        (false, Some(at)) => viewport.intersect(at),
+        (false, None) => return Vec::new(),
+    };
+    let mut ready = Vec::new();
+    for band in bands {
+        let visible = band.intersect(limit);
+        if visible.is_positive() {
+            let fresh = crate::canvas::outside(visible, &ready);
+            ready.extend(fresh);
+        }
+    }
+    ready
+}
+
+#[test]
+fn opening_bands_keep_uncovered_preview_until_the_front_arrives() {
+    let strip = |l, r| Rect::from_min_max(pos2(l, 0.), pos2(r, 10.));
+    let view = strip(0., 100.);
+    let bands = [strip(0., 55.), strip(45., 90.)];
+    assert!(opening_band_clips(view, false, None, bands).is_empty());
+    let ready = opening_band_clips(view, false, Some(strip(15., 85.)), bands);
+    assert_eq!(ready, vec![strip(15., 55.), strip(55., 85.)]);
+    assert_eq!(crate::canvas::outside(view, &ready), vec![strip(0., 15.), strip(85., 100.)]);
+    assert_eq!(opening_band_clips(view, true, None, [view]), vec![view]);
+}
+
 impl Frame {
     pub(crate) fn paint(
         self,
@@ -244,7 +282,9 @@ impl Frame {
                                 );
                             }
                         }
-                        part.image(*top, self.at, full, Color32::WHITE);
+                        if let Some(top) = top {
+                            part.image(*top, self.at, full, Color32::WHITE);
+                        }
                     }
                 }
                 return false;
@@ -417,6 +457,29 @@ fn underlay_requires_one_translation_and_identical_background() {
     assert!(single_translation(&mut old, &new, page).is_none());
 }
 
+// While the worker switches from windowed detail back to a known
+// resident mip, the previous front still advertises a CPU window.
+// Never start a second renderer for a mip already bound as the overview.
+fn returning_mip(
+    previous: Option<(TextureId, f64)>,
+    overview: TextureId,
+    desired: f64,
+    front: f64,
+) -> bool {
+    desired != front && previous == Some((overview, desired))
+}
+
+#[test]
+fn returning_mip_requires_a_live_registration_and_the_exact_device_scale() {
+    let id = TextureId::User(3);
+    let previous = Some((id, 0.5));
+    assert!(returning_mip(previous, id, 0.5, 8.0));
+    assert!(!returning_mip(previous, TextureId::User(4), 0.5, 8.0));
+    assert!(!returning_mip(previous, id, 0.51, 8.0));
+    assert!(!returning_mip(previous, id, 0.5, 0.5));
+    assert!(!returning_mip(None, id, 0.5, 8.0));
+}
+
 impl Direct {
     fn new(source: Source) -> Self {
         Self {
@@ -425,6 +488,7 @@ impl Direct {
             background: Layers::default(),
             carry: None,
             detail: None,
+            resident_zoom: None,
             shown_zoom: None,
             settled: None,
             lower: None,
@@ -581,17 +645,17 @@ impl Direct {
                 && actual.origin_y == desired.origin_y)
                 .then_some(id)
         });
+        let opening_bitmap = if cold && owner.opening_preview.is_some() && bitmap.is_some() && !split {
+            background.first().map(|piece| piece.at.intersect(piece.clip)).filter(|at| at.is_positive())
+        } else {
+            None
+        };
         let early_bands = |layer: &Raster, pieces: &mut Vec<Piece>, behind: bool| {
-            let top = native_front?;
-            let (id, at, bands) = layer.incoming(view, ppp)?;
-            let mut ready = Vec::new();
-            for band in bands {
-                let visible = band.intersect(rect);
-                if visible.is_positive() {
-                    let fresh = crate::canvas::outside(visible, &ready);
-                    ready.extend(fresh);
-                }
+            if native_front.is_none() && opening_bitmap.is_none() {
+                return None;
             }
+            let (id, at, bands) = layer.incoming(view, ppp)?;
+            let ready = opening_band_clips(rect, native_front.is_some(), opening_bitmap, bands);
             if ready.is_empty() {
                 return None;
             }
@@ -606,9 +670,30 @@ impl Direct {
             } else {
                 pieces.push(piece);
             }
-            Some((top, ready))
+            Some((native_front, ready))
         };
-        if let Some(source) = window {
+        if let (Some((id, _)), Some((_, front))) = (bitmap, gpu) {
+            self.resident_zoom = Some((id, front.zoom));
+        }
+        let returning = window.and_then(|_| {
+            let (_, front) = gpu?;
+            let (id, bounds) = self.canvas.overview()?;
+            let desired = camera(view, screen, ppp);
+            if !returning_mip(self.resident_zoom, id, desired.zoom, front.zoom) {
+                return None;
+            }
+            let at = bitmap_rect(view, screen, ppp, bounds);
+            (at.is_finite() && at.is_positive()).then_some(Piece {
+                id,
+                at,
+                clip: rect,
+                uv: Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+            })
+        });
+        if let Some(piece) = returning {
+            fill_gaps(&mut background, piece);
+        }
+        if let Some(source) = window.filter(|_| returning.is_none()) {
             let detail = self.detail.get_or_insert_with(Box::default);
             detail.main_viewport = Some(rect);
             detail.extreme_underlay = true;
@@ -848,7 +933,8 @@ impl Direct {
             return Some((
                 Frame {
                     background,
-                    top: None, early: None,
+                    top: None,
+                    early: opening_bitmap.filter(|_| has_lower).map(|at| (None, vec![at])),
                     enlarged: None,
                     at: screen,
                 },
