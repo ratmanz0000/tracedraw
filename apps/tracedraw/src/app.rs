@@ -1207,6 +1207,13 @@ pub struct TextShown {
     pub strikethrough: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BoundsCacheKey {
+    /// Stable across copy-on-write, including for objects with repeated import IDs.
+    Plain(u128),
+    Visual(ShapeId),
+}
+
 pub struct App {
     pub engine: Engine,
     pub page: PageId,
@@ -1731,13 +1738,11 @@ pub struct App {
     /// width nodes, brush, arrowheads, effects) is not made again every
     /// frame; it is made once when the drag ends.
     pub node_drag_shown: Option<NodeDragShown>,
-    /// The visual bounds of objects with live effects, for the document
-    /// revision they were measured at (see [`App::visual_bounds`]);
-    /// plain objects' geometric bounds measured once per change of the
-    /// drawing share it (see [`App::plain_bounds_cached`], #3559).
     pub(crate) pick_marks_cache: std::cell::RefCell<Option<(std::rc::Weak<Vec<Shape>>, bool, Vec<Point>)>>,
     pub(crate) page_snap_cache: std::cell::RefCell<crate::snap_points::PageSnapCache>,
-    pub visual_cache: std::cell::RefCell<(u64, std::collections::HashMap<ShapeId, Rect>)>,
+    /// The measured bounds of shapes at the drawing's current revision.
+    pub(crate) visual_cache:
+        std::cell::RefCell<(u64, std::collections::HashMap<BoundsCacheKey, Rect>)>,
     /// The letters of each text clicked at, as curves in page space,
     /// for "Pick text only on its letters" (#4956); kept until the
     /// drawing changes.
@@ -2893,10 +2898,10 @@ pub struct App {
     /// they were fitted (#5064): a hash, so a change that touches no
     /// outline does not look for the areas again.
     pub live_area_sig: Option<u64>,
-    /// The drawing's revision live area objects were last refitted at:
-    /// changes made outside [`App::run`] (the property bar's outline
-    /// width, the Shape tool's nodes) refit them once a frame (#5435).
-    pub live_areas_checked: u64,
+    /// The drawing, revision and page where live area objects were
+    /// last refitted. Changes made outside [`App::run`] (the property
+    /// bar's outline width, the Shape tool's nodes) refit them once a frame (#5435).
+    pub live_areas_checked: Option<(u64, u64, PageId)>,
     /// The live fill a Ctrl+click chose (#4300): its group and its index
     /// among the group's fills ([`crate::live_fill_pick`]).
     pub live_fill_pick: Option<(ShapeId, usize)>,
@@ -3477,7 +3482,7 @@ pub struct SelectedCache {
     selection: Vec<ShapeId>,
     shapes: std::rc::Rc<Vec<Shape>>,
     /// Their visual bounds, once asked for.
-    bounds: std::cell::RefCell<Option<std::rc::Rc<Vec<Rect>>>>,
+    bounds: std::cell::RefCell<Option<SelectionBounds>>,
     /// Answers worked out from them, by name, once asked for (see
     /// [`App::from_selection`]).
     derived:
@@ -3487,6 +3492,12 @@ pub struct SelectedCache {
 struct SelectionLocks {
     key: (u64, u64),
     ids: std::rc::Rc<std::collections::HashSet<ShapeId>>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectionBounds {
+    boxes: std::rc::Rc<Vec<Rect>>,
+    union: Option<Rect>,
 }
 
 /// An action Edit > Repeat can repeat.
@@ -4593,7 +4604,7 @@ impl App {
             area_fill_outline_edges: false,
             area_fill_live: false,
             live_area_sig: None,
-            live_areas_checked: 0,
+            live_areas_checked: None,
             cell_bar_read: None,
             live_fill_pick: None,
             area_fill_guides: false,
@@ -7451,7 +7462,7 @@ impl App {
             return self.selected_bounds().first().copied();
         }
         *self.from_selection("selection_union", |_| {
-            self.selected_bounds().iter().copied().reduce(|a, b| a.union(b))
+            self.cached_selection_bounds().union
         })
     }
 
@@ -7460,6 +7471,10 @@ impl App {
     /// cursor and the status bar ask for them many times a frame and
     /// thousands of selected objects made each answer slow (#345).
     pub fn selected_bounds(&self) -> std::rc::Rc<Vec<Rect>> {
+        self.cached_selection_bounds().boxes
+    }
+
+    fn cached_selection_bounds(&self) -> SelectionBounds {
         let shapes = self.selected_rc();
         let cached = |c: &SelectedCache| {
             std::rc::Rc::ptr_eq(&c.shapes, &shapes)
@@ -7471,21 +7486,28 @@ impl App {
                 return b;
             }
         }
-        let b = std::rc::Rc::new(
-            shapes
-                .iter()
-                .map(|s| self.own_visual_bounds(s))
-                .collect::<Vec<_>>(),
-        );
+        let mut union = None;
+        let boxes = shapes
+            .iter()
+            .map(|s| {
+                let bounds = self.own_visual_bounds(s);
+                union = Some(union.map_or(bounds, |current: Rect| current.union(bounds)));
+                bounds
+            })
+            .collect();
+        let bounds = SelectionBounds {
+            boxes: std::rc::Rc::new(boxes),
+            union,
+        };
         if let Ok(cache) = self.selected_cache.try_borrow() {
             if let Some(c) = cache
                 .as_ref()
                 .filter(|c| std::rc::Rc::ptr_eq(&c.shapes, &shapes))
             {
-                *c.bounds.borrow_mut() = Some(b.clone());
+                *c.bounds.borrow_mut() = Some(bounds.clone());
             }
         }
-        b
+        bounds
     }
 
     /// `f` of [`Self::selected_rc`], worked out once for the gathered
@@ -7613,14 +7635,17 @@ impl App {
     /// translation. Group members can also have cached page-space bounds.
     pub(crate) fn refresh_visual_cache(
         &self,
-        cache: &mut (u64, std::collections::HashMap<ShapeId, Rect>),
+        cache: &mut (u64, std::collections::HashMap<BoundsCacheKey, Rect>),
     ) {
         let revision = self.engine.revision();
         if cache.0 == revision {
             return;
         }
-        fn forget(s: &Shape, bounds: &mut std::collections::HashMap<ShapeId, Rect>) {
-            bounds.remove(&s.id);
+        fn forget(s: &Shape, bounds: &mut std::collections::HashMap<BoundsCacheKey, Rect>) {
+            bounds.remove(&BoundsCacheKey::Visual(s.id));
+            if let Some(uid) = s.uid {
+                bounds.remove(&BoundsCacheKey::Plain(uid.0));
+            }
             if let ShapeKind::Group { children } = &s.kind {
                 for child in children {
                     forget(child, bounds);
@@ -7654,7 +7679,8 @@ impl App {
         }
         let mut cache = self.visual_cache.try_borrow_mut().ok()?;
         self.refresh_visual_cache(&mut cache);
-        Some(*cache.1.entry(s.id).or_insert_with(|| s.bounds()))
+        let key = BoundsCacheKey::Plain(s.uid?.0);
+        Some(*cache.1.entry(key).or_insert_with(|| s.bounds()))
     }
 
     /// The bounds of what `s` (in page space) draws, its live effects
@@ -7676,11 +7702,12 @@ impl App {
             return s.visual_bounds();
         };
         self.refresh_visual_cache(&mut cache);
-        if let Some(b) = cache.1.get(&s.id) {
+        let key = BoundsCacheKey::Visual(s.id);
+        if let Some(b) = cache.1.get(&key) {
             return *b;
         }
         let b = s.visual_bounds();
-        cache.1.insert(s.id, b);
+        cache.1.insert(key, b);
         b
     }
 
@@ -7837,11 +7864,7 @@ impl App {
             }
         }
         // Live area objects take the new shape of their areas (#5064).
-        if let Some(k) = self.refit_live_areas() {
-            if let Err(e) = self.engine.amend(&k) {
-                self.status = e.to_string();
-            }
-        }
+        self.refresh_live_areas();
         self.remember_colors_of(std::slice::from_ref(&cmd));
         // Default page names follow the pages' order (#2374).
         if crate::page_names::changes_page_order(&cmd) {
@@ -10842,6 +10865,18 @@ impl App {
         true
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retain_history_frame(&self, before: u64) {
+        let after = self.engine.revision();
+        let mut raster = self.raster.borrow_mut();
+        raster.retain_across_history(before, after);
+        raster.move_commit = self.engine.move_change_since(before).and_then(|change| {
+            let [a, b, c, d, _, _] = change.before.as_coeffs();
+            let [e, f, g, h, _, _] = change.after.as_coeffs();
+            ([a, b, c, d] == [e, f, g, h]).then_some((before, after))
+        });
+    }
+
     pub fn undo(&mut self) {
         // While a curve is drawn, a step of it goes first.
         if self.curve_undo_step() {
@@ -10892,7 +10927,7 @@ impl App {
         if undone {
             self.settle_page_after_history(at);
             #[cfg(not(target_arch = "wasm32"))]
-            self.raster.borrow_mut().retain_across_history(revision, self.engine.revision());
+            self.retain_history_frame(revision);
             self.clip_edit_across(step, true);
             // A curve taken up by an earlier undo goes; undoing a Pen or
             // Bezier step takes its curve up again (#631). A curve being
@@ -10957,7 +10992,7 @@ impl App {
         if redone {
             self.settle_page_after_history(at);
             #[cfg(not(target_arch = "wasm32"))]
-            self.raster.borrow_mut().retain_across_history(revision, self.engine.revision());
+            self.retain_history_frame(revision);
             self.clip_edit_across(self.engine.last_step_id(), false);
             if self.curve.as_ref().is_some_and(|c| c.resumed) {
                 self.curve = None;
@@ -14913,27 +14948,13 @@ pub fn reid_pub(s: Shape, id: ShapeId, engine: &mut Engine) -> Shape {
 }
 
 fn reid(mut s: Shape, id: ShapeId, engine: &mut Engine) -> Shape {
-    s.id = id;
-    // A copy is not in its original's text chain (duplicate, paste and
-    // import link the copies of a chain copied whole: `relink_copies`).
-    crate::textflow::without_links(&mut s.data);
-    match &mut s.kind {
-        ShapeKind::Group { children } => {
-            for c in children.iter_mut() {
-                let nid = engine.new_shape_id();
-                *c = reid(c.clone(), nid, engine);
-            }
-        }
-        ShapeKind::ClipFrame { frame, contents } => {
-            let fid = engine.new_shape_id();
-            **frame = reid((**frame).clone(), fid, engine);
-            for c in contents.iter_mut() {
-                let nid = engine.new_shape_id();
-                *c = reid(c.clone(), nid, engine);
-            }
-        }
-        _ => {}
-    }
+    let mut root_id = Some(id);
+    tracedraw_core::command::visit_shape_tree_mut(&mut s, &mut |shape| {
+        shape.id = root_id.take().unwrap_or_else(|| engine.new_shape_id());
+        // A copy is not in its original's text chain (duplicate, paste and
+        // import link the copies of a chain copied whole: `relink_copies`).
+        crate::textflow::without_links(&mut shape.data);
+    });
     s
 }
 
@@ -15570,6 +15591,102 @@ pub(crate) fn is_whole_turn(a: &tracedraw_core::EllipseArc) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reid_reuses_owned_clip_contents_and_clears_their_text_chain_links() {
+        let mut engine = Engine::default();
+        let data = vec![
+            ("text.next".into(), "17".into()),
+            ("text.prev".into(), "16".into()),
+            ("custom".into(), "keep".into()),
+        ];
+        let mut frame = Shape::new(engine.new_shape_id(), ShapeKind::Group { children: Vec::new() });
+        frame.data.clone_from(&data);
+        let mut child = Shape::new(engine.new_shape_id(), ShapeKind::Group { children: Vec::new() });
+        child.data.clone_from(&data);
+        let children = vec![child];
+        let children_address = children.as_ptr();
+        let mut s = Shape::new(
+            engine.new_shape_id(),
+            ShapeKind::ClipFrame { frame: Box::new(frame), contents: children },
+        );
+        s.data = data;
+        let root = engine.new_shape_id();
+        let first = engine.ids().peek_next();
+        let copy = reid(s, root, &mut engine);
+        assert_eq!(copy.id, root);
+        let ShapeKind::ClipFrame { frame, contents } = &copy.kind else {
+            panic!("a clip frame");
+        };
+        assert_eq!(contents.as_ptr(), children_address);
+        assert_eq!((frame.id.raw(), contents[0].id.raw()), (first, first + 1));
+        for node in [&copy, frame.as_ref(), &contents[0]] {
+            assert_eq!(node.data, [("custom".to_string(), "keep".to_string())]);
+        }
+    }
+
+    #[test]
+    fn selection_bounds_reuse_the_same_boxes_until_the_selection_or_revision_changes() {
+        let mut app = App::headless();
+        let rectangle = |app: &mut App, rect| {
+            app.new_shape(ShapeKind::Rect {
+                rect,
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rectangle")
+        };
+        let left = rectangle(&mut app, Rect::new(10.0, 10.0, 20.0, 20.0));
+        let right = rectangle(&mut app, Rect::new(40.0, 20.0, 50.0, 30.0));
+        app.select(vec![right, left]);
+
+        let bounds = app.selected_bounds();
+        assert!(bounds[0].x0 > bounds[1].x0, "selection order");
+        assert_eq!(app.selection_bounds(), Some(bounds[0].union(bounds[1])));
+        assert!(std::rc::Rc::ptr_eq(&bounds, &app.selected_bounds()));
+
+        app.engine
+            .run(&Command::TransformShapes {
+                shapes: vec![right],
+                transform: Affine::translate((10.0, 0.0)),
+            })
+            .expect("move one object");
+        let moved = app.selection_bounds().expect("selection bounds");
+        assert_eq!(moved.x1, bounds[0].x1 + 10.0);
+        assert!(!std::rc::Rc::ptr_eq(&bounds, &app.selected_bounds()));
+
+        app.select(vec![left]);
+        assert_eq!(app.selection_bounds(), Some(bounds[1]));
+        app.select(Vec::new());
+        assert_eq!(app.selection_bounds(), None);
+    }
+
+    #[test]
+    fn commands_share_the_live_area_refresh_key_with_the_frame() {
+        let mut app = App::headless();
+        let _ = app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        });
+        let key = Some((app.engine.instance(), app.engine.revision(), app.page));
+        assert_eq!(app.live_areas_checked, key);
+        app.refresh_live_areas();
+        assert_eq!(app.live_areas_checked, key);
+
+        let doc = app.doc().clone();
+        app.engine = tracedraw_core::Engine::new(doc.clone());
+        app.refresh_live_areas();
+        let first = app.live_areas_checked.expect("first drawing checked");
+        app.engine = tracedraw_core::Engine::new(doc);
+        assert_eq!(app.engine.revision(), first.1);
+        app.refresh_live_areas();
+        assert_eq!(
+            app.live_areas_checked,
+            Some((app.engine.instance(), first.1, app.page))
+        );
+        assert_ne!(app.engine.instance(), first.0);
+    }
 
     #[test]
     fn a_background_open_keeps_other_cdr_requests_in_order() {
@@ -18626,10 +18743,14 @@ mod undo_selection_tests {
         let moved = app.doc().shape(id).unwrap().1.transform;
         assert_ne!(old, moved);
         app.select(Vec::new());
+        let before = app.engine.revision();
         app.undo();
+        assert_eq!(app.raster.borrow().move_commit, Some((before, before + 1)));
         assert_eq!(app.doc().shape(id).unwrap().1.transform, old);
         assert!(app.selection.is_empty());
+        let before = app.engine.revision();
         app.redo();
+        assert_eq!(app.raster.borrow().move_commit, Some((before, before + 1)));
         assert_eq!(app.doc().shape(id).unwrap().1.transform, moved);
         assert!(app.selection.is_empty());
         assert_eq!(ptr, app.doc().pages[0].layers[0].shapes.as_ptr());

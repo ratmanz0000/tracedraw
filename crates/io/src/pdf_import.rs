@@ -1256,6 +1256,21 @@ struct TextRun {
 /// map leaves out and nothing told what they stand for.
 const HOLES_LEFT: u32 = u32::MAX;
 
+/// The embedded TrueType data shared by the analyses of one ToUnicode map.
+struct IndicFont<'a> {
+    face: ttf_parser::Face<'a>,
+    cid_to_gid: Option<Vec<u16>>,
+}
+
+impl IndicFont<'_> {
+    fn gid_of(&self, code: u32) -> Option<u16> {
+        match &self.cid_to_gid {
+            Some(mapping) => mapping.get(code as usize).copied(),
+            None => u16::try_from(code).ok(),
+        }
+    }
+}
+
 /// At most this many glyph places are kept for a text.
 const MAX_SPOTS: usize = 4096;
 
@@ -4686,7 +4701,18 @@ impl<'a> Importer<'a> {
             map.extend(fixes.iter().map(|(k, v)| (*k, v.clone())));
             return !fixes.is_empty();
         }
-        let nominal = self.nominal_indic(desc_font, descriptor, map);
+        let data = descriptor.and_then(|d| match self.get(d, b"FontFile2") {
+            Some(Object::Stream(s)) => s.decompressed_content().ok(),
+            _ => None,
+        });
+        let Some(font) = data
+            .as_deref()
+            .and_then(|data| self.indic_font(data, desc_font))
+        else {
+            self.tounicode_fixes.insert(key, HashMap::new());
+            return false;
+        };
+        let nominal = Self::nominal_indic(&font, map);
         let scrambled = nominal
             .iter()
             .any(|(code, c)| map.get(code).is_some_and(|t| *t != c.to_string()));
@@ -4694,13 +4720,13 @@ impl<'a> Importer<'a> {
             let units = self.text_units(key, map, false);
             // The glyphs whose text their own outlines tell (a letter
             // with a sign, a half form, a longer short i sign).
-            let shaped = self.outline_indic(desc_font, descriptor, &units, None);
+            let shaped = Self::outline_indic(&font, &units, None);
             let mut fixes = unscramble_tounicode(map, &nominal, &shaped, marks, &units);
             // The same font installed here says outright what each of its
             // glyphs stands for; the map is worked out only for the
             // others.
             for (code, text) in
-                self.installed_glyph_texts(map, desc_font, descriptor, &units, false)
+                self.installed_glyph_texts(map, desc_font, descriptor, &font, &units, false)
             {
                 if map.get(&code) == Some(&text) {
                     fixes.remove(&code);
@@ -4710,12 +4736,30 @@ impl<'a> Importer<'a> {
             }
             fixes
         } else {
-            self.tounicode_holes(map, key, desc_font, descriptor)
+            self.tounicode_holes(map, key, desc_font, descriptor, &font)
         };
         map.extend(fixes.iter().map(|(k, v)| (*k, v.clone())));
         let fixed = !fixes.is_empty();
         self.tounicode_fixes.insert(key, fixes);
         fixed
+    }
+
+    fn indic_font<'font>(
+        &self,
+        data: &'font [u8],
+        desc_font: &Dictionary,
+    ) -> Option<IndicFont<'font>> {
+        let face = ttf_parser::Face::parse(data, 0).ok()?;
+        let cid_to_gid = match self.get(desc_font, b"CIDToGIDMap") {
+            Some(Object::Stream(mapping)) => mapping.decompressed_content().ok().map(|bytes| {
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect()
+            }),
+            _ => None,
+        };
+        Some(IndicFont { face, cid_to_gid })
     }
 
     /// The text of the codes a two-byte TrueType font's ToUnicode map
@@ -4733,6 +4777,7 @@ impl<'a> Importer<'a> {
         key: lopdf::ObjectId,
         desc_font: &Dictionary,
         descriptor: Option<&Dictionary>,
+        font: &IndicFont<'_>,
     ) -> HashMap<u32, String> {
         let deva = |c: char| ('\u{0900}'..='\u{097F}').contains(&c);
         if !map.values().any(|t| t.chars().any(deva)) {
@@ -4749,15 +4794,17 @@ impl<'a> Importer<'a> {
         if holes.is_empty() {
             return HashMap::new();
         }
-        let mut fixes = self.outline_indic(desc_font, descriptor, &units, Some(map));
-        for (code, text) in self.installed_glyph_texts(map, desc_font, descriptor, &units, true) {
+        let mut fixes = Self::outline_indic(font, &units, Some(map));
+        for (code, text) in
+            self.installed_glyph_texts(map, desc_font, descriptor, font, &units, true)
+        {
             fixes.entry(code).or_insert(text);
         }
         fixes.retain(|code, _| holes.contains(code));
         // A glyph still without a text would be left out of its word:
         // the font's text is then drawn as curves, like that of a font
         // with no map at all.
-        let drawn = self.outlined_codes(desc_font, descriptor, &holes);
+        let drawn = Self::outlined_codes(font, &holes);
         if drawn.iter().any(|code| !fixes.contains_key(code)) {
             fixes.insert(HOLES_LEFT, String::new());
         }
@@ -4773,28 +4820,11 @@ impl<'a> Importer<'a> {
         map: &HashMap<u32, String>,
         desc_font: &Dictionary,
         descriptor: Option<&Dictionary>,
+        font: &IndicFont<'_>,
         units: &[Vec<u32>],
         renumbered: bool,
     ) -> HashMap<u32, String> {
         let mut out = HashMap::new();
-        let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
-            return out;
-        };
-        let Some(data) = s.decompressed_content().ok() else {
-            return out;
-        };
-        let cid_to_gid: Option<Vec<u16>> = match self.get(desc_font, b"CIDToGIDMap") {
-            Some(Object::Stream(m)) => m.decompressed_content().ok().map(|b| {
-                b.chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect()
-            }),
-            _ => None,
-        };
-        let gid_of = |code: u32| match &cid_to_gid {
-            Some(m) => m.get(code as usize).copied(),
-            None => u16::try_from(code).ok(),
-        };
         // The codes that show Devanagari, or nothing the map knows.
         let mut codes: Vec<u32> = units
             .iter()
@@ -4808,22 +4838,21 @@ impl<'a> Importer<'a> {
             .collect();
         codes.sort_unstable();
         codes.dedup();
-        let used: Vec<u16> = codes.iter().filter_map(|c| gid_of(*c)).collect();
+        let used: Vec<u16> = codes.iter().filter_map(|c| font.gid_of(*c)).collect();
         // The family the embedded font names itself, then the PDF's name
         // for it without the subset's tag and the style.
         let mut families: Vec<String> = Vec::new();
-        if let Ok(face) = ttf_parser::Face::parse(&data, 0) {
-            for id in [
-                ttf_parser::name_id::TYPOGRAPHIC_FAMILY,
-                ttf_parser::name_id::FAMILY,
-            ] {
-                families.extend(
-                    face.names()
-                        .into_iter()
-                        .filter(|n| n.name_id == id)
-                        .filter_map(|n| n.to_string()),
-                );
-            }
+        for id in [
+            ttf_parser::name_id::TYPOGRAPHIC_FAMILY,
+            ttf_parser::name_id::FAMILY,
+        ] {
+            families.extend(
+                font.face
+                    .names()
+                    .into_iter()
+                    .filter(|n| n.name_id == id)
+                    .filter_map(|n| n.to_string()),
+            );
         }
         let base = descriptor
             .and_then(|d| self.get(d, b"FontName"))
@@ -4841,12 +4870,12 @@ impl<'a> Importer<'a> {
         families.retain(|f| !f.trim().is_empty());
         families.dedup();
         let texts = if renumbered {
-            crate::pdf_indic::glyph_texts_renumbered(&data, &families, &used)
+            crate::pdf_indic::glyph_texts_renumbered(&font.face, &families, &used)
         } else {
-            crate::pdf_indic::glyph_texts(&data, &families, &used)
+            crate::pdf_indic::glyph_texts(&font.face, &families, &used)
         };
         for code in codes {
-            if let Some(t) = gid_of(code).and_then(|g| texts.get(&g)) {
+            if let Some(t) = font.gid_of(code).and_then(|g| texts.get(&g)) {
                 out.insert(code, t.clone());
             }
         }
@@ -4855,38 +4884,16 @@ impl<'a> Importer<'a> {
 
     /// Those of `codes` whose glyph in the embedded TrueType font has an
     /// outline.
-    fn outlined_codes(
-        &self,
-        desc_font: &Dictionary,
-        descriptor: Option<&Dictionary>,
-        codes: &std::collections::HashSet<u32>,
-    ) -> Vec<u32> {
-        let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
-            return Vec::new();
-        };
-        let Some(data) = s.decompressed_content().ok() else {
-            return Vec::new();
-        };
-        let Ok(face) = ttf_parser::Face::parse(&data, 0) else {
-            return Vec::new();
-        };
-        let cid_to_gid: Option<Vec<u16>> = match self.get(desc_font, b"CIDToGIDMap") {
-            Some(Object::Stream(m)) => m.decompressed_content().ok().map(|b| {
-                b.chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect()
-            }),
-            _ => None,
-        };
+    fn outlined_codes(font: &IndicFont<'_>, codes: &std::collections::HashSet<u32>) -> Vec<u32> {
         codes
             .iter()
             .copied()
             .filter(|code| {
-                let gid = match &cid_to_gid {
-                    Some(m) => m.get(*code as usize).copied(),
-                    None => u16::try_from(*code).ok(),
-                };
-                gid.is_some_and(|g| face.glyph_bounding_box(ttf_parser::GlyphId(g)).is_some())
+                font.gid_of(*code).is_some_and(|g| {
+                    font.face
+                        .glyph_bounding_box(ttf_parser::GlyphId(g))
+                        .is_some()
+                })
             })
             .collect()
     }
@@ -4895,49 +4902,26 @@ impl<'a> Importer<'a> {
     /// whose glyphs the font's `cmap` does not name, as far as their
     /// outlines tell (see [`crate::pdf_indic_shapes`]).
     fn outline_indic(
-        &self,
-        desc_font: &Dictionary,
-        descriptor: Option<&Dictionary>,
+        font: &IndicFont<'_>,
         units: &[Vec<u32>],
         named: Option<&HashMap<u32, String>>,
     ) -> HashMap<u32, String> {
         let mut out = HashMap::new();
-        let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
-            return out;
-        };
-        let Some(data) = s.decompressed_content().ok() else {
-            return out;
-        };
-        let Ok(face) = ttf_parser::Face::parse(&data, 0) else {
-            return out;
-        };
-        let cid_to_gid: Option<Vec<u16>> = match self.get(desc_font, b"CIDToGIDMap") {
-            Some(Object::Stream(m)) => m.decompressed_content().ok().map(|b| {
-                b.chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect()
-            }),
-            _ => None,
-        };
-        let gid_of = |code: u32| match &cid_to_gid {
-            Some(m) => m.get(code as usize).copied(),
-            None => u16::try_from(code).ok(),
-        };
         let mut codes: Vec<u32> = units.iter().flatten().copied().collect();
         codes.sort_unstable();
         codes.dedup();
-        let used: Vec<u16> = codes.iter().filter_map(|c| gid_of(*c)).collect();
+        let used: Vec<u16> = codes.iter().filter_map(|c| font.gid_of(*c)).collect();
         // The glyphs the file's map gives one character.
         let mut more: HashMap<u16, char> = HashMap::new();
         for (code, text) in named.into_iter().flatten() {
             let mut chars = text.chars();
-            if let (Some(c), None, Some(g)) = (chars.next(), chars.next(), gid_of(*code)) {
+            if let (Some(c), None, Some(g)) = (chars.next(), chars.next(), font.gid_of(*code)) {
                 more.insert(g, c);
             }
         }
-        let texts = crate::pdf_indic_shapes::glyph_texts_named(&face, &used, &more);
+        let texts = crate::pdf_indic_shapes::glyph_texts_named(&font.face, &used, &more);
         for code in codes {
-            if let Some(t) = gid_of(code).and_then(|g| texts.get(&g)) {
+            if let Some(t) = font.gid_of(code).and_then(|g| texts.get(&g)) {
                 out.insert(code, t.clone());
             }
         }
@@ -4947,33 +4931,11 @@ impl<'a> Importer<'a> {
     /// The codes of a two-byte TrueType font whose glyph the font's own
     /// `cmap` gives to one Indic character (U+0900 to U+0DFF), with that
     /// character, for the codes `map` lists.
-    fn nominal_indic(
-        &self,
-        desc_font: &Dictionary,
-        descriptor: Option<&Dictionary>,
-        map: &HashMap<u32, String>,
-    ) -> HashMap<u32, char> {
+    fn nominal_indic(font: &IndicFont<'_>, map: &HashMap<u32, String>) -> HashMap<u32, char> {
         let mut out = HashMap::new();
-        let Some(Object::Stream(s)) = descriptor.and_then(|d| self.get(d, b"FontFile2")) else {
-            return out;
-        };
-        let Some(data) = s.decompressed_content().ok() else {
-            return out;
-        };
-        let Ok(face) = ttf_parser::Face::parse(&data, 0) else {
-            return out;
-        };
-        let cid_to_gid: Option<Vec<u16>> = match self.get(desc_font, b"CIDToGIDMap") {
-            Some(Object::Stream(m)) => m.decompressed_content().ok().map(|b| {
-                b.chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect()
-            }),
-            _ => None,
-        };
         // Glyph to the characters the font maps to it.
         let mut chars: HashMap<u16, Vec<char>> = HashMap::new();
-        if let Some(cmap) = face.tables().cmap {
+        if let Some(cmap) = font.face.tables().cmap {
             for st in cmap.subtables {
                 if !st.is_unicode() {
                     continue;
@@ -4989,11 +4951,11 @@ impl<'a> Importer<'a> {
             }
         }
         for &code in map.keys() {
-            let gid = match &cid_to_gid {
-                Some(m) => m.get(code as usize).copied(),
-                None => u16::try_from(code).ok(),
-            };
-            if let Some([c]) = gid.and_then(|g| chars.get(&g)).map(Vec::as_slice) {
+            if let Some([c]) = font
+                .gid_of(code)
+                .and_then(|g| chars.get(&g))
+                .map(Vec::as_slice)
+            {
                 if ('\u{0900}'..='\u{0DFF}').contains(c) {
                     out.insert(code, *c);
                 }
@@ -10377,13 +10339,17 @@ mod tests {
     /// test font of [`crate::pdf_indic_shapes`]) shows `words` as glyph
     /// numbers, with `map` as its ToUnicode map.
     fn glyph_pdf(words: &[&[u16]], map: &[(u16, &str)]) -> Vec<u8> {
+        glyph_pdf_with_cid_offset(words, map, 0)
+    }
+
+    fn glyph_pdf_with_cid_offset(words: &[&[u16]], map: &[(u16, &str)], offset: u16) -> Vec<u8> {
         use crate::pdf_indic_shapes::tests::{deva_glyphs, tiny_font};
         use lopdf::{dictionary, Object, Stream};
         let glyphs = deva_glyphs();
         let data = tiny_font(&glyphs);
         let mut content = String::from("BT /F1 12 Tf\n");
         for (i, w) in words.iter().enumerate() {
-            let hex: String = w.iter().map(|g| format!("{g:04X}")).collect();
+            let hex: String = w.iter().map(|g| format!("{:04X}", *g + offset)).collect();
             let y = 800 - 20 * i as i32;
             content.push_str(&format!("1 0 0 1 20 {y} Tm <{hex}> Tj\n"));
         }
@@ -10391,7 +10357,7 @@ mod tests {
         let utf16 = |s: &str| -> String { s.encode_utf16().map(|u| format!("{u:04X}")).collect() };
         let entries: String = map
             .iter()
-            .map(|(g, t)| format!("<{g:04X}> <{}>\n", utf16(t)))
+            .map(|(g, t)| format!("<{:04X}> <{}>\n", *g + offset, utf16(t)))
             .collect();
         let cmap = format!(
             "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
@@ -10406,7 +10372,7 @@ mod tests {
             .enumerate()
             .flat_map(|(g, glyph)| {
                 [
-                    Object::Integer(g as i64),
+                    Object::Integer(g as i64 + i64::from(offset)),
                     Object::Array(vec![Object::Integer(i64::from(glyph.advance))]),
                 ]
             })
@@ -10419,11 +10385,18 @@ mod tests {
             "ItalicAngle" => 0, "Ascent" => 800, "Descent" => -200, "CapHeight" => 700,
             "StemV" => 80, "FontFile2" => file,
         });
+        let cid_to_gid = if offset == 0 {
+            Object::Name(b"Identity".to_vec())
+        } else {
+            let mut bytes = vec![0; usize::from(offset) * 2];
+            bytes.extend((0..glyphs.len() as u16).flat_map(u16::to_be_bytes));
+            doc.add_object(Stream::new(dictionary! {}, bytes)).into()
+        };
         let cid = doc.add_object(dictionary! {
             "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "ABCDEF+Tiny",
             "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe"),
                 "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 },
-            "FontDescriptor" => descriptor, "CIDToGIDMap" => "Identity", "W" => widths,
+            "FontDescriptor" => descriptor, "CIDToGIDMap" => cid_to_gid, "W" => widths,
         });
         let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
         let font = doc.add_object(dictionary! {
@@ -10516,7 +10489,7 @@ mod tests {
     /// letter goes missing.
     #[test]
     fn glyphs_the_map_leaves_out_are_not_dropped() {
-        let texts = |words: &[&[u16]]| -> (Vec<String>, usize) {
+        let parse_texts = |words: &[&[u16]], offset| -> (Vec<String>, usize) {
             let map = [
                 (1, "\u{0915}"),
                 (2, "\u{0936}"),
@@ -10527,7 +10500,7 @@ mod tests {
                 (17, "\u{093E}"),
                 (18, "\u{0938}"),
             ];
-            let bytes = glyph_pdf(words, &map);
+            let bytes = glyph_pdf_with_cid_offset(words, &map, offset);
             let mut ids = IdSource::default();
             let imp = parse(&bytes, &mut ids).expect("parse");
             let shapes = &imp.pages[0].shapes;
@@ -10545,6 +10518,11 @@ mod tests {
                 .filter(|s| matches!(s.kind, ShapeKind::Path { .. }))
                 .count();
             (texts, curves)
+        };
+        let texts = |words: &[&[u16]]| {
+            let identity = parse_texts(words, 0);
+            assert_eq!(parse_texts(words, 32), identity);
+            identity
         };
         // कूल drawn कू ल, विश्वास drawn ि व श् व ा स.
         let (text, curves) = texts(&[&[6, 13], &[4, 16, 7, 16, 17, 18]]);

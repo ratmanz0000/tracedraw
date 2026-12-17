@@ -9,7 +9,7 @@
 
 use crate::document::{Shape, ShapeKind};
 use crate::geometry::{Affine, BezPath, Point};
-use crate::shaping::{enclosed_visible_area, Enclosed};
+use crate::shaping::{Enclosed, EnclosedAreaQuery};
 use crate::style::{Fill, Stroke};
 use crate::Color;
 
@@ -65,11 +65,11 @@ fn walls(
 }
 
 /// The area the walls close round `p`, none when `p` lies on a band.
-fn area_in(parts: &[(BezPath, bool)], bands: &[BezPath], p: Point) -> Option<BezPath> {
+fn area_in(areas: &mut EnclosedAreaQuery<'_>, bands: &[BezPath], p: Point) -> Option<BezPath> {
     if bands.iter().any(|b| kurbo::Shape::winding(b, p) != 0) {
         return None;
     }
-    match enclosed_visible_area(parts, p) {
+    match areas.at(p) {
         Enclosed::Area(a) if !a.elements().is_empty() => Some(a),
         _ => None,
     }
@@ -81,10 +81,10 @@ fn area_in(parts: &[(BezPath, bool)], bands: &[BezPath], p: Point) -> Option<Bez
 /// while its lines still close it (#5165: moving a wide line over the
 /// point the area was clicked at dropped the fill though the area was
 /// still closed). A point in an open area still paints nothing.
-fn seed_area(parts: &[(BezPath, bool)], bands: &[BezPath], p: Point) -> Option<BezPath> {
+fn seed_area(areas: &mut EnclosedAreaQuery<'_>, bands: &[BezPath], p: Point) -> Option<BezPath> {
     let on_band = bands.iter().any(|b| kurbo::Shape::winding(b, p) != 0);
     if !on_band {
-        match enclosed_visible_area(parts, p) {
+        match areas.at(p) {
             Enclosed::Area(a) if !a.elements().is_empty() => return Some(a),
             Enclosed::OnOutline => {}
             _ => return None,
@@ -96,7 +96,7 @@ fn seed_area(parts: &[(BezPath, bool)], bands: &[BezPath], p: Point) -> Option<B
         for k in 0..DIRECTIONS {
             let a = std::f64::consts::TAU * k as f64 / DIRECTIONS as f64;
             let q = p + kurbo::Vec2::new(a.cos(), a.sin()) * r;
-            let Some(area) = area_in(parts, bands, q) else {
+            let Some(area) = area_in(areas, bands, q) else {
                 continue;
             };
             // Not the inside of a band itself (a point just on its edge).
@@ -142,14 +142,14 @@ pub fn region_at(group: &Shape, p: Point) -> Option<BezPath> {
 /// drawn (#4298).
 pub fn region_at_with(group: &Shape, p: Point, edges: bool) -> Option<BezPath> {
     let (parts, bands) = walls_of(group, edges)?;
-    area_in(&parts, &bands, p)
+    area_in(&mut EnclosedAreaQuery::visible(&parts), &bands, p)
 }
 
 /// The area the fill kept at `p` (group space) paints now, as the effect
 /// draws it: also when a line has been moved over `p` (#5165).
 pub fn fill_region_with(group: &Shape, p: Point, edges: bool) -> Option<BezPath> {
     let (parts, bands) = walls_of(group, edges)?;
-    seed_area(&parts, &bands, p)
+    seed_area(&mut EnclosedAreaQuery::visible(&parts), &bands, p)
 }
 
 /// The filled areas the effect draws under `group`'s objects: one for
@@ -169,11 +169,12 @@ pub fn paint_shapes_with(
     let Some((parts, bands)) = walls_of(group, edges) else {
         return Vec::new();
     };
+    let mut areas = EnclosedAreaQuery::visible(&parts);
     fills
         .iter()
         .take(MAX_FILLS)
         .filter_map(|&(x, y, color)| {
-            let path = seed_area(&parts, &bands, Point::new(x, y))?;
+            let path = seed_area(&mut areas, &bands, Point::new(x, y))?;
             let mut s = Shape::new(group.id, ShapeKind::Path { path, closed: true });
             s.transform = group.transform;
             s.fill = Fill::Solid(color);
@@ -208,14 +209,14 @@ pub fn paint_at_with(
     let Some((parts, bands)) = walls_of(group, edges) else {
         return false;
     };
-    let Some(area) = area_in(&parts, &bands, p) else {
+    let mut areas = EnclosedAreaQuery::visible(&parts);
+    let Some(area) = area_in(&mut areas, &bands, p) else {
         return false;
     };
-    let same = |&(x, y, _): &(f64, f64, Color)| {
-        seed_area(&parts, &bands, Point::new(x, y)).is_some_and(|a| a == area)
-    };
     let had = fills.len();
-    fills.retain(|f| !same(f));
+    fills.retain(|&(x, y, _)| {
+        !seed_area(&mut areas, &bands, Point::new(x, y)).is_some_and(|a| a == area)
+    });
     match color {
         Some(c) if fills.len() < MAX_FILLS => {
             fills.push((p.x, p.y, c));
@@ -229,11 +230,12 @@ pub fn paint_at_with(
 /// as the effect draws it: the last such, drawn on top (#4300).
 pub fn fill_at(group: &Shape, fills: &[(f64, f64, Color)], p: Point, edges: bool) -> Option<usize> {
     let (parts, bands) = walls_of(group, edges)?;
-    let area = area_in(&parts, &bands, p)?;
+    let mut areas = EnclosedAreaQuery::visible(&parts);
+    let area = area_in(&mut areas, &bands, p)?;
     fills
         .iter()
         .take(MAX_FILLS)
-        .rposition(|&(x, y, _)| seed_area(&parts, &bands, Point::new(x, y)).is_some_and(|a| a == area))
+        .rposition(|&(x, y, _)| seed_area(&mut areas, &bands, Point::new(x, y)).is_some_and(|a| a == area))
 }
 
 /// A point well inside `area`: of a grid over its bounds, the one
@@ -333,21 +335,23 @@ pub fn reseat_fills(
     let (Some((pb, bb)), Some((pa, ba))) = (walls_of(before, edges), walls_of(after, edges)) else {
         return false;
     };
+    let mut before_areas = EnclosedAreaQuery::visible(&pb);
+    let mut after_areas = EnclosedAreaQuery::visible(&pa);
     let shared = |a: &BezPath, b: &BezPath| filled_area(&overlay(a, b, Op::Intersect), FillRule::NonZero);
     let mut moved = false;
     for f in fills.iter_mut().take(MAX_FILLS) {
         let p = Point::new(f.0, f.1);
-        let Some(old) = seed_area(&pb, &bb, p) else {
+        let Some(old) = seed_area(&mut before_areas, &bb, p) else {
             continue;
         };
-        let here = seed_area(&pa, &ba, p);
+        let here = seed_area(&mut after_areas, &ba, p);
         let mut best = here.as_ref().map(|a| (shared(a, &old), None));
         let mut seen: Vec<BezPath> = here.into_iter().collect();
         for q in uncovered_points(&old, &ba) {
             if seen.iter().any(|a| kurbo::Shape::winding(a, q) != 0) {
                 continue;
             }
-            let Some(area) = area_in(&pa, &ba, q) else {
+            let Some(area) = area_in(&mut after_areas, &ba, q) else {
                 continue;
             };
             let s = shared(&area, &old);
@@ -376,15 +380,18 @@ pub fn paint_all(
     let Some((parts, bands)) = walls_of(group, edges) else {
         return 0;
     };
-    let areas = crate::shaping::all_enclosed_visible_areas(&parts, MAX_FILLS);
+    let mut areas = EnclosedAreaQuery::visible(&parts);
+    let seeds: Vec<_> = areas
+        .closed_paths(MAX_FILLS)
+        .filter_map(point_inside)
+        .collect();
     let mut have: Vec<Option<BezPath>> = fills
         .iter()
-        .map(|&(x, y, _)| seed_area(&parts, &bands, Point::new(x, y)))
+        .map(|&(x, y, _)| seed_area(&mut areas, &bands, Point::new(x, y)))
         .collect();
     let mut n = 0;
-    for a in &areas {
-        let Some(q) = point_inside(a) else { continue };
-        let Some(area) = area_in(&parts, &bands, q) else {
+    for q in seeds {
+        let Some(area) = area_in(&mut areas, &bands, q) else {
             continue;
         };
         let mut i = 0;

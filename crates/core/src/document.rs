@@ -1407,8 +1407,6 @@ fn axis_aligned(t: Affine) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-// Boxing variant payloads changes the public constructors used by every reader.
-#[allow(clippy::large_enum_variant)]
 pub enum ShapeKind {
     /// Rectangle in local space; `radius` rounds the corners (mm), or
     /// `corners` gives each corner its own size and the corner style.
@@ -5773,12 +5771,6 @@ impl Shape {
                 bg.stroke = None;
                 out.push(bg);
             }
-            if let Some(graphic) = cell.graphic.as_deref() {
-                if let Some(mut placed) = graphic.placed(t.inner_box(r), cell.align, cell.valign) {
-                    placed.id = placeholder;
-                    out.push(placed);
-                }
-            }
             if !cell.text.is_empty() {
                 let inner = t.inner_box(r);
                 let mut tx = Shape::new(
@@ -7464,27 +7456,16 @@ impl PageMargins {
 /// 0-based, in page order, each once. A part that is not a page number
 /// or a range of them makes the whole range read as none.
 pub fn parse_page_range(range: &str, count: usize) -> Vec<usize> {
+    let Some(intervals) = crate::page_range::closed_page_intervals(range, count) else {
+        return Vec::new();
+    };
+    if intervals.is_empty() {
+        return Vec::new();
+    }
     let mut seen = vec![false; count];
-    for part in range.split([',', ';']) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (a, b) = match part.split_once('-') {
-            Some((a, b)) => (a.trim().parse::<usize>(), b.trim().parse::<usize>()),
-            None => (part.parse::<usize>(), part.parse::<usize>()),
-        };
-        let (Ok(a), Ok(b)) = (a, b) else {
-            return Vec::new();
-        };
-        if a == 0 || b == 0 {
-            return Vec::new();
-        }
-        let (lo, hi) = (a.min(b), a.max(b).min(count));
-        for n in lo..=hi {
-            if let Some(f) = seen.get_mut(n - 1) {
-                *f = true;
-            }
+    for interval in intervals {
+        if let Some(pages) = seen.get_mut(interval) {
+            pages.fill(true);
         }
     }
     seen.iter()
@@ -8807,6 +8788,24 @@ fn find_in(s: &Shape, id: ShapeId) -> Option<&Shape> {
     }
 }
 
+fn find_with_parent(s: &Shape, id: ShapeId, parent: Affine) -> Option<(&Shape, Affine)> {
+    if s.id == id {
+        return Some((s, parent));
+    }
+    match &s.kind {
+        ShapeKind::Group { children } => {
+            let inner = parent * s.transform;
+            children.iter().find_map(|c| find_with_parent(c, id, inner))
+        }
+        ShapeKind::ClipFrame { frame, contents } => {
+            let inner = parent * s.transform;
+            find_with_parent(frame, id, inner)
+                .or_else(|| contents.iter().find_map(|c| find_with_parent(c, id, inner)))
+        }
+        _ => None,
+    }
+}
+
 fn wraps_along_path(s: &Shape, id: ShapeId) -> Option<bool> {
     if s.id == id {
         return Some(s.wrap_text);
@@ -8859,6 +8858,61 @@ fn batch_shape_lookup_matches_individual_lookup_after_tree_edits() {
         children.remove(0);
     }
     check(&doc);
+}
+
+#[test]
+fn shape_on_page_preserves_root_precedence_and_clip_transforms() {
+    let mut doc = Document::default();
+    let rect = |id, transform| {
+        let mut shape = Shape::new(
+            ShapeId(id),
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 2.0, 3.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        shape.transform = transform;
+        shape
+    };
+    let root_transform = Affine::translate((100.0, 200.0));
+    let frame_transform = Affine::translate((2.0, 7.0));
+    let content_transform = Affine::translate((8.0, 4.0));
+    let mut clip = Shape::new(
+        ShapeId(3),
+        ShapeKind::ClipFrame {
+            frame: Box::new(rect(1, frame_transform)),
+            contents: vec![rect(1, content_transform), rect(2, content_transform)],
+        },
+    );
+    clip.transform = Affine::scale_non_uniform(2.0, 3.0);
+    let outer = Affine::translate((5.0, 9.0));
+    let parent = outer * clip.transform;
+    let mut group = Shape::new(
+        ShapeId(4),
+        ShapeKind::Group {
+            children: vec![clip],
+        },
+    );
+    group.transform = outer;
+    doc.pages[0].layers[0].shapes = vec![group, rect(1, root_transform)];
+
+    assert_eq!(
+        doc.shape_on_page(ShapeId(1)).unwrap().transform,
+        root_transform
+    );
+    assert_eq!(
+        doc.shape_on_page(ShapeId(2)).unwrap().transform,
+        parent * content_transform
+    );
+    assert_eq!(doc.parent_transform(ShapeId(2)), Some(parent));
+    assert!(doc.shape_on_page(ShapeId(999)).is_none());
+
+    doc.pages[0].layers[0].shapes.pop();
+    assert_eq!(
+        doc.shape_on_page(ShapeId(1)).unwrap().transform,
+        parent * frame_transform
+    );
 }
 
 impl Document {
@@ -9438,43 +9492,56 @@ impl Document {
     /// first (each object of a selection of thousands walked the
     /// whole drawing to be found, so moving them all took seconds).
     fn locate_top(&self, id: ShapeId) -> Option<(usize, usize)> {
+        self.locate_top_with(id, |s| find_in(s, id).map(|_| ()))
+            .map(|(k, i, ())| (k, i))
+    }
+
+    /// Return the lookup result along with the top-level location so
+    /// callers needing a child and its transform can share the walk.
+    fn locate_top_with<'a, T>(
+        &'a self,
+        id: ShapeId,
+        find: impl Fn(&'a Shape) -> Option<T>,
+    ) -> Option<(usize, usize, T)> {
         let (k, i) = self.find_hint.get();
         if let Some(layer) = self.nth_layer(k) {
-            if layer
-                .shapes
-                .get(i)
-                .is_some_and(|s| find_in(s, id).is_some())
-            {
-                return Some((k, i));
+            if let Some(found) = layer.shapes.get(i).and_then(&find) {
+                return Some((k, i, found));
             }
             for j in [i + 1, i.wrapping_sub(1)] {
-                if layer.shapes.get(j).is_some_and(|s| s.id == id) {
+                if let Some(found) = layer.shapes.get(j).filter(|s| s.id == id).and_then(&find) {
                     self.find_hint.set(k, j);
-                    return Some((k, j));
+                    return Some((k, j, found));
                 }
             }
         }
         // Where it was when the drawing was last walked, if it is still
         // there.
         if let Some((k, i)) = self.find_hint.top(id) {
-            if self
+            if let Some(found) = self
                 .nth_layer(k)
                 .and_then(|l| l.shapes.get(i))
-                .is_some_and(|s| s.id == id)
+                .filter(|s| s.id == id)
+                .and_then(&find)
             {
                 self.find_hint.set(k, i);
-                return Some((k, i));
+                return Some((k, i, found));
             }
         }
         for (k, layer) in self.all_layers().enumerate() {
-            if let Some(i) = layer.shapes.iter().position(|s| find_in(s, id).is_some()) {
+            if let Some((i, found)) = layer
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| find(s).map(|found| (i, found)))
+            {
                 self.find_hint.set(k, i);
                 // An object on a layer that was not where it was last
                 // seen: note where they all are now, for the next ones.
                 if layer.shapes[i].id == id {
                     self.find_hint.note_tops(self.all_layers());
                 }
-                return Some((k, i));
+                return Some((k, i, found));
             }
         }
         None
@@ -9544,21 +9611,8 @@ impl Document {
     /// for an object lying on a layer). `None` when there is no such
     /// object.
     pub fn parent_transform(&self, id: ShapeId) -> Option<Affine> {
-        fn walk(s: &Shape, id: ShapeId, above: Affine) -> Option<Affine> {
-            if s.id == id {
-                return Some(above);
-            }
-            let inner = above * s.transform;
-            match &s.kind {
-                ShapeKind::Group { children } => children.iter().find_map(|c| walk(c, id, inner)),
-                ShapeKind::ClipFrame { frame, contents } => walk(frame, id, inner)
-                    .or_else(|| contents.iter().find_map(|c| walk(c, id, inner))),
-                _ => None,
-            }
-        }
-        let (k, i) = self.locate_top(id)?;
-        let top = self.nth_layer(k)?.shapes.get(i)?;
-        walk(top, id, Affine::IDENTITY)
+        self.locate_top_with(id, |s| find_with_parent(s, id, Affine::IDENTITY))
+            .map(|(_, _, (_, parent))| parent)
     }
 
     /// A copy of any object, nested ones too, whose transform takes it
@@ -9567,8 +9621,9 @@ impl Document {
         if let Ok((_, s)) = self.shape(id) {
             return Some(s.clone());
         }
-        let parent = self.parent_transform(id)?;
-        let mut s = self.find_shape(id)?.clone();
+        let (_, _, (shape, parent)) =
+            self.locate_top_with(id, |s| find_with_parent(s, id, Affine::IDENTITY))?;
+        let mut s = shape.clone();
         // The effects stay as stored (in the parent's space): what reads
         // them here writes them back to the object.
         s.transform = parent * s.transform;

@@ -632,13 +632,10 @@ fn renumbered(
 /// glyphs of the installed font takes their text when they all stand
 /// for the same one.
 pub(crate) fn glyph_texts_renumbered(
-    embedded: &[u8],
+    embedded: &ttf_parser::Face<'_>,
     families: &[String],
     used: &[u16],
 ) -> HashMap<u16, String> {
-    let Ok(face) = ttf_parser::Face::parse(embedded, 0) else {
-        return HashMap::new();
-    };
     let mut found = None;
     'find: for family in families {
         for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -646,7 +643,7 @@ pub(crate) fn glyph_texts_renumbered(
                 return HashMap::new();
             };
             if let [(_, _, font)] = glyphs.as_slice() {
-                if let Some(same) = renumbered(&face, font, used) {
+                if let Some(same) = renumbered(embedded, font, used) {
                     let installed = Installed {
                         family,
                         bold,
@@ -687,13 +684,10 @@ pub(crate) fn glyph_texts_renumbered(
 /// there is no text engine, the font is not installed, or the installed
 /// one is another font.
 pub(crate) fn glyph_texts(
-    embedded: &[u8],
+    embedded: &ttf_parser::Face<'_>,
     families: &[String],
     used: &[u16],
 ) -> HashMap<u16, String> {
-    let Ok(face) = ttf_parser::Face::parse(embedded, 0) else {
-        return HashMap::new();
-    };
     // The installed font, in the style the file embeds.
     let mut found = None;
     'find: for family in families {
@@ -702,7 +696,7 @@ pub(crate) fn glyph_texts(
                 return HashMap::new();
             };
             if let [(_, _, font)] = glyphs.as_slice() {
-                if same_font(&face, font, used) {
+                if same_font(embedded, font, used) {
                     found = Some(Installed {
                         family,
                         bold,

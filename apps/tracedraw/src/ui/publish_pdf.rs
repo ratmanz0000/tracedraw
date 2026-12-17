@@ -695,8 +695,11 @@ impl PublishState {
     }
 
     /// Why the file cannot be written yet (an i18n key).
-    pub fn problem(&self) -> Option<&'static str> {
-        if self.pages == Pages::Range && parse_pages(&self.range, usize::MAX).is_empty() {
+    pub fn problem(&self, page_count: usize) -> Option<&'static str> {
+        if self.pages == Pages::Range
+            && !tracedraw_core::page_range::closed_page_intervals(&self.range, page_count)
+                .is_some_and(|intervals| !intervals.is_empty())
+        {
             return Some("publish.need_pages");
         }
         if self.file.file_name().is_none() {
@@ -810,29 +813,15 @@ impl PublishState {
 /// The pages of `range` ("1-3, 5", 1-based) that exist among `count`,
 /// 0-based, in order, each once.
 pub fn parse_pages(range: &str, count: usize) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
-    for part in range.split([',', ';']) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (a, b) = match part.split_once('-') {
-            Some((a, b)) => (a.trim().parse::<usize>(), b.trim().parse::<usize>()),
-            None => (part.parse::<usize>(), part.parse::<usize>()),
-        };
-        let (Ok(a), Ok(b)) = (a, b) else {
-            return Vec::new();
-        };
-        if a == 0 || b == 0 {
-            return Vec::new();
-        }
-        for n in a.min(b)..=a.max(b) {
-            if n <= count && !out.contains(&(n - 1)) {
-                out.push(n - 1);
-            }
-        }
-    }
-    out
+    let Some(intervals) = tracedraw_core::page_range::closed_page_intervals(range, count) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    intervals
+        .into_iter()
+        .flatten()
+        .filter(|page| seen.insert(*page))
+        .collect()
 }
 
 /// The drawing that goes into the file.
@@ -1164,7 +1153,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut PublishState, close: &mut b
             }
         });
         // The line is there even when empty, so the dialog keeps its size.
-        let problem = st.problem();
+        let problem = st.problem(app.doc().pages.len());
         let message = problem.map(tr).unwrap_or_else(|| " ".into());
         ui.label(RichText::new(message).color(ERROR));
         let (mut ok, h) = crate::ui::dialogs::help_ok_cancel(ui, close);
@@ -1934,25 +1923,26 @@ mod tests {
     #[test]
     fn the_dialog_starts_from_the_drawing_and_checks_the_passwords() {
         let app = app_with_two_pages();
+        let count = app.doc().pages.len();
         let mut st = PublishState::new(&app);
         assert_eq!(st.author, "Ana");
         assert_eq!(st.keywords, "sale");
         assert_eq!(st.bleed_mm, 3.0);
-        assert!(st.problem().is_none() && st.security().is_none());
+        assert!(st.problem(count).is_none() && st.security().is_none());
         // A password to open the file, nothing else: everything allowed.
         st.lock_open = true;
-        assert_eq!(st.problem(), Some("publish.need_open_password"));
+        assert_eq!(st.problem(count), Some("publish.need_open_password"));
         st.open_password = "abc".into();
-        assert!(st.problem().is_none());
+        assert!(st.problem(count).is_none());
         let sec = st.security().expect("protected");
         assert_eq!(sec.user_password, "abc");
         assert_eq!(sec.owner_password, "abc");
         assert_eq!(sec.permissions, Permissions::default());
         // A permissions password: the choices made apply.
         st.lock_permissions = true;
-        assert_eq!(st.problem(), Some("publish.need_permissions_password"));
+        assert_eq!(st.problem(count), Some("publish.need_permissions_password"));
         st.permissions_password = "abc".into();
-        assert_eq!(st.problem(), Some("publish.passwords_differ"));
+        assert_eq!(st.problem(count), Some("publish.passwords_differ"));
         st.permissions_password = "owner".into();
         st.prefs.printing = Printing::LowResolution;
         st.prefs.copy = false;
@@ -1968,7 +1958,7 @@ mod tests {
         st.lock_open = true;
         st.open_password.clear();
         st.prefs.standard = 3;
-        assert!(st.problem().is_none() && st.security().is_none());
+        assert!(st.problem(count).is_none() && st.security().is_none());
         assert!(st.options(None).security.is_none());
         // The passwords never reach a log.
         st.permissions_password = "hunter2".into();
@@ -2277,6 +2267,26 @@ mod tests {
     }
 
     #[test]
+    fn page_ranges_are_clipped_before_pdf_validation_and_selection() {
+        let app = app_with_two_pages();
+        let count = app.doc().pages.len();
+        let mut st = PublishState::new(&app);
+        st.pages = Pages::Range;
+        st.range = format!("2, {}-1; 2", usize::MAX);
+        assert!(st.problem(count).is_none());
+        assert_eq!(parse_pages(&st.range, count), vec![1, 0]);
+        let doc = document_for(&app, &st);
+        assert_eq!(doc.pages.len(), 2);
+        assert_eq!(doc.pages[0].name, "Back");
+        st.range = format!("3-{}", usize::MAX);
+        assert_eq!(st.problem(count), Some("publish.need_pages"));
+        assert!(parse_pages(&st.range, count).is_empty());
+        st.range = format!("1-{}, invalid", usize::MAX);
+        assert_eq!(st.problem(count), Some("publish.need_pages"));
+        assert!(parse_pages(&st.range, count).is_empty());
+    }
+
+    #[test]
     fn page_lists_presets_and_what_goes_in() {
         assert_eq!(parse_pages("1-3, 5", 10), vec![0, 1, 2, 4]);
         assert_eq!(parse_pages("3-1;2", 10), vec![0, 1, 2]);
@@ -2295,7 +2305,10 @@ mod tests {
         assert_eq!(doc.pages.len(), 1);
         assert_eq!(doc.pages[0].name, "Back");
         st.range = "x".into();
-        assert_eq!(st.problem(), Some("publish.need_pages"));
+        assert_eq!(
+            st.problem(app.doc().pages.len()),
+            Some("publish.need_pages")
+        );
         // The prepress preset sets PDF/X-4 and a bleed; a saved preset
         // comes back, a built-in one cannot be deleted.
         st.apply_preset("publish.preset_prepress");

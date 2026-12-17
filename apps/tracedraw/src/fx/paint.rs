@@ -135,21 +135,9 @@ fn at(v: &[f32], w: u32, h: u32, x: i64, y: i64) -> f32 {
     v[(y * w + x) as usize]
 }
 
-/// Edge strength of a field (Sobel), about 0..1 for 0..1 fields.
+/// Edge strength of a field, normalized by the response to a unit step.
 pub(super) fn sobel(v: &[f32], w: u32, h: u32) -> Vec<f32> {
-    let mut out = vec![0.0; v.len()];
-    if w == 0 || h == 0 {
-        return out;
-    }
-    for y in 0..h as i64 {
-        for x in 0..w as i64 {
-            let a = |dx: i64, dy: i64| at(v, w, h, x + dx, y + dy);
-            let gx = a(1, -1) + 2.0 * a(1, 0) + a(1, 1) - a(-1, -1) - 2.0 * a(-1, 0) - a(-1, 1);
-            let gy = a(-1, 1) + 2.0 * a(0, 1) + a(1, 1) - a(-1, -1) - 2.0 * a(0, -1) - a(1, -1);
-            out[(y as u32 * w + x as u32) as usize] = ((gx * gx + gy * gy).sqrt() / 4.0).min(1.0);
-        }
-    }
-    out
+    sobel_field(v, w, h, |v| (v / 4.0).min(1.0))
 }
 
 /// One running-sum box pass of radius `r` along rows or columns.

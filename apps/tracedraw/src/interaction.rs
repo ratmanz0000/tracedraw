@@ -621,7 +621,8 @@ fn pick_blocks_keep_unmoved_bounds_across_shared_moves_and_history() {
     assert_eq!(app.hit_test(at), Some(moved));
     // The top block produced the hit. The lower block was never revisited.
     assert_eq!(app.pick_blocks.borrow().bounds.len(), 2);
-    assert!(app.visual_cache.borrow().1.contains_key(&fixed));
+    let uid = snapshot.shape(fixed).unwrap().1.uid.expect("fixed object identity");
+    assert!(app.visual_cache.borrow().1.contains_key(&crate::app::BoundsCacheKey::Plain(uid.0)));
     assert_eq!(snapshot.shape(moved).unwrap().1.transform, Affine::IDENTITY);
     app.engine.undo().unwrap();
     assert_eq!(app.hit_test(at), None);
@@ -1026,15 +1027,8 @@ impl App {
     // The cached reject is valid outside symmetry editing, where a
     // member may be picked beyond the group's own bounds.
     fn pick_shape_hit(&self, s: &tracedraw_core::Shape, p: Point, tol: f64, cached: bool) -> bool {
-        if cached {
-            if let Some(b) = self.plain_bounds_cached(s) {
-                let half = outline_reach(s, s.transform);
-                if !b.inflate(tol + half, tol + half).contains(p) {
-                    return false;
-                }
-            }
-        }
-        self.shape_hit(s, p, tol)
+        let bounds = if cached { self.plain_bounds_cached(s) } else { None };
+        self.shape_hit_in(s, p, tol, 0, bounds)
     }
 
     /// A press on the steps of the blend that `s` starts, away from `s`
@@ -1090,11 +1084,15 @@ impl App {
     /// another never jumps to a neighbour. In focus mode and while a
     /// symmetry is edited, as [`Self::hit_test`].
     pub fn pick_at(&self, p: Point) -> Option<ShapeId> {
+        self.pick_with_object(p).1
+    }
+
+    fn pick_with_object(&self, p: Point) -> (Option<ShapeId>, Option<ShapeId>) {
         crate::frame_mark("before object pick");
         if self.focus_shape_on_page().is_some() || self.symmetry_edit.is_some() {
             let hit = self.hit_test(p);
             crate::frame_mark("object hit test");
-            return hit;
+            return (hit, hit);
         }
         // Keep references only to casters above the first hit. In the
         // common case there is no allocation, second scan or ID lookup.
@@ -1124,12 +1122,12 @@ impl App {
         }
         crate::frame_mark("object hit test");
         if !blend && casters.is_empty() {
-            return hit;
+            return (hit, hit);
         }
         if blend && hit.and_then(|id| self.doc().find_shape(id))
             .is_some_and(|s| s.shadow.is_some_and(|sh| sh.opacity > 0.0))
         {
-            return hit;
+            return (hit, hit);
         }
         let mut shadows = self.pick_shadows.borrow_mut();
         shadows.prepare(self.engine.instance(), self.engine.revision());
@@ -1141,7 +1139,7 @@ impl App {
             casters.into_iter().find(|s| shadows.covers(s, p))
         };
         crate::frame_mark("shadow hit test");
-        result.map(|s| s.id).or(hit)
+        (hit, result.map(|s| s.id).or(hit))
     }
 
     /// `s` (in page space) is under `p` within `tol` page units: text,
@@ -1152,23 +1150,30 @@ impl App {
     /// curves, unfilled ones too with "Treat all objects as filled");
     /// otherwise near the outline.
     pub(crate) fn shape_hit(&self, s: &tracedraw_core::Shape, p: Point, tol: f64) -> bool {
-        self.shape_hit_in(s, p, tol, 0)
+        self.shape_hit_in(s, p, tol, 0, None)
     }
 
     /// [`Self::shape_hit`] for an object `depth` groups, clip frames or
     /// symbols deep. Past [`MAX_HIT_DEPTH`] a container counts anywhere in
     /// its box, so a file nesting symbols in themselves cannot recurse
     /// for ever.
-    fn shape_hit_in(&self, s: &tracedraw_core::Shape, p: Point, tol: f64, depth: usize) -> bool {
+    fn shape_hit_in(
+        &self,
+        s: &tracedraw_core::Shape,
+        p: Point,
+        tol: f64,
+        depth: usize,
+        bounds: Option<Rect>,
+    ) -> bool {
         if let Some(own) = self.without_edited_symmetry(s) {
-            return self.shape_hit_in(&own, p, tol, depth);
+            return self.shape_hit_in(&own, p, tol, depth, None);
         }
         // A thick outline is picked anywhere it shows, out to the
         // tolerance beyond its visible edge, not only near its centre
         // line (#1678); a thin one within the tolerance as before.
         let half = outline_reach(s, s.transform);
-        if !self
-            .visual_bounds(s)
+        if !bounds
+            .unwrap_or_else(|| self.visual_bounds(s))
             .inflate(tol + half, tol + half)
             .contains(p)
         {
@@ -1215,7 +1220,7 @@ impl App {
                 .chain(ev.above)
                 .any(|mut part| {
                     part.effects.clear();
-                    self.shape_hit_in(&part, p, tol, depth)
+                    self.shape_hit_in(&part, p, tol, depth, None)
                 });
         }
         // A dimension is picked on its lines, arrowheads and label only,
@@ -1286,7 +1291,7 @@ impl App {
                 within(&path)
             }
         };
-        if close_open && (filled || self.settings.treat_all_filled) && inside() {
+        if (filled || self.settings.treat_all_filled) && inside() {
             return true;
         }
         crate::canvas::path_within(&path, p, (tol * 1.5).max(half + tol))
@@ -1319,11 +1324,11 @@ impl App {
     fn container_hit(&self, s: &tracedraw_core::Shape, p: Point, tol: f64, depth: usize) -> bool {
         let placed = |c: &tracedraw_core::Shape| {
             if s.transform == Affine::IDENTITY {
-                self.shape_hit_in(c, p, tol, depth)
+                self.shape_hit_in(c, p, tol, depth, None)
             } else {
                 let mut c = c.clone();
                 c.transform_by(s.transform);
-                self.shape_hit_in(&c, p, tol, depth)
+                self.shape_hit_in(&c, p, tol, depth, None)
             }
         };
         match &s.kind {
@@ -1333,7 +1338,7 @@ impl App {
             ShapeKind::ClipFrame { frame, contents } => {
                 let mut f = (**frame).clone();
                 f.transform_by(s.transform);
-                if self.shape_hit_in(&f, p, tol, depth) {
+                if self.shape_hit_in(&f, p, tol, depth, None) {
                     return true;
                 }
                 shape_fill_contains(&f, p) && contents.iter().rev().filter(|c| c.visible).any(placed)
@@ -1342,7 +1347,7 @@ impl App {
                 Some(def) => {
                     let mut c = def.shape.clone();
                     c.transform_by(s.transform);
-                    self.shape_hit_in(&c, p, tol, depth)
+                    self.shape_hit_in(&c, p, tol, depth, None)
                 }
                 None => true,
             },
@@ -3846,40 +3851,34 @@ impl App {
             }
             // A drop shadow (away from its object, or over one it draws
             // above): the Drop Shadow tool on its object.
-            if let Some(id) = self.pick_at(p).filter(|id| Some(*id) != self.hit_test(p)) {
+            let (hit, picked) = self.pick_with_object(p);
+            if let Some(id) = picked.filter(|id| Some(*id) != hit) {
                 self.select(vec![id]);
                 self.edit_shadow();
                 return;
             }
-            // The page border or its shadow: the page size options.
-            let on_frame = response
-                .interact_pointer_pos()
-                .is_some_and(|s| crate::canvas::on_page_frame(self, s));
-            if on_frame && self.hit_test(p).is_none() {
-                self.open_page_options();
-                return;
-            }
-            // A guideline where no object is: the Guidelines panel on it.
-            if self.hit_test(p).is_none() {
+            if hit.is_none() {
+                // The page border or its shadow: the page size options.
+                if response
+                    .interact_pointer_pos()
+                    .is_some_and(|s| crate::canvas::on_page_frame(self, s))
+                {
+                    self.open_page_options();
+                    return;
+                }
+                // A guideline where no object is: the Guidelines panel on it.
                 if let Some(i) = self.pick_guide_at(p) {
                     self.open_guide_properties(i);
                     return;
                 }
-            }
-            // Focus mode: a double click on an empty place outside the
-            // object in focus leaves focus mode (#4322). A double click
-            // on a group (a Combine Live result is one) went into focus
-            // mode, and clicks outside it did nothing to bring it back.
-            if self.hit_test(p).is_none() {
+                // A double click outside the object in focus leaves focus mode (#4322).
                 if let Some(f) = self.focus_shape_on_page() {
                     if !self.shape_hit(&f, p, self.object_pick_tol()) {
                         self.exit_focus();
                         self.select(Vec::new());
-                        return;
                     }
                 }
-            }
-            if let Some(id) = self.hit_test(p) {
+            } else if let Some(id) = hit {
                 // An embedded file's object: the file opens in its
                 // program (#4491).
                 let top = self.doc().top_level_of(id).unwrap_or(id);
@@ -7990,6 +7989,39 @@ pub(crate) fn rotate_drag_scale(shift: bool, start_radius: f64, radius: f64) -> 
         return 1.0;
     }
     (radius / start_radius).max(0.01)
+}
+
+#[cfg(test)]
+mod pick_bounds_tests {
+    use super::*;
+    use tracedraw_core::{Color, Shape};
+
+    #[test]
+    fn shapes_with_the_same_id_use_their_own_bounds() {
+        let mut app = App::headless();
+        let layer = app.active_layer().expect("active layer");
+        let mut doc = app.doc().clone();
+        let id = ShapeId(9876);
+        let make_rectangle = |x| {
+            let mut shape = Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: Rect::new(x, 0.0, x + 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            shape.fill = Fill::Solid(Color::BLACK);
+            shape
+        };
+        doc.layer_mut(layer).expect("layer").shapes =
+            vec![make_rectangle(0.0), make_rectangle(100.0)];
+        app.engine.replace(doc);
+
+        assert_eq!(app.hit_test(Point::new(105.0, 5.0)), Some(id));
+        assert_eq!(app.hit_test(Point::new(5.0, 5.0)), Some(id));
+        assert_eq!(app.hit_test(Point::new(50.0, 5.0)), None);
+    }
 }
 
 #[cfg(test)]

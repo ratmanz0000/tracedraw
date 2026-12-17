@@ -541,7 +541,6 @@ pub(crate) fn clear() {
 type ImageKey = (u64, u32);
 
 /// The picture of `png`, decoded once and then kept.
-#[cfg(test)]
 pub(crate) fn decode(png: &SharedBytes) -> Option<Arc<Pixmap>> {
     decode_in(png, budget(), None)
 }
@@ -687,39 +686,14 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
             stages.push(MipRows::default());
         }
         let size = tiny_skia::IntSize::from_wh(ow, oh)?;
-        let stride = (w as usize).checked_mul(4)?;
         let len = (ow as usize).checked_mul(oh as usize)?.checked_mul(4)?;
         let mut output = Vec::new();
         reserve_pixels(&mut output, len)?;
-        let mut row = Vec::new();
-        reserve_pixels(&mut row, stride)?;
-        row.resize(stride, 0);
-        let mut append = |src: &[u8]| -> Option<()> {
+        stream_png_mip_rows(&mut reader, &mut stages, Some(cancel), |src| {
             if output.len().checked_add(src.len())? > len { return None; }
             output.extend_from_slice(src);
             Some(())
-        };
-        for y in 0..h as usize {
-            if crate::is_cancelled(Some(cancel)) { return None; }
-            let src = reader.next_row().ok()??;
-            if depth == png::BitDepth::Sixteen {
-                rgba16_row(src.data(), &mut row, color, y)?;
-            } else {
-                rgba8_row(src.data(), &mut row, color)?;
-            }
-            if let Some(reduced) = mip_cascade(&row, &mut stages) {
-                append(reduced)?;
-            }
-        }
-        for i in 0..stages.len() {
-            let (stage, rest) = stages[i..].split_first_mut()?;
-            while let Some(reduced) = stage.finish_next() {
-                if let Some(reduced) = mip_cascade(reduced, rest) {
-                    append(reduced)?;
-                }
-            }
-        }
-        reader.finish().ok()?;
+        })?;
         return (output.len() == len).then(|| Pixmap::from_vec(output, size))?;
     }
     if let Some((w, h, color)) = static_row_format(&reader) {
@@ -902,6 +876,13 @@ fn mip_from_adam7_sums(
 pub(super) fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Option<()> {
     let components = color.samples();
     if src.len() != (dst.len() / 4).checked_mul(components)? { return None; }
+    if color == png::ColorType::Rgb {
+        for (rgb, pixel) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+            pixel[..3].copy_from_slice(rgb);
+            pixel[3] = 255;
+        }
+        return Some(());
+    }
     for (src, dst) in src.chunks_exact(components).zip(dst.chunks_exact_mut(4)) {
         let (r, g, b, a) = match *src {
             [r, g, b, a] => (r, g, b, a),
@@ -912,6 +893,46 @@ pub(super) fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Op
         };
         let p = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
         dst.copy_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+    }
+    Some(())
+}
+
+/// Stream a non-interlaced PNG into one mip level without retaining the source pixels.
+pub(super) fn stream_png_mip_rows<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut png::Reader<R>,
+    stages: &mut [MipRows],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut emit: impl FnMut(&[u8]) -> Option<()>,
+) -> Option<()> {
+    let (width, height) = reader.info().size();
+    let (color, depth) = reader.output_color_type();
+    let stride = (width as usize).checked_mul(4)?;
+    let mut row = Vec::new();
+    reserve_pixels(&mut row, stride)?;
+    row.resize(stride, 0);
+    for y in 0..height as usize {
+        if crate::is_cancelled(cancel) {
+            return None;
+        }
+        let src = reader.next_row().ok()??;
+        if depth == png::BitDepth::Sixteen {
+            rgba16_row(src.data(), &mut row, color, y)?;
+        } else {
+            rgba8_row(src.data(), &mut row, color)?;
+        }
+        if let Some(row) = mip_cascade(&row, stages) {
+            emit(row)?;
+        }
+    }
+    reader.finish().ok()?;
+    // Each odd-height stage needs one final pass with its last row repeated.
+    for i in 0..stages.len() {
+        let (stage, rest) = stages[i..].split_first_mut()?;
+        while let Some(next) = stage.finish_next() {
+            if let Some(row) = mip_cascade(next, rest) {
+                emit(row)?;
+            }
+        }
     }
     Some(())
 }
@@ -969,7 +990,7 @@ pub(super) fn rgba16_row_at(
 ) -> Option<()> {
     if color == png::ColorType::Indexed { return None; }
     let stride = color.samples() * 2;
-    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || !src.len().is_multiple_of(stride) {
+    if src.len().checked_div(stride)?.checked_mul(4)? != dst.len() || src.len() % stride != 0 {
         return None;
     }
     const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -1645,8 +1666,6 @@ fn cold_pyramid_widens_only_with_memory_headroom() {
 
 #[test]
 fn cold_pyramid_caches_exact_siblings_without_replacing_builders() {
-    // The cache eviction tests deliberately clear or shrink the shared cache.
-    let _kept = tests::CLEARING.write().unwrap_or_else(|e| e.into_inner());
     let (width, height) = (4001, 4001);
     let mut bytes = Vec::new();
     {
@@ -2096,7 +2115,7 @@ mod tests {
 
     /// Held by tests that count decodes, taken whole by the one that
     /// empties the cache, so it never empties it under them.
-    pub(super) static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     /// #5513: the memory of the decoded pictures stayed taken after the
     /// last drawing closed; emptied, the cache holds none of them and the

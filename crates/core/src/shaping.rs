@@ -86,22 +86,22 @@ const DENSE_RING: usize = 256;
 /// Build a path from shapes (outer contour + holes each).
 fn from_shapes(shapes: Vec<Vec<Vec<[f64; 2]>>>) -> BezPath {
     let mut path = BezPath::new();
-    for shape in shapes {
-        for contour in shape {
-            let mut first = true;
-            for p in contour {
-                let pt = Point::new(p[0], p[1]);
-                if first {
-                    path.move_to(pt);
-                    first = false;
-                } else {
-                    path.line_to(pt);
-                }
-            }
-            path.close_path();
-        }
+    for shape in &shapes {
+        append_contours(&mut path, shape);
     }
     path
+}
+
+fn append_contours(path: &mut BezPath, contours: &[Vec<[f64; 2]>]) {
+    for contour in contours {
+        if let Some(([x, y], rest)) = contour.split_first() {
+            path.move_to((*x, *y));
+            for &[x, y] in rest {
+                path.line_to((x, y));
+            }
+        }
+        path.close_path();
+    }
 }
 
 /// How the overlapping contours of an input fill. Also an object's own
@@ -1104,7 +1104,7 @@ fn gap_bridges(lines: &[Vec<[f64; 2]>], open: &[bool]) -> Vec<Vec<[f64; 2]>> {
 /// ([`recover_curves`]), so the area meets them exactly and has nodes
 /// only where they cross.
 pub fn enclosed_area(paths: &[BezPath], p: Point) -> Enclosed {
-    enclosed_area_within(paths, paths, p)
+    EnclosedAreaQuery::new(paths, paths.iter().collect()).at(p)
 }
 
 /// [`enclosed_area`] among what shows of a drawing: `parts` bottom to
@@ -1113,9 +1113,7 @@ pub fn enclosed_area(paths: &[BezPath], p: Point) -> Enclosed {
 /// area is cut only by the lines that show; outlines under an object
 /// without a fill all count (#1281).
 pub fn enclosed_visible_area(parts: &[(BezPath, bool)], p: Point) -> Enclosed {
-    let walls = visible_walls(parts);
-    let sources: Vec<BezPath> = parts.iter().map(|(path, _)| path.clone()).collect();
-    enclosed_area_within(&walls, &sources, p)
+    EnclosedAreaQuery::visible(parts).at(p)
 }
 
 /// The outlines of `parts` (bottom to top, each with whether its fill
@@ -1188,61 +1186,188 @@ pub fn visible_walls(parts: &[(BezPath, bool)]) -> Vec<BezPath> {
         .collect()
 }
 
-/// [`enclosed_area`] with the walls `paths` and the curves the area's
-/// sides are fitted back onto taken from `sources`.
-fn enclosed_area_within(paths: &[BezPath], sources: &[BezPath], p: Point) -> Enclosed {
-    use i_overlay::float::slice::FloatSlice as _;
-    use kurbo::Shape as _;
-    let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut open_ends: Vec<bool> = Vec::new();
-    for (pts, closed) in paths.iter().flat_map(|path| polylines(path, TOL)) {
-        let l: Vec<[f64; 2]> = pts.iter().map(|q| [q.x, q.y]).collect();
-        if l.iter().all(|q| q[0].is_finite() && q[1].is_finite()) {
-            lines.push(l);
-            open_ends.push(!closed);
+/// An operation's view of the same walls. Split the walls once and fit a
+/// face's curves only when a query needs them.
+pub struct EnclosedAreaQuery<'a> {
+    parts: Option<&'a [(BezPath, bool)]>,
+    sources: Vec<&'a BezPath>,
+    domain: Option<kurbo::Rect>,
+    lines: Vec<Vec<[f64; 2]>>,
+    faces: Option<Vec<EnclosedFace>>,
+}
+
+// Faces reaching into half the margin around the walls are open.
+const ENCLOSED_MARGIN: f64 = 2.0;
+
+struct EnclosedFace {
+    contours: Vec<Vec<[f64; 2]>>,
+    extent: std::cell::OnceCell<(Option<kurbo::Rect>, bool)>,
+    polygon: std::cell::OnceCell<BezPath>,
+    curved: std::cell::OnceCell<BezPath>,
+}
+
+impl EnclosedFace {
+    fn new(contours: Vec<Vec<[f64; 2]>>) -> Self {
+        Self {
+            contours,
+            extent: Default::default(),
+            polygon: Default::default(),
+            curved: Default::default(),
         }
     }
-    let bridges = gap_bridges(&lines, &open_ends);
-    lines.extend(bridges);
-    let Some(bounds) = lines
-        .iter()
-        .flatten()
-        .map(|q| kurbo::Rect::from_points((q[0], q[1]), (q[0], q[1])))
-        .reduce(|a, b| a.union(b))
-    else {
-        return Enclosed::Open;
-    };
-    // A margin all round: the faces reaching it are open.
-    let margin = 2.0;
-    let domain = bounds.inflate(margin, margin);
-    if !domain.contains(p) {
-        return Enclosed::Open;
+
+    fn extent(&self, domain: kurbo::Rect) -> (Option<kurbo::Rect>, bool) {
+        *self.extent.get_or_init(|| {
+            let near_edge = |x: f64, y: f64| {
+                (x - domain.x0).abs() < ENCLOSED_MARGIN / 2.0
+                    || (x - domain.x1).abs() < ENCLOSED_MARGIN / 2.0
+                    || (y - domain.y0).abs() < ENCLOSED_MARGIN / 2.0
+                    || (y - domain.y1).abs() < ENCLOSED_MARGIN / 2.0
+            };
+            let mut open = false;
+            let bounds = self
+                .contours
+                .iter()
+                .flatten()
+                .map(|&[x, y]| {
+                    open |= near_edge(x, y);
+                    kurbo::Rect::from_points((x, y), (x, y))
+                })
+                .reduce(|a, b| a.union(b));
+            (bounds, open)
+        })
     }
-    let frame = vec![
-        [domain.x0, domain.y0],
-        [domain.x1, domain.y0],
-        [domain.x1, domain.y1],
-        [domain.x0, domain.y1],
-    ];
-    let faces = frame.slice_by(&lines, IFill::NonZero);
-    for face in faces {
-        let area = from_shapes(vec![face.clone()]);
-        if !area.contains(p) {
-            continue;
+
+    fn polygon(&self) -> &BezPath {
+        self.polygon.get_or_init(|| {
+            let mut path = BezPath::new();
+            append_contours(&mut path, &self.contours);
+            path
+        })
+    }
+
+    fn curved(&self, sources: &[&BezPath]) -> &BezPath {
+        self.curved
+            .get_or_init(|| recover_curves(self.polygon(), sources))
+    }
+
+    fn paintable(&self, domain: kurbo::Rect) -> bool {
+        // Slivers left where lines run side by side are no areas.
+        !self.extent(domain).1 && filled_area(self.polygon(), FillRule::NonZero) >= TOL * TOL * 4.0
+    }
+}
+
+impl<'a> EnclosedAreaQuery<'a> {
+    /// Prepare the visible outlines of `parts` as walls, retaining the
+    /// original curves for restoring the chosen faces' sides.
+    pub fn visible(parts: &'a [(BezPath, bool)]) -> Self {
+        Self {
+            parts: Some(parts),
+            sources: Vec::new(),
+            domain: None,
+            lines: Vec::new(),
+            faces: None,
         }
-        let open = face.iter().flatten().any(|q| {
-            (q[0] - domain.x0).abs() < margin / 2.0
-                || (q[0] - domain.x1).abs() < margin / 2.0
-                || (q[1] - domain.y0).abs() < margin / 2.0
-                || (q[1] - domain.y1).abs() < margin / 2.0
-        });
-        if open {
+    }
+
+    fn new(paths: &[BezPath], sources: Vec<&'a BezPath>) -> Self {
+        let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut open_ends = Vec::new();
+        for (pts, closed) in paths.iter().flat_map(|path| polylines(path, TOL)) {
+            let line: Vec<_> = pts.iter().map(|q| [q.x, q.y]).collect();
+            if line.iter().all(|q| q[0].is_finite() && q[1].is_finite()) {
+                lines.push(line);
+                open_ends.push(!closed);
+            }
+        }
+        let bridges = gap_bridges(&lines, &open_ends);
+        lines.extend(bridges);
+        let domain = lines
+            .iter()
+            .flatten()
+            .map(|&[x, y]| kurbo::Rect::from_points((x, y), (x, y)))
+            .reduce(|a, b| a.union(b))
+            .map(|b| b.inflate(ENCLOSED_MARGIN, ENCLOSED_MARGIN));
+        Self {
+            parts: None,
+            sources,
+            domain,
+            lines,
+            faces: None,
+        }
+    }
+
+    fn prepare_walls(&mut self) {
+        if let Some(parts) = self.parts.take() {
+            *self = Self::new(
+                &visible_walls(parts),
+                parts.iter().map(|(path, _)| path).collect(),
+            );
+        }
+    }
+
+    fn prepare_faces(&mut self) {
+        use i_overlay::float::slice::FloatSlice as _;
+        self.prepare_walls();
+        if self.faces.is_some() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.lines);
+        self.faces = Some(self.domain.map_or_else(Vec::new, |domain| {
+            let frame = vec![
+                [domain.x0, domain.y0],
+                [domain.x1, domain.y0],
+                [domain.x1, domain.y1],
+                [domain.x0, domain.y1],
+            ];
+            frame
+                .slice_by(&lines, IFill::NonZero)
+                .into_iter()
+                .map(EnclosedFace::new)
+                .collect()
+        }));
+    }
+
+    /// Find the face holding `p` with the same selection and boundary
+    /// behavior as [`enclosed_visible_area`].
+    pub fn at(&mut self, p: Point) -> Enclosed {
+        use kurbo::Shape as _;
+        self.prepare_walls();
+        let Some(domain) = self.domain.filter(|d| d.contains(p)) else {
             return Enclosed::Open;
+        };
+        self.prepare_faces();
+        for face in self.faces.iter().flatten() {
+            // Include all four edges here and let the original winding
+            // test decide whether this face contains a boundary point.
+            let (bounds, open) = face.extent(domain);
+            let in_bounds =
+                bounds.is_some_and(|b| p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1);
+            if in_bounds && face.polygon().contains(p) {
+                return if open {
+                    Enclosed::Open
+                } else {
+                    Enclosed::Area(face.curved(&self.sources).clone())
+                };
+            }
         }
-        let sources: Vec<&BezPath> = sources.iter().collect();
-        return Enclosed::Area(recover_curves(&area, &sources));
+        Enclosed::OnOutline
     }
-    Enclosed::OnOutline
+
+    pub(crate) fn closed_paths<'q>(
+        &'q mut self,
+        max: usize,
+    ) -> impl Iterator<Item = &'q BezPath> + use<'q, 'a> {
+        self.prepare_faces();
+        let sources = &self.sources;
+        let domain = self.domain;
+        self.faces
+            .iter()
+            .flatten()
+            .filter(move |face| domain.is_some_and(|d| face.paintable(d)))
+            .take(max.max(1))
+            .map(move |face| face.curved(sources))
+    }
 }
 
 /// Every area the visible outlines of `parts` (as for
@@ -1250,59 +1375,19 @@ fn enclosed_area_within(paths: &[BezPath], sources: &[BezPath], p: Point) -> Enc
 /// onto the outlines' curves: the faces the outlines cut a box around
 /// them into, but those reaching the box's edge (#4200). At most `max`.
 pub fn all_enclosed_visible_areas(parts: &[(BezPath, bool)], max: usize) -> Vec<BezPath> {
-    use i_overlay::float::slice::FloatSlice as _;
-    let walls = visible_walls(parts);
-    let sources: Vec<BezPath> = parts.iter().map(|(path, _)| path.clone()).collect();
-    let mut lines: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut open_ends: Vec<bool> = Vec::new();
-    for (pts, closed) in walls.iter().flat_map(|path| polylines(path, TOL)) {
-        let l: Vec<[f64; 2]> = pts.iter().map(|q| [q.x, q.y]).collect();
-        if l.iter().all(|q| q[0].is_finite() && q[1].is_finite()) {
-            lines.push(l);
-            open_ends.push(!closed);
-        }
-    }
-    let bridges = gap_bridges(&lines, &open_ends);
-    lines.extend(bridges);
-    let Some(bounds) = lines
-        .iter()
-        .flatten()
-        .map(|q| kurbo::Rect::from_points((q[0], q[1]), (q[0], q[1])))
-        .reduce(|a, b| a.union(b))
-    else {
+    let mut query = EnclosedAreaQuery::visible(parts);
+    query.prepare_faces();
+    let Some(domain) = query.domain else {
         return Vec::new();
     };
-    let margin = 2.0;
-    let domain = bounds.inflate(margin, margin);
-    let frame = vec![
-        [domain.x0, domain.y0],
-        [domain.x1, domain.y0],
-        [domain.x1, domain.y1],
-        [domain.x0, domain.y1],
-    ];
-    let sources: Vec<&BezPath> = sources.iter().collect();
-    let mut out = Vec::new();
-    for face in frame.slice_by(&lines, IFill::NonZero) {
-        let open = face.iter().flatten().any(|q| {
-            (q[0] - domain.x0).abs() < margin / 2.0
-                || (q[0] - domain.x1).abs() < margin / 2.0
-                || (q[1] - domain.y0).abs() < margin / 2.0
-                || (q[1] - domain.y1).abs() < margin / 2.0
-        });
-        if open {
-            continue;
-        }
-        let area = from_shapes(vec![face]);
-        // Slivers left where lines run side by side are no areas.
-        if filled_area(&area, FillRule::NonZero) < TOL * TOL * 4.0 {
-            continue;
-        }
-        out.push(recover_curves(&area, &sources));
-        if out.len() >= max {
-            break;
-        }
-    }
-    out
+    query
+        .faces
+        .into_iter()
+        .flatten()
+        .filter(|face| face.paintable(domain))
+        .take(max.max(1))
+        .map(|face| recover_curves(face.polygon(), &query.sources))
+        .collect()
 }
 
 /// How a live Combine joins the objects of a group (see
@@ -4954,6 +5039,48 @@ mod tests {
             panic!("an area");
         };
         assert!((a.area().abs() - 100.0).abs() < 0.5, "{}", a.area());
+    }
+
+    #[test]
+    fn enclosed_queries_reuse_faces_and_restore_only_needed_curves() {
+        use super::{all_enclosed_visible_areas, Enclosed, EnclosedAreaQuery};
+        use kurbo::Shape as _;
+        let parts = [
+            (kurbo::Rect::new(0.0, 0.0, 20.0, 20.0).to_path(0.01), true),
+            (kurbo::Rect::new(10.0, 10.0, 40.0, 40.0).to_path(0.01), true),
+            (kurbo::Circle::new((50.0, 10.0), 5.0).to_path(0.01), false),
+        ];
+        let mut query = EnclosedAreaQuery::visible(&parts);
+        assert_eq!(query.at(Point::new(-100.0, 0.0)), Enclosed::Open);
+        assert!(query.faces.is_none(), "outside the domain needs no slicing");
+        let Enclosed::Area(front) = query.at(Point::new(15.0, 15.0)) else {
+            panic!("the visible front square");
+        };
+        assert!((front.area().abs() - 900.0).abs() < 0.5);
+        assert_eq!(query.at(Point::new(25.0, 25.0)), Enclosed::Area(front));
+        assert_eq!(query.at(Point::new(-1.0, 10.0)), Enclosed::Open);
+        assert_eq!(
+            query
+                .faces
+                .iter()
+                .flatten()
+                .filter(|f| f.curved.get().is_some())
+                .count(),
+            1
+        );
+
+        let Enclosed::Area(circle) = query.at(Point::new(50.0, 10.0)) else {
+            panic!("the circle");
+        };
+        assert!(
+            circle
+                .elements()
+                .iter()
+                .any(|el| matches!(el, kurbo::PathEl::CurveTo(..)))
+        );
+        let batch = query.closed_paths(10).cloned().collect::<Vec<_>>();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch, all_enclosed_visible_areas(&parts, 10));
     }
 
     #[test]

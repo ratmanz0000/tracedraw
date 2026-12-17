@@ -28,6 +28,7 @@ pub(super) struct Direct {
     // Keep its validated destination until the replacement takes ownership.
     move_to: Option<u64>,
     canvas: extreme_gpu::Canvas,
+    labels: Arc<std::sync::Mutex<tracedraw_render::extreme_scene::LabelCache>>,
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
     detail: Option<Box<Raster>>,
@@ -437,15 +438,24 @@ impl UnderlaySeed {
         self, doc: &Document, opts: &super::RenderOptions,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<egui::ColorImage> {
-        let mut pixels = Arc::try_unwrap(self.pixels).ok()?;
-        let mut old = Arc::try_unwrap(self.doc).ok()?;
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-        let damage = single_translation(&mut old, doc, self.key.page)?;
-        drop(old);
-        let patches = super::move_patches(doc, self.key.page, opts, damage, None, cancel, None)?;
-        super::apply_move_patches(&mut pixels, &patches)?;
-        Some(pixels)
+        patch_underlay(self.doc, self.pixels, self.key.page, doc, opts, cancel)
     }
+}
+
+fn patch_underlay(
+    old: Arc<Document>, pixels: Arc<egui::ColorImage>, page: PageId,
+    doc: &Document, opts: &super::RenderOptions, cancel: &std::sync::atomic::AtomicBool,
+) -> Option<egui::ColorImage> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    // The previous frame can still be displayed during a move. Keep its
+    // snapshot intact, and defer any shared pixel copy until patches succeed.
+    let mut old = Arc::unwrap_or_clone(old);
+    let damage = single_translation(&mut old, doc, page)?;
+    drop(old);
+    let patches = super::move_patches(doc, page, opts, damage, None, cancel, None)?;
+    let mut pixels = Arc::unwrap_or_clone(pixels);
+    super::apply_move_patches(&mut pixels, &patches)?;
+    Some(pixels)
 }
 
 // On the CPU worker, normalize a single changed transform in the exclusively
@@ -489,6 +499,22 @@ fn underlay_requires_one_translation_and_identical_background() {
     let mut new = old.clone();
     new.pages[0].layers[0].shapes[0].transform_by(super::Affine::translate((1., 0.)));
     assert!(single_translation(&mut old, &new, page).is_some());
+    let opts = super::RenderOptions {
+        width: 100, height: 100,
+        view: super::ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+        ..Default::default()
+    };
+    let render = |doc: &Document| {
+        super::to_image(&tracedraw_render::render_page(doc, page, &opts).unwrap(), None)
+    };
+    let snapshot = Arc::new(old.clone());
+    let pixels = Arc::new(render(&old));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let patched = patch_underlay(snapshot.clone(), pixels.clone(), page, &new, &opts, &cancel)
+        .expect("the previous frame still owns both snapshots");
+    assert_eq!(patched.pixels, render(&new).pixels);
+    assert_eq!(pixels.pixels, render(&old).pixels);
+    assert!(*snapshot == old);
     new.pages[0].background = Some(Fill::Solid(Color::Gray { v: 0.4 }));
     assert!(single_translation(&mut old, &new, page).is_none());
     new.pages[0].background = None;
@@ -533,6 +559,7 @@ impl Direct {
             bridge: None,
             move_to: None,
             canvas: Default::default(),
+            labels: Default::default(),
             background: Layers::default(),
             carry: None,
             detail: None,
@@ -630,6 +657,7 @@ impl Direct {
             width,
             height,
             camera(target, screen, ppp),
+            self.labels.clone(),
         );
         if gpu.is_none() {
             if !cold || !self.canvas.awaiting_first() {
@@ -1093,6 +1121,14 @@ impl Raster {
             complex_effects,
         };
         let mut prior = self.extreme.take();
+        // Layout is independent of the camera. A simultaneous pan can
+        // disqualify the previous picture without changing any glyphs.
+        let labels = prior.as_ref().filter(|old| {
+            old.source.instance == instance && old.source.page == page
+                && old.source.revision != revision
+                && (self.move_commit == Some((old.source.revision, revision))
+                    || old.move_to == Some(revision))
+        }).map(|old| old.labels.clone());
         let carry = if eligible && self.zoom_target.is_none()
             && prior.as_ref().is_some_and(|old| self.move_commit == Some((old.source.revision, revision)))
             && super::allow_spare_scene(ctx)
@@ -1164,6 +1200,9 @@ impl Raster {
             .unwrap_or_else(|| {
                 let mut direct = Box::new(Direct::new(source));
                 direct.carry = carry;
+                if let Some(labels) = labels {
+                    direct.labels = labels;
+                }
                 direct.bridge = bridge;
                 direct
             });

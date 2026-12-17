@@ -1038,6 +1038,30 @@ mod tests {
     use super::*;
     use tracedraw_core::geometry::PathEl;
 
+    #[test]
+    fn easing_keeps_open_ends_and_wraps_closed_borders() {
+        let points = [
+            Point::new(0.0, 0.0),
+            Point::new(4.0, 8.0),
+            Point::new(8.0, 0.0),
+        ];
+
+        assert_eq!(eased(&points, 0, true), points);
+        assert_eq!(eased(&points[..2], 2, true), points[..2]);
+        assert_eq!(
+            eased(&points, 2, false),
+            [points[0], Point::new(4.0, 2.0), points[2]]
+        );
+        assert_eq!(
+            eased(&points, 2, true),
+            [
+                Point::new(3.75, 2.5),
+                Point::new(4.0, 3.0),
+                Point::new(4.25, 2.5),
+            ]
+        );
+    }
+
     fn curves(path: &BezPath) -> usize {
         path.elements()
             .iter()

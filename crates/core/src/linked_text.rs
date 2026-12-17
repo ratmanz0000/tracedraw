@@ -74,24 +74,27 @@ pub fn retext_spans(spans: &mut Vec<TextSpan>, new: &str) {
     debug_assert_eq!(spans_char_count(spans), new.len());
 }
 
-/// Call `f` with each text object, nested ones too, in drawing order.
-fn each_text<'a>(doc: &'a Document, f: &mut dyn FnMut(&'a Shape)) {
-    fn walk<'a>(s: &'a Shape, f: &mut dyn FnMut(&'a Shape)) {
+/// Look for a text object, nested ones too, in drawing order.
+fn any_text<'a>(doc: &'a Document, mut f: impl FnMut(&'a Shape) -> bool) -> bool {
+    fn walk<'a>(s: &'a Shape, f: &mut impl FnMut(&'a Shape) -> bool) -> bool {
         match &s.kind {
             ShapeKind::Text { .. } => f(s),
-            ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, f)),
+            ShapeKind::Group { children } => children.iter().any(|c| walk(c, f)),
             ShapeKind::ClipFrame { frame, contents } => {
-                walk(frame, f);
-                contents.iter().for_each(|c| walk(c, f));
+                walk(frame, f) || contents.iter().any(|c| walk(c, f))
             }
-            _ => {}
+            _ => false,
         }
     }
-    for l in doc.all_layers() {
-        for s in &l.shapes {
-            walk(s, f);
-        }
-    }
+    doc.all_layers().any(|l| l.shapes.iter().any(|s| walk(s, &mut f)))
+}
+
+/// Call `f` with each text object in drawing order.
+fn each_text<'a>(doc: &'a Document, f: &mut dyn FnMut(&'a Shape)) {
+    any_text(doc, |s| {
+        f(s);
+        false
+    });
 }
 
 fn each_linked_text<'a>(doc: &'a Document, f: &mut dyn FnMut(u64, &'a Shape)) {
@@ -129,13 +132,10 @@ impl Document {
     /// Whether a text is fitted to the shape `id` and follows it when it
     /// changes (#4904).
     pub fn text_follows_path(&self, id: ShapeId) -> bool {
-        let mut found = false;
-        each_text(self, &mut |s| {
-            if let ShapeKind::Text { on_path: Some(tp), .. } = &s.kind {
-                found |= tp.source.is_some_and(|src| src.shape == id);
-            }
-        });
-        found
+        any_text(self, |s| {
+            matches!(&s.kind, ShapeKind::Text { on_path: Some(tp), .. }
+                if tp.source.is_some_and(|src| src.shape == id))
+        })
     }
 
     /// Bring every link's texts to the same characters after a change
@@ -250,6 +250,28 @@ mod tests {
             Some(ShapeKind::Text { spans, .. }) => spans.clone(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn text_search_stops_at_the_first_matching_nested_object() {
+        let doc = doc_with(vec![
+            Shape::new(
+                ShapeId(1),
+                ShapeKind::Group {
+                    children: vec![text(2, vec![], None), text(3, vec![], None)],
+                },
+            ),
+            text(4, vec![], None),
+        ]);
+        let mut visited = Vec::new();
+        assert!(any_text(&doc, |s| {
+            visited.push(s.id);
+            s.id == ShapeId(2)
+        }));
+        assert_eq!(visited, [ShapeId(2)]);
+        visited.clear();
+        each_text(&doc, &mut |s| visited.push(s.id));
+        assert_eq!(visited, [ShapeId(2), ShapeId(3), ShapeId(4)]);
     }
 
     #[test]

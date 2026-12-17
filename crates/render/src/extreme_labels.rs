@@ -1,4 +1,4 @@
-//! Reuse short label outlines only while constructing one immutable scene.
+//! Reuse validated short label outlines across moves on one page.
 use super::{Arc, BezPath, Cmd, Fill, Shape};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -115,14 +115,64 @@ fn candidate(s: &Shape) -> Option<(Key<'_>, TextRequest<'_>)> {
     ))
 }
 
+/// One page, bounded by MAX_LABELS and the scene segment budget. The
+/// ordinal is only a lookup hint. Recheck all layout inputs on every hit.
+#[derive(Default)]
+pub struct LabelCache {
+    context: Option<(u64, u64, bool)>,
+    slots: Vec<Option<Arc<Cached>>>,
+}
+
+struct Cached {
+    span: tracedraw_core::TextSpan,
+    para: tracedraw_core::document::ParagraphStyle,
+    frame: Option<tracedraw_core::geometry::Size>,
+    align: tracedraw_core::document::TextAlign,
+    command: Cmd,
+    run: Option<Arc<super::atlas::Run>>,
+}
+
+impl LabelCache {
+    pub(super) fn begin(&mut self, generation: u64, atlas: bool) {
+        let context = (generation, tracedraw_core::default_tab_step().to_bits(), atlas);
+        if self.context.replace(context) != Some(context) {
+            self.slots.clear();
+        }
+    }
+
+    fn lookup(&self, id: usize, req: &TextRequest) -> Option<Arc<Cached>> {
+        let item = self.slots.get(id)?.as_ref()?;
+        (req.spans == std::slice::from_ref(&item.span)
+            && req.para == &item.para && req.frame == item.frame
+            && req.align == item.align && req.on_path.is_none()).then(|| item.clone())
+    }
+}
+
 struct Label<'a> {
+    cached: Option<Arc<Cached>>,
     request: TextRequest<'a>,
     command: Option<Cmd>,
     preview: Option<Box<tracedraw_core::document::text_outline::GlyphLayout>>,
 }
 
 impl Label<'_> {
+    fn retain(&mut self, run: Option<Arc<super::atlas::Run>>) {
+        let [span] = self.request.spans else { return };
+        let Some(command) = self.command.take() else { return };
+        self.cached = Some(Arc::new(Cached {
+            span: span.clone(),
+            para: self.request.para.clone(),
+            frame: self.request.frame,
+            align: self.request.align,
+            command,
+            run,
+        }));
+    }
+
     fn resolve(&mut self, atlas: bool) {
+        if self.cached.is_some() {
+            return;
+        }
         if atlas {
             if let Some((path, glyphs)) =
                 tracedraw_core::document::text_outline::shared_preview_layout(&self.request)
@@ -167,6 +217,7 @@ impl<'a> Labels<'a> {
             Entry::Vacant(slot) if self.entries.len() < MAX_LABELS => {
                 let id = self.entries.len();
                 self.entries.push(Label {
+                    cached: None,
                     request,
                     command: None,
                     preview: None,
@@ -179,7 +230,8 @@ impl<'a> Labels<'a> {
     }
 
     fn command(&self, id: Option<usize>) -> Option<&Cmd> {
-        self.entries.get(id?)?.command.as_ref()
+        let entry = self.entries.get(id?)?;
+        entry.cached.as_ref().map(|c| &c.command).or(entry.command.as_ref())
     }
 }
 
@@ -187,6 +239,7 @@ impl<'a> Labels<'a> {
 /// order and each placement still charges its own full segment count.
 pub(super) fn visit<'a>(
     mut shapes: impl Iterator<Item = &'a Shape>,
+    cache: Option<&mut LabelCache>,
     mut atlas: Option<&mut super::atlas::Labels>,
     active: &dyn Fn() -> bool,
     mut emit: impl FnMut(&'a Shape, Option<&Cmd>) -> Option<()>,
@@ -218,6 +271,9 @@ pub(super) fn visit<'a>(
                     "extreme labels register_us={} prepare_us={} emit_us={} parallel_batches={parallel_batches}",
                     timing[0], timing[1], timing[2]);
             }
+            if let Some(cache) = cache {
+                cache.slots = labels.entries.iter_mut().map(|entry| entry.cached.take()).collect();
+            }
             return Some(labels.entries.len());
         }
         let preparing = trace.then(std::time::Instant::now);
@@ -225,10 +281,16 @@ pub(super) fn visit<'a>(
             timing[0] += at.elapsed().as_micros();
         }
         let fresh = labels.entries.get_mut(before..)?;
+        if let Some(cache) = cache.as_deref() {
+            for (offset, entry) in fresh.iter_mut().enumerate() {
+                entry.cached = cache.lookup(before + offset, &entry.request);
+            }
+        }
         let use_atlas = atlas.is_some();
         // Even a mostly cached batch can contain expensive multiline
         // paragraphs. Schedule just the new requests rather than all slots.
-        let workers = (fresh.len() >= 8 && PREVIEWS.load(Ordering::Relaxed) == 0).then(|| {
+        let pending = fresh.iter().filter(|entry| entry.cached.is_none()).count();
+        let workers = (pending >= 8 && PREVIEWS.load(Ordering::Relaxed) == 0).then(|| {
             pool.get_or_init(|| {
                 // A fourth layout worker raised CPU time and delayed the
                 // first zoom on the dense map. Leave headroom for input.
@@ -242,7 +304,7 @@ pub(super) fn visit<'a>(
                     .ok()
             })
         });
-        chunk = next_batch(batch.len(), fresh.len(), matches!(workers, Some(Some(_))));
+        chunk = next_batch(batch.len(), pending, matches!(workers, Some(Some(_))));
         if let Some(Some(workers)) = workers {
             parallel_batches += 1;
             workers.install(|| {
@@ -257,11 +319,17 @@ pub(super) fn visit<'a>(
         }
         // Convert only new labels. Drop transient layout metadata before
         // starting the next batch and share the same font blob across runs.
-        if let Some(target) = atlas.as_deref_mut() {
-            for entry in fresh {
-                if let (Some(cmd), Some(layout)) = (&entry.command, entry.preview.take()) {
-                    target.insert(cmd, *layout);
+        for entry in fresh {
+            if let Some(hit) = &entry.cached {
+                if let (Some(target), Some(run)) = (atlas.as_deref_mut(), &hit.run) {
+                    target.reuse(&hit.command, run.clone());
                 }
+                continue;
+            }
+            let Some(cmd) = entry.command.as_ref() else { continue };
+            let run = entry.preview.take().and_then(|layout| atlas.as_deref_mut()?.insert(cmd, *layout));
+            if cache.is_some() {
+                entry.retain(run);
             }
         }
         if let Some(at) = preparing {
@@ -334,6 +402,35 @@ mod tests {
         s.stroke = None;
         s.fill = Fill::Solid(Color::BLACK);
         s
+    }
+
+    #[test]
+    fn revision_cache_checks_layout_and_font_context() {
+        let s = label();
+        let mut labels = Labels::default();
+        let slot = labels.register(&s).unwrap();
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.line_to((1., 1.));
+        let entry = &mut labels.entries[slot];
+        entry.prepare(|_| Some(Arc::new(path)));
+        entry.retain(None);
+        let mut cache = LabelCache::default();
+        cache.begin(4, true);
+        cache.slots.push(entry.cached.take());
+        let mut moved = s.clone();
+        moved.transform = super::super::Affine::translate((10., 20.));
+        let hit = |cache: &LabelCache, shape: &Shape| {
+            cache.lookup(slot, &candidate(shape).unwrap().1).is_some()
+        };
+        cache.begin(4, true);
+        assert!(hit(&cache, &moved));
+        if let ShapeKind::Text { spans, .. } = &mut moved.kind {
+            spans[0].tracking_pct = 17.;
+        }
+        assert!(!hit(&cache, &moved));
+        cache.begin(5, true);
+        assert!(!hit(&cache, &s));
     }
 
     #[test]
@@ -428,6 +525,7 @@ mod tests {
         let result = visit(
             std::iter::repeat_n(&shape, BATCH + 1),
             None,
+            None,
             &|| count.get() < BATCH,
             |_, _| {
                 count.set(count.get() + 1);
@@ -450,7 +548,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut count = 0;
-        let done = visit(shapes.iter(), None, &|| true, |s, path| {
+        let done = visit(shapes.iter(), None, None, &|| true, |s, path| {
             assert_eq!(s.id, ShapeId(count));
             assert!(path.is_none());
             count += 1;

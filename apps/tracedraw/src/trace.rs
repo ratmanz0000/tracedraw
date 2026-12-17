@@ -4,7 +4,7 @@
 
 use image::{Rgba, RgbaImage};
 use tracedraw_core::{
-    geometry::{BezPath, Point, Rect},
+    geometry::{BezPath, CubicBez, ParamCurve, ParamCurveDeriv, Point, Rect, Vec2},
     Color,
 };
 
@@ -4602,6 +4602,81 @@ pub(crate) fn fit_cubics(
     fit_cubics_depth(pts, t1, t2, tolerance, out, 0);
 }
 
+/// Chord-length parameters and the total length of the sampled polyline.
+pub(crate) fn chord_parameters(pts: &[Point]) -> Option<(Vec<f64>, f64)> {
+    let mut u = vec![0.0; pts.len()];
+    for (i, pair) in pts.windows(2).enumerate() {
+        u[i + 1] = u[i] + (pair[1] - pair[0]).hypot();
+    }
+    let total = *u.last()?;
+    if total < 1e-12 {
+        return None;
+    }
+    for v in &mut u {
+        *v /= total;
+    }
+    Some((u, total))
+}
+
+/// Solve for the two handle lengths at fixed parameters. The caller sets
+/// the allowed handle lengths for its fitting strategy.
+pub(crate) fn least_squares_cubic(
+    pts: &[Point],
+    u: &[f64],
+    ends: [(Point, Vec2); 2],
+    fallback: f64,
+    min_handle: f64,
+    max_handle: f64,
+) -> CubicBez {
+    let [(p0, t1), (p3, t2)] = ends;
+    let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (p, &t) in pts.iter().zip(u) {
+        let mt = 1.0 - t;
+        let b0 = mt * mt * mt;
+        let b1 = 3.0 * t * mt * mt;
+        let b2 = 3.0 * t * t * mt;
+        let b3 = t * t * t;
+        let a1 = t1 * b1;
+        let a2 = t2 * b2;
+        c00 += a1.dot(a1);
+        c01 += a1.dot(a2);
+        c11 += a2.dot(a2);
+        let tmp = p.to_vec2() - (p0.to_vec2() * (b0 + b1) + p3.to_vec2() * (b2 + b3));
+        x0 += a1.dot(tmp);
+        x1 += a2.dot(tmp);
+    }
+    let det = c00 * c11 - c01 * c01;
+    let (mut l1, mut l2) = if det.abs() > 1e-12 {
+        ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det)
+    } else {
+        (0.0, 0.0)
+    };
+    if !(l1.is_finite() && l2.is_finite())
+        || l1 < min_handle
+        || l2 < min_handle
+        || l1.max(l2) > max_handle
+    {
+        l1 = fallback;
+        l2 = fallback;
+    }
+    CubicBez::new(p0, p0 + t1 * l1, p3 + t2 * l2, p3)
+}
+
+/// Take one Newton step for each selected point and its current parameter.
+pub(crate) fn refine_cubic_parameters(curve: &CubicBez, pts: &[Point], u: &mut [f64]) {
+    let d1 = curve.deriv();
+    let d2 = d1.deriv();
+    for (point, t) in pts.iter().zip(u) {
+        let diff = curve.eval(*t) - *point;
+        let q1 = d1.eval(*t).to_vec2();
+        let q2 = d2.eval(*t).to_vec2();
+        let den = q1.dot(q1) + diff.dot(q2);
+        if den.abs() > 1e-12 {
+            *t = (*t - diff.dot(q1) / den).clamp(0.0, 1.0);
+        }
+    }
+}
+
 fn fit_cubics_depth(
     pts: &[Point],
     t1: tracedraw_core::geometry::Vec2,
@@ -4610,7 +4685,6 @@ fn fit_cubics_depth(
     out: &mut BezPath,
     depth: usize,
 ) {
-    use tracedraw_core::geometry::{CubicBez, ParamCurve, ParamCurveDeriv};
     let n = pts.len();
     if n < 2 {
         return;
@@ -4622,48 +4696,18 @@ fn fit_cubics_depth(
         out.curve_to(p0 + t1 * h, p3 + t2 * h, p3);
         return;
     }
-    // Chord-length parameters.
-    let mut u = vec![0.0; n];
-    for i in 1..n {
-        u[i] = u[i - 1] + (pts[i] - pts[i - 1]).hypot();
-    }
-    let total = u[n - 1];
-    if total < 1e-12 {
+    let Some((mut u, _)) = chord_parameters(pts) else {
         return;
-    }
-    for v in u.iter_mut() {
-        *v /= total;
-    }
-    let generate = |u: &[f64]| -> CubicBez {
-        // The handle lengths minimising the squared distances.
-        let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (p, &t) in pts.iter().zip(u) {
-            let mt = 1.0 - t;
-            let b0 = mt * mt * mt;
-            let b1 = 3.0 * t * mt * mt;
-            let b2 = 3.0 * t * t * mt;
-            let b3 = t * t * t;
-            let a1 = t1 * b1;
-            let a2 = t2 * b2;
-            c00 += a1.dot(a1);
-            c01 += a1.dot(a2);
-            c11 += a2.dot(a2);
-            let tmp = p.to_vec2() - (p0.to_vec2() * (b0 + b1) + p3.to_vec2() * (b2 + b3));
-            x0 += a1.dot(tmp);
-            x1 += a2.dot(tmp);
-        }
-        let det = c00 * c11 - c01 * c01;
-        let (mut l1, mut l2) = if det.abs() > 1e-12 {
-            ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det)
-        } else {
-            (0.0, 0.0)
-        };
-        let eps = 1e-6 * dist;
-        if !(l1.is_finite() && l2.is_finite()) || l1 < eps || l2 < eps {
-            l1 = dist / 3.0;
-            l2 = dist / 3.0;
-        }
-        CubicBez::new(p0, p0 + t1 * l1, p3 + t2 * l2, p3)
+    };
+    let generate = |u: &[f64]| {
+        least_squares_cubic(
+            pts,
+            u,
+            [(p0, t1), (p3, t2)],
+            dist / 3.0,
+            1e-6 * dist,
+            f64::INFINITY,
+        )
     };
     let worst = |c: &CubicBez, u: &[f64]| -> (f64, usize) {
         let mut best = (0.0, n / 2);
@@ -4684,19 +4728,7 @@ fn fit_cubics_depth(
     }
     if err < tol2 * 4.0 {
         for _ in 0..4 {
-            // Newton steps towards each point's nearest parameter.
-            let d1 = curve.deriv();
-            let d2 = d1.deriv();
-            for i in 0..n {
-                let t = u[i];
-                let diff = curve.eval(t) - pts[i];
-                let q1 = d1.eval(t).to_vec2();
-                let q2 = d2.eval(t).to_vec2();
-                let den = q1.dot(q1) + diff.dot(q2);
-                if den.abs() > 1e-12 {
-                    u[i] = (t - diff.dot(q1) / den).clamp(0.0, 1.0);
-                }
-            }
+            refine_cubic_parameters(&curve, pts, &mut u);
             curve = generate(&u);
             (err, split) = worst(&curve, &u);
             if err <= tol2 {
@@ -5491,6 +5523,34 @@ mod tests {
     use super::*;
     use image::ImageBuffer;
     use tracedraw_core::geometry::Shape as _;
+
+    #[test]
+    fn least_squares_fit_respects_the_callers_handle_limit() {
+        let original = CubicBez::new((0.0, 0.0), (0.0, 8.0), (1.0, 7.0), (1.0, 0.0));
+        let parameters = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let points = parameters.map(|t| original.eval(t));
+        let up = Vec2::new(0.0, 1.0);
+        let ends = [(original.p0, up), (original.p3, up)];
+        let fit = least_squares_cubic(&points, &parameters, ends, 1.0 / 3.0, 1e-6, f64::INFINITY);
+        assert!((fit.p1 - original.p1).hypot() < 1e-12);
+        assert!((fit.p2 - original.p2).hypot() < 1e-12);
+        let limited = least_squares_cubic(&points, &parameters, ends, 1.0 / 3.0, 1e-3, 2.0);
+        assert_eq!(limited.p1, Point::new(0.0, 1.0 / 3.0));
+        assert_eq!(limited.p2, Point::new(1.0, 1.0 / 3.0));
+    }
+
+    #[test]
+    fn cubic_parameter_helpers_keep_degenerate_and_interior_samples() {
+        assert!(chord_parameters(&[Point::ZERO; 3]).is_none());
+        let points = [Point::ZERO, Point::new(2.0, 0.0), Point::new(4.0, 0.0)];
+        assert_eq!(chord_parameters(&points), Some((vec![0.0, 0.5, 1.0], 4.0)));
+
+        let line = CubicBez::new((0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0));
+        let mut t = [0.0, 0.5, 1.0];
+        refine_cubic_parameters(&line, &points[1..2], &mut t[1..2]);
+        assert!((t[1] - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!((t[0], t[2]), (0.0, 1.0));
+    }
 
     /// Flat art saved with noise, as compressed images are (#611): the
     /// yellow disc crossed by a black band, each pixel off by up to 10 in

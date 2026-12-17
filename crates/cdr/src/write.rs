@@ -262,22 +262,6 @@ fn master_objects_on_pages(doc: &Document) -> Option<Document> {
         let indexes: Vec<_> = (0..doc.pages.len()).collect();
         return Some(doc.with_master_layers_on_pages(&indexes));
     }
-    use tracedraw_core::id::IdSource;
-    fn reid(s: &Shape, ids: &mut IdSource) -> Shape {
-        let mut c = s.clone();
-        c.id = ids.shape();
-        match &mut c.kind {
-            ShapeKind::Group { children } => {
-                *children = children.iter().map(|k| reid(k, ids)).collect();
-            }
-            ShapeKind::ClipFrame { frame, contents } => {
-                **frame = reid(frame, ids);
-                *contents = contents.iter().map(|k| reid(k, ids)).collect();
-            }
-            _ => {}
-        }
-        c
-    }
     if doc
         .master
         .iter()
@@ -312,7 +296,9 @@ fn master_objects_on_pages(doc: &Document) -> Option<Document> {
             copy.scope = tracedraw_core::MasterScope::All;
             copy.page_range = None;
             if !first {
-                copy.shapes = copy.shapes.iter().map(|s| reid(s, &mut ids)).collect();
+                for shape in &mut copy.shapes {
+                    tracedraw_core::command::visit_shape_tree_mut(shape, &mut |s| s.id = ids.shape());
+                }
             }
             layers.push(copy);
         }
@@ -323,6 +309,68 @@ fn master_objects_on_pages(doc: &Document) -> Option<Document> {
     out.master.retain(on_master_desktop);
     out.set_ids(ids);
     Some(out)
+}
+
+#[test]
+fn master_layer_copies_keep_first_page_ids_and_renumber_descendants_in_order() {
+    let mut doc = Document::new("master", Size::new(100.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let mut second = doc.pages[0].clone();
+    second.id = ids.page();
+    second.layers[0].id = ids.layer();
+    doc.pages.push(second);
+
+    let [group_id, clip_id, frame_id, content_id] = std::array::from_fn(|_| ids.shape());
+    let rect = ShapeKind::Rect {
+        rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+        radius: 0.0,
+        corners: None,
+    };
+    let clip = Shape::new(
+        clip_id,
+        ShapeKind::ClipFrame {
+            frame: Box::new(Shape::new(frame_id, rect.clone())),
+            contents: vec![Shape::new(content_id, rect)],
+        },
+    );
+    let mut layer = tracedraw_core::document::Layer::master(
+        ids.layer(),
+        "Over",
+        tracedraw_core::MasterScope::All,
+    );
+    layer.in_front = true;
+    layer.shapes.push(Shape::new(
+        group_id,
+        ShapeKind::Group { children: vec![clip] },
+    ));
+    doc.master.push(layer);
+    doc.set_ids(ids.clone());
+
+    let flattened = master_objects_on_pages(&doc).expect("master layers painted on pages");
+    assert_eq!(flattened.pages.len(), 2);
+    let first_layer = ids.layer();
+    let second_layer = ids.layer();
+    let expected = [
+        (first_layer, [group_id, clip_id, frame_id, content_id]),
+        (second_layer, std::array::from_fn(|_| ids.shape())),
+    ];
+    for (page, (layer_id, expected_ids)) in flattened.pages.iter().zip(expected) {
+        let layer = page
+            .layers
+            .iter()
+            .find(|layer| layer.name == "Over")
+            .expect("copied layer");
+        assert_eq!(layer.id, layer_id);
+        let group = &layer.shapes[0];
+        let ShapeKind::Group { children } = &group.kind else {
+            panic!("group");
+        };
+        let clip = &children[0];
+        let ShapeKind::ClipFrame { frame, contents } = &clip.kind else {
+            panic!("clip frame");
+        };
+        assert_eq!([group.id, clip.id, frame.id, contents[0].id], expected_ids);
+    }
 }
 
 /// Coordinate units per millimetre.
@@ -4274,7 +4322,6 @@ fn outline_style_json(s: &Stroke) -> String {
 
 /// The style string of an object (versions 16+): its fill, outline and
 /// transparency.
-#[allow(clippy::too_many_arguments)]
 fn object_style_json(
     v: Ver,
     fill: &Fill,
@@ -4496,7 +4543,7 @@ fn character_outline_json(v: Ver, outline: Option<&Stroke>) -> String {
     };
     let dashes = dash_dot_spec(own);
     format!(
-        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"{dashes}","behindFill":"{behind}","miterLimit":"{mitre}","justification":"{place}","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{kind}{variable}"width":"{width}"}}"#
+        r#"{{"overprint":"0","angle":"0","aspect":"100","dashDotSpec":"{dashes}","behindFill":"{behind}","miterLimit":"{mitre}","justification":"{place}","dashAdjust":"0","rightArrow":"|0","screenSpec":"{screen}","overlapArrow":"0","shareArrow":"0","dotLength":"0","scaleWithObject":"{scale}","matrix":"1,0,0,0,1,0","color":"{color}","leftArrow":"|0","projectMatrix":"1,0,0,0,1,0","leftArrowAttributes":"0|0|0|0|0|0|0","endCaps":"{caps}","rightArrowAttributes":"0|0|0|0|0|0|0","joinType":"{join}",{variable}{kind}"width":"{width}"}}"#
     )
 }
 

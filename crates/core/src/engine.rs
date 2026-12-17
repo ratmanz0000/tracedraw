@@ -101,6 +101,8 @@ pub struct Engine {
     /// Consecutive isolated edits of a single shape `(shape, base_rev, latest_rev)`,
     /// so the canvas can keep the page texture from `base_rev` while typing (#3904).
     single_shape_run: Option<(ShapeId, u64, u64)>,
+    /// A curve known to be isolated at this revision, after changing only its outline.
+    isolated_path_revision: Option<(ShapeId, u64)>,
     /// Buffers for measuring a step, kept between steps.
     measure: Measure,
 }
@@ -311,6 +313,7 @@ impl Engine {
             undone_bytes: None,
             ids_ahead: None,
             single_shape_run: None,
+            isolated_path_revision: None,
             measure: Measure::default(),
         };
         let uid_state = &mut e.uid_state;
@@ -341,6 +344,7 @@ impl Engine {
     /// The drawing to change: copied first when shared (with a step of
     /// the history or a render).
     fn doc_mut(&mut self) -> &mut Document {
+        self.isolated_path_revision = None;
         let ahead = self.ids_ahead.take();
         let doc = Arc::make_mut(&mut self.doc);
         if let Some(ids) = ahead {
@@ -590,7 +594,11 @@ impl Engine {
             return Err(e);
         }
         if isolated.is_none() {
-            self.settle_after(&before, cmd.leaves_text_alone());
+            self.settle_after(
+                &before,
+                cmd.leaves_text_alone(),
+                cmd.preserves_shape_uids(),
+            );
         }
         let id = self.next_step;
         self.next_step += 1;
@@ -610,15 +618,17 @@ impl Engine {
     /// text flow brought up to date. `text_untouched` (see
     /// [`Command::leaves_text_alone`]) skips the two text passes: they
     /// walk every shape, which a paint command on a heavy drawing does
-    /// not deserve.
-    fn settle_after(&mut self, before: &Document, text_untouched: bool) {
+    /// not deserve. `uids_untouched` independently skips identity repair.
+    fn settle_after(&mut self, before: &Document, text_untouched: bool, uids_untouched: bool) {
         self.doc_mut();
         let uid_state = &mut self.uid_state;
         let doc = Arc::make_mut(&mut self.doc);
         if !text_untouched {
             doc.sync_linked_text(before);
         }
-        doc.assign_uids(uid_state);
+        if !uids_untouched {
+            doc.assign_uids(uid_state);
+        }
         if !text_untouched {
             doc.refresh_text_flow();
         }
@@ -648,7 +658,11 @@ impl Engine {
                 return Err(e);
             }
         }
-        self.settle_after(&before, cmds.iter().all(Command::leaves_text_alone));
+        self.settle_after(
+            &before,
+            cmds.iter().all(Command::leaves_text_alone),
+            cmds.iter().all(Command::preserves_shape_uids),
+        );
         let id = self.next_step;
         self.next_step += 1;
         let bytes = self.bytes_of(&before);
@@ -682,26 +696,17 @@ impl Engine {
             return self.run(cmd);
         }
         self.expand_move(self.undo.len() - 1);
-        let before_rev = self.revision;
         // Isolated text edits (typing characters or changing span styles on an
         // unlinked, non-wrapping text object) cannot fail once the shape is
         // found and need none of the full-document passes: mutate in place
         // through Arc::make_mut so unshared drawings never clone (#3902).
-        if let Some(id) = isolated_text_shape(&self.doc, cmd) {
-            cmd.apply(self.doc_mut())?;
-            self.revision += 1;
-            self.step_revision = self.revision;
-            self.note_single_shape_edit(id, before_rev);
-            return Ok(());
-        }
         // The same for a curve's outline replaced (a node dragged, #4904).
-        if let Some(id) = isolated_path_shape(&self.doc, cmd) {
-            cmd.apply(self.doc_mut())?;
-            self.revision += 1;
-            self.step_revision = self.revision;
-            self.note_single_shape_edit(id, before_rev);
-            return Ok(());
+        if let Some(id) =
+            isolated_text_shape(&self.doc, cmd).or_else(|| self.path_for_isolated_amend(cmd))
+        {
+            return self.amend_isolated_shape(cmd, id);
         }
+        let before_rev = self.revision;
         let single = single_shape_paint_or_link(&self.doc, cmd);
         let palette_only = matches!(cmd, Command::SetDocumentPalette { .. });
         // The step keeps the drawing from before it; the change joins it.
@@ -714,7 +719,9 @@ impl Engine {
         if !cmd.leaves_text_alone() {
             doc.sync_linked_text(&self.doc);
         }
-        doc.assign_uids(&mut self.uid_state);
+        if !cmd.preserves_shape_uids() {
+            doc.assign_uids(&mut self.uid_state);
+        }
         if !cmd.leaves_text_alone() {
             doc.refresh_text_flow();
         }
@@ -722,6 +729,37 @@ impl Engine {
         self.revision += 1;
         self.step_revision = self.revision;
         self.record_run_for(single, palette_only, before_rev);
+        Ok(())
+    }
+
+    fn path_for_isolated_amend(&self, cmd: &Command) -> Option<ShapeId> {
+        if let Command::SetShapeKind {
+            shape,
+            kind: crate::document::ShapeKind::Path { .. },
+        } = cmd
+        {
+            if self.isolated_path_revision == Some((*shape, self.revision)) {
+                return Some(*shape);
+            }
+        }
+        isolated_path_shape(&self.doc, cmd)
+    }
+
+    fn amend_isolated_shape(&mut self, cmd: &Command, id: ShapeId) -> Result<()> {
+        let before_rev = self.revision;
+        cmd.apply(self.doc_mut())?;
+        self.revision += 1;
+        self.step_revision = self.revision;
+        self.note_single_shape_edit(id, before_rev);
+        if matches!(
+            cmd,
+            Command::SetShapeKind {
+                kind: crate::document::ShapeKind::Path { .. },
+                ..
+            }
+        ) {
+            self.isolated_path_revision = Some((id, self.revision));
+        }
         Ok(())
     }
 
@@ -766,23 +804,12 @@ impl Engine {
         if self.revision != self.step_revision || self.undo.is_empty() {
             return self.run_batch(label, cmds);
         }
-        if let [cmd] = cmds {
-            if isolated_path_shape(&self.doc, cmd).is_some() {
-                return self.amend(cmd);
-            }
-        }
         self.expand_move(self.undo.len() - 1);
         // One curve's outline replaced: changed in place, as in
         // [`Self::amend`] (#4904).
         if let [cmd] = cmds {
-            if let Some(id) = isolated_path_shape(&self.doc, cmd) {
-                let before_rev = self.revision;
-                cmd.apply(self.doc_mut())?;
-                self.clear_redo();
-                self.revision += 1;
-                self.step_revision = self.revision;
-                self.note_single_shape_edit(id, before_rev);
-                return Ok(());
+            if let Some(id) = self.path_for_isolated_amend(cmd) {
+                return self.amend_isolated_shape(cmd, id);
             }
         }
         let mut doc = Document::clone(&self.doc);
@@ -796,7 +823,9 @@ impl Engine {
         if !cmds.iter().all(Command::leaves_text_alone) {
             doc.sync_linked_text(&self.doc);
         }
-        doc.assign_uids(&mut self.uid_state);
+        if !cmds.iter().all(Command::preserves_shape_uids) {
+            doc.assign_uids(&mut self.uid_state);
+        }
         self.doc = Arc::new(doc);
         self.clear_redo();
         self.revision += 1;
@@ -1309,6 +1338,71 @@ mod tests {
     use super::*;
     use crate::document::{Shape, ShapeKind};
     use crate::geometry::Rect;
+
+    #[test]
+    fn in_place_commands_preserve_uids_and_mixed_steps_repair_new_objects() {
+        use crate::geometry::Affine;
+
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let first = e.new_shape_id();
+        let second = e.new_shape_id();
+        let missing = e.new_shape_id();
+        let kind = ShapeKind::Rect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            corners: None,
+        };
+        e.run(&Command::AddShape {
+            layer,
+            shape: Shape::new(first, kind.clone()),
+        })
+        .unwrap();
+        let uid = e.document().find_shape(first).unwrap().uid.unwrap();
+        let move_shape = Command::TransformShapes {
+            shapes: vec![first],
+            transform: Affine::translate((1.0, 2.0)),
+        };
+        let rename = Command::SetShapeName {
+            shape: first,
+            name: Some("Moved".into()),
+        };
+        e.run_batch("Move and rename", &[move_shape, rename.clone()])
+            .unwrap();
+        e.amend(&Command::SetOpacity {
+            shapes: vec![first],
+            opacity: 0.5,
+        })
+        .unwrap();
+        assert_eq!(e.document().find_shape(first).unwrap().uid, Some(uid));
+
+        let mut duplicate = Shape::new(second, kind);
+        duplicate.uid = Some(uid);
+        let add = Command::AddShape {
+            layer,
+            shape: duplicate,
+        };
+        let revision = e.revision();
+        let fail = Command::DeleteShapes {
+            shapes: vec![missing],
+        };
+        assert!(e.amend_batch("Rollback", &[add.clone(), fail]).is_err());
+        assert_eq!(e.revision(), revision);
+        assert!(e.document().find_shape(second).is_none());
+
+        e.amend_batch("Insert", &[rename, add]).unwrap();
+        let doc = e.document();
+        assert_eq!(doc.find_shape(first).unwrap().uid, Some(uid));
+        let second_uid = doc.find_shape(second).unwrap().uid.unwrap();
+        assert_ne!(second_uid, uid);
+        e.undo().unwrap();
+        assert!(e.document().find_shape(second).is_none());
+        e.redo().unwrap();
+        assert_eq!(
+            e.document().find_shape(second).unwrap().uid,
+            Some(second_uid)
+        );
+    }
 
     /// A paint command (and a batch of paint commands) skips the text
     /// passes: they walk every shape, and a fill cannot change their
@@ -2406,6 +2500,7 @@ mod tests {
         // A picture holds the drawing as the step left it.
         let held = e.shared_document();
         e.amend(&moved(2.0)).unwrap();
+        assert_eq!(e.isolated_path_revision, Some((ids[0], e.revision())));
         let bystander = ptr(e.document(), ids[1]);
         for y in [3.0, 4.0, 5.0] {
             e.amend(&moved(y)).unwrap();
@@ -2447,6 +2542,19 @@ mod tests {
         assert!(doc.text_follows_path(ids[2]));
         assert!(isolated_path_shape(&doc, &Command::SetShapeKind { shape: ids[2], kind: curve(10, 0.0) }).is_none());
         assert!(isolated_path_shape(&doc, &Command::SetShapeKind { shape: ids[1], kind: curve(10, 0.0) }).is_some());
+
+        e.amend(&moved(6.0)).unwrap();
+        let mut text = doc.find_shape(ShapeId(9_999)).unwrap().clone();
+        let ShapeKind::Text { on_path: Some(tp), .. } = &mut text.kind else {
+            panic!("text on a path");
+        };
+        tp.source = Some(crate::text_path::PathSource {
+            shape: ids[0],
+            uid: e.document().find_shape(ids[0]).unwrap().uid.unwrap(),
+        });
+        e.run(&Command::AddShape { layer, shape: text }).unwrap();
+        assert!(e.document().text_follows_path(ids[0]));
+        assert!(e.path_for_isolated_amend(&moved(7.0)).is_none());
     }
 
     /// A preview moves the redo stack aside instead of copying it, and

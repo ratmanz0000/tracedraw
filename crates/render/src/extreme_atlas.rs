@@ -54,18 +54,25 @@ fn run(layout: GlyphLayout, fonts: &mut Fonts) -> Option<Run> {
 #[derive(Default)]
 pub(super) struct Labels {
     fonts: Fonts,
-    runs: HashMap<usize, Option<Run>>,
+    runs: HashMap<usize, Option<Arc<Run>>>,
     eligible: usize,
 }
 
 impl Labels {
     // The command index owns the same immutable Arc paths for this scene's lifetime.
-    pub(super) fn insert(&mut self, cmd: &vello_extreme::Cmd, layout: GlyphLayout) {
+    pub(super) fn insert(&mut self, cmd: &vello_extreme::Cmd, layout: GlyphLayout) -> Option<Arc<Run>> {
         let key = std::ptr::from_ref(cmd.path()) as usize;
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.runs.entry(key) {
+        self.runs.entry(key).or_insert_with(|| {
             let result = run(layout, &mut self.fonts);
             self.eligible += usize::from(result.is_some());
-            slot.insert(result);
+            result.map(Arc::new)
+        }).clone()
+    }
+
+    pub(super) fn reuse(&mut self, cmd: &vello_extreme::Cmd, run: Arc<Run>) {
+        let key = std::ptr::from_ref(cmd.path()) as usize;
+        if self.runs.insert(key, Some(run)).is_none() {
+            self.eligible += 1;
         }
     }
 
@@ -76,7 +83,7 @@ impl Labels {
     pub(super) fn get(&self, cmd: &vello_extreme::Cmd) -> Option<&Run> {
         self.runs
             .get(&(std::ptr::from_ref(cmd.path()) as usize))?
-            .as_ref()
+            .as_deref()
     }
 }
 

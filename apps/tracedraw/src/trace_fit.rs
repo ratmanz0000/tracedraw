@@ -14,7 +14,9 @@
 //! it was made from, both ways, and a border whose curves stray is fitted
 //! again more strictly, until it does not.
 
-use tracedraw_core::geometry::{BezPath, CubicBez, ParamCurve, ParamCurveDeriv, Point, Vec2};
+use crate::trace::{chord_parameters, least_squares_cubic, refine_cubic_parameters};
+use crate::trace_smooth::eased;
+use tracedraw_core::geometry::{BezPath, CubicBez, ParamCurve, Point, Vec2};
 
 /// How a border is fitted faithfully. Lengths are in pixels of the
 /// picture traced.
@@ -98,7 +100,7 @@ fn refine(mids: &[Point], closed: bool, pic: &Picture, k: f64) -> Vec<Point> {
     if n < 6 || pic.w < 2 || pic.h < 2 || pic.colors.len() != pic.w * pic.h {
         return mids.to_vec();
     }
-    let light = smooth(mids, 2, closed);
+    let light = eased(mids, 2, closed);
     // The way across the border at each point, towards its `b` side.
     let across: Vec<Vec2> = (0..n)
         .map(|i| {
@@ -323,35 +325,6 @@ fn unit(v: Vec2) -> Vec2 {
 
 fn angle(a: Vec2, b: Vec2) -> f64 {
     a.cross(b).atan2(a.dot(b))
-}
-
-/// `pts` blurred along the border by `passes` rounds of quarter, half,
-/// quarter; an open border keeps its two ends.
-fn smooth(pts: &[Point], passes: usize, closed: bool) -> Vec<Point> {
-    let n = pts.len();
-    let mut cur = pts.to_vec();
-    if n < 3 {
-        return cur;
-    }
-    let mut prev = cur.clone();
-    for _ in 0..passes {
-        std::mem::swap(&mut cur, &mut prev);
-        for i in 0..n {
-            let (a, c) = if closed {
-                (prev[(i + n - 1) % n], prev[(i + 1) % n])
-            } else if i == 0 || i == n - 1 {
-                cur[i] = prev[i];
-                continue;
-            } else {
-                (prev[i - 1], prev[i + 1])
-            };
-            cur[i] = Point::new(
-                (a.x + 2.0 * prev[i].x + c.x) / 4.0,
-                (a.y + 2.0 * prev[i].y + c.y) / 4.0,
-            );
-        }
-    }
-    cur
 }
 
 /// The points of a border and the walks along it.
@@ -725,46 +698,18 @@ fn cubic_through(pts: &[Point], t1: Vec2, t2: Vec2) -> (CubicBez, f64) {
     if n <= 2 {
         return (third, 0.0);
     }
-    let mut u = vec![0.0; n];
-    for i in 1..n {
-        u[i] = u[i - 1] + (pts[i] - pts[i - 1]).hypot();
-    }
-    let total = u[n - 1];
-    if total < 1e-12 {
+    let Some((mut u, total)) = chord_parameters(pts) else {
         return (third, 0.0);
-    }
-    for v in u.iter_mut() {
-        *v /= total;
-    }
-    let generate = |u: &[f64]| -> CubicBez {
-        let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (p, &t) in pts.iter().zip(u) {
-            let mt = 1.0 - t;
-            let b0 = mt * mt * mt;
-            let b1 = 3.0 * t * mt * mt;
-            let b2 = 3.0 * t * t * mt;
-            let b3 = t * t * t;
-            let a1 = t1 * b1;
-            let a2 = t2 * b2;
-            c00 += a1.dot(a1);
-            c01 += a1.dot(a2);
-            c11 += a2.dot(a2);
-            let tmp = p.to_vec2() - (p0.to_vec2() * (b0 + b1) + p3.to_vec2() * (b2 + b3));
-            x0 += a1.dot(tmp);
-            x1 += a2.dot(tmp);
-        }
-        let det = c00 * c11 - c01 * c01;
-        let (mut l1, mut l2) = if det.abs() > 1e-12 {
-            ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det)
-        } else {
-            (0.0, 0.0)
-        };
-        let eps = 1e-3 * dist;
-        if !(l1.is_finite() && l2.is_finite()) || l1 < eps || l2 < eps || l1.max(l2) > 2.0 * total {
-            l1 = dist / 3.0;
-            l2 = dist / 3.0;
-        }
-        CubicBez::new(p0, p0 + t1 * l1, p3 + t2 * l2, p3)
+    };
+    let generate = |u: &[f64]| {
+        least_squares_cubic(
+            pts,
+            u,
+            [(p0, t1), (p3, t2)],
+            dist / 3.0,
+            1e-3 * dist,
+            2.0 * total,
+        )
     };
     let worst = |c: &CubicBez, u: &[f64]| -> f64 {
         (1..n - 1)
@@ -778,18 +723,7 @@ fn cubic_through(pts: &[Point], t1: Vec2, t2: Vec2) -> (CubicBez, f64) {
         if err < 1e-3 {
             break;
         }
-        let d1 = curve.deriv();
-        let d2 = d1.deriv();
-        for i in 1..n - 1 {
-            let t = u[i];
-            let diff = curve.eval(t) - pts[i];
-            let q1 = d1.eval(t).to_vec2();
-            let q2 = d2.eval(t).to_vec2();
-            let den = q1.dot(q1) + diff.dot(q2);
-            if den.abs() > 1e-12 {
-                u[i] = (t - diff.dot(q1) / den).clamp(0.0, 1.0);
-            }
-        }
+        refine_cubic_parameters(&curve, &pts[1..n - 1], &mut u[1..n - 1]);
         let next = generate(&u);
         let e = worst(&next, &u);
         if e < err {
@@ -2141,7 +2075,7 @@ fn attempt(mids: &[Point], closed: bool, f: &Faithful) -> Option<(BezPath, u8, f
     let n = mids.len();
     let sigma = (0.5 * f.k).max(0.7);
     let passes = ((2.0 * sigma * sigma).round() as usize).max(1);
-    let light = smooth(mids, passes, closed);
+    let light = eased(mids, passes, closed);
     let mut total = 0.0;
     for i in 1..n {
         total += (light[i] - light[i - 1]).hypot();
@@ -2486,7 +2420,7 @@ pub(crate) fn fit(
     }
     // The border itself: its points, lightly smoothed, joined by the
     // straight pieces that stay within a third of a point of them.
-    let mut light = smooth(&mids, 1, closed);
+    let mut light = eased(&mids, 1, closed);
     if closed {
         light.push(light[0]);
     } else {

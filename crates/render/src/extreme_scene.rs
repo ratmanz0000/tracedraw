@@ -2,6 +2,7 @@
 //! non-overlapping primitives from the adjacent effects layer.
 #[path = "extreme_labels.rs"]
 mod labels;
+pub use labels::LabelCache;
 #[path = "extreme_atlas.rs"]
 mod atlas;
 pub(super) use labels::preparing_underlay;
@@ -916,27 +917,40 @@ impl MapScene {
         active: impl Fn() -> bool + Sync,
         prepare: impl FnOnce(&mut Arc<Document>),
     ) -> Option<Self> {
-        Self::build(doc, page, false, false, true, &active, prepare)
+        Self::build(doc, page, false, false, true, None, &active, prepare)
+    }
+
+    pub fn with_label_cache(
+        doc: &Document,
+        page: PageId,
+        cache: &mut LabelCache,
+        font_generation: Option<u64>,
+        active: impl Fn() -> bool + Sync,
+        prepare: impl FnOnce(&mut Arc<Document>),
+    ) -> Option<Self> {
+        Self::build(doc, page, false, false, true, font_generation.map(|g| (cache, g)), &active, prepare)
     }
 
     pub fn mixed(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, false, false, &|| true, |_| {})
+        Self::build(doc, page, true, false, false, None, &|| true, |_| {})
     }
 
     pub fn mixed_shadows(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, true, false, &|| true, |_| {})
+        Self::build(doc, page, true, true, false, None, &|| true, |_| {})
     }
 
     pub fn mixed_filters(doc: &Document, page: PageId) -> Option<Self> {
-        Self::build(doc, page, true, true, true, &|| true, |_| {})
+        Self::build(doc, page, true, true, true, None, &|| true, |_| {})
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         doc: &Document,
         page: PageId,
         mixed: bool,
         shadows: bool,
         enable_filters: bool,
+        cache: Option<(&mut LabelCache, u64)>,
         active: &(dyn Fn() -> bool + Sync),
         on_underlay: impl FnOnce(&mut Arc<Document>),
     ) -> Option<Self> {
@@ -1123,11 +1137,15 @@ impl MapScene {
         let mut text_ids = Vec::new();
         let mut vector_ids = Vec::new();
         let glifo = atlas_enabled(std::env::var_os("TRACEDRAW_GLIFO").as_deref());
+        let cache = cache.map(|(cache, generation)| {
+            cache.begin(generation, glifo);
+            cache
+        });
         labels::with_publication(overlap, publish, || {
             let mut instances = Instances::default();
             let trace = std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some();
             let started = trace.then(std::time::Instant::now);
-            let unique = labels::visit(visible_suffix, glifo.then_some(&mut atlas), active, |s, path| {
+            let unique = labels::visit(visible_suffix, cache, glifo.then_some(&mut atlas), active, |s, path| {
                 if let Some((cmd, style)) = prepare_instance(
                     s, doc.metadata.fill_open_curves, &mut remaining, Some(&mut instances), path,
                 )? {

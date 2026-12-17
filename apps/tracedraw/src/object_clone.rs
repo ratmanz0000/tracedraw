@@ -116,8 +116,7 @@ fn hash_prop(s: &Shape, p: Prop) -> u64 {
 
 /// The master and the state of each property, from object data.
 pub fn clone_link(data: &[(String, String)]) -> Option<(ShapeId, Vec<(Prop, Follow)>)> {
-    let master = data.iter().find(|(k, _)| k == MASTER)?;
-    let master = ShapeId(master.1.parse().ok()?);
+    let master = clone_master_id(data)?;
     let state = data
         .iter()
         .find(|(k, _)| k == STATE)
@@ -176,13 +175,18 @@ fn unlinked_data(data: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn walk<'a>(s: &'a Shape, out: &mut Vec<&'a Shape>) {
-    out.push(s);
+fn clone_master_id(data: &[(String, String)]) -> Option<ShapeId> {
+    let (_, value) = data.iter().find(|(key, _)| key == MASTER)?;
+    value.parse().ok().map(ShapeId)
+}
+
+fn walk<'a>(s: &'a Shape, visit: &mut impl FnMut(&'a Shape)) {
+    visit(s);
     match &s.kind {
-        ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, out)),
+        ShapeKind::Group { children } => children.iter().for_each(|c| walk(c, visit)),
         ShapeKind::ClipFrame { frame, contents } => {
-            walk(frame, out);
-            contents.iter().for_each(|c| walk(c, out));
+            walk(frame, visit);
+            contents.iter().for_each(|c| walk(c, visit));
         }
         _ => {}
     }
@@ -198,7 +202,7 @@ pub fn rebase_clone_links(doc: &mut tracedraw_core::Document) {
     let mut all = Vec::new();
     for l in doc.all_layers() {
         for s in &l.shapes {
-            walk(s, &mut all);
+            walk(s, &mut |shape| all.push(shape));
         }
     }
     let updates: Vec<(ShapeId, Vec<(String, String)>)> = all
@@ -235,15 +239,18 @@ fn fresh_kind(kind: &ShapeKind, engine: &mut tracedraw_core::Engine) -> ShapeKin
 impl App {
     /// Every (clone, master) pair in the drawing.
     pub fn object_clones(&self) -> Vec<(ShapeId, ShapeId)> {
-        let mut all = Vec::new();
+        let mut pairs = Vec::new();
+        let mut note_clone = |shape: &Shape| {
+            if let Some(master) = clone_master_id(&shape.data) {
+                pairs.push((shape.id, master));
+            }
+        };
         for l in self.doc().all_layers() {
             for s in &l.shapes {
-                walk(s, &mut all);
+                walk(s, &mut note_clone);
             }
         }
-        all.iter()
-            .filter_map(|s| clone_link(&s.data).map(|(m, _)| (s.id, m)))
-            .collect()
+        pairs
     }
 
     /// The master of a clone.
@@ -826,6 +833,23 @@ mod tests {
             fill: red(),
         });
         assert_eq!(fill_of(&app, clone), red());
+    }
+
+    #[test]
+    fn clone_pairs_include_objects_in_groups_in_drawing_order() {
+        let mut app = App::headless();
+        let master = rect(&mut app, 10.0);
+        let first = cloned(&mut app, master);
+        let second = cloned(&mut app, master);
+        app.select(vec![first, second]);
+        app.group_selection();
+        let group = app.doc().find_shape(app.selection[0]).expect("group");
+        let ShapeKind::Group { children } = &group.kind else {
+            panic!("a group");
+        };
+        let expected: Vec<_> = children.iter().map(|s| (s.id, master)).collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(app.object_clones(), expected);
     }
 
     #[test]

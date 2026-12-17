@@ -261,13 +261,17 @@ pub fn read(bytes: &[u8]) -> Result<ReadPicture, String> {
     if let Some(p) = read_palette_tiff(bytes) {
         return Ok(p);
     }
-    if let Some(p) = read_lab_tiff_chunks(bytes).or_else(|| read_lab_tiff(bytes)) {
+    let decode_limit = crate::files::picture_decode_limit();
+    let max_pixels = picture_pixel_budget(decode_limit);
+    if let Some(p) =
+        read_lab_tiff_chunks(bytes, max_pixels).or_else(|| read_lab_tiff(bytes, max_pixels))
+    {
         return Ok(p);
     }
     if let Some(p) = read_jpeg_direct(bytes) {
         return Ok(p);
     }
-    read_within(bytes, crate::files::picture_decode_limit())
+    read_within(bytes, decode_limit)
 }
 
 /// Each frame can be decoded by the regular TIFF paths by changing the
@@ -1518,7 +1522,7 @@ fn lab_tiff(img: &image::RgbaImage, dpi: f64) -> Vec<u8> {
 /// written for Edit Bitmap did not come back (#3539).
 /// Decode chunky 8-bit CIELab as raw component bytes, then apply Lab color
 /// conversion. The TIFF decoder handles compression and tile boundaries.
-fn read_lab_tiff_chunks(bytes: &[u8]) -> Option<ReadPicture> {
+fn read_lab_tiff_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture> {
     use tiff::{decoder::{Decoder, DecodingResult}, tags::Tag};
     let (at, le) = tiff_photometric(bytes, 8)?;
     let input = PhotometricInput {
@@ -1536,7 +1540,7 @@ fn read_lab_tiff_chunks(bytes: &[u8]) -> Option<ReadPicture> {
         _ => return None,
     };
     let (w, h) = dec.dimensions().ok()?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > picture_pixel_budget(crate::files::picture_decode_limit()) {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
         return None;
     }
     let (cw, ch) = dec.chunk_dimensions();
@@ -1553,10 +1557,7 @@ fn read_lab_tiff_chunks(bytes: &[u8]) -> Option<ReadPicture> {
         let end = stride.checked_mul(dh as usize)?;
         for (dy, row) in data.get(..end)?.chunks_exact(stride).enumerate() {
             for (dx, px) in row.chunks_exact(components).enumerate() {
-                let [r, g, b] = crate::bitmap_modes::lab_to_rgb([
-                    f32::from(px[0]) * 100.0 / 255.0, f32::from(px[1] as i8), f32::from(px[2] as i8),
-                ]);
-                rgba.put_pixel(x + dx as u32, y + dy as u32, image::Rgba([r, g, b, px.get(3).copied().unwrap_or(255)]));
+                rgba.put_pixel(x + dx as u32, y + dy as u32, lab_tiff_pixel(px)?);
             }
         }
     }
@@ -1574,65 +1575,88 @@ fn compressed_bigtiff_lab_uses_lab_conversion() {
         image.encoder().write_tag(Tag::PhotometricInterpretation, 8u16).unwrap();
         image.write_data(&[120, 30, 239, 85, 216, 30]).unwrap();
     }
-    let picture = read_lab_tiff_chunks(file.get_ref()).unwrap();
+    let picture = read_lab_tiff_chunks(file.get_ref(), 2).unwrap();
     let [r, g, b] = crate::bitmap_modes::lab_to_rgb([120.0 * 100.0 / 255.0, 30.0, -17.0]);
     assert_eq!(picture.rgba.get_pixel(0, 0).0, [r, g, b, 255]);
     let [r, g, b] = crate::bitmap_modes::lab_to_rgb([85.0 * 100.0 / 255.0, -40.0, 30.0]);
     assert_eq!(picture.rgba.get_pixel(0, 1).0, [r, g, b, 255]);
 }
 
-fn read_lab_tiff(bytes: &[u8]) -> Option<ReadPicture> {
+#[test]
+fn legacy_lab_strips_use_their_own_offsets_and_pixel_budget() {
+    let mut tiff = b"II*\0\x20\0\0\0".to_vec();
+    // The two rows are separated by padding. The IFD follows them at byte 32.
+    tiff.extend_from_slice(&[80, 24, 240, 0, 180, 225, 41, 0]);
+    tiff.extend_from_slice(&[8, 0, 8, 0, 8, 0, 0, 0]);
+    tiff.extend_from_slice(&[8, 0, 0, 0, 12, 0, 0, 0]);
+    let tags = [
+        (256u16, 4u16, 1u32, 1u32), (257, 4, 1, 2), (258, 3, 3, 16),
+        (259, 3, 1, 1), (262, 3, 1, 8), (273, 4, 2, 24),
+        (277, 3, 1, 3), (278, 4, 1, 1), (279, 3, 2, 3 | (3 << 16)),
+    ];
+    tiff.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+    for (tag, ty, count, value) in tags {
+        tiff.extend_from_slice(&tag.to_le_bytes());
+        tiff.extend_from_slice(&ty.to_le_bytes());
+        tiff.extend_from_slice(&count.to_le_bytes());
+        tiff.extend_from_slice(&value.to_le_bytes());
+    }
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    assert!(read_lab_tiff(&tiff, 1).is_none());
+    assert!(read_lab_tiff_chunks(&tiff, 1).is_none());
+    let legacy = read_lab_tiff(&tiff, 2).unwrap();
+    assert_eq!(*legacy.rgba.get_pixel(0, 0), lab_tiff_pixel(&[80, 24, 240]).unwrap());
+    assert_eq!(*legacy.rgba.get_pixel(0, 1), lab_tiff_pixel(&[180, 225, 41]).unwrap());
+    assert!(read_lab_tiff(&tiff[..12], 2).is_none());
+}
+
+fn lab_tiff_pixel(px: &[u8]) -> Option<image::Rgba<u8>> {
+    let [l, a, b, extra @ ..] = px else { return None; };
+    let [r, g, b] = crate::bitmap_modes::lab_to_rgb([
+        f32::from(*l) * 100.0 / 255.0,
+        f32::from(*a as i8),
+        f32::from(*b as i8),
+    ]);
+    Some(image::Rgba([r, g, b, extra.first().copied().unwrap_or(255)]))
+}
+
+fn read_lab_tiff(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture> {
     let tags = TiffTags::new(bytes)?;
     if tags.short(262)?.0 != 8 || tags.short(259).is_some_and(|(c, _)| c != 1) {
         return None;
     }
-    let long = |tag: u16| -> Option<u32> {
-        (0..tags.n).find_map(|i| {
-            let e = tags.ifd + 2 + i * 12;
-            if tags.u16(e)? != tag {
-                return None;
-            }
-            match tags.u16(e + 2)? {
-                3 => Some(u32::from(tags.u16(e + 8)?)),
-                4 => Some(tags.u32(e + 8)?),
-                _ => None,
-            }
-        })
-    };
-    let (w, h) = (long(256)?, long(257)?);
-    let n = long(277).unwrap_or(1) as usize;
-    if !(3..=4).contains(&n) || w == 0 || h == 0 {
+    let first = |tag| tags.values(tag)?.first().copied();
+    let (w, h) = (first(256)?, first(257)?);
+    let n = first(277).unwrap_or(1) as usize;
+    if !(3..=4).contains(&n)
+        || w == 0
+        || h == 0
+        || u64::from(w) * u64::from(h) > max_pixels
+        || first(284).unwrap_or(1) != 1
+        || tags.values(258).is_some_and(|bits| bits.iter().any(|&b| b != 8))
+    {
         return None;
     }
-    let bits_count = (0..tags.n).find_map(|i| {
-        let e = tags.ifd + 2 + i * 12;
-        (tags.u16(e)? == 258).then(|| tags.u32(e + 4)).flatten()
-    });
-    if bits_count.is_some_and(|c| c == 1) && tags.short(258).is_some_and(|(b, _)| b != 8) {
+    let rows = first(278).unwrap_or(h).min(h);
+    if rows == 0 {
         return None;
     }
-    // One strip, or strips one after another.
-    let count = (0..tags.n).find_map(|i| {
-        let e = tags.ifd + 2 + i * 12;
-        (tags.u16(e)? == 273).then(|| tags.u32(e + 4)).flatten()
-    })?;
-    let first = if count == 1 {
-        long(273)?
-    } else {
-        let at = long(273)? as usize;
-        tags.u32(at)?
-    };
-    let len = w as usize * h as usize * n;
-    let data = bytes.get(first as usize..(first as usize).checked_add(len)?)?;
+    let offsets = tags.values(273)?;
+    let sizes = tags.values(279)?;
+    if offsets.len() != h.div_ceil(rows) as usize || offsets.len() != sizes.len() {
+        return None;
+    }
+    let stride = (w as usize).checked_mul(n)?;
+    let strips: Vec<_> = offsets.into_iter().zip(sizes).enumerate().map(|(i, (at, size))| {
+        let strip_rows = rows.min(h - i as u32 * rows) as usize;
+        let len = stride.checked_mul(strip_rows)?;
+        if len > size as usize { return None; }
+        let at = at as usize;
+        bytes.get(at..at.checked_add(len)?)
+    }).collect::<Option<_>>()?;
     let mut rgba = image::RgbaImage::new(w, h);
-    for (p, px) in rgba.pixels_mut().zip(data.chunks_exact(n)) {
-        let lab = [
-            f32::from(px[0]) * 100.0 / 255.0,
-            f32::from(px[1] as i8),
-            f32::from(px[2] as i8),
-        ];
-        let [r, g, b] = crate::bitmap_modes::lab_to_rgb(lab);
-        *p = image::Rgba([r, g, b, if n == 4 { px[3] } else { 255 }]);
+    for (p, px) in rgba.pixels_mut().zip(strips.into_iter().flat_map(|data| data.chunks_exact(n))) {
+        *p = lab_tiff_pixel(px)?;
     }
     Some(ReadPicture {
         rgba,

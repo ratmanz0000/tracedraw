@@ -168,25 +168,7 @@ pub const EFFECTS: &[EffectSpec] = &[
 /// Sobel edge strength 0..1 of the brightness.
 fn edges(img: &RgbaImage) -> Vec<f32> {
     let (w, h) = img.dimensions();
-    let l = heights(img);
-    let at = |x: i64, y: i64| -> f32 {
-        l[(y.clamp(0, h as i64 - 1) as u32 * w + x.clamp(0, w as i64 - 1) as u32) as usize]
-    };
-    let mut out = vec![0.0; l.len()];
-    for y in 0..h as i64 {
-        for x in 0..w as i64 {
-            let gx = at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1)
-                - at(x - 1, y - 1)
-                - 2.0 * at(x - 1, y)
-                - at(x - 1, y + 1);
-            let gy = at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1)
-                - at(x - 1, y - 1)
-                - 2.0 * at(x, y - 1)
-                - at(x + 1, y - 1);
-            out[(y as u32 * w + x as u32) as usize] = (gx * gx + gy * gy).sqrt().min(1.0);
-        }
-    }
-    out
+    sobel_field(&heights(img), w, h, |v| v.min(1.0))
 }
 
 fn gray(v: f32, a: u8) -> Rgba<u8> {

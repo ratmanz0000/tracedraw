@@ -813,6 +813,30 @@ impl Command {
         )
     }
 
+    /// These commands neither add objects nor change their IDs or UIDs.
+    /// Unlisted commands still reconcile identities after applying.
+    pub(crate) fn preserves_shape_uids(&self) -> bool {
+        matches!(
+            self,
+            Command::SetTitle { .. }
+                | Command::SetLayerColor { .. }
+                | Command::SetLayerLocked { .. }
+                | Command::SetLayerPrintable { .. }
+                | Command::SetPageBackground { .. }
+                | Command::SetDocumentPalette { .. }
+                | Command::SetDocumentPaletteNames { .. }
+                | Command::TransformShapes { .. }
+                | Command::SetFill { .. }
+                | Command::SetStroke { .. }
+                | Command::PatchFill { .. }
+                | Command::PatchStroke { .. }
+                | Command::SetOpacity { .. }
+                | Command::SetLocked { .. }
+                | Command::SetVisible { .. }
+                | Command::SetShapeName { .. }
+        )
+    }
+
     /// Short label for the History panel and the Edit menu ("Undo Move").
     pub fn label(&self) -> &'static str {
         match self {
@@ -1464,7 +1488,7 @@ impl Command {
                         ShapeKind::SymbolInstance { index } if *index == from => {
                             *index = to;
                             if let Some(placement) = placement {
-                                s.transform *= placement;
+                                s.transform = s.transform * placement;
                             }
                         }
                         ShapeKind::Group { children } => {
@@ -2449,23 +2473,7 @@ impl Command {
                     if space.determinant().abs() < 1e-12 {
                         return Ok(());
                     }
-                    let back = space.inverse();
-                    let mut ordered = Vec::with_capacity(contents.len());
-                    for id in contents {
-                        if !ordered.iter().any(|(_, o)| o == id) {
-                            let (lid, i) = doc.locate(*id)?;
-                            let li = doc.all_layers().position(|l| l.id == lid).unwrap_or(0);
-                            ordered.push(((li, i), *id));
-                        }
-                    }
-                    ordered.sort_by_key(|(at, _)| *at);
-                    let mut inner = Vec::new();
-                    for (_, id) in &ordered {
-                        let (lid, i) = doc.locate(*id)?;
-                        let mut s = doc.layer_mut(lid)?.shapes.remove(i);
-                        s.transform_by(back);
-                        inner.push(s);
-                    }
+                    let inner = take_inside_contents(doc, contents, Some(space.inverse()))?;
                     if let Some(ShapeKind::ClipFrame { contents, .. }) =
                         doc.find_shape_mut(*frame).map(|f| &mut f.kind)
                     {
@@ -2474,31 +2482,7 @@ impl Command {
                     return Ok(());
                 }
                 doc.shape(*frame)?;
-                for id in contents {
-                    doc.shape(*id)?;
-                }
-                // The objects keep their stacking order inside the frame,
-                // the lowest first, whatever order they were picked in: a
-                // selection lists objects clicked one by one in the order
-                // of the clicks, and objects picked front first came out
-                // turned over (#2310).
-                let place = |id: &ShapeId| -> Result<(usize, usize)> {
-                    let (lid, i) = doc.locate(*id)?;
-                    let li = doc.all_layers().position(|l| l.id == lid).unwrap_or(0);
-                    Ok((li, i))
-                };
-                let mut ordered = Vec::with_capacity(contents.len());
-                for id in contents {
-                    if !ordered.iter().any(|(_, o)| o == id) {
-                        ordered.push((place(id)?, *id));
-                    }
-                }
-                ordered.sort_by_key(|(at, _)| *at);
-                let mut inner = Vec::new();
-                for (_, id) in &ordered {
-                    let (lid, i) = doc.locate(*id)?;
-                    inner.push(doc.layer_mut(lid)?.shapes.remove(i));
-                }
+                let inner = take_inside_contents(doc, contents, None)?;
                 let (flid, fi) = doc.locate(*frame)?;
                 let mut frame_shape = doc.layer_mut(flid)?.shapes.remove(fi);
                 // A clip frame already: the objects join its contents,
@@ -2513,18 +2497,7 @@ impl Command {
                 // it gets one of its own, so it can be found, painted and
                 // reshaped (Extract Contents gives it the id back).
                 frame_shape.id = doc.ids_mut().shape();
-                let mut clip = Shape::new(
-                    *frame,
-                    ShapeKind::ClipFrame {
-                        frame: Box::new(frame_shape.clone()),
-                        contents: inner,
-                    },
-                );
-                clip.name = frame_shape.name.clone();
-                // Its object data stays with the object too (a Print Merge
-                // placeholder keeps its Align and scale there).
-                clip.data = frame_shape.data.clone();
-                clip.opacity = frame_shape.opacity;
+                let clip = wrap_inside_frame(*frame, frame_shape, inner);
                 let target = &mut doc.layer_mut(flid)?.shapes;
                 target.insert(fi.min(target.len()), clip);
             }
@@ -2772,6 +2745,90 @@ impl Command {
     }
 }
 
+/// Take each requested object once, in stacking order (#2310). Plan
+/// every removal before mutating the drawing, so a missing object leaves
+/// the layers untouched. Large selections need one top-level scan and
+/// each affected layer is compacted in one pass.
+fn take_inside_contents(
+    doc: &mut Document,
+    contents: &[ShapeId],
+    to_frame: Option<Affine>,
+) -> Result<Vec<Shape>> {
+    use std::collections::HashSet;
+
+    let mut positions = Vec::with_capacity(contents.len());
+    let mut seen = HashSet::with_capacity(contents.len());
+    let mut use_lookup = contents.len() <= 8;
+    if !use_lookup {
+        let requested: HashSet<_> = contents.iter().copied().collect();
+        for (rank, layer) in doc.all_layers().enumerate() {
+            for (index, shape) in layer.shapes.iter().enumerate() {
+                if requested.contains(&shape.id) {
+                    use_lookup |= !seen.insert(shape.id);
+                    positions.push((rank, index));
+                }
+            }
+        }
+        if let Some(id) = contents.iter().copied().find(|id| !seen.contains(id)) {
+            return Err(Error::ShapeNotFound(id));
+        }
+    }
+    if use_lookup {
+        // Also defer to the ordinary lookup if a malformed drawing
+        // offers several top-level objects with the same id.
+        positions.clear();
+        seen.clear();
+        for id in contents.iter().copied().filter(|id| seen.insert(*id)) {
+            let (layer, index) = doc.locate(id)?;
+            let rank = doc
+                .all_layers()
+                .position(|l| l.id == layer)
+                .ok_or(Error::LayerNotFound(layer))?;
+            positions.push((rank, index));
+        }
+        positions.sort_unstable();
+    }
+
+    let mut inner = Vec::with_capacity(positions.len());
+    let mut pending = positions.into_iter().peekable();
+    for (rank, layer) in doc.all_layers_mut().enumerate() {
+        let Some(&(next_rank, _)) = pending.peek() else {
+            break;
+        };
+        if rank != next_rank {
+            continue;
+        }
+        let mut index = 0;
+        for mut shape in layer.shapes.extract_if(.., |_| {
+            let at = (rank, index);
+            index += 1;
+            pending.next_if_eq(&at).is_some()
+        }) {
+            if let Some(back) = to_frame {
+                shape.transform_by(back);
+            }
+            inner.push(shape);
+        }
+    }
+    Ok(inner)
+}
+
+fn wrap_inside_frame(id: ShapeId, frame: Shape, contents: Vec<Shape>) -> Shape {
+    let name = frame.name.clone();
+    // Its object data stays with the object too (a Print Merge
+    // placeholder keeps its Align and scale there).
+    let data = frame.data.clone();
+    let opacity = frame.opacity;
+    let mut clip = Shape::new(
+        id,
+        ShapeKind::ClipFrame { frame: Box::new(frame), contents },
+    );
+    clip.name = name;
+    clip.data = data;
+    clip.opacity = opacity;
+    clip
+}
+
 /// [`Command::PlaceInside`] into `frame`, an object (no group, no clip
 /// frame) inside a group (#5391): it becomes a clip frame where it lies
 /// in the group, keeping its id, and the objects, taken from their
@@ -2786,40 +2843,14 @@ fn place_inside_grouped(doc: &mut Document, contents: &[ShapeId], frame: ShapeId
     if space.determinant().abs() < 1e-12 {
         return Ok(());
     }
-    let back = space.inverse();
-    let mut ordered = Vec::with_capacity(contents.len());
-    for id in contents {
-        if !ordered.iter().any(|(_, o)| o == id) {
-            let (lid, i) = doc.locate(*id)?;
-            let li = doc.all_layers().position(|l| l.id == lid).unwrap_or(0);
-            ordered.push(((li, i), *id));
-        }
-    }
-    ordered.sort_by_key(|(at, _)| *at);
-    let mut inner = Vec::new();
-    for (_, id) in &ordered {
-        let (lid, i) = doc.locate(*id)?;
-        let mut s = doc.layer_mut(lid)?.shapes.remove(i);
-        s.transform_by(back);
-        inner.push(s);
-    }
+    let inner = take_inside_contents(doc, contents, Some(space.inverse()))?;
     let new_id = doc.ids_mut().shape();
     let Some(slot) = doc.find_shape_mut(frame) else {
         return Err(Error::ShapeNotFound(frame));
     };
     let mut frame_shape = slot.clone();
     frame_shape.id = new_id;
-    let mut clip = Shape::new(
-        frame,
-        ShapeKind::ClipFrame {
-            frame: Box::new(frame_shape.clone()),
-            contents: inner,
-        },
-    );
-    clip.name = frame_shape.name.clone();
-    clip.data = frame_shape.data.clone();
-    clip.opacity = frame_shape.opacity;
-    *slot = clip;
+    *slot = wrap_inside_frame(frame, frame_shape, inner);
     Ok(())
 }
 
@@ -3317,21 +3348,30 @@ pub fn close_subpaths(path: &BezPath) -> BezPath {
 }
 
 fn reid_shape(s: &Shape, doc: &mut Document) -> Shape {
-    let mut c = s.clone();
-    c.id = doc.ids_mut().shape();
-    match &mut c.kind {
+    let mut copy = s.clone();
+    let ids = doc.ids_mut();
+    visit_shape_tree_mut(&mut copy, &mut |s| s.id = ids.shape());
+    copy
+}
+
+/// Visit an owned shape tree in document order, including its root and
+/// each clip frame's mask before the shapes it clips.
+pub fn visit_shape_tree_mut(shape: &mut Shape, visit: &mut impl FnMut(&mut Shape)) {
+    visit(shape);
+    match &mut shape.kind {
         ShapeKind::Group { children } => {
-            let copies: Vec<Shape> = children.iter().map(|ch| reid_shape(ch, doc)).collect();
-            *children = copies;
+            for child in children {
+                visit_shape_tree_mut(child, visit);
+            }
         }
         ShapeKind::ClipFrame { frame, contents } => {
-            **frame = reid_shape(frame, doc);
-            let copies: Vec<Shape> = contents.iter().map(|ch| reid_shape(ch, doc)).collect();
-            *contents = copies;
+            visit_shape_tree_mut(frame, visit);
+            for child in contents {
+                visit_shape_tree_mut(child, visit);
+            }
         }
         _ => {}
     }
-    c
 }
 
 /// Give every object linked to an object style the style's parts again,
@@ -6214,6 +6254,70 @@ mod tests {
         };
         let inside: Vec<ShapeId> = contents.iter().map(|s| s.id).collect();
         assert_eq!(inside, vec![ids[0], ids[1], ids[2]]);
+    }
+
+    #[test]
+    fn place_inside_batches_layers_in_order_and_validates_before_moving() {
+        let mut doc = Document::default();
+        let page = doc.pages[0].id;
+        let lower = doc.pages[0].layers[0].id;
+        Command::AddLayer { page, name: "Upper".into() }.apply(&mut doc).unwrap();
+        let upper = doc.pages[0].layers[1].id;
+        let mut ids = Vec::new();
+        for layer in [lower, upper] {
+            for i in 0..5 {
+                let shape = rect(&mut doc, f64::from(i));
+                ids.push(shape.id);
+                Command::AddShape { layer, shape }.apply(&mut doc).unwrap();
+            }
+        }
+        let frame = rect(&mut doc, 0.0);
+        let target = frame.id;
+        Command::AddShape { layer: lower, shape: frame }.apply(&mut doc).unwrap();
+
+        let mut picked: Vec<_> = ids.iter().rev().copied().chain(ids.first().copied()).collect();
+        let before = doc.clone();
+        let missing = ShapeId(u64::MAX);
+        picked.push(missing);
+        let failed = Command::PlaceInside { frame: target, contents: picked.clone() }.apply(&mut doc);
+        assert!(matches!(failed, Err(Error::ShapeNotFound(id)) if id == missing));
+        assert_eq!(doc, before, "a failed preflight did not move any objects");
+
+        picked.pop();
+        Command::PlaceInside { frame: target, contents: picked }.apply(&mut doc).unwrap();
+        assert!(doc.layer(upper).unwrap().shapes.is_empty());
+        let ShapeKind::ClipFrame { contents, .. } = &doc.shape(target).unwrap().1.kind else {
+            panic!("a clip frame");
+        };
+        assert_eq!(contents.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn copied_shape_tree_keeps_metadata_and_allocates_ids_in_preorder() {
+        let mut doc = Document::default();
+        let mut frame = rect(&mut doc, 2.0);
+        frame.uid = Some(crate::document::Uid(71));
+        frame.data.push(("text.next".into(), "7".into()));
+        let child = rect(&mut doc, 3.0);
+        let sibling = rect(&mut doc, 4.0);
+        let clip = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::ClipFrame { frame: Box::new(frame.clone()), contents: vec![child.clone()] },
+        );
+        let clip_id = clip.id;
+        let root = Shape::new(
+            doc.ids_mut().shape(),
+            ShapeKind::Group { children: vec![clip, sibling.clone()] },
+        );
+
+        let first = doc.ids().peek_next();
+        let mut copy = reid_shape(&root, &mut doc);
+        let mut actual = Vec::new();
+        visit_shape_tree_mut(&mut copy, &mut |s| actual.push(s.id.raw()));
+        assert_eq!(actual, [first, first + 1, first + 2, first + 3, first + 4]);
+        let mut old = [root.id, clip_id, frame.id, child.id, sibling.id].into_iter();
+        visit_shape_tree_mut(&mut copy, &mut |s| s.id = old.next().unwrap());
+        assert_eq!(copy, root, "only ids change, including on the mask and contents");
     }
 
     /// A clip frame moved (turned, resized) after it was made carries

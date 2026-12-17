@@ -3,7 +3,7 @@
 //! snapping modes (see `snap_points`); a point wins over guidelines and
 //! the grids, which win over edges and text baselines.
 
-use crate::app::App;
+use crate::app::{App, BoundsCacheKey};
 use crate::live_guides;
 use crate::snap_points::{self, Geo, Target};
 use tracedraw_core::{
@@ -1015,13 +1015,7 @@ impl App {
                     );
                     continue;
                 }
-                if long_outline(sh) {
-                    let pieces = self.snap_pieces_of(sh);
-                    g.extend(pieces.0.iter().filter(|(bounds, _)| bounds.inflate(tol, tol).contains(p))
-                        .map(|(_, geometry)| geometry.clone()));
-                } else {
-                    self.page_target_geometry(sh, &mut g);
-                }
+                self.page_target_geometry(sh, &mut g);
             }
         }
         g
@@ -1175,13 +1169,14 @@ impl App {
             return self.visual_bounds(s);
         };
         self.refresh_visual_cache(&mut cache);
-        if let Some(b) = cache.1.get(&s.id) {
+        let key = BoundsCacheKey::Visual(s.id);
+        if let Some(b) = cache.1.get(&key) {
             return *b;
         }
         // An instance's box comes straight from its symbol: nothing here
         // asks for the cache again.
         let b = self.visual_bounds(s);
-        cache.1.insert(s.id, b);
+        cache.1.insert(key, b);
         b
     }
 

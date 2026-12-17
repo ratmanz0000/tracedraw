@@ -796,8 +796,10 @@ impl App {
     /// bar's outline width, the Shape tool's nodes) left them as they
     /// were until the lines were moved (#5435).
     pub fn refresh_live_areas(&mut self) {
+        let drawing = self.engine.instance();
         let revision = self.engine.revision();
-        if revision == self.live_areas_checked {
+        let page = self.page;
+        if self.live_areas_checked == Some((drawing, revision, page)) {
             return;
         }
         if let Some(k) = self.refit_live_areas() {
@@ -805,7 +807,7 @@ impl App {
                 self.status = e.to_string();
             }
         }
-        self.live_areas_checked = self.engine.revision();
+        self.live_areas_checked = Some((drawing, self.engine.revision(), page));
     }
 
     /// After a change, each live area object on the page whose outlines
@@ -847,6 +849,7 @@ impl App {
         });
         // Nothing an area depends on changed: the objects stay.
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.engine.instance().hash(&mut h);
         self.page.hash(&mut h);
         for (parts, bands) in with_edges.iter().flatten() {
             for (path, covers) in parts {
@@ -866,11 +869,16 @@ impl App {
             return None;
         }
         self.live_area_sig = Some(sig);
-        let area_around = |parts: &[(BezPath, bool)], bands: &[BezPath], q: Point| {
+        let mut arrangements = with_edges.each_ref().map(|walls| {
+            walls
+                .as_ref()
+                .map(|(parts, _)| shaping::EnclosedAreaQuery::visible(parts))
+        });
+        let area_around = |areas: &mut shaping::EnclosedAreaQuery<'_>, bands: &[BezPath], q: Point| {
             if bands.iter().any(|b| kurbo::Shape::winding(b, q) != 0) {
                 return None;
             }
-            match shaping::enclosed_visible_area(parts, q) {
+            match areas.at(q) {
                 Enclosed::Area(a) if !a.elements().is_empty() => Some(a),
                 _ => None,
             }
@@ -878,12 +886,13 @@ impl App {
         let mut out = Vec::new();
         for (s, parent) in lives {
             let Some(live) = s.live_area else { continue };
-            let Some((parts, bands)) = &with_edges[live.edges as usize] else {
+            let mode = live.edges as usize;
+            let (Some((_, bands)), Some(areas)) = (&with_edges[mode], &mut arrangements[mode]) else {
                 continue;
             };
             let t = parent * s.transform;
             let old = t * s.local_path();
-            let here = area_around(parts, bands, t * live.seed);
+            let here = area_around(areas, bands, t * live.seed);
             if here.as_ref().is_some_and(|a| same_path(a, &old)) {
                 continue;
             }
@@ -903,7 +912,7 @@ impl App {
                 if seen.iter().any(|a| kurbo::Shape::winding(a, q) != 0) {
                     continue;
                 }
-                let Some(a) = area_around(parts, bands, q) else {
+                let Some(a) = area_around(areas, bands, q) else {
                     continue;
                 };
                 let sh = shared(&a);

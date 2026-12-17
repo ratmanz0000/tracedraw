@@ -622,15 +622,9 @@ pub fn page_pictures(doc: &Document, max_side: u32) -> Vec<(Vec<u8>, u32, u32)> 
             break;
         };
         let (w, h) = (pm.width(), pm.height());
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for p in pm.pixels() {
-            let c = p.demultiply();
-            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-        }
-        let png = svg::encode_png(w, h, &rgba);
-        if png.is_empty() {
+        let Ok(png) = pm.encode_png() else {
             break;
-        }
+        };
         out.push((png, w, h));
     }
     out
@@ -643,13 +637,7 @@ pub fn whole_page_picture(doc: &Document, max_side: u32) -> Option<(Vec<u8>, u32
     let page = doc.pages.first()?;
     let pm = tracedraw_render::render_whole_page_image(doc, page.id, f64::from(max_side.max(1)))?;
     let (w, h) = (pm.width(), pm.height());
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for p in pm.pixels() {
-        let c = p.demultiply();
-        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-    }
-    let png = svg::encode_png(w, h, &rgba);
-    (!png.is_empty()).then_some((png, w, h))
+    Some((pm.encode_png().ok()?, w, h))
 }
 
 /// The resolution of the drop shadow pictures [`shadow_pictures`] makes
@@ -751,13 +739,7 @@ pub fn shadow_pictures(
                 on_page.absorb(parent);
                 if let Some((rect, pm)) = tracedraw_render::render_shadow_image(&on_page, dpi) {
                     let (w, h) = (pm.width(), pm.height());
-                    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                    for p in pm.pixels() {
-                        let c = p.demultiply();
-                        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-                    }
-                    let png = svg::encode_png(w, h, &rgba);
-                    if !png.is_empty() {
+                    if let Ok(png) = pm.encode_png() {
                         out.push((s.id, rect, png, w, h));
                     }
                 }
@@ -1861,6 +1843,10 @@ mod shadow_picture_tests {
             "{rect:?}"
         );
         assert!(*w > 0 && *h > 0 && png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let source = doc.find_shape(a_id).unwrap();
+        let (_, expected) = tracedraw_render::render_shadow_image(source, 150.0).unwrap();
+        let actual = tiny_skia::Pixmap::decode_png(png).unwrap();
+        assert_eq!(actual.data(), expected.data());
         let (_, rect, ..) = of(b_id);
         // `b` sits at (100, 50) on the page.
         assert!(

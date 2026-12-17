@@ -232,11 +232,6 @@ fn temporary() -> Option<(Temporary, File)> {
     None
 }
 
-fn premultiply(value: u8, alpha: u8) -> u8 {
-    let v = u32::from(value) * u32::from(alpha) + 128;
-    ((v + (v >> 8)) >> 8) as u8
-}
-
 impl Store {
     fn new(width: usize, height: usize, level: u32) -> Option<Self> {
         if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
@@ -438,90 +433,59 @@ impl Store {
             }
             Some(())
         };
+        if !info.interlaced {
+            super::image_cache::stream_png_mip_rows(&mut reader, &mut pending, None, emit)?;
+            return (self.index.lock().ok()?.rows == self.height).then_some(());
+        }
         let mut rgba = vec![0; width * 4];
         // The first six Adam7 passes cover even rows. Spool them separately
         // so each stream is read sequentially. Odd rows arrive in pass seven.
-        let interlaced = info.interlaced;
         let mut passes = Vec::new();
         let mut spool = disk::Guard::new(self.disk_floor);
-        if interlaced {
-            for (x, y, dx, dy) in super::image_cache::ADAM7_PASSES.into_iter().take(6) {
-                if x >= width || y >= height { continue; }
-                let (guard, file) = temporary()?;
-                let mut out = std::io::BufWriter::new(file);
-                let len = (width-x).div_ceil(dx) * 4;
-                let part = rgba.get_mut(..len)?;
-                for line in (y..height).step_by(dy) {
-                    let row = reader.next_interlaced_row().ok()??;
-                    if depth == png::BitDepth::Sixteen {
-                        super::image_cache::rgba16_row_at(row.data(), part, color, x, dx, line)?;
-                    } else {
-                        super::image_cache::rgba8_row(row.data(), part, color)?;
-                    }
-                    spool.before_write(part.len())?;
-                    out.write_all(part).ok()?;
+        for (x, y, dx, dy) in super::image_cache::ADAM7_PASSES.into_iter().take(6) {
+            if x >= width || y >= height { continue; }
+            let (guard, file) = temporary()?;
+            let mut out = std::io::BufWriter::new(file);
+            let len = (width-x).div_ceil(dx) * 4;
+            let part = rgba.get_mut(..len)?;
+            for line in (y..height).step_by(dy) {
+                let row = reader.next_interlaced_row().ok()??;
+                if depth == png::BitDepth::Sixteen {
+                    super::image_cache::rgba16_row_at(row.data(), part, color, x, dx, line)?;
+                } else {
+                    super::image_cache::rgba8_row(row.data(), part, color)?;
                 }
-                let mut file = out.into_inner().ok()?;
-                file.rewind().ok()?;
-                passes.push((x,y,dx,dy,std::io::BufReader::new(file),guard));
+                spool.before_write(part.len())?;
+                out.write_all(part).ok()?;
             }
+            let mut file = out.into_inner().ok()?;
+            file.rewind().ok()?;
+            passes.push((x,y,dx,dy,std::io::BufReader::new(file),guard));
         }
-        let mut scratch = vec![0; if interlaced {width.div_ceil(2)*4} else {0}];
+        let mut scratch = vec![0; width.div_ceil(2) * 4];
         for y in 0..height {
-            if interlaced {
-                if y % 2 == 0 {
-                    for (x, first, dx, dy, input, _) in &mut passes {
-                        if y < *first || !(y - *first).is_multiple_of(*dy) {continue;}
-                        let part = scratch.get_mut(..(width-*x).div_ceil(*dx)*4)?;
-                        input.read_exact(part).ok()?;
-                        for (dst, src) in rgba.chunks_exact_mut(4).skip(*x).step_by(*dx).zip(part.chunks_exact(4)) {
-                            dst.copy_from_slice(src);
-                        }
-                    }
-                } else {
-                    let row = reader.next_interlaced_row().ok()??;
-                    if depth == png::BitDepth::Sixteen {
-                        super::image_cache::rgba16_row(row.data(), &mut rgba, color, y)?;
-                    } else {
-                        super::image_cache::rgba8_row(row.data(), &mut rgba, color)?;
+            if y % 2 == 0 {
+                for (x, first, dx, dy, input, _) in &mut passes {
+                    if y < *first || !(y - *first).is_multiple_of(*dy) {continue;}
+                    let part = scratch.get_mut(..(width-*x).div_ceil(*dx)*4)?;
+                    input.read_exact(part).ok()?;
+                    for (dst, src) in rgba.chunks_exact_mut(4).skip(*x).step_by(*dx).zip(part.chunks_exact(4)) {
+                        dst.copy_from_slice(src);
                     }
                 }
-                if let Some(row) = super::image_cache::mip_cascade(&rgba, &mut pending) {
-                    emit(row)?;
-                }
-                continue;
-            }
-            let row = reader.next_row().ok()??;
-            if depth == png::BitDepth::Sixteen {
-                super::image_cache::rgba16_row(row.data(), &mut rgba, color, y)?;
             } else {
-                if row.data().len() != width * color.samples() {
-                    return None;
-                }
-                let pixels = rgba.chunks_exact_mut(4);
-                if color == png::ColorType::Rgb {
-                    // Opaque RGB needs no premultiplication.
-                    for (src, dst) in row.data().chunks_exact(3).zip(pixels) {
-                        dst[..3].copy_from_slice(src);
-                        dst[3] = 255;
-                    }
+                let row = reader.next_interlaced_row().ok()??;
+                if depth == png::BitDepth::Sixteen {
+                    super::image_cache::rgba16_row(row.data(), &mut rgba, color, y)?;
                 } else {
-                    for (px, dst) in row.data().chunks_exact(color.samples()).zip(pixels) {
-                        let (r, g, b, a) = match *px {
-                            [r, g, b, a] => (r, g, b, a),
-                            [v, a] => (v, v, v, a),
-                            [v] => (v, v, v, 255),
-                            _ => return None,
-                        };
-                        dst.copy_from_slice(&[premultiply(r, a), premultiply(g, a), premultiply(b, a), a]);
-                    }
+                    super::image_cache::rgba8_row(row.data(), &mut rgba, color)?;
                 }
             }
             if let Some(row) = super::image_cache::mip_cascade(&rgba, &mut pending) {
                 emit(row)?;
             }
         }
-        if interlaced { reader.finish().ok()?; }
+        reader.finish().ok()?;
         // Duplicate the last row at each odd-sized level, as the normal mip path does.
         for i in 0..pending.len() {
             let (stage, rest) = pending[i..].split_first_mut()?;
@@ -1684,6 +1648,15 @@ mod tests {
             assert_eq!(actual.data(), expected.data(), "level {lod}");
             let again = source_store_in(&cache, &source, 1031, 531, lod, None).expect("return");
             assert!(Arc::ptr_eq(&store, &again));
+        }
+    }
+
+    #[test]
+    fn a_png_without_iend_cannot_finish_a_tile_store() {
+        let mut png = Pixmap::new(9, 7).unwrap().encode_png().unwrap();
+        png.truncate(png.len() - 12); // IEND is the final empty PNG chunk.
+        for level in 0..=2 {
+            assert!(Store::build_complete(&png, 9, 7, level).is_none());
         }
     }
 

@@ -340,6 +340,8 @@ struct Dc {
     cur: (f64, f64),
     /// Clip path in page millimetres.
     clip: Option<BezPath>,
+    /// WMF clip rectangles subtracted from `clip` (or from the whole surface).
+    clip_exclusions: BezPath,
 }
 
 impl Default for Dc {
@@ -364,6 +366,7 @@ impl Default for Dc {
             miter: 10.0,
             cur: (0.0, 0.0),
             clip: None,
+            clip_exclusions: BezPath::new(),
         }
     }
 }
@@ -562,7 +565,21 @@ impl<'a> Player<'a> {
     /// Place a shape, inside a clip frame when a clip is set and does not
     /// contain it.
     fn emit(&mut self, mut shape: Shape) {
-        if let Some(clip) = self.dc.clip.clone() {
+        let has_exclusions = !self.dc.clip_exclusions.elements().is_empty();
+        let clip = if has_exclusions {
+            let base = self.dc.clip.clone().unwrap_or_else(|| {
+                tracedraw_core::geometry::rect_path(shape.bounds().inflate(0.01, 0.01), 0.0)
+            });
+            Some(tracedraw_core::shaping::overlay_with(
+                &base,
+                &self.dc.clip_exclusions,
+                tracedraw_core::shaping::Op::Trim,
+                tracedraw_core::shaping::FillRule::NonZero,
+            ))
+        } else {
+            self.dc.clip.clone()
+        };
+        if let Some(clip) = clip {
             let cb = clip.bounding_box();
             let sb = shape.bounds();
             // Overlap by extent, not area: a level or plumb line has
@@ -576,7 +593,7 @@ impl<'a> Player<'a> {
                 && cb.x1 >= sb.x1 - 1e-6
                 && cb.y1 >= sb.y1 - 1e-6;
             let is_text = matches!(shape.kind, ShapeKind::Text { .. });
-            if !inside && !(is_text && sb.intersect(cb).area() >= 0.6 * sb.area()) {
+            if has_exclusions || (!inside && !(is_text && sb.intersect(cb).area() >= 0.6 * sb.area())) {
                 let mut frame = self.new_shape(ShapeKind::Path {
                     path: clip,
                     closed: true,
@@ -2114,6 +2131,11 @@ impl Player<'_> {
                 if let Some(dc) = self.saved.pop() {
                     self.dc = dc;
                 }
+            }
+            0x0416 if r.len() >= 14 => self.set_clip_rect(w(3), w(2), w(1), w(0)),
+            0x0415 if r.len() >= 14 => {
+                let rect = self.rect_path(w(3), w(2), w(1), w(0), 0.0);
+                self.dc.clip_exclusions.extend(rect.elements().iter().copied());
             }
             0x012D => self.select_object(u16_at(r, p) as u32),
             0x01F0 => {
@@ -4740,11 +4762,11 @@ impl WmfWriter<'_> {
     }
 
     /// Flattened subpaths with their closed flag.
-    fn polylines(path: &BezPath) -> Vec<(Vec<Point>, bool)> {
+    fn polylines(path: &BezPath, tolerance: f64) -> Vec<(Vec<Point>, bool)> {
         let mut out: Vec<(Vec<Point>, bool)> = Vec::new();
         let mut cur: Vec<Point> = Vec::new();
         let mut closed = false;
-        tracedraw_core::geometry::flatten(path, 0.05, &mut |el| match el {
+        tracedraw_core::geometry::flatten(path, tolerance, &mut |el| match el {
             PathEl::MoveTo(p) => {
                 if cur.len() >= 2 {
                     out.push((std::mem::take(&mut cur), closed));
@@ -4797,7 +4819,7 @@ impl WmfWriter<'_> {
             self.clip = saved;
             return;
         }
-        let polys = Self::polylines(path);
+        let polys = Self::polylines(path, 0.05);
         if polys.is_empty() {
             return;
         }
@@ -4840,7 +4862,7 @@ impl WmfWriter<'_> {
             };
             let dashed = wmf_dashes(path, s, scale);
             let polys = match &dashed {
-                Some(d) => Self::polylines(d),
+                Some(d) => Self::polylines(d, 0.05),
                 None => polys,
             };
             let p = self.create_pen(Some(s), scale);
@@ -4940,7 +4962,78 @@ impl WmfWriter<'_> {
         self.delete(f);
     }
 
+    /// WMF can subtract rectangles from the clip in logical coordinates.
+    /// Scan the even-odd frame at that resolution and join identical rows.
+    fn clip_bitmap(&mut self, bounds: [i16; 4]) {
+        let Some(path) = self.clip.as_ref() else { return; };
+        let units = f64::from(self.upi) / 25.4;
+        let [x0, y0, x1, y1] = bounds;
+        let mut edges = Vec::new();
+        for (contour, _) in Self::polylines(path, (0.25 / units).min(0.05)) {
+            let to_logical = |p: Point| Point::new(p.x * units, (self.page_h - p.y) * units);
+            for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+                let (a, b) = (to_logical(a), to_logical(b));
+                if !a.is_finite() || !b.is_finite() || a.y == b.y {
+                    continue;
+                }
+                let (lo, hi) = if a.y < b.y { (a, b) } else { (b, a) };
+                if lo.y < f64::from(y1) && hi.y > f64::from(y0) {
+                    edges.push((lo, hi));
+                }
+            }
+        }
+        edges.sort_unstable_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        self.rec(0x001E, &[]); // SAVEDC
+        self.rec(0x0416, &[y1, x1, y0, x0]); // INTERSECTCLIPRECT
+        let mut edges = edges.into_iter().peekable();
+        let mut active = Vec::new();
+        let mut hits = Vec::new();
+        let mut gaps = Vec::new();
+        let mut previous = Vec::new();
+        let mut top = y0;
+        for y in y0..y1 {
+            let mid = f64::from(y) + 0.5;
+            while let Some(edge) = edges.next_if(|(a, _)| a.y <= mid) {
+                active.push(edge);
+            }
+            active.retain(|(_, b)| b.y > mid);
+            hits.clear();
+            hits.extend(active.iter().map(|(a, b)| a.x + (b.x - a.x) * ((mid - a.y) / (b.y - a.y))));
+            hits.sort_unstable_by(f64::total_cmp);
+            let device_x = |x: f64| (x - 0.5).ceil().clamp(f64::from(x0), f64::from(x1)) as i16;
+            gaps.clear();
+            let mut left = x0;
+            for pair in hits.chunks_exact(2) {
+                let (start, end) = (device_x(pair[0]), device_x(pair[1]));
+                if start < end {
+                    if left < start {
+                        gaps.push((left, start));
+                    }
+                    left = end;
+                }
+            }
+            if left < x1 {
+                gaps.push((left, x1));
+            }
+            if gaps != previous {
+                for &(left, right) in &previous {
+                    self.rec(0x0415, &[y, right, top, left]); // EXCLUDECLIPRECT
+                }
+                top = y;
+                std::mem::swap(&mut gaps, &mut previous);
+            }
+        }
+        for (left, right) in previous {
+            self.rec(0x0415, &[y1, right, top, left]);
+        }
+    }
+
     fn bitmap(&mut self, transform: Affine, rect: Rect, png: &[u8]) {
+        // No world transforms in WMF: the image fills its page bounds.
+        let b = (transform * rect.to_path(0.01)).bounding_box();
+        if self.clip.as_ref().is_some_and(|clip| b.intersect(clip.bounding_box()).area() <= 0.0) {
+            return;
+        }
         let Ok(pm) = tiny_skia::Pixmap::decode_png(png) else {
             return;
         };
@@ -4948,8 +5041,6 @@ impl WmfWriter<'_> {
         if w == 0 || h == 0 {
             return;
         }
-        // No world transforms in WMF: the image fills its page bounds.
-        let b = (transform * rect.to_path(0.01)).bounding_box();
         let (x0, y0) = self.pt(Point::new(b.x0, b.y1));
         let (x1, y1) = self.pt(Point::new(b.x1, b.y0));
         let mut body = Vec::new();
@@ -4958,6 +5049,9 @@ impl WmfWriter<'_> {
         // A picture placed out of the 16-bit sheet has its far corners at
         // the two ends of it.
         let (high, wide) = (y1.saturating_sub(y0), x1.saturating_sub(x0));
+        if high <= 0 || wide <= 0 {
+            return;
+        }
         for v in [h as i16, w as i16, 0, 0, high, wide, y0, x0] {
             body.extend_from_slice(&v.to_le_bytes());
         }
@@ -4979,7 +5073,11 @@ impl WmfWriter<'_> {
                 body.extend_from_slice(&[p.blue(), p.green(), p.red(), p.alpha()]);
             }
         }
+        self.clip_bitmap([x0, y0, x0.saturating_add(wide), y0.saturating_add(high)]);
         self.rec_bytes(0x0F43, &body);
+        if self.clip.is_some() {
+            self.rec(0x0127, &[-1]); // RESTOREDC
+        }
     }
 
     fn shape(&mut self, shape: &Shape, parent: Affine) {
@@ -5221,6 +5319,48 @@ mod wmf_export_tests {
 
     /// The contents of a clip frame are cut to it: they went out whole,
     /// spilling past the frame.
+    #[test]
+    fn bitmap_clip_survives_wmf_export_and_does_not_affect_the_next_picture() {
+        let mut doc = Document::new("bitmap clip", Size::new(40.0, 40.0));
+        let mut ids = doc.ids().clone();
+        let png = crate::svg::encode_png(1, 1, &[200, 0, 0, 255]);
+        let mut bitmap = Shape::new(ids.shape(), ShapeKind::Bitmap {
+            rect: Rect::new(2.0, 2.0, 20.0, 20.0), width_px: 1, height_px: 1,
+            png: png.into(), fx: None,
+        });
+        bitmap.fill = Fill::None;
+        bitmap.stroke = None;
+        let mut frame = Shape::new(ids.shape(), ShapeKind::Ellipse {
+            rect: Rect::new(4.0, 4.0, 18.0, 18.0), arc: None,
+        });
+        frame.fill = Fill::None;
+        frame.stroke = None;
+        let mut next = bitmap.clone();
+        next.id = ids.shape();
+        next.transform = Affine::translate((19.0, 0.0));
+        let clipped = Shape::new(ids.shape(), ShapeKind::ClipFrame {
+            frame: Box::new(frame), contents: vec![bitmap],
+        });
+        doc.pages[0].layers[0].shapes = vec![clipped, next];
+        doc.set_ids(ids);
+
+        let bytes = page_to_wmf(&doc, 0);
+        let records = wmf_records(&bytes);
+        let first = records.iter().position(|(kind, _)| *kind == 0x0F43).unwrap();
+        assert!(records[..first].iter().any(|(kind, _)| *kind == 0x0415));
+        assert_eq!(records[first + 1].0, 0x0127);
+        let imported = parse(&bytes, &mut IdSource::default()).unwrap();
+        assert_eq!(imported.shapes.len(), 2);
+        let ShapeKind::ClipFrame { frame, contents } = &imported.shapes[0].kind else {
+            panic!("the first picture should retain its clip frame");
+        };
+        assert!(matches!(contents[0].kind, ShapeKind::Bitmap { .. }));
+        let outline = frame.page_path();
+        assert!(outline.contains(Point::new(11.0, 11.0)));
+        assert!(!outline.contains(Point::new(5.0, 17.0)));
+        assert!(matches!(imported.shapes[1].kind, ShapeKind::Bitmap { .. }));
+    }
+
     #[test]
     fn clip_frame_contents_are_cut_to_the_frame() {
         let mut doc = Document::new("t", Size::new(120.0, 80.0));

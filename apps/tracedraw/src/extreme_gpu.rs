@@ -12,7 +12,7 @@ use tracedraw_render::{
         Camera,
         viewport::{ImagePyramid, Viewport},
     },
-    extreme_scene::{BitmapBase, MapScene},
+    extreme_scene::{BitmapBase, LabelCache, MapScene},
     ViewTransform,
 };
 
@@ -1018,6 +1018,7 @@ impl Canvas {
         width: u32,
         height: u32,
         view: ViewTransform,
+        labels: Arc<std::sync::Mutex<LabelCache>>,
     ) -> Option<(TextureId, ViewTransform)> {
         if view.stretch_y != 1.
             || !view.zoom.is_finite()
@@ -1085,7 +1086,10 @@ impl Canvas {
                                     MapScene::mixed(&doc, page)
                                 }
                             } else {
-                                MapScene::while_active(&doc, page, || active.strong_count() != 0, |lower| {
+                                let mut cache = labels.lock().unwrap_or_else(|e| e.into_inner());
+                                let generation = tracedraw_text::fonts_loaded().then(|| tracedraw_text::fonts().generation());
+                                MapScene::with_label_cache(&doc, page, &mut cache, generation,
+                                    || active.strong_count() != 0 && generation.is_none_or(|g| tracedraw_text::fonts().generation() == g), |lower| {
                                     if active.strong_count() == 0 {
                                         return;
                                     }

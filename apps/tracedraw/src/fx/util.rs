@@ -638,6 +638,40 @@ pub fn heights(img: &RgbaImage) -> Vec<f32> {
     img.pixels().map(|p| luma(p) / 255.0).collect()
 }
 
+/// Sobel magnitudes of a field, sampling its nearest pixel at the border.
+/// Apply the effect's strength scale while writing the result.
+pub(super) fn sobel_field(
+    field: &[f32],
+    width: u32,
+    height: u32,
+    strength: impl Fn(f32) -> f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0; field.len()];
+    if width == 0 || height == 0 {
+        return out;
+    }
+    let (w, h) = (i64::from(width), i64::from(height));
+    let at = |x: i64, y: i64| {
+        let x = x.clamp(0, w - 1) as usize;
+        let y = y.clamp(0, h - 1) as usize;
+        field[y * width as usize + x]
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let gx = at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1)
+                - at(x - 1, y - 1)
+                - 2.0 * at(x - 1, y)
+                - at(x - 1, y + 1);
+            let gy = at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1)
+                - at(x - 1, y - 1)
+                - 2.0 * at(x, y - 1)
+                - at(x + 1, y - 1);
+            out[y as usize * width as usize + x as usize] = strength((gx * gx + gy * gy).sqrt());
+        }
+    }
+    out
+}
+
 /// Shade a height field lit from `angle` degrees (0 = from the right,
 /// counter-clockwise) at `depth`: 0.5 flat, more lit, less shadowed.
 pub fn shade(h: &[f32], w: u32, hgt: u32, angle: f32, depth: f32) -> Vec<f32> {
@@ -743,6 +777,20 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sobel_strengths_keep_border_sampling_and_effect_scales() {
+        let row = [0.0, 0.125, 0.5];
+        assert_eq!(sobel_field(&row, 3, 1, |v| v), [0.5, 2.0, 1.5]);
+        assert_eq!(sobel_field(&row, 3, 1, |v| v.min(1.0)), [0.5, 1.0, 1.0]);
+        let paint_sobel = crate::fx::paint::sobel;
+        assert_eq!(paint_sobel(&row, 3, 1), [0.125, 0.5, 0.375]);
+
+        let corner = [0.0, 0.0, 0.0, 1.0];
+        assert_eq!(sobel_field(&corner, 2, 2, |v| v)[3], 18.0_f32.sqrt());
+        assert_eq!(paint_sobel(&corner, 2, 2)[3], 1.0);
+        assert!(sobel_field(&[], 0, 1, |v| v).is_empty());
+    }
 
     fn noisy(w: u32, h: u32) -> RgbaImage {
         ImageBuffer::from_fn(w, h, |x, y| {

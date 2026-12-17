@@ -3,7 +3,39 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::iter::Peekable;
+use std::ops::Range;
 use std::str::Chars;
+
+/// Read a comma- or semicolon-separated list of page numbers and closed
+/// ranges. Clip each interval to the existing pages, preserving list order.
+/// The returned ranges are zero-based. An invalid item rejects the whole list.
+pub fn closed_page_intervals(text: &str, count: usize) -> Option<Vec<Range<usize>>> {
+    let mut intervals = Vec::new();
+    for part in text
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let first = first.trim().parse::<std::num::NonZeroUsize>().ok()?.get();
+        let last = last.trim().parse::<std::num::NonZeroUsize>().ok()?.get();
+        let start = first.min(last) - 1;
+        let end = first.max(last).min(count);
+        if start < end {
+            intervals.push(start..end);
+        }
+    }
+    Some(intervals)
+}
+
+#[test]
+fn closed_intervals_keep_list_order_and_clip_to_existing_pages() {
+    let text = format!(" 4 ; {}-2,, 1 ", usize::MAX);
+    assert_eq!(closed_page_intervals(&text, 5), Some(vec![3..4, 1..5, 0..1]));
+    assert_eq!(closed_page_intervals("2", 0), Some(vec![]));
+    assert_eq!(closed_page_intervals("5, 1-0", 1), None);
+    assert_eq!(closed_page_intervals("1-", 5), None);
+}
 
 /// A normalized set of 1-based page intervals. Positions refer to the
 /// document's current order and can include pages added later.

@@ -455,7 +455,7 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     match preview {
         Some(_) if !shows_transform_outline(app, live_ready) => {}
         Some(t) => draw_transform_outline(app, painter, t),
-        None => draw_selection(app, painter, None),
+        None => draw_selection(app, painter),
     }
     draw_table_cells(app, painter);
     draw_chosen_live_fill(app, painter);
@@ -3938,19 +3938,18 @@ fn draw_text_path_preview(app: &App, painter: &Painter, p: Point) {
 /// One clip frame selected: the outlines of what it holds, a thin dashed
 /// line out past the frame too, so where the contents sit inside it can
 /// be seen while the frame is placed or its contents edited (#3804).
-fn draw_clip_contents_outline(app: &App, painter: &Painter, preview: Option<Affine>) {
+fn draw_clip_contents_outline(app: &App, painter: &Painter, shapes: &[tracedraw_core::Shape]) {
     // Options > Display > Dashed outline of clip frame contents.
     if !app.settings.clip_contents_outline {
         return;
     }
-    let shapes = app.selected_rc();
-    let [s] = shapes.as_slice() else {
+    let [s] = shapes else {
         return;
     };
     let ShapeKind::ClipFrame { contents, .. } = &s.kind else {
         return;
     };
-    let t = preview.unwrap_or(Affine::IDENTITY) * s.transform;
+    let t = s.transform;
     let line = EStroke::new(1.0, Tokens::DRAG_OUTLINE.gamma_multiply(0.8));
     let draw = |(mut pts, closed): (Vec<Pos2>, bool)| {
         if closed {
@@ -3960,15 +3959,13 @@ fn draw_clip_contents_outline(app: &App, painter: &Painter, preview: Option<Affi
         }
         painter.extend(egui::Shape::dashed_line(&pts, line, 4.0, 3.0));
     };
-    if preview.is_none() {
-        let source = OutlineSource::ClipContents(s.id, s.transform.as_coeffs().map(f64::to_bits));
-        let lines = cached_page_outline(app, source, |tol| clip_contents_page_outline(contents, t, tol));
-        if let Some(lines) = lines {
-            for line in lines.iter() {
-                draw(screen_outline(&app.view, line));
-            }
-            return;
+    let source = OutlineSource::ClipContents(s.id, t.as_coeffs().map(f64::to_bits));
+    let lines = cached_page_outline(app, source, |tol| clip_contents_page_outline(contents, t, tol));
+    if let Some(lines) = lines {
+        for line in lines.iter() {
+            draw(screen_outline(&app.view, line));
         }
+        return;
     }
     for c in contents {
         for line in flatten(&c.page_path_after(t), &app.view) {
@@ -3998,19 +3995,18 @@ fn clip_contents_page_outline(
 /// One clip frame selected, with Options > Display > the frame's own
 /// outline on: the frame's shape as a solid line over its contents, so
 /// its edge shows over a picture inside it (#3804).
-fn draw_clip_frame_outline(app: &App, painter: &Painter, preview: Option<Affine>) {
+fn draw_clip_frame_outline(app: &App, painter: &Painter, shapes: &[tracedraw_core::Shape]) {
     if !app.settings.clip_frame_outline {
         return;
     }
-    let shapes = app.selected_rc();
-    let [s] = shapes.as_slice() else {
+    let [s] = shapes else {
         return;
     };
     let ShapeKind::ClipFrame { frame, .. } = &s.kind else {
         return;
     };
     let mut f = (**frame).clone();
-    f.transform_by(preview.unwrap_or(Affine::IDENTITY) * s.transform);
+    f.transform_by(s.transform);
     let halo = EStroke::new(3.0, Color32::from_white_alpha(170));
     let line = EStroke::new(1.0, Color32::from_rgb(0, 120, 215));
     for (mut pts, closed) in flatten(&f.page_path(), &app.view) {
@@ -4024,7 +4020,7 @@ fn draw_clip_frame_outline(app: &App, painter: &Painter, preview: Option<Affine>
     }
 }
 
-fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
+fn draw_selection(app: &App, painter: &Painter) {
     if app
         .curve
         .as_ref()
@@ -4038,25 +4034,12 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
         return;
     }
     let view = &app.view;
-    // What the objects draw (live effects included), moved by the
-    // transform being previewed.
-    let bounds = app
-        .selected_bounds()
-        .iter()
-        .map(|&b| match preview {
-            Some(t) => t.transform_rect_bbox(b),
-            None => b,
-        })
-        .reduce(|a, b| a.union(b))
-        .unwrap_or(Rect::ZERO);
-    let r = view.rect_to_screen(bounds);
-
     if app.tool == Tool::Shape {
         draw_nodes(app, painter);
         return;
     }
     // The key object (#5033): a second, heavier box just outside it.
-    if preview.is_none() && app.tool == Tool::Pick {
+    if app.tool == Tool::Pick {
         if let Some(s) = app.key_object_in_selection().and_then(|k| app.doc().find_shape(k)) {
             let kr = view.rect_to_screen(app.align_box(s)).expand(3.0);
             painter.rect_stroke(
@@ -4123,7 +4106,7 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
     // A drop shadow chosen on its own: its box, to its feathered edge,
     // and not the object's (#2545). The box has no handles: they did
     // nothing, and a drag on the shadow moves it (#2711).
-    if let Some(shadow) = app.picked_shadow_bounds().filter(|_| pick) {
+    if let Some(shadow) = pick.then(|| app.picked_shadow_bounds()).flatten() {
         let r = view.rect_to_screen(shadow);
         painter.rect_stroke(
             r,
@@ -4134,9 +4117,11 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
         return;
     }
     if pick {
-        draw_clip_contents_outline(app, painter, preview);
-        draw_clip_frame_outline(app, painter, preview);
+        draw_clip_contents_outline(app, painter, &shapes);
+        draw_clip_frame_outline(app, painter, &shapes);
     }
+    let bounds = app.selection_bounds().unwrap_or(Rect::ZERO);
+    let r = view.rect_to_screen(bounds);
     if app.rotate_mode && pick {
         // Rotation arrows at corners, skew arrows at edges, the centre of
         // rotation (it can be moved).
@@ -4188,10 +4173,7 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
             *cache = Some((key, every, pick_node_marks(&shapes, every)));
         }
         for &p in cache.iter().flat_map(|(_, _, marks)| marks) {
-            let p = view.to_screen(match preview {
-                Some(t) => t * p,
-                None => p,
-            });
+            let p = view.to_screen(p);
             painter.rect(
                 ERect::from_center_size(p, egui::vec2(5.0, 5.0)),
                 0.0,
@@ -7970,7 +7952,7 @@ mod tests {
         app.select(vec![id]);
         let mut drawn = |app: &App| {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                draw_clip_contents_outline(app, ui.painter(), None);
+                draw_clip_contents_outline(app, ui.painter(), &app.selected_rc());
             });
             out.textures_delta.clear();
             out.shapes.len()
@@ -7992,7 +7974,7 @@ mod tests {
         // The frame's own outline (#3804): off by default, a line when on.
         let frame_drawn = |app: &App| {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                draw_clip_frame_outline(app, ui.painter(), None);
+                draw_clip_frame_outline(app, ui.painter(), &app.selected_rc());
             });
             out.textures_delta.clear();
             out.shapes.len()
