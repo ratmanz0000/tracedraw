@@ -1093,6 +1093,9 @@ pub struct Raster {
     /// other (#5757).
     #[cfg(not(target_arch = "wasm32"))]
     move_layers: Option<Box<MoveLayers>>,
+    /// Presentation only. Never used as exact pixels for zoom or history.
+    #[cfg(not(target_arch = "wasm32"))]
+    released_drag: Option<Box<ReleasedDrag>>,
     /// The move being dragged (the objects and the move, page mm) while
     /// the drawing is given without it (objects shown as an outline while
     /// they move), set by the canvas every frame (#5757).
@@ -1300,7 +1303,18 @@ struct MoveLayers {
 static DRAG_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(not(target_arch = "wasm32"))]
+struct ReleasedDrag {
+    key: Key,
+    reach: [usize; 4],
+    planes: DragPlanes,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct DragPlanes {
+    // A pan reserve may resize on release without moving the camera.
+    // Record the actual presented origin, not the temporary paint margin.
+    presented_origin: Option<egui::Pos2>,
+    screen: Rect,
     background: TextureHandle,
     foreground: TextureHandle,
     upper: Option<TextureHandle>,
@@ -1469,7 +1483,31 @@ fn move_planes_keep_upper_fixed_and_upload_only_the_union() {
     assert!(!clipped_drag([0, 0, 4, 4], -1, 0, 6, 6));
 }
 
-/// A move of `tx`, `ty` page mm in whole device pixels of `vt` (Y down).
+/// Only an unchanged linear transform can reuse the original moving pixels.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_shift(before: Affine, after: Affine, zoom: f64, reach: [usize; 4], size: (u32, u32)) -> Option<(i64, i64)> {
+    let [a, b, c, d, x, y] = before.as_coeffs();
+    let [e, f, g, h, u, v] = after.as_coeffs();
+    if [a, b, c, d] != [e, f, g, h] { return None; }
+    let dx = ((u - x) * zoom).round();
+    let dy = ((y - v) * zoom).round();
+    if !dx.is_finite() || !dy.is_finite() || dx.abs() >= f64::from(size.0) || dy.abs() >= f64::from(size.1) {
+        return None;
+    }
+    let delta = (dx as i64, dy as i64);
+    (!clipped_drag(reach, delta.0, delta.1, size.0 as usize, size.1 as usize)).then_some(delta)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn released_drag_uses_final_translation_and_rejects_invalid_sources() {
+    let shift = |after, left| release_shift(Affine::translate((2., 3.)), after, 2., [left, 2, 8, 8], (20, 20));
+    assert_eq!(shift(Affine::translate((4., 1.)), 1), Some((4, 4)));
+    assert_eq!(shift(Affine::translate((4., 1.)), 0), None);
+    assert_eq!(shift(Affine::scale(2.), 1), None);
+    assert_eq!(shift(Affine::translate((f64::NAN, 0.)), 1), None);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn device_shift(vt: ViewTransform, tx: f64, ty: f64) -> (i64, i64) {
     ((tx * vt.zoom).round() as i64, (-ty * vt.zoom * vt.stretch_y).round() as i64)
@@ -3139,15 +3177,23 @@ impl Raster {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish_direct_move(&mut self) {
+        self.released_drag = None;
         // Direct presentation bypasses move_without_preview on release.
         self.move_layers = None;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn paint_move_planes(&self, painter: &egui::Painter, id: TextureId, at: Rect, clip: Rect) -> bool {
+    pub(crate) fn paint_move_planes(&mut self, painter: &egui::Painter, id: TextureId, at: Rect, clip: Rect, view: &View) -> bool {
         let Some(MoveLayersState::Ready { reach, planes: Some(pair), .. }) =
-            self.move_layers.as_ref().map(|layers| &layers.state) else { return false; };
+            self.move_layers.as_mut().map(|layers| &mut layers.state) else { return false; };
         if id != pair.background.id() { return false; }
+        pair.presented_origin = Some(view.origin);
+        pair.screen = at;
+        Self::draw_drag_planes(painter, pair, *reach, at, clip)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_drag_planes(painter: &egui::Painter, pair: &DragPlanes, reach: [usize; 4], at: Rect, clip: Rect) -> bool {
         let [w, h] = pair.background.size();
         let [fw, fh] = pair.foreground.size();
         let sx = at.width() / w as f32;
@@ -3163,6 +3209,68 @@ impl Raster {
             painter.image(upper.id(), at, uv, egui::Color32::WHITE);
         }
         true
+    }
+
+    /// Transfer only handles from a verified translation. The release may
+    /// have snapped farther than the last preview; use the committed delta.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hold_released_drag(&mut self, engine: &tracedraw_core::Engine, eligible: bool) {
+        if !eligible || self.released_drag.as_ref().is_some_and(|r| r.key.revision != engine.revision()) {
+            self.released_drag = None;
+        }
+        if !eligible || !self.strict_sharp { return; }
+        let Some((from, to)) = self.move_commit else { return };
+        let Some(change) = engine.move_change_since(from) else { return };
+        let Some(layers) = self.move_layers.as_mut() else { return };
+        if from != layers.key.revision || change.revision != to || layers.ids.len() != 1
+            || !layers.ids.contains(&change.target) || layers.key.pixels.is_some()
+        {
+            return;
+        }
+        let MoveLayersState::Ready { reach, planes: Some(_), .. } = &layers.state else { return };
+        let Some(shift) = release_shift(change.before, change.after,
+            f64::from(layers.key.zoom * layers.key.ppp), *reach, layers.key.size) else { return };
+        let MoveLayersState::Ready { reach, planes, .. } = &mut layers.state else { return };
+        let Some(mut pair) = planes.take() else { return };
+        pair.shift = shift;
+        let mut key = layers.key.clone();
+        key.revision = to;
+        if edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace", "move planes retained revision={to} shift={shift:?}");
+        }
+        self.released_drag = Some(Box::new(ReleasedDrag { key, reach: *reach, planes: pair }));
+        self.move_layers = None;
+    }
+
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    pub(crate) fn paint_pending_move(&self, painter: &egui::Painter, page: PageId, view: &View,
+        rect: Rect, effects: bool) -> bool {
+        let Some(held) = &self.released_drag else { return false };
+        let key = &held.key;
+        let ppp = painter.ctx().pixels_per_point();
+        if key.page != page || key.zoom != view.zoom || key.ppp != ppp
+            || held.planes.presented_origin != Some(view.origin) || key.complex_effects != effects
+            || key.quality != ViewQuality::current(false, false, self.transparent_base)
+            || !held.planes.screen.contains_rect(rect)
+        {
+            return false;
+        }
+        Self::draw_drag_planes(painter, &held.planes, held.reach, held.planes.screen, rect)
+    }
+
+    /// Composite once, in the same order as the drag, until the exact
+    /// picture is ready. Never mix partially opaque strips with this frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn paint_released_drag(&mut self, painter: &egui::Painter, rect: Rect, view: &View) -> bool {
+        let Some(held) = self.released_drag.as_ref() else { return false };
+        if !self.requested_picture.as_ref().is_some_and(|k| {
+            k.same_but_view(&held.key, true) && k.zoom == held.key.zoom && k.zoom == view.zoom
+        }) || !held.planes.screen.contains_rect(rect)
+            || held.planes.presented_origin != Some(view.origin) {
+            self.released_drag = None;
+            return false;
+        }
+        Self::draw_drag_planes(painter, &held.planes, held.reach, held.planes.screen, rect)
     }
 
     /// Preview a translation in device pixels while keeping both stationary
@@ -3229,6 +3337,8 @@ impl Raster {
                         used.checked_add(bytes).filter(|&sum| sum <= limit)
                     }).is_ok() {
                         *planes = Some(DragPlanes {
+                            presented_origin: None,
+                            screen,
                             background: ctx.load_texture("Drag base", base.clone(), TextureOptions::NEAREST),
                             foreground: ctx.load_texture("Drag object", crop, TextureOptions::NEAREST),
                             upper: upper.as_ref().map(|image| ctx.load_texture("Drag upper", image.clone(), TextureOptions::NEAREST)),
@@ -3245,6 +3355,7 @@ impl Raster {
             if edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace", "move planes GPU shift dx={dx} dy={dy}");
             }
+            pair.screen = screen;
             pair.shift = (dx, dy);
             *shown = None;
             let id = pair.background.id();
@@ -3614,6 +3725,8 @@ impl Raster {
     /// for the end of focus goes too: what made the picture old (colour
     /// settings, a reload) is not all in its key.
     pub fn invalidate(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.released_drag = None; }
         self.focus_stash = None;
         self.clear_pictures();
     }
@@ -5596,6 +5709,7 @@ impl Raster {
         let complete = !regions.is_empty()
             && crate::canvas::outside(wanted, &regions.iter().map(|&(_, at)| at).collect::<Vec<_>>()).is_empty();
         if complete {
+            self.released_drag = None;
             self.focus_cover = None;
             self.zoom_bands = None;
             if edge_trace_enabled() && self.move_commit_revision == Some(key.revision) {

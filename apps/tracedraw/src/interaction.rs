@@ -564,7 +564,7 @@ pub(crate) fn outline_reach(s: &tracedraw_core::Shape, to_page: Affine) -> f64 {
 #[derive(Default)]
 pub(crate) struct PickBlocks {
     version: (u64, u64),
-    bounds: std::collections::HashMap<(tracedraw_core::LayerId, usize), (Option<Rect>, bool)>,
+    bounds: std::collections::HashMap<(tracedraw_core::LayerId, usize), (Option<Rect>, Option<Rect>)>,
 }
 
 const PICK_BLOCK: usize = 32;
@@ -595,6 +595,32 @@ fn picking_keeps_order_and_invalidates_cached_rejections_after_edit() {
     let top = add(&mut app, 0.);
     assert_eq!(app.hit_test(p), Some(top));
     assert_eq!(app.hit_test_where(p, |id| id == top), Some(bottom));
+}
+
+#[test]
+fn pick_blocks_reject_distant_flat_shadows_but_keep_their_offset() {
+    let mut app = App::headless();
+    let mut ids = Vec::new();
+    for _ in 0..PICK_BLOCK {
+        ids.push(app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(0., 0., 20., 20.),
+            radius: 0.,
+            corners: None,
+        }).unwrap());
+    }
+    app.engine.run(&tracedraw_core::Command::SetShadow {
+        shapes: ids,
+        shadow: Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(100., 0.),
+            opacity: 1.,
+            blur: 0.,
+            ..Default::default()
+        }),
+    }).unwrap();
+    let at = Point::new(110., 10.);
+    assert_eq!(app.pick_candidates(at, 0., false).count(), 0);
+    assert_eq!(app.pick_candidates(at, 0., true).count(), PICK_BLOCK);
+    assert_eq!(app.pick_candidates(Point::new(300., 10.), 0., true).count(), 0);
 }
 
 #[test]
@@ -663,22 +689,53 @@ impl App {
                 if symmetry || block.len() < PICK_BLOCK {
                     return true;
                 }
-                let (bounds, shadowed) = cache.bounds.entry(*key).or_insert_with(|| {
-                    let shadowed = block.iter().any(|s| s.shadow.is_some_and(|v| v.opacity > 0.));
+                let (bounds, with_shadows) = cache.bounds.entry(*key).or_insert_with(|| {
+                    use tracedraw_core::live::Effect;
                     let mut bounds: Option<Rect> = None;
+                    let mut casts: Option<Rect> = None;
+                    let mut unknown_shadow = false;
                     for shape in block.iter().filter(|s| !s.locked && s.visible) {
-                        // Symbols and live effects need the full hit test.
-                        let Some(b) = self.plain_bounds_cached(shape) else { return (None, shadowed) };
+                        let simple = matches!(shape.kind, ShapeKind::Rect { .. }
+                            | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. });
+                        // Use the exact fitted contour. An offset alone cannot
+                        // bound a sharp join. These effects keep the main path.
+                        let b = match shape.effects.as_slice() {
+                            [Effect::Contour { .. } | Effect::GaussianBlur { .. }
+                                | Effect::Grain { .. }] if simple => self.visual_bounds(shape),
+                            _ => {
+                                let Some(b) = self.plain_bounds_cached(shape) else {
+                                    return (None, None);
+                                };
+                                b
+                            }
+                        };
                         let half = outline_reach(shape, shape.transform);
                         if !b.is_finite() || !half.is_finite() || b.x0 > b.x1 || b.y0 > b.y1 {
-                            return (None, shadowed);
+                            return (None, None);
+                        }
+                        if let Some(sh) = shape.shadow.filter(|sh| sh.opacity > 0.) {
+                            // Flat shadows translate the silhouette. Perspective
+                            // transforms instead depend on its exact anchor.
+                            if simple && sh.perspective.is_none() {
+                                let cast = sh.bounds(b.union(shape.bounds()));
+                                if cast.is_finite() {
+                                    casts = Some(casts.map_or(cast, |prev| prev.union(cast)));
+                                } else {
+                                    unknown_shadow = true;
+                                }
+                            } else {
+                                unknown_shadow = true;
+                            }
                         }
                         let b = b.inflate(half, half);
                         bounds = Some(bounds.map_or(b, |prev| prev.union(b)));
                     }
-                    (bounds, shadowed)
+                    let combined = bounds.filter(|_| !unknown_shadow)
+                        .map(|b| casts.map_or(b, |c| b.union(c)));
+                    (bounds, combined)
                 });
-                (shadows && *shadowed) || bounds.is_none_or(|b| {
+                let reach = if shadows { *with_shadows } else { *bounds };
+                reach.is_none_or(|b| {
                     p.x >= b.x0 - tol && p.x <= b.x1 + tol && p.y >= b.y0 - tol && p.y <= b.y1 + tol
                 })
             })
@@ -4045,7 +4102,7 @@ impl App {
             handle,
             grab,
             begun,
-        } = self.drag.clone()
+        } = self.drag
         {
             // The chosen drop shadow dragged with the Pick tool (#2711).
             self.drag_shadow_handle(handle, p + grab, begun);

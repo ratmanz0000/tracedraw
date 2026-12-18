@@ -10,8 +10,11 @@ pub struct MovePlanes {
     pub upper: Option<Pixmap>,
 }
 
-fn independent(shape: &Shape, depth: usize, stationary: bool) -> bool {
+fn independent(shape: &Shape, depth: usize, stationary: bool, cancel: &AtomicBool) -> bool {
     use tracedraw_core::live::Effect;
+    if is_cancelled(Some(cancel)) {
+        return false;
+    }
     if !shape.visible {
         return true;
     }
@@ -50,9 +53,9 @@ fn independent(shape: &Shape, depth: usize, stationary: bool) -> bool {
         }
     }
     match &shape.kind {
-        ShapeKind::Group { children } => children.iter().all(|s| independent(s, depth + 1, stationary)),
+        ShapeKind::Group { children } => children.iter().all(|s| independent(s, depth + 1, stationary, cancel)),
         ShapeKind::ClipFrame { frame, contents } => {
-            independent(frame, depth + 1, stationary) && contents.iter().all(|s| independent(s, depth + 1, stationary))
+            independent(frame, depth + 1, stationary, cancel) && contents.iter().all(|s| independent(s, depth + 1, stationary, cancel))
         }
         ShapeKind::Table(_) | ShapeKind::SymbolInstance { .. } => false,
         _ => true,
@@ -101,25 +104,40 @@ pub fn render_move_planes(
         None,
     )??
     .pop()?;
-    let selection: std::collections::HashSet<_> = ids.iter().copied().collect();
-    let start = shapes.iter().position(|s| selection.contains(&s.id))?;
+    let mut selection = std::collections::HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if is_cancelled(Some(cancel)) {
+            return None;
+        }
+        selection.insert(id);
+    }
+    let start = shapes.iter().position(|s| is_cancelled(Some(cancel)) || selection.contains(&s.id))?;
     let (below, rest) = shapes.split_at(start);
     let len = rest
         .iter()
-        .take_while(|s| selection.contains(&s.id))
+        .take_while(|s| !is_cancelled(Some(cancel)) && selection.contains(&s.id))
         .count();
+    if is_cancelled(Some(cancel)) {
+        return None;
+    }
     let (middle, above) = rest.split_at(len);
     if len != ids.len() || len != selection.len() {
         log::info!(target: "tracedraw::edge_trace", "move planes refused selection run={len}");
         return None;
     }
     for (list, stationary) in [(middle, false), (above, true)] {
-        if let Some(shape) = list.iter().find(|s| !independent(s, 0, stationary)) {
+        if let Some(shape) = list.iter().find(|s| !independent(s, 0, stationary, cancel)) {
+            if is_cancelled(Some(cancel)) {
+                return None;
+            }
             log::info!(target: "tracedraw::edge_trace",
                 "move planes refused id={:?} stationary={stationary} effects={}",
                 shape.id, shape.effects.len());
             return None;
         }
+    }
+    if is_cancelled(Some(cancel)) {
+        return None;
     }
     let count = if above.is_empty() { 2 } else { 3 };
     let bytes = render_memory::surface_bytes(opts.width, opts.height)?.checked_mul(count)?;
@@ -163,7 +181,7 @@ pub fn render_move_planes(
     } else {
         Some(paint(above, true)?)
     };
-    Some(MovePlanes { base, moved, upper })
+    (!is_cancelled(Some(cancel))).then_some(MovePlanes { base, moved, upper })
 }
 
 #[cfg(test)]
@@ -183,6 +201,19 @@ mod tests {
         shape.fill = Fill::Solid(color);
         shape.stroke = None;
         shape
+    }
+
+    #[test]
+    fn move_planes_stop_validation_after_cancel() {
+        let group = Shape::new(
+            ShapeId(102),
+            ShapeKind::Group { children: vec![rectangle(101, 20., Color::BLACK)] },
+        );
+        let cancel = AtomicBool::new(false);
+        assert!(independent(&group, 0, true, &cancel));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!independent(&group, 0, true, &cancel));
+        assert!(!independent(&group, 0, false, &cancel));
     }
 
     #[test]
@@ -215,7 +246,7 @@ mod tests {
             Effect::Grain { amount: 0.2, size: 1., mono: false, seed: 8 },
         ] {
             cover.effects = vec![effect];
-            assert!(!independent(&cover, 0, false));
+            assert!(!independent(&cover, 0, false, &AtomicBool::new(false)));
             doc.pages[0].layers[0].shapes = vec![
                 rectangle(102, 20., Color::rgb8(20, 80, 130)), cover.clone(),
             ];

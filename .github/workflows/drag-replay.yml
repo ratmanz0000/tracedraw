@@ -2,7 +2,7 @@ name: Isolated drag comparison
 on:
   push:
     branches: [codex/matrix-windows-14]
-    paths: ['.github/workflows/drag-replay.yml', 'scripts/drag_replay.rs']
+    paths: ['.github/workflows/drag-replay.yml', 'scripts/drag_replay.rs', 'crates/render/Cargo.toml']
 permissions:
   contents: read
 jobs:

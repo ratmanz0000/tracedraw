@@ -7447,16 +7447,35 @@ impl App {
         let mut shapes = self.selected_shapes();
         if self.marquee_selection.as_ref() == Some(&self.selection) {
             let doc = self.doc();
-            let layers: Vec<tracedraw_core::LayerId> =
-                self.page_layers().iter().map(|l| l.id).collect();
+            let layers = self.page_layers();
+            // Sort keys are queried repeatedly. Resolve layer positions in
+            // one pass for a large marquee, keeping only selected objects.
+            let mut positions = std::collections::HashMap::new();
+            if shapes.len() > 8 {
+                let mut wanted: std::collections::HashSet<_> =
+                    shapes.iter().map(|s| s.id).collect();
+                'layers: for (rank, layer) in layers.iter().enumerate() {
+                    for (index, shape) in layer.shapes.iter().enumerate() {
+                        if wanted.remove(&shape.id) {
+                            positions.insert(shape.id, (rank, index));
+                            if wanted.is_empty() {
+                                break 'layers;
+                            }
+                        }
+                    }
+                }
+            }
             let key = |s: &Shape| {
+                if let Some(&position) = positions.get(&s.id) {
+                    return position;
+                }
                 let id = doc.ancestors(s.id).first().copied().unwrap_or(s.id);
                 doc.locate(id)
-                    .map(|(l, i)| (layers.iter().position(|x| *x == l).unwrap_or(0), i))
+                    .map(|(l, i)| (layers.iter().position(|x| x.id == l).unwrap_or(0), i))
                     .unwrap_or((0, 0))
             };
             // Topmost first, bottom-most last.
-            shapes.sort_by_key(|s| std::cmp::Reverse(key(s)));
+            shapes.sort_by_cached_key(|s| std::cmp::Reverse(key(s)));
         }
         shapes
     }
@@ -7474,13 +7493,14 @@ impl App {
             if self.selection.len() <= 8 {
                 return self.selection.iter().any(|id| doc.is_nested(*id));
             }
-            let on_layer: std::collections::HashSet<ShapeId> = doc
-                .all_layers()
-                .flat_map(|l| l.shapes.iter().map(|s| s.id))
-                .collect();
-            self.selection
-                .iter()
-                .any(|id| !on_layer.contains(id) && doc.find_shape(*id).is_some())
+            let mut remaining: std::collections::HashSet<_> =
+                self.selection.iter().copied().collect();
+            for shape in doc.all_layers().flat_map(|l| &l.shapes) {
+                if remaining.remove(&shape.id) && remaining.is_empty() {
+                    return false;
+                }
+            }
+            remaining.into_iter().any(|id| doc.find_shape(id).is_some())
         })
     }
 
@@ -15759,6 +15779,28 @@ mod tests {
         for node in [&copy, frame.as_ref(), &contents[0]] {
             assert_eq!(node.data, [("custom".to_string(), "keep".to_string())]);
         }
+    }
+
+    #[test]
+    fn large_marquee_preserves_target_and_nested_selection() {
+        let mut app = App::headless();
+        let ids: Vec<_> = (0..12).map(|i| {
+            let x = 10.0 + f64::from(i);
+            app.new_shape(ShapeKind::Rect {
+                rect: Rect::new(x, 10.0, x + 1.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            }).unwrap()
+        }).collect();
+        app.select(ids.clone());
+        app.marquee_selection = Some(ids.clone());
+        assert!(!app.selection_nested());
+        let order: Vec<_> = app.selected_shapes_target_last().iter().map(|s| s.id).collect();
+        assert_eq!(order, ids.iter().rev().copied().collect::<Vec<_>>());
+        app.select(ids[..2].to_vec());
+        app.group_selection();
+        app.select(ids);
+        assert!(app.selection_nested());
     }
 
     #[test]

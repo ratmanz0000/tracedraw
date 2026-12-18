@@ -56,6 +56,25 @@ fn fill_stroke_order() {
         assert!(red[0] > red[2] && blue[2] > blue[0]);
         assert!(red[1].abs_diff(128) <= 1 && blue[1].abs_diff(128) <= 1);
         assert_eq!(sample(18), if behind { red } else { blue });
+
+        // A retained bridge must keep the original translucent pixels even
+        // when the renderer cycles back to the same output slot.
+        if Viewport::DETACH_OUTPUT {
+            let mut viewport = Viewport::new(&d, 64, 64).unwrap();
+            let draw = |v: &mut Viewport, camera| {
+                v.render(&d, &q, (64, 64), camera, |s, w, h, c| scene.draw(s, w, h, c)).unwrap()
+            };
+            let original = draw(&mut viewport, c);
+            let frozen = pixels(&d, &q, &original.texture);
+            assert!(viewport.detach_output(&d, &original.texture));
+            assert!(!viewport.detach_output(&d, &original.texture));
+            draw(&mut viewport, Camera { x: 7., ..c });
+            let replaced = draw(&mut viewport, Camera { x: 17., ..c });
+            assert_eq!(original.slot, replaced.slot);
+            assert_ne!(original.texture, replaced.texture);
+            assert_eq!(frozen, pixels(&d, &q, &original.texture));
+            assert_ne!(frozen, pixels(&d, &q, &replaced.texture));
+        }
     }
 }
 

@@ -1422,6 +1422,9 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // text fitted to a path stays on it, its letters scaled on release
     // (#2962).
     let preview_ids = preview.map(|t| {
+        if !crate::text_frames::changes_frame_scale(t) {
+            return (app.selection.clone(), t);
+        }
         let ids: Vec<_> = app
             .selection
             .iter()
@@ -1619,9 +1622,21 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
     let direct_active = false;
     #[cfg(not(target_arch = "wasm32"))]
-    if direct_active && !matches!(app.drag, Drag::Move { .. }) {
+    let pending_direct = {
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        { direct.as_ref().is_some_and(|frame| frame.waiting_for_top()) }
+        #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
+        { false }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if direct_active && !pending_direct && !matches!(app.drag, Drag::Move { .. }) {
         app.raster.borrow_mut().finish_direct_move();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.raster.borrow_mut().hold_released_drag(&app.engine,
+        strict_sharp && (!direct_active || pending_direct) && no_focus && !clean_sheet && preview_ids.is_none()
+        && app.text_edit.is_none() && matches!(app.drag, Drag::None)
+        && revision == app.engine.revision() && std::ptr::eq(doc, app.engine.document()));
     let retained = app.node_drag_revision().and_then(|revision| {
         app.raster.borrow().node_drag_picture(app.page, revision, view)
     });
@@ -1774,7 +1789,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let moved_on_gpu = main.is_some_and(|(id, at)| app.raster.borrow().paint_move_planes(painter, id, at, rect));
+    let moved_on_gpu = main.is_some_and(|(id, at)| app.raster.borrow_mut().paint_move_planes(painter, id, at, rect, view));
     #[cfg(target_arch = "wasm32")]
     let moved_on_gpu = false;
     if moved_on_gpu {
@@ -1797,13 +1812,20 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         let mut raster = app.raster.borrow_mut();
         let full = ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let mut covered = Vec::new();
-        let remember = raster.cacheable_mosaic(view, ppp, rect);
+        let mut remember = raster.cacheable_mosaic(view, ppp, rect);
         let mut clips = Vec::new();
         let (mut regions, mut fallback) = raster.strict_frame(view, ppp, rect);
         // Experiment: keep uploading in small batches but present one scale at
         // a time. A pan or exposed edge must still get its first useful tile.
         static ATOMIC_ZOOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let mut hold_zoom = false;
+        if raster.paint_released_drag(painter, rect, view) {
+            remember = false;
+            covered.push(rect);
+            regions.clear();
+            fallback.clear();
+            hold_zoom = true;
+        }
         if !fallback.is_empty() && preview_ids.is_none() && app.text_edit.is_none()
             && matches!(app.drag, Drag::None)
             && *ATOMIC_ZOOM.get_or_init(|| std::env::var_os("TRACEDRAW_ATOMIC_ZOOM").is_some_and(|v| v == "1"))
@@ -1917,7 +1939,10 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     }
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
     if let Some(frame) = direct {
-        if frame.paint(painter, rect, opening) {
+        let held = pending_direct && app.raster.borrow().paint_pending_move(
+            painter, app.page, view, rect, app.rasterize_complex_effects,
+        );
+        if !held && frame.paint(painter, rect, opening) {
             app.raster.borrow_mut().opening_preview = None;
         }
         crate::multipage::paint_over_current_page(painter, paper, &over_page);

@@ -508,7 +508,7 @@ impl Worker {
                 ctx.request_repaint();
                 continue;
             }
-            let preserved = anchors.before_write(&self.device, &self.queue, c);
+            let preserved = anchors.before_write(&mut self.viewport, &self.device, &self.queue, c);
             let allow_bands = self.scene.allow_parallel_bands(c.zoom)
                 && crate::raster::allow_spare_scene(ctx);
             let before_render = sent.map(|t| t.elapsed().as_micros());
@@ -558,6 +558,41 @@ impl Worker {
         }
         self.viewport
     }
+}
+
+// Compatibility with the pinned library until it exposes texture handoff.
+// Inherent methods and constants take precedence over this trait.
+#[allow(dead_code)]
+trait LegacyViewport {
+    const DETACH_OUTPUT: bool = false;
+    fn detach_output(&mut self, _: &wgpu::Device, _: &wgpu::Texture) -> bool {
+        false
+    }
+}
+impl LegacyViewport for Viewport {}
+
+// Only older renderers need to copy. Keep the displayed image immutable
+// while a worker rewrites the old viewport slot.
+fn snapshot_output(
+    device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Texture,
+) -> Option<wgpu::Texture> {
+    if !src.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        return None;
+    }
+    let dst = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Retained map output"),
+        size: src.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: src.format(),
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
+    queue.submit([encoder.finish()]);
+    Some(dst)
 }
 
 // Slots 0 and 1 belong to the viewport. Before a third distinct camera
@@ -616,13 +651,12 @@ impl ReturnAnchors {
     }
 
     fn before_write(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: Camera,
+        &mut self, viewport: &mut Viewport, device: &wgpu::Device, queue: &wgpu::Queue, target: Camera,
     ) -> Option<(Camera, usize, wgpu::Texture)> {
         let (old, src) = self.live.get(self.next)?.as_ref()?;
         if self.live.iter().flatten().any(|(c, _)| *c == target)
             || self.saved.iter().flatten().any(|(c, _)| c.zoom == old.zoom)
             || self.saved.iter().all(Option::is_some)
-            || !src.usage().contains(wgpu::TextureUsages::COPY_SRC)
             || src.format() != wgpu::TextureFormat::Rgba8Unorm
             || !anchor_fits(
                 self.size,
@@ -633,19 +667,14 @@ impl ReturnAnchors {
             return None;
         }
         let (index, entry) = self.saved.iter_mut().enumerate().find(|(_, e)| e.is_none())?;
-        let dst = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("map return anchor"),
-            size: src.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: src.format(),
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
-        queue.submit([encoder.finish()]);
+        let dst = if Viewport::DETACH_OUTPUT {
+            if !viewport.detach_output(device, src) {
+                return None;
+            }
+            src.clone()
+        } else {
+            snapshot_output(device, queue, src)?
+        };
         *entry = Some((*old, dst.clone()));
         Some((*old, index + 2, dst))
     }
@@ -843,13 +872,21 @@ impl Session {
     }
 
     fn register_top(&mut self, slot: usize, texture: &wgpu::Texture) -> Option<TextureId> {
-        let (id, _) = self.ids.get_mut(slot)?.get_or_insert_with(|| {
+        let (id, view) = self.ids.get_mut(slot)?.get_or_insert_with(|| {
             let v = texture.create_view(&Default::default());
             let id = self.state.renderer.write().register_native_texture(
                 &self.state.device, &v, wgpu::FilterMode::Linear,
             );
             (id, v)
         });
+        // The same slot can now have a different render target even when
+        // its dimensions have not changed. Keep the saved slot untouched.
+        if view.texture() != texture {
+            *view = texture.create_view(&Default::default());
+            self.state.renderer.write().update_egui_texture_from_wgpu_texture(
+                &self.state.device, view, wgpu::FilterMode::Linear, *id,
+            );
+        }
         Some(*id)
     }
 
@@ -1020,6 +1057,7 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
 pub(crate) struct Canvas(Option<Session>, Option<Transfer>);
 
 struct Transfer {
+    protected: Option<wgpu::Texture>,
     viewport: mpsc::Receiver<Viewport>,
     device: wgpu::Device,
     page: PageId,
@@ -1100,32 +1138,29 @@ impl Canvas {
         let Some(s) = old.0.as_mut() else { return };
         if s.failed || s.pending || s.scaled.is_some() || s.retired.is_none() { return; }
         let Some((front, _)) = s.front else { return };
-        // Freeze the bridge's live output before the viewport changes owners.
-        // Slots two and three are already independent of the viewport.
-        if let Some((_, binding)) = s.ids.iter_mut().take(2).flatten().find(|(id, _)| *id == front) {
+        // The retiring worker is idle. Pin the visible handle until the
+        // next worker detaches it. Saved slots are already independent.
+        let Some(slot) = s.ids.iter().position(|entry| {
+            entry.as_ref().is_some_and(|(id, _)| *id == front)
+        }) else { return };
+        let mut protected = None;
+        if slot < 2 {
+            let Some((_, binding)) = s.ids.get_mut(slot).and_then(Option::as_mut) else { return };
             let src = binding.texture();
-            let frozen = s.state.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Retired canvas bridge"),
-                size: src.size(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: src.format(),
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let mut encoder = s.state.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_texture(src.as_image_copy(), frozen.as_image_copy(), src.size());
-            s.state.queue.submit([encoder.finish()]);
-            *binding = frozen.create_view(&Default::default());
-            s.state.renderer.write().update_egui_texture_from_wgpu_texture(
-                &s.state.device, binding, wgpu::FilterMode::Linear, front,
-            );
+            if Viewport::DETACH_OUTPUT {
+                protected = Some(src.clone());
+            } else {
+                let Some(frozen) = snapshot_output(&s.state.device, &s.state.queue, src) else { return };
+                *binding = frozen.create_view(&Default::default());
+                s.state.renderer.write().update_egui_texture_from_wgpu_texture(
+                    &s.state.device, binding, wgpu::FilterMode::Linear, front,
+                );
+            }
         }
         let Some(viewport) = s.retired.take() else { return };
         s.requests = mpsc::channel().0;
         self.1 = Some(Transfer {
-            viewport, damage, page: s.page, device: s.state.device.clone(), fonts: s.fonts,
+            protected, viewport, damage, page: s.page, device: s.state.device.clone(), fonts: s.fonts,
         });
     }
 
@@ -1286,6 +1321,13 @@ impl Canvas {
                         .and_then(|scene| {
                             if let Some(t) = transfer.filter(|t| t.fonts == font_generation()) {
                                 if let Ok(mut viewport) = t.viewport.try_recv() {
+                                    // A stale handle must never authorize overwriting the bridge.
+                                    if t.protected.as_ref().is_some_and(|texture| {
+                                        !viewport.detach_output(&device, texture)
+                                    }) {
+                                        drop(viewport);
+                                        return Worker::new(device, queue, width, height, scene);
+                                    }
                                     viewport.invalidate_region(t.damage);
                                     if trace {
                                         log::info!(target: "tracedraw::edge_trace", "extreme regional revision={revision}");

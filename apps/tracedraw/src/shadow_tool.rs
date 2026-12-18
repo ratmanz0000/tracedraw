@@ -170,6 +170,21 @@ impl PickShadows {
         if previous.is_some_and(|bounds| !bounds.contains(p)) {
             return false;
         }
+        // A block can straddle the pointer even when its casters are far
+        // away. For a flat shadow these effects leave the main path intact.
+        // Avoid evaluating contour steps just to discard that path.
+        if previous.is_none() && sh.perspective.is_none()
+            && matches!(s.kind, ShapeKind::Rect { .. } | ShapeKind::Polygon { .. }
+                | ShapeKind::Ellipse { .. })
+            && matches!(s.effects.as_slice(), [Effect::Contour { .. }]
+                | [Effect::GaussianBlur { .. }] | [Effect::Grain { .. }])
+        {
+            let coarse = sh.bounds(s.bounds());
+            if coarse.is_finite() && !coarse.contains(p) {
+                self.bounds.insert(key, coarse);
+                return false;
+            }
+        }
         let path = s.shadow_outline();
         let b = tracedraw_core::geometry::Shape::bounding_box(&path);
         if previous.is_none() {
@@ -931,6 +946,21 @@ mod tests {
         app.apply_fill(Fill::Solid(Color::rgb8(0, 0, 255)));
         app.tool = crate::tools::Tool::DropShadow;
         (app, id)
+    }
+
+    #[test]
+    fn distant_shadow_rejection_keeps_a_later_hit_on_the_same_object() {
+        let (app, id) = app_with_rect();
+        let mut shape = app.doc().find_shape(id).unwrap().clone();
+        shape.effects.push(Effect::GaussianBlur { radius: 1.0, pins: vec![] });
+        shape.shadow = Some(Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(100., 0.),
+            opacity: 1.,
+            ..Default::default()
+        });
+        let mut cache = PickShadows::default();
+        assert!(!cache.covers(&shape, Point::new(800., 700.)));
+        assert!(cache.covers(&shape, Point::new(140., 50.)));
     }
 
     /// Break Shadow Apart on an object with an outside contour and a

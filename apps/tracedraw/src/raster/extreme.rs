@@ -263,6 +263,10 @@ fn opening_bands_keep_uncovered_preview_until_the_front_arrives() {
 }
 
 impl Frame {
+    pub(crate) fn waiting_for_top(&self) -> bool {
+        self.top.is_none() && self.enlarged.is_none()
+    }
+
     pub(crate) fn paint(
         self,
         painter: &Painter,

@@ -176,10 +176,13 @@ impl App {
     /// strip: a move let go now gives that palette the picture's colours
     /// instead of moving it.
     pub fn picture_drop_target(&self) -> Option<PaletteTarget> {
-        if self.selection.len() != 1 || self.selected_bitmap().is_none() {
+        if self.selection.len() != 1 {
             return None;
         }
-        self.pointer_screen.and_then(|p| self.palette_target_at(p))
+        // The move cursor asks on every frame. Avoid searching the document
+        // for the selected shape while the pointer is over the canvas.
+        let target = self.palette_target_at(self.pointer_screen?)?;
+        self.selected_bitmap().map(|_| target)
     }
 
     /// Open the window that takes the selected picture's colours to
@@ -567,6 +570,19 @@ mod tests {
             frame(&mut app);
         }
         assert_eq!(computed(&app), 2, "once more for the new number");
+    }
+
+    #[test]
+    fn picture_drag_tracks_strip_entry_and_exit_without_a_selection_change() {
+        let (mut app, mine) = app_with_picture();
+        moving(&mut app, egui::pos2(100.0, 100.0));
+        assert_eq!(app.picture_drop_target(), None);
+        app.pointer_screen = Some(egui::pos2(100.0, 880.0));
+        assert_eq!(app.picture_drop_target(), Some(PaletteTarget::Palette(mine)));
+        app.pointer_screen = Some(egui::pos2(100.0, 100.0));
+        assert_eq!(app.picture_drop_target(), None);
+        app.pointer_screen = None;
+        assert_eq!(app.picture_drop_target(), None);
     }
 
     /// A picture let go on a palette bar opens the window for that

@@ -316,6 +316,12 @@ fn axis_scale(a: Affine) -> Option<(f64, f64)> {
     (finite && b.abs() < 1e-12 && c.abs() < 1e-12 && sx > 1e-9 && sy > 1e-9).then_some((sx, sy))
 }
 
+/// Frame, table and fitted-text resizing all require a changed axis scale.
+/// Test once per gesture update before looking up any selected shapes.
+pub(crate) fn changes_frame_scale(t: Affine) -> bool {
+    axis_scale(t).is_some_and(|(x, y)| (x - 1.0).abs() >= 1e-9 || (y - 1.0).abs() >= 1e-9)
+}
+
 /// The page-space box of a paragraph text's frame.
 fn frame_box(s: &Shape) -> Option<Rect> {
     let c = s.text_frame_corners()?;
@@ -578,6 +584,9 @@ impl App {
     /// `shapes` (a curve scaled along with its text takes the text with
     /// it, as before).
     pub fn resizes_fitted_text(&self, id: ShapeId, t: Affine, shapes: &[ShapeId]) -> bool {
+        if !changes_frame_scale(t) {
+            return false;
+        }
         let fitted = |id: &ShapeId| {
             self.doc().shape(*id).ok().is_some_and(|(_, s)| {
                 matches!(
@@ -603,6 +612,9 @@ impl App {
     /// their letters, the rest are transformed. Returns false when none of
     /// these was involved (the caller transforms as usual).
     pub(crate) fn transform_with_frames(&mut self, shapes: &[ShapeId], t: Affine) -> bool {
+        if !changes_frame_scale(t) {
+            return false;
+        }
         let frames: Vec<ShapeId> = shapes
             .iter()
             .copied()
@@ -999,6 +1011,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_skips_frame_lookups_but_side_handles_resize() {
+        let mut app = App::headless();
+        let id = paragraph(&mut app);
+        let shift = Affine::translate((13.5, -7.0));
+        assert!(!changes_frame_scale(shift));
+        assert!(!app.transform_with_frames(&[id], shift));
+        let scale = shift * Affine::scale_non_uniform(1.25, 1.0);
+        assert!(changes_frame_scale(scale));
+        assert!(app.resizes_text_frame(id, scale));
+    }
 
     fn paragraph(app: &mut App) -> ShapeId {
         // The real text engine, so the words wrap in the frame.
