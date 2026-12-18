@@ -10791,7 +10791,7 @@ mod tests {
         let snapshot = doc.clone();
         assert!(std::sync::Arc::ptr_eq(&snapshot.find_hint.1, &doc.find_hint.1));
         doc.pages[0].layers[0].shapes.swap(260, 10);
-        doc.shape_mut(ids[260]).unwrap().1.opacity = 0.4;
+        doc.shape_mut(ids[260]).unwrap().opacity = 0.4;
         assert_eq!(doc.pages[0].layers[0].shapes[10].opacity, 0.4);
         assert_eq!(snapshot.locate(ids[260]).unwrap().1, 260);
         doc.pages[0].layers[0].shapes.remove(10);
