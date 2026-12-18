@@ -76,6 +76,7 @@ opt-level = 2
 # OpenGL 2.1 driver gets a compatibility context, #616); see
 # vendor/README.md. Drop it when moving to egui 0.37 or later.
 [patch.crates-io]
+i_overlay = { path = "vendor/i_overlay" }
 png = { path = "vendor/png-extreme" }
 tiff = { path = "vendor/tiff-extreme" }
 kurbo = { path = "vendor/kurbo" }

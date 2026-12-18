@@ -33,6 +33,7 @@ where
         let mut grid = None;
         let mut points = Vec::new();
         let mut by_y = Vec::new();
+        let mut order = Vec::new();
         let mut strips = Vec::new();
         let mut pending = Vec::new();
 
@@ -69,10 +70,23 @@ where
                     if result.is_none() {
                         self.marks.truncate(checkpoint);
                     }
-                    result
+                    #[cfg(feature = "audit_counts")]
+                    if result.is_some() {
+                        crate::audit_counts::STRIP
+                            .fetch_add(group.len(), core::sync::atomic::Ordering::Relaxed);
+                    }
+                    result.or_else(|| self.local_split(group, start, radius, &mut by_y))
                 } else {
                     self.local_split(group, start, radius, &mut by_y)
                 };
+                // Failed projections have already rolled back their marks.
+                let result = result.or_else(|| {
+                    if !Self::use_wide(group.len()) {
+                        self.compact_y_split(group, start, radius, &mut order)
+                    } else {
+                        None
+                    }
+                });
                 match result {
                     Some(rounded) => need_to_fix |= rounded,
                     None => pending.push(start..end),
@@ -87,10 +101,17 @@ where
                         .flat_map(|r| segments[r.clone()].iter().map(|it| it.x_segment)),
                 );
                 for range in pending.drain(..) {
+                    #[cfg(feature = "audit_counts")]
+                    crate::audit_counts::GRID.fetch_add(range.len(), core::sync::atomic::Ordering::Relaxed);
                     for i in range {
                         buffer.add_segment(i, segments[i].x_segment);
                     }
                 }
+                #[cfg(feature = "audit_counts")]
+                crate::audit_counts::FRAGMENTS.fetch_add(
+                    buffer.groups.iter().map(Vec::len).sum(),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
                 need_to_fix |= self.process(radius, buffer, solver);
 
                 #[cfg(debug_assertions)]
@@ -236,6 +257,130 @@ where
         Some(rounded)
     }
 
+    // Keep only local IDs for large components. Probe before allocating,
+    // then prove the complete forward window bound before writing marks.
+    // Equal endpoints must remain candidates on both axes.
+    fn compact_y_split<C, D>(
+        &mut self,
+        group: &[Segment<C, I, D>],
+        base: usize,
+        radius: I::WideUInt,
+        order: &mut Vec<u32>,
+    ) -> Option<bool> {
+        const WINDOW: usize = 16;
+        let n = u32::try_from(group.len()).ok()?;
+        let pivot = group.get(group.len() / 2)?.x_segment.a.y;
+        let mut hits = 0;
+        for edge in group {
+            let r = edge.x_segment.y_range();
+            if r.min <= pivot && pivot <= r.max {
+                hits += 1;
+                if hits > WINDOW {
+                    return None;
+                }
+            }
+        }
+        order.clear();
+        order.try_reserve_exact(group.len()).ok()?;
+        order.extend(0..n);
+        let edge = |id: u32| &group[id as usize].x_segment;
+        order.sort_unstable_by_key(|&id| edge(id).y_range().min);
+        for (&a, &b) in order.iter().zip(order.iter().skip(WINDOW)) {
+            if edge(a).y_range().max >= edge(b).y_range().min {
+                return None;
+            }
+        }
+        #[cfg(feature = "audit_counts")]
+        crate::audit_counts::Y.fetch_add(group.len(), core::sync::atomic::Ordering::Relaxed);
+        let mut rounded = false;
+        for (k, &i) in order.iter().enumerate() {
+            let a = edge(i);
+            let top = a.y_range().max;
+            for &j in &order[k + 1..] {
+                let b = edge(j);
+                if b.y_range().min > top {
+                    break;
+                }
+                if a.b.x < b.a.x || b.b.x < a.a.x {
+                    continue;
+                }
+                rounded |= self.local_pair(base + i as usize, base + j as usize, a, b, radius);
+            }
+        }
+        Some(rounded)
+    }
+
+    #[inline]
+    fn local_pair(
+        &mut self,
+        i: usize,
+        j: usize,
+        a: &crate::geom::x_segment::XSegment<I>,
+        b: &crate::geom::x_segment::XSegment<I>,
+        radius: I::WideUInt,
+    ) -> bool {
+        // Both closed bounding boxes overlap. For perpendicular
+        // axis edges the crossing is exact, even at a T junction.
+        let axes = if a.a.y == a.b.y && b.a.x == b.b.x {
+            Some((a, i, b, j))
+        } else if b.a.y == b.b.y && a.a.x == a.b.x {
+            Some((b, j, a, i))
+        } else {
+            None
+        };
+        if let Some((h, hi, v, vi)) = axes {
+            #[cfg(feature = "audit_counts")]
+            crate::audit_counts::AXIS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let point = i_float::int::point::IntPoint::new(v.a.x, h.a.y);
+            if point.x != h.a.x && point.x != h.b.x {
+                self.marks.push(LineMark { index: hi, point });
+            }
+            if point.y != v.a.y && point.y != v.b.y {
+                self.marks.push(LineMark { index: vi, point });
+            }
+            return false;
+        }
+        if i < j {
+            Self::cross(i, j, a, b, &mut self.marks, radius)
+        } else {
+            Self::cross(j, i, b, a, &mut self.marks, radius)
+        }
+    }
+
+    // Count spans past 8 and 16 successors. The three bands bound the
+    // number of X candidates without sorting or relying on a sample.
+    fn cheap_x<C, D>(group: &[Segment<C, I, D>]) -> bool {
+        if group.len() <= 32 {
+            return true;
+        }
+        let mut budget = group.len() / 2;
+        for (i, (a, b)) in group.iter().zip(group.iter().skip(8)).enumerate() {
+            let end = a.x_segment.b.x;
+            if end < b.x_segment.a.x {
+                continue;
+            }
+            if group.get(i + 32).is_some_and(|e| end >= e.x_segment.a.x) {
+                return false;
+            }
+            let cost = if group.get(i + 16).is_some_and(|e| end >= e.x_segment.a.x) {
+                3
+            } else {
+                1
+            };
+            if cost > budget {
+                return false;
+            }
+            budget -= cost;
+        }
+        true
+    }
+
+    // Wide keeps both endpoints next to the ID. Switch to four-byte IDs
+    // when this workspace would exceed 3 MiB, including tuple padding.
+    fn use_wide(count: usize) -> bool {
+        count <= (3 * 1024 * 1024) / core::mem::size_of::<(I, I, usize)>()
+    }
+
     // Collect marks in the original index space. All components share the
     // same apply, data store, snap progression and subsequent fill sweep.
     fn local_split<C, D>(
@@ -246,7 +391,9 @@ where
         by_y: &mut Vec<(I, I, usize)>,
     ) -> Option<bool> {
         let mut rounded = false;
-        if group.len() <= 32 {
+        if Self::cheap_x(group) {
+            #[cfg(feature = "audit_counts")]
+            crate::audit_counts::X.fetch_add(group.len(), core::sync::atomic::Ordering::Relaxed);
             for (i, item) in group.iter().enumerate() {
                 let a = &item.x_segment;
                 let range = a.y_range();
@@ -256,15 +403,14 @@ where
                         break;
                     }
                     if !b.is_not_intersect_y_range(&range) {
-                        rounded |= Self::cross(base + i, base + j, a, b, &mut self.marks, radius);
+                        rounded |= self.local_pair(base + i, base + j, a, b, radius);
                     }
                 }
             }
             return Some(rounded);
         }
-        // Cap auxiliary storage and reject a crowded y sweep before emitting
-        // any marks. These groups still use the original fragment grid.
-        if group.len() > 32_768 {
+        // Larger groups use the compact index instead of endpoint tuples.
+        if !Self::use_wide(group.len()) {
             return None;
         }
         // A large component with many overlapping y intervals benefits
@@ -286,6 +432,7 @@ where
             }
         }
         by_y.clear();
+        by_y.try_reserve_exact(group.len()).ok()?;
         by_y.extend(group.iter().enumerate().map(|(i, s)| {
             let r = s.x_segment.y_range();
             (r.min, r.max, i)
@@ -294,6 +441,8 @@ where
         if by_y.iter().zip(by_y.iter().skip(window)).any(|(a, b)| a.1 >= b.0) {
             return None;
         }
+        #[cfg(feature = "audit_counts")]
+        crate::audit_counts::Y.fetch_add(group.len(), core::sync::atomic::Ordering::Relaxed);
         for (k, &(_, top, i)) in by_y.iter().enumerate() {
             let a = &group[i].x_segment;
             for &(bottom, _, j) in &by_y[k + 1..] {
@@ -304,36 +453,7 @@ where
                 if a.b.x < b.a.x || b.b.x < a.a.x {
                     continue;
                 }
-                // Both closed bounding boxes overlap. For perpendicular
-                // axis edges the crossing is exact, even at a T junction.
-                let axes = if a.a.y == a.b.y && b.a.x == b.b.x {
-                    Some((a, i, b, j))
-                } else if b.a.y == b.b.y && a.a.x == a.b.x {
-                    Some((b, j, a, i))
-                } else {
-                    None
-                };
-                if let Some((h, hi, v, vi)) = axes {
-                    let point = i_float::int::point::IntPoint::new(v.a.x, h.a.y);
-                    if point.x != h.a.x && point.x != h.b.x {
-                        self.marks.push(LineMark {
-                            index: base + hi,
-                            point,
-                        });
-                    }
-                    if point.y != v.a.y && point.y != v.b.y {
-                        self.marks.push(LineMark {
-                            index: base + vi,
-                            point,
-                        });
-                    }
-                    continue;
-                }
-                rounded |= if i < j {
-                    Self::cross(base + i, base + j, a, b, &mut self.marks, radius)
-                } else {
-                    Self::cross(base + j, base + i, b, a, &mut self.marks, radius)
-                };
+                rounded |= self.local_pair(base + i, base + j, a, b, radius);
             }
         }
         Some(rounded)
@@ -705,6 +825,135 @@ mod tests {
     }
 
     #[test]
+    fn compact_windows_match_list_and_reject_late_crowding_without_marks() {
+        let edge = |x, y, u, v| Segment {
+            x_segment: XSegment {
+                a: IntPoint::new(x, y),
+                b: IntPoint::new(u, v),
+            },
+            count: ShapeCountBoolean::SUBJ_DIRECT,
+            data: (),
+        };
+        let mut input = Vec::new();
+        for row in 0..128 {
+            let y = row * 64 - 4096;
+            input.extend([
+                edge(-20, y, 20, y + 8),
+                edge(-20, y + 8, 20, y),
+                edge(0, y, 0, y + 4),
+                edge(0, y + 4, 20, y + 4),
+                edge(5, y + 4, 25, y + 4),
+            ]);
+        }
+        input.sort_unstable();
+        let mut trial = SplitSolver::<i32>::new();
+        let mut ids = Vec::new();
+        let mut reference = Vec::new();
+        let mut rounded = false;
+        for (i, a) in input.iter().enumerate() {
+            for (j, b) in input.iter().enumerate().skip(i + 1) {
+                if b.x_segment.a.x <= a.x_segment.b.x
+                    && !b.x_segment.is_not_intersect_y_range(&a.x_segment.y_range())
+                {
+                    rounded |=
+                        SplitSolver::cross(i + 9, j + 9, &a.x_segment, &b.x_segment, &mut reference, 1);
+                }
+            }
+        }
+        assert_eq!(trial.compact_y_split(&input, 9, 1, &mut ids), Some(rounded));
+        let sorted = |marks: Vec<crate::split::line_mark::LineMark<i32>>| {
+            let mut pairs: Vec<_> = marks.into_iter().map(|m| (m.index, m.point)).collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        assert_eq!(sorted(trial.marks), sorted(reference));
+        let mut trial = SplitSolver::<i32>::new();
+        input.extend((0..17).map(|i| edge(30 + i, 5000, 90, 5001 + i)));
+        assert_eq!(trial.compact_y_split(&input, 9, 1, &mut ids), None);
+        assert!(trial.marks.is_empty());
+    }
+
+    #[test]
+    fn window_cost_and_scratch_boundary() {
+        let limit = 3 * 1024 * 1024 / core::mem::size_of::<(i64, i64, usize)>();
+        assert!(SplitSolver::<i64>::use_wide(limit));
+        assert!(!SplitSolver::<i64>::use_wide(limit + 1));
+        let mut input: Vec<_> = (0..256)
+            .map(|i| Segment {
+                x_segment: XSegment {
+                    a: IntPoint::new(i, 0),
+                    b: IntPoint::new(i + 1, 1),
+                },
+                count: ShapeCountBoolean::SUBJ_DIRECT,
+                data: (),
+            })
+            .collect();
+        input[0].x_segment.b.x = 31;
+        assert!(SplitSolver::<i32>::cheap_x(&input));
+        input[0].x_segment.b.x = 32;
+        assert!(!SplitSolver::<i32>::cheap_x(&input));
+        for item in &mut input {
+            item.x_segment.b.x = item.x_segment.a.x + 9;
+        }
+        assert!(!SplitSolver::<i32>::cheap_x(&input));
+    }
+
+    #[test]
+    fn wide_to_compact_boundary_preserves_exact_crossings() {
+        let limit = 3 * 1024 * 1024 / core::mem::size_of::<(i64, i64, usize)>();
+        for pairs in [limit / 2, limit / 2 + 1] {
+            let mut edges = Vec::new();
+            for i in 0..pairs {
+                let y = i as i64 * 16 - 500_000;
+                for (a, b) in [
+                    (IntPoint::new(-200, y), IntPoint::new(200, y)),
+                    (IntPoint::new(0, y - 1), IntPoint::new(0, y + 1)),
+                ] {
+                    edges.push(Segment {
+                        x_segment: XSegment { a, b },
+                        count: ShapeCountBoolean::SUBJ_DIRECT,
+                        data: (),
+                    });
+                }
+            }
+            SplitSolver::<i64>::new().split_segments(&mut edges, &Solver::FRAG);
+            assert_eq!(edges.len(), 4 * pairs);
+            assert!(edges.iter().all(|e| {
+                let a = e.x_segment.a;
+                let b = e.x_segment.b;
+                (a.x == 0 && a.y % 16 == 0) || (b.x == 0 && b.y % 16 == 0)
+            }));
+        }
+    }
+
+    #[test]
+    fn large_sparse_y_and_chained_x_keep_endpoint_contacts() {
+        for vertical in [true, false] {
+            let mut input = Vec::new();
+            for k in 0..16385 {
+                let (x, y, w) = if vertical {
+                    (0, k * 10, 1000)
+                } else {
+                    (k * 10, 0, 10)
+                };
+                for (a, b) in [
+                    (IntPoint::new(x, y), IntPoint::new(x + w, y)),
+                    (IntPoint::new(x + w / 2, y - 1), IntPoint::new(x + w / 2, y)),
+                ] {
+                    input.push(Segment {
+                        x_segment: XSegment { a, b },
+                        count: ShapeCountBoolean::SUBJ_DIRECT,
+                        data: (),
+                    });
+                }
+            }
+            let mut solver = SplitSolver::<i32>::new();
+            solver.split_segments(&mut input, &Solver::FRAG);
+            assert_eq!(input.len(), 3 * 16385);
+        }
+    }
+
+    #[test]
     fn separated_runs_match_global_list_with_contacts_and_grid_fallback() {
         let edge = |x, y, u, v| Segment {
             x_segment: XSegment {
@@ -743,6 +992,7 @@ mod tests {
         };
         let expected = split(Solver::LIST);
         assert_eq!(split(Solver::FRAG), expected);
+        assert_eq!(split(Solver::TREE), expected);
         assert!(expected.iter().any(|(e, _)| e.a == IntPoint::new(-40, 0)));
         assert!(expected.iter().any(|(e, _)| e.a == IntPoint::new(402, 2)));
     }

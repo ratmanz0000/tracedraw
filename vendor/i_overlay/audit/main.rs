@@ -51,6 +51,7 @@ fn run(a: &[Ring], b: &[Ring], mode: usize) -> Shapes {
 fn bench(kind: &str, n: usize) {
     let quick = std::env::args().nth(1).as_deref() == Some("short");
     let local = std::env::args().nth(1).as_deref() == Some("local");
+    let compare = std::env::args().nth(1).as_deref() == Some("tree-frag");
     let mut a = Vec::new();
     let mut b = Vec::new();
     let rows = match kind {
@@ -96,7 +97,7 @@ fn bench(kind: &str, n: usize) {
         Vec::new(),
         Vec::new(),
     ];
-    let repeats = if local {
+    let repeats = if local || compare {
         std::env::args().nth(4).unwrap().parse::<usize>().unwrap()
     } else if n <= 12500 {
         7
@@ -106,6 +107,12 @@ fn bench(kind: &str, n: usize) {
     for rep in 0..repeats {
         for k in 0..8 {
             let m = (k + rep * 5) % 8;
+            if compare && std::env::args().nth(5).is_some_and(|v| v != m.to_string()) {
+                continue;
+            }
+            if compare && m % 4 == 0 {
+                continue;
+            }
             if local && (m % 4 < 2 || (n >= 125000 && m % 4 != 3)) {
                 continue;
             }
@@ -115,6 +122,15 @@ fn bench(kind: &str, n: usize) {
             let t = Instant::now();
             let out = run(&a, &b, m);
             let ms = t.elapsed().as_secs_f64() * 1000.;
+            #[cfg(feature = "audit_counts")]
+            {
+                let [tree, reject, cross, fragments, x, y, strip, grid, axis] =
+                    i_overlay::audit_counts::take();
+                eprintln!(
+                    "{kind},{},{m},{tree},{reject},{cross},{fragments},{x},{y},{strip},{grid},{axis}",
+                    8 * n
+                );
+            }
             times[m].push(ms);
             assert_eq!(out.len(), n);
             let mut seen = vec![false; n];
@@ -192,7 +208,7 @@ fn main() {
         return segments::audit();
     }
     println!("layout,edges,requested,engine,min_ms,median_ms,max_ms");
-    if std::env::args().nth(1).as_deref() == Some("local") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("local" | "tree-frag")) {
         let args = std::env::args().collect::<Vec<_>>();
         bench(&args[2], args[3].parse::<usize>().unwrap() / 8);
         return;

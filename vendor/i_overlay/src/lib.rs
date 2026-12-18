@@ -204,6 +204,10 @@
 #![no_std]
 extern crate alloc;
 
+/// Optional process-wide diagnostics for isolated, single-operation audits.
+#[cfg(feature = "audit_counts")]
+pub mod audit_counts;
+
 pub mod build;
 pub mod core;
 pub mod float;

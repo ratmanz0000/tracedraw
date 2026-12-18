@@ -34,6 +34,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/iShape-Rust/iOverlay"
 
 [features]
+audit_counts = []
 allow_multithreading = [
     "dep:rayon",
     "i_key_sort/allow_multithreading",

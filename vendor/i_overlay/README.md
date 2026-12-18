@@ -1,8 +1,12 @@
 # iOverlay
 
-This standalone fork of [9.0.1](MATH.md) is excluded from the application
-workspace. See [rounding and dispatch](ADAPTIVE.md), [local groups](LOCAL_GROUPS.md),
-[directional search](DIRECTION.md) and the [latest Frag measurements](SWEEP.md).
+The root Cargo patch selects this [9.0.1 fork](MATH.md) for tracedraw-core.
+The library remains independently testable outside the application workspace.
+See [rounding and dispatch](ADAPTIVE.md), [local groups](LOCAL_GROUPS.md),
+[directional search](DIRECTION.md), [axis crossings](SWEEP.md) and the
+[Tree and adaptive Frag comparison](audit/ROUTES.md). The latest
+[two-level Tree and hybrid sweep report](audit/HIERARCHY.md) includes
+paired measurements and memory usage.
 
 [![crates.io version](https://img.shields.io/crates/v/i_overlay.svg)](https://crates.io/crates/i_overlay)
 [![docs.rs docs](https://docs.rs/i_overlay/badge.svg)](https://docs.rs/i_overlay)

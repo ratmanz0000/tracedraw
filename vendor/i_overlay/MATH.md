@@ -3,7 +3,7 @@
 This standalone copy comes from the crates.io archive for i_overlay 9.0.1
 (MIT OR Apache-2.0), SHA-256
 `1bc8ccb58877c937614dbff9e59b9e87f49d3c45167f5c39c21fc3d9945a6c16`.
-The application still resolves its registry dependency. The local fork changes
+The root Cargo patch now selects this local fork. The local fork changes
 intersection rounding and automatic strategy selection. The original measurements
 below refer to the published sources. See the [comparison](ADAPTIVE.md) for
 the new results and changes to the audit example.

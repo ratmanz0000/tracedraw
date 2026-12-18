@@ -87,6 +87,8 @@ where
         marks: &mut Vec<LineMark<I>>,
         radius_squared: I::WideUInt,
     ) -> bool {
+        #[cfg(feature = "audit_counts")]
+        crate::audit_counts::CROSS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let cross = if let Some(cross) = CrossSolver::<I>::cross(ei, ej, radius_squared) {
             cross
         } else {

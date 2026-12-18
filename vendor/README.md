@@ -7,6 +7,13 @@ members (`exclude` in the root `Cargo.toml`) and are wired in with
 crates.io, licence and authors unchanged (see `ATTRIBUTION.md`), with the
 change marked `TraceDraw:` in a comment.
 
+## i_overlay 9.0.1
+
+TraceDraw uses the [local fork](i_overlay/README.md) for polygon operations
+in tracedraw-core. The root Cargo patch keeps the public API and default
+features. See the [Tree and Frag benchmarks](i_overlay/audit/HIERARCHY.md)
+for dispatch details and limitations. Diagnostic counters are opt-in.
+
 ## eframe 0.36.2
 
 - Change: `native/glow_integration.rs` creates the OpenGL context with
