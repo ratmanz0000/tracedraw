@@ -4197,7 +4197,9 @@ fn render_page_in_bands_with_backdrop(
             let mut o = opts.clone();
             o.height = ry1 - ry0;
             o.view.origin_y = opts.view.origin_y - ry0 as f64;
-            let layers = layers.as_slice();
+            // A split band has its own ordered candidate list. Do not let
+            // the covering-picture shortcut read past the selected layer.
+            let layers = if stationary.is_some() { &[][..] } else { layers.as_slice() };
             let implicit_drag = backdrop.is_none() && o.preview.as_ref().is_some_and(|p| p.scene.is_some());
             let candidates = shapes.as_ref().filter(|_| !implicit_drag).map(|lists| lists[i].as_slice());
             let tile_row = tiles.as_ref().and_then(|plan| plan.get(i));

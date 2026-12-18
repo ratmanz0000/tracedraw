@@ -767,10 +767,27 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         let camera = stationary_options(&cpu, &drag, viewport).unwrap();
         assert_eq!(camera.view, opts.view);
         assert_eq!((camera.width, camera.height), (1109, 617));
+        assert!(!camera.paper);
         drag.revision += 1;
         assert!(stationary_options(&cpu, &drag, viewport).is_none());
         cpu.quality.transparent_base = false;
-        assert!(stationary_options(&cpu, &cpu, viewport).is_none());
+        assert!(stationary_options(&cpu, &drag, viewport).is_none());
+        drag.revision = cpu.revision;
+        let paper = stationary_options(&cpu, &drag, viewport).unwrap();
+        assert!(paper.paper);
+        assert_eq!(paper.view, camera.view);
+        let on_paper = |doc: &Document| {
+            super::to_image(&tracedraw_render::render_page(doc, page, &paper).unwrap(), None)
+        };
+        let mut opaque = test_seed(old.clone(), Arc::new(on_paper(&old)), page, cpu.revision);
+        opaque.stationary = Some(Arc::new(tracedraw_render::StationaryUnderlay::prepare(
+            &old, page, &paper, ShapeId(42), &cancel, None,
+        ).unwrap()));
+        let (placed, path) = opaque.update(&new, &paper, &cancel, None).unwrap();
+        assert_eq!(path, "stationary");
+        assert!(placed.pixels == on_paper(&new).pixels);
+        cpu.draft = true;
+        assert!(stationary_options(&cpu, &drag, viewport).is_none());
         let history = first.outgoing.clone();
         let prepared = tracedraw_render::ProgressivePage::new(new.clone(), page);
         // A drag worker sees the transparent lower snapshot. The final
@@ -941,7 +958,7 @@ impl Drop for PendingStationary {
 // A CPU seed includes its render margin in size but not in offset.
 // Rebuild the unpadded camera without requiring a presented GPU frame.
 fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Option<super::RenderOptions> {
-    if !seed.quality.transparent_base || seed.page != drag.page || seed.revision != drag.revision
+    if seed.page != drag.page || seed.revision != drag.revision || seed.draft
         || seed.zoom != drag.zoom || seed.ppp != drag.ppp || seed.complex_effects != drag.complex_effects
         || seed.wireframe || seed.simulate_overprints || seed.proof || seed.pixels.is_some()
         || seed.focus.is_some() || seed.preview.is_some() || !seed.ppp.is_finite() || seed.ppp <= 0.
@@ -957,7 +974,9 @@ fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Optio
     }
     let offset = seed.offset * seed.ppp;
     Some(super::RenderOptions {
-        width, height, paper: false,
+        // The drag overlay and the cached CPU surface can have different
+        // backgrounds. Match the surface that will receive the patch.
+        width, height, paper: !seed.quality.transparent_base,
         view: ViewTransform {
             zoom: (seed.zoom * seed.ppp) as f64, origin_x: offset.x.round() as f64,
             origin_y: offset.y.round() as f64, stretch_y: 1.,
@@ -969,7 +988,7 @@ fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Optio
 
 impl Direct {
     // The ordinary drag image contains the bitmap and GPU suffix. Use its
-    // worker after publication, but only the exact transparent CPU snapshot.
+    // worker after publication, but only the exact CPU snapshot.
     pub(super) fn stationary_task(
         &mut self, key: &super::Key, ids: &[tracedraw_core::ShapeId],
     ) -> Option<impl FnOnce() + Send + 'static> {
@@ -1009,7 +1028,15 @@ impl Direct {
             return None;
         }
         let rect = raster.main_viewport.or_else(|| { rejected("viewport"); None })?;
-        let opts = stationary_options(seed, key, rect).or_else(|| { rejected("cpu_camera"); None })?;
+        let Some(opts) = stationary_options(seed, key, rect) else {
+            if trace {
+                log::info!(target: "tracedraw::edge_trace",
+                    "stationary skip id={id:?} reason=cpu_camera size={:?} viewport={:?} zoom={}/{} draft={} paper={}",
+                    seed.size, rect.size(), seed.zoom, key.zoom, seed.draft, !seed.quality.transparent_base);
+            }
+            return None;
+        };
+        let paper = opts.paper;
         let prepared = raster.progressive_page.as_ref().filter(|p| p.matches(doc, page))
             .map(Arc::downgrade);
         let doc = Arc::downgrade(doc);
@@ -1027,7 +1054,7 @@ impl Direct {
             drop(doc);
             if super::edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace",
-                    "underlay stationary prepared={} id={id:?}", result.is_some());
+                    "underlay stationary prepared={} id={id:?} paper={paper}", result.is_some());
             }
             if let Some(pixels) = result {
                 let _ = ready.set(Arc::new(pixels));

@@ -356,6 +356,8 @@ type Band = (u32, u32, u32, u32);
 
 pub(super) struct StationarySplit<'a> {
     target: &'a Shape,
+    opaque: Option<(&'a [tracedraw_core::Layer], (usize, usize))>,
+    above: std::sync::OnceLock<Vec<Vec<(usize, usize)>>>,
     bands: std::sync::OnceLock<Vec<Band>>,
 }
 
@@ -364,6 +366,47 @@ impl StationarySplit<'_> {
         &self, lists: &mut [Vec<&Shape>], bands: &[Band], cancel: &AtomicBool,
     ) -> Option<()> {
         let mut found = false;
+        if let Some((layers, cut)) = self.opaque {
+            // Candidate lists can omit the old target in bands reached by
+            // the new placement. Split each list by the global paint order.
+            let mut above = Vec::with_capacity(lists.len());
+            let mut remaining = 65536usize;
+            for list in lists {
+                let mut upper = Vec::new();
+                let mut prefix = 0;
+                let mut last = None;
+                for &s in list.iter() {
+                    if is_cancelled(Some(cancel)) { return None; }
+                    let addr = std::ptr::from_ref(s);
+                    let slot = layers.iter().enumerate().find_map(|(li, layer)| {
+                        let shapes = &layer.shapes;
+                        if !shapes.as_ptr_range().contains(&addr) { return None; }
+                        let i = (addr as usize - shapes.as_ptr() as usize) / std::mem::size_of::<Shape>();
+                        std::ptr::eq(shapes.get(i)?, s).then_some((li, i))
+                    })?;
+                    if last.is_some_and(|prev| prev >= slot) { return None; }
+                    last = Some(slot);
+                    if slot < cut {
+                        prefix += 1;
+                    } else if slot == cut {
+                        found = true;
+                    } else {
+                        // Replay upper objects on the actual lower pixels.
+                        // Flattening would round translucent edges twice.
+                        if !independent(s, 0, true, cancel) || matches!(s.kind, ShapeKind::Bitmap { .. }) {
+                            return None;
+                        }
+                        remaining = remaining.checked_sub(1)?;
+                        upper.push(slot);
+                    }
+                }
+                list.truncate(prefix);
+                above.push(upper);
+            }
+            if !found || above.len() != bands.len() { return None; }
+            self.above.set(above).ok()?;
+            return self.bands.set(bands.to_vec()).ok();
+        }
         for list in lists {
             for &shape in list.iter() {
                 if std::ptr::eq(shape, self.target) {
@@ -393,7 +436,7 @@ fn local_primitive(shape: &Shape, depth: usize) -> bool {
         }
 }
 
-/// A transparent CPU underlay without one top-level selection. The bitmap
+/// A CPU underlay without one top-level selection. The separate bitmap
 /// window, GPU suffix and rounded drag preview never enter this picture.
 pub struct StationaryUnderlay {
     source: std::sync::Weak<Document>,
@@ -402,12 +445,14 @@ pub struct StationaryUnderlay {
     view: ViewTransform,
     complex_effects: bool,
     bands: Vec<Band>,
+    smooth_bitmaps: bool,
+    above: Option<Vec<Vec<(usize, usize)>>>,
     pixels: Pixmap,
 }
 
 impl StationaryUnderlay {
     fn accepts(opts: &RenderOptions) -> bool {
-        !opts.paper && !opts.draft && !opts.wireframe && !opts.simulate_overprints
+        !opts.draft && !opts.wireframe && !opts.simulate_overprints
             && opts.anti_alias && opts.preview.is_none() && opts.focus.is_none()
             && opts.supersample.factor() == 1
             && opts.view.zoom.is_finite() && opts.view.zoom > 0. && opts.view.stretch_y == 1.
@@ -432,7 +477,10 @@ impl StationaryUnderlay {
             .find_map(|(i, l)| l.shapes.iter().enumerate()
                 .find(|(_, s)| s.visible && s.id == id).map(|(j, s)| (i, j, s)))?;
         if !independent(target, 0, false, cancel) || !local_primitive(target, 0) { return None; }
-        let split = StationarySplit { target, bands: Default::default() };
+        let split = StationarySplit {
+            target, bands: Default::default(), above: Default::default(),
+            opaque: opts.paper.then_some((p.layers.as_slice(), (layer, index))),
+        };
         let rows = DamageWindow {
             stationary: Some(&split), areas: &[], rows: (0, opts.height),
             search: (0, opts.width), output: (0, opts.width),
@@ -445,34 +493,59 @@ impl StationaryUnderlay {
             source: std::sync::Arc::downgrade(doc), page, location: (layer, index, id),
             view: opts.view, complex_effects: opts.complex_effects,
             bands: split.bands.into_inner()?, pixels,
+            above: split.above.into_inner(), smooth_bitmaps: opts.smooth_bitmaps,
         })
     }
 
     /// Only for a certified translation from this exact source underlay.
     /// Repaint with the final transform at each original padded band origin.
-    /// Where any stationary alpha overlaps, ordinary damage rendering must
-    /// resolve the actual stacking order and rounding of every blend.
+    /// Paper bands replay the upper objects over the saved lower pixels.
+    /// Transparent snapshots require disjoint alpha or ordinary damage rendering.
     pub fn translated(
         &self, source: &std::sync::Weak<Document>, doc: &Document,
         location: (usize, usize, ShapeId), opts: &RenderOptions, cancel: &AtomicBool,
     ) -> Option<Pixmap> {
         if !self.source.ptr_eq(source) || location != self.location || !Self::accepts(opts)
+            || self.above.is_some() != opts.paper || self.smooth_bitmaps != opts.smooth_bitmaps
             || self.view != opts.view || self.complex_effects != opts.complex_effects
             || (self.pixels.width(), self.pixels.height()) != (opts.width, opts.height)
             || is_cancelled(Some(cancel))
         {
             return None;
         }
-        let layer = doc.page(self.page).ok()?.layers.get(location.0)?;
+        let layers = &doc.page(self.page).ok()?.layers;
+        let layer = layers.get(location.0)?;
         let shape = layer.shapes.get(location.1)?;
         if !layer.visible || !shape.visible || shape.id != location.2 { return None; }
         let mut out = render_memory::allocate(opts.width, opts.height)?;
-        out.data_mut().copy_from_slice(self.pixels.data());
+        // Paper bands replace every output row, including transparent pixels.
+        if self.above.is_none() {
+            out.data_mut().copy_from_slice(self.pixels.data());
+        }
         let stride = opts.width as usize;
         let mut o = opts.clone();
-        for &(top, bottom, start, end) in &self.bands {
+        for (i, &(top, bottom, start, end)) in self.bands.iter().enumerate() {
             o.view.origin_y = opts.view.origin_y - f64::from(start);
             o.height = end - start;
+            if let Some(above) = &self.above {
+                let upper = above.get(i)?;
+                let mut candidates = Vec::with_capacity(upper.len() + 1);
+                candidates.push(shape);
+                for &(li, si) in upper {
+                    if is_cancelled(Some(cancel)) { return None; }
+                    candidates.push(layers.get(li)?.shapes.get(si)?);
+                }
+                let (mut seed, _reservation) = render_memory::surface(o.width, o.height)?;
+                let src = self.pixels.pixels().get(start as usize * stride..end as usize * stride)?;
+                seed.pixels_mut().copy_from_slice(src);
+                let part = render_page_whole_seeded(
+                    doc, self.page, &o, Some(cancel), None, Some(&candidates), Some(&[]),
+                    None, PaintSurface::Seed(seed), false, None,
+                )?;
+                let src = part.pixels().get((top - start) as usize * stride..(bottom - start) as usize * stride)?;
+                out.pixels_mut().get_mut(top as usize * stride..bottom as usize * stride)?.copy_from_slice(src);
+                continue;
+            }
             let part = render_page_whole_seeded(
                 doc, self.page, &o, Some(cancel), None, Some(&[shape]), Some(&[]),
                 None, PaintSurface::New, false, None,
@@ -546,6 +619,39 @@ mod tests {
         assert!(paint(&moved, &origin, &opts).is_none());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(paint(&old, &origin, &opts).is_none());
+    }
+
+    #[test]
+    fn stationary_underlay_keeps_paper_and_upper_shadow_in_order() {
+        use std::sync::Arc;
+        let mut old = Document::new("opaque", Size::new(160., 100.));
+        let page = old.pages[0].id;
+        let mut child = rectangle(104, 20., Color::BLACK);
+        child.opacity = 0.78;
+        let mut group = Shape::new(ShapeId(101), ShapeKind::Group { children: vec![child] });
+        group.stroke = None;
+        let mut cover = rectangle(102, 76., Color::Gray { v: 0.8 });
+        cover.opacity = 0.4;
+        cover.shadow = Some(tracedraw_core::Shadow {
+            color: Color::BLACK, merge: MergeMode::Multiply, ..Default::default()
+        });
+        let lower = rectangle(103, 51., Color::Gray { v: 0.6 });
+        old.pages[0].layers[0].shapes.extend([lower, group, cover]);
+        let old = Arc::new(old);
+        let opts = RenderOptions {
+            width: 160, height: 100, paper: true,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let pos = (0, 1, ShapeId(101));
+        let base = StationaryUnderlay::prepare(&old, page, &opts, pos.2, &stop, None).unwrap();
+        let mut moved = (*old).clone();
+        moved.pages[0].layers[0].shapes[1].transform = Affine::translate((42.25, 0.5));
+        let paint = |o| base.translated(&Arc::downgrade(&old), &moved, pos, o, &stop);
+        assert_eq!(paint(&opts).unwrap().data(), render_page(&moved, page, &opts).unwrap().data());
+        assert!(paint(&RenderOptions { paper: false, ..opts.clone() }).is_none());
+        assert!(paint(&RenderOptions { smooth_bitmaps: !opts.smooth_bitmaps, ..opts }).is_none());
     }
 
     #[test]
