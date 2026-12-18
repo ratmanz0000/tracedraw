@@ -317,6 +317,43 @@ fn quick_drag(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2, mods: Mo
     frame(ctx, app, Vec::new(), Modifiers::NONE);
 }
 
+#[test]
+fn move_after_pointer_exit_ends_once_at_the_release_or_last_known_point() {
+    for lost in [false, true] {
+        let (ctx, mut app, id) = setup();
+        let before = page_bounds(&app, id);
+        let mut chatter = crate::drag_chatter::DragChatter::default();
+        let mods = Modifiers::NONE;
+        let from = app.view.to_screen(Point::new(30., 25.));
+        let mid = app.view.to_screen(Point::new(30., 55.));
+        let to = app.view.to_screen(Point::new(30., 65.));
+        let far = app.view.to_screen(Point::new(140., 90.));
+        let mut send = |app: &mut App, mut events: Vec<Event>| {
+            chatter.filter(&mut events, 1.);
+            frame(&ctx, app, events, mods);
+        };
+        send(&mut app, vec![Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true, PointerButton::Primary, mods)]);
+        send(&mut app, vec![Event::PointerMoved(mid)]);
+        send(&mut app, vec![Event::PointerMoved(to)]);
+        assert!(matches!(app.drag, Drag::Move { .. }));
+        send(&mut app, vec![Event::PointerGone]);
+        if lost {
+            send(&mut app, vec![Event::PointerMoved(far), button(far, true, PointerButton::Primary, mods)]);
+            send(&mut app, vec![button(far, false, PointerButton::Primary, mods)]);
+        } else {
+            send(&mut app, vec![button(to, false, PointerButton::Primary, mods)]);
+        }
+        assert!(matches!(app.drag, Drag::None));
+        let after = page_bounds(&app, id);
+        assert!((after.y0 - before.y0 - 40.).abs() < 0.5);
+        app.undo();
+        assert_eq!(page_bounds(&app, id), before);
+        app.redo();
+        assert_eq!(page_bounds(&app, id), after);
+    }
+}
+
 /// The last move of a drag that comes in the frame of the release
 /// counts: moving, resizing and drawing end where the pointer let go
 /// (#4462: they ended where the frame before had them).

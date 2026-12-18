@@ -50,7 +50,7 @@ mod stable_pan;
 #[cfg(not(target_arch = "wasm32"))]
 mod move_planes;
 #[cfg(not(target_arch = "wasm32"))]
-pub use move_planes::{MovePlanes, render_move_planes};
+pub use move_planes::{MovePlanes, render_move_planes, render_move_planes_with_margin};
 #[cfg(not(target_arch = "wasm32"))]
 mod work_queue;
 #[cfg(not(target_arch = "wasm32"))]

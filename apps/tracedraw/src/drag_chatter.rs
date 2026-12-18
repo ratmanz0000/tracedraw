@@ -48,6 +48,9 @@ struct Held {
 pub struct DragChatter {
     pressed_at: Option<Pos2>,
     moved: bool,
+    // Leaving the window hides the pointer but egui still owns the press.
+    detached: bool,
+    last_down: Option<Pos2>,
     held: Option<Held>,
 }
 
@@ -106,10 +109,22 @@ impl DragChatter {
             }
             match primary(&e) {
                 Some((true, pos)) => {
-                    if self.pressed_at.is_some() {
+                    if self.pressed_at.is_some() && !self.detached {
                         // Pressed twice: the second press is the same one.
                         continue;
                     }
+                    if self.detached {
+                        // A new press proves a release was lost. Finish the old
+                        // gesture at its last known point, never at the new click.
+                        if let Some(at) = self.last_down.take() {
+                            out.push(Event::PointerButton {
+                                pos: at, button: PointerButton::Primary, pressed: false,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    }
+                    self.detached = false;
+                    self.last_down = Some(pos);
                     self.pressed_at = Some(pos);
                     self.moved = false;
                 }
@@ -118,7 +133,9 @@ impl DragChatter {
                         // Released twice.
                         continue;
                     }
-                    if self.moved {
+                    // A release outside the original pointer stream must
+                    // complete immediately, even if no more moves arrive.
+                    if self.moved && !self.detached {
                         self.held = Some(Held {
                             release: e,
                             at: pos,
@@ -128,15 +145,20 @@ impl DragChatter {
                         continue;
                     }
                     self.pressed_at = None;
+                    self.detached = false;
+                    self.moved = false;
                 }
                 None => {
                     if let (Event::PointerMoved(p), Some(at)) = (&e, self.pressed_at) {
+                        if !self.detached {
+                            self.last_down = Some(*p);
+                        }
                         if p.distance(at) > MOVED {
                             self.moved = true;
                         }
                     }
                     if matches!(e, Event::PointerGone | Event::WindowFocused(false)) {
-                        self.pressed_at = None;
+                        self.detached = self.pressed_at.is_some();
                     }
                 }
             }
@@ -212,6 +234,33 @@ mod tests {
         assert_eq!(presses(&all), [true, false]);
         let moves = all.iter().filter(|e| matches!(e, Event::PointerMoved(_))).count();
         assert_eq!(moves, 1 + 59 + 11, "every move reaches egui");
+    }
+
+    #[test]
+    fn a_release_after_exit_or_focus_loss_reaches_egui_once() {
+        for exit in [Event::PointerGone, Event::WindowFocused(false)] {
+            let mut f = DragChatter::default();
+            let mut input = vec![button(5., 5., true), moved(15., 5.), exit];
+            f.filter(&mut input, 0.);
+            let mut end = vec![button(25., 5., false), button(25., 5., false)];
+            assert!(f.filter(&mut end, 0.1).is_none());
+            assert_eq!(presses(&end), [false]);
+            assert_eq!(primary(&end[0]), Some((false, egui::pos2(25., 5.))));
+            let mut click = vec![button(2., 2., true), button(2., 2., false)];
+            f.filter(&mut click, 0.2);
+            assert_eq!(presses(&click), [true, false]);
+        }
+    }
+
+    #[test]
+    fn new_press_after_exit_recovers_without_a_missing_release() {
+        let mut f = DragChatter::default();
+        let mut input = vec![button(5., 5., true), moved(15., 5.), Event::PointerGone];
+        f.filter(&mut input, 0.);
+        let mut next = vec![button(50., 5., true), button(50., 5., false)];
+        f.filter(&mut next, 1.);
+        assert_eq!(presses(&next), [false, true, false]);
+        assert_eq!(primary(&next[0]), Some((false, egui::pos2(15., 5.))));
     }
 
     /// The same press reported twice (a pen as a touch and as the mouse).

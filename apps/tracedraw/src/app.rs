@@ -7690,6 +7690,18 @@ impl App {
         s.with_symbols_drawn(&self.doc().symbols)
     }
 
+    pub(crate) fn forget_pick_bounds(s: &Shape, bounds: &mut std::collections::HashMap<BoundsCacheKey, Rect>) {
+        bounds.remove(&BoundsCacheKey::Visual(s.id));
+        if let Some(uid) = s.uid {
+            bounds.remove(&BoundsCacheKey::Plain(uid.0));
+        }
+        if let ShapeKind::Group { children } = &s.kind {
+            for child in children {
+                Self::forget_pick_bounds(child, bounds);
+            }
+        }
+    }
+
     /// Keep the geometry of unrelated objects across a proven top-level
     /// translation. Group members can also have cached page-space bounds.
     pub(crate) fn refresh_visual_cache(
@@ -7700,23 +7712,12 @@ impl App {
         if cache.0 == revision {
             return;
         }
-        fn forget(s: &Shape, bounds: &mut std::collections::HashMap<BoundsCacheKey, Rect>) {
-            bounds.remove(&BoundsCacheKey::Visual(s.id));
-            if let Some(uid) = s.uid {
-                bounds.remove(&BoundsCacheKey::Plain(uid.0));
-            }
-            if let ShapeKind::Group { children } = &s.kind {
-                for child in children {
-                    forget(child, bounds);
-                }
-            }
-        }
         let target = self.engine.move_change_since(cache.0).and_then(|change| {
             self.doc().layer(change.layer).ok()?.shapes.get(change.index)
                 .filter(|s| s.id == change.target)
         });
         if let Some(shape) = target {
-            forget(shape, &mut cache.1);
+            Self::forget_pick_bounds(shape, &mut cache.1);
         } else {
             cache.1.clear();
         }
@@ -7881,6 +7882,10 @@ impl App {
         self.break_clone_links_for(&cmd);
         let keep = self.edited_lines_kept(std::slice::from_ref(&cmd));
         let live_groups = self.live_groups_moved_in(&cmd);
+        let grouping = match &cmd {
+            Command::Group { .. } => self.group_pick_snapshot(),
+            _ => None,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let move_trace = (matches!(&cmd, Command::TransformShapes { .. })
             && crate::raster::edge_trace_enabled()).then(|| {
@@ -7939,6 +7944,12 @@ impl App {
         }
         self.sync_effect_clones_for(&cmd);
         self.sync_object_clones();
+        if matches!(&cmd, Command::TransformShapes { .. }) {
+            self.advance_pick_after_move();
+        }
+        if let (Some(old), Command::Group { shapes }) = (grouping, &cmd) {
+            self.retain_group_pick_bounds(old, shapes);
+        }
         if let Command::SetLayerScope { layer, .. } | Command::SetLayerPageRange { layer, .. } =
             &cmd
         {
@@ -11063,6 +11074,7 @@ impl App {
                 self.engine.revision());
         }
         if undone {
+            if moved.is_some() { self.advance_pick_after_move(); }
             self.settle_page_after_history(at);
             #[cfg(not(target_arch = "wasm32"))]
             self.retain_history_frame(revision);
@@ -11128,6 +11140,7 @@ impl App {
                 self.engine.revision());
         }
         if redone {
+            if moved.is_some() { self.advance_pick_after_move(); }
             self.settle_page_after_history(at);
             #[cfg(not(target_arch = "wasm32"))]
             self.retain_history_frame(revision);

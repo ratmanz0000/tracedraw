@@ -71,6 +71,29 @@ pub fn render_move_planes(
     ids: &[ShapeId],
     cancel: &AtomicBool,
 ) -> Option<MovePlanes> {
+    render_drag(doc, page, opts, ids, cancel, false)
+}
+
+/// The stationary images retain viewport size. The moving image may have
+/// equal margins on all four sides, measured in whole device pixels.
+pub fn render_move_planes_with_margin(
+    doc: &Document,
+    page: PageId,
+    opts: &RenderOptions,
+    ids: &[ShapeId],
+    cancel: &AtomicBool,
+) -> Option<MovePlanes> {
+    render_drag(doc, page, opts, ids, cancel, true)
+}
+
+fn render_drag(
+    doc: &Document,
+    page: PageId,
+    opts: &RenderOptions,
+    ids: &[ShapeId],
+    cancel: &AtomicBool,
+    allow_margin: bool,
+) -> Option<MovePlanes> {
     let pixels = u64::from(opts.width) * u64::from(opts.height);
     if ids.is_empty()
         || pixels == 0
@@ -147,7 +170,7 @@ pub fn render_move_planes(
         opts,
         1,
     ));
-    let paint = |list: &[&Shape], clear: bool| {
+    let paint = |list: &[&Shape], clear: bool, opts: &RenderOptions| {
         if is_cancelled(Some(cancel)) {
             return None;
         }
@@ -174,12 +197,40 @@ pub fn render_move_planes(
             )
         })
     };
-    let base = paint(below, false)?;
-    let moved = paint(middle, true)?;
+    let base = paint(below, false, opts)?;
+    let mut moved = paint(middle, true, opts)?;
+    // Only rerender the moving selection when a device edge cuts its alpha.
+    // The guard band also covers shadows whose silhouette starts off screen.
+    let w = opts.width as usize;
+    let mut _guard_reservation = None;
+    if allow_margin && moved.pixels().chunks_exact(w).enumerate().any(|(i, row)| {
+        if i == 0 || i + 1 == opts.height as usize {
+            row.iter().any(|p| p.alpha() != 0)
+        } else {
+            row.first().into_iter().chain(row.last()).any(|p| p.alpha() != 0)
+        }
+    }) {
+        let pad = opts.width.max(opts.height).div_ceil(8).min(256);
+        let mut wide = opts.clone();
+        wide.width = opts.width.checked_add(2 * pad)?;
+        wide.height = opts.height.checked_add(2 * pad)?;
+        wide.view.origin_x += f64::from(pad);
+        wide.view.origin_y += f64::from(pad);
+        if u64::from(wide.width) * u64::from(wide.height) <= MAX_PIXELS {
+            if let Some(extra) = render_memory::surface_bytes(wide.width, wide.height)
+                .and_then(render_memory::reserve)
+            {
+                if let Some(image) = paint(middle, true, &wide) {
+                    _guard_reservation = extra;
+                    moved = image;
+                }
+            }
+        }
+    }
     let upper = if above.is_empty() {
         None
     } else {
-        Some(paint(above, true)?)
+        Some(paint(above, true, opts)?)
     };
     (!is_cancelled(Some(cancel))).then_some(MovePlanes { base, moved, upper })
 }
@@ -298,6 +349,22 @@ mod tests {
         let draw = |d: &Document, ids: &[ShapeId]| render_move_planes(d, page, &opts, ids, &cancel);
         assert!(draw(&doc, &[ShapeId(100), ShapeId(103)]).is_none());
         let planes = draw(&doc, &[ShapeId(102)]).unwrap();
+        // Start with the right edge clipped. A reverse shift must recover
+        // the hidden translucent child and its complete shadow.
+        let mut clipped = opts.clone();
+        clipped.view.origin_x = 41.;
+        let reverse = render_move_planes_with_margin(&doc, page, &clipped, &[ShapeId(102)], &cancel).unwrap();
+        let pad = (reverse.moved.width() - opts.width) / 2;
+        assert!(pad > 0);
+        assert_eq!(reverse.moved.height(), opts.height + 2 * pad);
+        let mut returned = reverse.base;
+        composite_layer(&mut returned, &reverse.moved, (-(pad as i32) - 12, -(pad as i32)), MergeMode::Normal);
+        if let Some(top) = reverse.upper {
+            composite_layer(&mut returned, &top, (0, 0), MergeMode::Normal);
+        }
+        doc.pages[0].layers[0].shapes[1].transform = Affine::translate((-12., 0.));
+        let reference = render_page(&doc, page, &clipped).unwrap();
+        assert!(returned.data().iter().zip(reference.data()).all(|(a, b)| a.abs_diff(*b) <= 2));
         let mut composed = planes.base;
         composite_layer(&mut composed, &planes.moved, (7, 0), MergeMode::Normal);
         composite_layer(

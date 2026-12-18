@@ -61,6 +61,18 @@ impl crate::app::App {
 }
 
 impl Raster {
+    /// Retire a drag preview before the engine needs exclusive access.
+    /// A live worker observes Job::drop asynchronously. Never wait for it
+    /// or discard the composited planes still needed during handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn retire_drag_preview(&mut self) {
+        if self.job.as_ref().is_some_and(|job| job.key.preview.is_some()) {
+            self.job = None;
+        }
+        self.drag_backdrop = None;
+        self.drag_backdrop_blocked = false;
+    }
+
     fn release_move_sources(&mut self, doc: &Document, _page: PageId) {
         if self.snapshot.as_deref().is_some_and(|d| std::ptr::eq(d, doc)) {
             self.snapshot = None;
@@ -70,9 +82,7 @@ impl Raster {
             if self.progressive_page.as_ref().is_some_and(|p| p.matches(doc, _page)) {
                 self.progressive_page = None;
             }
-            // A drag backdrop is private to the just-completed preview.
-            self.drag_backdrop = None;
-            self.drag_backdrop_blocked = false;
+            self.retire_drag_preview();
         }
     }
 }
@@ -1315,6 +1325,7 @@ struct DragPlanes {
     // Record the actual presented origin, not the temporary paint margin.
     presented_origin: Option<egui::Pos2>,
     screen: Rect,
+    margin: i64,
     background: TextureHandle,
     foreground: TextureHandle,
     upper: Option<TextureHandle>,
@@ -1331,7 +1342,7 @@ impl Drop for DragPlanes {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn drag_bytes([w, h]: [usize; 2], [l, t, r, b]: [usize; 4], upper: bool, limit: usize) -> Option<usize> {
-    if l >= r || t >= b || r > w || b > h { return None; }
+    if l >= r || t >= b { return None; }
     let bytes = w.checked_mul(h)?.checked_mul(if upper { 2 } else { 1 })?.checked_add((r - l).checked_mul(b - t)?)?.checked_mul(4)?;
     (bytes <= limit).then_some(bytes)
 }
@@ -1381,7 +1392,8 @@ impl Drop for MoveLayers {
 
 /// The part `area` (first column, first row, last column + 1, last
 /// row + 1, inside the pictures) of `moved` laid over `base` (both
-/// premultiplied, the same size) moved by `dx`, `dy` pixels, its pixels
+/// premultiplied, with an optional margin on the moving plane) shifted
+/// by `dx`, `dy` pixels, its pixels
 /// only looked at inside `reach`.
 #[cfg(not(target_arch = "wasm32"))]
 fn laid_over(
@@ -1406,7 +1418,7 @@ fn laid_over(
         let (cy0, cy1) = ((y0 + dy).max(ay0 as i64), (y1 + dy).min(ay1 as i64));
         for y in cy0..cy1 {
             let row = (y as usize - ay0) * aw;
-            let src_row = (y - dy) as usize * w;
+            let src_row = (y - dy) as usize * moved.size[0];
             for x in cx0..cx1 {
                 let s = moved.pixels[src_row + (x - dx) as usize];
                 let a = s.a();
@@ -1429,7 +1441,8 @@ fn laid_over(
             }
         }
     };
-    blend(moved, reach, dx, dy);
+    let pad = drag_pad(base, moved);
+    blend(moved, reach, dx.saturating_sub(pad), dy.saturating_sub(pad));
     if let Some(upper) = upper {
         blend(upper, area, 0, 0);
     }
@@ -1438,6 +1451,24 @@ fn laid_over(
         source_size: egui::vec2(aw as f32, ah as f32),
         pixels,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drag_pad(base: &ColorImage, moved: &ColorImage) -> i64 {
+    (moved.size[0].saturating_sub(base.size[0]) / 2) as i64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_drag_pixels(reach: [usize; 4], dx: i64, dy: i64, w: usize, h: usize, pad: i64) -> bool {
+    if pad == 0 {
+        return clipped_drag(reach, dx, dy, w, h);
+    }
+    // A longer move is still safe if the whole source fits on that side.
+    // Reject only a shift that exposes a clipped outer edge.
+    let [l, t, r, b] = reach;
+    let extra = 2 * pad as usize;
+    (l == 0 && dx > pad) || (t == 0 && dy > pad)
+        || (r == w + extra && dx < -pad) || (b == h + extra && dy < -pad)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1479,13 +1510,24 @@ fn move_planes_keep_upper_fixed_and_upload_only_the_union() {
     assert_eq!(base.pixels[0], Color32::BLACK);
     let overlap = move_uploads([0, 0, 4, 4], [1, 1, 5, 5]);
     assert_eq!(overlap.iter().map(|a| (a[2]-a[0])*(a[3]-a[1])).sum::<usize>(), 23);
+    let base = ColorImage::filled([6, 6], Color32::BLACK);
+    let mut padded = ColorImage::filled([10, 10], egui::Color32::TRANSPARENT);
+    padded.pixels[48] = egui::Color32::RED;
+    let reach = painted_reach(&padded);
+    assert_eq!(drag_pad(&base, &padded), 2);
+    assert!(!missing_drag_pixels(reach, -2, 0, 6, 6, 2));
+    assert!(!missing_drag_pixels(reach, -3, 0, 6, 6, 2));
+    assert!(missing_drag_pixels([8, 4, 10, 5], -3, 0, 6, 6, 2));
+    assert!(!missing_drag_pixels([8, 4, 10, 5], 3, 0, 6, 6, 2));
+    let returned = laid_over(&base, None, &padded, reach, -2, 0, [0, 0, 6, 6]);
+    assert_eq!(returned.pixels[16], egui::Color32::RED);
     assert!(clipped_drag([0, 0, 4, 4], 1, 0, 6, 6));
     assert!(!clipped_drag([0, 0, 4, 4], -1, 0, 6, 6));
 }
 
 /// Only an unchanged linear transform can reuse the original moving pixels.
 #[cfg(not(target_arch = "wasm32"))]
-fn release_shift(before: Affine, after: Affine, zoom: f64, reach: [usize; 4], size: (u32, u32)) -> Option<(i64, i64)> {
+fn release_shift(before: Affine, after: Affine, zoom: f64, reach: [usize; 4], size: (u32, u32), pad: i64) -> Option<(i64, i64)> {
     let [a, b, c, d, x, y] = before.as_coeffs();
     let [e, f, g, h, u, v] = after.as_coeffs();
     if [a, b, c, d] != [e, f, g, h] { return None; }
@@ -1495,16 +1537,21 @@ fn release_shift(before: Affine, after: Affine, zoom: f64, reach: [usize; 4], si
         return None;
     }
     let delta = (dx as i64, dy as i64);
-    (!clipped_drag(reach, delta.0, delta.1, size.0 as usize, size.1 as usize)).then_some(delta)
+    (!missing_drag_pixels(reach, delta.0, delta.1, size.0 as usize, size.1 as usize, pad)).then_some(delta)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn released_drag_uses_final_translation_and_rejects_invalid_sources() {
-    let shift = |after, left| release_shift(Affine::translate((2., 3.)), after, 2., [left, 2, 8, 8], (20, 20));
+    let shift = |after, left| release_shift(Affine::translate((2., 3.)), after, 2., [left, 2, 8, 8], (20, 20), 0);
     assert_eq!(shift(Affine::translate((4., 1.)), 1), Some((4, 4)));
     assert_eq!(shift(Affine::translate((4., 1.)), 0), None);
     assert_eq!(shift(Affine::scale(2.), 1), None);
+    let reverse = |x| release_shift(Affine::IDENTITY, Affine::translate((x, 60.)),
+        1., [0, 0, 1553, 1061], (1241, 749), 156);
+    assert_eq!(reverse(-120.), Some((-120, -60)));
+    assert_eq!(reverse(-156.), Some((-156, -60)));
+    assert_eq!(reverse(-157.), None);
     assert_eq!(shift(Affine::translate((f64::NAN, 0.)), 1), None);
 }
 
@@ -3160,11 +3207,12 @@ impl Raster {
             return;
         }
         let (dx, dy) = device_shift(vt, tx, ty);
-        if clipped_drag(*reach, dx, dy, w, h) { return; }
+        let pad = drag_pad(base, moved);
+        if missing_drag_pixels(*reach, dx, dy, w, h, pad) { return; }
         let unchanged = self.key.as_ref() == Some(&layers.key);
         if let Some(texture) = self.writable_texture().filter(|t| t.size() == [w, h]) {
             if unchanged {
-                for area in move_uploads(*reach, placed(*reach, dx, dy, w, h)) {
+                for area in move_uploads(placed(*reach, -pad, -pad, w, h), placed(*reach, dx - pad, dy - pad, w, h)) {
                     let image = laid_over(base, upper.as_ref(), moved, *reach, dx, dy, area);
                     texture.set_partial([area[0], area[1]], image, TextureOptions::LINEAR);
                 }
@@ -3198,8 +3246,8 @@ impl Raster {
         let [fw, fh] = pair.foreground.size();
         let sx = at.width() / w as f32;
         let sy = at.height() / h as f32;
-        let offset = egui::vec2((reach[0] as f32 + pair.shift.0 as f32) * sx,
-            (reach[1] as f32 + pair.shift.1 as f32) * sy);
+        let offset = egui::vec2((reach[0] as f32 + (pair.shift.0 - pair.margin) as f32) * sx,
+            (reach[1] as f32 + (pair.shift.1 - pair.margin) as f32) * sy);
         let dest = Rect::from_min_size(at.min + offset, egui::vec2(fw as f32 * sx, fh as f32 * sy));
         let painter = painter.with_clip_rect(clip.intersect(at));
         let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
@@ -3227,9 +3275,9 @@ impl Raster {
         {
             return;
         }
-        let MoveLayersState::Ready { reach, planes: Some(_), .. } = &layers.state else { return };
+        let MoveLayersState::Ready { reach, planes: Some(pair), .. } = &layers.state else { return };
         let Some(shift) = release_shift(change.before, change.after,
-            f64::from(layers.key.zoom * layers.key.ppp), *reach, layers.key.size) else { return };
+            f64::from(layers.key.zoom * layers.key.ppp), *reach, layers.key.size, pair.margin) else { return };
         let MoveLayersState::Ready { reach, planes, .. } = &mut layers.state else { return };
         let Some(mut pair) = planes.take() else { return };
         pair.shift = shift;
@@ -3318,7 +3366,8 @@ impl Raster {
             return None;
         }
         let (dx, dy) = device_shift(vt, tx, ty);
-        if clipped_drag(*reach, dx, dy, w, h) {
+        let pad = drag_pad(base, moved);
+        if missing_drag_pixels(*reach, dx, dy, w, h, pad) {
             if edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace", "move planes refused clipped source");
             }
@@ -3331,13 +3380,16 @@ impl Raster {
             || (device.y - h as f32).abs() > 0.5 {
             *planes = None;
         } else if planes.is_none() {
-            if let Some(bytes) = drag_bytes(base.size, *reach, upper.is_some(), limit) {
+            let crop_size = [reach[2] - reach[0], reach[3] - reach[1]];
+            let budget = drag_bytes(base.size, [0, 0, crop_size[0], crop_size[1]], upper.is_some(), limit);
+            if let Some(bytes) = budget.filter(|_| crop_size[0].max(crop_size[1]) <= ctx.input(|i| i.max_texture_side)) {
                 if let Some(crop) = crop_pan_viewport(moved, reach.map(|v| v as u32)) {
                     if DRAG_BYTES.fetch_update(Relaxed, Relaxed, |used| {
                         used.checked_add(bytes).filter(|&sum| sum <= limit)
                     }).is_ok() {
                         *planes = Some(DragPlanes {
                             presented_origin: None,
+                            margin: pad,
                             screen,
                             background: ctx.load_texture("Drag base", base.clone(), TextureOptions::NEAREST),
                             foreground: ctx.load_texture("Drag object", crop, TextureOptions::NEAREST),
@@ -3362,12 +3414,12 @@ impl Raster {
             if let Some(job) = self.job.take() { job.cancel.store(true, Relaxed); }
             return Some((id, screen));
         }
-        let now = placed(*reach, dx, dy, w, h);
+        let now = placed(*reach, dx - pad, dy - pad, w, h);
         let areas = match shown.as_ref() {
             Some((k, ox, oy)) if shown_key.as_ref() == Some(k) => {
-                move_uploads(placed(*reach, *ox, *oy, w, h), now)
+                move_uploads(placed(*reach, *ox - pad, *oy - pad, w, h), now)
             }
-            _ if original => move_uploads(*reach, now),
+            _ if original => move_uploads(placed(*reach, -pad, -pad, w, h), now),
             _ => vec![[0, 0, w, h]],
         };
         let updates: Vec<_> = areas.into_iter().map(|area| {
@@ -3438,7 +3490,9 @@ impl Raster {
         let started = start_worker("canvas-move-layers", move || {
             drop(stale);
             let cancelled = || gives_up.load(std::sync::atomic::Ordering::Relaxed);
-            let out = tracedraw_render::render_move_planes(&shared, page, &opts, &ids, &gives_up).and_then(|planes| {
+            let rendered = tracedraw_render::render_move_planes_with_margin(&shared, page, &opts, &ids, &gives_up);
+            drop(shared);
+            let out = rendered.and_then(|planes| {
                 let convert = |pixmap: tiny_skia::Pixmap| {
                     if cancelled() { return None; }
                     try_to_image(&pixmap, None)
@@ -5150,8 +5204,10 @@ impl Raster {
                 // here instead of retaining them until the next UI poll.
                 let image = image.filter(|_| !gives_up.load(std::sync::atomic::Ordering::Relaxed));
                 let complete = image.is_some();
-                let _ = tx.send(image.map(|i| (i, t.elapsed().as_secs_f64(), stable_picture)));
+                // The UI can commit a transform immediately after receiving
+                // pixels. Release the worker's document before publishing.
                 drop(doc);
+                let _ = tx.send(image.map(|i| (i, t.elapsed().as_secs_f64(), stable_picture)));
                 drop(stale);
                 drop(turn);
                 wake.request_repaint();
@@ -12492,7 +12548,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{mpsc, Arc};
 
-        for park in [true, false] {
+        for (park, preview) in [(true, false), (false, false), (false, true)] {
             let foreground = Arc::new(AtomicBool::new(false));
             let backdrop = Arc::new(AtomicBool::new(false));
             let mut raster = Raster {
@@ -12546,6 +12602,17 @@ mod tests {
                 ..Default::default()
             };
 
+            if preview {
+                raster.job.as_mut().unwrap().key.preview = Some((Default::default(), [0.; 6]));
+                raster.retire_drag_preview();
+                assert!(foreground.load(Ordering::Relaxed));
+                assert!(raster.job.is_none());
+                assert!(!backdrop.load(Ordering::Relaxed));
+                continue;
+            }
+            raster.retire_drag_preview();
+            assert!(!foreground.load(Ordering::Relaxed), "ordinary page render survives");
+            assert!(!backdrop.load(Ordering::Relaxed));
             if park {
                 raster.cancel_pending();
                 assert!(raster.job.is_none() && raster.backdrop_job.is_none());

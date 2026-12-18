@@ -1242,6 +1242,14 @@ fn main_window_parked(app: &mut App, ui: &mut Ui, full: egui::Rect) {
 /// The active drawing's window in `full`: rulers, the canvas with its
 /// tools, scrollbars, the page tabs and the navigator.
 pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
+    // Give the CPU preview worker the whole release frame to relinquish
+    // its immutable document before canvas_input commits the translation.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.drag, crate::app::Drag::Move { .. })
+        && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
+    {
+        app.raster.borrow_mut().retire_drag_preview();
+    }
     let ruler = if app.show_rulers { Tokens::RULER } else { 0.0 };
     let sb = window_bars::BAR;
     // Without scrollbars (View > Scrollbars off, #1344) the drawing takes
@@ -1614,11 +1622,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         }
     }
     let moving = matches!(app.drag, crate::app::Drag::Move { .. });
-    if two_fingers.is_none()
+    // Overlays may claim a new press, but the canvas owns the release of
+    // an existing move, even when the pointer ends over another widget.
+    let finish_move = moving && app.transforming() && ui.input(|i| {
+        !i.pointer.primary_down() || i.pointer.button_released(egui::PointerButton::Primary)
+    });
+    if finish_move || (two_fingers.is_none()
         && !rulers::ruler_drag(app, ui)
         && !app.comments_pointer(&response)
         && !app.perspective_pointer(&response)
-        && !app.page_pick_pointer(&response, mods)
+        && !app.page_pick_pointer(&response, mods))
     {
         app.canvas_input(&response, mods);
     }

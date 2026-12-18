@@ -672,6 +672,133 @@ fn stale_pick_warmup_cannot_replace_current_geometry() {
 }
 
 
+impl App {
+    // A group can follow several moves and history steps without any
+    // intervening hit test. The engine certifies just the most recent step.
+    pub(crate) fn advance_pick_after_move(&self) {
+        let now = self.engine.revision();
+        let Some(before) = now.checked_sub(1) else { return };
+        let Some(change) = self.engine.move_change_since(before) else { return };
+        if let Ok(mut cache) = self.visual_cache.try_borrow_mut() {
+            if cache.0 == before {
+                self.refresh_visual_cache(&mut cache);
+            }
+        }
+        if let Ok(mut blocks) = self.pick_blocks.try_borrow_mut() {
+            if blocks.version == (self.engine.instance(), before) {
+                blocks.bounds.remove(&(change.layer, change.index / PICK_BLOCK));
+                blocks.version.1 = now;
+            }
+        }
+    }
+
+    // Grouping already records the old document in history. Borrow that
+    // same allocation for validation, never clone its pages or objects.
+    pub(crate) fn group_pick_snapshot(&self) -> Option<(u64, std::sync::Arc<tracedraw_core::Document>)> {
+        self.advance_pick_after_move();
+        let rev = self.engine.revision();
+        let visual = self.visual_cache.try_borrow().ok()?;
+        let blocks = self.pick_blocks.try_borrow().ok()?;
+        ((visual.0 == rev && !visual.1.is_empty())
+            || (blocks.version == (self.engine.instance(), rev) && !blocks.bounds.is_empty()))
+            .then(|| (rev, self.engine.shared_document()))
+    }
+
+    pub(crate) fn retain_group_pick_bounds(
+        &self,
+        before: (u64, std::sync::Arc<tracedraw_core::Document>),
+        members: &[ShapeId],
+    ) {
+        let (rev, old) = before;
+        let now = self.engine.revision();
+        if rev.checked_add(1) != Some(now) { return; }
+        let (Ok(mut visual), Ok(mut blocks)) =
+            (self.visual_cache.try_borrow_mut(), self.pick_blocks.try_borrow_mut())
+        else { return };
+        let keep_boxes = visual.0 == rev && !visual.1.is_empty();
+        let keep_blocks = blocks.version == (self.engine.instance(), rev);
+        if !keep_boxes && !keep_blocks { return; }
+        // Remove only invalid entries in place. If validation fails,
+        // leaving the old revision forces a safe refresh on the next query.
+        let members: std::collections::HashSet<_> = members.iter().copied().collect();
+        let mut layers = self.doc().all_layers();
+        for prior in old.all_layers() {
+            let Some(layer) = layers.next().filter(|l| l.id == prior.id) else { return };
+            // Only unchanged positions can reuse a rejection. A shifted
+            // suffix gets new blocks but can still use individual boxes.
+            let mut next = layer.shapes.iter().enumerate().peekable();
+            let mut skipped_group = false;
+            for (i, shape) in prior.shapes.iter().enumerate() {
+                if members.contains(&shape.id) {
+                    if keep_boxes { Self::forget_pick_bounds(shape, &mut visual.1); }
+                    if keep_blocks { blocks.bounds.remove(&(layer.id, i / PICK_BLOCK)); }
+                    continue;
+                }
+                if !skipped_group && next.peek().is_some_and(|(_, s)|
+                    s.id != shape.id && matches!(s.kind, ShapeKind::Group { .. }))
+                {
+                    if let Some((j, _)) = next.next() {
+                        if keep_blocks { blocks.bounds.remove(&(layer.id, j / PICK_BLOCK)); }
+                    }
+                    skipped_group = true;
+                }
+                let Some((j, current)) = next.next() else { return };
+                if current.id != shape.id { return; }
+                // Text flow, live fills or clones may have changed as a side
+                // effect. Identity alone does not prove unchanged geometry.
+                let unchanged = shape == current;
+                if keep_blocks && (i != j || !unchanged) {
+                    blocks.bounds.remove(&(layer.id, i / PICK_BLOCK));
+                    blocks.bounds.remove(&(layer.id, j / PICK_BLOCK));
+                }
+                if keep_boxes && !unchanged {
+                    Self::forget_pick_bounds(shape, &mut visual.1);
+                    Self::forget_pick_bounds(current, &mut visual.1);
+                }
+            }
+            if let Some((j, added)) = next.next() {
+                if skipped_group || !matches!(added.kind, ShapeKind::Group { .. })
+                    || next.next().is_some() { return; }
+                if keep_blocks { blocks.bounds.remove(&(layer.id, j / PICK_BLOCK)); }
+            }
+        }
+        if layers.next().is_some() { return; }
+        if keep_boxes { visual.0 = now; }
+        if keep_blocks { blocks.version.1 = now; }
+    }
+}
+
+#[test]
+fn grouping_preserves_only_verified_pick_bounds_and_unshifted_blocks() {
+    let mut app = App::headless();
+    let ids: Vec<_> = (0..2 * PICK_BLOCK).map(|_| app.new_shape(ShapeKind::Rect {
+        rect: Rect::new(0., 0., 20., 20.), radius: 0., corners: None,
+    }).unwrap()).collect();
+    assert_eq!(app.hit_test(Point::new(200., 10.)), None);
+    let key = |id| crate::app::BoundsCacheKey::Plain(app.doc().shape(id).unwrap().1.uid.unwrap().0);
+    let fixed = key(ids[0]);
+    let moved = key(ids[PICK_BLOCK]);
+    let shifted = key(ids[PICK_BLOCK + 2]);
+    assert_eq!(app.pick_blocks.borrow().bounds.len(), 2);
+    // No hover between translation, history and grouping.
+    app.run(Command::TransformShapes {
+        shapes: vec![ids[PICK_BLOCK]],
+        transform: Affine::translate((1., 0.)),
+    });
+    app.undo();
+    app.redo();
+    app.run(Command::Group { shapes: ids[PICK_BLOCK..PICK_BLOCK + 2].to_vec() });
+    assert_eq!(app.pick_blocks.borrow().bounds.len(), 1);
+    assert!(app.visual_cache.borrow().1.contains_key(&fixed));
+    assert!(app.visual_cache.borrow().1.contains_key(&shifted));
+    assert!(!app.visual_cache.borrow().1.contains_key(&moved));
+    assert_eq!(app.hit_test(Point::new(0., 10.)), Some(ids[2 * PICK_BLOCK - 1]));
+    app.engine.undo().unwrap();
+    assert_eq!(app.hit_test(Point::new(200., 10.)), None);
+    app.engine.redo().unwrap();
+    assert_eq!(app.hit_test(Point::new(200., 10.)), None);
+}
+
 const PICK_BLOCK: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2934,7 +3061,7 @@ impl App {
             && self.transforming()
         {
             response.ctx.input(|i| {
-                i.events.iter().rev().find_map(|event| match event {
+                i.events.iter().find_map(|event| match event {
                     egui::Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
@@ -2947,6 +3074,9 @@ impl App {
         } else {
             None
         };
+        if let Some(at) = transform_release {
+            self.pointer_screen = Some(at);
+        }
         let hover = transform_release.or(hover);
         let pointer = hover.map(|h| self.view.to_page(h));
         self.pointer_page = pointer;
@@ -3100,7 +3230,9 @@ impl App {
             // (which picked, or emptied the selection on bare canvas,
             // before the copy was made) and a held right press as a new
             // drag. Neither reaches the tools here.
-            if response.ctx.input(|i| i.pointer.primary_down()) {
+            // A release and the next press can share an input frame.
+            // The current transform owns the first release, not the new press.
+            if transform_release.is_none() && response.ctx.input(|i| i.pointer.primary_down()) {
                 self.note_drop_keys(&response.ctx);
                 self.pick_drag_to(p, mods);
                 self.stamp_on_space(response);

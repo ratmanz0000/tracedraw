@@ -1398,7 +1398,21 @@ fn apply(
             let old = app.raster.borrow().has_move_seed(page, rev).then(|| app.engine.shared_document());
             (old, rev, id, shift)
         });
+        // The scripting host groups through three commands in one undo step.
+        let grouping = match commands.as_slice() {
+            [Command::DeleteShapes { shapes }, Command::AddShape { shape, .. },
+                Command::Reorder { shape: id, .. }]
+                if shape.id == *id && matches!(shape.kind, ShapeKind::Group { .. }) =>
+                app.group_pick_snapshot().map(|old| (old, shapes)),
+            _ => None,
+        };
         let result = app.engine.run_batch(label, &commands);
+        if result.is_ok() && matches!(commands.as_slice(), [Command::TransformShapes { .. }]) {
+            app.advance_pick_after_move();
+        }
+        if let (Ok(()), Some((old, members))) = (&result, grouping) {
+            app.retain_group_pick_bounds(old, members);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((old, rev, id, shift)) = before {
             let now = app.engine.revision();
@@ -3468,6 +3482,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out[0], "1 Ellipse");
+    }
+
+    #[test]
+    fn script_group_keeps_the_unrelated_shape_cache() {
+        let mut a = app();
+        let mut add = || a.new_shape(ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(0., 0., 10., 10.),
+            radius: 0., corners: None,
+        }).unwrap();
+        let (fixed, first, second) = (add(), add(), add());
+        let shape = a.doc().shape(fixed).unwrap().1;
+        let key = crate::app::BoundsCacheKey::Plain(shape.uid.unwrap().0);
+        assert!(a.plain_bounds_cached(shape).is_some());
+        run(&mut a, &format!("__call(\"group\",{{ids:[{},{}]}});",
+            first.raw(), second.raw())).unwrap();
+        assert_eq!(a.visual_cache.borrow().0, a.engine.revision());
+        assert!(a.visual_cache.borrow().1.contains_key(&key));
     }
 
     #[test]

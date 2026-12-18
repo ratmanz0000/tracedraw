@@ -97,13 +97,36 @@ struct BlurBuffers {
     readback: wgpu::Buffer,
     horizontal: wgpu::Buffer,
     vertical: wgpu::Buffer,
-    /// These own the references to both storage buffers, including b.
+    // Keep both ping-pong allocations alive through submission and readback.
+    _b: wgpu::Buffer,
     groups: [wgpu::BindGroup; 2],
 }
 
 impl BlurBuffers {
-    fn new(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, capacity: u64) -> Self {
+    fn new(
+        d: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        capacity: u64,
+        data: &[u8],
+        params: [[u8; 16]; 2],
+    ) -> Option<Self> {
         use wgpu::BufferUsages as Usage;
+        let initialized = |label, size, contents: &[u8], usage| {
+            let buffer = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label), size, usage, mapped_at_creation: true,
+            });
+            match buffer.slice(..contents.len() as u64).get_mapped_range_mut() {
+                Ok(mut view) => view.copy_from_slice(contents),
+                Err(e) => {
+                    #[cfg(test)]
+                    eprintln!("initial shadow mapping {label} failed: {e:?}");
+                    log::warn!("initial shadow mapping {label} failed: {e:?}");
+                    return None;
+                }
+            }
+            buffer.unmap();
+            Some(buffer)
+        };
 
         let buffer = |label, size, usage| {
             d.create_buffer(&wgpu::BufferDescriptor {
@@ -113,15 +136,17 @@ impl BlurBuffers {
                 mapped_at_creation: false,
             })
         };
-        let a = buffer(
-            "shadow blur a",
-            capacity,
+        // Initialize all three inputs before their first dispatch. The
+        // entire allocation is mapped, only the active RGBA prefix is used.
+        let a = initialized(
+            "shadow blur a", capacity, data,
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
-        );
+        )?;
         let b = buffer("shadow blur b", capacity, Usage::STORAGE);
         let readback = buffer("shadow blur read", capacity, Usage::MAP_READ | Usage::COPY_DST);
-        let horizontal = buffer("shadow blur horizontal", 16, Usage::UNIFORM | Usage::COPY_DST);
-        let vertical = buffer("shadow blur vertical", 16, Usage::UNIFORM | Usage::COPY_DST);
+        let [h, v] = params;
+        let horizontal = initialized("shadow blur horizontal", 16, &h, Usage::UNIFORM | Usage::COPY_DST)?;
+        let vertical = initialized("shadow blur vertical", 16, &v, Usage::UNIFORM | Usage::COPY_DST)?;
         let group = |params: &wgpu::Buffer, from: &wgpu::Buffer, to: &wgpu::Buffer| {
             d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("shadow blur"),
@@ -143,14 +168,15 @@ impl BlurBuffers {
             })
         };
         let groups = [group(&horizontal, &a, &b), group(&vertical, &b, &a)];
-        Self {
+        Some(Self {
             capacity,
             a,
             readback,
             horizontal,
             vertical,
+            _b: b,
             groups,
-        }
+        })
     }
 }
 
@@ -160,7 +186,7 @@ fn cached_capacity(size: u64, limits: &wgpu::Limits) -> Option<u64> {
         .min(limits.max_buffer_size)
         .min(MAX_CACHED_BUFFER_BYTES);
     let limit = limit / 4 * 4;
-    (size <= limit).then(|| size.next_power_of_two().min(limit))
+    (size > 0 && size <= limit && size.is_multiple_of(4)).then(|| size.next_power_of_two().min(limit))
 }
 
 fn blur_params(w: u32, h: u32, radius: u32, horizontal: u32) -> [u8; 16] {
@@ -309,22 +335,30 @@ impl GpuBlur {
         let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let bytes = data.len() as u64;
+        let params = [blur_params(w, h, radius, 1), blur_params(w, h, radius, 0)];
         let temporary;
-        let buffers: &BlurBuffers = if let Some(capacity) = cached_capacity(bytes, &d.limits()) {
+        let buffers = if let Some(capacity) = cached_capacity(bytes, &d.limits()) {
             if cached.as_ref().is_some_and(|b| b.capacity < bytes) {
                 *cached = None;
             }
-            cached.get_or_insert_with(|| BlurBuffers::new(d, &self.layout, capacity))
+            if let Some(b) = cached.as_ref() {
+                let [horizontal, vertical] = &params;
+                self.queue.write_buffer(&b.a, 0, data);
+                self.queue.write_buffer(&b.horizontal, 0, horizontal);
+                self.queue.write_buffer(&b.vertical, 0, vertical);
+            } else {
+                *cached = BlurBuffers::new(d, &self.layout, capacity, data, params);
+            }
+            cached.as_ref()
         } else {
             *cached = None;
-            temporary = BlurBuffers::new(d, &self.layout, bytes);
-            &temporary
+            temporary = BlurBuffers::new(d, &self.layout, bytes, data, params);
+            temporary.as_ref()
         };
-        self.queue.write_buffer(&buffers.a, 0, data);
-        self.queue
-            .write_buffer(&buffers.horizontal, 0, &blur_params(w, h, radius, 1));
-        self.queue
-            .write_buffer(&buffers.vertical, 0, &blur_params(w, h, radius, 0));
+        let Some(buffers) = buffers else {
+            let _ = [memory, validation].map(|g| pollster::block_on(g.pop()));
+            return None;
+        };
         let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("shadow blur"),
         });
@@ -351,6 +385,8 @@ impl GpuBlur {
         let index = self.queue.submit([enc.finish()]);
         let failed = [memory, validation].map(|g| pollster::block_on(g.pop()));
         if let Some(e) = failed.iter().flatten().next() {
+            #[cfg(test)]
+            eprintln!("shadow dispatch {w}x{h} failed: {e}");
             log::warn!("the graphics card could not blur a shadow: {e}");
             return None;
         }
@@ -361,22 +397,35 @@ impl GpuBlur {
         let read = buffers.readback.slice(..bytes);
         let timeout = std::time::Duration::from_secs(5);
         let started = web_time::Instant::now();
-        let waited = d
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
-                timeout: Some(timeout),
-            })
-            .is_ok();
+        let poll = d.poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(timeout),
+        });
+        let waited = poll.is_ok();
         let mapped = if waited {
             rx.recv_timeout(timeout.saturating_sub(started.elapsed())).ok()
         } else {
             rx.try_recv().ok()
         };
-        if waited && mapped == Some(true) {
-            if let Some(out) = read.get_mapped_range().ok().filter(|out| out.len() == data.len()) {
-                data.copy_from_slice(&out);
-                *copied = true;
+        // A completed mapping is sufficient even if the device poll timed
+        // out concurrently. Never use an unmapped or partial result.
+        if mapped == Some(true) && matches!(&poll, Ok(_) | Err(wgpu::PollError::Timeout)) {
+            match read.get_mapped_range() {
+                Ok(out) if out.len() == data.len() => {
+                    data.copy_from_slice(&out);
+                    *copied = true;
+                }
+                Ok(out) => log::warn!("shadow readback size {} expected {bytes}", out.len()),
+                Err(e) => {
+                    #[cfg(test)]
+                    eprintln!("shadow readback range failed: {e:?}");
+                    log::warn!("shadow readback range failed: {e:?}");
+                }
             }
+        }
+        #[cfg(test)]
+        if !*copied {
+            eprintln!("shadow readback {w}x{h} poll={poll:?} mapped={mapped:?}");
         }
         if mapped != Some(false) {
             // The mapped view above has dropped. On a timeout with no
@@ -384,6 +433,10 @@ impl GpuBlur {
             buffers.readback.unmap();
         }
         let failed = [memory, validation].map(|g| pollster::block_on(g.pop()));
+        #[cfg(test)]
+        if let Some(error) = failed.iter().flatten().next() {
+            eprintln!("shadow mapping or cleanup failed: {error}");
+        }
         (*copied && failed.iter().all(Option::is_none)).then_some(())
     }
 }
@@ -499,6 +552,7 @@ mod tests {
             ..Default::default()
         };
         let adapter = pollster::block_on(instance.request_adapter(&options)).ok()?;
+        eprintln!("shadow test adapter {:?}", adapter.get_info());
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
 
@@ -527,6 +581,11 @@ mod tests {
     fn retained_buffer_capacity_respects_the_budget_and_device_limits() {
         let limits = wgpu::Limits::default();
         assert_eq!(cached_capacity(1028, &limits), Some(2048));
+        assert_eq!(cached_capacity(0, &limits), None);
+        assert_eq!(cached_capacity(1027, &limits), None);
+        for size in [301 * 257 * 4, 300 * 300 * 4] {
+            assert_eq!(cached_capacity(size, &limits), Some(524288));
+        }
         assert_eq!(
             cached_capacity(MAX_CACHED_BUFFER_BYTES, &limits),
             Some(MAX_CACHED_BUFFER_BYTES)
@@ -539,6 +598,7 @@ mod tests {
             ..limits
         };
         assert_eq!(cached_capacity(996, &limits), Some(1000));
+        assert_eq!(cached_capacity(1000, &limits), Some(1000));
         assert_eq!(cached_capacity(1004, &limits), None);
     }
 
@@ -612,6 +672,9 @@ mod tests {
         let mut allocated = None;
         for (w, h, r, passes) in [
             (301, 257, 4, 3),
+            // Same allocation, different strides and parameters.
+            (300, 300, 4, 3),
+            (301, 257, 1, 1),
             (640, 300, 64, 3),
             (300, 513, 110, 1),
             (517, 260, 1, 3),
