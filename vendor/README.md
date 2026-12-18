@@ -565,9 +565,9 @@ change marked `TraceDraw:` in a comment.
 
 ## Kurbo Extreme 0.13.1
 
-MIT OR Apache-2.0. The workspace patch uses the local Kurbo 0.13.1
-variant for the editor and its dependencies. See the [geometry notes and
-benchmarks](kurbo/EXTREME.md). Cubic batches keep input order. Rebuild
+MIT OR Apache-2.0. The workspace pins [Kurbo Extreme](https://github.com/ratmanz0000/kurbo-extreme/tree/aaa5043b2a15172ffcb132516c5bf6df9815cb31)
+for the editor and its dependencies. The local directory is a reference
+snapshot. See the [geometry notes and benchmarks](https://github.com/ratmanz0000/kurbo-extreme/blob/aaa5043b2a15172ffcb132516c5bf6df9815cb31/EXTREME.md). Cubic batches keep input order. Rebuild
 them after geometry edits and reuse them across viewport changes.
 
 The workspace uses Kurbo's bundled [PolyCool 0.4.0](kurbo/polycool/) for

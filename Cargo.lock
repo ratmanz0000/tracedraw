@@ -2577,6 +2577,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kurbo"
 version = "0.13.1"
+source = "git+https://github.com/ratmanz0000/kurbo-extreme.git?rev=aaa5043b2a15172ffcb132516c5bf6df9815cb31#aaa5043b2a15172ffcb132516c5bf6df9815cb31"
 dependencies = [
  "arrayvec",
  "euclid",
@@ -3687,6 +3688,7 @@ checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
 [[package]]
 name = "polycool"
 version = "0.4.0"
+source = "git+https://github.com/ratmanz0000/kurbo-extreme.git?rev=aaa5043b2a15172ffcb132516c5bf6df9815cb31#aaa5043b2a15172ffcb132516c5bf6df9815cb31"
 dependencies = [
  "arrayvec",
 ]

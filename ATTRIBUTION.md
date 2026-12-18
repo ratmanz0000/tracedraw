@@ -65,7 +65,7 @@ clipart, templates, fonts other than the ones above, and colour profiles
 other than the ones a user loads. Test files that belong to someone else
 are never committed.
 
-Vendored kurbo 0.13.1, by the Kurbo Authors, is licensed under MIT or Apache-2.0. See vendor/kurbo/LICENSE-MIT and vendor/kurbo/LICENSE-APACHE.
+[Kurbo Extreme](https://github.com/ratmanz0000/kurbo-extreme), based on [Kurbo 0.13.1](https://github.com/linebender/kurbo) by the Kurbo Authors, is licensed under MIT or Apache-2.0. See vendor/kurbo/LICENSE-MIT and vendor/kurbo/LICENSE-APACHE.
 
 Kurbo Extreme includes a modified [PolyCool 0.4.0](https://github.com/linebender/kurbo) by the Kurbo Authors (MIT OR Apache-2.0). See vendor/kurbo/polycool/LICENSE-MIT and vendor/kurbo/polycool/LICENSE-APACHE.
 

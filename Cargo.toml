@@ -80,7 +80,7 @@ opt-level = 2
 vello_cpu = { git = "https://github.com/ratmanz0000/vello-cpu-extreme.git", rev = "265a07dfc6f7bae46c54b157c49b72ff0385bb7a" }
 png = { path = "vendor/png-extreme" }
 tiff = { path = "vendor/tiff-extreme" }
-kurbo = { path = "vendor/kurbo" }
+kurbo = { git = "https://github.com/ratmanz0000/kurbo-extreme.git", rev = "aaa5043b2a15172ffcb132516c5bf6df9815cb31" }
 eframe = { path = "vendor/eframe" }
 # egui 0.36.2: a button that shows its frame only under the pointer keeps
 # its size (#6328); see vendor/README.md.
