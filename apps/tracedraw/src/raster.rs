@@ -3203,7 +3203,7 @@ impl Raster {
         let dest = Rect::from_min_size(at.min + offset, egui::vec2(fw as f32 * sx, fh as f32 * sy));
         let painter = painter.with_clip_rect(clip.intersect(at));
         let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-        painter.image(id, at, uv, egui::Color32::WHITE);
+        painter.image(pair.background.id(), at, uv, egui::Color32::WHITE);
         painter.image(pair.foreground.id(), dest, uv, egui::Color32::WHITE);
         if let Some(upper) = &pair.upper {
             painter.image(upper.id(), at, uv, egui::Color32::WHITE);
