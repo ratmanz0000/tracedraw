@@ -1022,7 +1022,7 @@ fn pick_grid_group_keeps_draw_order_and_respects_parent_translation() {
         })
     }).collect();
     let mut g = tracedraw_core::Shape::new(ShapeId(1), ShapeKind::Group { children });
-    let hit = |g| app.children_hit(g, Point::new(50., 5.), 0.1)
+    let hit = |g: &tracedraw_core::Shape| app.children_hit(g, Point::new(50., 5.), 0.1)
         .iter().map(|c| c.id).collect::<Vec<_>>();
     assert_eq!(hit(&g), [ShapeId(103), ShapeId(102)]);
     assert!(app.pick_blocks.borrow().group.as_ref().unwrap().grid.is_some());
