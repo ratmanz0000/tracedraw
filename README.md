@@ -12,6 +12,8 @@ and panning responsive in documents with dense vector layers and raster imagery.
   map with the [GK-42 coordinate grid](docs/help/en/objects/gk42.md).
 - **Rendering optimizations.** Reuse cached tiles across views, update exposed
   texture regions during panning and avoid decoding off-screen images.
+- **Kurbo Extreme.** [Wide Grid](docs/wide-grid-rollout.md) is available
+  for library queries. The editor still uses its existing visibility path.
 
 **[Download the experimental Windows x86-64 ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-windows/TraceDraw-maps-windows-x86_64.zip)**.
 Extract and run `tracedraw.exe`. The archive contains just the unsigned

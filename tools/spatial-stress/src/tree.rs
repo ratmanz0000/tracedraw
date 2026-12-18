@@ -10,6 +10,7 @@ struct Node {
     leaf: bool,
 }
 pub struct Tree {
+    binary: bool,
     nodes: Vec<Node>,
     ids: Vec<u32>,
     owner: Vec<u32>,
@@ -25,8 +26,12 @@ fn hull(ids: &[u32], b: &[Rect]) -> Rect {
 }
 impl Tree {
     pub fn build(b: &[Rect]) -> Self {
+        Self::build_tree(b, false)
+    }
+    pub fn build_tree(b: &[Rect], binary: bool) -> Self {
         let n = b.len();
         let mut t = Self {
+            binary,
             nodes: vec![Node::default()],
             ids: (0..n as u32).collect(),
             owner: vec![0; n],
@@ -56,7 +61,12 @@ impl Tree {
         let cmp = |axis| {
             move |&i: &u32, &j: &u32| key(b[i as usize], axis).total_cmp(&key(b[j as usize], axis))
         };
-        {
+        if self.binary {
+            let mid = n / 2;
+            ids.select_nth_unstable_by(mid, cmp(bounds.width() >= bounds.height()));
+            ranges.push((start, mid));
+            ranges.push((start + mid, n - mid));
+        } else {
             // Top-down packed R-tree: equal-rank x slices and y tiles, up to 16 children.
             let m = n.div_ceil(LEAF).min(16);
             let cols = m.isqrt().max(1);

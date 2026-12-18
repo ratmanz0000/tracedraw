@@ -148,6 +148,7 @@ mod svg;
 mod translate_scale;
 mod triangle;
 mod vec2;
+mod wide_grid;
 
 #[cfg(feature = "euclid")]
 mod interop_euclid;
@@ -189,3 +190,4 @@ pub use crate::svg::{SvgArc, SvgParseError};
 pub use crate::translate_scale::TranslateScale;
 pub use crate::triangle::{Triangle, TrianglePathIter};
 pub use crate::vec2::Vec2;
+pub use crate::wide_grid::WideGrid;

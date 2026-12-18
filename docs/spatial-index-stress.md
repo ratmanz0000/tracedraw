@@ -1,10 +1,17 @@
 # Spatial indexes under repeated moves
 
+See the [Wide Grid rollout plan](wide-grid-rollout.md) for integration
+limits and the [four-way benchmark](fast-grid.md) for the final experiments.
+
 This is a standalone library experiment. The [Rust benchmark](../tools/spatial-stress/)
 does not change the editor, Kurbo or any existing public function. The benchmark
 uses the published Kurbo 0.13.1 to compute cubic bounds. All three indexes
 consume the same precomputed rectangles. A query returns unique bounding-box
 candidates in input order. It does not perform curve intersections or distance tests.
+
+For the follow-up experiment with two compact layouts and five rotated
+runs, see [Compact grids](compact-grid.md). The tables below record the
+original three-index experiment.
 
 ## Findings
 

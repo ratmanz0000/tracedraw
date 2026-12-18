@@ -544,6 +544,9 @@ variant for the editor and its dependencies. See the [geometry notes and
 benchmarks](kurbo/EXTREME.md). Cubic batches keep input order. Rebuild
 them after geometry edits and reuse them across viewport changes.
 
+The optional [Wide Grid index](kurbo/EXTREME.md#wide-grid) is available
+for repeated spatial queries. See the [mesh rollout plan](../docs/wide-grid-rollout.md).
+
 BezPath shares its element vector across snapshots and detaches on mutation. Its geometry API and serialized element sequence are unchanged.
 
 ## vello-extreme

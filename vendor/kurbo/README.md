@@ -13,6 +13,9 @@
 
 </div>
 
+This fork includes [Wide Grid](EXTREME.md#wide-grid), an optional spatial
+index over cubic bounds. Existing `CubicBatch` queries are unchanged.
+
 The Kurbo library contains data structures and algorithms for curves and vector paths.
 It is probably most appropriate for creative tools, but is general enough it might be useful for other applications.
 

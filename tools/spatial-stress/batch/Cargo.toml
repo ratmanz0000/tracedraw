@@ -1,0 +1,14 @@
+[package]
+name = "batch-reference"
+edition = "2024"
+version = "0.1.0"
+publish = false
+[workspace]
+[[bin]]
+name = "batch-reference"
+path = "reference.rs"
+[dependencies]
+kurbo = { path = "../../../vendor/kurbo" }
+arrayvec = "=0.7.8"
+[profile.release]
+codegen-units = 1

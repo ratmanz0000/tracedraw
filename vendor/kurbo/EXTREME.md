@@ -1,5 +1,54 @@
 # Kurbo Extreme geometry experiment
 
+## Wide Grid
+
+Use `batch.wide_grid(width)` to index measured bounds for repeated searches.
+The index borrows the boxes and keeps the batch unchanged. Existing
+`visibility_masks` and `visible_indices` still work without this index.
+
+```rust
+use kurbo::{CubicBatch, Rect};
+
+fn search(batch: &CubicBatch, width: usize, windows: &[Rect]) -> Option<Vec<Vec<usize>>> {
+    let grid = batch.wide_grid(width)?;
+    let mut ids = Vec::new();
+    let mut results = Vec::new();
+    for &window in windows {
+        grid.query(window, &mut ids);
+        results.push(ids.clone());
+    }
+    Some(results)
+}
+```
+
+For editable data use `WideGrid::from_vec(width, boxes)` to transfer an
+owned vector, or `WideGrid::build(width, &boxes)` to borrow one. Calling
+`replace(id, rect)` on a borrowed grid copies all bounds once on the first
+actual change. Replacing a box updates only this index. It does not recompute
+curve extrema, lengths or the original batch. Invalid edits return false.
+Rebuild to add or delete IDs.
+
+The width hint describes a square starting at zero in the same coordinates
+as the boxes. The grid clamps this hint to 1 through 4096. Geometry outside
+the square stays searchable but crowded edge cells can slow queries. Empty
+inputs work. Construction returns None for non-finite or inverted bounds
+or more than 16,777,216 entries. In these cases keep using the batch.
+
+Short boxes use an 8-unit parent and a single packed anchor. Density and
+box widths control local subdivision into 1, 2 or 4-unit children. Longer
+boxes use 32-unit cells with four packed 7-bit edge bins. Equality in any
+lane requires an exact floating-point overlap test. Objects spanning more
+than 64 coarse cells go into one separate list scanned on each query.
+This bounds duplication at the cost of extra work on very broad geometry.
+
+Query results are inclusive bounding-box candidates in ascending input order.
+They can include curves that miss the window. Expand windows for strokes and
+effects. Queries normalize inverted windows and return all IDs on non-finite
+windows. Reuse the output vector to reduce allocations. Its capacity may
+grow to accommodate duplicate candidates before sorting and deduplication.
+
+## Earlier geometry work
+
 Based on the TraceDraw variant of Kurbo 0.13.1. The bundled crates.io archive is the unmodified reference.
 This version includes both endpoints in running path bounds and skips derivative roots when the remaining control points are contained. Otherwise it evaluates all original extrema.
 
