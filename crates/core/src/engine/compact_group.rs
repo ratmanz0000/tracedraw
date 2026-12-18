@@ -222,6 +222,20 @@ mod tests {
     }
 
     #[test]
+    fn group_history_rechecks_indexed_layer_slots() {
+        let (mut e, ids) = drawing();
+        assert_eq!(e.document().find_shape(ids[4]).unwrap().id, ids[4]);
+        e.run(&Command::Group { shapes: vec![ids[1], ids[4]] }).unwrap();
+        assert!(e.document().locate(ids[4]).is_err());
+        assert_eq!(e.document().find_shape(ids[4]).unwrap().id, ids[4]);
+        e.undo().unwrap();
+        assert_eq!(e.document().locate(ids[4]).unwrap().1, 4);
+        e.redo().unwrap();
+        assert!(e.document().shape(ids[4]).is_err());
+        assert_eq!(e.document().find_shape(ids[4]).unwrap().id, ids[4]);
+    }
+
+    #[test]
     fn compact_group_restores_non_adjacent_slots_and_keeps_identities() {
         let (mut e, ids) = drawing();
         let shapes = |e: &Engine| e.document().pages[0].layers[0].shapes.as_ptr();

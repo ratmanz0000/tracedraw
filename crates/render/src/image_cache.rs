@@ -540,6 +540,41 @@ pub(crate) fn clear() {
 // Keep identity and level separate so hash collisions cannot alias images.
 type ImageKey = (u64, u32);
 
+/// Do not evict a resident level or replace a foreground builder for a
+/// speculative handoff. A declined offer still has a tiled backing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn offer_level(key: ImageKey, image: Pixmap) -> bool {
+    let limit = budget();
+    let mut pool = cache();
+    if pool.map.contains_key(&key) || pool.failed.contains_key(&key)
+        || image.data().len() > limit.saturating_sub(pool.bytes)
+    {
+        return false;
+    }
+    pool.remember_sibling(key, Arc::new(image), limit);
+    pool.map.contains_key(&key)
+}
+
+/// Probe only completed, unsharpened levels. Never wait or create a slot
+/// when the tile renderer would otherwise serve the window independently.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ready_level(png: &SharedBytes, level: u32, width: u32, height: u32) -> Option<Arc<Pixmap>> {
+    if level > MAX_LEVEL {
+        return None;
+    }
+    let key = (png.buffer_id(), level);
+    let mut cache = cache();
+    let image = cache.map.get(&key)?.slot.get()?.as_ref()?.clone();
+    if (image.width(), image.height()) != (width, height) {
+        return None;
+    }
+    cache.slot(key);
+    drop(cache);
+    crate::raster_probe::record(png.buffer_id(), |c| c.ready_levels += 1);
+    crate::edge_profile::hit();
+    Some(image)
+}
+
 /// The picture of `png`, decoded once and then kept.
 pub(crate) fn decode(png: &SharedBytes) -> Option<Arc<Pixmap>> {
     decode_in(png, budget(), None)
@@ -562,6 +597,14 @@ fn decode_in_with_handoff(
         #[cfg(not(target_arch = "wasm32"))]
         let _claim = memory::Claim::source(png, 0, budget, cancel)?;
         if crate::is_cancelled(cancel) { return None; }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(image) = crate::bitmap_tiles::cached_image(png, 0, cancel) {
+                return Some(image);
+            }
+            if crate::is_cancelled(cancel) { return None; }
+            crate::raster_probe::record(png.buffer_id(), |c| c.image_png_reads += 1);
+        }
         crate::edge_profile::timed(|s| &mut s.decode_us, || {
             if png.get(24) == Some(&16) || cancel.is_some() {
                 static NEVER_CANCEL: std::sync::atomic::AtomicBool =
@@ -964,7 +1007,7 @@ fn streamed_mips_match_full_decode_without_caching_level_zero() {
     assert_eq!(decodes_of(&png), 0);
 }
 
-fn try_rgba_pixmap(w: u32, h: u32) -> Option<Pixmap> {
+pub(super) fn try_rgba_pixmap(w: u32, h: u32) -> Option<Pixmap> {
     let size = tiny_skia::IntSize::from_wh(w, h)?;
     let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let mut data = Vec::new();
@@ -1345,6 +1388,13 @@ fn decode_level_in(png: &SharedBytes, level: u32, budget: usize, cancel: Cancel<
             }
             static NEVER_CANCEL: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(image) = crate::bitmap_tiles::cached_image(png, level, cancel) {
+                    return Some(image);
+                }
+                if crate::is_cancelled(cancel) { return None; }
+            }
             return decode_cold_levels(png, level, budget, cancel.unwrap_or(&NEVER_CANCEL));
         }
         let above = decode_level_in(png, level - 1, budget, cancel)?;
@@ -1593,6 +1643,8 @@ fn decode_cold_levels(
         _ => level,
     };
     let stream = |level| {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::raster_probe::record(png.buffer_id(), |c| c.image_png_reads += 1);
         crate::edge_profile::timed(|s| &mut s.decode_us, || decode_png_at_level(png, cancel, level))
             .map(Arc::new)
     };
@@ -1666,6 +1718,7 @@ fn cold_pyramid_widens_only_with_memory_headroom() {
 
 #[test]
 fn cold_pyramid_caches_exact_siblings_without_replacing_builders() {
+    let _kept = tests::CLEARING.read().unwrap_or_else(|e| e.into_inner());
     let (width, height) = (4001, 4001);
     let mut bytes = Vec::new();
     {
@@ -1705,6 +1758,7 @@ fn cold_pyramid_caches_exact_siblings_without_replacing_builders() {
 /// unsharp mask to the reduced pixels. Replicate borders on both passes.
 #[derive(Default)]
 pub(crate) struct MipRows {
+    blocks: bool,
     // Empty rows have not been filled. Clearing them retains their storage.
     pending: Vec<u8>,
     above: Vec<u8>,
@@ -1714,6 +1768,78 @@ pub(crate) struct MipRows {
 }
 
 impl MipRows {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn for_pyramid(blocks: bool) -> Self {
+        Self { blocks, ..Self::default() }
+    }
+
+    fn pair_blocks(top: &[u8], bottom: &[u8], out: &mut Vec<u8>) {
+        let mut a = top.as_chunks::<32>().0.iter();
+        let mut b = bottom.as_chunks::<32>().0.iter();
+        out.clear();
+        out.reserve(top.len().div_ceil(8) * 4);
+        for (t, b) in a.by_ref().zip(b.by_ref()) {
+            let block: [u8; 16] = std::array::from_fn(|i| {
+                let j = (i / 4) * 8 + i % 4;
+                ((u16::from(t[j]) + u16::from(t[j + 4])
+                    + u16::from(b[j]) + u16::from(b[j + 4]) + 2) >> 2) as u8
+            });
+            out.extend_from_slice(&block);
+        }
+        let tail = top.as_chunks::<32>().1;
+        let other = bottom.as_chunks::<32>().1;
+        for (a, b) in tail.as_chunks::<4>().0.chunks(2).zip(other.as_chunks::<4>().0.chunks(2)) {
+            if let (Some(tl), Some(tr), Some(bl), Some(br)) = (a.first(), a.last(), b.first(), b.last()) {
+                let px: [u8; 4] = std::array::from_fn(|i| {
+                    ((u16::from(tl[i]) + u16::from(tr[i]) + u16::from(bl[i]) + u16::from(br[i]) + 2) >> 2) as u8
+                });
+                out.extend_from_slice(&px);
+            }
+        }
+    }
+
+    // The numerator is in [-1012, 5108]. Saturating after the signed
+    // shift gives the same result as truncation and clamping at zero.
+    fn sharpen_blocks(top: &[u8], row: &[u8], bottom: &[u8], out: &mut Vec<u8>) {
+        if row.len() < 24 || top.len() != row.len() || bottom.len() != row.len() {
+            return Self::sharpen(top, row, bottom, out);
+        }
+        out.clear();
+        out.reserve(row.len());
+        let edge = |i: usize| {
+            let mut px: [u8; 4] = std::array::from_fn(|c| {
+                let j = i + c;
+                let sum = i16::from(row[i.saturating_sub(4) + c])
+                    + i16::from(row[(i + 4).min(row.len() - 4) + c])
+                    + i16::from(top[j]) + i16::from(bottom[j]);
+                ((20 * i16::from(row[j]) + 8 - sum) >> 4).clamp(0, 255) as u8
+            });
+            let alpha = px[3];
+            for v in px.iter_mut().take(3) { *v = (*v).min(alpha); }
+            px
+        };
+        out.extend_from_slice(&edge(0));
+        let mut pos = 4;
+        while pos + 20 <= row.len() {
+            let (Some(l), Some(r), Some(t), Some(b), Some(m)) = (
+                row[pos - 4..].first_chunk::<16>(), row[pos + 4..].first_chunk::<16>(),
+                top[pos..].first_chunk::<16>(), bottom[pos..].first_chunk::<16>(),
+                row[pos..].first_chunk::<16>(),
+            ) else { break };
+            let raw: [u8; 16] = std::array::from_fn(|i| {
+                let neighbors = i16::from(l[i]) + i16::from(r[i]) + i16::from(t[i]) + i16::from(b[i]);
+                ((20 * i16::from(m[i]) + 8 - neighbors) >> 4).clamp(0, 255) as u8
+            });
+            let rgba: [u8; 16] = std::array::from_fn(|i| raw[i].min(raw[i | 3]));
+            out.extend_from_slice(&rgba);
+            pos += 16;
+        }
+        while pos + 4 <= row.len() {
+            out.extend_from_slice(&edge(pos));
+            pos += 4;
+        }
+    }
+
     fn pair(top: &[u8], bottom: &[u8], out: &mut Vec<u8>) {
         out.clear();
         let top = top.as_chunks::<4>().0;
@@ -1762,7 +1888,8 @@ impl MipRows {
             return false;
         }
         let above = if self.above.is_empty() { &self.center } else { &self.above };
-        Self::sharpen(above, &self.center, &self.next, &mut self.output);
+        let filter = if self.blocks { Self::sharpen_blocks } else { Self::sharpen };
+        filter(above, &self.center, &self.next, &mut self.output);
         std::mem::swap(&mut self.above, &mut self.center);
         std::mem::swap(&mut self.center, &mut self.next);
         true
@@ -1773,7 +1900,8 @@ impl MipRows {
             self.pending.extend_from_slice(row);
             return None;
         }
-        Self::pair(&self.pending, row, &mut self.next);
+        let average = if self.blocks { Self::pair_blocks } else { Self::pair };
+        average(&self.pending, row, &mut self.next);
         self.pending.clear();
         self.advance().then_some(self.output.as_slice())
     }
@@ -1814,6 +1942,27 @@ fn halve_until(src: &Pixmap, cancel: Cancel<'_>) -> Option<Pixmap> {
     }
     while let Some(reduced) = stage.finish_next() { dest.next()?.copy_from_slice(reduced); }
     Some(out)
+}
+
+#[cfg(test)]
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn pyramid_blocks_match_scalar_filter_at_all_tails() {
+    let mut seed = 101u32;
+    for width in (1..=67).chain([255, 256, 257, 10001]) {
+        let mut generate = || (0..4 * width).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        }).collect::<Vec<_>>();
+        let (top, middle, bottom) = (generate(), generate(), generate());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        MipRows::pair(&top, &bottom, &mut a);
+        MipRows::pair_blocks(&top, &bottom, &mut b);
+        assert_eq!(a, b);
+        MipRows::sharpen(&top, &middle, &bottom, &mut a);
+        MipRows::sharpen_blocks(&top, &middle, &bottom, &mut b);
+        assert_eq!(a, b);
+    }
 }
 
 #[cfg(test)]
@@ -1954,6 +2103,35 @@ pub(crate) fn decodes_of(png: &SharedBytes) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn adaptive_handoff_respects_active_and_resident_levels() {
+        let _guard = CLEARING.read().unwrap_or_else(|e| e.into_inner());
+        let src: SharedBytes = Pixmap::new(71, 33).unwrap().encode_png().unwrap().into();
+        let key = (src.buffer_id(), 1);
+        let active = cache().slot(key);
+        assert!(!offer_level(key, Pixmap::new(36, 17).unwrap()));
+        assert!(active.get().is_none());
+        assert!(offer_level((key.0, 2), Pixmap::new(18, 9).unwrap()));
+        let resident = ready_level(&src, 2, 18, 9).unwrap();
+        assert!(!offer_level((key.0, 2), Pixmap::new(18, 9).unwrap()));
+        assert!(Arc::ptr_eq(&resident, &ready_level(&src, 2, 18, 9).unwrap()));
+        cache().map.remove(&key);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ready_level_never_starts_a_decode_or_mixes_levels() {
+        let _guard = CLEARING.read().unwrap_or_else(|e| e.into_inner());
+        let png: SharedBytes = Pixmap::new(513, 259).unwrap().encode_png().unwrap().into();
+        assert!(ready_level(&png, 1, 257, 130).is_none());
+        assert!(!cache().map.contains_key(&(png.buffer_id(), 1)));
+        let image = decode_level(&png, 1).unwrap();
+        assert!(ready_level(&png, 1, 256, 129).is_none());
+        assert!(Arc::ptr_eq(&image, &ready_level(&png.clone(), 1, 257, 130).unwrap()));
+        assert!(ready_level(&png, MAX_LEVEL + 1, 257, 130).is_none());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn adam7_png(w: usize, h: usize, color: png::ColorType, depth: png::BitDepth) -> SharedBytes {
@@ -2148,7 +2326,7 @@ mod tests {
 
     /// Held by tests that count decodes, taken whole by the one that
     /// empties the cache, so it never empties it under them.
-    static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    pub(super) static CLEARING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     /// #5513: the memory of the decoded pictures stayed taken after the
     /// last drawing closed; emptied, the cache holds none of them and the

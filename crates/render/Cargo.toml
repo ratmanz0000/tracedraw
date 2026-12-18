@@ -17,6 +17,7 @@ png = "0.18"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2 = "1.1"
+raster-cache-extreme = { path = "../../vendor/raster-cache-extreme" }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
 libc = "0.2"

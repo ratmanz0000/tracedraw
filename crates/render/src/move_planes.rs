@@ -505,12 +505,23 @@ impl StationaryUnderlay {
         &self, source: &std::sync::Weak<Document>, doc: &Document,
         location: (usize, usize, ShapeId), opts: &RenderOptions, cancel: &AtomicBool,
     ) -> Option<Pixmap> {
-        if !self.source.ptr_eq(source) || location != self.location || !Self::accepts(opts)
-            || self.above.is_some() != opts.paper || self.smooth_bitmaps != opts.smooth_bitmaps
-            || self.view != opts.view || self.complex_effects != opts.complex_effects
-            || (self.pixels.width(), self.pixels.height()) != (opts.width, opts.height)
-            || is_cancelled(Some(cancel))
-        {
+        let size = (self.pixels.width(), self.pixels.height());
+        let reason = if is_cancelled(Some(cancel)) { Some("cancelled") }
+            else if !self.source.ptr_eq(source) { Some("source") }
+            else if location != self.location { Some("location") }
+            else if !Self::accepts(opts) { Some("options") }
+            else if self.above.is_some() != opts.paper { Some("paper") }
+            else if self.smooth_bitmaps != opts.smooth_bitmaps { Some("smoothing") }
+            else if self.view != opts.view { Some("view") }
+            else if self.complex_effects != opts.complex_effects { Some("effects") }
+            else if size != (opts.width, opts.height) { Some("size") }
+            else { None };
+        if let Some(reason) = reason {
+            if std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "stationary rejected reason={reason} cached={size:?} requested={}x{}",
+                    opts.width, opts.height);
+            }
             return None;
         }
         let layers = &doc.page(self.page).ok()?.layers;

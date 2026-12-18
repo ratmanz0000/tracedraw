@@ -8431,7 +8431,22 @@ impl App {
         self.selection_locks().as_ref().clone()
     }
 
+    // Only an engine-certified single translation leaves the containment
+    // graph, layer membership and all lock flags unchanged. Advance once
+    // per step, even when the drag does not ask for the lock set.
+    pub(crate) fn advance_selection_locks(&self) {
+        let mut slot = self.selection_locks.borrow_mut();
+        if let Some(cached) = slot.as_mut() {
+            if cached.key.0 == self.engine.instance()
+                && self.engine.move_change_since(cached.key.1).is_some()
+            {
+                cached.key.1 = self.engine.revision();
+            }
+        }
+    }
+
     pub(crate) fn selection_locks(&self) -> std::rc::Rc<std::collections::HashSet<ShapeId>> {
+        self.advance_selection_locks();
         let key = (self.engine.instance(), self.engine.revision());
         if let Some(cached) = self.selection_locks.borrow().as_ref().filter(|c| c.key == key) {
             return cached.ids.clone();
@@ -18993,6 +19008,23 @@ mod undo_selection_tests {
         app.select(vec![other]);
         app.redo();
         assert_eq!(app.selection, [other]);
+    }
+
+    #[test]
+    fn compact_move_history_reuses_locks_until_a_structural_edit() {
+        let mut app = App::headless();
+        let id = rect(&mut app, 20.);
+        app.select(vec![id]);
+        app.settings.undo_selects_changed = false;
+        let initial = app.selection_locks();
+        app.nudge(Vec2::new(4., -2.));
+        app.undo();
+        app.redo();
+        assert!(std::rc::Rc::ptr_eq(&initial, &app.selection_locks()));
+        app.run(Command::SetLocked { shapes: vec![id], locked: true });
+        assert!(app.selection_locks().contains(&id));
+        app.undo();
+        assert!(!app.selection_locks().contains(&id));
     }
 
     #[test]

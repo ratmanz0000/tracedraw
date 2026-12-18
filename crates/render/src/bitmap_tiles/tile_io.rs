@@ -50,9 +50,13 @@ pub(super) struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     pub fn new(file: &'a File) -> Self {
+        Self::at(file, 0)
+    }
+
+    pub(super) fn at(file: &'a File, offset: u64) -> Self {
         Self {
             file,
-            offset: 0,
+            offset,
             pending: Vec::new(),
         }
     }

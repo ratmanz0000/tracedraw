@@ -7,6 +7,11 @@ members (`exclude` in the root `Cargo.toml`) and are wired in with
 crates.io, licence and authors unchanged (see `ATTRIBUTION.md`), with the
 change marked `TraceDraw:` in a comment.
 
+## Raster Cache Extreme 0.1.0
+
+The native renderer uses this [local library](raster-cache-extreme/README.md)
+to share decoded tiles and reuse image levels across zoom changes.
+
 ## eframe 0.36.2
 
 - Change: `native/glow_integration.rs` creates the OpenGL context with

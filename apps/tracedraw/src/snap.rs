@@ -904,11 +904,43 @@ impl App {
         }
     }
 
-    fn snap_shapes(&self, near: Option<Rect>) -> impl Iterator<Item = &Shape> {
+    fn snap_shapes<'a>(&'a self, near: Option<Rect>) -> impl Iterator<Item = &'a Shape> {
         let layers = self.page_layers();
         let key = (self.engine.instance(), self.engine.revision(), self.page,
             self.settings.snap.symmetry_copies);
-        let index = near.filter(|r| r.is_finite()).and_then(|_| {
+        // Query the same layer index as picking. Preserve layer and shape
+        // order for ties, including locked targets. A small unindexed layer
+        // on a mixed page still contributes its own nearby targets.
+        let indexed = near.filter(|r| r.is_finite()).and_then(|area| {
+            let mut hits = Vec::new();
+            for (i, layer) in layers.iter().copied().enumerate().filter(|(_, l)| l.visible) {
+                if let Some(slots) = self.indexed_pick_slots(layer, area) {
+                    hits.push((i, slots));
+                }
+            }
+            if hits.is_empty() { return None; }
+            let mut hits = hits.into_iter().peekable();
+            let mut result = Vec::new();
+            for (i, layer) in layers.iter().copied().enumerate().filter(|(_, l)| l.visible) {
+                let mut check = |shape: &'a Shape| {
+                    let b = self.snap_bounds(shape);
+                    if !(b.x1 < area.x0 || b.x0 > area.x1 || b.y1 < area.y0 || b.y0 > area.y1) {
+                        result.push(shape);
+                    }
+                };
+                if hits.peek().is_some_and(|(n, _)| *n == i) {
+                    if let Some((_, slots)) = hits.next() {
+                        for slot in slots {
+                            if let Some(shape) = layer.shapes.get(slot) { check(shape); }
+                        }
+                    }
+                } else {
+                    layer.shapes.iter().for_each(check);
+                }
+            }
+            Some(result)
+        });
+        let index = near.filter(|r| indexed.is_none() && r.is_finite()).and_then(|_| {
             let mut cache = self.snap_blocks.try_borrow_mut().ok()?;
             if let Some(current) = cache.as_ref().filter(|c| c.key == key) {
                 return Some(current.bounds.clone());
@@ -945,7 +977,8 @@ impl App {
             *cache = Some(SnapBlocks { key, bounds: bounds.clone() });
             Some(bounds)
         });
-        layers.into_iter().filter(|l| l.visible)
+        let fallback = if indexed.is_some() { 0 } else { layers.len() };
+        indexed.into_iter().flatten().chain(layers.into_iter().take(fallback).filter(|l| l.visible)
             .flat_map(|l| l.shapes.chunks(SNAP_BLOCK))
             .enumerate()
             .filter_map(move |(i, block)| {
@@ -957,7 +990,7 @@ impl App {
                 }
                 Some(block)
             })
-            .flatten()
+            .flatten())
     }
 
     fn snap_geometry(&self, p: Point, tol: f64, exclude: &[ShapeId]) -> Vec<Geo> {
@@ -4381,6 +4414,10 @@ mod snap_block_tests {
         app.engine = Engine::new(doc);
         let near = Some(Rect::new(201., 0., 210., 10.));
         assert_eq!(app.snap_shapes(near).count(), 0);
+        assert!(app.snap_blocks.borrow().is_none(), "reuse the pick index");
+        let all = app.snap_shapes(Some(Rect::new(-1., -1., 12., 12.)))
+            .map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(all, (1000..1512).map(ShapeId).collect::<Vec<_>>());
         app.engine.run(&Command::TransformShapes {
             shapes: vec![id], transform: Affine::translate((200., 0.)),
         }).unwrap();

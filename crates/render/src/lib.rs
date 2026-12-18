@@ -12,6 +12,10 @@ mod bitmap_pattern;
 mod coverage_blocks;
 #[cfg(not(target_arch = "wasm32"))]
 mod bitmap_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+mod raster_probe;
+#[cfg(not(target_arch = "wasm32"))]
+pub use raster_probe::{RasterCounters, RasterProbe};
 pub mod halftone;
 mod drag_dest;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -5280,6 +5284,25 @@ impl Renderer<'_> {
             return false;
         }
         let blend_mode = self.blend_for(overprint);
+        // Use exactly the same sampling grid as a tile miss. A sharpened
+        // window still needs its halo even when the plain level is ready.
+        if !sharpen {
+            if let Some(image) = image_cache::ready_level(png, level, w, h) {
+                if is_cancelled(self.cancel) { return true; }
+                let Some(rect) = tiny_skia::Rect::from_ltrb(left, top, right, bottom) else {
+                    return false;
+                };
+                if fine {
+                    return quality_bitmap_ssaa::resample_upright_window(self.pixmap, &image,
+                        [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], [0, 0]);
+                } else if phased {
+                    paint_phased_window(self.pixmap, rect, &image, [sx, sy, dx, dy], [0, 0], blend_mode, nearest);
+                } else {
+                    paint_bitmap_window(self.pixmap, rect, &image, [sx, sy, dx, dy], [0, 0], quality, blend_mode);
+                }
+                return true;
+            }
+        }
         let Some(pieces) = bitmap_window_pieces([left, top, right, bottom], limit, |[l, t, r, b]| {
             let [a, c] = interval(l, r, dx, sx, w);
             let [d, e] = interval(t, b, dy, sy, h);
@@ -6775,6 +6798,11 @@ impl Renderer<'_> {
                         self.draw_turned_windows(&sk, png, *width_px, *height_px,
                             full, level, blend, bytes, fine, sharpen).is_some()
                     } else { false };
+                    raster_probe::record(png.buffer_id(), |c| {
+                        c.draws += 1;
+                        c.stable_draws += u64::from(self.flags.stable_pan_tile);
+                        c.windows += u64::from(drawn);
+                    });
                     if required && !drawn {
                         // Discard this frame, never retry a failed tile as an
                         // unbounded full decode or publish a partial image.
@@ -16000,6 +16028,78 @@ mod tests {
             doc.layer_mut(layer).unwrap().shapes.push(s);
         }
         (doc, page)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "64 MP native source cache regression"]
+    fn stable_pan_reuses_source_across_zoom_and_vector_edits() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 8000, 8000);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            let mut writer = encoder.write_header().unwrap();
+            let pattern: Vec<_> = (0..8_000_000usize)
+                .map(|i| ((i / 1000 / 17 + i % 1000 / 3) % 2) as u8 * 255).collect();
+            writer.write_image_data(&pattern).unwrap();
+            writer.finish().unwrap();
+        }
+        let png: tracedraw_core::SharedBytes = bytes.into();
+        let probe = RasterProbe::new(&png);
+        let mut bitmap = Shape::new(ShapeId(701), ShapeKind::Bitmap {
+            rect: Rect::new(0., 0., 8000., 8000.), width_px: 8000, height_px: 8000,
+            png, fx: None,
+        });
+        bitmap.stroke = None;
+        let mut vector = Shape::new(ShapeId(702), ShapeKind::Rect {
+            rect: Rect::new(40., 7900., 80., 7950.), radius: 0., corners: None,
+        });
+        vector.stroke = None;
+        vector.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+        let (doc, page) = doc_with(vec![bitmap, vector]);
+        let doc = Arc::new(doc);
+        let prepared = ProgressivePage::new_stable_pan(doc.clone(), page);
+        let cancel = AtomicBool::new(false);
+        let draw = |doc: &Document, prepared: &ProgressivePage, zoom: f64, x: f64| {
+            let opts = RenderOptions {
+                width: 240, height: 160,
+                view: ViewTransform { zoom, origin_x: -x, origin_y: 8000. * zoom, stretch_y: 1.0 },
+                ..Default::default()
+            };
+            let patch = render_pan_patches_prepared(doc, page, &opts, &[[0, 0, 240, 160]],
+                &cancel, Some(prepared), |_, _| {}).unwrap().remove(0);
+            let normal = render_page_cancellable(doc, page, &opts, &cancel).unwrap();
+            assert!(patch.data() == normal.data(), "different pixels at {zoom}, {x}");
+            eprintln!("zoom={zoom} x={x} {:?}", probe.snapshot());
+            assert_eq!(probe.snapshot().tile_png_reads, 1);
+            assert_eq!(probe.snapshot().image_png_reads, 0);
+            patch
+        };
+        let first = draw(&doc, &prepared, 1., 0.);
+        assert!(probe.snapshot().stable_draws > 0 && probe.snapshot().windows > 0);
+        let other = draw(&doc, &prepared, 1., 768.);
+        assert!(first.data() != other.data());
+        draw(&doc, &prepared, 0.25, 0.);
+        draw(&doc, &prepared, 0.125, 0.);
+        assert!(probe.snapshot().stores_from_cache > 0 && probe.snapshot().levels_from_tiles > 0);
+        let back = draw(&doc, &prepared, 1., 0.);
+        assert!(first.data() == back.data());
+        let before_edit = probe.snapshot();
+        let mut edited = (*doc).clone();
+        edited.pages[0].layers[0].shapes[1].fill = Fill::Solid(Color::rgb8(0, 0, 255));
+        let edited = Arc::new(edited);
+        let next = ProgressivePage::new_stable_pan(edited.clone(), page);
+        let changed = draw(&edited, &next, 1., 0.);
+        assert!(first.data() != changed.data());
+        assert_eq!(first.pixel(130, 125), changed.pixel(130, 125));
+        let warm = probe.snapshot();
+        assert_eq!(warm.inflations, before_edit.inflations);
+        let renewed = ProgressivePage::new_stable_pan(doc.clone(), page);
+        let restored = draw(&doc, &renewed, 1., 0.);
+        assert!(first.data() == restored.data());
+        assert_eq!(probe.snapshot().inflations, warm.inflations);
     }
 
     #[test]

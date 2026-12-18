@@ -32,7 +32,7 @@ pub(super) struct Direct {
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
     undo_pixels: ReturnSlot,
-    stationary: Option<PendingStationary>,
+    stationary: Option<Arc<PendingStationary>>,
     detail: Option<Box<Raster>>,
     // Moving Canvas into the next revision must not lose the identity
     // of the detail pixels still displayed by the bridge.
@@ -429,7 +429,7 @@ pub(super) struct UnderlaySeed {
     certified: Option<(std::sync::Weak<Document>, Translation)>,
     crop: Option<[u32; 4]>,
     grid: Option<tracedraw_render::DamageGrid>,
-    stationary: Option<Arc<tracedraw_render::StationaryUnderlay>>,
+    stationary: Option<Arc<PendingStationary>>,
     incoming: ReturnSlot,
     outgoing: ReturnSlot,
     doc: Arc<Document>,
@@ -464,7 +464,9 @@ impl UnderlaySeed {
             grid: raster.progressive_page.as_ref().filter(|p| p.matches(&doc, key.page))
                 .and_then(|p| p.damage_grid()),
             doc, key: key.clone(), area: raster.page_rect?, pixels: pixels.clone(), crop: None,
-            stationary: old.stationary.take().and_then(|s| s.ready.get().cloned()),
+            // A provisional handoff can be deferred. Keep the slot alive for
+            // the retry and read it only when the damage worker needs it.
+            stationary: old.stationary.clone(),
             incoming: old.undo_pixels.clone(), outgoing: Default::default(),
         })
     }
@@ -605,8 +607,20 @@ impl UnderlaySeed {
         let envelope = u64::from(right - left) * u64::from(end - start);
         let batch = if envelope > touched.saturating_mul(4) { 1 } else { areas.len() };
         let [w, h] = image.size;
-        let stationary = self.stationary.as_ref()
-            .and_then(|base| base.translated(&source, doc, location, opts, cancel));
+        // No wait on the UI or worker. A return patch above has priority.
+        let ready = self.stationary.as_ref().and_then(|slot| slot.ready.get());
+        let stationary = ready.and_then(|base| base.translated(&source, doc, location, opts, cancel));
+        if super::edge_trace_enabled() {
+            let state = match (&self.stationary, ready, &stationary) {
+                (None, _, _) => "absent",
+                (_, None, _) => "pending_or_failed",
+                (_, _, None) => "rejected",
+                _ => "used",
+            };
+            log::info!(target: "tracedraw::edge_trace",
+                "stationary commit state={state} location={location:?} size={}x{} paper={} view={:?}",
+                opts.width, opts.height, opts.paper, opts.view);
+        }
         for regions in areas.chunks(batch) {
             let rendered;
             let (tile, ox, oy) = if let Some(tile) = &stationary {
@@ -773,17 +787,30 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         cpu.quality.transparent_base = false;
         assert!(stationary_options(&cpu, &drag, viewport).is_none());
         drag.revision = cpu.revision;
-        let paper = stationary_options(&cpu, &drag, viewport).unwrap();
+        // Fractional UI edges, a 30-pixel CPU margin and a larger drag
+        // margin must yield exactly the committed unpadded viewport.
+        let fractional = Rect::from_min_max(pos2(0.2, 0.2), pos2(886.88, 493.28));
+        let paper = stationary_options(&cpu, &drag, fractional).unwrap();
+        assert_eq!((paper.width, paper.height), (1109, 617));
+        assert_ne!((fractional.width() * cpu.ppp).round() as u32, paper.width);
         assert!(paper.paper);
         assert_eq!(paper.view, camera.view);
         let on_paper = |doc: &Document| {
             super::to_image(&tracedraw_render::render_page(doc, page, &paper).unwrap(), None)
         };
         let mut opaque = test_seed(old.clone(), Arc::new(on_paper(&old)), page, cpu.revision);
-        opaque.stationary = Some(Arc::new(tracedraw_render::StationaryUnderlay::prepare(
+        let slot = Arc::new(PendingStationary::default());
+        opaque.stationary = Some(slot.clone());
+        // A speculative handoff dropped before publication must not cancel
+        // the final consumer. Publish after the final seed has been cloned.
+        let worker = opaque.clone();
+        drop(opaque);
+        assert!(!slot.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        let base = tracedraw_render::StationaryUnderlay::prepare(
             &old, page, &paper, ShapeId(42), &cancel, None,
-        ).unwrap()));
-        let (placed, path) = opaque.update(&new, &paper, &cancel, None).unwrap();
+        ).unwrap();
+        assert!(slot.ready.set(Arc::new(base)).is_ok());
+        let (placed, path) = worker.update(&new, &paper, &cancel, None).unwrap();
         assert_eq!(path, "stationary");
         assert!(placed.pixels == on_paper(&new).pixels);
         cpu.draft = true;
@@ -796,7 +823,9 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
             &old, page, &opts, ShapeId(42), &cancel, None,
         ).unwrap();
         let mut fast = first.clone();
-        fast.stationary = Some(Arc::new(base));
+        let slot = Arc::new(PendingStationary::default());
+        assert!(slot.ready.set(Arc::new(base)).is_ok());
+        fast.stationary = Some(slot);
         let (placed, path) = fast.update(&new, &opts, &cancel, Some(&prepared)).unwrap();
         assert_eq!(path, "stationary");
         assert_eq!(placed.pixels, render(&new).pixels);
@@ -944,6 +973,7 @@ fn transferred_bitmap_matches_only_the_original_window() {
     assert_eq!(Arc::strong_count(&doc), 1);
 }
 
+#[derive(Default)]
 struct PendingStationary {
     ready: Arc<std::sync::OnceLock<Arc<tracedraw_render::StationaryUnderlay>>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -965,7 +995,9 @@ fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Optio
     {
         return None;
     }
-    let size = rect.size() * seed.ppp;
+    // Match Raster::texture and Direct::frame. Rounding the extent alone
+    // loses edge pixels when the logical viewport starts between pixels.
+    let size = whole_device_pixels(rect, seed.ppp).size() * seed.ppp;
     let (width, height) = (size.x.round() as u32, size.y.round() as u32);
     if width > seed.size.0 || height > seed.size.1
         || !(1..=1024 * 1024).contains(&(u64::from(width) * u64::from(height)))
@@ -1040,7 +1072,7 @@ impl Direct {
         let prepared = raster.progressive_page.as_ref().filter(|p| p.matches(doc, page))
             .map(Arc::downgrade);
         let doc = Arc::downgrade(doc);
-        let slot = PendingStationary { ready: Default::default(), cancel: Default::default() };
+        let slot = Arc::new(PendingStationary::default());
         let ready = slot.ready.clone();
         let cancel = slot.cancel.clone();
         self.stationary = Some(slot);
@@ -1052,12 +1084,11 @@ impl Direct {
             );
             drop(prepared);
             drop(doc);
+            let published = result.is_some_and(|pixels| ready.set(Arc::new(pixels)).is_ok());
             if super::edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace",
-                    "underlay stationary prepared={} id={id:?} paper={paper}", result.is_some());
-            }
-            if let Some(pixels) = result {
-                let _ = ready.set(Arc::new(pixels));
+                    "underlay stationary prepared={published} id={id:?} paper={paper} size={}x{} view={:?}",
+                    opts.width, opts.height, opts.view);
             }
         })
     }

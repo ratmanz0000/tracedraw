@@ -583,11 +583,15 @@ pub(crate) struct PickBlocks {
     #[cfg(not(target_arch = "wasm32"))]
     warm: Option<PickWarmup>,
     version: (u64, u64),
+    group: Option<GroupPickGrid>,
     grids: std::collections::HashMap<tracedraw_core::LayerId, Option<PickGrid>>,
     // Share with the iterator so a nested pick cannot invalidate its results.
     hits: std::sync::Arc<Vec<usize>>,
     bounds: std::collections::HashMap<(tracedraw_core::LayerId, usize), (Option<Rect>, Option<Rect>)>,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+type WarmGrids = Vec<(tracedraw_core::LayerId, PickGrid)>;
 
 #[cfg(not(target_arch = "wasm32"))]
 type WarmBounds = std::collections::HashMap<crate::app::BoundsCacheKey, Rect>;
@@ -598,7 +602,7 @@ struct PickWarmup {
     page: tracedraw_core::PageId,
     revision: u64,
     alive: std::sync::Arc<()>,
-    result: Option<std::sync::mpsc::Receiver<WarmBounds>>,
+    result: Option<std::sync::mpsc::Receiver<(WarmBounds, WarmGrids)>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -620,12 +624,23 @@ impl App {
                 }
                 if let Some(rx) = &job.result {
                     match rx.try_recv() {
-                        Ok(bounds) => {
+                        Ok((bounds, grids)) => {
                             let mut cache = self.visual_cache.borrow_mut();
                             self.refresh_visual_cache(&mut cache);
                             if cache.1.len() < bounds.len() {
                                 cache.1 = bounds;
                             }
+                            drop(cache);
+                            job.result = None;
+                            if index.version != (document, revision) {
+                                index.bounds.clear();
+                                index.grids.clear();
+                                index.version = (document, revision);
+                            }
+                            for (layer, grid) in grids {
+                                index.grids.entry(layer).or_insert(Some(grid));
+                            }
+                            return;
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => return,
                         Err(_) => {}
@@ -644,29 +659,63 @@ impl App {
             let doc = self.engine.shared_document();
             let (tx, rx) = std::sync::mpsc::channel();
             let alive = std::sync::Arc::downgrade(&job.alive);
+            let viewport = Rect::from_points(self.view.to_page(self.canvas_rect.min),
+                self.view.to_page(self.canvas_rect.max));
             if std::thread::Builder::new().name("pick-bounds".into()).spawn(move || {
                 use crate::app::BoundsCacheKey;
                 let Ok(layers) = doc.layers_for_page(page) else { return };
                 let mut bounds = WarmBounds::new();
                 if bounds.try_reserve(count).is_err() { return; }
+                let mut grids = Vec::new();
                 for layer in layers.into_iter().filter(|l| l.visible && !l.locked) {
-                    for s in layer.shapes.iter().filter(|s| s.visible && !s.locked) {
+                    let n = layer.shapes.len();
+                    let split = if n >= PICK_GRID_MIN { (n / PICK_BLOCK - 1) * PICK_BLOCK } else { 0 };
+                    let mut boxes = Vec::new();
+                    let split = if boxes.try_reserve_exact(split).is_ok() { split } else { 0 };
+                    let mut visible = false;
+                    for (i, s) in layer.shapes.iter().enumerate() {
+                        if i < split { boxes.push(UNBOUNDED_PICK); }
+                        if !s.visible || s.locked { continue; }
                         if alive.strong_count() == 0 { return; }
                         if Self::holds_symbol_instance(s) { continue; }
                         if !s.has_live_effects() {
                             if let Some(uid) = s.uid {
-                                bounds.insert(BoundsCacheKey::Plain(uid.0), s.bounds());
+                                let b = s.bounds();
+                                bounds.insert(BoundsCacheKey::Plain(uid.0), b);
+                                if i < split {
+                                    let (_, reach) = Self::pick_reach_from_bounds(s, b)
+                                        .unwrap_or((UNBOUNDED_PICK, None));
+                                    if let Some(r) = reach {
+                                        visible |= r.x0 <= viewport.x1 && r.x1 >= viewport.x0
+                                            && r.y0 <= viewport.y1 && r.y1 >= viewport.y0;
+                                        if let Some(slot) = boxes.last_mut() { *slot = r; }
+                                    }
+                                }
                             }
                         } else if matches!(s.kind, ShapeKind::Rect { .. }
                             | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. })
                             && matches!(s.effects.as_slice(), [tracedraw_core::live::Effect::Contour { .. }])
                         {
-                            bounds.insert(BoundsCacheKey::Visual(s.id), s.visual_bounds());
+                            let b = s.visual_bounds();
+                            bounds.insert(BoundsCacheKey::Visual(s.id), b);
+                            if i < split {
+                                if let Some((_, Some(r))) = Self::pick_reach_from_bounds(s, b) {
+                                    if let Some(slot) = boxes.last_mut() { *slot = r.union(s.bounds()); }
+                                }
+                            }
                         }
                     }
+                    if alive.strong_count() == 0 { return; }
+                    if visible { grids.push((layer.id, boxes)); }
                 }
+                // Never retain a document snapshot while constructing WideGrid.
                 drop(doc);
-                let _ = tx.send(bounds);
+                let mut ready = WarmGrids::new();
+                for (layer, boxes) in grids {
+                    if alive.strong_count() == 0 { return; }
+                    if let Some(grid) = PickGrid::from_boxes(boxes) { ready.push((layer, grid)); }
+                }
+                let _ = tx.send((bounds, ready));
             }).is_ok() {
                 job.result = Some(rx);
             }
@@ -681,7 +730,7 @@ fn stale_pick_warmup_cannot_replace_current_geometry() {
     let mut app = App::headless();
     app.warm_pick_geometry();
     let (tx, rx) = std::sync::mpsc::channel();
-    tx.send([(crate::app::BoundsCacheKey::Plain(0), Rect::ZERO)].into_iter().collect()).unwrap();
+    tx.send(([(crate::app::BoundsCacheKey::Plain(0), Rect::ZERO)].into_iter().collect(), Vec::new())).unwrap();
     app.pick_blocks.borrow_mut().warm.as_mut().unwrap().result = Some(rx);
     app.new_shape(ShapeKind::Rect {
         rect: Rect::new(0., 0., 10., 10.), radius: 0., corners: None,
@@ -696,6 +745,7 @@ impl App {
     // A group can follow several moves and history steps without any
     // intervening hit test. The engine certifies just the most recent step.
     pub(crate) fn advance_pick_after_move(&self) {
+        self.advance_selection_locks();
         let now = self.engine.revision();
         let Some(before) = now.checked_sub(1) else { return };
         let Some(change) = self.engine.move_change_since(before) else { return };
@@ -751,7 +801,16 @@ impl App {
             }
             if keep_blocks {
                 blocks.bounds.retain(|&(id, block), _| id != layer || block < first / PICK_BLOCK);
-                blocks.grids.remove(&layer);
+                // Grouping entirely within the unindexed front does not
+                // change the grid prefix if both splits have the same length.
+                let n = l.shapes.len();
+                let split = (n / PICK_BLOCK).saturating_sub(1) * PICK_BLOCK;
+                if first < split || split == 0 || !blocks.grids.get(&layer)
+                    .and_then(Option::as_ref).is_some_and(|g|
+                        g.grid.bound(split - 1).is_some() && g.grid.bound(split).is_none())
+                {
+                    blocks.grids.remove(&layer);
+                }
                 blocks.version.1 = now;
             }
             return;
@@ -849,6 +908,14 @@ const PICK_GRID_MIN: usize = 8 * PICK_BLOCK;
 // send them to the exact tests. No second list to merge on pointer moves.
 const UNBOUNDED_PICK: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
 
+struct GroupPickGrid {
+    version: (u64, u64),
+    id: ShapeId,
+    transform: Affine,
+    count: usize,
+    grid: Option<PickGrid>,
+}
+
 struct PickGrid {
     grid: kurbo::WideGrid<'static>,
     space: tracedraw_core::geometry::GridSpace,
@@ -859,6 +926,10 @@ impl PickGrid {
         let mut boxes = Vec::new();
         boxes.try_reserve_exact(shapes.len()).ok()?;
         boxes.extend(shapes.iter().map(|s| app.grid_pick_bounds(s)));
+        Self::from_boxes(boxes)
+    }
+
+    fn from_boxes(mut boxes: Vec<Rect>) -> Option<Self> {
         let hull = boxes.iter().copied().filter(|b| *b != UNBOUNDED_PICK).reduce(|a, b| a.union(b))?;
         let space = tracedraw_core::geometry::GridSpace::new(hull, boxes.len())?;
         for b in &mut boxes {
@@ -939,6 +1010,24 @@ fn grid_pick_scene() -> (App, Vec<ShapeId>) {
     app.view.zoom = 4.;
     app.wireframe = false;
     (app, ids)
+}
+
+#[test]
+fn pick_grid_group_keeps_draw_order_and_respects_parent_translation() {
+    let app = App::headless();
+    let children: Vec<_> = (0..PICK_GRID_MIN).map(|i| {
+        let x = (i / 2) as f64 * 50.;
+        tracedraw_core::Shape::new(ShapeId(100 + i as u64), ShapeKind::Rect {
+            rect: Rect::new(x, 0., x + 10., 10.), radius: 0., corners: None,
+        })
+    }).collect();
+    let mut g = tracedraw_core::Shape::new(ShapeId(1), ShapeKind::Group { children });
+    let hit = |g| app.children_hit(g, Point::new(50., 5.), 0.1)
+        .iter().map(|c| c.id).collect::<Vec<_>>();
+    assert_eq!(hit(&g), [ShapeId(103), ShapeId(102)]);
+    assert!(app.pick_blocks.borrow().group.as_ref().unwrap().grid.is_some());
+    g.transform = Affine::translate((50., 0.));
+    assert_eq!(hit(&g), [ShapeId(101), ShapeId(100)]);
 }
 
 #[test]
@@ -1083,6 +1172,12 @@ impl App {
                 | Effect::Grain { .. }] if simple => self.visual_bounds(shape),
             _ => self.plain_bounds_cached(shape)?,
         };
+        Self::pick_reach_from_bounds(shape, b)
+    }
+
+    fn pick_reach_from_bounds(shape: &tracedraw_core::Shape, b: Rect) -> Option<(Rect, Option<Rect>)> {
+        let simple = matches!(shape.kind, ShapeKind::Rect { .. }
+            | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. });
         let half = outline_reach(shape, shape.transform);
         let body = b.inflate(half, half);
         if !body.is_finite() || b.x0 > b.x1 || b.y0 > b.y1 {
@@ -1101,9 +1196,11 @@ impl App {
 
     fn grid_pick_bounds(&self, s: &tracedraw_core::Shape) -> Rect {
         if !s.visible {
-            return Rect::ZERO;
+            return UNBOUNDED_PICK;
         }
-        self.pick_reach(s).and_then(|(_, combined)| combined).unwrap_or(UNBOUNDED_PICK)
+        self.pick_reach(s).and_then(|(_, combined)| combined)
+            .map(|r| if s.has_live_effects() { r.union(s.bounds()) } else { r })
+            .unwrap_or(UNBOUNDED_PICK)
     }
 
     fn pick_block_bounds(&self, block: &[tracedraw_core::Shape]) -> (Option<Rect>, Option<Rect>) {
@@ -1132,6 +1229,23 @@ impl App {
         }
     }
 
+    // Shared broad phase. Callers keep their own visibility, locking,
+    // symmetry and precision rules. Include the entire unindexed front.
+    pub(crate) fn indexed_pick_slots(
+        &self, layer: &tracedraw_core::Layer, area: Rect,
+    ) -> Option<Vec<usize>> {
+        let n = layer.shapes.len();
+        if self.symmetry_edit.is_some() || !(PICK_GRID_MIN..=1 << 24).contains(&n)
+            || !area.is_finite() || !self.sync_pick_revision() { return None; }
+        let split = (n / PICK_BLOCK - 1) * PICK_BLOCK;
+        let hits = self.grid_hits(layer.id, layer.shapes.get(..split)?, area)?;
+        let mut slots = Vec::new();
+        slots.try_reserve(hits.len() + n - split).ok()?;
+        slots.extend_from_slice(hits.as_slice());
+        slots.extend(split..n);
+        Some(slots)
+    }
+
     fn grid_hits(
         &self,
         layer: tracedraw_core::LayerId,
@@ -1157,9 +1271,7 @@ impl App {
     }
 
     // Front to back for point picks, reversed for region selection.
-    fn pick_window(&self, area: Rect, mode: PickMode)
-        -> impl DoubleEndedIterator<Item = &tracedraw_core::Shape>
-    {
+    fn sync_pick_revision(&self) -> bool {
         let version = (self.engine.instance(), self.engine.revision());
         let mut enabled = self.symmetry_edit.is_none();
         if let Ok(mut cache) = self.pick_blocks.try_borrow_mut() {
@@ -1178,6 +1290,13 @@ impl App {
         } else {
             enabled = false;
         }
+        enabled
+    }
+
+    fn pick_window(&self, area: Rect, mode: PickMode)
+        -> impl DoubleEndedIterator<Item = &tracedraw_core::Shape>
+    {
+        let enabled = self.sync_pick_revision();
         let read = mode == PickMode::Read;
         let include_locked = read || mode == PickMode::Locked;
         self.page_layers().into_iter().rev()
@@ -1543,7 +1662,7 @@ impl App {
         // A clip frame's parts are its contents, where the frame shows
         // them (#2157): a click in a focused clip frame took the clip
         // frame itself, so nothing inside it could be picked or edited.
-        if let Some(f) = self.focus_shape_on_page() {
+        if let Some(f) = self.focused_pick_group() {
             return match &f.kind {
                 ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. } => self
                     .children_hit(&f, p, tol)
@@ -1645,7 +1764,7 @@ impl App {
 
     fn pick_with_object(&self, p: Point) -> (Option<ShapeId>, Option<ShapeId>) {
         crate::frame_mark("before object pick");
-        if self.focus_shape_on_page().is_some() || self.symmetry_edit.is_some() {
+        if self.focus_target().is_some() || self.symmetry_edit.is_some() {
             let hit = self.hit_test(p);
             crate::frame_mark("object hit test");
             return (hit, hit);
@@ -1908,6 +2027,51 @@ impl App {
         })
     }
 
+    // Child bounds are already in page space. Never put them in the layer
+    // cache keyed by child UID, which would conflate different transforms.
+    fn group_slots(
+        &self, g: &tracedraw_core::Shape, children: &[tracedraw_core::Shape], area: Rect,
+    ) -> Option<Vec<usize>> {
+        if !(PICK_GRID_MIN..=1 << 24).contains(&children.len())
+            || self.symmetry_edit.is_some() || !area.is_finite() { return None; }
+        let mut cache = self.pick_blocks.try_borrow_mut().ok()?;
+        let version = (self.engine.instance(), self.engine.revision());
+        if !cache.group.as_ref().is_some_and(|entry| entry.version == version && entry.id == g.id
+            && entry.count == children.len() && entry.transform == g.transform)
+        {
+            let mut boxes = Vec::new();
+            boxes.try_reserve_exact(children.len()).ok()?;
+            for s in children {
+                let b = if !s.has_live_effects() && matches!(s.kind,
+                    ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. })
+                {
+                    let mut placed = s.clone();
+                    placed.transform_by(g.transform);
+                    Self::pick_reach_from_bounds(&placed, placed.bounds())
+                        .map_or(UNBOUNDED_PICK, |(body, _)| body)
+                } else { UNBOUNDED_PICK };
+                boxes.push(b);
+            }
+            cache.group = Some(GroupPickGrid {
+                version, id: g.id, transform: g.transform, count: children.len(),
+                grid: PickGrid::from_boxes(boxes),
+            });
+        }
+        let index = cache.group.as_ref()?.grid.as_ref()?;
+        let mut hits = Vec::new();
+        index.grid.query(index.space.map(area), &mut hits);
+        Some(hits)
+    }
+
+    fn focused_pick_group(&self) -> Option<std::borrow::Cow<'_, tracedraw_core::Shape>> {
+        let id = self.focus_target()?;
+        if let Ok((_, s)) = self.doc().shape(id) {
+            return Some(std::borrow::Cow::Borrowed(s));
+        }
+        self.focus_shape_on_page().map(std::borrow::Cow::Owned)
+    }
+
+
     /// The children of a group (`g` in page space) that are under `p`, top
     /// first, each in page space; a child group counts only where one of
     /// its own objects is. The children of a clip frame are its contents,
@@ -1930,9 +2094,9 @@ impl App {
             }
             _ => return Vec::new(),
         };
-        children
-            .iter()
-            .rev()
+        let hits = self.group_slots(g, children, Rect::from_points(p, p).inflate(tol, tol));
+        (0..hits.as_ref().map_or(children.len(), Vec::len)).rev()
+            .filter_map(|i| children.get(match &hits { Some(v) => *v.get(i)?, None => i }))
             .filter(|c| c.visible && !c.locked)
             .map(|c| {
                 let mut c = c.clone();
@@ -2344,7 +2508,15 @@ impl App {
         // A group in focus (entered with a double click): the box takes
         // the objects inside it, not the whole group (#4600).
         let focused = if members.is_none() {
-            self.focus_group_members_on_page()
+            self.focused_pick_group().and_then(|g| {
+                let ShapeKind::Group { children } = &g.kind else { return None };
+                let hits = self.group_slots(&g, children, region.bounds());
+                Some((0..hits.as_ref().map_or(children.len(), Vec::len))
+                    .filter_map(|i| children.get(match &hits { Some(v) => *v.get(i)?, None => i }))
+                    .filter(|c| c.visible && !c.locked)
+                    .map(|c| { let mut c = c.clone(); c.transform_by(g.transform); c })
+                    .collect::<Vec<_>>())
+            })
         } else {
             None
         };

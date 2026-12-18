@@ -8443,17 +8443,21 @@ pub struct Document {
 /// The layer (counted as [`Document::all_layers`] gives them) and the
 /// place among its objects of the object [`Document::find_shape`] found
 /// last. Only a hint: a lookup checks the object there first and walks
-/// the drawing when it is not the one, so a stale hint costs nothing.
+/// the drawing when it is not the one, so stale slots can never return a different object.
 ///
 /// It also keeps where each object on a layer was when the drawing was
-/// last walked ([`FindHint::tops`]), checked on use like the hint: the
+/// last walked ([`FindHint::top`]), checked on use like the hint: the
 /// objects of a large selection looked up out of drawing order
 /// (Distribute, Align) each walked the drawing again.
 #[derive(Debug, Default)]
 pub struct FindHint(
     std::sync::atomic::AtomicU64,
-    std::sync::Mutex<std::collections::HashMap<ShapeId, (u32, u32)>>,
+    std::sync::Arc<std::sync::RwLock<TopSlots>>,
+    std::sync::atomic::AtomicBool,
 );
+
+type TopSlots = std::collections::HashMap<ShapeId, (u32, u32)>;
+
 
 impl FindHint {
     fn get(&self) -> (usize, usize) {
@@ -8470,17 +8474,32 @@ impl FindHint {
 impl FindHint {
     /// Where the object on a layer `id` was last seen, if it was.
     fn top(&self, id: ShapeId) -> Option<(usize, usize)> {
-        let map = self.1.lock().ok()?;
+        let map = self.1.try_read().ok()?;
         map.get(&id).map(|&(k, i)| (k as usize, i as usize))
     }
 
-    /// Note where each object on the layers `layers` is now.
-    fn note_tops<'a>(&self, layers: impl Iterator<Item = &'a Layer>) {
-        let Ok(mut map) = self.1.lock() else {
-            return;
-        };
+    /// Keep the index advisory. Clones and Undo snapshots share it without
+    /// copying or pinning any geometry. A public edit can reorder any layer,
+    /// so both lookup paths check the actual ID and never trust negative hits.
+    fn note_top(&self, doc: &Document, id: ShapeId, k: usize, i: usize, promote: bool) {
+        let Ok(mut map) = self.1.try_write() else { return };
+        if !map.is_empty() {
+            // Repair just this slot after insertions and reorders. Bound
+            // growth even when unrelated snapshots keep creating fresh IDs.
+            if map.len() < map.capacity() || map.contains_key(&id) {
+                map.insert(id, (k as u32, i as u32));
+                return;
+            }
+        } else if !promote {
+            // A single random pick or a local walk should pay no build cost.
+            if k == 0 && i < 256 || !self.2.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+        }
+        let count = doc.all_layers().map(|l| l.shapes.len()).sum::<usize>();
         map.clear();
-        for (k, layer) in layers.enumerate() {
+        if map.try_reserve(count).is_err() { return; }
+        for (k, layer) in doc.all_layers().enumerate() {
             for (i, s) in layer.shapes.iter().enumerate() {
                 map.insert(s.id, (k as u32, i as u32));
             }
@@ -8492,6 +8511,7 @@ impl Clone for FindHint {
     fn clone(&self) -> Self {
         FindHint(
             std::sync::atomic::AtomicU64::new(self.0.load(std::sync::atomic::Ordering::Relaxed)),
+            self.1.clone(),
             Default::default(),
         )
     }
@@ -9495,8 +9515,15 @@ impl Document {
                 }
             }
         }
+        if let Some((k, i)) = self.find_hint.top(id) {
+            if self.nth_layer(k).and_then(|l| l.shapes.get(i)).is_some_and(|s| s.id == id) {
+                self.find_hint.set(k, i);
+                return Some((k, i));
+            }
+        }
         for (k, layer) in self.all_layers().enumerate() {
             if let Some(i) = layer.shapes.iter().position(|s| s.id == id) {
+                self.find_hint.note_top(self, id, k, i, false);
                 self.find_hint.set(k, i);
                 return Some((k, i));
             }
@@ -9579,10 +9606,8 @@ impl Document {
                 .find_map(|(i, s)| find(s).map(|found| (i, found)))
             {
                 self.find_hint.set(k, i);
-                // An object on a layer that was not where it was last
-                // seen: note where they all are now, for the next ones.
                 if layer.shapes[i].id == id {
-                    self.find_hint.note_tops(self.all_layers());
+                    self.find_hint.note_top(self, id, k, i, true);
                 }
                 return Some((k, i, found));
             }
@@ -10749,6 +10774,31 @@ mod index_keys {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn indexed_layer_lookup_validates_slots_across_clone_mutation_and_removal() {
+        let mut doc = Document::default();
+        let ids: Vec<_> = (0..320).map(|_| doc.ids_mut().shape()).collect();
+        for &id in &ids {
+            doc.pages[0].layers[0].shapes.push(Shape::new(id, ShapeKind::Rect {
+                rect: crate::Rect::new(0., 0., 1., 1.), radius: 0., corners: None,
+            }));
+        }
+        assert_eq!(doc.locate(ids[310]).unwrap().1, 310);
+        assert!(doc.find_hint.top(ids[260]).is_none());
+        assert_eq!(doc.locate(ids[280]).unwrap().1, 280);
+        assert_eq!(doc.find_hint.top(ids[260]), Some((0, 260)));
+        let snapshot = doc.clone();
+        assert!(std::sync::Arc::ptr_eq(&snapshot.find_hint.1, &doc.find_hint.1));
+        doc.pages[0].layers[0].shapes.swap(260, 10);
+        doc.shape_mut(ids[260]).unwrap().1.opacity = 0.4;
+        assert_eq!(doc.pages[0].layers[0].shapes[10].opacity, 0.4);
+        assert_eq!(snapshot.locate(ids[260]).unwrap().1, 260);
+        doc.pages[0].layers[0].shapes.remove(10);
+        assert!(doc.locate(ids[260]).is_err());
+        assert_eq!(doc.shape(ids[10]).unwrap().1.id, ids[10]);
+        assert_eq!(snapshot.find_shape(ids[260]).unwrap().id, ids[260]);
+    }
 
     /// Only the lines a painted span reaches are looked at (#6081), and
     /// the rectangles are those every line looked at gave, in the same
