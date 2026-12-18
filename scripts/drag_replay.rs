@@ -18,7 +18,13 @@ pub fn feed(ctx: &egui::Context, raw: &mut egui::RawInput) {
     }
     PATH.with(|path| {
         raw.events.retain(|event| {
-            if let Event::Key { key, pressed, .. } = event {
+            if let Event::Key { key, pressed, repeat, modifiers, .. } = event {
+                // Only the two history keys used by the isolated replay driver.
+                // Keep the original event and normal menu routing intact.
+                if matches!(key, Key::F7 | Key::F8) {
+                    eprintln!("drag replay history key={key:?} pressed={pressed} repeat={repeat} modified={} focused={}",
+                        *modifiers != egui::Modifiers::NONE, raw.focused);
+                }
                 let (group, reverse) = match key {
                     Key::F9 => (false, false),
                     Key::F10 => (false, true),

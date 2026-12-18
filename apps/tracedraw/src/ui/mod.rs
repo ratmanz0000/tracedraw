@@ -575,13 +575,43 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             &[("name", &crate::ui::propbar::bar_command_name(&id))],
         );
     }
+    // Only the isolated replay's two history keys. Never log typed input.
+    #[cfg(not(target_arch = "wasm32"))]
+    let trace_history_keys = crate::raster::edge_trace_enabled()
+        && ctx.input(|i| i.key_pressed(egui::Key::F7) || i.key_pressed(egui::Key::F8))
+        && std::env::var_os("TRACEDRAW_REPLAY_DRAG").as_deref() == Some(std::ffi::OsStr::new("1"));
+    #[cfg(not(target_arch = "wasm32"))]
+    if trace_history_keys {
+        log::info!(target: "tracedraw::edge_trace",
+            "history input window={} field={} menu={} dialog={} preview={} macro={} editing={}",
+            ctx.input(|i| i.focused), ctx.egui_wants_keyboard_input(), keynav::takes_keys(&ctx),
+            !matches!(app.dialog, dialogs::Dialog::None), app.fullscreen_preview, app.macros.modal(),
+            app.text_edit.is_some() || app.table_edit.is_some() || app.pixel_edit.is_some());
+    }
     if !app.fullscreen_preview {
         keynav::frame(&ctx, app.shortcut_editor.capture.is_some());
         app.keyboard(&ctx);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if trace_history_keys {
+        log::info!(target: "tracedraw::edge_trace",
+            "history route menu={} field={} deferred={} pending={}",
+            keynav::takes_keys(&ctx), ctx.egui_wants_keyboard_input(), !app.deferred_keys.is_empty(),
+            matches!(app.pending_command.as_deref(), Some("menu.edit.undo" | "menu.edit.redo")));
+    }
     // A menu command run by a shortcut of the user's.
     if let Some(cmd) = app.pending_command.take() {
-        if !menus::run_command(app, &ctx, &cmd) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let trace_history = (matches!(cmd.as_str(), "menu.edit.undo" | "menu.edit.redo")
+            && crate::raster::edge_trace_enabled()).then(|| (app.engine.revision(), std::time::Instant::now()));
+        let fired = menus::run_command(app, &ctx, &cmd);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((before, start)) = trace_history {
+            log::info!(target: "tracedraw::edge_trace",
+                "history menu command={cmd} fired={fired} before={before} after={} elapsed_us={}",
+                app.engine.revision(), start.elapsed().as_micros());
+        }
+        if !fired {
             app.status = crate::i18n::trf("status.command_unavailable", &[("name", &tr(&cmd))]);
         }
     }

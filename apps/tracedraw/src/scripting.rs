@@ -41,6 +41,10 @@ struct HostInner {
     layer: Option<LayerId>,
     selection: Vec<ShapeId>,
     preview_failed: bool,
+    // Only the synchronous host can commit a final group without building
+    // its preview. Any subsequent drawing access materializes it first.
+    defer_group: bool,
+    pending_group: bool,
     commands: Vec<Command>,
     /// The commands before this one are not changes of the drawing the
     /// macro works on (`Document.Dirty` after `Duplicate`, #4512).
@@ -552,6 +556,8 @@ fn host_for(app: &App, trust: Trust) -> HostInner {
         layer: app.active_layer(),
         selection: app.selection.clone(),
         preview_failed: false,
+        defer_group: false,
+        pending_group: false,
         commands: Vec::new(),
         clean_at: 0,
         output: Vec::new(),
@@ -688,6 +694,7 @@ fn run_host(
     let mut host = host_for(app, trust);
     let base = host.doc.clone();
     host.vg = vg;
+    host.defer_group = true;
     let Evaluated {
         inner,
         result,
@@ -706,6 +713,7 @@ fn run_host(
         Err(e) => {
             // The user's scripts keep what ran before the error.
             if trust == Trust::User {
+                drop((base, inner.doc));
                 apply(app, inner.commands, inner.selection, inner.page, label);
             }
             return Err(e);
@@ -719,7 +727,8 @@ fn run_host(
         app.simulate_overprints = on;
     }
     let views = inner.view_steps;
-    apply_with_preview(app, inner.commands, inner.selection, inner.page, label, (!inner.preview_failed).then_some((base, inner.doc)));
+    let preview = (!inner.preview_failed && !inner.pending_group).then_some((base, inner.doc));
+    apply_with_preview(app, inner.commands, inner.selection, inner.page, label, preview);
     for (step, selection) in views {
         app.run_view_step_with(step, &selection);
     }
@@ -1047,6 +1056,8 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         layer,
         selection: Vec::new(),
         preview_failed: false,
+        defer_group: false,
+        pending_group: false,
         commands: Vec::new(),
         clean_at: 0,
         output: Vec::new(),
@@ -1420,6 +1431,10 @@ fn apply_with_preview(
                 app.group_pick_snapshot().map(|old| (old, shapes)),
             _ => None,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let trace = (commands.len() == 3 && crate::raster::edge_trace_enabled()
+            && matches!(commands.first(), Some(Command::DeleteShapes { .. })))
+            .then(|| (std::time::Instant::now(), preview.as_ref().map(|(_, d)| std::sync::Arc::as_ptr(d))));
         let result = match preview {
             Some((base, doc)) if commands.len() == 3 => {
                 app.engine.run_previewed_group(label, &commands, base, doc)
@@ -1429,11 +1444,23 @@ fn apply_with_preview(
                 app.engine.run_batch(label, &commands)
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let pick_start = trace.map(|(start, expected)| {
+            log::info!(target: "tracedraw::edge_trace", "script group commit us={} adopted={} revision={}",
+                start.elapsed().as_micros(), expected.is_some_and(|ptr| std::ptr::eq(ptr, app.doc())),
+                app.engine.revision());
+            std::time::Instant::now()
+        });
         if result.is_ok() && matches!(commands.as_slice(), [Command::TransformShapes { .. }]) {
             app.advance_pick_after_move();
         }
         if let (Ok(()), Some((old, members))) = (&result, grouping) {
             app.retain_group_pick_bounds(old, members);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(start) = pick_start {
+                log::info!(target: "tracedraw::edge_trace", "script group retain pick us={}",
+                    start.elapsed().as_micros());
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((old, rev, id, shift)) = before {
@@ -1608,7 +1635,18 @@ impl HostInner {
                 "more than {UNTRUSTED_MAX_CHANGES} changes; draw fewer objects"
             ));
         }
-        if let Err(e) = cmd.apply(std::sync::Arc::make_mut(&mut self.doc)) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let clone_trace = (matches!(&cmd, Command::DeleteShapes { .. })
+            && crate::raster::edge_trace_enabled()).then(|| (
+                std::sync::Arc::strong_count(&self.doc), std::time::Instant::now(),
+            ));
+        let doc = std::sync::Arc::make_mut(&mut self.doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((owners, start)) = clone_trace {
+            log::info!(target: "tracedraw::edge_trace", "script delete make_mut owners={owners} us={}",
+                start.elapsed().as_micros());
+        }
+        if let Err(e) = cmd.apply(doc) {
             // A script may catch an exception after a partial edit.
             // Only a clean preview can replace replaying the command log.
             self.preview_failed = true;
@@ -1680,6 +1718,16 @@ impl HostInner {
     }
 
     fn call(&mut self, method: &str, a: &Value) -> Result<Value, String> {
+        if self.pending_group && !matches!(method, "log" | "version") {
+            self.pending_group = false;
+            let doc = std::sync::Arc::make_mut(&mut self.doc);
+            for cmd in &self.commands {
+                if let Err(e) = cmd.apply(doc) {
+                    self.preview_failed = true;
+                    return Err(e.to_string());
+                }
+            }
+        }
         if self.trust == Trust::Untrusted && FILE_METHODS.contains(&method) {
             return Err(format!("{method} is not available here: no file access"));
         }
@@ -3509,6 +3557,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out[0], "1 Ellipse");
+    }
+
+    #[test]
+    fn synchronous_group_prints_id_without_copy_and_reads_see_the_preview() {
+        let mut a = app();
+        let mut add = || a.new_shape(ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(0., 0., 10., 10.),
+            radius: 0., corners: None,
+        }).unwrap();
+        let (first, other, last) = (add(), add(), add());
+        let layer = a.active_layer().unwrap();
+        let ptr = a.doc().layer(layer).unwrap().shapes.as_ptr();
+        let rev = a.engine.revision();
+        *a.page_snapshot.borrow_mut() = Some((rev, a.engine.shared_document()));
+        // A render can still own the original counter when the engine
+        // reserves a new ID. Grouping must not hand that ID out again.
+        let reserved = a.engine.new_shape_id();
+        let src = format!(r#"print(JSON.stringify(__call("group",{{ids:[{},{}]}}).id));"#,
+            last.raw(), first.raw());
+        let gid = ShapeId(a.engine.ids().peek_next());
+        assert!(gid > reserved);
+        assert_eq!(run(&mut a, &src).unwrap(), [gid.raw().to_string()]);
+        assert_eq!(a.engine.compact_group_since(rev), Some((layer, 0)));
+        assert_eq!(a.doc().layer(layer).unwrap().shapes.as_ptr(), ptr);
+        assert!(a.doc().shape(gid).is_ok() && a.doc().shape(other).is_ok());
+        a.engine.undo().unwrap();
+        let read = format!(r#"{src} print(ActiveLayer.Shapes.Count);"#);
+        let output = run(&mut a, &read).unwrap();
+        assert_eq!(output.last().unwrap(), "2");
+        assert_eq!(a.doc().layer(layer).unwrap().shapes.len(), 2);
+        a.engine.undo().unwrap();
+        assert_eq!(a.doc().layer(layer).unwrap().shapes.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [first, other, last]);
     }
 
     #[test]

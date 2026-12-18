@@ -11010,17 +11010,31 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let trace_undo = |stage: &str| {
+            if crate::raster::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace", "undo dispatch {stage}");
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        trace_undo("entered");
         // While a curve is drawn, a step of it goes first.
         if self.curve_undo_step() {
+            #[cfg(not(target_arch = "wasm32"))]
+            trace_undo("curve_undo_step");
             return;
         }
         self.curve_steps.clear();
         self.finish_text();
         if self.undo_duplicate_deselect() {
+            #[cfg(not(target_arch = "wasm32"))]
+            trace_undo("undo_duplicate_deselect");
             return;
         }
         // Invert Selection or Select Similar just made (#2002).
         if self.undo_selection_step() {
+            #[cfg(not(target_arch = "wasm32"))]
+            trace_undo("undo_selection_step");
             return;
         }
         let step = self.engine.last_step_id();
@@ -11029,10 +11043,11 @@ impl App {
         let resume_pen = self.pen_step_shown_on_current_page(step);
         let at = self.page_index_now();
         let moved = self.engine.undo_move_target();
-        if moved.is_some() {
+        let compact = moved.is_some() || self.engine.undo_group_target().is_some();
+        if compact {
             self.release_move_snapshots();
         }
-        let before = (moved.is_none() && self.settings.undo_selects_changed)
+        let before = (!compact && self.settings.undo_selects_changed)
             .then(|| self.engine.shared_document());
         #[cfg(not(target_arch = "wasm32"))]
         let revision = self.engine.revision();
@@ -11095,10 +11110,11 @@ impl App {
         }
         let at = self.page_index_now();
         let moved = self.engine.redo_move_target();
-        if moved.is_some() {
+        let changed = moved.or_else(|| self.engine.redo_group_target());
+        if changed.is_some() {
             self.release_move_snapshots();
         }
-        let before = (moved.is_none() && self.settings.undo_selects_changed)
+        let before = (changed.is_none() && self.settings.undo_selects_changed)
             .then(|| self.engine.shared_document());
         #[cfg(not(target_arch = "wasm32"))]
         let revision = self.engine.revision();
@@ -11135,7 +11151,7 @@ impl App {
                 self.resume_pen_step(self.engine.last_step_id(), false);
             }
             self.sync_layer_ranges(None);
-            self.select_changed_by_history(before.as_deref(), moved);
+            self.select_changed_by_history(before.as_deref(), changed);
         }
     }
 
@@ -11148,7 +11164,7 @@ impl App {
     fn select_changed_by_history(
         &mut self,
         before: Option<&tracedraw_core::Document>,
-        moved: Option<ShapeId>,
+        single_change: Option<ShapeId>,
     ) {
         if !self.settings.undo_selects_changed
             || self.curve.is_some()
@@ -11157,7 +11173,7 @@ impl App {
             return;
         }
         let doc = self.doc();
-        let changed: Vec<ShapeId> = if let Some(id) = moved {
+        let changed: Vec<ShapeId> = if let Some(id) = single_change {
             if self.selection.contains(&id) || self.outside_clip_edit(id) {
                 return;
             }
@@ -18951,6 +18967,32 @@ mod undo_selection_tests {
         app.select(vec![]);
         app.undo();
         assert!(app.selection.is_empty(), "off: Undo leaves the selection alone");
+    }
+
+    #[test]
+    fn compact_group_history_releases_cached_drawings_and_selects_only_the_new_group() {
+        let mut app = App::headless();
+        app.settings.undo_selects_changed = true;
+        let first = rect(&mut app, 10.);
+        let other = rect(&mut app, 30.);
+        let last = rect(&mut app, 50.);
+        let ptr = app.doc().pages[0].layers[0].shapes.as_ptr();
+        app.run(Command::Group { shapes: vec![last, first] });
+        let group = app.engine.undo_group_target().unwrap();
+        app.select(vec![other]);
+        app.raster.borrow_mut().snapshot = Some(app.engine.shared_document());
+        app.undo();
+        assert_eq!(app.selection, [other]);
+        assert_eq!(app.engine.redo_group_target(), Some(group));
+        *app.page_snapshot.borrow_mut() = Some((app.engine.revision(), app.engine.shared_document()));
+        app.redo();
+        assert_eq!(app.selection, [group]);
+        assert_eq!(app.doc().pages[0].layers[0].shapes.as_ptr(), ptr);
+        app.settings.undo_selects_changed = false;
+        app.undo();
+        app.select(vec![other]);
+        app.redo();
+        assert_eq!(app.selection, [other]);
     }
 
     #[test]

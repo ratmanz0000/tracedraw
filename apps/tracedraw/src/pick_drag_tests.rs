@@ -9822,6 +9822,85 @@ fn a_right_click_on_the_selection_under_a_locked_object_opens_the_selections_men
 }
 
 #[test]
+fn assigned_history_keys_follow_two_moves_in_opposite_directions() {
+    let (ctx, mut app, id) = setup();
+    app.settings.shortcuts = vec![
+        ("menu.edit.undo".into(), "F7".into()),
+        ("menu.edit.redo".into(), "F8".into()),
+    ];
+    let none = Modifiers::NONE;
+    let tap = |app: &mut App, k| {
+        frame(&ctx, app, vec![key(k, none), key_up(k, none)], none);
+        frame(&ctx, app, Vec::new(), none);
+        assert_eq!(app.tool, Tool::Pick);
+    };
+    for dx in [20.0, -20.0] {
+        let before = bounds(&app, id);
+        let from = app.view.to_screen(before.center());
+        let to = app.view.to_screen(before.center() + Vec2::new(dx, 0.0));
+        drag(&ctx, &mut app, from, to, none, Vec::new());
+        let moved = bounds(&app, id);
+        assert_ne!(before, moved);
+        // A dialog owns the key. Closing it must not replay that press.
+        app.dialog = crate::ui::dialogs::Dialog::Options;
+        tap(&mut app, egui::Key::F7);
+        app.dialog = crate::ui::dialogs::Dialog::None;
+        frame(&ctx, &mut app, Vec::new(), none);
+        assert_eq!(bounds(&app, id), moved);
+        tap(&mut app, egui::Key::F7);
+        assert_eq!(bounds(&app, id), before);
+        tap(&mut app, egui::Key::F8);
+        assert_eq!(bounds(&app, id), moved);
+    }
+}
+
+#[test]
+fn undo_immediately_after_release_takes_the_move() {
+    let none = Modifiers::NONE;
+    for (shortcut, mods) in [(egui::Key::F7, none), (egui::Key::Z, Modifiers::COMMAND)] {
+        let (ctx, mut app, id) = setup();
+        app.settings.shortcuts = vec![("menu.edit.undo".into(), "F7".into())];
+        let before = bounds(&app, id);
+        let from = app.view.to_screen(before.center());
+        let to = from + egui::vec2(80.0, 40.0);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(from)], none);
+        let down = button(from, true, PointerButton::Primary, none);
+        frame(&ctx, &mut app, vec![down], none);
+        frame(&ctx, &mut app, vec![Event::PointerMoved(to)], none);
+        assert!(app.transforming());
+        let up = button(to, false, PointerButton::Primary, none);
+        frame(
+            &ctx,
+            &mut app,
+            vec![up, key(shortcut, mods), key_up(shortcut, none)],
+            none,
+        );
+        frame(&ctx, &mut app, Vec::new(), none);
+        assert_eq!(bounds(&app, id), before);
+        app.redo();
+        assert_ne!(bounds(&app, id), before);
+    }
+}
+
+#[test]
+fn menu_history_checks_availability_and_keeps_selection_steps() {
+    use crate::ui::menus::run_command;
+    let (ctx, mut app, id) = setup();
+    let revision = app.engine.revision();
+    assert!(!run_command(&mut app, &ctx, "menu.edit.redo"));
+    app.invert_selection();
+    assert!(app.selection.is_empty());
+    assert!(run_command(&mut app, &ctx, "menu.edit.undo"));
+    assert_eq!(app.selection, vec![id]);
+    assert!(run_command(&mut app, &ctx, "menu.edit.redo"));
+    assert!(app.selection.is_empty());
+    assert_eq!(app.engine.revision(), revision);
+    app.docs.clear();
+    assert!(!run_command(&mut app, &ctx, "menu.edit.undo"));
+    assert!(app.selection.is_empty());
+}
+
+#[test]
 fn removed_and_alt_shortcuts_act_on_the_keyboard() {
     let (ctx, mut app, id) = setup();
     frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);

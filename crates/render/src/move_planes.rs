@@ -71,7 +71,7 @@ pub fn render_move_planes(
     ids: &[ShapeId],
     cancel: &AtomicBool,
 ) -> Option<MovePlanes> {
-    render_drag(doc, page, opts, ids, cancel, false)
+    render_drag(doc, page, opts, ids, cancel, false, DragSource::Borrowed)
 }
 
 /// The stationary images retain viewport size. The moving image may have
@@ -83,17 +83,92 @@ pub fn render_move_planes_with_margin(
     ids: &[ShapeId],
     cancel: &AtomicBool,
 ) -> Option<MovePlanes> {
-    render_drag(doc, page, opts, ids, cancel, true)
+    render_drag(doc, page, opts, ids, cancel, true, DragSource::Borrowed)
+}
+
+/// Consume the worker's snapshot. On large, sparsely visible pages release
+/// it after culling, before expensive raster work can overlap the edit.
+pub fn render_move_snapshot(
+    source: std::sync::Arc<Document>,
+    page: PageId,
+    opts: &RenderOptions,
+    ids: &[ShapeId],
+    cancel: &AtomicBool,
+) -> Option<MovePlanes> {
+    render_move_snapshot_prepared(source, page, opts, ids, cancel, None)
+}
+
+/// Use only already prepared geometry for this exact immutable page.
+/// A pending pan or another view must never stall a drag.
+pub fn render_move_snapshot_prepared(
+    source: std::sync::Arc<Document>,
+    page: PageId,
+    opts: &RenderOptions,
+    ids: &[ShapeId],
+    cancel: &AtomicBool,
+    prepared: Option<std::sync::Arc<ProgressivePage>>,
+) -> Option<MovePlanes> {
+    let cached = prepared.filter(|p| p.matches(&source, page)
+        && p.stable_pan.is_none() && p.bounds.get().is_some()
+        && p.paint_layers.get().is_some());
+    render_drag(source, page, opts, ids, cancel, true, DragSource::Worker(cached))
+}
+
+enum DragSource {
+    Borrowed,
+    Worker(Option<std::sync::Arc<ProgressivePage>>),
+}
+
+// Bound the clone by descendants as well as top-level shape count. A
+// single selected group may contain the entire drawing.
+fn fits_drag_copy(s: &Shape, remaining: &mut usize, depth: usize, cancel: &AtomicBool) -> bool {
+    if depth >= 128 || *remaining == 0 || is_cancelled(Some(cancel)) {
+        return false;
+    }
+    *remaining -= 1;
+    let mut child = |c: &Shape| fits_drag_copy(c, remaining, depth + 1, cancel);
+    match &s.kind {
+        ShapeKind::Group { children } => children.iter().all(child),
+        ShapeKind::ClipFrame { frame, contents } => child(frame) && contents.iter().all(child),
+        _ => true,
+    }
+}
+
+fn visible_drag_copy(
+    doc: &Document, page: PageId, shapes: &[&Shape], count: usize, cancel: &AtomicBool,
+) -> Option<Document> {
+    if count < 4096 || !doc.symbols.is_empty() || shapes.is_empty() { return None; }
+    let mut remaining = (count / 8).min(4096);
+    if shapes.len() > remaining
+        || !shapes.iter().all(|s| fits_drag_copy(s, &mut remaining, 0, cancel))
+    {
+        return None;
+    }
+    let original = doc.page(page).ok()?;
+    let mut local = Document::new("", original.size);
+    local.metadata.fill_open_curves = doc.metadata.fill_open_curves;
+    let target = local.pages.first_mut()?;
+    target.id = page;
+    target.background = original.background.clone();
+    let list = &mut target.layers.first_mut()?.shapes;
+    list.try_reserve_exact(shapes.len()).ok()?;
+    for &shape in shapes {
+        if is_cancelled(Some(cancel)) { return None; }
+        list.push(shape.clone());
+    }
+    Some(local)
 }
 
 fn render_drag(
-    doc: &Document,
+    source: impl std::ops::Deref<Target = Document>,
     page: PageId,
     opts: &RenderOptions,
     ids: &[ShapeId],
     cancel: &AtomicBool,
     allow_margin: bool,
+    mode: DragSource,
 ) -> Option<MovePlanes> {
+    let doc = &*source;
     let pixels = u64::from(opts.width) * u64::from(opts.height);
     if ids.is_empty()
         || pixels == 0
@@ -107,26 +182,68 @@ fn render_drag(
     {
         return None;
     }
-    let layers = doc.layers_drawn_for_page(page).ok()?;
-    let boxes = page_bounds_cache_in_view(
-        &layers,
-        Some(cancel),
-        Some(visible_page_rect(opts)),
-        &doc.symbols,
-    )?;
-    // Share one visibility pass between the three surfaces. Candidate order
-    // already includes master layers and matches normal band rendering.
-    let shapes = band_shapes(
-        &doc.symbols,
-        &layers,
-        opts,
-        &[(0, opts.height, 0, opts.height)],
-        &boxes,
-        Some(cancel),
-        None,
-        None,
-    )??
-    .pop()?;
+    let cached = match &mode {
+        DragSource::Worker(p) => p.as_deref(),
+        DragSource::Borrowed => None,
+    };
+    let layers = match cached {
+        Some(p) => p.layers()?,
+        None => doc.layers_drawn_for_page(page).ok()?,
+    };
+    let local_boxes = if cached.is_none() {
+        Some(page_bounds_cache_in_view(
+            &layers, Some(cancel), Some(visible_page_rect(opts)), &doc.symbols,
+        )?)
+    } else { None };
+    let boxes = local_boxes.as_ref().or_else(|| cached?.bounds.get())?;
+    // Candidate references borrow layers only. Release the grid before
+    // validating the split, cloning visible objects or painting any pixels.
+    let select = |index: Option<&PanIndex>| band_shapes(
+        &doc.symbols, &layers, opts, &[(0, opts.height, 0, opts.height)],
+        boxes, Some(cancel), index, None,
+    );
+    let shapes = match cached {
+        Some(p) => p.with_damage_index(select),
+        None => select(None),
+    }??.pop()?;
+    if matches!(&mode, DragSource::Worker(_)) {
+        let count = layers.iter().map(|l| l.shapes.len()).sum();
+        if let Some(local) = visible_drag_copy(doc, page, &shapes, count, cancel) {
+            let visible_count = shapes.len();
+            drop(shapes);
+            drop(layers);
+            drop(mode);
+            drop(source);
+            if std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "move snapshot detached visible={visible_count} total={count}");
+            }
+            drop(local_boxes);
+            if is_cancelled(Some(cancel)) { return None; }
+            // Rebuild address-keyed caches for the owned shapes. The list
+            // already includes visible master objects in final paint order.
+            let layer = local.page(page).ok()?.layers.first()?;
+            let layers = [std::borrow::Cow::Borrowed(layer)];
+            let boxes = page_bounds_cache_in_view(
+                &layers, Some(cancel), Some(visible_page_rect(opts)), &local.symbols,
+            )?;
+            let visible: Vec<_> = layer.shapes.iter().collect();
+            return paint_drag(&local, page, opts, ids, cancel, allow_margin, &boxes, &visible);
+        }
+        if std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some() {
+            log::info!(target: "tracedraw::edge_trace",
+                "move snapshot shared visible={} total={count} symbols={}", shapes.len(), doc.symbols.len());
+        }
+    }
+    paint_drag(doc, page, opts, ids, cancel, allow_margin, boxes, &shapes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_drag(
+    doc: &Document, page: PageId, opts: &RenderOptions, ids: &[ShapeId],
+    cancel: &AtomicBool, allow_margin: bool, boxes: &PageBounds, shapes: &[&Shape],
+) -> Option<MovePlanes> {
+    if is_cancelled(Some(cancel)) { return None; }
     let mut selection = std::collections::HashSet::with_capacity(ids.len());
     for &id in ids {
         if is_cancelled(Some(cancel)) {
@@ -187,7 +304,7 @@ fn render_drag(
                 page,
                 opts,
                 Some(cancel),
-                Some(&boxes),
+                Some(boxes),
                 Some(list),
                 Some(&[]),
                 None,
@@ -235,6 +352,144 @@ fn render_drag(
     (!is_cancelled(Some(cancel))).then_some(MovePlanes { base, moved, upper })
 }
 
+type Band = (u32, u32, u32, u32);
+
+pub(super) struct StationarySplit<'a> {
+    target: &'a Shape,
+    bands: std::sync::OnceLock<Vec<Band>>,
+}
+
+impl StationarySplit<'_> {
+    pub(super) fn exclude_target(
+        &self, lists: &mut [Vec<&Shape>], bands: &[Band], cancel: &AtomicBool,
+    ) -> Option<()> {
+        let mut found = false;
+        for list in lists {
+            for &shape in list.iter() {
+                if std::ptr::eq(shape, self.target) {
+                    found = true;
+                } else if !independent(shape, 0, true, cancel) {
+                    return None;
+                }
+            }
+            list.retain(|s| !std::ptr::eq(*s, self.target));
+        }
+        if !found { return None; }
+        self.bands.set(bands.to_vec()).ok()
+    }
+}
+
+// These primitives have no effect halo. A translation cannot change the
+// band layout, and each output pixel depends only on the same backdrop pixel.
+fn local_primitive(shape: &Shape, depth: usize) -> bool {
+    depth < 32 && shape.shadow.is_none() && shape.effects.is_empty()
+        && shape.raster_fx.is_none() && shape.extra_fills.is_empty()
+        && shape.extra_strokes.is_empty()
+        && matches!(shape.fill, Fill::Solid(_) | Fill::None)
+        && match &shape.kind {
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. } => shape.stroke.is_none(),
+            ShapeKind::Group { children } => children.iter().all(|s| local_primitive(s, depth + 1)),
+            _ => false,
+        }
+}
+
+/// A transparent CPU underlay without one top-level selection. The bitmap
+/// window, GPU suffix and rounded drag preview never enter this picture.
+pub struct StationaryUnderlay {
+    source: std::sync::Weak<Document>,
+    page: PageId,
+    location: (usize, usize, ShapeId),
+    view: ViewTransform,
+    complex_effects: bool,
+    bands: Vec<Band>,
+    pixels: Pixmap,
+}
+
+impl StationaryUnderlay {
+    fn accepts(opts: &RenderOptions) -> bool {
+        !opts.paper && !opts.draft && !opts.wireframe && !opts.simulate_overprints
+            && opts.anti_alias && opts.preview.is_none() && opts.focus.is_none()
+            && opts.supersample.factor() == 1
+            && opts.view.zoom.is_finite() && opts.view.zoom > 0. && opts.view.stretch_y == 1.
+            && opts.view.origin_x.fract() == 0. && opts.view.origin_y.fract() == 0.
+            && (1..=1024 * 1024).contains(&(u64::from(opts.width) * u64::from(opts.height)))
+    }
+
+    /// Worker only. Retain no document geometry once the pixels are ready.
+    pub fn prepare(
+        doc: &std::sync::Arc<Document>, page: PageId, opts: &RenderOptions,
+        id: ShapeId, cancel: &AtomicBool, prepared: Option<&ProgressivePage>,
+    ) -> Option<Self> {
+        if !Self::accepts(opts) || !doc.master.is_empty() || !doc.symbols.is_empty()
+            || is_cancelled(Some(cancel))
+        {
+            return None;
+        }
+        let p = doc.page(page).ok()?;
+        if p.background.is_some() { return None; }
+        let (layer, index, target) = p.layers.iter().enumerate()
+            .filter(|(_, l)| l.visible)
+            .find_map(|(i, l)| l.shapes.iter().enumerate()
+                .find(|(_, s)| s.visible && s.id == id).map(|(j, s)| (i, j, s)))?;
+        if !independent(target, 0, false, cancel) || !local_primitive(target, 0) { return None; }
+        let split = StationarySplit { target, bands: Default::default() };
+        let rows = DamageWindow {
+            stationary: Some(&split), areas: &[], rows: (0, opts.height),
+            search: (0, opts.width), output: (0, opts.width),
+        };
+        let prepared = prepared.filter(|p| p.matches(doc, page) && p.stable_pan.is_none());
+        let pixels = render_page_in_bands_with_backdrop(
+            doc, page, opts, Some(cancel), None, prepared, Some(rows),
+        )?;
+        Some(Self {
+            source: std::sync::Arc::downgrade(doc), page, location: (layer, index, id),
+            view: opts.view, complex_effects: opts.complex_effects,
+            bands: split.bands.into_inner()?, pixels,
+        })
+    }
+
+    /// Only for a certified translation from this exact source underlay.
+    /// Repaint with the final transform at each original padded band origin.
+    /// Where any stationary alpha overlaps, ordinary damage rendering must
+    /// resolve the actual stacking order and rounding of every blend.
+    pub fn translated(
+        &self, source: &std::sync::Weak<Document>, doc: &Document,
+        location: (usize, usize, ShapeId), opts: &RenderOptions, cancel: &AtomicBool,
+    ) -> Option<Pixmap> {
+        if !self.source.ptr_eq(source) || location != self.location || !Self::accepts(opts)
+            || self.view != opts.view || self.complex_effects != opts.complex_effects
+            || (self.pixels.width(), self.pixels.height()) != (opts.width, opts.height)
+            || is_cancelled(Some(cancel))
+        {
+            return None;
+        }
+        let layer = doc.page(self.page).ok()?.layers.get(location.0)?;
+        let shape = layer.shapes.get(location.1)?;
+        if !layer.visible || !shape.visible || shape.id != location.2 { return None; }
+        let mut out = render_memory::allocate(opts.width, opts.height)?;
+        out.data_mut().copy_from_slice(self.pixels.data());
+        let stride = opts.width as usize;
+        let mut o = opts.clone();
+        for &(top, bottom, start, end) in &self.bands {
+            o.view.origin_y = opts.view.origin_y - f64::from(start);
+            o.height = end - start;
+            let part = render_page_whole_seeded(
+                doc, self.page, &o, Some(cancel), None, Some(&[shape]), Some(&[]),
+                None, PaintSurface::New, false, None,
+            )?;
+            let first = (top - start) as usize * stride;
+            let dst = out.pixels_mut().get_mut(top as usize * stride..bottom as usize * stride)?;
+            for (a, b) in dst.iter_mut().zip(part.pixels().get(first..)?) {
+                if b.alpha() != 0 {
+                    if a.alpha() != 0 { return None; }
+                    *a = *b;
+                }
+            }
+        }
+        (!is_cancelled(Some(cancel))).then_some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +507,94 @@ mod tests {
         shape.fill = Fill::Solid(color);
         shape.stroke = None;
         shape
+    }
+
+    #[test]
+    fn stationary_underlay_requires_disjoint_alpha_and_the_same_source_and_camera() {
+        use std::sync::Arc;
+        let mut old = Document::new("move", Size::new(160., 100.));
+        let page = old.pages[0].id;
+        let mut selected = rectangle(101, 10., Color::BLACK);
+        selected.opacity = 0.78;
+        let mut cover = rectangle(102, 76., Color::BLACK);
+        cover.opacity = 0.4;
+        old.pages[0].layers[0].shapes.extend([selected, cover]);
+        let old = Arc::new(old);
+        let origin = Arc::downgrade(&old);
+        let opts = RenderOptions {
+            width: 160, height: 100,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let location = (0, 0, ShapeId(101));
+        let base = StationaryUnderlay::prepare(&old, page, &opts, location.2, &stop, None).unwrap();
+        let mut moved = (*old).clone();
+        moved.pages[0].layers[0].shapes[0].transform = Affine::translate((12.25, 0.));
+        let paint = |doc: &Document, source: &std::sync::Weak<Document>, o: &RenderOptions| {
+            base.translated(source, doc, location, o, &stop)
+        };
+        let image = paint(&moved, &origin, &opts).unwrap();
+        assert_eq!(image.data(), render_page(&moved, page, &opts).unwrap().data());
+        let other = Arc::new((*old).clone());
+        assert!(paint(&moved, &Arc::downgrade(&other), &opts).is_none());
+        let mut changed = opts.clone();
+        changed.view.origin_x += 1.;
+        assert!(paint(&moved, &origin, &changed).is_none());
+        assert!(paint(&moved, &origin, &RenderOptions { paper: true, ..opts.clone() }).is_none());
+        moved.pages[0].layers[0].shapes[0].transform = Affine::translate((42., 0.));
+        assert!(paint(&moved, &origin, &opts).is_none());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(paint(&old, &origin, &opts).is_none());
+    }
+
+    #[test]
+    fn sparse_drag_matches_borrowed_planes_with_transparency_and_shadow() {
+        let mut doc = Document::new("preview", Size::new(100., 100.));
+        let page = doc.pages[0].id;
+        let mut cover = rectangle(103, 30., Color::BLACK);
+        cover.opacity = 0.4;
+        cover.shadow = Some(tracedraw_core::Shadow {
+            color: Color::BLACK, merge: MergeMode::Multiply, ..Default::default()
+        });
+        let layer = &mut doc.pages[0].layers[0];
+        layer.shapes.extend([rectangle(102, 20., Color::BLACK), cover]);
+        layer.shapes.extend((0..4096).map(|i| rectangle(200 + i, 400., Color::BLACK)));
+        let opts = RenderOptions {
+            width: 100, height: 100, paper: true, complex_effects: true,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let ids = [ShapeId(102)];
+        let visible = [&doc.pages[0].layers[0].shapes[0], &doc.pages[0].layers[0].shapes[1]];
+        let copy = visible_drag_copy(&doc, page, &visible, 4098, &cancel).unwrap();
+        assert_eq!(copy.pages[0].layers[0].shapes.len(), 2);
+        let reference = render_move_planes_with_margin(&doc, page, &opts, &ids, &cancel).unwrap();
+        let source = std::sync::Arc::new(doc);
+        let actual = render_move_snapshot(source.clone(), page, &opts, &ids, &cancel).unwrap();
+        assert_eq!(actual.base.data(), reference.base.data());
+        assert_eq!(actual.moved.data(), reference.moved.data());
+        assert_eq!(actual.upper.unwrap().data(), reference.upper.unwrap().data());
+        let page_cache = std::sync::Arc::new(ProgressivePage::new(source.clone(), page));
+        {
+            let layers = page_cache.layers().unwrap();
+            let boxes = page_bounds_cache_in_view(&layers, None, None, &source.symbols).unwrap();
+            assert!(page_cache.bounds.set(boxes).is_ok());
+        }
+        let reused = render_move_snapshot_prepared(
+            source.clone(), page, &opts, &ids, &cancel, Some(page_cache),
+        ).unwrap();
+        assert_eq!(reused.base.data(), reference.base.data());
+        assert_eq!(reused.moved.data(), reference.moved.data());
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+        let group = Shape::new(ShapeId(105), ShapeKind::Group {
+            children: vec![rectangle(106, 20., Color::BLACK)],
+        });
+        let mut budget = 1;
+        assert!(!fits_drag_copy(&group, &mut budget, 0, &cancel));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(render_move_snapshot(source, page, &opts, &ids, &cancel).is_none());
     }
 
     #[test]

@@ -1,6 +1,158 @@
 # Kurbo Extreme geometry experiment
 
-Based on the TraceDraw variant of Kurbo 0.13.1. The bundled crates.io archive is the unmodified reference.
+## Wide Grid
+
+Use `batch.wide_grid(width)` to index measured bounds for repeated searches.
+The index borrows the boxes and keeps the batch unchanged. Existing
+`visibility_masks` and `visible_indices` still work without this index.
+
+```rust
+use kurbo::{CubicBatch, Rect};
+
+fn search(batch: &CubicBatch, width: usize, windows: &[Rect]) -> Option<Vec<Vec<usize>>> {
+    let grid = batch.wide_grid(width)?;
+    let mut ids = Vec::new();
+    let mut results = Vec::new();
+    for &window in windows {
+        grid.query(window, &mut ids);
+        results.push(ids.clone());
+    }
+    Some(results)
+}
+```
+
+For editable data use `WideGrid::from_vec(width, boxes)` to transfer an
+owned vector, or `WideGrid::build(width, &boxes)` to borrow one.
+`replace(id, rect)` and `replace_many(&[(id, rect)])` update the index only.
+They do not recompute curve extrema, lengths or the original batch.
+Invalid inputs reject the whole edit before mutation. Repeated IDs are
+processed in order. Each affected short-box parent is retuned once per
+batch. Rebuild to add or delete IDs.
+
+With std, a borrowed grid records sparse changes in a tree and uses a
+one-bit-per-ID mask to select changed entries. The tree is folded into an
+owned vector at max(256, floor(N/8)) distinct edits. Use `bound(id)` for a
+single current rectangle. Calling `bounds()` with outstanding changes
+materializes a contiguous snapshot. The next edit reuses that allocation.
+Without std the first actual change still copies the borrowed slice.
+
+The width hint describes a square starting at zero in the same coordinates
+as the boxes. The grid clamps this hint to 1 through 4096. Geometry outside
+the square stays searchable but crowded edge cells can slow queries. Empty
+inputs work. Construction returns None for non-finite or inverted bounds
+or more than 16,777,216 entries. In these cases keep using the batch.
+
+Short boxes use an 8-unit parent and a single packed anchor. Density and
+box widths control local subdivision into 1, 2 or 4-unit children. Longer
+boxes start at step 32. Each level doubles the step until at most 16 cells
+are needed. Thin crossings may use one or two horizontal or vertical strips.
+Each reference carries four packed 7-bit edge bins. Bin ties require exact
+testing. The unique reporting cell starts at the coordinate-wise maximum
+of the two starting cell indices. Two flags per reference encode whether
+the object also occupies the previous cell on each axis.
+
+Query results are inclusive bounding-box candidates in ascending input order.
+They can include curves that miss the window. Expand windows for strokes and
+effects. Queries normalize inverted windows and return all IDs on non-finite
+windows. Reuse the output vector to reduce allocations. A conservative
+envelope handles full and disjoint windows directly. Partial windows use
+sorting for sparse results or a temporary bitmap for dense output.
+
+### Sparse edit benchmark
+
+The synthetic 4096-square scene contains one million boxes, 10% of them
+3584 by 4 or 4 by 3584. Each release run uses three builds, 65 individual
+edits and 64 small windows checked against a scan. The table reports the
+median of three runs per variant. Timings exclude the final bounds snapshot.
+The baseline used the previous overflow list. These results do not predict
+frame times or speedups on shorter curves.
+
+| Operation | Previous | Hierarchy and delta |
+|---|---:|---:|
+| Build, ms | 139.19 | 147.98 |
+| First edit of borrowed data, us | 4935.9 | 48.0 |
+| Following 64 individual edits, us | 48.8 | 37.6 |
+| Small lookup, us | 899.7 | 2.7 |
+
+The ownership rule is related to [two-layer spatial partitioning](https://arxiv.org/abs/2307.09256).
+The update design draws on [buffering changes](https://doi.org/10.1080/13658816.2025.2607453)
+and [batch updates](https://arxiv.org/abs/2601.05347). All queries retain
+the original bounding-box contract.
+
+## Bundled PolyCool 0.4.0
+
+The local [PolyCool fork](polycool/) contains the upstream solver and an
+additional [unit-interval quintic method](polycool/src/stationary.rs).
+For a cubic B and query P, the stationary polynomial is (B - P) dot B'.
+If all five Bernstein coefficients of its derivative are safely positive,
+the polynomial increases throughout [0, 1]. Its endpoint signs then suffice
+to select zero or one bracket for the original safeguarded Newton iteration.
+Uncertain signs and other shapes use the full recursive solver. Both paths
+keep ArrayVec storage. The general roots_between API is unchanged.
+
+From this directory run `cargo test --manifest-path polycool/Cargo.toml --lib`,
+`cargo test --features serde --lib` and
+`cargo run --release --features serde --example nearest_extreme`.
+
+Median ns per query over ten alternating runs on Windows, Rust 1.97.0,
+one release codegen unit, ArrayVec 0.7.8 and accuracy 1e-9.
+
+| Workload | Previous Extreme | Bundled solver |
+| --- | ---: | ---: |
+| Inside | 269.44 | 184.05 |
+| Mixed | 79.13 | 60.29 |
+| Random | 407.46 | 416.34 |
+| Loop | 406.32 | 419.37 |
+
+The outside workload bypasses both solvers. Random and loop queries showed
+small slowdowns. On synthetic samples, 10 million polynomial comparisons
+matched the general solver and 2 million cubic queries matched the previous
+nearest parameters and squared distances. These comparisons check agreement,
+not absolute accuracy.
+
+### Early rejection and Newton iteration
+
+For coefficients in ascending power order, the second Bernstein coefficient
+of the derivative is b + c/2. If twice that value is nonpositive, the
+positive-margin test must fail. Skip computing the margin in this case.
+The Newton loop evaluates independent comparisons together, retaining the
+original arithmetic and interval bounds.
+
+The loop workload failed the second test on all 4096 inputs. Only 74 of
+4096 random polynomials passed the full certificate when evaluated before
+endpoint pruning. These counts depend on the input distribution.
+
+With Rust 1.97.0 and ArrayVec 0.7.8, nine series of 33 alternating pairs
+on one CPU core gave median previous/current time ratios of 1.012 for
+random curves, 1.022 for loops, 1.025 for inside and 1.055 for mixed.
+Outside queries bypass the solver (0.999). Some pairs reversed the small
+gains. These are synthetic measurements, not performance guarantees.
+
+### Clustered and repeated roots
+
+Use `CubicBez::nearest_refined(point)` for difficult projections. It calls
+`Quintic::refined_roots(0., 1.)` and always considers both endpoints.
+The standard nearest query keeps the fast solver. The two methods share
+coefficient construction and endpoint rejection, with compile-time dispatch.
+
+The refined solver partitions at roots of successive derivatives. It
+tracks rounding residuals in products and sums, including those in derivative
+coefficients. Bisection uses ordinary Horner evaluation when the sign is
+well separated from rounding error. At an interior critical point, a residual
+within 32 times squared machine epsilon times the sum of absolute term
+magnitudes counts as a tangency. This heuristic can merge close roots or
+report a near miss as a root. It does not certify multiplicity.
+
+The additional work can cost an order of magnitude on clustered inputs.
+The synthetic test `clusters_and_multiplicities` covers 6144 dyadic
+polynomials. The seed regression checks the root of the stored binary
+coefficients. For seed 0x9d8f8c2500010000, coefficient rounding moves the
+root by about 1.51e-10 from the generating factor. The original randomized
+test still compares to that factor and can fail on this seed.
+
+## Path bounds
+
+The reference for the following comparisons is Kurbo 0.13.1 from crates.io.
 This version includes both endpoints in running path bounds and skips derivative roots when the remaining control points are contained. Otherwise it evaluates all original extrema.
 
 Run cargo test --features serde and cargo run --release --features serde --example bounds_extreme.

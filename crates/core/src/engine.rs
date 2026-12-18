@@ -2,7 +2,8 @@
 //!
 //! Most steps swap a snapshot with the drawing (#345). A translation
 //! with no dependent edits stores only the exact affine on the other
-//! side of the step. Mixed groups expand such a step before merging.
+//! side of the step. Small groups record slots and identities. Mixed
+//! groups expand compact steps before merging.
 //!
 //! The drawing and the copies are shared ([`Arc`]): a render on another
 //! thread takes the drawing as it stands for nothing
@@ -14,19 +15,21 @@ use crate::id::ShapeId;
 use crate::{Document, Error, Result};
 use std::sync::Arc;
 
+mod compact_group;
 mod move_dependencies;
 
 #[derive(Debug, Clone)]
 enum HistoryState {
     Snapshot(Arc<Document>),
     Move(ShapeId, crate::Affine),
+    Group(Box<compact_group::Group>),
 }
 
 impl HistoryState {
     fn target(&self) -> Option<ShapeId> {
         match self {
             Self::Move(id, _) => Some(*id),
-            Self::Snapshot(_) => None,
+            Self::Snapshot(_) | Self::Group(_) => None,
         }
     }
 }
@@ -500,23 +503,25 @@ impl Engine {
     }
 
     /// A subsequent amendment or mixed group can change anything. Rebuild
-    /// the state before the first move from the nearest later snapshot.
-    fn expand_move(&mut self, first: usize) {
+    /// the state before the first compact step from the nearest later snapshot.
+    fn expand_compact(&mut self, first: usize) {
         let Some(entries) = self.undo.get(first..) else { return };
-        if entries.first().and_then(|e| e.other.target()).is_none() {
-            return;
-        }
-        let count = entries.iter().take_while(|e| e.other.target().is_some()).count();
+        let count = entries.iter().take_while(|e| !matches!(e.other, HistoryState::Snapshot(_))).count();
+        if count == 0 { return; }
         let source = match entries.get(count).map(|e| &e.other) {
             Some(HistoryState::Snapshot(d)) => d,
             _ => &self.doc,
         };
         let mut doc = (**source).clone();
         for e in entries.iter().take(count).rev() {
-            if let HistoryState::Move(id, transform) = &e.other {
-                if let Ok(s) = doc.shape_mut(*id) {
-                    s.transform = *transform;
+            match &e.other {
+                HistoryState::Move(id, transform) => {
+                    if let Ok(s) = doc.shape_mut(*id) {
+                        s.transform = *transform;
+                    }
                 }
+                HistoryState::Group(g) => g.swap(&mut doc),
+                HistoryState::Snapshot(_) => break,
             }
         }
         self.undone_bytes = None;
@@ -556,6 +561,9 @@ impl Engine {
             // No step, no redo loss, no revision: views and the unsaved
             // marker do not change for it.
             return cmd.apply(self.doc_mut());
+        }
+        if matches!(cmd, Command::Group { .. }) && self.try_group(label, std::slice::from_ref(cmd)) {
+            return Ok(());
         }
         let before_rev = self.revision;
         if let Command::TransformShapes { shapes, transform } = cmd {
@@ -650,6 +658,9 @@ impl Engine {
         {
             return Err(Error::SelectionQueryInBatch);
         }
+        if self.try_group(label, cmds) {
+            return Ok(());
+        }
         let before = Arc::clone(&self.doc);
         for c in cmds {
             if let Err(e) = c.apply(self.doc_mut()) {
@@ -735,7 +746,7 @@ impl Engine {
         if self.undo.is_empty() {
             return self.run(cmd);
         }
-        self.expand_move(self.undo.len() - 1);
+        self.expand_compact(self.undo.len() - 1);
         // Isolated text edits (typing characters or changing span styles on an
         // unlinked, non-wrapping text object) cannot fail once the shape is
         // found and need none of the full-document passes: mutate in place
@@ -844,7 +855,7 @@ impl Engine {
         if self.revision != self.step_revision || self.undo.is_empty() {
             return self.run_batch(label, cmds);
         }
-        self.expand_move(self.undo.len() - 1);
+        self.expand_compact(self.undo.len() - 1);
         // One curve's outline replaced: changed in place, as in
         // [`Self::amend`] (#4904).
         if let [cmd] = cmds {
@@ -906,8 +917,8 @@ impl Engine {
             let last = self.undo.last().map(|e| e.id).unwrap_or(0);
             if self.undo.len() > first + 1 {
                 let target = self.undo.get(first).and_then(|e| e.other.target());
-                if target.is_some() && self.undo.iter().skip(first + 1).any(|e| e.other.target() != target) {
-                    self.expand_move(first);
+                if target.is_none() || self.undo.iter().skip(first + 1).any(|e| e.other.target() != target) {
+                    self.expand_compact(first);
                 }
             }
             self.undo.truncate(first + 1);
@@ -945,6 +956,12 @@ impl Engine {
         self.selection_result = None;
         let slot = match slot {
             HistoryState::Snapshot(doc) => doc,
+            HistoryState::Group(g) => {
+                g.swap(self.doc_mut());
+                self.revision += 1;
+                self.single_shape_run = None;
+                return;
+            }
             HistoryState::Move(id, transform) => {
                 // Mixed groups and amendments expand their first move before
                 // any other change, so this ID is present on both sides.
@@ -987,7 +1004,7 @@ impl Engine {
     pub fn undo(&mut self) -> Result<&'static str> {
         let mut e = self.undo.pop().ok_or(Error::NothingToUndo)?;
         self.swap_slot(&mut e.other);
-        self.undone_bytes = e.other.target().is_none().then_some(e.bytes);
+        self.undone_bytes = matches!(e.other, HistoryState::Snapshot(_)).then_some(e.bytes);
         let label = e.label;
         self.redo.push(e);
         Ok(label)
@@ -1099,6 +1116,7 @@ impl Engine {
             let bytes = match &self.undo[i].other {
                 HistoryState::Snapshot(d) => self.bytes_of(&Arc::clone(d)),
                 HistoryState::Move(_, _) => self.compact_bytes(),
+                HistoryState::Group(g) => self.group_bytes(g),
             };
             self.undo[i].bytes = bytes;
         }

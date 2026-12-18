@@ -31,6 +31,10 @@ mod render_memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod pan_underlay;
 #[cfg(not(target_arch = "wasm32"))]
+mod damage_grid;
+#[cfg(not(target_arch = "wasm32"))]
+pub use damage_grid::DamageGrid;
+#[cfg(not(target_arch = "wasm32"))]
 mod paint_order;
 #[cfg(not(target_arch = "wasm32"))]
 mod road_strokes;
@@ -50,7 +54,10 @@ mod stable_pan;
 #[cfg(not(target_arch = "wasm32"))]
 mod move_planes;
 #[cfg(not(target_arch = "wasm32"))]
-pub use move_planes::{MovePlanes, render_move_planes, render_move_planes_with_margin};
+pub use move_planes::{
+    MovePlanes, render_move_planes, render_move_planes_with_margin, render_move_snapshot,
+    render_move_snapshot_prepared, StationaryUnderlay,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod work_queue;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1491,6 +1498,7 @@ pub struct ProgressivePage {
     reach: std::sync::OnceLock<(bool, f64)>,
     bounds: std::sync::OnceLock<PageBounds>,
     pan_index: std::sync::OnceLock<PanIndex>,
+    damage_grid: std::sync::OnceLock<DamageGrid>,
     underlay: pan_underlay::Cache,
     stable_pan: Option<stable_pan::Cache>,
     road_geometry: Option<StablePanGeometry>,
@@ -1502,7 +1510,7 @@ pub struct ProgressivePage {
 #[cfg(not(target_arch = "wasm32"))]
 impl ProgressivePage {
     pub fn new(document: std::sync::Arc<Document>, page: PageId) -> Self {
-        Self { document, page, reach: Default::default(), bounds: Default::default(), pan_index: Default::default(), paint_layers: Default::default(), underlay: Default::default(), stable_pan: None, road_geometry: None, road_strokes: Default::default(), stroke_preview: Default::default() }
+        Self { document, page, reach: Default::default(), bounds: Default::default(), pan_index: Default::default(), damage_grid: Default::default(), paint_layers: Default::default(), underlay: Default::default(), stable_pan: None, road_geometry: None, road_strokes: Default::default(), stroke_preview: Default::default() }
     }
 
     /// Paint an immutable underlay using the ordinary first-frame band layout.
@@ -1638,6 +1646,11 @@ impl PanNode {
 #[cfg(not(target_arch = "wasm32"))]
 enum PanTree {
     Spatial(PanNode),
+    Grid {
+        grid: Box<tracedraw_core::geometry::WideGrid<'static>>,
+        space: tracedraw_core::geometry::GridSpace,
+        positions: Vec<PaintPosition>,
+    },
     Packed { blocks: Vec<Rect>, entries: Vec<(Rect, PaintPosition)> },
 }
 
@@ -1663,6 +1676,11 @@ impl PanTree {
     fn query(&self, view: Rect, out: &mut Vec<PaintPosition>) {
         match self {
             Self::Spatial(tree) => tree.query(view, out),
+            Self::Grid { grid, space, positions } => {
+                let mut hits = Vec::new();
+                grid.query(space.map(view), &mut hits);
+                out.extend(hits.into_iter().filter_map(|i| positions.get(i).copied()));
+            }
             Self::Packed { blocks, entries } => {
                 for (b, chunk) in blocks.iter().zip(entries.chunks(Self::BLOCK)) {
                     if !disjoint(*b, view) {
@@ -3858,6 +3876,7 @@ pub fn render_underlay_tile(
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct DamageWindow<'a> {
+    stationary: Option<&'a move_planes::StationarySplit<'a>>,
     areas: &'a [[u32; 4]],
     rows: (u32, u32),
     search: (u32, u32),
@@ -3879,7 +3898,7 @@ fn damage_surface(
     let output = if compact {
         (areas.iter().map(|a| a[0]).min()?, areas.iter().map(|a| a[2]).max()?)
     } else { (0, opts.width) };
-    let rows = DamageWindow { areas: if compact { areas } else { &[] }, rows: (start, end), search: (left, right), output };
+    let rows = DamageWindow { stationary: None, areas: if compact { areas } else { &[] }, rows: (start, end), search: (left, right), output };
     if start >= end || end > opts.height || opts.width == 0 || is_cancelled(Some(cancel))
         || opts.preview.is_some() || opts.focus.is_some() || opts.supersample.factor() > 1
         || u64::from(opts.width) * u64::from(opts.height) > MAX_PIXELS
@@ -4060,9 +4079,9 @@ fn render_page_in_bands_with_backdrop(
         _ if rows.is_some() => vec![(0, h, 0, h)],
         _ => return None,
     };
-    let DamageWindow { areas, rows: (start_row, end_row), search: (left, right), output: (x0, x1) } =
+    let DamageWindow { stationary, areas, rows: (start_row, end_row), search: (left, right), output: (x0, x1) } =
         rows
-            .unwrap_or(DamageWindow { areas: &[], rows: (0, h), search: (0, w), output: (0, w) });
+            .unwrap_or(DamageWindow { stationary: None, areas: &[], rows: (0, h), search: (0, w), output: (0, w) });
     let output_width = x1 - x0;
     if rows.is_some() {
         bands.retain(|&(a, b, _, _)| a < end_row && b > start_row);
@@ -4134,7 +4153,24 @@ fn render_page_in_bands_with_backdrop(
     } else {
         bands.as_slice()
     };
-    let shapes = band_shapes(&doc.symbols, &layers, &query, search, boxes, cancel, None, None)?;
+    let select = |index: Option<&PanIndex>| {
+        band_shapes(&doc.symbols, &layers, &query, search, boxes, cancel, index, None)
+    };
+    let mut shapes = if let Some(p) = prepared.filter(|_| rows.is_some() && !opts.wireframe
+        && backdrop.is_none() && shared.is_none())
+    {
+        let mut window = query.clone();
+        window.height = end_row - start_row;
+        window.view.origin_y -= f64::from(start_row);
+        p.prepare_damage_grid(&layers, boxes, visible_page_rect(&window), cancel);
+        if is_cancelled(cancel) { return None; }
+        p.with_damage_index(select)?
+    } else {
+        select(None)?
+    };
+    if let Some(split) = stationary {
+        split.exclude_target(shapes.as_mut()?, &bands, cancel?)?;
+    }
     let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, per_batch));
     let mut out = render_memory::allocate(output_width, end_row - start_row)?;
     let row = output_width as usize * 4;
@@ -16184,6 +16220,66 @@ mod tests {
             }
         }
         assert!(render_underlay_damage(&doc, page, &opts, &[], &cancel, None).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn damage_grid_follows_a_move_without_reusing_stale_candidates() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let mut shapes: Vec<_> = (0..4096).map(|i| {
+            let x = (i % 64) as f64 * 3. - 40.;
+            let y = (i / 64) as f64 * 3.;
+            rect(i + 1, Rect::new(x, y, x + 2., y + 2.), Color::BLACK)
+        }).collect();
+        shapes[864].visible = false;
+        let mut cast = rect(4097, Rect::new(130., 18., 140., 36.), Color::BLACK);
+        cast.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::Vec2::new(-100., 0.), blur: 1., ..Default::default()
+        });
+        shapes.push(cast);
+        let mut moved = rect(4098, Rect::new(-30., 20., -12., 32.), Color::rgb8(240, 60, 30));
+        moved.opacity = 0.7;
+        shapes.push(moved);
+        let (doc, page) = doc_with(shapes);
+        let mut changed = doc.clone();
+        changed.pages[0].layers[0].shapes.last_mut().unwrap().transform_by(Affine::translate((60., 0.)));
+        let before = ProgressivePage::new(Arc::new(doc), page);
+        let after = ProgressivePage::new(Arc::new(changed), page);
+        let opts = RenderOptions {
+            width: 128, height: 64,
+            view: ViewTransform { zoom: 1., origin_x: 40., origin_y: 64., stretch_y: 1. },
+            ..Default::default()
+        };
+        let paint = |p: &ProgressivePage, left| {
+            let areas = [[left, 20, left + 32, 48]];
+            let cancel = AtomicBool::new(false);
+            let draw = |prepared| render_underlay_tile(&p.document, page, &opts, &areas, &cancel, prepared).unwrap();
+            let actual = draw(Some(p));
+            assert_eq!(actual.data(), draw(None).data());
+            actual
+        };
+        let storage = |p: &ProgressivePage| p.with_damage_index(|index| {
+            let Some(PanTree::Grid { grid, .. }) = &index.unwrap().root else {
+                panic!("expected damage grid");
+            };
+            grid.bounds().as_ptr()
+        });
+        let old = paint(&before, 4);
+        let ptr = storage(&before);
+        let destination = paint(&before, 64);
+        assert_eq!(ptr, storage(&before));
+        after.reuse_damage_grid(before.damage_grid().unwrap());
+        after.with_damage_index(|index| assert!(index.is_none()));
+        let stop = AtomicBool::new(true);
+        assert!(render_underlay_tile(&after.document, page, &opts, &[[4, 20, 36, 48]], &stop, Some(&after)).is_none());
+        before.with_damage_index(|held| {
+            assert!(held.is_some());
+            before.with_damage_index(|busy| assert!(busy.is_none()));
+        });
+        assert_ne!(old.data(), paint(&after, 4).data());
+        assert_ne!(destination.data(), paint(&after, 64).data());
+        assert_eq!(ptr, storage(&after));
+        before.with_damage_index(|index| assert!(index.is_none()));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

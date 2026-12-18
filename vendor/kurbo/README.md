@@ -1,6 +1,6 @@
 <div align="center">
 
-# Kurbo
+# Kurbo Extreme
 
 **A Rust 2D curves library**
 
@@ -12,6 +12,14 @@
 [![Docs](https://docs.rs/kurbo/badge.svg)](https://docs.rs/kurbo)
 
 </div>
+
+This local variant of Kurbo 0.13.1 bundles a modified [PolyCool 0.4.0](polycool/).
+For cubic nearest-point queries it checks monotonicity in the Bernstein basis
+before invoking the recursive solver. See the [implementation notes](EXTREME.md).
+
+An optional [Wide Grid index](EXTREME.md#wide-grid) supports repeated
+bounding-box searches and individual box edits. Existing `CubicBatch`
+queries do not construct the index or pay for its storage.
 
 The Kurbo library contains data structures and algorithms for curves and vector paths.
 It is probably most appropriate for creative tools, but is general enough it might be useful for other applications.

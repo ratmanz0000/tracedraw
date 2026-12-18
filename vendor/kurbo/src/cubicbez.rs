@@ -781,6 +781,23 @@ impl ParamCurveNearest for CubicBez {
     /// The polynomial `|self - p|^2` has degree 6, so we find its critical
     /// points and evaluate them all to find the best one.
     fn nearest(&self, p: Point, accuracy: f64) -> Nearest {
+        self.nearest_impl::<false>(p, accuracy)
+    }
+}
+
+impl CubicBez {
+    /// Search for the nearest point using compensated root isolation.
+    ///
+    /// Use for nearly coincident stationary points and cusps. This costs more
+    /// than [`ParamCurveNearest::nearest`] and cannot recover precision lost
+    /// while forming the polynomial. Unsupported coefficient scales fall
+    /// back to the regular solver with parameter tolerance 1e-13.
+    pub fn nearest_refined(&self, p: Point) -> Nearest {
+        self.nearest_impl::<true>(p, 1e-13)
+    }
+
+    #[inline(always)]
+    fn nearest_impl<const REFINE: bool>(&self, p: Point, accuracy: f64) -> Nearest {
         fn eval_t(p: Point, t_best: &mut f64, r_best: &mut Option<f64>, t: f64, p0: Point) {
             let r = (p0 - p).hypot2();
             if r_best.map(|r_best| r < r_best).unwrap_or(true) {
@@ -834,14 +851,21 @@ impl ParamCurveNearest for CubicBez {
         let c4 = 5.0 * q3.dot(q2);
         let c5 = 3.0 * q3.hypot2();
 
-        let roots = polycool::Poly::new([c0, c1, c2, c3, c4, c5]).roots_between(0.0, 1.0, accuracy);
+        let polynomial = polycool::Quintic::new([c0, c1, c2, c3, c4, c5]);
+        let roots = if REFINE {
+            polynomial
+                .refined_roots(0., 1.)
+                .unwrap_or_else(|| polynomial.stationary_roots(accuracy))
+        } else {
+            polynomial.stationary_roots(accuracy)
+        };
 
         for &t in &roots {
             eval_t(p, &mut t_best, &mut r_best, t, self.eval(t));
         }
 
         // If we found all 5 critical points, we can skip evaluating the endpoints.
-        if roots.len() != 5 {
+        if REFINE || roots.len() != 5 {
             eval_t(p, &mut t_best, &mut r_best, 0.0, self.p0);
             eval_t(p, &mut t_best, &mut r_best, 1.0, self.p3);
         }
@@ -955,6 +979,31 @@ mod tests {
         ParamCurveExtrema, ParamCurveNearest, Point, QuadBez, QuadSpline,
         cubics_to_quadratic_splines,
     };
+
+    #[test]
+    fn refined_nearest_handles_flat_stationary_points() {
+        // x(t) = (t - r)^3, so squared distance has a fifth-order stationary root.
+        for i in 1..64 {
+            let r = f64::from(i) / 64.;
+            let s = 1. - r;
+            let curve = CubicBez::new(
+                (-r * r * r, 0.), (r * r * s, 0.), (-r * s * s, 0.), (s * s * s, 0.),
+            );
+            let hit = curve.nearest_refined(Point::ORIGIN);
+            assert!((hit.t - r).abs() < 1e-13);
+            assert!(hit.distance_sq < 1e-26);
+        }
+    }
+
+    #[test]
+    fn nearest_recovers_points_on_both_sides_of_a_loop() {
+        let curve = CubicBez::new((0., 0.), (1., 2.), (-1., 2.), (0., 0.));
+        for t in [0.01, 0.125, 0.25, 0.5, 0.75, 0.875, 0.99] {
+            let nearest = curve.nearest(curve.eval(t), 1e-9);
+            assert!((nearest.t - t).abs() <= 1e-9);
+            assert!(nearest.distance_sq <= 49e-18);
+        }
+    }
 
     #[test]
     fn nearest_endpoint_and_support_plane_boundaries() {
@@ -1184,7 +1233,7 @@ mod tests {
     fn degenerate_to_quads() {
         let c = CubicBez::new((0., 9.), (6., 6.), (12., 3.0), (18., 0.0));
         let quads = c.to_quads(1e-6).collect::<Vec<_>>();
-        assert_eq!(quads.len(), 1, "{:?}", &quads);
+        assert_eq!(quads.len(), 1, "{quads:?}");
     }
 
     #[test]

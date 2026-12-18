@@ -67,6 +67,8 @@ are never committed.
 
 Vendored kurbo 0.13.1, by the Kurbo Authors, is licensed under MIT or Apache-2.0. See vendor/kurbo/LICENSE-MIT and vendor/kurbo/LICENSE-APACHE.
 
+Kurbo Extreme includes a modified [PolyCool 0.4.0](https://github.com/linebender/kurbo) by the Kurbo Authors (MIT OR Apache-2.0). See vendor/kurbo/polycool/LICENSE-MIT and vendor/kurbo/polycool/LICENSE-APACHE.
+
 ## Natural Earth country outlines
 
 The offline worksheet map preview uses [Natural Earth 1:110m Admin 0

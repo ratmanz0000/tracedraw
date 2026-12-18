@@ -32,6 +32,7 @@ pub(super) struct Direct {
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
     undo_pixels: ReturnSlot,
+    stationary: Option<PendingStationary>,
     detail: Option<Box<Raster>>,
     // Moving Canvas into the next revision must not lose the identity
     // of the detail pixels still displayed by the bridge.
@@ -399,7 +400,8 @@ fn bitmap_rect(view: &View, screen: Rect, ppp: f32, r: tracedraw_core::geometry:
     Rect::from_min_max(at(r.x0, r.y1), at(r.x1, r.y0))
 }
 
-// The previous GPU front, queues and spatial indexes never cross revisions.
+// The GPU front and queues never cross revisions. The CPU grid can pass
+// on numeric bounds after a translation, subject to worker revalidation.
 // One prior change only. A worker may publish to its own successor,
 // never to a later revision or back into the active scene.
 type ReturnSlot = Arc<std::sync::OnceLock<ReturnFrame>>;
@@ -426,6 +428,8 @@ pub(super) struct UnderlaySeed {
     // its geometry alive. doc then owns the matching destination.
     certified: Option<(std::sync::Weak<Document>, Translation)>,
     crop: Option<[u32; 4]>,
+    grid: Option<tracedraw_render::DamageGrid>,
+    stationary: Option<Arc<tracedraw_render::StationaryUnderlay>>,
     incoming: ReturnSlot,
     outgoing: ReturnSlot,
     doc: Arc<Document>,
@@ -457,7 +461,10 @@ impl UnderlaySeed {
         }
         Some(Self {
             certified: None,
+            grid: raster.progressive_page.as_ref().filter(|p| p.matches(&doc, key.page))
+                .and_then(|p| p.damage_grid()),
             doc, key: key.clone(), area: raster.page_rect?, pixels: pixels.clone(), crop: None,
+            stationary: old.stationary.take().and_then(|s| s.ready.get().cloned()),
             incoming: old.undo_pixels.clone(), outgoing: Default::default(),
         })
     }
@@ -546,6 +553,9 @@ impl UnderlaySeed {
             (Arc::downgrade(&self.doc), single_translation(&self.doc, doc, self.key.page, !opts.wireframe)?)
         };
         if cancel.load(Ordering::Relaxed) { return None; }
+        if let (Some(previous), Some(next)) = (self.grid, prepared.filter(|p| p.matches(doc, self.key.page))) {
+            next.reuse_damage_grid(previous);
+        }
         let reverse = self.incoming.get().filter(|prior| {
             prior.destination.ptr_eq(&source)
                 && prior.key.revision.checked_add(1) == Some(self.key.revision)
@@ -553,6 +563,7 @@ impl UnderlaySeed {
                 && prior.change.location == change.location
                 && prior.change.to == change.from && prior.change.from == change.to
         });
+        let location = change.location;
         let damage = change.damage;
         let page = self.key.page;
         let pixels = self.pixels;
@@ -594,10 +605,16 @@ impl UnderlaySeed {
         let envelope = u64::from(right - left) * u64::from(end - start);
         let batch = if envelope > touched.saturating_mul(4) { 1 } else { areas.len() };
         let [w, h] = image.size;
+        let stationary = self.stationary.as_ref()
+            .and_then(|base| base.translated(&source, doc, location, opts, cancel));
         for regions in areas.chunks(batch) {
-            let ox = regions.iter().map(|a| a[0]).min()?;
-            let oy = regions.iter().map(|a| a[1]).min()?;
-            let tile = tracedraw_render::render_underlay_tile(doc, page, opts, regions, cancel, prepared)?;
+            let rendered;
+            let (tile, ox, oy) = if let Some(tile) = &stationary {
+                (tile, 0, 0)
+            } else {
+                rendered = tracedraw_render::render_underlay_tile(doc, page, opts, regions, cancel, prepared)?;
+                (&rendered, regions.iter().map(|a| a[0]).min()?, regions.iter().map(|a| a[1]).min()?)
+            };
             let stride = tile.width() as usize;
             for &[x, y, r, b] in regions {
                 if r as usize > w || b as usize > h { return None; }
@@ -618,7 +635,7 @@ impl UnderlaySeed {
             log::info!(target: "tracedraw::edge_trace",
                 "underlay partial touched={touched} pixels={} rows={start}..{end}", image.pixels.len());
         }
-        finish(image, "partial")
+        finish(image, if stationary.is_some() { "stationary" } else { "partial" })
     }
 }
 
@@ -649,7 +666,7 @@ fn test_seed(
 ) -> UnderlaySeed {
     let [w, h] = pixels.size;
     UnderlaySeed {
-        certified: None, doc, pixels, crop: None, incoming: Default::default(), outgoing: Default::default(),
+        certified: None, doc, pixels, stationary: None, crop: None, grid: None, incoming: Default::default(), outgoing: Default::default(),
         area: tracedraw_core::geometry::Rect::new(0., 0., w as f64, h as f64),
         key: super::Key {
             page, revision, zoom: 1., ppp: 1., size: (w as u32, h as u32),
@@ -740,6 +757,16 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         let first = test_seed(old.clone(), pixels.clone(), page, 1);
         let history = first.outgoing.clone();
         let prepared = tracedraw_render::ProgressivePage::new(new.clone(), page);
+        // A drag worker sees the transparent lower snapshot. The final
+        // placement can differ from the nearest preview pixel.
+        let base = tracedraw_render::StationaryUnderlay::prepare(
+            &old, page, &opts, ShapeId(42), &cancel, None,
+        ).unwrap();
+        let mut fast = first.clone();
+        fast.stationary = Some(Arc::new(base));
+        let (placed, path) = fast.update(&new, &opts, &cancel, Some(&prepared)).unwrap();
+        assert_eq!(path, "stationary");
+        assert_eq!(placed.pixels, render(&new).pixels);
         let rows = tracedraw_render::render_underlay_rows(
             &new, page, &opts, (171, 404), &cancel, Some(&prepared),
         ).unwrap();
@@ -884,6 +911,71 @@ fn transferred_bitmap_matches_only_the_original_window() {
     assert_eq!(Arc::strong_count(&doc), 1);
 }
 
+struct PendingStationary {
+    ready: Arc<std::sync::OnceLock<Arc<tracedraw_render::StationaryUnderlay>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PendingStationary {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Direct {
+    // The ordinary drag image contains the bitmap and GPU suffix. Use its
+    // worker after publication, but only the exact transparent CPU snapshot.
+    pub(super) fn stationary_task(
+        &mut self, key: &super::Key, ids: &[tracedraw_core::ShapeId],
+    ) -> Option<impl FnOnce() + Send + 'static> {
+        self.stationary = None;
+        let &[id] = ids else { return None };
+        let (view, rect, scale, _) = self.last.as_ref()?;
+        if self.source.page != key.page || self.source.revision != key.revision
+            || self.source.complex_effects != key.complex_effects || *scale != key.ppp
+            || view.zoom != key.zoom || self.cpu_only || self.startup.is_some()
+            || (self.canvas.bitmap().is_none() && self.canvas.bitmap_window().is_none())
+        {
+            return None;
+        }
+        let screen = whole_device_pixels(*rect, *scale);
+        let size = screen.size() * *scale;
+        let (width, height) = (size.x.round() as u32, size.y.round() as u32);
+        if u64::from(width) * u64::from(height) > 1024 * 1024 { return None; }
+        let opts = super::RenderOptions {
+            width, height, view: camera(view, screen, *scale), paper: false,
+            complex_effects: key.complex_effects, smooth_bitmaps: key.quality.smooth_bitmaps,
+            draft_quality: Some(key.quality.draft), ..Default::default()
+        };
+        let page = key.page;
+        let doc = self.canvas.underlay()?;
+        let raster = self.background.select(doc, false, |_| false);
+        let prepared = raster.progressive_page.as_ref().filter(|p| p.matches(doc, page))
+            .map(Arc::downgrade);
+        let doc = Arc::downgrade(doc);
+        let slot = PendingStationary { ready: Default::default(), cancel: Default::default() };
+        let ready = slot.ready.clone();
+        let cancel = slot.cancel.clone();
+        self.stationary = Some(slot);
+        Some(move || {
+            let Some(doc) = doc.upgrade() else { return };
+            let prepared = prepared.and_then(|p| p.upgrade());
+            let result = tracedraw_render::StationaryUnderlay::prepare(
+                &doc, page, &opts, id, &cancel, prepared.as_deref(),
+            );
+            drop(prepared);
+            drop(doc);
+            if super::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "underlay stationary prepared={} id={id:?}", result.is_some());
+            }
+            if let Some(pixels) = result {
+                let _ = ready.set(Arc::new(pixels));
+            }
+        })
+    }
+}
+
 impl Direct {
     fn matches_window(&self, source: &Arc<Document>) -> bool {
         self.canvas.bitmap_window().map_or_else(
@@ -914,6 +1006,7 @@ impl Direct {
             background: Layers::default(),
             carry: None,
             undo_pixels: Default::default(),
+            stationary: None,
             detail: None,
             transferred_window: Default::default(),
             resident_zoom: None,

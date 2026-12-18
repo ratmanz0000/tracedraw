@@ -4,8 +4,51 @@
 pub use kurbo::{
     Affine, Arc, BezPath, Circle, CubicBatch, CubicBez, Ellipse, Line, ParamCurve, ParamCurveArclen,
     ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Point, Rect, RoundedRect, Shape, Size,
-    Vec2,
+    Vec2, WideGrid,
 };
+
+/// Stable, positive mapping from arbitrary page millimetres to WideGrid
+/// cells. Keep it unchanged across sparse edits, including edge crossings.
+#[derive(Clone, Copy)]
+pub struct GridSpace {
+    origin: Point,
+    scale: f64,
+    pub width: usize,
+}
+
+impl GridSpace {
+    pub fn new(hull: Rect, count: usize) -> Option<Self> {
+        if !hull.is_finite() || hull.x0 > hull.x1 || hull.y0 > hull.y1 { return None; }
+        let width = (4 * count.isqrt()).clamp(64, 2048);
+        let scale = (width - 1) as f64 / hull.width().max(hull.height()).max(1.);
+        (scale.is_finite() && scale > 0.).then_some(Self {
+            origin: Point::new(hull.x0, hull.y0), scale, width,
+        })
+    }
+
+    pub fn map(self, rect: Rect) -> Rect {
+        Rect::new(
+            (rect.x0 - self.origin.x) * self.scale, (rect.y0 - self.origin.y) * self.scale,
+            (rect.x1 - self.origin.x) * self.scale, (rect.y1 - self.origin.y) * self.scale,
+        )
+    }
+}
+
+#[test]
+fn grid_space_keeps_remote_edges_and_outside_moves_searchable() {
+    let space = GridSpace::new(Rect::new(600., -980., 620., -960.), 4096).unwrap();
+    let a = space.map(Rect::new(600., -980., 601., -979.));
+    let b = space.map(Rect::new(619., -961., 620., -960.));
+    assert!(a.x1 < b.x0 && b.x1 < space.width as f64);
+    let mut grid = WideGrid::from_vec(space.width, vec![a, b]).unwrap();
+    let mut hits = Vec::new();
+    grid.query(space.map(Rect::new(601., -979., 601., -979.)), &mut hits);
+    assert_eq!(hits, [0]);
+    let moved = space.map(Rect::new(-42., 675., -38., 678.));
+    assert!(grid.replace(0, moved));
+    grid.query(moved, &mut hits);
+    assert_eq!(hits, [0]);
+}
 
 /// No drawing reaches this far from the page corner, in mm (a million
 /// kilometres): a point past it comes from a damaged file.

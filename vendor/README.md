@@ -570,6 +570,10 @@ variant for the editor and its dependencies. See the [geometry notes and
 benchmarks](kurbo/EXTREME.md). Cubic batches keep input order. Rebuild
 them after geometry edits and reuse them across viewport changes.
 
+The workspace uses Kurbo's bundled [PolyCool 0.4.0](kurbo/polycool/) for
+stationary points. WideGrid indexes closed rectangles in paint order.
+The caller remains responsible for exact hit tests and effect padding.
+
 BezPath shares its element vector across snapshots and detaches on mutation. Its geometry API and serialized element sequence are unchanged.
 
 ## vello-extreme

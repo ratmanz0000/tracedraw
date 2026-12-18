@@ -20,7 +20,8 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "A 2D curves library"
+description = "Kurbo Extreme with bundled, modified PolyCool 0.4.0"
+publish = false
 readme = "README.md"
 keywords = [
     "graphics",
@@ -145,7 +146,7 @@ version = "0.5.9"
 optional = true
 
 [dependencies.polycool]
-version = "0.4.0"
+path = "polycool"
 default-features = false
 
 [dependencies.schemars]

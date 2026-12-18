@@ -66,6 +66,17 @@ impl Raster {
     /// or discard the composited planes still needed during handoff.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn retire_drag_preview(&mut self) {
+        // Cancel before Engine::run. Keep the key as a tombstone so the
+        // release frame cannot start a second worker for the same drag.
+        if let Some(layers) = self.move_layers.as_mut() {
+            if let MoveLayersState::Drawing { cancel, .. } = &layers.state {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if edge_trace_enabled() {
+                    log::info!(target: "tracedraw::edge_trace", "move planes retired before commit");
+                }
+                layers.state = MoveLayersState::Refused;
+            }
+        }
         if self.job.as_ref().is_some_and(|job| job.key.preview.is_some()) {
             self.job = None;
         }
@@ -3587,13 +3598,18 @@ impl Raster {
         let gives_up = cancel.clone();
         let wake = ctx.clone();
         if edge_trace_enabled() {
-            log::info!(target: "tracedraw::edge_trace", "move planes start ids={} size={w}x{h}", ids.len());
+            log::info!(target: "tracedraw::edge_trace", "move planes start ids={} size={w}x{h} shares_source={} owners={}",
+                ids.len(), std::ptr::eq(shared.as_ref(), doc), std::sync::Arc::strong_count(&shared));
         }
+        let prepared = self.progressive_page.as_ref().filter(|p| p.matches(&shared, page)).cloned();
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        let stationary = self.extreme.as_mut().and_then(|d| d.stationary_task(key, &ids));
         let started = start_worker("canvas-move-layers", move || {
             drop(stale);
             let cancelled = || gives_up.load(std::sync::atomic::Ordering::Relaxed);
-            let rendered = tracedraw_render::render_move_planes_with_margin(&shared, page, &opts, &ids, &gives_up);
-            drop(shared);
+            let rendered = tracedraw_render::render_move_snapshot_prepared(
+                shared, page, &opts, &ids, &gives_up, prepared,
+            );
             let out = rendered.and_then(|planes| {
                 let convert = |pixmap: tiny_skia::Pixmap| {
                     if cancelled() { return None; }
@@ -3618,8 +3634,13 @@ impl Raster {
             if edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace", "move planes prepared={} cancelled={}", out.is_some(), cancelled());
             }
-            let _ = tx.send(out);
-            wake.request_repaint();
+            #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+            let stationary = stationary.filter(|_| out.is_some());
+            if !cancelled() && tx.send(out).is_ok() {
+                wake.request_repaint();
+                #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+                if let Some(prepare) = stationary { prepare(); }
+            }
         });
         if started.is_err() {
             return None;
@@ -12706,8 +12727,21 @@ mod tests {
             };
 
             if preview {
+                let pending = Arc::new(AtomicBool::new(false));
+                raster.move_layers = Some(Box::new(MoveLayers {
+                    key: raster.job.as_ref().unwrap().key.clone(),
+                    ids: Default::default(),
+                    state: MoveLayersState::Drawing {
+                        rx: mpsc::channel().1,
+                        cancel: pending.clone(),
+                    },
+                    last_move: None,
+                }));
                 raster.job.as_mut().unwrap().key.preview = Some((Default::default(), [0.; 6]));
                 raster.retire_drag_preview();
+                assert!(pending.load(Ordering::Relaxed));
+                assert!(matches!(raster.move_layers.as_ref().map(|l| &l.state),
+                    Some(MoveLayersState::Refused)));
                 assert!(foreground.load(Ordering::Relaxed));
                 assert!(raster.job.is_none());
                 assert!(!backdrop.load(Ordering::Relaxed));

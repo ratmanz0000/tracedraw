@@ -1934,6 +1934,26 @@ pub fn command_on(app: &mut App, ctx: &egui::Context, key: &str) -> Option<bool>
 /// Run the menu command `key` as its item would when clicked; false when
 /// the menus shown now have no enabled item with that key.
 pub fn run_command(app: &mut App, ctx: &egui::Context, key: &str) -> bool {
+    // A history shortcut should cost as little as the built-in key.
+    // Use the same availability checks as edit_menu, including selection
+    // history. Walking File and the rest of Edit can inspect a large drawing.
+    match key {
+        "menu.edit.undo" => {
+            if !app.has_document() || app.undo_label().is_none() {
+                return false;
+            }
+            app.undo();
+            return true;
+        }
+        "menu.edit.redo" => {
+            if !app.has_document() || app.redo_label().is_none() {
+                return false;
+            }
+            app.redo();
+            return true;
+        }
+        _ => {}
+    }
     let _guard = invoke::Guard;
     invoke::start_trigger(key);
     walk_invisibly(app, ctx, true, true);

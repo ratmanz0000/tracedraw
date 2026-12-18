@@ -281,6 +281,8 @@ impl HostInner {
     /// lowest of them was, without the drawing minting the group's id
     /// itself (so the id is the same when the batch replays).
     pub(super) fn group_shapes(&mut self, members: &[ShapeId]) -> Result<ShapeId, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let trace = crate::raster::edge_trace_enabled().then(std::time::Instant::now);
         let mut located: Vec<(ShapeId, LayerId, usize)> = members
             .iter()
             .map(|id| {
@@ -304,9 +306,33 @@ impl HostInner {
             .iter()
             .filter_map(|(id, _, _)| self.doc.find_shape(*id).cloned())
             .collect();
+        // Preserve the ordinary three-command log, including its change
+        // count. Delay copying the drawing until a later host call needs it.
+        if self.defer_group && self.commands.is_empty() && !self.preview_failed
+            && self.next_id >= self.doc.ids().peek_next() && self.next_id < u64::MAX
+            && (2..=8).contains(&located.len()) && children.len() == located.len()
+            && located.iter().all(|(s, l, _)| *l == layer && s.raw() < self.next_id)
+            && located.windows(2).all(|w| w.first() != w.last())
+        {
+            let gid = ShapeId(self.next_id);
+            let mut shape = Shape::new(gid, ShapeKind::Group { children });
+            shape.stroke = None;
+            self.next_id += 1;
+            self.commands.extend([
+                Command::DeleteShapes { shapes: located.iter().map(|(id, _, _)| *id).collect() },
+                Command::AddShape { layer, shape },
+                Command::Reorder { shape: gid, layer, index: insert_at },
+            ]);
+            self.pending_group = true;
+            return Ok(gid);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let locate_us = trace.map(|start| start.elapsed().as_micros());
         self.run(Command::DeleteShapes {
             shapes: located.iter().map(|(id, _, _)| *id).collect(),
         })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let deleted_us = trace.map(|start| start.elapsed().as_micros());
         let gid = self.new_id();
         let mut group = Shape::new(gid, ShapeKind::Group { children });
         group.stroke = None;
@@ -321,6 +347,12 @@ impl HostInner {
             layer,
             index: insert_at.min(n - 1),
         })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(start), Some(locate), Some(deleted)) = (trace, locate_us, deleted_us) {
+            log::info!(target: "tracedraw::edge_trace",
+                "script group members={} locate_us={locate} delete_including_clone_us={} add_reorder_us={}",
+                members.len(), deleted.saturating_sub(locate), start.elapsed().as_micros().saturating_sub(deleted));
+        }
         Ok(gid)
     }
 

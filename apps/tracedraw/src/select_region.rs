@@ -24,7 +24,7 @@ impl Region<'_> {
         }
     }
 
-    fn bounds(&self) -> Rect {
+    pub(crate) fn bounds(&self) -> Rect {
         match self {
             Region::Rect(r) => *r,
             Region::Polygon(pts) => pts
@@ -186,6 +186,32 @@ pub fn takes(
     takes_how(region, s, touching, fill_counts).is_some()
 }
 
+/// Preserve selection order, then append new hits in paint order. A shape
+/// appears at most once even when multiple paths point at the same ID.
+pub(crate) fn merge_hits(
+    prior: &[tracedraw_core::ShapeId],
+    hits: impl Iterator<Item = tracedraw_core::ShapeId> + Clone,
+    toggle: bool,
+) -> Vec<tracedraw_core::ShapeId> {
+    let mut pending: std::collections::HashSet<_> = hits.clone().collect();
+    let mut result: Vec<_> = prior.iter().copied()
+        .filter(|id| !toggle || !pending.contains(id))
+        .collect();
+    for id in prior { pending.remove(id); }
+    result.reserve(pending.len());
+    result.extend(hits.filter(|id| pending.remove(id)));
+    result
+}
+
+#[test]
+fn region_hits_keep_order_and_toggle_only_once() {
+    use tracedraw_core::ShapeId;
+    let [a, b, c, d] = [1, 2, 3, 4].map(ShapeId);
+    let hits = [d, b, c, d, b];
+    assert_eq!(merge_hits(&[b, a], hits.into_iter(), true), vec![a, d, c]);
+    assert_eq!(merge_hits(&[b, a], hits.into_iter(), false), vec![b, a, d, c]);
+}
+
 /// The objects of `shapes` (in page space) a selection drag over
 /// `region` takes, by their place in `shapes`. A touching drag that
 /// crosses or holds the outline of some object leaves out the objects
@@ -193,15 +219,15 @@ pub fn takes(
 /// or hidden behind, a larger filled one takes the small object alone.
 /// A drag that touches no outline at all takes the objects it lies in,
 /// as before.
-pub fn taken(
+pub fn taken<S: std::borrow::Borrow<Shape>>(
     region: Region,
-    shapes: &[Shape],
+    shapes: &[S],
     touching: bool,
     fill_counts: &dyn Fn(&Shape) -> bool,
 ) -> Vec<usize> {
     let how: Vec<Option<Take>> = shapes
         .iter()
-        .map(|s| takes_how(region, s, touching, fill_counts))
+        .map(|s| takes_how(region, s.borrow(), touching, fill_counts))
         .collect();
     let by_outline = how.contains(&Some(Take::Outline));
     how.iter()
