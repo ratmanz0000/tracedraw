@@ -263,10 +263,6 @@ fn opening_bands_keep_uncovered_preview_until_the_front_arrives() {
 }
 
 impl Frame {
-    pub(crate) fn waiting_for_top(&self) -> bool {
-        self.top.is_none() && self.enlarged.is_none()
-    }
-
     pub(crate) fn paint(
         self,
         painter: &Painter,
@@ -896,6 +892,11 @@ impl Direct {
         )
     }
 
+    fn adjacent_scene(&self, next: Source) -> bool {
+        self.source.revision.checked_add(1) == Some(next.revision)
+            && (Source { revision: next.revision, ..self.source }) == next
+    }
+
     fn move_picture(&self, view: &View, rect: Rect, ppp: f32) -> Option<&Frame> {
         let (old, area, scale, frame) = self.last.as_ref()?;
         (old.zoom == view.zoom && old.origin == view.origin && rect == *area && *scale == ppp)
@@ -1480,6 +1481,12 @@ impl Raster {
         frame.clone().paint(painter, rect, None)
     }
 
+    // A bridge can display the previous top texture while the new scene
+    // is pending. Only the renderer knows which revision it has presented.
+    pub(crate) fn waiting_for_direct_revision(&self, revision: u64) -> bool {
+        self.direct_revision() != Some(revision)
+    }
+
     pub(super) fn direct_revision(&self) -> Option<u64> {
         let direct = self.extreme.as_ref()?;
         direct.shown_zoom.map(|_| direct.source.revision)
@@ -1548,6 +1555,14 @@ impl Raster {
                 old.shown_zoom = None;
             }
         }
+        // A different camera disqualifies pixels but not the upper scene.
+        let mut donor = if eligible && change.is_some_and(|c| c.revision == revision)
+            && prior.as_ref().is_some_and(|old| old.adjacent_scene(source))
+        {
+            prior.take()
+        } else {
+            None
+        };
         let previous = prior.filter(|d| d.source == source);
         if !eligible
             || self.live_region.is_some()
@@ -1586,11 +1601,11 @@ impl Raster {
                 self.job.as_ref().filter(|job| job.key.page == page).map(|job| job.key.revision),
             )
         {
-            self.extreme = bridge;
+            self.extreme = bridge.or(donor);
             return None;
         }
         let Some(doc) = self.snapshot.as_ref() else {
-            self.extreme = previous.or(bridge);
+            self.extreme = previous.or(bridge).or(donor);
             return None;
         };
         let mut direct = previous
@@ -1604,10 +1619,11 @@ impl Raster {
                     direct.labels = labels;
                 }
                 // Only the engine can certify a single compact edit. The
-                // bridge already matched the instance, page, camera and settings.
-                if let (Some(old), Some(change)) = (bridge.as_mut(), change) {
-                    if old.source.revision.checked_add(1) == Some(revision)
-                        && change.revision == revision && self.zoom_target.is_none()
+                // scene donor never presents its old pixels.
+                let visible_bridge = bridge.is_some();
+                if let (Some(old), Some(change)) = (bridge.as_mut().or(donor.as_mut()), change) {
+                    if old.adjacent_scene(source)
+                        && change.revision == revision
                         && old.canvas.can_transfer()
                     {
                         // The bridge, seed and renderer must describe the same
@@ -1642,7 +1658,9 @@ impl Raster {
                         } else if let Some(bounds) = tracedraw_render::extreme_scene::MapScene::upper_damage(
                             doc, page, change,
                         ) {
-                            direct.canvas.inherit_region(&mut old.canvas, bounds);
+                            if visible_bridge && self.zoom_target.is_none() {
+                                direct.canvas.inherit_region(&mut old.canvas, bounds);
+                            }
                         }
                     }
                 }
@@ -1907,12 +1925,27 @@ mod tests {
         assert!(direct.move_picture(&view, rect.expand(1.), 1.25).is_none());
         assert!(direct.move_picture(&View { zoom: 2., ..view }, rect, 1.25).is_none());
         assert!(direct.move_picture(&View { origin: pos2(6., 10.), ..view }, rect, 1.25).is_none());
+        assert!(direct.adjacent_scene(Source { revision: 3, ..source }));
+        assert!(!direct.adjacent_scene(Source { revision: 4, ..source }));
+        assert!(!direct.adjacent_scene(Source { revision: 3, instance: 2, ..source }));
+        assert!(!direct.adjacent_scene(Source { revision: 3, page: PageId(2), ..source }));
         let mut next = Direct::new(Source { revision: 3, ..source });
         next.bridge = Some(Box::new(direct));
-        let raster = Raster { extreme: Some(Box::new(next)), ..Default::default() };
+        let mut raster = Raster { extreme: Some(Box::new(next)), ..Default::default() };
         assert_eq!(raster.direct_revision(), None);
+        assert!(raster.waiting_for_direct_revision(3));
         assert!(raster.has_move_bridge(3));
         assert!(!raster.has_move_bridge(4));
+        let active = raster.extreme.as_mut().unwrap();
+        let old = active.bridge.as_ref().unwrap().move_picture(&view, rect, 1.25).unwrap();
+        let mut pending = Frame {
+            background: Vec::new(), top: None, early: None, enlarged: None, at: rect,
+        };
+        pending.reveal_move_bands(old, rect);
+        assert!(pending.top.is_some());
+        assert!(raster.waiting_for_direct_revision(3));
+        raster.extreme.as_mut().unwrap().shown_zoom = Some(view.zoom);
+        assert!(!raster.waiting_for_direct_revision(3));
     }
 
     #[test]

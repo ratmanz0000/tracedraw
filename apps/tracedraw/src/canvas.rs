@@ -1624,7 +1624,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     #[cfg(not(target_arch = "wasm32"))]
     let pending_direct = {
         #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
-        { direct.as_ref().is_some_and(|frame| frame.waiting_for_top()) }
+        { direct_active && app.raster.borrow().waiting_for_direct_revision(revision) }
         #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
         { false }
     };

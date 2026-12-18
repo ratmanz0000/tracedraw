@@ -8426,12 +8426,19 @@ mod tests {
         draw(&mut current, 0);
         other.always_slow = true;
         current.always_slow = true;
-        // The other page takes the turn first.
+        // Hold the first worker until the current page has actually queued.
+        // Tiny pages can otherwise finish before the next UI call.
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let held = gate.lock().unwrap();
+        other.hold_renders(gate.clone());
         draw(&mut other, 1);
         assert!(other.job.is_some());
         // From the first time the current page waits, no other page may
         // take a turn before it.
-        let mut given = None;
+        draw(&mut current, 1);
+        assert!(TURNS.state().current_waits, "the current page had to wait");
+        let mut given = Some(TURNS.state().to_others);
+        drop(held);
         for revision in 2..2000 {
             draw(&mut other, revision);
             draw(&mut current, revision);

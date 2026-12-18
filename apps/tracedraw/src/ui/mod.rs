@@ -1576,6 +1576,9 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    app.warm_pick_geometry();
+
     // A guideline or the ruler origin dragged out of the rulers
     // follows the pointer until release.
     if app.shows_other_pages()

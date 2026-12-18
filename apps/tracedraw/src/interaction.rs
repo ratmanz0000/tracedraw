@@ -563,9 +563,114 @@ pub(crate) fn outline_reach(s: &tracedraw_core::Shape, to_page: Affine) -> f64 {
 // the front of a large drawing must not index the entire document.
 #[derive(Default)]
 pub(crate) struct PickBlocks {
+    #[cfg(not(target_arch = "wasm32"))]
+    warm: Option<PickWarmup>,
     version: (u64, u64),
     bounds: std::collections::HashMap<(tracedraw_core::LayerId, usize), (Option<Rect>, Option<Rect>)>,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+type WarmBounds = std::collections::HashMap<crate::app::BoundsCacheKey, Rect>;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PickWarmup {
+    document: u64,
+    page: tracedraw_core::PageId,
+    revision: u64,
+    alive: std::sync::Arc<()>,
+    result: Option<std::sync::mpsc::Receiver<WarmBounds>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl App {
+    // Prime expensive geometry while opening a large page. One attempt per
+    // page visit, never per edit. A cold pointer can still pick synchronously.
+    pub(crate) fn warm_pick_geometry(&self) {
+        let document = self.engine.instance();
+        let page = self.page;
+        let revision = self.engine.revision();
+        let mut index = self.pick_blocks.borrow_mut();
+        if let Some(job) = index.warm.as_mut() {
+            if job.document == document && job.page == page {
+                if job.revision != revision && job.result.is_some() {
+                    job.result = None;
+                    job.alive = Default::default();
+                    job.revision = revision;
+                    return;
+                }
+                if let Some(rx) = &job.result {
+                    match rx.try_recv() {
+                        Ok(bounds) => {
+                            let mut cache = self.visual_cache.borrow_mut();
+                            self.refresh_visual_cache(&mut cache);
+                            if cache.1.len() < bounds.len() {
+                                cache.1 = bounds;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                        Err(_) => {}
+                    }
+                    job.result = None;
+                }
+                return;
+            }
+        }
+        let mut job = PickWarmup {
+            document, page, revision, alive: Default::default(), result: None,
+        };
+        let count = self.page_layers().iter().filter(|l| l.visible && !l.locked)
+            .map(|l| l.shapes.len()).sum::<usize>();
+        if (4096..=256_000).contains(&count) {
+            let doc = self.engine.shared_document();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let alive = std::sync::Arc::downgrade(&job.alive);
+            if std::thread::Builder::new().name("pick-bounds".into()).spawn(move || {
+                use crate::app::BoundsCacheKey;
+                let Ok(layers) = doc.layers_for_page(page) else { return };
+                let mut bounds = WarmBounds::new();
+                if bounds.try_reserve(count).is_err() { return; }
+                for layer in layers.into_iter().filter(|l| l.visible && !l.locked) {
+                    for s in layer.shapes.iter().filter(|s| s.visible && !s.locked) {
+                        if alive.strong_count() == 0 { return; }
+                        if Self::holds_symbol_instance(s) { continue; }
+                        if !s.has_live_effects() {
+                            if let Some(uid) = s.uid {
+                                bounds.insert(BoundsCacheKey::Plain(uid.0), s.bounds());
+                            }
+                        } else if matches!(s.kind, ShapeKind::Rect { .. }
+                            | ShapeKind::Ellipse { .. } | ShapeKind::Polygon { .. })
+                            && matches!(s.effects.as_slice(), [tracedraw_core::live::Effect::Contour { .. }])
+                        {
+                            bounds.insert(BoundsCacheKey::Visual(s.id), s.visual_bounds());
+                        }
+                    }
+                }
+                drop(doc);
+                let _ = tx.send(bounds);
+            }).is_ok() {
+                job.result = Some(rx);
+            }
+        }
+        index.warm = Some(job);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn stale_pick_warmup_cannot_replace_current_geometry() {
+    let mut app = App::headless();
+    app.warm_pick_geometry();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send([(crate::app::BoundsCacheKey::Plain(0), Rect::ZERO)].into_iter().collect()).unwrap();
+    app.pick_blocks.borrow_mut().warm.as_mut().unwrap().result = Some(rx);
+    app.new_shape(ShapeKind::Rect {
+        rect: Rect::new(0., 0., 10., 10.), radius: 0., corners: None,
+    }).unwrap();
+    app.warm_pick_geometry();
+    assert!(!app.visual_cache.borrow().1.contains_key(&crate::app::BoundsCacheKey::Plain(0)));
+    assert!(app.pick_blocks.borrow().warm.as_ref().unwrap().result.is_none());
+}
+
 
 const PICK_BLOCK: usize = 32;
 

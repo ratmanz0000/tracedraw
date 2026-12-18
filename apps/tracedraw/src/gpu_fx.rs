@@ -342,6 +342,12 @@ impl GpuBlur {
             }
         }
         enc.copy_buffer_to_buffer(&buffers.a, 0, &buffers.readback, 0, bytes);
+        // Register readback on the submission that writes it. A fast adapter
+        // may otherwise retire the submission before mapping is requested.
+        let (tx, rx) = std::sync::mpsc::channel();
+        enc.map_buffer_on_submit(&buffers.readback, wgpu::MapMode::Read, ..bytes, move |r| {
+            let _ = tx.send(r.is_ok());
+        });
         let index = self.queue.submit([enc.finish()]);
         let failed = [memory, validation].map(|g| pollster::block_on(g.pop()));
         if let Some(e) = failed.iter().flatten().next() {
@@ -353,11 +359,8 @@ impl GpuBlur {
         let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let read = buffers.readback.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        read.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r.is_ok());
-        });
         let timeout = std::time::Duration::from_secs(5);
+        let started = web_time::Instant::now();
         let waited = d
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(index),
@@ -365,7 +368,7 @@ impl GpuBlur {
             })
             .is_ok();
         let mapped = if waited {
-            rx.recv_timeout(timeout).ok()
+            rx.recv_timeout(timeout.saturating_sub(started.elapsed())).ok()
         } else {
             rx.try_recv().ok()
         };
