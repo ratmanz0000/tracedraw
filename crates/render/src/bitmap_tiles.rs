@@ -1,8 +1,9 @@
 //! Independently compressed, premultiplied source blocks for large desktop bitmaps.
 
 use flate2::{Compression, bufread::DeflateDecoder, write::DeflateEncoder};
+use raster_cache_extreme::{BASE, DecodedCache, TOTAL, window_budget};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
@@ -26,7 +27,7 @@ pub(crate) const MAX_WINDOW: usize = 32 << 20;
 /// its original source coordinates. Bound that allocation independently
 /// from the number of pixels read from disk.
 pub(crate) const MAX_PHASE_WINDOW: usize = 128 << 20;
-const MAX_DECODED: usize = 32 << 20;
+
 const STAGED_BYTES: usize = 48 << 20;
 
 /// Independently compressed source blocks for large desktop pictures,
@@ -41,39 +42,6 @@ struct Temporary(PathBuf);
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-// Keep the decoder's allocation when sharing a tile across windows.
-type DecodeSlot = Arc<OnceLock<Option<Arc<Vec<u8>>>>>;
-
-#[derive(Default)]
-struct DecodedCache {
-    slots: HashMap<usize, (DecodeSlot, usize, u64)>,
-    bytes: usize,
-    clock: u64,
-}
-
-impl DecodedCache {
-    fn slot(&mut self, tile: usize, size: usize) -> DecodeSlot {
-        self.clock = self.clock.wrapping_add(1);
-        if let Some((slot, _, stamp)) = self.slots.get_mut(&tile) {
-            *stamp = self.clock;
-            return Arc::clone(slot);
-        }
-        let slot = DecodeSlot::default();
-        while self.bytes + size > MAX_DECODED {
-            let Some((&oldest, _)) = self.slots.iter()
-                .filter(|(_, (slot, _, _))| slot.get().is_some())
-                .min_by_key(|(_, (_, _, stamp))| *stamp)
-            else { return slot };
-            if let Some((_, size, _)) = self.slots.remove(&oldest) {
-                self.bytes -= size;
-            }
-        }
-        self.bytes += size;
-        self.slots.insert(tile, (Arc::clone(&slot), size, self.clock));
-        slot
     }
 }
 
@@ -473,12 +441,45 @@ type Entry = (SharedBytes, u32, Arc<Store>);
 fn reserve_build(cache: &mut Vec<Entry>, limit: u64, reserve: u64) -> Option<()> {
     let bytes = |e: &Entry| e.2.index.lock().map_or(MAX_BYTES, |index| index.disk_bytes);
     let mut held: u64 = cache.iter().map(bytes).sum();
-    while cache.len() >= MAX_STORES || held.saturating_add(reserve) > limit {
-        // A reader keeps its scratch file and decoded tiles alive. Do not
-        // drop them from the budget before the reader releases the store.
-        let oldest_unused = cache.iter().position(|e| Arc::strong_count(&e.2) == 1)?;
-        held = held.saturating_sub(bytes(&cache.remove(oldest_unused)));
+    // Plan the entire eviction before releasing any usable source levels.
+    let mut victims = Vec::new();
+    for (i, entry) in cache.iter().enumerate() {
+        if cache.len() - victims.len() < MAX_STORES && held.saturating_add(reserve) <= limit {
+            break;
+        }
+        if Arc::strong_count(&entry.2) == 1 {
+            held = held.saturating_sub(bytes(entry));
+            victims.push(i);
+        }
     }
+    if cache.len() - victims.len() >= MAX_STORES || held.saturating_add(reserve) > limit {
+        return None;
+    }
+    for i in victims.into_iter().rev() {
+        cache.remove(i);
+    }
+    Some(())
+}
+
+// Allocate the existing aggregate allowance by recency. Keep a minimum
+// for other levels and account for any outstanding decodes during shrink.
+fn rebalance(entries: &[Entry], active: &Arc<Store>, wanted: usize) -> Option<()> {
+    let mut spare = TOTAL.saturating_sub(wanted);
+    let mut left = entries.len().saturating_sub(1);
+    let mut retained = 0usize;
+    for (_, _, store) in entries.iter().rev() {
+        if Arc::ptr_eq(store, active) {
+            continue;
+        }
+        left = left.saturating_sub(1);
+        let mut c = store.decoded.lock().ok()?;
+        let limit = c.limit().max(BASE).min(spare.saturating_sub(left * (8 << 20)));
+        c.resize(limit);
+        let charged = limit.max(c.bytes());
+        retained += charged;
+        spare = spare.saturating_sub(charged);
+    }
+    active.decoded.lock().ok()?.resize(wanted.min(TOTAL.saturating_sub(retained)));
     Some(())
 }
 
@@ -487,10 +488,15 @@ pub(crate) fn source_store(
     width: u32,
     height: u32,
     level: u32,
+    bounds: [usize; 4],
     cancel: Option<&AtomicBool>,
 ) -> Option<Arc<Store>> {
     static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    source_store_in(&CACHE, source, width, height, level, cancel)
+    let store = source_store_in(&CACHE, source, width, height, level, cancel)?;
+    let free = super::image_cache::system_budget_recent().map(|(ram, commit, _)| ram.min(commit));
+    let wanted = window_budget(bounds, SIDE, free);
+    rebalance(&CACHE.lock().ok()?[..], &store, wanted)?;
+    Some(store)
 }
 
 fn source_store_in(
@@ -625,6 +631,8 @@ mod tests {
         reserve_build(&mut cache, bytes + 1, 1).expect("room for a build");
         assert_eq!(cache.len(), 3);
         let in_use = Arc::clone(&cache[0].2);
+        assert!(reserve_build(&mut cache, bytes, bytes).is_none());
+        assert_eq!(cache.len(), 3, "failed reservations must leave all levels intact");
         reserve_build(&mut cache, bytes, bytes / 2).expect("evict unused stores");
         assert_eq!(cache.len(), 1);
         assert!(Arc::ptr_eq(&cache[0].2, &in_use));
@@ -695,6 +703,56 @@ mod tests {
     }
 
     #[test]
+    fn repeated_4k_window_reuses_real_deflate_tiles() {
+        let store = Arc::new(Store::new(4096, 2304, 0).unwrap());
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&[17, 55, 77, 255].repeat(SIDE * SIDE)).unwrap();
+        let bytes = encoder.finish().unwrap();
+        store.file.lock().unwrap().write_all(&bytes).unwrap();
+        {
+            let mut index = store.index.lock().unwrap();
+            index.tiles = vec![(0, bytes.len()); 16 * 9];
+            index.rows = 2304;
+        }
+        store.finish(true);
+        let entries = vec![(SharedBytes::from(vec![1]), 0, Arc::clone(&store))];
+        let bounds = [0, 0, 3840, 2160];
+        // Replay the previous 32 MiB limit with the same scan order.
+        for _ in 0..2 {
+            store.window(bounds, None).unwrap();
+        }
+        let baseline = store.decoded.lock().unwrap().stats();
+        assert_eq!((baseline.misses, baseline.hits), (270, 0));
+        *store.decoded.lock().unwrap() = DecodedCache::default();
+        let wanted = window_budget(bounds, SIDE, Some(1usize << 30));
+        rebalance(&entries, &store, wanted).unwrap();
+        let first = store.window(bounds, None).unwrap();
+        let again = store.window(bounds, None).unwrap();
+        assert_eq!(first.data(), again.data());
+        let stats = store.decoded.lock().unwrap().stats();
+        assert_eq!((stats.misses, stats.hits, stats.evictions), (135, 135, 0));
+        drop(again);
+        drop(first);
+        store.window([256, 0, 4096, 2160], None).unwrap();
+        assert_eq!(store.decoded.lock().unwrap().stats().misses, 144);
+        store.window(bounds, None).unwrap();
+        assert_eq!(store.decoded.lock().unwrap().stats().misses, 144);
+    }
+
+    #[test]
+    fn levels_share_one_decoded_budget() {
+        let entries: Vec<Entry> = (0..MAX_STORES).map(|i| {
+            (vec![i as u8].into(), 0, Arc::new(Store::new(8, 8, 0).unwrap()))
+        }).collect();
+        for (_, _, active) in &entries {
+            rebalance(&entries, active, 160 << 20).unwrap();
+            let total: usize = entries.iter().map(|e| e.2.decoded.lock().unwrap().limit()).sum();
+            assert!(total <= TOTAL);
+            assert_eq!(active.decoded.lock().unwrap().limit(), 160 << 20);
+        }
+    }
+
+    #[test]
     fn decoded_tiles_are_shared_and_bounded() {
         let size = SIDE * SIDE * 4;
         let mut cache = DecodedCache::default();
@@ -702,11 +760,11 @@ mod tests {
         let pixels = Arc::new(vec![0; size]);
         assert!(first.set(Some(Arc::clone(&pixels))).is_ok());
         assert!(Arc::ptr_eq(&first, &cache.slot(0, size)));
-        for tile in 1..=MAX_DECODED / size {
+        for tile in 1..=BASE / size {
             assert!(cache.slot(tile, size).set(Some(Arc::clone(&pixels))).is_ok());
         }
-        assert_eq!(cache.bytes, MAX_DECODED);
-        assert!(!cache.slots.contains_key(&0));
+        assert_eq!(cache.bytes(), BASE);
+        assert!(!cache.contains(0));
         assert_eq!(first.get().and_then(|p| p.as_ref()).map(|p| p.len()), Some(size));
     }
 

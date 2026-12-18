@@ -4424,6 +4424,17 @@ impl Renderer<'_> {
         }
         let quality = bitmap_quality(level, sx.abs().min(sy.abs()), png, self.flags.smooth_bitmaps);
         let blend_mode = self.blend_for(overprint);
+        // A preceding pan or zoom can already have the entire mip in RAM.
+        // Keep the original sampling origin and avoid a second PNG scan.
+        if let Some(image) = image_cache::ready_level(png, level, w, h) {
+            let Some(rect) = tiny_skia::Rect::from_ltrb(left, top, right, bottom) else {
+                return false;
+            };
+            if !is_cancelled(self.cancel) {
+                paint_bitmap_window(self.pixmap, rect, &image, [sx, sy, dx, dy], [0, 0], quality, blend_mode);
+            }
+            return true;
+        }
         let Some(pieces) = bitmap_window_pieces([left, top, right, bottom], limit, |[l, t, r, b]| {
             let [a, c] = interval(l, r, dx, sx, w);
             let [d, e] = interval(t, b, dy, sy, h);
@@ -4432,7 +4443,7 @@ impl Renderer<'_> {
             return false;
         };
         let Some(store) = edge_profile::timed(|s| &mut s.tile_us, ||
-            bitmap_tiles::source_store(png, width, height, level, self.cancel)) else {
+            bitmap_tiles::source_store(png, width, height, level, [x0, y0, x1, y1], self.cancel)) else {
             return false;
         };
         // A late I/O failure must not blend an already painted piece twice

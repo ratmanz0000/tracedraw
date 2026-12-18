@@ -478,6 +478,25 @@ pub(crate) fn clear() {
 // Keep identity and level separate so hash collisions cannot alias images.
 type ImageKey = (u64, u32);
 
+/// Probe only completed, unsharpened levels. Never wait or create a slot
+/// when the tile renderer would otherwise serve the window independently.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ready_level(png: &SharedBytes, level: u32, width: u32, height: u32) -> Option<Arc<Pixmap>> {
+    if level > MAX_LEVEL {
+        return None;
+    }
+    let key = (png.buffer_id(), level);
+    let mut cache = cache();
+    let image = cache.map.get(&key)?.slot.get()?.as_ref()?.clone();
+    if (image.width(), image.height()) != (width, height) {
+        return None;
+    }
+    cache.slot(key);
+    drop(cache);
+    crate::edge_profile::hit();
+    Some(image)
+}
+
 /// The picture of `png`, decoded once and then kept.
 #[cfg(test)]
 pub(crate) fn decode(png: &SharedBytes) -> Option<Arc<Pixmap>> {
@@ -1796,6 +1815,19 @@ pub(crate) fn decodes_of(png: &SharedBytes) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ready_level_never_starts_a_decode_or_mixes_levels() {
+        let _guard = CLEARING.read().unwrap_or_else(|e| e.into_inner());
+        let png: SharedBytes = Pixmap::new(513, 259).unwrap().encode_png().unwrap().into();
+        assert!(ready_level(&png, 1, 257, 130).is_none());
+        assert!(!cache().map.contains_key(&(png.buffer_id(), 1)));
+        let image = decode_level(&png, 1).unwrap();
+        assert!(ready_level(&png, 1, 256, 129).is_none());
+        assert!(Arc::ptr_eq(&image, &ready_level(&png.clone(), 1, 257, 130).unwrap()));
+        assert!(ready_level(&png, MAX_LEVEL + 1, 257, 130).is_none());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn adam7_png(w: usize, h: usize, color: png::ColorType, depth: png::BitDepth) -> SharedBytes {

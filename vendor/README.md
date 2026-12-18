@@ -7,6 +7,12 @@ members (`exclude` in the root `Cargo.toml`) and are wired in with
 crates.io, licence and authors unchanged (see `ATTRIBUTION.md`), with the
 change marked `TraceDraw:` in a comment.
 
+## Raster Cache Extreme 0.1.0
+
+This [local library](raster-cache-extreme/README.md) is original TraceDraw
+code linked directly by the native renderer. Its documentation covers tile
+retention, memory budgets, reproduction steps and the optimization plan.
+
 ## i_overlay 9.0.1
 
 TraceDraw uses the [local fork](i_overlay/README.md) for polygon operations
