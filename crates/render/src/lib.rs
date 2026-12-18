@@ -3898,7 +3898,7 @@ fn damage_surface(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn damage_reach(
+fn damage_effect_reach(
     layers: &[PaintLayer<'_>], symbols: &[tracedraw_core::Symbol],
     boxes: &PageBounds, cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<(bool, f64)> {
@@ -4039,7 +4039,7 @@ fn render_page_in_bands_with_backdrop(
             (_, Some(p)) => {
                 if p.reach.get().is_none() {
                     let reach = match p.bounds.get() {
-                        Some(boxes) if rows.is_some() => damage_reach(&layers, &doc.symbols, boxes, cancel)?,
+                        Some(boxes) if rows.is_some() => damage_effect_reach(&layers, &doc.symbols, boxes, cancel)?,
                         _ => page_reach_until(&layers, &doc.symbols, cancel)?,
                     };
                     let _ = p.reach.set(reach);
@@ -20537,10 +20537,10 @@ mod tests {
         let layers = doc.layers_drawn_for_page(page).unwrap();
         let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, false).unwrap();
         assert_eq!(boxes.effect_positions.as_deref(), Some(&[(0, 100)][..]));
-        assert_eq!(damage_reach(&layers, &doc.symbols, &boxes, None),
+        assert_eq!(damage_effect_reach(&layers, &doc.symbols, &boxes, None),
             page_reach_until(&layers, &doc.symbols, None));
         let stopped = std::sync::atomic::AtomicBool::new(true);
-        assert_eq!(damage_reach(&layers, &doc.symbols, &boxes, Some(&stopped)), None);
+        assert_eq!(damage_effect_reach(&layers, &doc.symbols, &boxes, Some(&stopped)), None);
         let index = PanIndex::new(&layers, &boxes, &doc.symbols, &Default::default()).unwrap();
         let Some(PanTree::Packed { entries, .. }) = &index.root else {
             panic!("ordered layer should use packed blocks");

@@ -3479,10 +3479,10 @@ impl Raster {
             || (device.y - h as f32).abs() > 0.5 {
             *planes = None;
         } else if planes.is_none() {
-            let crop_size = [reach[2] - reach[0], reach[3] - reach[1]];
+            let crop_size = moved.image.size;
             let budget = drag_bytes(base.size, [0, 0, crop_size[0], crop_size[1]], upper.as_ref().map_or([0, 0], |u| u.image.size), limit);
             if let Some(bytes) = budget.filter(|_| crop_size[0].max(crop_size[1]) <= ctx.input(|i| i.max_texture_side)) {
-                if moved.image.size == crop_size {
+                if crop_size == [reach[2] - reach[0], reach[3] - reach[1]] {
                     if DRAG_BYTES.fetch_update(Relaxed, Relaxed, |used| {
                         used.checked_add(bytes).filter(|&sum| sum <= limit)
                     }).is_ok() {
