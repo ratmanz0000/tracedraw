@@ -1,0 +1,103 @@
+diff --git a/vendor/i_overlay/src/split/solver_fragment.rs b/vendor/i_overlay/src/split/solver_fragment.rs
+index 05b0439..f58a6d8 100644
+--- a/vendor/i_overlay/src/split/solver_fragment.rs
++++ b/vendor/i_overlay/src/split/solver_fragment.rs
+@@ -304,6 +304,31 @@ where
+                 if a.b.x < b.a.x || b.b.x < a.a.x {
+                     continue;
+                 }
++                // Both closed bounding boxes overlap. For perpendicular
++                // axis edges the crossing is exact, even at a T junction.
++                let axes = if a.a.y == a.b.y && b.a.x == b.b.x {
++                    Some((a, i, b, j))
++                } else if b.a.y == b.b.y && a.a.x == a.b.x {
++                    Some((b, j, a, i))
++                } else {
++                    None
++                };
++                if let Some((h, hi, v, vi)) = axes {
++                    let point = i_float::int::point::IntPoint::new(v.a.x, h.a.y);
++                    if point.x != h.a.x && point.x != h.b.x {
++                        self.marks.push(LineMark {
++                            index: base + hi,
++                            point,
++                        });
++                    }
++                    if point.y != v.a.y && point.y != v.b.y {
++                        self.marks.push(LineMark {
++                            index: base + vi,
++                            point,
++                        });
++                    }
++                    continue;
++                }
+                 rounded |= if i < j {
+                     Self::cross(base + i, base + j, a, b, &mut self.marks, radius)
+                 } else {
+@@ -589,6 +614,66 @@ mod tests {
+         assert_eq!(split(Solver::FRAG), split(Solver::LIST));
+     }
+ 
++    #[test]
++    fn reused_y_sweep_matches_all_pairs() {
++        let mut scratch = Vec::new();
++        for n in [1024, 511, 512, 768] {
++            let mut input: Vec<_> = (0..n)
++                .map(|i| {
++                    let y = ((i * 37) % (n / 2)) * 16 - 4096;
++                    let (lo, hi) = if i < n / 2 { (y, y + 8) } else { (y + 8, y) };
++                    Segment {
++                        x_segment: XSegment {
++                            a: IntPoint::new(i, lo),
++                            b: IntPoint::new(4096 + i, hi),
++                        },
++                        count: ShapeCountBoolean::SUBJ_DIRECT,
++                        data: (),
++                    }
++                })
++                .collect();
++            // Crossings, shared corners, T junctions and collinear overlaps.
++            for (x, y, u, v) in [
++                (0, 20000, 8, 20000),
++                (0, 20000, 0, 20005),
++                (2, 19999, 2, 20001),
++                (4, 20000, 4, 20004),
++                (6, 20000, 10, 20000),
++                (8, 19999, 8, 20001),
++            ] {
++                input.push(Segment {
++                    x_segment: XSegment {
++                        a: IntPoint::new(x, y),
++                        b: IntPoint::new(u, v),
++                    },
++                    count: ShapeCountBoolean::SUBJ_DIRECT,
++                    data: (),
++                });
++            }
++            input.sort_unstable();
++            let mut expected = Vec::new();
++            let mut rounded = false;
++            for (i, a) in input.iter().enumerate() {
++                for (j, b) in input.iter().enumerate().skip(i + 1) {
++                    if a.x_segment.b.x >= b.x_segment.a.x
++                        && !b.x_segment.is_not_intersect_y_range(&a.x_segment.y_range())
++                    {
++                        rounded |= SplitSolver::cross(i, j, &a.x_segment, &b.x_segment, &mut expected, 1);
++                    }
++                }
++            }
++            let mut solver = SplitSolver::<i32>::new();
++            assert_eq!(solver.local_split(&input, 0, 1, &mut scratch), Some(rounded));
++            let sorted = |marks: Vec<crate::split::line_mark::LineMark<i32>>| {
++                let mut pairs: Vec<_> = marks.into_iter().map(|m| (m.index, m.point)).collect();
++                pairs.sort_unstable();
++                pairs
++            };
++            assert!(!expected.is_empty());
++            assert_eq!(sorted(solver.marks), sorted(expected));
++        }
++    }
++
+     #[test]
+     fn large_local_sweep_falls_back_before_emitting_marks() {
+         let mut group: Vec<_> = (0..4096)

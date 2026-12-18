@@ -1,0 +1,7 @@
+family,pairs,points,classification_errors_i32,classification_errors_i64,engine_diffs,non_nearest_i32,non_nearest_i64,max_error_i32,max_error_i64,swap_changes_i32,swap_changes_i64
+random,1000000,231512,0,0,0,0,0,0.499998504,0.499998504,0,0
+shallow,1000000,1000000,0,0,0,0,0,0.500000000,0.500000000,0,0
+collinear,100000,0,0,0,0,0,0,0.000000000,0.000000000,0,0
+touch,100000,100000,0,0,0,0,0,0.000000000,0.000000000,0,0
+horizontal,100000,100000,0,0,0,17,17,1.000000000,1.000000000,0,0
+vertical,100000,100000,0,0,0,6,6,1.000000000,1.000000000,0,0

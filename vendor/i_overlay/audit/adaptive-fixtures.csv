@@ -1,0 +1,17 @@
+owner,scale,operation,disagreements
+false,1,Subject,30000
+false,1,Clip,38316
+false,1,Difference,15760
+false,1,InverseDifference,22238
+false,1,Intersect,20786
+false,1,Union,34190
+false,1,Xor,24658
+false,10000,Subject,0
+false,10000,Clip,22
+false,10000,Difference,1
+false,10000,InverseDifference,21
+false,10000,Intersect,1
+false,10000,Union,21
+false,10000,Xor,22
+true,1,Union,26826
+true,10000,Union,0
