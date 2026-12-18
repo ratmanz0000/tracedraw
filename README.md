@@ -18,6 +18,8 @@ and panning responsive in documents with dense vector layers and raster imagery.
 **[Download the experimental Windows x86-64 ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-windows/TraceDraw-maps-windows-x86_64.zip)**.
 Extract and run `tracedraw.exe`. The archive contains just the unsigned
 desktop application. Settings use the normal user profile.
+See the [Windows update channel and first installation](docs/maps-updates.md).
+Existing downloads keep their original updater until a numbered Maps build is published and installed.
 See the [build details and SHA-256](https://github.com/ratmanz0000/tracedraw/releases/tag/maps-windows).
 The downloads and store links below refer to upstream TraceDraw releases.
 

@@ -22,11 +22,19 @@ fn search(batch: &CubicBatch, width: usize, windows: &[Rect]) -> Option<Vec<Vec<
 ```
 
 For editable data use `WideGrid::from_vec(width, boxes)` to transfer an
-owned vector, or `WideGrid::build(width, &boxes)` to borrow one. Calling
-`replace(id, rect)` on a borrowed grid copies all bounds once on the first
-actual change. Replacing a box updates only this index. It does not recompute
-curve extrema, lengths or the original batch. Invalid edits return false.
-Rebuild to add or delete IDs.
+owned vector, or `WideGrid::build(width, &boxes)` to borrow one.
+`replace(id, rect)` and `replace_many(&[(id, rect)])` update the index only.
+They do not recompute curve extrema, lengths or the original batch.
+Invalid inputs reject the whole edit before mutation. Repeated IDs are
+processed in order. Each affected short-box parent is retuned once per
+batch. Rebuild to add or delete IDs.
+
+With std, a borrowed grid records sparse changes in a tree and uses a
+one-bit-per-ID mask to select changed entries. The tree is folded into an
+owned vector at max(256, floor(N/8)) distinct edits. Use `bound(id)` for a
+single current rectangle. Calling `bounds()` with outstanding changes
+materializes a contiguous snapshot. The next edit reuses that allocation.
+Without std the first actual change still copies the borrowed slice.
 
 The width hint describes a square starting at zero in the same coordinates
 as the boxes. The grid clamps this hint to 1 through 4096. Geometry outside
@@ -36,16 +44,40 @@ or more than 16,777,216 entries. In these cases keep using the batch.
 
 Short boxes use an 8-unit parent and a single packed anchor. Density and
 box widths control local subdivision into 1, 2 or 4-unit children. Longer
-boxes use 32-unit cells with four packed 7-bit edge bins. Equality in any
-lane requires an exact floating-point overlap test. Objects spanning more
-than 64 coarse cells go into one separate list scanned on each query.
-This bounds duplication at the cost of extra work on very broad geometry.
+boxes start at step 32. Each level doubles the step until at most 16 cells
+are needed. Thin crossings may use one or two horizontal or vertical strips.
+Each reference carries four packed 7-bit edge bins. Bin ties require exact
+testing. The unique reporting cell starts at the coordinate-wise maximum
+of the two starting cell indices. Two flags per reference encode whether
+the object also occupies the previous cell on each axis.
 
 Query results are inclusive bounding-box candidates in ascending input order.
 They can include curves that miss the window. Expand windows for strokes and
 effects. Queries normalize inverted windows and return all IDs on non-finite
-windows. Reuse the output vector to reduce allocations. Its capacity may
-grow to accommodate duplicate candidates before sorting and deduplication.
+windows. Reuse the output vector to reduce allocations. A conservative
+envelope handles full and disjoint windows directly. Partial windows use
+sorting for sparse results or a temporary bitmap for dense output.
+
+### Sparse edit benchmark
+
+The synthetic 4096-square scene contains one million boxes, 10% of them
+3584 by 4 or 4 by 3584. Each release run uses three builds, 65 individual
+edits and 64 small windows checked against a scan. The table reports the
+median of three runs per variant. Timings exclude the final bounds snapshot.
+The baseline used the previous overflow list. These results do not predict
+frame times or speedups on shorter curves.
+
+| Operation | Previous | Hierarchy and delta |
+|---|---:|---:|
+| Build, ms | 139.19 | 147.98 |
+| First edit of borrowed data, us | 4935.9 | 48.0 |
+| Following 64 individual edits, us | 48.8 | 37.6 |
+| Small lookup, us | 899.7 | 2.7 |
+
+The ownership rule is related to [two-layer spatial partitioning](https://arxiv.org/abs/2307.09256).
+The update design draws on [buffering changes](https://doi.org/10.1080/13658816.2025.2607453)
+and [batch updates](https://arxiv.org/abs/2601.05347). All queries retain
+the original bounding-box contract.
 
 ## Earlier geometry work
 

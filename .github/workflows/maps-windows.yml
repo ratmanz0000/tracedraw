@@ -31,6 +31,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Record the rolling Maps build number
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'tracedraw').version
+          if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing desktop version' }
+          $build = "$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT"
+          "TRACEDRAW_MAPS_BUILD=$build" | Add-Content $env:GITHUB_ENV
+          "MAPS_VERSION=$version-maps.$build" | Add-Content $env:GITHUB_ENV
       - name: Build the GPU-enabled desktop application
         run: cargo build --locked --release --target x86_64-pc-windows-msvc -p tracedraw --bin tracedraw -j 2
       - name: Check machine type and archive contents
@@ -60,6 +69,7 @@ jobs:
           }
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
           "Experimental unsigned Windows x86-64 build. Extract and run tracedraw.exe.`n`nSource commit $env:GITHUB_SHA`n`nZIP SHA-256: $hash" | Set-Content notes.md
+          "Maps version: $env:MAPS_VERSION" | Add-Content notes.md
       - name: Publish the single-EXE ZIP
         env:
           GH_TOKEN: ${{ github.token }}

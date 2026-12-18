@@ -19,10 +19,23 @@
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 
+mod maps;
+
+const MAPS_WINDOWS: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
+const STANDARD_API: &str = "https://api.github.com/repos/tracedraw/tracedraw/releases/latest";
+
 /// The project's latest release, as GitHub describes it.
-pub const LATEST_URL: &str = "https://api.github.com/repos/tracedraw/tracedraw/releases/latest";
+pub const LATEST_URL: &str = if MAPS_WINDOWS {
+    maps::API
+} else {
+    STANDARD_API
+};
 /// The release list, for when no download fits this system.
-pub const RELEASES_PAGE: &str = "https://github.com/tracedraw/tracedraw/releases";
+pub const RELEASES_PAGE: &str = if MAPS_WINDOWS {
+    maps::PAGE
+} else {
+    "https://github.com/tracedraw/tracedraw/releases"
+};
 /// TraceDraw's page in the Microsoft Store (the browser version offers it
 /// on Windows).
 pub const MICROSOFT_STORE_PAGE: &str = "https://apps.microsoft.com/detail/9P50L12VHF33";
@@ -85,6 +98,7 @@ struct Asset {
 
 #[derive(Deserialize)]
 struct ApiRelease {
+    body: Option<String>,
     tag_name: String,
     html_url: String,
     #[serde(default)]
@@ -108,6 +122,9 @@ fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
 
 /// Whether `tag` names a version later than `current`.
 pub fn is_newer(tag: &str, current: &str) -> bool {
+    if MAPS_WINDOWS && tag.contains("-maps.") {
+        return maps::newer(tag, current, maps::build());
+    }
     match (parse_version(tag), parse_version(current)) {
         (Some(a), Some(b)) => a > b,
         _ => false,
@@ -321,6 +338,11 @@ pub fn native_x86_64() -> bool {
 /// How the running copy was installed.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn current_kind() -> Kind {
+    // The Maps archive contains just tracedraw.exe, with no portable
+    // settings marker. Never run the ZIP as a setup program.
+    if MAPS_WINDOWS && maps::build().is_some() {
+        return Kind::Portable;
+    }
     let exe = std::env::current_exe().ok();
     match std::env::consts::OS {
         "linux" => {
@@ -452,6 +474,14 @@ impl Checker {
             let state = self.state.clone();
             std::thread::spawn(move || {
                 let result = fetch().and_then(|json| {
+                    if MAPS_WINDOWS {
+                        return maps::parse(
+                            &json,
+                            env!("CARGO_PKG_VERSION"),
+                            maps::build(),
+                            current_kind(),
+                        );
+                    }
                     parse_latest(
                         &json,
                         env!("CARGO_PKG_VERSION"),
@@ -668,7 +698,9 @@ pub fn unfinished_update(
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let version = name.strip_prefix("TraceDraw-")?.strip_suffix("-setup.log")?;
+            let version = name
+                .strip_prefix("TraceDraw-")?
+                .strip_suffix("-setup.log")?;
             is_newer(version, current).then(|| (version.to_string(), e.path()))
         })
         .max_by(|a, b| {
@@ -2037,13 +2069,18 @@ pub(crate) fn download(url: &str) -> Result<Box<dyn std::io::Read + Send>, Strin
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch() -> Result<String, String> {
+    fetch_url(LATEST_URL)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_url(url: &str) -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .tls_config(crate::net::tls_config())
         .build()
         .into();
     let mut resp = agent
-        .get(LATEST_URL)
+        .get(url)
         .header(
             "User-Agent",
             concat!("TraceDraw/", env!("CARGO_PKG_VERSION")),
@@ -2203,7 +2240,10 @@ mod tests {
         }"#;
         for (kind, want) in [
             (Kind::Setup, "tracedraw-0.5.0-windows-x86_64-setup.exe"),
-            (Kind::Portable, "tracedraw-0.5.0-windows-x86_64-portable.zip"),
+            (
+                Kind::Portable,
+                "tracedraw-0.5.0-windows-x86_64-portable.zip",
+            ),
         ] {
             let arch = update_arch("x86", "windows", true);
             let r = parse_latest(json, "0.4.0", "windows", arch, kind)
@@ -2213,9 +2253,11 @@ mod tests {
         }
         // The x86_64 setup removes a 32-bit copy installed for all users
         // before its files go in, so the two do not stay side by side.
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         assert!(iss.contains("procedure RemoveOld32BitCopy;"));
-        assert!(iss.contains("#if Arch == \"x86_64\"\n    RemoveOld32BitCopy;\n#endif\n    MoveAsideInUse"));
+        assert!(iss.contains(
+            "#if Arch == \"x86_64\"\n    RemoveOld32BitCopy;\n#endif\n    MoveAsideInUse"
+        ));
         assert!(iss.contains("french.Use64Setup="));
     }
 
@@ -2270,8 +2312,8 @@ mod tests {
     #[test]
     fn the_release_builds_the_32_bit_windows_files() {
         let ci = include_str!("../../../.github/workflows/build.yml");
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
-        let cargo = include_str!("../../../.cargo/config.toml");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
+        let cargo = include_str!("../../../.cargo/config.toml").replace("\r\n", "\n");
         assert!(ci.contains("target: i686-pc-windows-msvc"));
         assert!(ci.contains(r#"$arch = if ("${{ matrix.target }}" -like "i686-*") { "x86" }"#));
         assert!(ci.contains("/DArch=$arch"));
@@ -2769,7 +2811,7 @@ mod tests {
                 r"/LOG=C:\Users\Ana Maria\Temp\TraceDraw-0.29.0-setup.log"
             ]
         );
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         assert!(
             iss.contains("{param:relaunch|0}"),
             "tracedraw.iss reads /relaunch"
@@ -3158,7 +3200,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_install_from_the_latest_release() {
-        let json = fetch().expect("latest release");
+        let json = fetch_url(STANDARD_API).expect("latest release");
         let r = parse_latest(&json, "0.0.1", "linux", "x86_64", Kind::AppImage)
             .expect("parses")
             .expect("newer");
@@ -3484,7 +3526,7 @@ mod tests {
     /// running version tells that the update did not finish.
     #[test]
     fn an_update_held_up_by_a_file_in_use_goes_on_or_says_so() {
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         assert!(iss.contains("CloseApplicationsFilter=*.exe\n"));
         assert!(iss.contains("if CurStep = ssInstall then\n  begin\n"));
         assert!(iss.contains("    MoveAsideInUse('tracedraw_thumbnailer.dll');\n  end"));
@@ -3500,10 +3542,17 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         assert_eq!(unfinished_update(&dir, "0.49.0"), None);
         std::fs::write(dir.join("TraceDraw-0.50.0-setup.exe"), b"").expect("exe");
-        assert_eq!(unfinished_update(&dir, "0.49.0"), None, "no log: not run yet");
+        assert_eq!(
+            unfinished_update(&dir, "0.49.0"),
+            None,
+            "no log: not run yet"
+        );
         let log = dir.join("TraceDraw-0.50.0-setup.log");
         std::fs::write(&log, b"Fatal exception").expect("log");
-        assert_eq!(unfinished_update(&dir, "0.49.0"), Some(("0.50.0".into(), log.clone())));
+        assert_eq!(
+            unfinished_update(&dir, "0.49.0"),
+            Some(("0.50.0".into(), log.clone()))
+        );
         assert_eq!(unfinished_update(&dir, "0.50.0"), None, "the update worked");
         assert_eq!(setup_log(&dir.join("TraceDraw-0.50.0-setup.exe")), log);
         let _ = std::fs::remove_dir_all(&dir);

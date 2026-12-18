@@ -5,7 +5,9 @@ use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 const ID_MASK: u32 = 0x00ff_ffff;
 const GUARDS: u32 = 0x8080_8080;
 const ONES: u32 = 0x0101_0101;
-const MAX_CELLS: usize = 64;
+#[cfg(feature = "std")]
+mod delta;
+mod levels;
 
 // Saturating conversion maps off-page coordinates to the boundary cells.
 fn slot(x: f64, side: usize, scale: f64) -> usize {
@@ -152,7 +154,7 @@ impl Region {
 /// An optional editable index for repeated bounding-box searches.
 ///
 /// Short boxes have one anchor. Long boxes use coarse cells with packed
-/// edge comparisons. Very large boxes use a separate list to bound replication.
+/// edge comparisons. A hierarchy limits replication to 16 cells per box.
 /// Queries return the same input order and inclusive contacts as
 /// [`CubicBatch::visible_indices`]. Reuse the output vector across queries.
 ///
@@ -171,8 +173,10 @@ pub struct WideGrid<'a> {
     bounds: Cow<'a, [Rect]>,
     side: usize,
     regions: Vec<Region>,
-    coarse: Vec<Vec<(u32, u32)>>,
-    overflow: Vec<u32>,
+    levels: levels::Levels,
+    #[cfg(feature = "std")]
+    delta: delta::Delta,
+    hull: Rect,
     reach: [f64; 2],
 }
 impl CubicBatch {
@@ -199,13 +203,15 @@ impl<'a> WideGrid<'a> {
             return None;
         }
         let side = width.clamp(1, 4096).div_ceil(8);
-        let coarse_side = side.div_ceil(4);
+        let hull = bounds.first().copied().unwrap_or(Rect::ZERO);
         let mut result = Self {
             bounds,
             side,
             regions: (0..side * side).map(|_| Region::default()).collect(),
-            coarse: alloc::vec![Vec::new();coarse_side*coarse_side],
-            overflow: Vec::new(),
+            levels: levels::Levels::new(width),
+            #[cfg(feature = "std")]
+            delta: delta::Delta::default(),
+            hull,
             reach: [0.; 2],
         };
         for i in 0..result.bounds.len() {
@@ -222,29 +228,62 @@ impl<'a> WideGrid<'a> {
         }
         Some(result)
     }
-    /// Current boxes in their original ID order.
+    /// All current boxes in ID order. After sparse edits to borrowed data,
+    /// requesting this contiguous slice materializes and caches a full copy.
     pub fn bounds(&self) -> &[Rect] {
-        &self.bounds
+        #[cfg(feature = "std")]
+        {
+            self.delta.contiguous(&self.bounds)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            &self.bounds
+        }
     }
 
-    /// Update a single box. Invalid IDs and boxes leave the grid unchanged.
-    /// The first successful edit of borrowed bounds makes a private copy.
-    /// This never changes the source batch or its measurements.
+    /// Read one current box without materializing the other bounds.
+    pub fn bound(&self, id: usize) -> Option<Rect> {
+        (id < self.bounds.len()).then(|| self.current(id))
+    }
+
+    #[inline]
+    fn current(&self, id: usize) -> Rect {
+        #[cfg(feature = "std")]
+        {
+            self.delta.get(&self.bounds, id)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.bounds[id]
+        }
+    }
+
+    fn store(&mut self, id: usize, r: Rect) {
+        #[cfg(feature = "std")]
+        if let Cow::Borrowed(base) = &self.bounds {
+            if let Some(owned) = self.delta.take() {
+                self.bounds = Cow::Owned(owned);
+            } else {
+                if let Some(owned) = self.delta.set(base, id, r) {
+                    self.bounds = Cow::Owned(owned);
+                }
+                return;
+            }
+        }
+        self.bounds.to_mut()[id] = r;
+    }
+
+    /// Update a box, leaving the source batch unchanged. Invalid input
+    /// returns false. With std, borrowed grids buffer sparse edits until
+    /// bounds are requested or the edit set becomes dense. Without std,
+    /// borrowed grids copy their bounds on the first change.
     pub fn replace(&mut self, id: usize, r: Rect) -> bool {
-        let Some(&old) = self.bounds.get(id) else {
-            return false;
-        };
-        if !valid(r) {
+        if id >= self.bounds.len() || !valid(r) {
             return false;
         }
-        if old == r {
-            return true;
-        }
-        if let Some(item) = self.bounds.to_mut().get_mut(id) {
-            *item = r;
-        }
-        let prev = self.change(id as u32, old, false);
-        let next = self.change(id as u32, r, true);
+        let mut touched = [None; 2];
+        self.apply(id, r, &mut touched);
+        let [prev, next] = touched;
         if let Some(k) = prev.filter(|_| prev != next) {
             self.regions[k].tune();
         }
@@ -253,27 +292,46 @@ impl<'a> WideGrid<'a> {
         }
         true
     }
+
+    /// Apply edits in order and retune each affected parent once.
+    /// The last edit wins for repeated IDs. An invalid ID or rectangle
+    /// rejects the entire batch before changing the index.
+    pub fn replace_many(&mut self, edits: &[(usize, Rect)]) -> bool {
+        if edits
+            .iter()
+            .any(|&(id, r)| id >= self.bounds.len() || !valid(r))
+        {
+            return false;
+        }
+        let mut parents = Vec::new();
+        for &(id, r) in edits {
+            let mut touched = [None; 2];
+            self.apply(id, r, &mut touched);
+            parents.extend(touched.into_iter().flatten());
+        }
+        parents.sort_unstable();
+        parents.dedup();
+        for k in parents {
+            self.regions[k].tune();
+        }
+        true
+    }
+
+    fn apply(&mut self, id: usize, r: Rect, touched: &mut [Option<usize>; 2]) {
+        let old = self.current(id);
+        if old == r {
+            return;
+        }
+        self.store(id, r);
+        touched[0] = self.change(id as u32, old, false);
+        touched[1] = self.change(id as u32, r, true);
+    }
     fn change(&mut self, id: u32, r: Rect, add: bool) -> Option<usize> {
+        if add {
+            self.hull = self.hull.union(r);
+        }
         if r.width().max(r.height()) > 8. {
-            let side = self.side.div_ceil(4);
-            let range = span(r, side, 1. / 32.);
-            let (x, y, u, v) = range;
-            if (u - x + 1) * (v - y + 1) > MAX_CELLS {
-                if add {
-                    self.overflow.push(id);
-                } else {
-                    erase(&mut self.overflow, |&i| i == id);
-                }
-            } else {
-                for k in keys(range, side) {
-                    let cell = &mut self.coarse[k];
-                    if add {
-                        cell.push((id, lanes(k, side, r, false)));
-                    } else {
-                        erase(cell, |&(i, _)| i == id);
-                    }
-                }
-            }
+            self.levels.change(id, r, add);
             return None;
         }
         let k = slot(r.y0, self.side, 0.125) * self.side + slot(r.x0, self.side, 0.125);
@@ -317,24 +375,17 @@ impl<'a> WideGrid<'a> {
             return;
         }
         let q = viewport.abs();
-        let hit = |id: usize| self.bounds.get(id).is_some_and(|&b| overlaps(b, q));
-        let side = self.side.div_ceil(4);
-        for k in keys(span(q, side, 1. / 32.), side) {
-            let upper = lanes(k, side, q, true) | GUARDS;
-            for &(id, lower) in &self.coarse[k] {
-                // Guard bits prevent inter-byte borrow. A tie in any lane
-                // needs exact testing, including at saturated boundaries.
-                let d = upper - lower;
-                if d & GUARDS == GUARDS && ((d - ONES) & GUARDS == GUARDS || hit(id as usize)) {
-                    out.push(id as usize);
-                }
-            }
+        // The hull only grows on edits. A stale hull can miss a shortcut,
+        // but cannot suppress a candidate.
+        if !overlaps(self.hull, q) {
+            return;
         }
-        for &id in &self.overflow {
-            if hit(id as usize) {
-                out.push(id as usize);
-            }
+        if q.contains_rect(self.hull) {
+            out.extend(0..self.bounds.len());
+            return;
         }
+        let hit = |id: usize| overlaps(self.current(id), q);
+        self.levels.query(q, |id| self.current(id), out);
         for k in keys(span(expanded(q, self.reach), self.side, 0.125), self.side) {
             let reg = &self.regions[k];
             if reg.count == 0 {
@@ -377,8 +428,25 @@ impl<'a> WideGrid<'a> {
                 }
             }
         }
+        order_ids(out, self.bounds.len());
+    }
+}
+// Owners already guarantee uniqueness. For dense output enumerate set
+// bits in input order instead of comparison sorting all candidates.
+fn order_ids(out: &mut Vec<usize>, n: usize) {
+    if out.len() < 2048 || out.len() < n / 32 {
         out.sort_unstable();
-        out.dedup();
+        return;
+    }
+    let mut bits = alloc::vec![0u64;n.div_ceil(64)];
+    for id in out.drain(..) {
+        bits[id / 64] |= 1u64 << (id % 64);
+    }
+    for (block, mut word) in bits.into_iter().enumerate() {
+        while word != 0 {
+            out.push(block * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
+        }
     }
 }
 fn valid(r: Rect) -> bool {
@@ -402,6 +470,69 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(got, expected, "{q:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn sparse_edits_snapshot_and_promotion() {
+        let b = vec![Rect::ZERO; 4096];
+        let mut g = WideGrid::build(256, &b).unwrap();
+        let a = Rect::new(1., 2., 3., 4.);
+        let z = Rect::new(100., 100., 800., 800.);
+        let mut ids = Vec::new();
+        assert!(g.replace_many(&[(5, a), (1, z), (5, z), (1, Rect::ZERO)]));
+        g.query(z, &mut ids);
+        assert_eq!(ids, [5]);
+        assert_eq!(g.bound(5), Some(z));
+        assert_eq!(g.bound(4096), None);
+        assert_eq!(g.delta.state(), (1, false));
+        assert_eq!(g.bounds()[5], z);
+        let ptr = g.bounds().as_ptr();
+        assert_eq!(g.delta.state(), (1, true));
+        assert!(g.replace(6, a));
+        assert_eq!(ptr, g.bounds().as_ptr());
+        assert_eq!(g.delta.state(), (0, false));
+        assert_eq!(g.bounds()[5], z);
+        assert_eq!(b[5], Rect::ZERO);
+        let mut g = WideGrid::build(256, &b).unwrap();
+        let edits: Vec<_> = (0..600).map(|i| (i, a)).collect();
+        assert!(g.replace_many(&edits));
+        assert!(matches!(g.bounds, Cow::Owned(_)));
+        assert_eq!(g.delta.state(), (0, false));
+        verify(&g, a);
+    }
+
+    #[test]
+    fn atomic_batches_order_dense_and_sparse_outputs() {
+        let mut b = vec![Rect::new(1., 1., 3., 4.); 8193];
+        let mut g = WideGrid::from_vec(2048, b.clone()).unwrap();
+        let wide = Rect::new(-40., -40., 1800., 1800.);
+        assert!(!g.replace_many(&[(5, wide), (b.len(), wide)]));
+        assert!(!g.replace_many(&[(6, wide), (2, Rect::new(1., 1., 0., 0.))]));
+        assert_eq!(g.bounds(), b);
+        let edits: Vec<_> = (0..b.len()).step_by(2).rev().map(|i| (i, wide)).collect();
+        assert!(g.replace_many(&edits));
+        for (i, r) in edits {
+            b[i] = r;
+        }
+        let mut out = Vec::new();
+        for q in [
+            Rect::ZERO,
+            wide,
+            Rect::new(0., 0., 2., 2.),
+            Rect::new(1900., 1900., 2000., 2000.),
+        ] {
+            g.query(q, &mut out);
+            assert!(
+                out.iter().copied().eq(b
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| overlaps(**r, q))
+                    .map(|(i, _)| i))
+            );
+        }
+        assert!(g.replace_many(&[]));
+        assert_eq!(g.bounds(), b);
     }
 
     #[test]
@@ -465,7 +596,12 @@ mod tests {
                 }
             }
             assert_eq!(g.regions[0].children.is_some(), r == short);
-            assert_eq!(g.overflow.len(), if r.width() > 512. { 700 } else { 0 });
+            let refs = g.levels.references();
+            if r.width() > 8. {
+                assert!((700..=700 * 16).contains(&refs));
+            } else {
+                assert_eq!(refs, 0);
+            }
         }
     }
 

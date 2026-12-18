@@ -62,17 +62,17 @@ unchanged.
 
 ## Known costs to measure
 
-- A borrowed index copies all rectangles on the first modification. At
-  five million 32-byte rectangles this adds about 153 MiB before allocator
-  overhead. Prefer an owned input vector for sustained edits. Avoid storing
-  duplicate full-document geometry in several caches.
+- A borrowed std index buffers sparse changes. Calling `bounds()` after
+  edits or reaching the dense update threshold copies all rectangles.
+  At five million rectangles this costs about 153 MiB plus the overlay.
+  Use `bound(id)` for single-box reads. Without std, the first edit copies.
 - Each side of the base grid is capped at 512 cells. Large negative offsets
   or geometry far outside the hinted square can concentrate data at the
   edges. Use representative page coordinates when profiling.
-- A box spanning more than 64 coarse cells enters a list that every query
-  scans. Track the size of this list on drawings with long diagonals.
-- Wide queries can generate repeated IDs, followed by sorting and
-  deduplication. A reusable output buffer retains high-water capacity.
+- Long boxes have up to 16 references on one level. Measure memory and
+  candidate counts on drawings with long diagonals and thin strips.
+- A single cell reports each ID. Dense queries can allocate a temporary
+  bitmap. A reusable output buffer retains high-water capacity.
   Compare this case with the existing batch iterator on whole-page views.
 - After moving large anchors away, maximum reach can remain conservative.
   This increases candidate checks without dropping results. Measure a fresh
@@ -87,7 +87,7 @@ reduced small-window lookup time on five million crossing curves from
 14.15 to 5.50 microseconds versus Local. Retained index capacity increased
 from 45.88 to 64.97 MiB. At 100,000 crossing curves Grid took 2.55
 microseconds versus 3.00 for Wide. These are synthetic timings. The
-library adds input checks and a separate list for very large boxes.
+library adds input checks and hierarchical cells for very large boxes.
 It returns None above 2^24 bounds. Width is a hint, with coordinates
 outside the grid mapped to edge cells. Repeated large overlapping queries
 can cost more than a scan.
