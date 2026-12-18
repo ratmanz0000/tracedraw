@@ -27,6 +27,8 @@ pub fn feed(ctx: &egui::Context, raw: &mut egui::RawInput) {
     if !*ENABLED.get_or_init(|| std::env::var_os("TRACEDRAW_REPLAY_DRAG").as_deref() == Some(std::ffi::OsStr::new("1"))) {
         return;
     }
+    static REPORT: std::sync::Once = std::sync::Once::new();
+    REPORT.call_once(|| eprintln!("drag replay revision={}", option_env!("GITHUB_SHA").unwrap_or("local")));
     PATH.with(|path| {
         let focused = raw.focused;
         raw.events.retain_mut(|event| {
