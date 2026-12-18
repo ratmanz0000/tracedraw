@@ -3639,7 +3639,13 @@ impl Raster {
             if !cancelled() && tx.send(out).is_ok() {
                 wake.request_repaint();
                 #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
-                if let Some(prepare) = stationary { prepare(); }
+                if let Some(prepare) = stationary {
+                    let started = edge_trace_enabled().then(web_time::Instant::now);
+                    prepare();
+                    if let Some(start) = started {
+                        log::info!(target: "tracedraw::edge_trace", "stationary worker us={}", start.elapsed().as_micros());
+                    }
+                }
             }
         });
         if started.is_err() {

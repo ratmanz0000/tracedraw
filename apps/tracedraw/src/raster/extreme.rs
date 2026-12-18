@@ -755,6 +755,22 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         let conservative = single_translation(&old, &new, page, false).unwrap();
         assert!(super::move_patches(&new, page, &opts, conservative.damage, None, &cancel, None).is_none());
         let first = test_seed(old.clone(), pixels.clone(), page, 1);
+        let mut cpu = first.key.clone();
+        cpu.quality.transparent_base = true;
+        cpu.size = (1169, 677);
+        cpu.ppp = 1.25;
+        cpu.zoom = zoom as f32 / cpu.ppp;
+        cpu.offset = vec2(12., 400.) / cpu.ppp;
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(1109., 617.) / cpu.ppp);
+        let mut drag = cpu.clone();
+        drag.size = (1241, 749);
+        let camera = stationary_options(&cpu, &drag, viewport).unwrap();
+        assert_eq!(camera.view, opts.view);
+        assert_eq!((camera.width, camera.height), (1109, 617));
+        drag.revision += 1;
+        assert!(stationary_options(&cpu, &drag, viewport).is_none());
+        cpu.quality.transparent_base = false;
+        assert!(stationary_options(&cpu, &cpu, viewport).is_none());
         let history = first.outgoing.clone();
         let prepared = tracedraw_render::ProgressivePage::new(new.clone(), page);
         // A drag worker sees the transparent lower snapshot. The final
@@ -922,6 +938,35 @@ impl Drop for PendingStationary {
     }
 }
 
+// A CPU seed includes its render margin in size but not in offset.
+// Rebuild the unpadded camera without requiring a presented GPU frame.
+fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Option<super::RenderOptions> {
+    if !seed.quality.transparent_base || seed.page != drag.page || seed.revision != drag.revision
+        || seed.zoom != drag.zoom || seed.ppp != drag.ppp || seed.complex_effects != drag.complex_effects
+        || seed.wireframe || seed.simulate_overprints || seed.proof || seed.pixels.is_some()
+        || seed.focus.is_some() || seed.preview.is_some() || !seed.ppp.is_finite() || seed.ppp <= 0.
+    {
+        return None;
+    }
+    let size = rect.size() * seed.ppp;
+    let (width, height) = (size.x.round() as u32, size.y.round() as u32);
+    if width > seed.size.0 || height > seed.size.1
+        || !(1..=1024 * 1024).contains(&(u64::from(width) * u64::from(height)))
+    {
+        return None;
+    }
+    let offset = seed.offset * seed.ppp;
+    Some(super::RenderOptions {
+        width, height, paper: false,
+        view: ViewTransform {
+            zoom: (seed.zoom * seed.ppp) as f64, origin_x: offset.x.round() as f64,
+            origin_y: offset.y.round() as f64, stretch_y: 1.,
+        },
+        complex_effects: seed.complex_effects, smooth_bitmaps: seed.quality.smooth_bitmaps,
+        draft_quality: Some(seed.quality.draft), ..Default::default()
+    })
+}
+
 impl Direct {
     // The ordinary drag image contains the bitmap and GPU suffix. Use its
     // worker after publication, but only the exact transparent CPU snapshot.
@@ -930,26 +975,41 @@ impl Direct {
     ) -> Option<impl FnOnce() + Send + 'static> {
         self.stationary = None;
         let &[id] = ids else { return None };
-        let (view, rect, scale, _) = self.last.as_ref()?;
+        let trace = super::edge_trace_enabled();
+        let rejected = |why: &str| {
+            if trace {
+                log::info!(target: "tracedraw::edge_trace", "stationary skip id={id:?} reason={why}");
+            }
+        };
         if self.source.page != key.page || self.source.revision != key.revision
-            || self.source.complex_effects != key.complex_effects || *scale != key.ppp
-            || view.zoom != key.zoom || self.cpu_only || self.startup.is_some()
-            || (self.canvas.bitmap().is_none() && self.canvas.bitmap_window().is_none())
+            || self.source.complex_effects != key.complex_effects || self.cpu_only
         {
+            rejected("source");
             return None;
         }
-        let screen = whole_device_pixels(*rect, *scale);
-        let size = screen.size() * *scale;
-        let (width, height) = (size.x.round() as u32, size.y.round() as u32);
-        if u64::from(width) * u64::from(height) > 1024 * 1024 { return None; }
-        let opts = super::RenderOptions {
-            width, height, view: camera(view, screen, *scale), paper: false,
-            complex_effects: key.complex_effects, smooth_bitmaps: key.quality.smooth_bitmaps,
-            draft_quality: Some(key.quality.draft), ..Default::default()
+        // Compare the previous display gates with the actual CPU seed.
+        let old_gate = match self.last.as_ref() {
+            None => "last",
+            Some((v, _, scale, _)) if *scale != key.ppp || v.zoom != key.zoom => "camera",
+            _ if self.startup.is_some() => "startup",
+            _ if self.canvas.bitmap().is_none() && self.canvas.bitmap_window().is_none() => "bitmap",
+            _ => "pass",
         };
+        if trace {
+            log::info!(target: "tracedraw::edge_trace", "stationary candidate id={id:?} old_gate={old_gate}");
+        }
         let page = key.page;
-        let doc = self.canvas.underlay()?;
+        let doc = self.canvas.underlay().or_else(|| { rejected("underlay"); None })?;
         let raster = self.background.select(doc, false, |_| false);
+        let (seed, _) = raster.move_seed.as_ref().or_else(|| { rejected("seed"); None })?;
+        if raster.key.as_ref() != Some(seed) || !raster.extreme_underlay
+            || raster.picture_failed || raster.job.is_some()
+        {
+            rejected("pending");
+            return None;
+        }
+        let rect = raster.main_viewport.or_else(|| { rejected("viewport"); None })?;
+        let opts = stationary_options(seed, key, rect).or_else(|| { rejected("cpu_camera"); None })?;
         let prepared = raster.progressive_page.as_ref().filter(|p| p.matches(doc, page))
             .map(Arc::downgrade);
         let doc = Arc::downgrade(doc);
