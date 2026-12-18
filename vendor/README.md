@@ -563,6 +563,11 @@ change marked `TraceDraw:` in a comment.
   preview closed (#6206, #5409).
 
 
+## i_overlay 9.0.1
+
+The workspace uses a [local geometry fork](i_overlay/README.md) for polygon
+operations. The package name and public API are unchanged.
+
 ## Kurbo Extreme 0.13.1
 
 MIT OR Apache-2.0. The workspace pins [Kurbo Extreme](https://github.com/ratmanz0000/kurbo-extreme/tree/aaa5043b2a15172ffcb132516c5bf6df9815cb31)
