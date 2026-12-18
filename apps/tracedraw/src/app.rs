@@ -9986,33 +9986,16 @@ impl App {
         if shapes.len() < 2 {
             return;
         }
-        // Objects inside a group are grouped there (#6237): the new group
-        // is found among that group's objects.
-        let first = shapes.first().copied();
-        let parent = first.and_then(|id| self.doc().ancestors(id).last().copied());
+        // Both Group branches allocate the group first, including nested
+        // groups. Predict that ID from a copy of the engine counter without
+        // reserving it or searching every layer for the newest group.
+        let mut next = self.engine.ids().clone();
+        let group = next.shape();
+        let revision = self.engine.revision();
         self.selection.clear();
         self.run(Command::Group { shapes });
-        let inner = parent.and_then(|p| match &self.doc().find_shape(p)?.kind {
-            ShapeKind::Group { children } => children
-                .iter()
-                .filter(|s| match &s.kind {
-                    ShapeKind::Group { children } => children.iter().any(|c| Some(c.id) == first),
-                    _ => false,
-                })
-                .map(|g| g.id)
-                .next(),
-            _ => None,
-        });
-        let group = inner.or_else(|| {
-            self.page_layers()
-                .into_iter()
-                .flat_map(|l| &l.shapes)
-                .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
-                .max_by_key(|s| s.id)
-                .map(|g| g.id)
-        });
-        if let Some(g) = group {
-            self.selection = vec![g];
+        if self.engine.revision() != revision && self.engine.ids() == &next {
+            self.selection.push(group);
         }
     }
 

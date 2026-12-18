@@ -5414,6 +5414,18 @@ fn changing_the_tool_drops_an_unfinished_shape_drag() {
 }
 
 #[test]
+fn grouping_selects_the_allocated_child_inside_an_existing_group() {
+    let (_ctx, mut app, [a, b, _], parent) = grouped();
+    app.select(vec![a, b]);
+    app.group_selection();
+    assert_eq!(app.selection.len(), 1);
+    let child = app.selection[0];
+    assert_ne!(child, parent);
+    assert_eq!(app.doc().ancestors(child).last().copied(), Some(parent));
+    assert_eq!(app.doc().ancestors(a).last().copied(), Some(child));
+}
+
+#[test]
 fn ctrl_click_goes_one_group_level_in_at_a_time() {
     let (ctx, mut app, [a, _b, c], inner) = grouped();
     // The group of two squares and the third square in an outer group.

@@ -1320,6 +1320,27 @@ struct ReleasedDrag {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct FixedUpper {
+    image: std::sync::Arc<ColorImage>,
+    origin: [usize; 2],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FixedUpper {
+    fn crop(image: ColorImage) -> Option<Self> {
+        let bounds = painted_reach(&image);
+        let [x, y, r, b] = bounds;
+        if bounds == [0; 4] { return None; }
+        if image.size != [r - x, b - y] {
+            if let Some(part) = crop_pan_viewport(&image, bounds.map(|v| v as u32)) {
+                return Some(Self { image: part.into(), origin: [x, y] });
+            }
+        }
+        Some(Self { image: image.into(), origin: [0, 0] })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct DragPlanes {
     // A pan reserve may resize on release without moving the camera.
     // Record the actual presented origin, not the temporary paint margin.
@@ -1328,7 +1349,7 @@ struct DragPlanes {
     margin: i64,
     background: TextureHandle,
     foreground: TextureHandle,
-    upper: Option<TextureHandle>,
+    upper: Option<(TextureHandle, [usize; 2])>,
     shift: (i64, i64),
     bytes: usize,
 }
@@ -1341,20 +1362,25 @@ impl Drop for DragPlanes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn drag_bytes([w, h]: [usize; 2], [l, t, r, b]: [usize; 4], upper: bool, limit: usize) -> Option<usize> {
+fn drag_bytes([w, h]: [usize; 2], [l, t, r, b]: [usize; 4], upper: [usize; 2], limit: usize) -> Option<usize> {
     if l >= r || t >= b { return None; }
-    let bytes = w.checked_mul(h)?.checked_mul(if upper { 2 } else { 1 })?.checked_add((r - l).checked_mul(b - t)?)?.checked_mul(4)?;
+    let bytes = w.checked_mul(h)?.checked_add(upper[0].checked_mul(upper[1])?)?.checked_add((r - l).checked_mul(b - t)?)?.checked_mul(4)?;
     (bytes <= limit).then_some(bytes)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn drag_budget_counts_cropped_alpha_and_rejects_overflow() {
-    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], false, 424), Some(424));
-    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], true, 824), Some(824));
-    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], true, 823), None);
-    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], false, 423), None);
-    assert_eq!(drag_bytes([usize::MAX, 2], [0, 0, 1, 1], false, usize::MAX), None);
+    let reduced = curve_budget(RetentionBudget::Reduced);
+    let group = [0, 0, 570, 430];
+    assert_eq!(drag_bytes([1241, 749], group, [1241, 749], reduced), None);
+    assert!(drag_bytes([1241, 749], group, [1200, 749], reduced).is_some());
+    assert_eq!(drag_bytes([1, 1], group, [usize::MAX, 2], usize::MAX), None);
+    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], [0, 0], 424), Some(424));
+    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], [10, 10], 824), Some(824));
+    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], [10, 10], 823), None);
+    assert_eq!(drag_bytes([10, 10], [2, 3, 4, 6], [0, 0], 423), None);
+    assert_eq!(drag_bytes([usize::MAX, 2], [0, 0, 1, 1], [0, 0], usize::MAX), None);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1363,14 +1389,14 @@ enum MoveLayersState {
     /// The drag cannot be shown so: drawn as before.
     Refused,
     Drawing {
-        rx: std::sync::mpsc::Receiver<Option<(ColorImage, ColorImage, Option<ColorImage>, [usize; 4])>>,
+        rx: std::sync::mpsc::Receiver<Option<(ColorImage, DragCrop, Option<FixedUpper>, [usize; 4])>>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     Ready {
-        base: ColorImage,
-        moved: ColorImage,
-        upper: Option<ColorImage>,
-        /// Where the moved objects have pixels in `moved`: first column,
+        base: std::sync::Arc<ColorImage>,
+        moved: DragCrop,
+        upper: Option<FixedUpper>,
+        /// Bounds of the crop in the original padded image: first column,
         /// first row, last column + 1, last row + 1.
         reach: [usize; 4],
         /// The picture shown when it is one of these frames: its key and
@@ -1390,15 +1416,86 @@ impl Drop for MoveLayers {
     }
 }
 
+/// Keep only painted pixels between frames. The original device bounds
+/// remain available for visibility checks and release positioning.
+#[cfg(not(target_arch = "wasm32"))]
+struct DragCrop {
+    image: std::sync::Arc<ColorImage>,
+    margin: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DragCrop {
+    fn new(base: &ColorImage, image: ColorImage, reach: [usize; 4]) -> Option<Self> {
+        let margin = drag_pad(base, &image);
+        let image = if reach == [0, 0, image.size[0], image.size[1]] {
+            image
+        } else {
+            crop_pan_viewport(&image, reach.map(|v| v as u32))?
+        };
+        Some(Self { image: std::sync::Arc::new(image), margin })
+    }
+
+    fn compose(&self, base: &ColorImage, upper: Option<&FixedUpper>, reach: [usize; 4],
+        dx: i64, dy: i64, area: [usize; 4]) -> ColorImage {
+        let [w, h] = self.image.size;
+        let x = dx.saturating_add(reach[0] as i64 - self.margin);
+        let y = dy.saturating_add(reach[1] as i64 - self.margin);
+        if x >= area[2] as i64 || y >= area[3] as i64 {
+            return compose_drag(base, upper.map(|u| (u.image.as_ref(), u.origin)), &self.image, [0; 4], 0, 0, area);
+        }
+        compose_drag(base, upper.map(|u| (u.image.as_ref(), u.origin)), &self.image, [0, 0, w, h], x, y, area)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cropped_move_matches_padded_pixels_even_when_wider_than_view() {
+    let base = ColorImage::filled([6, 6], egui::Color32::WHITE);
+    let mut moved = ColorImage::filled([12, 12], egui::Color32::TRANSPARENT);
+    let mut upper = ColorImage::filled([6, 6], egui::Color32::TRANSPARENT);
+    upper.pixels[15] = egui::Color32::from_black_alpha(32);
+    let fixed = FixedUpper::crop(upper.clone()).unwrap();
+    assert_eq!(fixed.origin, [3, 2]);
+    assert_eq!(fixed.image.size, [1, 1]);
+    for x in 2..11 {
+        moved.pixels[5 * 12 + x] = egui::Color32::from_black_alpha(127);
+    }
+    let reach = painted_reach(&moved);
+    let crop = DragCrop::new(&base, moved.clone(), reach).unwrap();
+    assert_eq!(crop.image.size, [9, 1]);
+    for dx in [-12, -2, 0, 3, 8] {
+        for area in [[0, 0, 6, 6], [1, 1, 5, 4]] {
+            let expected = laid_over(&base, Some(&upper), &moved, reach, dx, 1, area);
+            let actual = crop.compose(&base, Some(&fixed), reach, dx, 1, area);
+            assert_eq!(actual.pixels, expected.pixels);
+        }
+    }
+}
+
 /// The part `area` (first column, first row, last column + 1, last
 /// row + 1, inside the pictures) of `moved` laid over `base` (both
 /// premultiplied, with an optional margin on the moving plane) shifted
 /// by `dx`, `dy` pixels, its pixels
 /// only looked at inside `reach`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn laid_over(
     base: &ColorImage,
     upper: Option<&ColorImage>,
+    moved: &ColorImage,
+    reach: [usize; 4],
+    dx: i64,
+    dy: i64,
+    area: [usize; 4],
+) -> ColorImage {
+    let pad = drag_pad(base, moved);
+    compose_drag(base, upper.map(|u| (u, [0, 0])), moved, reach, dx.saturating_sub(pad), dy.saturating_sub(pad), area)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compose_drag(
+    base: &ColorImage,
+    upper: Option<(&ColorImage, [usize; 2])>,
     moved: &ColorImage,
     reach: [usize; 4],
     dx: i64,
@@ -1441,10 +1538,9 @@ fn laid_over(
             }
         }
     };
-    let pad = drag_pad(base, moved);
-    blend(moved, reach, dx.saturating_sub(pad), dy.saturating_sub(pad));
-    if let Some(upper) = upper {
-        blend(upper, area, 0, 0);
+    blend(moved, reach, dx, dy);
+    if let Some((upper, [x, y])) = upper {
+        blend(upper, [0, 0, upper.size[0], upper.size[1]], x as i64, y as i64);
     }
     ColorImage {
         size: [aw, ah],
@@ -3144,7 +3240,7 @@ impl Raster {
             match rx.try_recv() {
                 Ok(Some((base, moved, upper, reach))) => {
                     layers.state = MoveLayersState::Ready {
-                        base,
+                        base: std::sync::Arc::new(base),
                         moved,
                         upper,
                         reach,
@@ -3207,17 +3303,17 @@ impl Raster {
             return;
         }
         let (dx, dy) = device_shift(vt, tx, ty);
-        let pad = drag_pad(base, moved);
+        let pad = moved.margin;
         if missing_drag_pixels(*reach, dx, dy, w, h, pad) { return; }
         let unchanged = self.key.as_ref() == Some(&layers.key);
         if let Some(texture) = self.writable_texture().filter(|t| t.size() == [w, h]) {
             if unchanged {
                 for area in move_uploads(placed(*reach, -pad, -pad, w, h), placed(*reach, dx - pad, dy - pad, w, h)) {
-                    let image = laid_over(base, upper.as_ref(), moved, *reach, dx, dy, area);
+                    let image = moved.compose(base, upper.as_ref(), *reach, dx, dy, area);
                     texture.set_partial([area[0], area[1]], image, TextureOptions::LINEAR);
                 }
             } else {
-                let image = laid_over(base, upper.as_ref(), moved, *reach, dx, dy, [0, 0, w, h]);
+                let image = moved.compose(base, upper.as_ref(), *reach, dx, dy, [0, 0, w, h]);
                 texture.set(image, TextureOptions::LINEAR);
             }
         }
@@ -3253,8 +3349,11 @@ impl Raster {
         let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         painter.image(pair.background.id(), at, uv, egui::Color32::WHITE);
         painter.image(pair.foreground.id(), dest, uv, egui::Color32::WHITE);
-        if let Some(upper) = &pair.upper {
-            painter.image(upper.id(), at, uv, egui::Color32::WHITE);
+        if let Some((upper, [left, top])) = &pair.upper {
+            let [uw, uh] = upper.size();
+            let origin = at.min + egui::vec2(*left as f32 * sx, *top as f32 * sy);
+            let rect = Rect::from_min_size(origin, egui::vec2(uw as f32 * sx, uh as f32 * sy));
+            painter.image(upper.id(), rect, uv, egui::Color32::WHITE);
         }
         true
     }
@@ -3366,7 +3465,7 @@ impl Raster {
             return None;
         }
         let (dx, dy) = device_shift(vt, tx, ty);
-        let pad = drag_pad(base, moved);
+        let pad = moved.margin;
         if missing_drag_pixels(*reach, dx, dy, w, h, pad) {
             if edge_trace_enabled() {
                 log::info!(target: "tracedraw::edge_trace", "move planes refused clipped source");
@@ -3381,9 +3480,9 @@ impl Raster {
             *planes = None;
         } else if planes.is_none() {
             let crop_size = [reach[2] - reach[0], reach[3] - reach[1]];
-            let budget = drag_bytes(base.size, [0, 0, crop_size[0], crop_size[1]], upper.is_some(), limit);
+            let budget = drag_bytes(base.size, [0, 0, crop_size[0], crop_size[1]], upper.as_ref().map_or([0, 0], |u| u.image.size), limit);
             if let Some(bytes) = budget.filter(|_| crop_size[0].max(crop_size[1]) <= ctx.input(|i| i.max_texture_side)) {
-                if let Some(crop) = crop_pan_viewport(moved, reach.map(|v| v as u32)) {
+                if moved.image.size == crop_size {
                     if DRAG_BYTES.fetch_update(Relaxed, Relaxed, |used| {
                         used.checked_add(bytes).filter(|&sum| sum <= limit)
                     }).is_ok() {
@@ -3391,9 +3490,9 @@ impl Raster {
                             presented_origin: None,
                             margin: pad,
                             screen,
-                            background: ctx.load_texture("Drag base", base.clone(), TextureOptions::NEAREST),
-                            foreground: ctx.load_texture("Drag object", crop, TextureOptions::NEAREST),
-                            upper: upper.as_ref().map(|image| ctx.load_texture("Drag upper", image.clone(), TextureOptions::NEAREST)),
+                            background: ctx.load_texture("Drag base", egui::ImageData::Color(base.clone()), TextureOptions::NEAREST),
+                            foreground: ctx.load_texture("Drag object", egui::ImageData::Color(moved.image.clone()), TextureOptions::NEAREST),
+                            upper: upper.as_ref().map(|u| (ctx.load_texture("Drag upper", egui::ImageData::Color(u.image.clone()), TextureOptions::NEAREST), u.origin)),
                             shift: (dx, dy), bytes,
                         });
                         if edge_trace_enabled() {
@@ -3402,6 +3501,9 @@ impl Raster {
                     }
                 }
             }
+        }
+        if planes.is_none() && shown.is_none() && edge_trace_enabled() {
+            log::info!(target: "tracedraw::edge_trace", "move planes CPU fallback limit={limit} used={} device={device:?} base={:?} moved={:?} upper={:?} max_side={}", DRAG_BYTES.load(Relaxed), base.size, moved.image.size, upper.as_ref().map(|u| u.image.size), ctx.input(|i| i.max_texture_side));
         }
         if let Some(pair) = planes {
             if edge_trace_enabled() {
@@ -3423,7 +3525,7 @@ impl Raster {
             _ => vec![[0, 0, w, h]],
         };
         let updates: Vec<_> = areas.into_iter().map(|area| {
-            (area, laid_over(base, upper.as_ref(), moved, *reach, dx, dy, area))
+            (area, moved.compose(base, upper.as_ref(), *reach, dx, dy, area))
         }).collect();
         *shown = Some((key.clone(), dx, dy));
         if let Some(job) = self.job.take() {
@@ -3501,11 +3603,12 @@ impl Raster {
                 let moved = convert(planes.moved)?;
                 let reach = painted_reach(&moved);
                 if reach == [0; 4] { return None; }
+                let moved = DragCrop::new(&base, moved, reach)?;
                 let upper = match planes.upper {
                     // Conservative bounds can leave a completely empty overlay.
                     // Avoid retaining and uploading a viewport of transparent pixels.
                     Some(pixels) if pixels.pixels().iter().any(|p| p.alpha() != 0) => {
-                        Some(convert(pixels)?)
+                        FixedUpper::crop(convert(pixels)?)
                     }
                     Some(_) => None,
                     None => None,

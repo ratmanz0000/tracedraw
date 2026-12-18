@@ -40,6 +40,7 @@ struct HostInner {
     page: PageId,
     layer: Option<LayerId>,
     selection: Vec<ShapeId>,
+    preview_failed: bool,
     commands: Vec<Command>,
     /// The commands before this one are not changes of the drawing the
     /// macro works on (`Document.Dirty` after `Duplicate`, #4512).
@@ -550,6 +551,7 @@ fn host_for(app: &App, trust: Trust) -> HostInner {
         page: app.page,
         layer: app.active_layer(),
         selection: app.selection.clone(),
+        preview_failed: false,
         commands: Vec::new(),
         clean_at: 0,
         output: Vec::new(),
@@ -684,6 +686,7 @@ fn run_host(
     vg: bool,
 ) -> Result<(Vec<String>, usize), String> {
     let mut host = host_for(app, trust);
+    let base = host.doc.clone();
     host.vg = vg;
     let Evaluated {
         inner,
@@ -715,9 +718,8 @@ fn run_host(
     if let Some(on) = inner.simulate_overprints {
         app.simulate_overprints = on;
     }
-    drop(inner.doc);
     let views = inner.view_steps;
-    apply(app, inner.commands, inner.selection, inner.page, label);
+    apply_with_preview(app, inner.commands, inner.selection, inner.page, label, (!inner.preview_failed).then_some((base, inner.doc)));
     for (step, selection) in views {
         app.run_view_step_with(step, &selection);
     }
@@ -1044,6 +1046,7 @@ fn blank_host(doc: Document, trust: Trust) -> HostInner {
         page,
         layer,
         selection: Vec::new(),
+        preview_failed: false,
         commands: Vec::new(),
         clean_at: 0,
         output: Vec::new(),
@@ -1389,6 +1392,17 @@ fn apply(
     page: PageId,
     label: &'static str,
 ) {
+    apply_with_preview(app, commands, selection, page, label, None);
+}
+
+fn apply_with_preview(
+    app: &mut App,
+    commands: Vec<Command>,
+    selection: Vec<ShapeId>,
+    page: PageId,
+    label: &'static str,
+    preview: Option<(std::sync::Arc<Document>, std::sync::Arc<Document>)>,
+) {
     if !commands.is_empty() {
         // Scripts commit through run_batch, bypassing App::run. Keep the
         // same old and new bounds for a single object or group translation.
@@ -1406,7 +1420,15 @@ fn apply(
                 app.group_pick_snapshot().map(|old| (old, shapes)),
             _ => None,
         };
-        let result = app.engine.run_batch(label, &commands);
+        let result = match preview {
+            Some((base, doc)) if commands.len() == 3 => {
+                app.engine.run_previewed_group(label, &commands, base, doc)
+            }
+            other => {
+                drop(other);
+                app.engine.run_batch(label, &commands)
+            }
+        };
         if result.is_ok() && matches!(commands.as_slice(), [Command::TransformShapes { .. }]) {
             app.advance_pick_after_move();
         }
@@ -1586,7 +1608,12 @@ impl HostInner {
                 "more than {UNTRUSTED_MAX_CHANGES} changes; draw fewer objects"
             ));
         }
-        cmd.apply(std::sync::Arc::make_mut(&mut self.doc)).map_err(|e| e.to_string())?;
+        if let Err(e) = cmd.apply(std::sync::Arc::make_mut(&mut self.doc)) {
+            // A script may catch an exception after a partial edit.
+            // Only a clean preview can replace replaying the command log.
+            self.preview_failed = true;
+            return Err(e.to_string());
+        }
         self.commands.push(cmd);
         Ok(())
     }
@@ -3482,6 +3509,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out[0], "1 Ellipse");
+    }
+
+    #[test]
+    fn script_group_adopts_preview_and_round_trips_history() {
+        let mut a = app();
+        run(&mut a, "ActiveLayer.CreateRectangle(0,0,10,10); ActiveLayer.CreateRectangle(20,0,10,10);").unwrap();
+        let layer = a.active_layer().unwrap();
+        let ids: Vec<_> = a.doc().layer(layer).unwrap().shapes.iter().map(|s| s.id).collect();
+        let mut host = host_for(&a, Trust::User);
+        let base = host.doc.clone();
+        let group = host.group_shapes(&ids).unwrap();
+        let ptr = std::sync::Arc::as_ptr(&host.doc);
+        let steps = a.engine.undo_len();
+        apply_with_preview(&mut a, host.commands, host.selection, host.page, "Script", Some((base, host.doc)));
+        assert!(std::ptr::eq(ptr, a.doc()));
+        assert_eq!(a.engine.undo_len(), steps + 1);
+        assert!(a.engine.ids().peek_next() > group.raw());
+        a.engine.undo().unwrap();
+        assert_eq!(a.doc().layer(layer).unwrap().shapes.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+        a.engine.redo().unwrap();
+        assert!(a.doc().shape(group).is_ok());
     }
 
     #[test]

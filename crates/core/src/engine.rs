@@ -658,6 +658,47 @@ impl Engine {
                 return Err(e);
             }
         }
+        self.finish_batch(label, cmds, before);
+        Ok(())
+    }
+
+    /// Commit the synchronous script host's successful Delete/Add/Reorder
+    /// preview. The host must supply the exact result of applying these
+    /// commands to base, with no additional edits. Replay normally if an
+    /// ID reservation, intervening edit or shared preview prevents adoption.
+    pub fn run_previewed_group(
+        &mut self,
+        label: &'static str,
+        cmds: &[Command],
+        base: Arc<Document>,
+        mut preview: Arc<Document>,
+    ) -> Result<()> {
+        let valid = matches!(cmds, [
+            Command::DeleteShapes { shapes },
+            Command::AddShape { layer, shape },
+            Command::Reorder { layer: dest, shape: id, .. }
+        ] if shapes.len() >= 2 && layer == dest && *id == shape.id
+            && id.raw() == base.ids().peek_next()
+            && matches!(&shape.kind, crate::ShapeKind::Group { children }
+                if children.iter().map(|s| s.id).eq(shapes.iter().copied())));
+        let mut expected = base.ids().clone();
+        if valid {
+            expected.reserve(base.ids().peek_next());
+        }
+        if !valid || !Arc::ptr_eq(&self.doc, &base) || self.ids() != base.ids()
+            || preview.ids() != &expected || Arc::get_mut(&mut preview).is_none()
+        {
+            drop(preview);
+            return self.run_batch(label, cmds);
+        }
+        self.selection_result = None;
+        self.ids_ahead = None;
+        self.doc = preview;
+        self.finish_batch(label, cmds, base);
+        Ok(())
+    }
+
+    fn finish_batch(&mut self, label: &'static str, cmds: &[Command], before: Arc<Document>) {
         self.settle_after(
             &before,
             cmds.iter().all(Command::leaves_text_alone),
@@ -674,7 +715,6 @@ impl Engine {
         });
         self.finish_step();
         self.single_shape_run = None;
-        Ok(())
     }
 
     /// Apply a command as part of the step just recorded (a side effect of

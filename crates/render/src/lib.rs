@@ -3898,6 +3898,27 @@ fn damage_surface(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn damage_reach(
+    layers: &[PaintLayer<'_>], symbols: &[tracedraw_core::Symbol],
+    boxes: &PageBounds, cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<(bool, f64)> {
+    // The position list includes groups, clip frames and symbol instances
+    // even when their only effect lives on a descendant. Dense pages omit it.
+    if is_cancelled(cancel) { return None; }
+    let Some(positions) = boxes.effect_positions.as_deref() else {
+        return page_reach_until(layers, symbols, cancel);
+    };
+    let mut visited = std::collections::HashSet::new();
+    let (mut lens, mut blur) = (false, 0.0);
+    for &(layer, index) in positions {
+        if is_cancelled(cancel) { return None; }
+        let shape = layers.get(layer)?.shapes.get(index)?;
+        reach_walk_inner(shape, symbols, &mut visited, 0, &mut lens, &mut blur);
+    }
+    Some((lens, blur))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn damage_search_bands(bands: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
     bands.iter().map(|&(a, b, start, end)| {
         (a, b, start.max(a.saturating_sub(4)), end.min(b.saturating_add(4)))
@@ -4002,13 +4023,26 @@ fn render_page_in_bands_with_backdrop(
             })
         })
     } else { None };
+    // A damaged underlay needs these bounds for culling anyway. Build
+    // them before computing both global and visible effect margins.
+    if let Some(p) = prepared.filter(|_| rows.is_some() && backdrop.is_none() && shared.is_none()) {
+        if p.bounds.get().is_none() {
+            let boxes = page_bounds_cache_in_view(&layers, cancel, Some(visible_page_rect(opts)), &doc.symbols)?;
+            if is_cancelled(cancel) { return None; }
+            let _ = p.bounds.set(boxes);
+        }
+    }
     let global_reach = match backdrop {
         Some(cache) => cache.reach(&layers, &doc.symbols, cancel)?,
         None => match (&shared, prepared) {
             (Some(p), _) => p.0,
             (_, Some(p)) => {
                 if p.reach.get().is_none() {
-                    let _ = p.reach.set(page_reach_until(&layers, &doc.symbols, cancel)?);
+                    let reach = match p.bounds.get() {
+                        Some(boxes) if rows.is_some() => damage_reach(&layers, &doc.symbols, boxes, cancel)?,
+                        _ => page_reach_until(&layers, &doc.symbols, cancel)?,
+                    };
+                    let _ = p.reach.set(reach);
                 }
                 *p.reach.get()?
             }
@@ -20503,6 +20537,10 @@ mod tests {
         let layers = doc.layers_drawn_for_page(page).unwrap();
         let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, false).unwrap();
         assert_eq!(boxes.effect_positions.as_deref(), Some(&[(0, 100)][..]));
+        assert_eq!(damage_reach(&layers, &doc.symbols, &boxes, None),
+            page_reach_until(&layers, &doc.symbols, None));
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(damage_reach(&layers, &doc.symbols, &boxes, Some(&stopped)), None);
         let index = PanIndex::new(&layers, &boxes, &doc.symbols, &Default::default()).unwrap();
         let Some(PanTree::Packed { entries, .. }) = &index.root else {
             panic!("ordered layer should use packed blocks");
