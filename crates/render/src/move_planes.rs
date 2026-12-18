@@ -648,10 +648,10 @@ mod tests {
         let base = StationaryUnderlay::prepare(&old, page, &opts, pos.2, &stop, None).unwrap();
         let mut moved = (*old).clone();
         moved.pages[0].layers[0].shapes[1].transform = Affine::translate((42.25, 0.5));
-        let paint = |o| base.translated(&Arc::downgrade(&old), &moved, pos, o, &stop);
+        let paint = |o: &RenderOptions| base.translated(&Arc::downgrade(&old), &moved, pos, o, &stop);
         assert_eq!(paint(&opts).unwrap().data(), render_page(&moved, page, &opts).unwrap().data());
         assert!(paint(&RenderOptions { paper: false, ..opts.clone() }).is_none());
-        assert!(paint(&RenderOptions { smooth_bitmaps: !opts.smooth_bitmaps, ..opts }).is_none());
+        assert!(paint(&RenderOptions { smooth_bitmaps: !opts.smooth_bitmaps, ..opts.clone() }).is_none());
     }
 
     #[test]
