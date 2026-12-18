@@ -1,0 +1,15 @@
+[package]
+name = "spatial-stress"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+kurbo = "=0.13.1"
+arrayvec = "=0.7.8"
+
+[profile.release]
+codegen-units = 1
