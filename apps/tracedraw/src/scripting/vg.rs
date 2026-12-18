@@ -282,7 +282,7 @@ impl HostInner {
     /// itself (so the id is the same when the batch replays).
     pub(super) fn group_shapes(&mut self, members: &[ShapeId]) -> Result<ShapeId, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        let trace = crate::raster::edge_trace_enabled().then(std::time::Instant::now);
+        let trace = crate::raster::edge_trace_enabled().then(web_time::Instant::now);
         let mut located: Vec<(ShapeId, LayerId, usize)> = members
             .iter()
             .map(|id| {

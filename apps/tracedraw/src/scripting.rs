@@ -1434,7 +1434,7 @@ fn apply_with_preview(
         #[cfg(not(target_arch = "wasm32"))]
         let trace = (commands.len() == 3 && crate::raster::edge_trace_enabled()
             && matches!(commands.first(), Some(Command::DeleteShapes { .. })))
-            .then(|| (std::time::Instant::now(), preview.as_ref().map(|(_, d)| std::sync::Arc::as_ptr(d))));
+            .then(|| (web_time::Instant::now(), preview.as_ref().map(|(_, d)| std::sync::Arc::as_ptr(d))));
         let result = match preview {
             Some((base, doc)) if commands.len() == 3 => {
                 app.engine.run_previewed_group(label, &commands, base, doc)
@@ -1449,7 +1449,7 @@ fn apply_with_preview(
             log::info!(target: "tracedraw::edge_trace", "script group commit us={} adopted={} revision={}",
                 start.elapsed().as_micros(), expected.is_some_and(|ptr| std::ptr::eq(ptr, app.doc())),
                 app.engine.revision());
-            std::time::Instant::now()
+            web_time::Instant::now()
         });
         if result.is_ok() && matches!(commands.as_slice(), [Command::TransformShapes { .. }]) {
             app.advance_pick_after_move();
@@ -1638,7 +1638,7 @@ impl HostInner {
         #[cfg(not(target_arch = "wasm32"))]
         let clone_trace = (matches!(&cmd, Command::DeleteShapes { .. })
             && crate::raster::edge_trace_enabled()).then(|| (
-                std::sync::Arc::strong_count(&self.doc), std::time::Instant::now(),
+                std::sync::Arc::strong_count(&self.doc), web_time::Instant::now(),
             ));
         let doc = std::sync::Arc::make_mut(&mut self.doc);
         #[cfg(not(target_arch = "wasm32"))]
