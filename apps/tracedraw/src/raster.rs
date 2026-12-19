@@ -2480,7 +2480,26 @@ fn exact_placement(old: &Key, key: &Key, area: tracedraw_core::geometry::Rect,
             return None;
         }
     }
-    Some(snap_picture(view.rect_to_screen(area), old.size, ppp))
+    Some(place_on_grid(view, area, old.size, ppp))
+}
+
+// Round the camera once. Rounding each projected crop independently breaks
+// adjacency at half pixels, especially across the screen origin.
+#[cfg(not(target_arch = "wasm32"))]
+fn place_on_grid(view: &View, area: tracedraw_core::geometry::Rect, size: (u32, u32), ppp: f32) -> Rect {
+    let scale = f64::from(view.zoom * ppp);
+    let x = area.x0 * scale;
+    let y = area.y1 * scale;
+    if (x - x.round()).abs() < 1e-5 && (y - y.round()).abs() < 1e-5 {
+        let left = f64::from((view.origin.x * ppp).round()) + x.round();
+        let top = f64::from((view.origin.y * ppp).round()) - y.round();
+        return Rect::from_min_max(
+            egui::pos2(left as f32 / ppp, top as f32 / ppp),
+            egui::pos2((left + f64::from(size.0)) as f32 / ppp,
+                (top + f64::from(size.1)) as f32 / ppp),
+        );
+    }
+    snap_picture(view.rect_to_screen(area), size, ppp)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5028,7 +5047,7 @@ impl Raster {
                         || (old.zoom == key.zoom && !zoom_now && !zoom_bands))));
             let progressive_zoom = zoom_bands && !progressive_pan;
             let priority = self.main_viewport.filter(|_| progressive_pan).map(|v| {
-                let placed = snap_picture(key_view.rect_to_screen(picture_rect), (w, h), ppp);
+                let placed = place_on_grid(&key_view, picture_rect, (w, h), ppp);
                 let x = |p: f32| ((p - placed.min.x) * ppp).clamp(0.0, w as f32);
                 let y = |p: f32| ((p - placed.min.y) * ppp).clamp(0.0, h as f32);
                 [x(v.left()).floor() as u32, y(v.top()).floor() as u32,
@@ -9924,6 +9943,21 @@ mod tests {
             view.zoom_at(rect.center(), 2.0);
             raster.requested_picture.as_mut().expect("request").zoom = view.zoom;
             assert!(!raster.strict_frame(&view, 1.0, rect).1.is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zooming_out_shows_adjacent_crops_on_one_grid() {
+        for ppp in [1.0, 1.25] {
+            let view = View { zoom: 35.17845, origin: egui::pos2(100.5 / ppp, 6222.5 / ppp) };
+            let scale = f64::from(view.zoom * ppp);
+            let tile = |x: f64, y: f64| place_on_grid(&view,
+                tracedraw_core::geometry::Rect::new(x / scale, (y - 256.0) / scale,
+                    (x + 256.0) / scale, y / scale), (256, 256), ppp);
+            let upper = tile(-128.0, 6350.0);
+            assert_eq!(upper.bottom(), tile(-128.0, 6094.0).top());
+            assert_eq!(upper.right(), tile(128.0, 6350.0).left());
         }
     }
 
