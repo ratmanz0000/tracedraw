@@ -248,7 +248,7 @@ fn worker() {
             }
             if let Ok(mut cache) = store.decoded.try_lock() {
                 cache.admit_neighbor(tile, pixels);
-            }
+            };
         }
     }
 }
