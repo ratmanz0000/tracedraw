@@ -162,7 +162,7 @@ mod tests {
         let android = include_str!("android.rs");
         assert!(android.contains("jni_str!(\"getInstaller\")"));
         assert!(android.contains("name == \"com.android.vending\""));
-        let app = include_str!("app.rs");
+        let app = include_str!("app.rs").replace("\r\n", "\n");
         assert!(app.contains("self.open_url(crate::updates::store_page());"));
     }
 
@@ -177,7 +177,7 @@ mod tests {
         assert!(!crate::updates::apk_notice(false));
         // Not on Android: never.
         assert!(!crate::updates::apk_notice(true));
-        let updates = include_str!("updates.rs");
+        let updates = include_str!("updates.rs").replace("\r\n", "\n");
         let apk = updates
             .split("#[cfg(target_os = \"android\")]\npub fn apk_install() -> bool {")
             .nth(1)
@@ -185,11 +185,11 @@ mod tests {
             .expect("an Android apk_install");
         assert!(apk.trim() == "!crate::android::installer::from_play()", "{apk}");
         assert!(updates.contains("notice && apk_install()"));
-        let app = include_str!("app.rs");
+        let app = include_str!("app.rs").replace("\r\n", "\n");
         assert!(app.contains(
             "if crate::updates::apk_notice(self.settings.apk_update_notice) {\n                self.update_tick_daily(now, ctx);"
         ));
-        let card = include_str!("ui/update_card.rs");
+        let card = include_str!("ui/update_card.rs").replace("\r\n", "\n");
         assert!(card.contains("!crate::updates::apk_notice(app.settings.apk_update_notice))"));
         assert!(card.contains(
             "if crate::updates::store_install() {\n        app.open_url(crate::updates::store_page());"

@@ -395,7 +395,9 @@ impl GpuBlur {
         let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let read = buffers.readback.slice(..bytes);
-        let timeout = std::time::Duration::from_secs(5);
+        // Software DX12 on Windows CI may JIT the first dispatch under load.
+        // Keep the interactive deadline unchanged in the application.
+        let timeout = std::time::Duration::from_secs(if cfg!(test) { 60 } else { 5 });
         let started = web_time::Instant::now();
         let poll = d.poll(wgpu::PollType::Wait {
             submission_index: Some(index),

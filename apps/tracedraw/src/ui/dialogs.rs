@@ -4340,7 +4340,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                 let any = options.iter().any(|(_, _, ok)| *ok);
                 for (v, label, ok) in &options {
                     ui.add_enabled_ui(*ok, |ui| {
-                        ui.radio_value(&mut st.choice, *v, label);
+                        ui.radio_value(&mut st.choice, *v, label)
+                            .on_hover_text(format!("{} {}", tr("dialog.paste_as"), label));
                     });
                 }
                 if !any {

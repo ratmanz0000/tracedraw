@@ -496,7 +496,12 @@ impl App {
         let mut main = self.raster.borrow_mut();
         let mut incoming = rasters.remove(&new).unwrap_or_default();
         incoming.follows_zoom = false;
-        let outgoing = std::mem::replace(&mut *main, incoming);
+        let mut outgoing = std::mem::replace(&mut *main, incoming);
+        // A facing page has its own clip and camera. Never wait for the
+        // previous main viewport or target the previous wheel gesture.
+        outgoing.main_viewport = None;
+        outgoing.zoom_target = None;
+        outgoing.strict_sharp = false;
         rasters.insert(old, outgoing);
     }
 
