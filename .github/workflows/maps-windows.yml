@@ -29,6 +29,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: maps-editor-windows-test-v1
+          cache-on-failure: true
+      - name: Optimize hot editor dependencies for tests
+        shell: pwsh
+        run: |
+          # Keep debug assertions, overflow checks and the normal test harness.
+          # Avoid optimizing the entire GPU and platform dependency tree.
+          $hot = @('egui', 'epaint', 'tiny-skia', 'tiny-skia-path', 'kurbo',
+                   'vello_cpu', 'vello_common', 'rustybuzz', 'skrifa',
+                   'tracedraw-core', 'tracedraw-render', 'tracedraw-text')
+          foreach ($package in $hot) {
+            Add-Content -LiteralPath .cargo/config.toml -Value "`n[profile.test.package.'$package']`nopt-level = 2"
+          }
       - name: Verify the CPU renderer actually enabled for epaint
         run: |
           $tree = cargo tree --locked -p tracedraw --features vello-draft -e normal --prefix none
