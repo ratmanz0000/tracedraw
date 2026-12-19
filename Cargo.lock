@@ -5107,6 +5107,7 @@ dependencies = [
  "libc",
  "log",
  "lru",
+ "memmap2",
  "png",
  "pollster 0.4.0",
  "raster-cache-extreme",
@@ -5425,7 +5426,7 @@ dependencies = [
 [[package]]
 name = "vello-extreme"
 version = "0.2.0"
-source = "git+https://github.com/ratmanz0000/vello-extreme.git?rev=32ede332ee9ca4d197c1ffa74400d5443867713b#32ede332ee9ca4d197c1ffa74400d5443867713b"
+source = "git+https://github.com/ratmanz0000/vello-extreme.git?rev=1d537058d047f450f23b1bc6f4707b2c562e9df9#1d537058d047f450f23b1bc6f4707b2c562e9df9"
 dependencies = [
  "rayon",
  "vello_common 0.5.0",

@@ -1501,6 +1501,7 @@ pub struct App {
     /// selection still equals it, shaping and joining take the bottom-most
     /// object as their target instead of the one selected last.
     pub marquee_selection: Option<Vec<tracedraw_core::ShapeId>>,
+    pub(crate) marquee_cache: std::cell::RefCell<crate::select_region::MarqueeCache>,
     /// The object selected last (#5665): new objects take its fill and
     /// outline with Options > Edit > that option on.
     pub style_source: Option<tracedraw_core::ShapeId>,
@@ -4043,6 +4044,7 @@ impl App {
             corners_together: true,
             rect_corners_selected: Vec::new(),
             marquee_selection: None,
+            marquee_cache: Default::default(),
             style_source: None,
             clone_sync_revision: 0,
             ellipse_arc: None,
@@ -8430,6 +8432,19 @@ impl App {
             // Objects picked on the canvas: a layer selection is let go.
             self.selected_layers.clear();
         }
+        self.finish_selection(ids);
+    }
+
+    /// Call only with top-level IDs already filtered for locked descendants.
+    /// A second document-wide lock scan is unnecessary for these batches.
+    pub(crate) fn select_unlocked_roots(&mut self, ids: Vec<ShapeId>) {
+        if !ids.is_empty() {
+            self.selected_layers.clear();
+        }
+        self.finish_selection(ids);
+    }
+
+    fn finish_selection(&mut self, ids: Vec<ShapeId>) {
         self.selection = ids;
         if let [id] = self.selection.as_slice() {
             self.style_source = Some(*id);
@@ -9526,7 +9541,7 @@ impl App {
             self.adopt_whole_spread();
         }
         let ids = self.selectable_ids();
-        self.select(ids);
+        self.select_unlocked_roots(ids);
     }
 
     pub fn copy(&mut self) {

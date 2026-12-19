@@ -682,6 +682,27 @@ struct Gaussian {
     cast: Option<(Transform, Color)>,
 }
 
+// The coarse index expands in every direction by the largest shadow
+// offset. Use the actual two footprints before allocating an effect layer.
+// Keep the same conservative blur guard as the mixed-scene builder.
+fn effect_visible(body: Bounds, cast: Option<Transform>, view: Bounds) -> bool {
+    let guard = 6. / MIN_MIXED_ZOOM;
+    let overlaps = |r: Bounds| {
+        let r = r.inflate(guard, guard);
+        !(r.x1 < view.x0 || r.x0 > view.x1 || r.y1 < view.y0 || r.y0 > view.y1)
+    };
+    overlaps(body) || cast.is_some_and(|t| overlaps(t.transform_rect_bbox(body)))
+}
+
+#[test]
+fn filter_culling_preserves_detached_cast_and_blur_fringe() {
+    let body = Bounds::new(0., 0., 10., 10.);
+    let cast = Some(Transform::translate((100., 0.)));
+    assert!(effect_visible(body, cast, Bounds::new(101., 1., 105., 5.)));
+    assert!(effect_visible(body, cast, Bounds::new(11., 1., 12., 5.)));
+    assert!(!effect_visible(body, cast, Bounds::new(45., 1., 55., 5.)));
+}
+
 fn small_gaussian(s: &Shape) -> Option<f64> {
     let [tracedraw_core::live::Effect::GaussianBlur { radius, pins }] = s.effects.as_slice() else {
         return None;
@@ -1197,7 +1218,7 @@ impl MapScene {
     /// Only an engine-certified compact translation can cross revisions.
     /// Do not hold the old engine snapshot: doing so defeats in-place Undo.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn upper_damage(doc: &Document, page: PageId, change: tracedraw_core::MoveChange) -> Option<Rect> {
+    pub fn upper_damage(doc: &Document, page: PageId, change: tracedraw_core::MoveChange) -> Option<[Rect; 2]> {
         let layers = &doc.page(page).ok()?.layers;
         let at = layers.iter().position(|l| l.id == change.layer && l.visible)?;
         let shape = layers.get(at)?.shapes.get(change.index)?;
@@ -1211,7 +1232,11 @@ impl MapScene {
         {
             return None;
         }
-        super::moved_reach_with(doc, &[change.target], Affine::translate((x-u,y-v)), Affine::IDENTITY, false)
+        let old = Affine::translate((x - u, y - v));
+        Some([
+            super::moved_reach_with(doc, &[change.target], old, old, false)?,
+            super::moved_reach_with(doc, &[change.target], Affine::IDENTITY, Affine::IDENTITY, false)?,
+        ])
     }
 
     /// The caller checks engine instance, adjacent revisions and camera identity.
@@ -1393,6 +1418,11 @@ impl MapScene {
                 .as_ref()
                 .filter(|p| id < p.commands && !p.filters.is_empty())
                 .and_then(|p| p.filters.get(&id));
+            if let Some(f) = filter {
+                if !effect_visible(cmd.bounds(), f.cast.map(|(offset, _)| offset), view) {
+                    continue;
+                }
+            }
             if filter.is_none() && style.pen.is_none()
                 && style.shift != vello_extreme::kurbo::Vec2::ZERO
             {
@@ -1546,6 +1576,25 @@ mod tests {
         shape.fill = Fill::Solid(Ink::rgb8(red, 20, 50));
         shape.opacity = 0.5;
         shape
+    }
+
+    #[test]
+    fn upper_move_damage_excludes_the_empty_corridor() {
+        let mut doc = Document::new("map", Size::new(500., 80.));
+        doc.master.clear();
+        let mut shape = square(201, 30);
+        shape.transform = Affine::translate((300., 0.));
+        let page = doc.pages[0].id;
+        let mut layer = Layer::new(doc.ids_mut().layer(), "Road");
+        let change = tracedraw_core::MoveChange {
+            revision: 1, target: shape.id, layer: layer.id, index: 0,
+            before: Affine::IDENTITY, after: shape.transform,
+        };
+        layer.shapes.push(shape);
+        doc.pages[0].layers.push(layer);
+        let [a, b] = MapScene::upper_damage(&doc, page, change).unwrap();
+        assert!(a.x1 < 150. && b.x0 > 150.);
+        assert!(a.contains((5., 5.)) && b.contains((305., 5.)));
     }
 
     #[test]

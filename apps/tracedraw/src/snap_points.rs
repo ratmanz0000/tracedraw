@@ -332,10 +332,92 @@ impl SnapBlock {
     }
 }
 
+/// Snap distances include both edges, unlike a half-open screen rectangle.
+pub(crate) fn within_bounds(bounds: Rect, p: Point, tol: f64) -> bool {
+    let r = bounds.inflate(tol, tol);
+    p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1
+}
+
+// Consecutive pieces tend to be close on roads. A hierarchy over runs of
+// eight keeps document order even when several branches overlap the cursor.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PieceIndex(Vec<Vec<Rect>>);
+
+impl PieceIndex {
+    const FAN: usize = 8;
+
+    pub(crate) fn new<T>(data: &[T], bounds: impl Fn(&T) -> Rect) -> Self {
+        if data.len() < 32 {
+            return Self::default();
+        }
+        let mut levels = Vec::new();
+        let mut level = Vec::new();
+        for run in data.chunks(Self::FAN) {
+            let mut rect = None::<Rect>;
+            for item in run {
+                let b = bounds(item);
+                if !b.is_finite() || b.width() < 0. || b.height() < 0. {
+                    return Self::default();
+                }
+                rect = Some(rect.map_or(b, |r| r.union(b)));
+            }
+            level.extend(rect);
+        }
+        while level.len() > Self::FAN {
+            let parent = level.chunks(Self::FAN)
+                .filter_map(|run| run.iter().copied().reduce(|a, b| a.union(b)))
+                .collect::<Vec<_>>();
+            levels.push(level);
+            level = parent;
+        }
+        levels.push(level);
+        Self(levels)
+    }
+
+    pub(crate) fn visit<'a, T>(&self, data: &'a [T], p: Point, tol: f64, mut emit: impl FnMut(&'a [T])) {
+        fn walk<'a, T>(levels: &[Vec<Rect>], data: &'a [T], first: usize, p: Point, tol: f64, emit: &mut impl FnMut(&'a [T])) {
+            let Some((level, children)) = levels.split_last() else {
+                if let Some(run) = data.get(first..(first + PieceIndex::FAN).min(data.len())) { emit(run); }
+                return;
+            };
+            for (offset, b) in level.iter().skip(first).take(PieceIndex::FAN).enumerate() {
+                let r = b.inflate(tol, tol);
+                if p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1 {
+                    walk(children, data, (first + offset) * PieceIndex::FAN, p, tol, emit);
+                }
+            }
+        }
+        if self.0.is_empty() {
+            emit(data);
+        } else {
+            walk(&self.0, data, 0, p, tol, &mut emit);
+        }
+    }
+}
+
+#[test]
+fn piece_index_skips_distant_runs_and_keeps_touching_pieces_in_order() {
+    let data: Vec<_> = (0..1025).map(|i| {
+        let x = if i == 1024 { 64. } else { f64::from(i) };
+        (i, Rect::new(x, 0., x, 0.))
+    }).collect();
+    assert!(within_bounds(Rect::new(63., 0., 63., 0.), Point::new(64., 0.), 1.));
+    let index = PieceIndex::new(&data, |v| v.1);
+    let mut visits = 0;
+    let mut ids = Vec::new();
+    index.visit(&data, Point::new(64., 0.), 1., |run| {
+        visits += run.len();
+        ids.extend(run.iter().filter(|v| (v.1.x0 - 64.).abs() <= 1.).map(|v| v.0));
+    });
+    assert_eq!(ids, [63, 64, 65, 1024]);
+    assert!(visits <= 24);
+}
+
 #[derive(Debug)]
 struct OutlineIndex {
     bounds: Rect,
     blocks: Vec<SnapBlock>,
+    pieces: PieceIndex,
 }
 
 impl OutlineIndex {
@@ -360,7 +442,7 @@ impl OutlineIndex {
             }
             blocks.push(SnapBlock { start: i * BLOCK, first: state.0, last: state.1, bounds });
         }
-        Self { bounds: path.bounding_box(), blocks }
+        Self { bounds: path.bounding_box(), pieces: PieceIndex::new(&blocks, |b| b.bounds), blocks }
     }
 }
 
@@ -368,15 +450,36 @@ impl OutlineIndex {
 pub(crate) struct PageSnapCache {
     state: Option<(u64, u64)>,
     objects: std::collections::HashMap<(tracedraw_core::ShapeId, [u64; 6]), Vec<Geo>>,
-    // Each pointer is kept alive by its outline in objects until both maps clear.
+    // Each pointer is kept alive by its outline in objects until its index is removed.
     indices: std::collections::HashMap<usize, OutlineIndex>,
 }
 
 impl PageSnapCache {
-    pub(crate) fn object(&mut self, state: (u64, u64), s: &Shape, baselines: BaselinesOf, out: &mut Vec<Geo>) {
+    #[cfg(test)]
+    pub(crate) fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub(crate) fn object(&mut self, engine: &tracedraw_core::Engine, s: &Shape, baselines: BaselinesOf, out: &mut Vec<Geo>) {
+        let state = (engine.instance(), engine.revision());
         if self.state != Some(state) {
-            self.indices.clear();
-            self.objects.clear();
+            let moved = self.state.filter(|key| key.0 == state.0)
+                .and_then(|key| engine.move_change_since(key.1));
+            if let Some(change) = moved {
+                // Only top-level, path-only geometry enters this cache. Evict
+                // the entire transformed group, including its child outlines.
+                let key = (change.target, change.before.as_coeffs().map(f64::to_bits));
+                if let Some(items) = self.objects.remove(&key) {
+                    for item in &items {
+                        if let Geo::Outline { path, .. } = item {
+                            self.indices.remove(&(path.elements().as_ptr() as usize));
+                        }
+                    }
+                }
+            } else {
+                self.indices.clear();
+                self.objects.clear();
+            }
             self.state = Some(state);
         }
         let geometry = self.objects.entry((s.id, s.transform.as_coeffs().map(f64::to_bits))).or_insert_with(|| {
@@ -786,30 +889,43 @@ pub fn targets(
 
 pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point>, modes: &SnapModes, cache: &PageSnapCache) -> Vec<(Target, f64)> {
     let mut out = Vec::new();
-    // Segments near the pointer, for edges, intersections, tangents and
-    // perpendiculars; with their outline's index.
-    let mut near: Vec<(usize, usize, PathSeg)> = Vec::new();
-    for (gi, g) in geo.iter().enumerate() {
+    // Only intersections need to keep segments after processing them.
+    let mut near = Vec::<PathSeg>::new();
+    for g in geo {
         match g {
             Geo::Outline { path, points } => {
-                let points = *points;
-                let index = cache.indices.get(&(path.elements().as_ptr() as usize));
-                if !index.map_or_else(|| path.bounding_box(), |i| i.bounds).inflate(tol, tol).contains(p) {
+                let needs_segments = modes.edge || modes.intersection
+                    || (*points && modes.midpoint)
+                    || (from.is_some() && (modes.perpendicular || (*points && modes.tangent)));
+                // Centres are separate geometry. Skip even the bounds and
+                // piece lookup when the outline cannot contribute a target.
+                if !needs_segments && !(modes.node && *points) {
                     continue;
                 }
-                let nearby = || index.into_iter().flat_map(|i| &i.blocks).filter(|b| {
-                    // kurbo rectangles exclude the far edge. Target distances include it.
-                    let r = b.bounds.inflate(tol, tol);
-                    p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1
-                });
+                let points = *points;
+                let index = cache.indices.get(&(path.elements().as_ptr() as usize));
+                if !within_bounds(index.map_or_else(|| path.bounding_box(), |i| i.bounds), p, tol) {
+                    continue;
+                }
+                let mut blocks: Vec<&SnapBlock> = Vec::new();
+                if let Some(i) = index {
+                    i.pieces.visit(&i.blocks, p, tol, |run| {
+                        blocks.extend(run.iter().filter(|b| {
+                            let r = b.bounds.inflate(tol, tol);
+                            p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1
+                        }));
+                    });
+                }
+                let nearby = || blocks.iter().copied();
                 if modes.node && points {
                     let nodes = if index.is_some() { near_nodes(nearby().flat_map(|b| b.elements(path)), p, tol) } else { nodes_near(path, p, tol) };
                     for n in nodes {
                         add(&mut out, p, n, SnapMode::Node, tol);
                     }
                 }
+                if !needs_segments { continue; }
                 let segments: Box<dyn Iterator<Item=PathSeg> + '_> = if index.is_some() { Box::new(nearby().flat_map(|b| b.segments(path))) } else { Box::new(path.segments()) };
-                for (si, seg) in segments.enumerate() {
+                for seg in segments {
                     if !may_reach(&seg, p, tol) {
                         continue;
                     }
@@ -836,7 +952,9 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
                             }
                         }
                     }
-                    near.push((gi, si, seg));
+                    if modes.intersection {
+                        near.push(seg);
+                    }
                 }
             }
             Geo::Nodes(ns) => {
@@ -904,7 +1022,7 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
             }
         }
     }
-    if modes.intersection {
+    if modes.intersection && near.len() > 1 {
         // Each segment near the pointer is cut once into short chords
         // (an eighth of the radius), keeping only those that come within
         // the radius (a crossing farther away is no target); chords that
@@ -915,12 +1033,12 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
         let step = (tol / 8.0).max(1e-6);
         let pieces: Vec<Vec<Chord>> = near
             .iter()
-            .map(|(_, _, s)| chords_in(s, reach, step))
+            .map(|s| chords_in(s, reach, step))
             .collect();
         for i in 0..near.len() {
             for j in i + 1..near.len() {
-                let (_, _, a) = &near[i];
-                let (_, _, b) = &near[j];
+                let a = &near[i];
+                let b = &near[j];
                 // Segments joined end to end meet at a node, not a crossing.
                 let at_end = |s: &PathSeg, q: Point| {
                     (s.eval(0.0) - q).hypot() < 1e-6 || (s.eval(1.0) - q).hypot() < 1e-6
@@ -1068,6 +1186,55 @@ mod tests {
         for p in [Point::new(32., 1.), Point::new(37., 0.5), Point::new(200., 50.)] {
             assert_eq!(targets_cached(&geo, p, 1., None, &SnapModes::default(), &cache),
                        targets(&geo, p, 1., None, &SnapModes::default()));
+        }
+    }
+
+    #[test]
+    fn intersection_and_edge_queries_are_independent() {
+        let line = |a: Point, b: Point| {
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.line_to(b);
+            Geo::Outline { path, points: false }
+        };
+        let geo = [
+            line(Point::new(-5., 0.), Point::new(5., 0.)),
+            line(Point::new(0., -5.), Point::new(0., 5.)),
+        ];
+        let mut modes = SnapModes {
+            node: false, center: false, midpoint: false, edge: true,
+            tangent: false, perpendicular: false, intersection: false,
+            text_baseline: false, quadrant: false,
+        };
+        let p = Point::new(0.25, 0.25);
+        let edges = targets(&geo, p, 1., None, &modes);
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|(t, _)| t.mode == SnapMode::Edge));
+        modes.edge = false;
+        modes.intersection = true;
+        let hits = targets(&geo, p, 1., None, &modes);
+        assert!(hits.iter().any(|(t, _)| t.mode == SnapMode::Intersection));
+        assert!(targets(&geo[..1], p, 1., None, &modes).is_empty());
+    }
+
+    #[test]
+    fn anchor_only_query_ignores_edges_and_keeps_centres_and_nodes() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.line_to((20., 0.));
+        let geo = [
+            Geo::Outline { path, points: true },
+            Geo::Center(Point::new(10., 1.)),
+        ];
+        let modes = SnapModes {
+            node: true, center: true, midpoint: false, edge: false,
+            tangent: false, perpendicular: false, intersection: false,
+            text_baseline: false, quadrant: false,
+        };
+        for (x, expected) in [(0., SnapMode::Node), (10., SnapMode::Center)] {
+            let hits = targets(&geo, Point::new(x, 0.), 2., None, &modes);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0.mode, expected);
         }
     }
 

@@ -73,7 +73,7 @@ pub struct AlignKey {
 /// at the pieces near the pointer, so a long curve costs no more a frame
 /// than a short one.
 #[derive(Debug, Clone, Default)]
-pub struct StillGeometry(Vec<(Rect, Geo)>);
+pub struct StillGeometry(Vec<(Rect, Geo)>, snap_points::PieceIndex);
 
 /// How far past its ends a dragged node's own straight side is drawn on
 /// as a line to snap to (#4851), in mm.
@@ -83,6 +83,21 @@ const SIDE_REACH_MM: f64 = 2000.0;
 const STILL_PIECE: usize = 16;
 
 impl StillGeometry {
+    fn indexed(pieces: Vec<(Rect, Geo)>) -> Self {
+        let index = snap_points::PieceIndex::new(&pieces, |item| item.0);
+        Self(pieces, index)
+    }
+
+    fn near(&self, p: Point, tol: f64) -> Vec<&Geo> {
+        let mut result = Vec::new();
+        self.1.visit(&self.0, p, tol, |run| {
+            result.extend(run.iter()
+                .filter(|(b, _)| snap_points::within_bounds(*b, p, tol))
+                .map(|(_, g)| g));
+        });
+        result
+    }
+
     pub fn of(start: &[crate::node_edit::StartCurve]) -> Self {
         Self::of_with_gap(start, 0.0)
     }
@@ -194,7 +209,7 @@ impl StillGeometry {
                 ));
             }
         }
-        StillGeometry(out)
+        StillGeometry::indexed(out)
     }
 
     /// The snapping geometry of `shapes` where they stand, outlines in
@@ -291,7 +306,7 @@ impl StillGeometry {
                 out.push((Rect::from_points(p, p), Geo::Nodes(vec![p])));
             }
         }
-        StillGeometry(out)
+        StillGeometry::indexed(out)
     }
 }
 
@@ -303,7 +318,9 @@ impl StillGeometry {
 /// one of their segments at every move.
 #[derive(Default)]
 pub struct SnapPieces {
-    key: Option<(u64, u64)>,
+    key: Option<(u64, u64, bool)>,
+    // Mixed groups may depend on text flow, symbols or other objects.
+    transient: Vec<ShapeId>,
     map: std::collections::HashMap<ShapeId, std::rc::Rc<StillGeometry>>,
 }
 
@@ -414,12 +431,7 @@ impl App {
             return Vec::new();
         }
         let tol = self.snap_tolerance();
-        still
-            .0
-            .iter()
-            .filter(|(b, _)| b.inflate(tol, tol).contains(p))
-            .map(|(_, g)| g)
-            .collect()
+        still.near(p, tol)
     }
 
     /// Candidate x and y values to snap to; `bounds` adds the page's and
@@ -898,7 +910,7 @@ impl App {
             }
         }
         if curves(shape) == (true, true) {
-            self.page_snap_cache.borrow_mut().object((self.engine.instance(), self.engine.revision()), shape, &text_baselines, out);
+            self.page_snap_cache.borrow_mut().object(&self.engine, shape, &text_baselines, out);
         } else {
             snap_points::object_geometry(&self.snap_shape(shape), &text_baselines, out);
         }
@@ -912,32 +924,32 @@ impl App {
         // order for ties, including locked targets. A small unindexed layer
         // on a mixed page still contributes its own nearby targets.
         let indexed = near.filter(|r| r.is_finite()).and_then(|area| {
-            let mut hits = Vec::new();
-            for (i, layer) in layers.iter().copied().enumerate().filter(|(_, l)| l.visible) {
-                if let Some(slots) = self.indexed_pick_slots(layer, area) {
-                    hits.push((i, slots));
-                }
-            }
-            if hits.is_empty() { return None; }
-            let mut hits = hits.into_iter().peekable();
+            // Delay scanning small layers until we know at least one grid
+            // exists. Consume each hit buffer before querying the next layer.
             let mut result = Vec::new();
+            let mut check = |shape: &'a Shape| {
+                let b = self.snap_bounds(shape);
+                if !(b.x1 < area.x0 || b.x0 > area.x1 || b.y1 < area.y0 || b.y0 > area.y1) {
+                    result.push(shape);
+                }
+            };
+            let mut started = false;
             for (i, layer) in layers.iter().copied().enumerate().filter(|(_, l)| l.visible) {
-                let mut check = |shape: &'a Shape| {
-                    let b = self.snap_bounds(shape);
-                    if !(b.x1 < area.x0 || b.x0 > area.x1 || b.y1 < area.y0 || b.y0 > area.y1) {
-                        result.push(shape);
-                    }
-                };
-                if hits.peek().is_some_and(|(n, _)| *n == i) {
-                    if let Some((_, slots)) = hits.next() {
-                        for slot in slots {
-                            if let Some(shape) = layer.shapes.get(slot) { check(shape); }
+                if let Some((hits, front)) = self.indexed_pick_slots(layer, area) {
+                    if !started {
+                        for earlier in layers.iter().copied().take(i).filter(|l| l.visible) {
+                            earlier.shapes.iter().for_each(&mut check);
                         }
+                        started = true;
                     }
-                } else {
-                    layer.shapes.iter().for_each(check);
+                    for slot in hits.iter().copied().chain(front) {
+                        if let Some(shape) = layer.shapes.get(slot) { check(shape); }
+                    }
+                } else if started {
+                    layer.shapes.iter().for_each(&mut check);
                 }
             }
+            if !started { return None; }
             Some(result)
         });
         let index = near.filter(|r| indexed.is_none() && r.is_finite()).and_then(|_| {
@@ -1036,7 +1048,7 @@ impl App {
                 {
                     continue;
                 }
-                if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
+                if !snap_points::within_bounds(self.snap_bounds(sh), p, tol) {
                     continue;
                 }
                 if holders.contains(&sh.id) {
@@ -1050,9 +1062,7 @@ impl App {
                 }
                 if long_outline(sh) {
                     let pieces = self.snap_pieces_of(sh);
-                    g.extend(pieces.0.iter()
-                        .filter(|(bounds, _)| bounds.inflate(tol, tol).contains(p))
-                        .map(|(_, piece)| piece.clone()));
+                    g.extend(pieces.near(p, tol).into_iter().cloned());
                 } else {
                     self.page_target_geometry(sh, &mut g);
                 }
@@ -1064,16 +1074,35 @@ impl App {
     /// The snapping geometry of the page object `sh` in pieces, made once
     /// for the drawing's revision (#4905).
     fn snap_pieces_of(&self, sh: &Shape) -> std::rc::Rc<StillGeometry> {
-        let key = (self.engine.instance(), self.engine.revision());
+        fn paths_only(s: &Shape) -> bool {
+            match &s.kind {
+                ShapeKind::Path { .. } => true,
+                ShapeKind::Group { children } => children.iter().all(paths_only),
+                _ => false,
+            }
+        }
+        let key = (self.engine.instance(), self.engine.revision(), self.settings.snap.symmetry_copies);
         let mut cache = self.snap_pieces.borrow_mut();
         if cache.key != Some(key) {
+            let moved = cache.key.filter(|prev| prev.0 == key.0 && prev.2 == key.2)
+                .and_then(|prev| self.engine.last_move_since(prev.1));
+            if let Some(id) = moved {
+                cache.map.remove(&id);
+                while let Some(transient) = cache.transient.pop() {
+                    cache.map.remove(&transient);
+                }
+            } else {
+                cache.map.clear();
+                cache.transient.clear();
+            }
             cache.key = Some(key);
-            cache.map.clear();
         }
-        cache
-            .map
-            .entry(sh.id)
+        let SnapPieces { map, transient, .. } = &mut *cache;
+        map.entry(sh.id)
             .or_insert_with(|| {
+                if !paths_only(sh) {
+                    transient.push(sh.id);
+                }
                 let shape = self.snap_shape(sh);
                 std::rc::Rc::new(StillGeometry::of_shapes(std::slice::from_ref(&*shape)))
             })
@@ -1186,6 +1215,29 @@ impl App {
         group.transform = s.transform;
         group.visible = s.visible;
         std::borrow::Cow::Owned(group)
+    }
+
+    pub(crate) fn drawing_move_anchor(&self, s: &Shape, p: Point, tol: f64) -> Option<Point> {
+        let modes = snap_points::SnapModes {
+            node: self.settings.snap.modes.node,
+            center: self.settings.snap.modes.center,
+            midpoint: false,
+            quadrant: false,
+            edge: false,
+            intersection: false,
+            perpendicular: false,
+            tangent: false,
+            text_baseline: false,
+        };
+        if !(modes.node || modes.center) || !snap_points::within_bounds(self.snap_bounds(s), p, tol) {
+            return None;
+        }
+        let mut geo = Vec::new();
+        self.page_target_geometry(s, &mut geo);
+        snap_points::targets_cached(&geo, p, tol, None, &modes, &self.page_snap_cache.borrow())
+            .into_iter()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(target, _)| target.point)
     }
 
     /// The box of `s` (an object of the drawing) for snapping: a symbol
@@ -1689,7 +1741,7 @@ impl App {
         {
             if !sh.visible
                 || (clean_sheet && self.outside_clip_edit(sh.id))
-                || !self.snap_bounds(sh).inflate(tol, tol).contains(p)
+                || !snap_points::within_bounds(self.snap_bounds(sh), p, tol)
             {
                 continue;
             }
@@ -2679,6 +2731,41 @@ mod tests {
     /// intersections, lone nodes and closing sides, at piece boundaries
     /// too. And the page's long curves snap from their pieces.
     #[test]
+    fn moving_one_path_retains_other_snap_geometry_until_an_unknown_edit() {
+        use tracedraw_core::{Affine, Engine};
+        let mut app = app();
+        let mut doc = app.doc().clone();
+        let layer = &mut doc.pages[0].layers[0];
+        for id in [ShapeId(777), ShapeId(778)] {
+            let mut path = tracedraw_core::geometry::BezPath::new();
+            path.move_to((0., 0.));
+            for i in 1..200 {
+                path.line_to((f64::from(i), f64::from(i % 3)));
+            }
+            layer.shapes.push(Shape::new(id, ShapeKind::Path { path, closed: false }));
+        }
+        app.engine = Engine::new(doc);
+        let pieces = |app: &App, id| {
+            let s = app.doc().shape(id).unwrap().1;
+            app.page_target_geometry(s, &mut Vec::new());
+            app.snap_pieces_of(s)
+        };
+        let road = pieces(&app, ShapeId(777));
+        let original = pieces(&app, ShapeId(778));
+        app.engine.run(&Command::TransformShapes {
+            shapes: vec![ShapeId(778)], transform: Affine::translate((20., 0.)),
+        }).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&road, &pieces(&app, ShapeId(777))));
+        assert_eq!(app.page_snap_cache.borrow().object_count(), 1);
+        assert!(!std::rc::Rc::ptr_eq(&original, &pieces(&app, ShapeId(778))));
+        app.engine.undo().unwrap();
+        app.engine.redo().unwrap();
+        // Two unobserved revisions cannot be certified as a single move.
+        assert!(!std::rc::Rc::ptr_eq(&road, &pieces(&app, ShapeId(777))));
+        assert_eq!(app.page_snap_cache.borrow().object_count(), 1);
+    }
+
+    #[test]
     fn long_curves_snap_from_their_pieces_as_from_all_their_geometry() {
         use tracedraw_core::geometry::BezPath;
         let mut path = BezPath::new();
@@ -2728,7 +2815,7 @@ mod tests {
                 let near: Vec<Geo> = pieces
                     .0
                     .iter()
-                    .filter(|(b, _)| b.inflate(tol, tol).contains(p))
+                    .filter(|(b, _)| snap_points::within_bounds(*b, p, tol))
                     .map(|(_, g)| g.clone())
                     .collect();
                 let a = set(snap_points::targets(&all, p, tol, from, &modes));
@@ -4405,6 +4492,39 @@ fn no_id(s: &mut Shape) {
 #[cfg(test)]
 mod snap_block_tests {
     use super::*;
+
+    #[test]
+    fn nearby_snap_queries_keep_mixed_layer_order_and_locked_targets() {
+        use tracedraw_core::{Document, Engine, Layer, ShapeKind};
+        let mut doc = Document::default();
+        let mut expected = Vec::new();
+        doc.pages[0].layers.clear();
+        for (i, count) in [1, 512, 1, 512, 1].into_iter().enumerate() {
+            let mut layer = Layer::new(doc.ids_mut().layer(), "Targets");
+            layer.locked = i == 1;
+            for j in 0..count {
+                let id = doc.ids_mut().shape();
+                let x = if j == 0 || j == count - 1 {
+                    expected.push(id);
+                    0.
+                } else {
+                    100.
+                };
+                layer.shapes.push(Shape::new(id, ShapeKind::Rect {
+                    rect: Rect::new(x, 0., x + 10., 10.), radius: 0., corners: None,
+                }));
+            }
+            doc.pages[0].layers.push(layer);
+        }
+        let mut app = App::headless();
+        app.page = doc.pages[0].id;
+        app.engine = Engine::new(doc);
+        for x in [1., 2.] {
+            let area = Rect::new(x, 1., x + 1., 2.);
+            let actual: Vec<_> = app.snap_shapes(Some(area)).map(|s| s.id).collect();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn snap_blocks_follow_compact_translation_and_history() {

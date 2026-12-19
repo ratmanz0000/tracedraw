@@ -13,6 +13,10 @@ pub struct RasterCounters {
     pub tile_png_reads: u64,
     pub store_hits: u64,
     pub tile_requests: u64,
+    /// Stored tile bytes accessed through a file mapping, including cache hits in the OS.
+    pub mapped_tile_bytes: u64,
+    /// Stored tile bytes requested via positional reads. Neither counter measures physical I/O.
+    pub read_tile_bytes: u64,
     pub inflations: u64,
     pub levels_from_tiles: u64,
     pub stores_from_cache: u64,

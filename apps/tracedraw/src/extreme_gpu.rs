@@ -1062,7 +1062,7 @@ struct Transfer {
     device: wgpu::Device,
     page: PageId,
     fonts: Option<u64>,
-    damage: tracedraw_render::extreme::kurbo::Rect,
+    damage: [tracedraw_render::extreme::kurbo::Rect; 2],
 }
 
 fn font_generation() -> Option<u64> {
@@ -1133,8 +1133,9 @@ impl Canvas {
 
     // Caller proves that only the painted region changed. Keep the old
     // bridge readable while the new scene is built on its own worker.
-    pub(crate) fn inherit_region(&mut self, old: &mut Canvas, damage: tracedraw_core::geometry::Rect) {
-        let Some(damage) = world_damage(damage) else { return };
+    pub(crate) fn inherit_region(&mut self, old: &mut Canvas, damage: [tracedraw_core::geometry::Rect; 2]) {
+        let [Some(a), Some(b)] = damage.map(world_damage) else { return };
+        let damage = [a, b];
         let Some(s) = old.0.as_mut() else { return };
         if s.failed || s.pending || s.scaled.is_some() || s.retired.is_none() { return; }
         let Some((front, _)) = s.front else { return };
@@ -1328,7 +1329,7 @@ impl Canvas {
                                         drop(viewport);
                                         return Worker::new(device, queue, width, height, scene);
                                     }
-                                    viewport.invalidate_region(t.damage);
+                                    for area in t.damage { viewport.invalidate_region(area); }
                                     if trace {
                                         log::info!(target: "tracedraw::edge_trace", "extreme regional revision={revision}");
                                     }

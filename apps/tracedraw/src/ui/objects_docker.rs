@@ -3917,7 +3917,9 @@ fn layer_objects<'a>(app: &App, layer: &'a Layer, page: usize) -> impl Iterator<
 /// page it shows on; false when it shows on none, or when no object can
 /// be selected, so Cut and Copy on the layer then do nothing (#6226).
 fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
-    let aimed: std::collections::HashSet<_> = target_layers(app, layer).into_iter().collect();
+    // The document traversal below naturally drops stale layer IDs.
+    let aimed = (app.selected_layers.len() > 1 && app.selected_layers.contains(&layer))
+        .then(|| app.selected_layers.iter().copied().collect::<std::collections::HashSet<_>>());
     if app
         .doc()
         .layer(layer)
@@ -3930,15 +3932,22 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     // shared layer against the page reached by the clicked range.
     let page = app.page_index();
     let mut ids: Vec<ShapeId> = Vec::new();
-    for l in app.doc().all_layers() {
-        if aimed.contains(&l.id) {
-            ids.extend(layer_objects(app, l, page));
+    if let Some(mut pending) = aimed {
+        for l in app.doc().all_layers() {
+            if pending.remove(&l.id) {
+                ids.extend(layer_objects(app, l, page));
+                if pending.is_empty() {
+                    break;
+                }
+            }
         }
+    } else if let Ok(l) = app.doc().layer(layer) {
+        ids.extend(layer_objects(app, l, page));
     }
     app.picked_layer = Some(layer);
     app.selected_layers.clear();
     let any = !ids.is_empty();
-    app.select(ids);
+    app.select_unlocked_roots(ids);
     any
 }
 
@@ -5000,7 +5009,7 @@ enum RowDrop {
 /// selected objects when the row's object is selected, on layers or in
 /// groups (an object in a selected group goes with its group), else that
 /// object; locked ones stay where they are.
-fn dragged_objects(app: &App, dragged: ShapeId) -> Vec<ShapeId> {
+fn dragged_objects(app: &App, ctx: &egui::Context, dragged: ShapeId) -> Vec<ShapeId> {
     fn walk(s: &Shape, take: &dyn Fn(&Shape) -> bool, out: &mut Vec<ShapeId>) {
         if take(s) {
             if !s.locked {
@@ -5014,8 +5023,19 @@ fn dragged_objects(app: &App, dragged: ShapeId) -> Vec<ShapeId> {
             }
         }
     }
-    let with_selection = app.selection.contains(&dragged);
-    let take = |s: &Shape| s.id == dragged || (with_selection && app.selection.contains(&s.id));
+    // Reuse the docker's membership index. The release can change the
+    // selection after rows were drawn, so validate the snapshot first.
+    let selected = if app.selection.len() > 1 && app.selection.contains(&dragged) {
+        let key = egui::Id::new(SEEN_SELECTION);
+        let saved = ctx.data(|d| d.get_temp::<SeenSelection>(key));
+        Some(saved.filter(|s| {
+            s.source == (app.engine.instance(), app.page)
+                && s.order.as_ref() == app.selection.as_slice()
+        }).map(|s| s.selected).unwrap_or_else(|| Arc::new(app.selection.iter().copied().collect())))
+    } else {
+        None
+    };
+    let take = |s: &Shape| s.id == dragged || selected.as_ref().is_some_and(|ids| ids.contains(&s.id));
     let mut out = Vec::new();
     // Layer after layer as their objects are kept, each bottom first.
     for l in app.doc().all_layers() {
@@ -5453,7 +5473,7 @@ fn drag_rows(
             // inside it as a PowerClip (#3053).
             if !group
                 && (p.y - r.center().y).abs() < r.height() / 6.0
-                && can_clip_into(app, &dragged_objects(app, dragged), *sid)
+                && can_clip_into(app, &dragged_objects(app, ui.ctx(), dragged), *sid)
             {
                 return Some((RowDrop::Clip(*sid), r.center().y, *r));
             }
@@ -5499,7 +5519,7 @@ fn drag_rows(
             if app.clip_frame_edit.is_none() && !app.doc().ancestors(dragged).is_empty() {
                 select_clip_content(app, dragged);
             }
-            let ids = dragged_objects(app, dragged);
+            let ids = dragged_objects(app, ui.ctx(), dragged);
             app.move_to_guides_layer(&ids, page);
         }
         return None;
@@ -5543,7 +5563,7 @@ fn drag_rows(
         if app.clip_frame_edit.is_none() && !app.doc().ancestors(dragged).is_empty() {
             select_clip_content(app, dragged);
         }
-        let ids = dragged_objects(app, dragged);
+        let ids = dragged_objects(app, ui.ctx(), dragged);
         drop_rows(app, &ids, drop);
     }
     None
@@ -8492,6 +8512,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn layer_batch_keeps_document_order_with_repeated_and_stale_targets() {
+        let mut app = without_desktop();
+        let first = app.doc().pages[0].layers[0].id;
+        app.picked_layer = Some(first);
+        app.new_shape(rect_kind()).unwrap();
+        new_layer(&mut app);
+        let second = app.picked_layer.unwrap();
+        app.new_shape(rect_kind()).unwrap();
+        let expected: Vec<_> = app.doc().all_layers()
+            .filter(|l| l.id == first || l.id == second)
+            .flat_map(|l| l.shapes.iter().map(|s| s.id))
+            .collect();
+        app.selected_layers = vec![second, first, second, LayerId(999999)];
+        assert!(select_layer_objects(&mut app, second));
+        assert_eq!(app.selection, expected);
+        assert!(app.selected_layers.is_empty());
+        app.select_all();
+        assert_eq!(app.selection, app.selectable_ids());
+    }
+
+    #[test]
     fn layer_object_selection_skips_locked_and_hidden_layers() {
         let mut app = without_desktop();
         let first = app.doc().pages[0].layers[0].id;
@@ -9882,6 +9923,21 @@ mod drag_tests {
     /// docker and let go on another object's row puts it in front of
     /// that object (the row's upper half) or behind it (its lower half),
     /// one undo step; a selected row carries the selection along.
+    #[test]
+    fn dragging_rows_uses_current_membership_in_layer_order() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("first");
+        let b = app.new_shape(rect_kind()).expect("second");
+        let c = app.new_shape(rect_kind()).expect("third");
+        app.select(vec![c, a]);
+        frame(&ctx, &mut app, Vec::new());
+        assert_eq!(dragged_objects(&app, &ctx, a), [a, c]);
+        assert_eq!(dragged_objects(&app, &ctx, b), [b]);
+        app.select(vec![c, b]);
+        assert_eq!(dragged_objects(&app, &ctx, c), [b, c]);
+    }
+
     #[test]
     fn a_row_dragged_along_the_list_changes_the_stacking_order() {
         let ctx = crate::theme::ui_context();

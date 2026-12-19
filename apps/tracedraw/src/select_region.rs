@@ -212,6 +212,70 @@ fn region_hits_keep_order_and_toggle_only_once() {
     assert_eq!(merge_hits(&[b, a], hits.into_iter(), false), vec![b, a, d, c]);
 }
 
+type MarqueeKey = (u64, u64, tracedraw_core::PageId, bool, bool, bool, Option<tracedraw_core::LayerId>);
+
+/// Exact classifications for one completed marquee. Each layer grid separately
+/// retains ordered candidate slots. During selection,
+/// visibility, lock state, layer reach and paint order are read afresh.
+#[derive(Default)]
+pub(crate) struct MarqueeCache {
+    last: Option<(MarqueeKey, Rect)>,
+    hits: std::collections::HashMap<tracedraw_core::ShapeId, Option<Take>>,
+}
+
+impl MarqueeCache {
+    pub(crate) fn query(
+        &mut self,
+        key: MarqueeKey,
+        area: Rect,
+        shapes: &[&Shape],
+        fill_counts: &dyn Fn(&Shape) -> bool,
+        mut changed: impl FnMut(Rect, &mut dyn FnMut(tracedraw_core::ShapeId)),
+    ) -> Vec<usize> {
+        // Limit retained storage only. A larger selection always runs in full.
+        const CAP: usize = 8 * 1024 * 1024 / 32;
+        if shapes.len() > CAP || !area.is_finite() || area.width() <= 0. || area.height() <= 0. {
+            *self = Self::default();
+            return taken(Region::Rect(area), shapes, key.3, fill_counts);
+        }
+        let old = self.last.replace((key, area));
+        if let Some((_, prev)) = old.filter(|(k, r)| {
+            let common = r.intersect(area);
+            *k == key && common.area() > 0.6 * r.area().max(area.area())
+        }) {
+            // Include both boundaries so an object touching an edge is retested.
+            // Candidates outside the grid prefix are conservatively invalidated.
+            let span = prev.union(area);
+            // The vertical strips already cover the corners. Restrict the
+            // horizontal queries to the shared width, including both edges.
+            let common = prev.intersect(area);
+            let mut forget = |id| { self.hits.remove(&id); };
+            for (x, y) in [(prev.x0, area.x0), (prev.x1, area.x1)] {
+                if x != y {
+                    changed(Rect::new(x.min(y), span.y0, x.max(y), span.y1), &mut forget);
+                }
+            }
+            for (x, y) in [(prev.y0, area.y0), (prev.y1, area.y1)] {
+                if x != y {
+                    changed(Rect::new(common.x0, x.min(y), common.x1, x.max(y)), &mut forget);
+                }
+            }
+        } else {
+            self.hits.clear();
+        }
+        let mut how = Vec::with_capacity(shapes.len());
+        for s in shapes {
+            if self.hits.len() >= CAP && !self.hits.contains_key(&s.id) {
+                self.hits.clear();
+            }
+            how.push(*self.hits.entry(s.id).or_insert_with(|| {
+                takes_how(Region::Rect(area), s, key.3, fill_counts)
+            }));
+        }
+        selected_indices(&how)
+    }
+}
+
 /// The objects of `shapes` (in page space) a selection drag over
 /// `region` takes, by their place in `shapes`. A touching drag that
 /// crosses or holds the outline of some object leaves out the objects
@@ -229,6 +293,10 @@ pub fn taken<S: std::borrow::Borrow<Shape>>(
         .iter()
         .map(|s| takes_how(region, s.borrow(), touching, fill_counts))
         .collect();
+    selected_indices(&how)
+}
+
+fn selected_indices(how: &[Option<Take>]) -> Vec<usize> {
     let by_outline = how.contains(&Some(Take::Outline));
     how.iter()
         .enumerate()
@@ -367,6 +435,43 @@ mod tests {
             s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
         }
         s
+    }
+
+    #[test]
+    fn diagonal_marquee_does_not_query_the_same_corners_twice() {
+        let mut cache = MarqueeCache::default();
+        let key = (1, 1, tracedraw_core::PageId(1), false, false, true, None);
+        let old = Rect::new(0., 0., 100., 100.);
+        let new = Rect::new(5., 10., 105., 110.);
+        let mut strips = Vec::new();
+        for area in [old, new, new] {
+            cache.query(key, area, &[], &filled, |strip, _| strips.push(strip));
+        }
+        assert_eq!(strips.len(), 4);
+        assert_eq!(strips.iter().map(|r| r.area()).sum::<f64>(), 2900.);
+    }
+
+    #[test]
+    fn repeated_marquee_retests_changed_strips_and_reapplies_outline_priority() {
+        let background = rect_shape(1, Rect::new(-50., -50., 200., 200.), true);
+        let edge = rect_shape(2, Rect::new(96., 20., 101., 25.), true);
+        let shapes = [&background, &edge];
+        let mut cache = MarqueeCache::default();
+        let mut key = (1, 1, tracedraw_core::PageId(1), true, false, true, None);
+        for (rev, right, expected) in [(1, 95., 0), (1, 103., 1), (1, 95., 0), (2, 95., 0)] {
+            key.1 = rev;
+            let area = Rect::new(0., 0., right, 100.);
+            let hits = cache.query(key, area, &shapes, &filled, |strip, forget| {
+                assert_eq!(strip, Rect::new(95., 0., 103., 100.));
+                for s in shapes {
+                    if overlap(strip, s.bounds()) {
+                        forget(s.id);
+                    }
+                }
+            });
+            assert_eq!(hits, [expected]);
+            assert_eq!(hits, taken(Region::Rect(area), &shapes, true, &filled));
+        }
     }
 
     fn filled(s: &Shape) -> bool {

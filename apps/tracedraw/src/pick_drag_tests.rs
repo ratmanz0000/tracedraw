@@ -318,6 +318,118 @@ fn quick_drag(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2, mods: Mo
 }
 
 #[test]
+fn repeated_marquee_matches_cold_layer_order_after_resize_toggle_and_move() {
+    use crate::select_region::Region;
+    use tracedraw_core::{Command, Document, Engine, Layer, Shape};
+
+    fn editor(doc: Document) -> App {
+        let mut app = App::headless();
+        app.page = doc.pages[0].id;
+        app.engine = Engine::new(doc);
+        app.settings.edit_across_layers = true;
+        app
+    }
+
+    let mut doc = Document::default();
+    doc.pages[0].layers.clear();
+    for _ in 0..2 {
+        let mut layer = Layer::new(doc.ids_mut().layer(), "Map");
+        for i in 0..512 {
+            // New hits appear between existing objects in both layers.
+            let x = f64::from((i * 37) % 64);
+            let y = f64::from(i / 64);
+            let id = doc.ids_mut().shape();
+            layer.shapes.push(Shape::new(id, ShapeKind::Rect {
+                rect: Rect::new(x, y, x + 0.5, y + 0.5),
+                radius: 0.,
+                corners: None,
+            }));
+        }
+        doc.pages[0].layers.push(layer);
+    }
+    let moved = doc.pages[0].layers[0].shapes[104].id;
+    let mut app = editor(doc);
+    let check = |app: &mut App, area: Rect, toggle: bool, touching: bool| {
+        let mut cold = editor(app.doc().clone());
+        if !toggle {
+            app.select(Vec::new());
+        }
+        cold.select(app.selection.clone());
+        cold.select_in_region(Region::Rect(area), touching, toggle);
+        app.select_in_region(Region::Rect(area), touching, toggle);
+        assert_eq!(app.selection, cold.selection, "{area:?}, toggle={toggle}");
+    };
+    let start = Rect::new(-1., -1., 48., 9.);
+    let grown = Rect::new(-1., -1., 55., 9.);
+    let shifted = Rect::new(2., 0.25, 52., 8.);
+    check(&mut app, start, false, false);
+    assert!(app.selection.len() > 512 && app.selection.contains(&moved));
+    check(&mut app, grown, false, false);
+    check(&mut app, shifted, false, false);
+    check(&mut app, start, true, false);
+    check(&mut app, grown, false, true);
+    check(&mut app, shifted, false, true);
+    app.engine.run(&Command::TransformShapes {
+        shapes: vec![moved],
+        transform: Affine::translate((100., 0.)),
+    }).unwrap();
+    check(&mut app, shifted, false, true);
+    assert!(!app.selection.contains(&moved));
+    app.engine.undo().unwrap();
+    check(&mut app, shifted, false, true);
+    assert!(app.selection.contains(&moved));
+}
+
+#[test]
+fn alt_drag_from_a_centre_moves_once_and_keeps_the_shape_tool() {
+    let (ctx, mut app, id) = setup();
+    app.select(Vec::new());
+    app.set_tool(Tool::Rectangle);
+    app.snap.off = false;
+    app.snap.objects = true;
+    app.settings.snap.modes.center = true;
+    let before = page_bounds(&app, id);
+    let from = app.view.to_screen(before.center());
+    let to = app.view.to_screen(before.center() + Vec2::new(0., 30.));
+    quick_drag(&ctx, &mut app, from, to, Modifiers::ALT);
+    assert_eq!(app.tool, Tool::Rectangle);
+    assert!(matches!(app.drag, Drag::None));
+    assert!((page_bounds(&app, id).y0 - before.y0 - 30.).abs() < 0.5);
+    app.undo();
+    assert_eq!(page_bounds(&app, id), before);
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+#[test]
+fn focus_loss_cancels_unreleased_move_without_committing_the_preview() {
+    let (ctx, mut app, id) = setup();
+    let before = page_bounds(&app, id);
+    let from = app.view.to_screen(Point::new(30., 25.));
+    let to = app.view.to_screen(Point::new(30., 55.));
+    let mods = Modifiers::NONE;
+    frame(&ctx, &mut app, vec![Event::PointerMoved(from)], mods);
+    let press = button(from, true, PointerButton::Primary, mods);
+    frame(&ctx, &mut app, vec![press], mods);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(to)], mods);
+    assert!(matches!(app.drag, Drag::Move { .. }));
+    app.drag_copy = true;
+    let mut raw = egui::RawInput {
+        modifiers: Modifiers::ALT,
+        events: vec![Event::WindowFocused(false)],
+        ..Default::default()
+    };
+    crate::desktop_focus::reset(&mut app, &ctx, &mut raw);
+    assert!(matches!(app.drag, Drag::None));
+    assert!(!app.drag_copy);
+    assert_eq!(raw.modifiers, mods);
+    assert!(!ctx.input(|i| i.pointer.any_down()));
+    frame(&ctx, &mut app, raw.events, mods);
+    let release = button(to, false, PointerButton::Primary, mods);
+    frame(&ctx, &mut app, vec![Event::WindowFocused(true), release], mods);
+    assert_eq!(page_bounds(&app, id), before);
+}
+
+#[test]
 fn move_after_pointer_exit_ends_once_at_the_release_or_last_known_point() {
     for lost in [false, true] {
         let (ctx, mut app, id) = setup();

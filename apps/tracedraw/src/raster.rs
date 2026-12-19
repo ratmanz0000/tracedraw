@@ -2365,6 +2365,13 @@ pub(crate) fn translation_damage_with(
     if !moved {
         return None;
     }
+    validated_translation_damage(before, after, id, tight)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validated_translation_damage(
+    before: &Document, after: &Document, id: ShapeId, tight: bool,
+) -> Option<[tracedraw_core::geometry::Rect; 2]> {
     let reach = |doc: &Document| {
         tracedraw_render::moved_reach_with(doc, &[id], Affine::IDENTITY, Affine::IDENTITY, tight)
     };

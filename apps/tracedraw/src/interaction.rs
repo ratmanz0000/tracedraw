@@ -921,6 +921,10 @@ struct GroupPickGrid {
 
 struct PickGrid {
     grid: kurbo::WideGrid<'static>,
+    marquee: Option<(Rect, std::sync::Arc<Vec<usize>>)>,
+    cursor: Option<(Rect, Option<Vec<usize>>)>,
+    sample: Option<(Point, web_time::Instant)>,
+    density_scale: f64,
     space: tracedraw_core::geometry::GridSpace,
 }
 
@@ -938,7 +942,134 @@ impl PickGrid {
         for b in &mut boxes {
             if *b != UNBOUNDED_PICK { *b = space.map(*b); }
         }
-        Some(Self { grid: kurbo::WideGrid::from_vec(space.width, boxes)?, space })
+        Some(Self { grid: kurbo::WideGrid::from_vec(space.width, boxes)?, space, marquee: None, cursor: None, sample: None, density_scale: 1. })
+    }
+
+    // The grid owns its layer's stable document slots. A cursor query or a
+    // narrow-phase invalidation must never replace this completed marquee.
+    fn marquee_query(&mut self, area: Rect) -> std::sync::Arc<Vec<usize>> {
+        let q = self.space.map(area).abs();
+        let valid = q.is_finite() && q.width() > 0. && q.height() > 0.;
+        let previous = self.marquee.take().filter(|(old, _)| {
+            valid && old.intersect(q).area() > 0.6 * old.area().max(q.area())
+        });
+        let mut result = Vec::new();
+        if let Some((old, slots)) = previous {
+            if old == q {
+                self.marquee = Some((q, slots.clone()));
+                return slots;
+            }
+            // Only query newly exposed strips. Inclusive edges and long
+            // objects can produce duplicate slots, even across disjoint strips.
+            let common = old.intersect(q);
+            let mut extra = Vec::new();
+            let mut scratch = Vec::new();
+            for strip in [
+                Rect::new(q.x0, q.y0, common.x0, q.y1),
+                Rect::new(common.x1, q.y0, q.x1, q.y1),
+                Rect::new(common.x0, q.y0, common.x1, common.y0),
+                Rect::new(common.x0, common.y1, common.x1, q.y1),
+            ] {
+                if strip.width() > 0. && strip.height() > 0. {
+                    self.grid.query(strip, &mut scratch);
+                    extra.extend_from_slice(&scratch);
+                }
+            }
+            extra.sort_unstable();
+            extra.dedup();
+            let mut added = extra.into_iter().peekable();
+            result.reserve(slots.len());
+            let growing = q.contains_rect(old);
+            for &slot in slots.iter() {
+                while added.peek().is_some_and(|&id| id < slot) {
+                    result.extend(added.next());
+                }
+                if added.peek() == Some(&slot) {
+                    added.next();
+                }
+                if growing || self.overlaps(slot, q) {
+                    result.push(slot);
+                }
+            }
+            result.extend(added);
+        } else {
+            self.grid.query(q, &mut result);
+        }
+        let slots = std::sync::Arc::new(result);
+        // Bound retained memory only. Never truncate the result.
+        if valid && slots.capacity() <= (4 << 20) / std::mem::size_of::<usize>() {
+            self.marquee = Some((q, slots.clone()));
+        }
+        slots
+    }
+
+    // Keep small neighbourhoods in draw order. A dense area remembers only
+    // its boundary so subsequent moves there use the exact grid query.
+    fn cursor_query(&mut self, area: Rect, zoom: f64, out: &mut Vec<usize>) {
+        let q = self.space.map(area).abs();
+        if !q.is_finite() || !zoom.is_finite() || zoom <= 0.
+            || area.width().abs().max(area.height().abs()) * zoom > 36.
+        {
+            self.grid.query(q, out);
+            return;
+        }
+        let center = area.center();
+        let now = web_time::Instant::now();
+        let previous = self.sample.replace((center, now));
+        if let Some((window, slots)) = &self.cursor {
+            if window.contains_rect(q) {
+                if let Some(slots) = slots {
+                    out.clear();
+                    out.extend(slots.iter().copied().filter(|&id| self.overlaps(id, q)));
+                } else {
+                    self.grid.query(q, out);
+                }
+                return;
+            }
+        }
+        // Predict one frame of motion in screen units. Ignore duplicate
+        // queries within a frame and limit speculation on fast jumps.
+        let travel = previous.map_or(0., |(last, time)| {
+            let dt = now.saturating_duration_since(time).as_secs_f64();
+            if dt < 0.001 || dt > 0.2 { return 0.; }
+            ((center - last).hypot() * zoom / (60. * dt)).min(20.)
+        });
+        let pad = (12. + travel) * self.density_scale / zoom;
+        let window = self.space.map(area.abs().inflate(pad, pad));
+        if !window.is_finite() || !window.contains_rect(q) {
+            self.grid.query(q, out);
+            return;
+        }
+        self.grid.query(window, out);
+        // Budget the retained list against the layer index, with a 16 KiB
+        // ceiling per layer. Never apply either limit to the actual hits.
+        let count = self.grid.bounds().len();
+        let bytes = (count * std::mem::size_of::<Rect>() / 16).clamp(512, 16 * 1024);
+        let candidates = out.len();
+        let mut slots = Vec::new();
+        let fits = candidates <= bytes / std::mem::size_of::<usize>()
+            && slots.try_reserve_exact(candidates).is_ok();
+        out.retain(|&id| {
+            if fits { slots.push(id); }
+            self.overlaps(id, q)
+        });
+        // Estimate the cost of filtering extra candidates relative to a
+        // fresh tree descent and the unavoidable exact output.
+        let descent = usize::BITS - count.leading_zeros();
+        let cost_limit = 4 * descent as usize + 2 * out.len();
+        let keep = fits && candidates <= cost_limit;
+        self.density_scale = if keep {
+            (self.density_scale * 1.25).min(1.)
+        } else {
+            (self.density_scale * 0.5).max(0.125)
+        };
+        self.cursor = Some((window, keep.then_some(slots)));
+    }
+
+    fn overlaps(&self, id: usize, q: Rect) -> bool {
+        self.grid.bound(id).is_some_and(|b| {
+            b.x0 <= q.x1 && b.x1 >= q.x0 && b.y0 <= q.y1 && b.y1 >= q.y0
+        })
     }
 }
 
@@ -956,6 +1087,8 @@ impl PickBlocks {
             .is_some_and(|s| {
                 let b = app.grid_pick_bounds(s);
                 let b = if b == UNBOUNDED_PICK { b } else { index.space.map(b) };
+                index.cursor = None;
+                index.marquee = None;
                 index.grid.replace(change.index, b)
             });
         if !updated {
@@ -969,6 +1102,7 @@ enum PickMode {
     Object,
     Shadow,
     Region,
+    Marquee,
     Locked,
     Read,
 }
@@ -1013,6 +1147,87 @@ fn grid_pick_scene() -> (App, Vec<ShapeId>) {
     app.view.zoom = 4.;
     app.wireframe = false;
     (app, ids)
+}
+
+#[test]
+fn nearby_cursor_queries_preserve_exact_grid_edges_and_order() {
+    let boxes = (0..512).map(|i| {
+        let x = f64::from(i);
+        Rect::new(x, 0., x + 1., 1.)
+    }).collect();
+    let mut grid = PickGrid::from_boxes(boxes).expect("grid");
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for x in [30., 31., 32., 200., 0.] {
+        let area = Rect::new(x, 0., x + 1., 1.);
+        grid.grid.query(grid.space.map(area), &mut expected);
+        grid.cursor_query(area, 2., &mut actual);
+        assert_eq!(actual, expected);
+        assert!(matches!(grid.cursor, Some((_, Some(_)))));
+    }
+}
+
+#[test]
+fn incremental_marquee_matches_grid_order_after_expansion_and_shrink() {
+    let mut boxes: Vec<_> = (0..2048).map(|i| {
+        let x = f64::from(i % 64);
+        let y = f64::from(i / 64);
+        Rect::new(x, y, x + 1., y + 1.)
+    }).collect();
+    boxes[12] = Rect::new(0., 0., 64., 32.);
+    let mut grid = PickGrid::from_boxes(boxes).expect("grid");
+    for area in [
+        Rect::new(5., 5., 45., 25.),
+        Rect::new(3., 4., 47., 26.),
+        Rect::new(6., 6., 44., 24.),
+        Rect::new(9., 8., 47., 26.),
+        Rect::new(0., 0., 1., 1.),
+    ] {
+        let mut expected = Vec::new();
+        grid.grid.query(grid.space.map(area), &mut expected);
+        let hits = grid.marquee_query(area);
+        assert_eq!(*hits, expected);
+        assert!(std::sync::Arc::ptr_eq(&hits, &grid.marquee_query(area)));
+    }
+}
+
+#[test]
+fn adaptive_cursor_keeps_dense_hits_without_limiting_selection() {
+    for count in [1024, 4096] {
+        let mut boxes = vec![Rect::new(0., 0., 1., 1.); count];
+        if count == 1024 {
+            boxes[100..].fill(Rect::new(500., 0., 501., 1.));
+        }
+        let mut grid = PickGrid::from_boxes(boxes).expect("grid");
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for zoom in [1., 8., 0.5] {
+            let area = Rect::new(0., 0., 1., 1.);
+            grid.grid.query(grid.space.map(area), &mut expected);
+            grid.cursor_query(area, zoom, &mut actual);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.len(), if count == 1024 { 100 } else { 4096 });
+            assert_eq!(matches!(grid.cursor, Some((_, Some(_)))), count == 1024);
+        }
+        grid.cursor_query(Rect::new(-1., -1., 502., 5.), 1., &mut actual);
+        assert_eq!(actual.len(), count);
+    }
+}
+
+#[test]
+fn drawing_move_uses_front_editable_anchor_only() {
+    let (mut app, ids) = grid_pick_scene();
+    app.tool = Tool::Rectangle;
+    app.snap.off = false;
+    app.snap.objects = true;
+    app.settings.snap.modes.center = true;
+    app.settings.snap.modes.node = true;
+    let center = Point::new(-75., 5.);
+    assert_eq!(app.drawing_move_target(center), Some((ids[1], center)));
+    let corner = Point::new(80., 0.);
+    assert_eq!(app.drawing_move_target(corner), Some((ids[4], corner)));
+    app.snap.objects = false;
+    assert_eq!(app.drawing_move_target(center), None);
 }
 
 #[test]
@@ -1236,17 +1451,13 @@ impl App {
     // symmetry and precision rules. Include the entire unindexed front.
     pub(crate) fn indexed_pick_slots(
         &self, layer: &tracedraw_core::Layer, area: Rect,
-    ) -> Option<Vec<usize>> {
+    ) -> Option<(std::sync::Arc<Vec<usize>>, std::ops::Range<usize>)> {
         let n = layer.shapes.len();
         if self.symmetry_edit.is_some() || !(PICK_GRID_MIN..=1 << 24).contains(&n)
             || !area.is_finite() || !self.sync_pick_revision() { return None; }
         let split = (n / PICK_BLOCK - 1) * PICK_BLOCK;
-        let hits = self.grid_hits(layer.id, layer.shapes.get(..split)?, area)?;
-        let mut slots = Vec::new();
-        slots.try_reserve(hits.len() + n - split).ok()?;
-        slots.extend_from_slice(hits.as_slice());
-        slots.extend(split..n);
-        Some(slots)
+        let hits = self.grid_hits(layer.id, layer.shapes.get(..split)?, area, false)?;
+        Some((hits, split..n))
     }
 
     fn grid_hits(
@@ -1254,16 +1465,28 @@ impl App {
         layer: tracedraw_core::LayerId,
         shapes: &[tracedraw_core::Shape],
         area: Rect,
+        marquee: bool,
+
     ) -> Option<std::sync::Arc<Vec<usize>>> {
         let mut cache = self.pick_blocks.try_borrow_mut().ok()?;
         let PickBlocks { grids, hits, .. } = &mut *cache;
-        let index = grids.entry(layer).or_insert_with(|| PickGrid::build(self, shapes)).as_ref()?;
-        let query = index.space.map(area);
+        let index = grids.entry(layer).or_insert_with(|| PickGrid::build(self, shapes)).as_mut()?;
+        if marquee { return Some(index.marquee_query(area)); }
         if std::sync::Arc::get_mut(hits).is_none() {
             *hits = Default::default();
         }
-        index.grid.query(query, std::sync::Arc::get_mut(hits)?);
+        index.cursor_query(area, self.view.zoom as f64, std::sync::Arc::get_mut(hits)?);
         Some(hits.clone())
+    }
+
+    fn drawing_move_target(&self, p: Point) -> Option<(ShapeId, Point)> {
+        if !self.snap_enabled() || !self.snap.objects || self.focus_shape_on_page().is_some() {
+            return None;
+        }
+        let tol = self.snap_tolerance();
+        self.pick_candidates(p, tol, false).find_map(|s| {
+            self.drawing_move_anchor(s, p, tol).map(|point| (s.id, point))
+        })
     }
 
     fn pick_candidates(&self, p: Point, tol: f64, shadows: bool)
@@ -1311,7 +1534,7 @@ impl App {
                 // a front hit can skip querying a dense grid altogether.
                 let n = l.shapes.len();
                 let split = if enabled && (PICK_GRID_MIN..=1 << 24).contains(&n)
-                    && (mode == PickMode::Region || self.pick_blocks.try_borrow().is_ok_and(|cache| {
+                    && (matches!(mode, PickMode::Region | PickMode::Marquee) || self.pick_blocks.try_borrow().is_ok_and(|cache| {
                         cache.grids.contains_key(&l.id) || cache.bounds.contains_key(&(l.id, 0))
                     }))
                 {
@@ -1322,7 +1545,7 @@ impl App {
                 let (back, front) = l.shapes.split_at(split);
                 let first = front.chunks(PICK_BLOCK).enumerate().rev()
                     .filter(move |(i, block)| {
-                        if !enabled || mode == PickMode::Region || block.len() < PICK_BLOCK {
+                        if !enabled || matches!(mode, PickMode::Region | PickMode::Marquee) || block.len() < PICK_BLOCK {
                             return true;
                         }
                         let Ok(mut cache) = self.pick_blocks.try_borrow_mut() else { return true };
@@ -1335,7 +1558,7 @@ impl App {
                     })
                     .flat_map(|(_, block)| block.iter().rev());
                 let rest = (!back.is_empty()).then_some(back).into_iter().flat_map(move |shapes| {
-                    let hits = self.grid_hits(l.id, shapes, area);
+                    let hits = self.grid_hits(l.id, shapes, area, mode == PickMode::Marquee);
                     let count = hits.as_ref().map_or(shapes.len(), |v| v.len());
                     (0..count).rev().filter_map(move |i| {
                         let slot = match &hits {
@@ -2529,14 +2752,39 @@ impl App {
         if let Some(inside) = &focused {
             candidates.extend(inside.iter());
         } else {
-            for s in self.pick_window(region.bounds(), PickMode::Region).rev() {
+            let mode = if matches!(region, crate::select_region::Region::Rect(_))
+                && members.is_none() && self.symmetry_edit.is_none() && self.clip_frame_edit.is_none()
+            {
+                PickMode::Marquee
+            } else {
+                PickMode::Region
+            };
+            for s in self.pick_window(region.bounds(), mode).rev() {
                 match &members {
                     Some((g, inside)) if s.id == *g => candidates.extend(inside.iter()),
                     _ => candidates.push(s),
                 }
             }
         }
-        let indices = crate::select_region::taken(region, &candidates, touching, &fill_counts);
+        // Selection happens on release. Do not run hit tests on drag frames.
+        let indices = match region {
+            crate::select_region::Region::Rect(area)
+                if members.is_none() && focused.is_none() && candidates.len() >= PICK_GRID_MIN
+                    && self.symmetry_edit.is_none() && self.clip_frame_edit.is_none() && self.sync_pick_revision() =>
+            {
+                self.marquee_cache.borrow_mut().query(
+                    (self.engine.instance(), self.engine.revision(), self.page, touching, all_filled,
+                        self.settings.edit_across_layers, self.picked_layer),
+                    area, &candidates, &fill_counts,
+                    |strip, forget| {
+                        for s in self.pick_window(strip, PickMode::Region) {
+                            forget(s.id);
+                        }
+                    },
+                )
+            }
+            _ => crate::select_region::taken(region, &candidates, touching, &fill_counts),
+        };
         let hits = indices.iter().filter_map(|&i| candidates.get(i).map(|s| s.id));
         let ids = crate::select_region::merge_hits(&self.selection, hits, toggle);
         self.select(ids);
@@ -3008,6 +3256,7 @@ impl App {
                 | Drag::Skew { .. }
                 | Drag::MoveGuide { .. }
         ) && matches!(self.tool, Tool::Pick | Tool::FreeformPick)
+            || (matches!(self.drag, Drag::Move { .. }) && self.tool.is_box_tool())
             || (matches!(self.drag, Drag::Scale { .. }) && self.tool.resizes_by_handles())
     }
 
@@ -3623,7 +3872,10 @@ impl App {
             // A release and the next press can share an input frame.
             // The current transform owns the first release, not the new press.
             if transform_release.is_none() && response.ctx.input(|i| i.pointer.primary_down()) {
-                self.note_drop_keys(&response.ctx);
+                // Alt starts this move, so it cannot also copy the fill.
+                if !self.tool.is_box_tool() {
+                    self.note_drop_keys(&response.ctx);
+                }
                 self.pick_drag_to(p, mods);
                 self.stamp_on_space(response);
             } else {
@@ -3793,6 +4045,35 @@ impl App {
                 if response.clicked_by(PointerButton::Primary) {
                     return;
                 }
+            }
+        }
+        if self.tool.is_box_tool()
+            && mods.alt && !mods.shift && !mods.ctrl && !mods.command
+            && matches!(self.drag, Drag::None)
+            && response.drag_started_by(PointerButton::Primary)
+        {
+            if let Some((id, anchor)) = self.drawing_move_target(p) {
+                if !self.selection.contains(&id) {
+                    self.select(self.whole_blend_at(id, p));
+                }
+                self.drag_copy = false;
+                self.ctrl_copy = false;
+                self.drop_keys = (false, false);
+                self.drop_new_frame = false;
+                self.drop_colour = None;
+                self.drop_colour_target = None;
+                self.drag = Drag::Move {
+                    start: p,
+                    last: p,
+                    total: Vec2::ZERO,
+                    start_bounds: self.selection_bounds().unwrap_or(Rect::ZERO),
+                    source: Some(anchor),
+                    start_geometry: None,
+                };
+                if let Some(now) = self.pointer_page {
+                    self.pick_drag_to(now, mods);
+                }
+                return;
             }
         }
         // A frame's flow tab takes a press with any tool, as with the Pick

@@ -74,6 +74,8 @@ mod dimensions;
 mod distort_tool;
 mod doc_stats;
 mod documents;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+mod desktop_focus;
 mod drag_chatter;
 mod drawing_scale;
 mod drop_files;
@@ -1165,6 +1167,10 @@ impl eframe::App for Shell {
         // A pen that lifts for an instant, or a press reported twice,
         // keeps one drag one drag (#5353).
         drag_chatter::DragChatter::filter_raw_input(ctx, raw_input);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        if let Some(app) = self.app.as_mut() {
+            desktop_focus::reset(app, ctx, raw_input);
+        }
         // A text box's right-click menu picked last frame (#3798).
         ui::text_field_menu::raw_input(raw_input);
         interaction::release_chorded_left(ctx, raw_input);

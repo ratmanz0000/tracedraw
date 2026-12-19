@@ -225,6 +225,8 @@ pub(crate) struct Store {
     disk_limit: u64,
     disk_floor: u64,
     decoded: Mutex<DecodedCache>,
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    mapping: std::sync::OnceLock<memmap2::Mmap>,
     file: Option<File>,
     prefetch: prefetch::State,
     _temporary: Option<Temporary>,
@@ -267,7 +269,7 @@ fn temporary() -> Option<(Temporary, File)> {
             use std::os::windows::fs::OpenOptionsExt;
             // Remove the scratch file when the last handle closes, including
             // normal process exit where static destructors do not run.
-            opts.custom_flags(0x0400_0000); // FILE_FLAG_DELETE_ON_CLOSE
+            opts.share_mode(0).custom_flags(0x0400_0000); // FILE_FLAG_DELETE_ON_CLOSE
         }
         if let Ok(file) = opts.open(&path) {
             #[cfg(unix)]
@@ -305,6 +307,8 @@ impl Store {
             finer: None,
             index: Mutex::default(),
             ready: Condvar::new(),
+            #[cfg(all(windows, target_pointer_width = "64"))]
+            mapping: std::sync::OnceLock::new(),
             persisted: AtomicBool::new(false),
             width: width.div_ceil(scale),
             height: height.div_ceil(scale),
@@ -346,6 +350,8 @@ impl Store {
                 ..Default::default()
             }),
             ready: Condvar::new(),
+            #[cfg(all(windows, target_pointer_width = "64"))]
+            mapping: std::sync::OnceLock::new(),
             persisted: AtomicBool::new(false),
             width,
             height,
@@ -791,6 +797,19 @@ impl Store {
     }
 
     fn finish(&self, success: bool) {
+        // Only the builder finalizes a store, after joining its writers.
+        // Map on that worker, without faulting in the entire pyramid.
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if success {
+            if let Some(file) = &self.file {
+                // SAFETY: exclusive create_new handle with sharing disabled.
+                // Successful stores are immutable until dropped. Failed stores
+                // are truncated only before any mapping can be published.
+                if let Ok(map) = unsafe { memmap2::Mmap::map(file) } {
+                    let _ = self.mapping.set(map);
+                }
+            }
+        }
         let leftover = if success {
             None
         } else {
@@ -905,24 +924,40 @@ impl Store {
         }
         self.shared_tile(tile, size, reducing, || {
             let entry = *self.index.lock().ok()?.tiles.get(tile)?;
-            let _reading = prefetch::Reading::begin();
+
             self.load_block(entry, size)
         })
     }
 
     fn load_block(&self, (offset, len): (u64, usize), size: usize) -> Option<Arc<Vec<u8>>> {
+        // Keep raw tiles on the direct read path into the owned cache buffer.
+        // Compressed tiles can inflate directly from the OS page cache.
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if len != size {
+            if let Some(map) = self.mapping.get() {
+                let start = usize::try_from(offset).ok()?;
+                let block = map.get(start..start.checked_add(len)?)?;
+                super::raster_probe::record(self.source_id, |c| c.mapped_tile_bytes += len as u64);
+                return self.inflate_block(block, size);
+            }
+        }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).ok()?;
         bytes.resize(len, 0);
         tile_io::read(self.file.as_ref()?, offset, &mut bytes).ok()?;
+        super::raster_probe::record(self.source_id, |c| c.read_tile_bytes += len as u64);
         if len == size {
             return Some(Arc::new(bytes));
         }
+        self.inflate_block(&bytes, size)
+    }
+
+    fn inflate_block(&self, bytes: &[u8], size: usize) -> Option<Arc<Vec<u8>>> {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(size).ok()?;
         pixels.resize(size, 0);
         super::raster_probe::record(self.source_id, |c| c.inflations += 1);
-        DeflateDecoder::new(bytes.as_slice())
+        DeflateDecoder::new(bytes)
             .read_exact(&mut pixels)
             .ok()?;
         Some(Arc::new(pixels))
@@ -979,6 +1014,9 @@ impl Store {
                 }
             }
         }
+        // Cover cache hits, virtual mip reduction and the gaps between reads.
+        // Publish the next viewport before releasing the foreground priority.
+        let _reading = prefetch::Reading::begin();
         let output = self.read_window(bounds, origin, cancel, false)?;
         if !crate::is_cancelled(cancel) {
             prefetch::schedule(self, bounds);
@@ -1175,7 +1213,11 @@ impl Parent {
                 let rows = store.stripe_height.min(MAX_WINDOW / (4 * store.width));
                 for y in (0..store.height).step_by(rows) {
                     let bounds = [0, y, store.width, (y + rows).min(store.height)];
-                    feed(&store.read_window(bounds, [0, y], cancel, true)?)?;
+                    let band = {
+                        let _reading = prefetch::Reading::begin();
+                        store.read_window(bounds, [0, y], cancel, true)?
+                    };
+                    feed(&band)?;
                 }
                 // A visible prefix can be used early, but a complete mip
                 // must never be published before PNG and I/O validation.
@@ -1836,6 +1878,30 @@ mod tests {
         );
     }
 
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn mapped_blocks_match_direct_reads_and_check_bounds() {
+        let mut src = Pixmap::new(64, 64).unwrap();
+        src.fill(tiny_skia::Color::from_rgba8(30, 19, 217, 122));
+        let png = src.encode_png().unwrap();
+        let source = tracedraw_core::SharedBytes::from(png.clone());
+        let probe = crate::raster_probe::RasterProbe::new(&source);
+        let mut store = Store::new(64, 64, 0).unwrap();
+        store.source_id = source.buffer_id();
+        store.build(&png, 64, 64, 0, None, &[]).unwrap();
+        let entry = store.index.lock().unwrap().tiles[0];
+        let size = src.data().len();
+        assert!(entry.1 < size);
+        let direct = store.load_block(entry, size).unwrap();
+        store.finish(true);
+        assert!(store.mapping.get().is_some());
+        assert_eq!(store.load_block(entry, size).unwrap(), direct);
+        assert!(store.load_block((u64::MAX, 2), size).is_none());
+        let counts = probe.snapshot();
+        assert_eq!(counts.mapped_tile_bytes, entry.1 as u64);
+        assert_eq!(counts.read_tile_bytes, entry.1 as u64);
+    }
+
     #[test]
     fn one_pass_odd_transparent_levels_match_independent_png_scans() {
         let mut src = Pixmap::new(1031, 779).unwrap();
@@ -2273,7 +2339,16 @@ mod tests {
             px.copy_from_slice(&[a / 2, a / 3, a, a]);
         }
         let png = image.encode_png().expect("png");
-        let root = Arc::new(Store::build_complete(&png, 1031, 531, 0).expect("root"));
+        let root = Store::build_complete(&png, 1031, 531, 0).expect("root");
+        // Windows cannot truncate a mapped file. Release the view before
+        // priming, then remove the backing bytes to exercise RAM-only reuse.
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        let root = {
+            let mut store = root;
+            drop(store.mapping.take());
+            store
+        };
+        let root = Arc::new(root);
         let mut expected = root.window([0, 0, 1031, 531], None).expect("prime tiles");
         root.file.as_ref().unwrap().set_len(0).unwrap();
         // An invalid source proves that changing levels uses the supplied

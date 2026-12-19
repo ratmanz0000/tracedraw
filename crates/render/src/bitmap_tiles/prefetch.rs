@@ -1,8 +1,8 @@
 //! Best-effort read-ahead. Only foreground requests own shared decode slots.
-use super::{DecodeSlot, DecodedCache, Priority, Store, MAX_DECODED};
+use super::{DecodeSlot, DecodedCache, MAX_DECODED, Priority, Store};
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     Arc, Condvar, Mutex, OnceLock, Weak,
+    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 type Bounds = [usize; 4];
@@ -10,26 +10,52 @@ type Bounds = [usize; 4];
 #[derive(Default)]
 pub(super) struct State {
     owner: OnceLock<Weak<Store>>,
-    last: Mutex<Option<Bounds>>,
+    last: Mutex<Option<(u64, Bounds)>>,
+    latest: Arc<AtomicU64>,
 }
 
 struct Request {
     owner: Weak<Store>,
+    latest: Arc<AtomicU64>,
+    epoch: u64,
     generation: u64,
     bounds: Bounds,
     direction: [i8; 2],
 }
 
-static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+const MAX_PENDING: usize = 64;
+type Pending = std::collections::VecDeque<Request>;
+static REQUEST: Mutex<Pending> = Mutex::new(Pending::new());
+
+// Replace in place so a frequently updated image cannot starve its peers.
+// Refuse overflow without recording the area: a later frame may retry.
+fn enqueue(queue: &mut Pending, mut job: Request) -> bool {
+    let slot = queue
+        .iter()
+        .position(|other| Arc::ptr_eq(&other.latest, &job.latest));
+    if slot.is_none() && queue.len() >= MAX_PENDING {
+        queue.retain(|other| other.owner.strong_count() != 0);
+        if queue.len() >= MAX_PENDING {
+            return false;
+        }
+    }
+    job.generation = job.latest.fetch_add(1, Relaxed).wrapping_add(1);
+    if let Some(existing) = slot.and_then(|i| queue.get_mut(i)) {
+        *existing = job;
+    } else {
+        queue.push_back(job);
+    }
+    true
+}
 static READY: Condvar = Condvar::new();
 static RUNNING: OnceLock<bool> = OnceLock::new();
 static READERS: AtomicUsize = AtomicUsize::new(0);
-static LATEST: AtomicU64 = AtomicU64::new(0);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn clear() {
     if let Ok(mut pending) = REQUEST.lock() {
-        LATEST.fetch_add(1, Relaxed);
-        *pending = None;
+        EPOCH.fetch_add(1, Relaxed);
+        pending.clear();
     }
 }
 
@@ -84,25 +110,51 @@ pub(super) fn schedule(mut store: &Store, mut bounds: Bounds) {
     let Ok(mut last) = state.last.try_lock() else {
         return;
     };
-    if *last == Some(area) {
-        return;
-    }
     let Ok(mut pending) = REQUEST.try_lock() else {
         return;
     };
-    let direction = last.map_or([0, 0], |old| {
-        [area[0].cmp(&old[0]) as i8, area[1].cmp(&old[1]) as i8]
-    });
-    *last = Some(area);
-    let generation = LATEST.fetch_add(1, Relaxed).wrapping_add(1);
-    *pending = Some(Request {
-        owner: owner.clone(),
-        generation,
-        bounds: area,
-        direction,
-    });
+    let epoch = EPOCH.load(Relaxed);
+    if *last == Some((epoch, area)) {
+        return;
+    }
+    let direction = last
+        .filter(|(e, _)| *e == epoch)
+        .map_or([0, 0], |(_, old)| {
+            [area[0].cmp(&old[0]) as i8, area[1].cmp(&old[1]) as i8]
+        });
+    if !enqueue(
+        &mut pending,
+        Request {
+            owner: owner.clone(),
+            latest: Arc::clone(&state.latest),
+            epoch,
+            generation: 0,
+            bounds: area,
+            direction,
+        },
+    ) {
+        return;
+    }
+    *last = Some((epoch, area));
     drop(pending);
     READY.notify_one();
+}
+
+fn wait_for_idle(
+    generation: u64,
+    latest: &AtomicU64,
+    readers: &AtomicUsize,
+    mut pause: impl FnMut(),
+) -> bool {
+    // A busy viewport is temporary. Dropping its job here would suppress
+    // retries for the same bounds until the cursor crosses a tile edge.
+    while latest.load(Relaxed) == generation {
+        if readers.load(Relaxed) == 0 {
+            return true;
+        }
+        pause();
+    }
+    false
 }
 
 fn worker() {
@@ -110,26 +162,15 @@ fn worker() {
         let Ok(mut pending) = REQUEST.lock() else {
             return;
         };
-        while pending.is_none() {
+        while pending.is_empty() {
             let Ok(next) = READY.wait(pending) else {
                 return;
             };
             pending = next;
         }
-        let job = pending.take();
+        let job = pending.pop_front();
         drop(pending);
         let Some(job) = job else {
-            continue;
-        };
-        // Give concurrent paint bands first access, without keeping an
-        // evicted store alive while waiting for the disk to go idle.
-        for _ in 0..3 {
-            if READERS.load(Relaxed) == 0 || LATEST.load(Relaxed) != job.generation {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let Some(store) = job.owner.upgrade() else {
             continue;
         };
         let [l, t, r, b] = job.bounds;
@@ -158,9 +199,18 @@ fn worker() {
             edges.swap(0, 1);
         }
         for (x, y) in edges {
-            if LATEST.load(Relaxed) != job.generation || READERS.load(Relaxed) != 0 {
+            // Only this background thread waits. Hold neither a store nor
+            // its locks across the wait, and resume at the same edge.
+            if EPOCH.load(Relaxed) != job.epoch
+                || !wait_for_idle(job.generation, &job.latest, &READERS, || {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                })
+            {
                 break;
             }
+            let Some(store) = job.owner.upgrade() else {
+                break;
+            };
             let columns = store.width.div_ceil(store.tile_width);
             if x >= columns || y >= store.height.div_ceil(store.stripe_height) {
                 continue;
@@ -184,10 +234,16 @@ fn worker() {
             let Some(entry) = entry else {
                 continue;
             };
+            if job.latest.load(Relaxed) != job.generation || EPOCH.load(Relaxed) != job.epoch {
+                break;
+            }
+            if READERS.load(Relaxed) != 0 {
+                continue;
+            }
             let Some(pixels) = store.load_block(entry, size) else {
                 break;
             };
-            if LATEST.load(Relaxed) != job.generation {
+            if job.latest.load(Relaxed) != job.generation || EPOCH.load(Relaxed) != job.epoch {
                 break;
             }
             if let Ok(mut cache) = store.decoded.try_lock() {
@@ -240,6 +296,21 @@ impl DecodedCache {
 mod tests {
     use super::*;
     #[test]
+    fn busy_viewport_resumes_but_superseded_prefetch_stops() {
+        let latest = AtomicU64::new(7);
+        let readers = AtomicUsize::new(5);
+        assert!(wait_for_idle(7, &latest, &readers, || {
+            readers.fetch_sub(1, Relaxed);
+        }));
+        assert_eq!(readers.load(Relaxed), 0);
+        readers.store(1, Relaxed);
+        assert!(!wait_for_idle(7, &latest, &readers, || {
+            latest.store(8, Relaxed);
+            readers.store(0, Relaxed);
+        }));
+    }
+
+    #[test]
     fn speculative_reads_yield_to_visible_tiles() {
         let mut cache = DecodedCache {
             limit: Some(1024),
@@ -259,4 +330,27 @@ mod tests {
         assert!(!cache.slots.contains_key(&9));
         assert_eq!(cache.bytes, 1024);
     }
+}
+
+#[test]
+fn distinct_rasters_keep_their_turn_and_only_supersede_their_own_request() {
+    let mut queue = Pending::new();
+    let make = |latest: &Arc<AtomicU64>, x| Request {
+        owner: Weak::new(),
+        epoch: 0,
+        latest: latest.clone(),
+        generation: 0,
+        bounds: [x, 0, x, 0],
+        direction: [0, 0],
+    };
+    let a = Arc::new(AtomicU64::new(0));
+    let b = Arc::new(AtomicU64::new(0));
+    assert!(enqueue(&mut queue, make(&a, 1)));
+    assert!(enqueue(&mut queue, make(&b, 2)));
+    assert!(enqueue(&mut queue, make(&a, 3)));
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue.pop_front().unwrap().bounds[0], 3);
+    assert_eq!(queue.pop_front().unwrap().bounds[0], 2);
+    assert_eq!(a.load(Relaxed), 2);
+    assert_eq!(b.load(Relaxed), 1);
 }

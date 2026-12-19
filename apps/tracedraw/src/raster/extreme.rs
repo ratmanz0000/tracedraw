@@ -567,10 +567,16 @@ impl UnderlaySeed {
             if !Arc::ptr_eq(&self.doc, doc) || opts.wireframe { return None; }
             proof
         } else {
-            if self.doc == *doc {
+            if Arc::ptr_eq(&self.doc, doc) {
                 return Some((Arc::unwrap_or_clone(self.pixels), "unchanged"));
             }
-            (Arc::downgrade(&self.doc), single_translation(&self.doc, doc, self.key.page, !opts.wireframe)?)
+            match translation_candidate(&self.doc, doc, self.key.page, !opts.wireframe) {
+                Some(change) => (Arc::downgrade(&self.doc), change?),
+                None if self.doc == *doc => {
+                    return Some((Arc::unwrap_or_clone(self.pixels), "unchanged"));
+                }
+                None => return None,
+            }
         };
         if cancel.load(Ordering::Relaxed) { return None; }
         if let (Some(previous), Some(next)) = (self.grid, prepared.filter(|p| p.matches(doc, self.key.page))) {
@@ -671,9 +677,18 @@ impl UnderlaySeed {
     }
 }
 
+#[cfg(test)]
 fn single_translation(
     old: &Document, new: &Document, page: PageId, tight: bool,
 ) -> Option<Translation> {
+    translation_candidate(old, new, page, tight).flatten()
+}
+
+// None means no visible transform difference was found. Only in that case
+// can a separately allocated but equal document reuse the whole image.
+fn translation_candidate(
+    old: &Document, new: &Document, page: PageId, tight: bool,
+) -> Option<Option<Translation>> {
     let before = old.page(page).ok()?;
     let after = new.page(page).ok()?;
     let (layer, index, from, to, id) = before.layers.iter().zip(&after.layers).enumerate()
@@ -686,10 +701,30 @@ fn single_translation(
     let [_, _, _, _, x, y] = from.as_coeffs();
     let [_, _, _, _, u, v] = to.as_coeffs();
     let shift = super::Affine::translate((u - x, v - y));
-    if shift * from != to { return None; }
-    if !old.equal_except_transform(new, page, layer, index) { return None; }
-    let damage = super::translation_damage_with(old, new, page, id, shift, tight)?;
-    Some(Translation { location: (layer, index, id), from, to, damage })
+    if !(u - x).is_finite() || !(v - y).is_finite() || shift * from != to
+        || !old.equal_except_transform(new, page, layer, index)
+    {
+        return Some(None);
+    }
+    // The exhaustive comparison above covers the entire document except
+    // this transform. Check dynamic dependencies once, including masters,
+    // without comparing siblings again or cloning a moved group.
+    let mut found = false;
+    for l in old.layers_for_page(page).ok()? {
+        for shape in &l.shapes {
+            if shape.holds_toc() { return Some(None); }
+            if shape.id == id {
+                if found || shape.wrap_text || shape.page_number.is_some() {
+                    return Some(None);
+                }
+                found = true;
+            }
+        }
+    }
+    if !found { return Some(None); }
+    Some(super::validated_translation_damage(old, new, id, tight).map(|damage| {
+        Translation { location: (layer, index, id), from, to, damage }
+    }))
 }
 
 #[cfg(test)]
@@ -917,6 +952,12 @@ fn underlay_requires_one_translation_and_identical_background() {
     let mut new = old.clone();
     new.pages[0].layers[0].shapes[0].transform_by(super::Affine::translate((1., 0.)));
     assert!(single_translation(&old, &new, page, true).is_some());
+    assert!(translation_candidate(&old, &old.clone(), page, true).is_none());
+    let mut wrapped = old.clone();
+    wrapped.pages[0].layers[0].shapes[0].wrap_text = true;
+    let mut moved = new.clone();
+    moved.pages[0].layers[0].shapes[0].wrap_text = true;
+    assert!(matches!(translation_candidate(&wrapped, &moved, page, true), Some(None)));
     let opts = super::RenderOptions {
         width: 100, height: 100,
         view: super::ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },

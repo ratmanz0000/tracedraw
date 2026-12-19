@@ -446,3 +446,12 @@ break instead.
 - `drop_menu::tests::fill_outline_and_properties_go_onto_the_target`
 - `drop_menu::tests::place_inside_makes_the_target_a_clip_frame`
 - `drop_menu::tests::a_ctrl_drag_keeps_to_one_direction`
+
+## Move while drawing
+
+With object snapping enabled, hold Alt alone and drag with the primary button
+from a node or centre of an editable object. The corresponding snap mode must
+be enabled. This shortcut applies to Rectangle, Ellipse, Polygon, Star, Graph
+Paper, Shape Generator, Action Lines and Balloon. Existing editing handles
+take priority. Release to finish the move and keep the drawing tool active.
+Away from an eligible snap point the drawing tool keeps its usual behaviour.

@@ -249,9 +249,12 @@ impl App {
     /// unlocked layers neither locked nor holding a locked object (the
     /// contents only while a clip frame's are edited).
     pub fn selectable_ids(&self) -> Vec<ShapeId> {
+        // Resolve the active layer once, before walking the spread.
+        let across = self.settings.edit_across_layers;
+        let active = if across { None } else { self.active_layer() };
         self.page_layers()
             .into_iter()
-            .filter(|l| !l.locked && self.layer_in_reach(l.id))
+            .filter(|l| !l.locked && (across || active == Some(l.id)))
             .flat_map(|l| &l.shapes)
             // A locked object is never taken, nor a group holding one,
             // which would carry it along (#2901).
