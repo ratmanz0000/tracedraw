@@ -67,8 +67,8 @@ impl App {
                 }
                 _ => Point::ZERO,
             };
-            let h = tracedraw_core::geometry::Shape::bounding_box(&laid_path).height();
-            let path = Affine::translate((at.x, at.y - h)) * laid_path;
+            let bounds = tracedraw_core::geometry::Shape::bounding_box(&laid_path);
+            let path = Affine::translate((at.x - bounds.x0, at.y - bounds.y1)) * laid_path;
             let cmds = [
                 Command::SetShapeKind {
                     shape: id,

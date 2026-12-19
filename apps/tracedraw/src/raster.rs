@@ -4019,7 +4019,7 @@ impl Raster {
         self.texture.is_some() && self.key.as_ref().is_some_and(|k| k.zoom == zoom)
     }
 
-    /// The zoom the picture shown was rendered at, for tests.
+    /// Zoom of the visible picture, including a sharp resident mosaic.
     #[cfg(test)]
     pub fn picture_zoom(&self) -> Option<f32> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -5487,9 +5487,9 @@ impl Raster {
             quality,
         };
         let now = ctx.input(|i| i.time);
-        let resident_since = if self.strict_sharp && !self.drawing()
-            && self.picture_zoom() == Some(view.zoom)
-        {
+        // Background tile uploads may continue after the visible view settles.
+        // Count stable camera time independently of the upload queue.
+        let resident_since = if self.strict_sharp {
             let since = self.backdrop_view.filter(|(rev, p, z, at, _)| {
                 *rev == revision && *p == page && *z == view.zoom && *at == view.origin
             }).map_or(now, |v| v.4);
@@ -5507,8 +5507,8 @@ impl Raster {
             // pointer's speed reads still for the first frames of a
             // move, so a move in this very frame counts too.)
             let idle = ctx.input(|i| {
-                i.pointer.is_still()
-                    && i.pointer.time_since_last_movement() > 0.0
+                (i.pointer.hover_pos().is_none() || (i.pointer.is_still()
+                    && i.pointer.time_since_last_movement() > 0.0))
                     && !i.pointer.any_down()
                     && i.keys_down.is_empty()
             });

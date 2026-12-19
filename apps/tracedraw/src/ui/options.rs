@@ -4020,6 +4020,7 @@ fn spelling_tab(app: &mut App, ui: &mut Ui) {
                                     system.join(", ")
                                 ),
                             )
+                            .rich_tip(format!("{} ({})", tr("options.windows_spell_checker"), system.join(", ")))
                             .changed()
                         {
                             p.disabled_dictionaries.retain(|n| n != name);

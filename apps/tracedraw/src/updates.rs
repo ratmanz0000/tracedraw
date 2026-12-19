@@ -2311,7 +2311,7 @@ mod tests {
     fn the_release_builds_the_32_bit_windows_files() {
         let ci = include_str!("../../../.github/workflows/build.yml");
         let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
-        let cargo = include_str!("../../../.cargo/config.toml");
+        let cargo = include_str!("../../../.cargo/config.toml").replace("\r\n", "\n");
         assert!(ci.contains("target: i686-pc-windows-msvc"));
         assert!(ci.contains(r#"$arch = if ("${{ matrix.target }}" -like "i686-*") { "x86" }"#));
         assert!(ci.contains("/DArch=$arch"));
