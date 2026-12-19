@@ -10,7 +10,20 @@ Spreadsheets, and dropping one on the window opens or imports it as the
 other formats do. Trailing empty rows are left out; an empty sheet is
 an error on the status line.
 
-Each sheet row is a table row and each cell a table cell, in Arial: the
+For bounded XLSX sheets, import and single-page opening use the worksheet
+grid, merged ranges, font settings, solid fills and supported cell alignment.
+Recovering a selected range of an embedded workbook uses this layout too.
+It fits within the presentation bounds without enlarging smaller sheets.
+The text-only fallback remains for paginated sheets, clipped previews and
+ranges with anchored drawings. Individual border styles are approximated
+by the table grid. The attached workbook is kept when recovering a range.
+
+Select a live table and choose Object > Break Apart to turn it into a group
+of editable text frames, cell fills, graphics and border paths. Ungroup to
+move individual components. Undo restores the live table. Convert to Curves
+remains available when text outlines are wanted.
+
+For the text-only layout each sheet row is a table row and each cell a table cell, in Arial: the
 first row bold, cells that read as numbers (digits with signs,
 separators, a decimal point, currency or percent) aligned right, the
 rest left. Columns start 8 mm wide and grow to their widest text; rows

@@ -3,7 +3,7 @@
 //! click opens the attachment in its system editor. Saving there updates
 //! the attachment and its generated workbook preview together.
 
-mod workbook;
+pub(crate) mod workbook;
 
 use std::path::{Path, PathBuf};
 

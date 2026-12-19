@@ -6185,7 +6185,8 @@ impl Raster {
             .chain(parked.into_iter().flat_map(Level::other_textures));
         let mut covered = std::borrow::Cow::Borrowed(covered);
         for (key, area, texture) in pieces.filter(|(_, _, texture)| texture.id() != primary) {
-            let at = Self::align_piece(key, view.rect_to_screen(area), view, ppp);
+            let at = exact_placement(key, key, area, view, ppp)
+                .unwrap_or_else(|| Self::align_piece(key, view.rect_to_screen(area), view, ppp));
             let visible = at.intersect(viewport);
             if visible.is_positive() {
                 for clip in crate::canvas::outside(visible, &covered) {

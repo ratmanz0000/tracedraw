@@ -18,6 +18,8 @@ pub struct PreviewFont {
 #[derive(Default, Clone, Copy)]
 pub struct PreviewStyle {
     pub font: usize,
+    pub horizontal: Option<tracedraw_core::TextAlign>,
+    pub vertical: Option<tracedraw_core::VerticalAlign>,
     pub fill: Option<Rgb>,
 }
 
@@ -199,7 +201,24 @@ impl Preview {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(0)
                 };
+                let alignment = child(xf, "alignment")
+                    .filter(|_| !matches!(xf.attribute("applyAlignment"), Some("0" | "false")))
+                    .or_else(|| base.and_then(|n| child(*n, "alignment")));
+                use tracedraw_core::{TextAlign, VerticalAlign};
                 self.styles.push(PreviewStyle {
+                    horizontal: match alignment.and_then(|a| a.attribute("horizontal")) {
+                        Some("left") => Some(TextAlign::Left),
+                        Some("center") => Some(TextAlign::Center),
+                        Some("right") => Some(TextAlign::Right),
+                        Some("justify") => Some(TextAlign::Justify),
+                        _ => None,
+                    },
+                    vertical: match alignment.and_then(|a| a.attribute("vertical")) {
+                        Some("top") => Some(VerticalAlign::Top),
+                        Some("center") => Some(VerticalAlign::Center),
+                        Some("bottom") => Some(VerticalAlign::Bottom),
+                        _ => None,
+                    },
                     font: id("fontId", "applyFont"),
                     fill: fills.get(id("fillId", "applyFill")).copied().flatten(),
                 });
@@ -407,4 +426,17 @@ pub(super) fn used(data: Node, view: &mut Preview) -> Result<CellRange, String> 
         bottom: top + height - 1,
         right: left + width - 1,
     })
+}
+
+#[test]
+fn xlsx_alignment_respects_the_base_style_and_apply_flag() {
+    let xml = r#"<styleSheet><cellStyleXfs><xf><alignment horizontal="right"/></xf></cellStyleXfs>
+        <cellXfs><xf xfId="0" applyAlignment="0"><alignment horizontal="left"/></xf>
+        <xf><alignment horizontal="center" vertical="bottom"/></xf></cellXfs></styleSheet>"#;
+    let doc = roxmltree::Document::parse(xml).expect("styles");
+    let mut preview = Preview::default();
+    preview.read_styles(doc.root_element(), None);
+    assert_eq!(preview.styles[0].horizontal, Some(tracedraw_core::TextAlign::Right));
+    assert_eq!(preview.styles[1].horizontal, Some(tracedraw_core::TextAlign::Center));
+    assert_eq!(preview.styles[1].vertical, Some(tracedraw_core::VerticalAlign::Bottom));
 }

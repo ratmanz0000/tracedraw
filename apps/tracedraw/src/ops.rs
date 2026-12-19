@@ -4351,6 +4351,32 @@ mod curves_and_target_tests {
     }
 
     #[test]
+    fn break_apart_table_keeps_live_text_and_undo() {
+        let mut app = App::headless();
+        let mut table = Table::new(Rect::new(0., 0., 80., 25.), 1, 2,
+            Some(Stroke::hairline(Color::BLACK)));
+        table.cells[0].text = vec![TextSpan::new("0012", "Arial", 10.)];
+        table.cells[1].fill = Some(Fill::Solid(Color::BLACK));
+        let id = app.new_shape(ShapeKind::Table(table)).expect("table");
+        app.select(vec![id]);
+        app.break_apart();
+        let ShapeKind::Group { children } = &app.doc().find_shape(id).expect("group").kind else {
+            panic!("expected table parts");
+        };
+        assert!(children.iter().any(|s| matches!(&s.kind, ShapeKind::Text { spans, .. }
+            if spans[0].text == "0012")));
+        assert!(children.iter().any(|s| matches!(s.kind, ShapeKind::Rect { .. })));
+        assert!(children.iter().any(|s| matches!(s.kind, ShapeKind::Path { .. })));
+        let ids: std::collections::HashSet<_> = children.iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), children.len());
+        assert!(!ids.contains(&id));
+        app.engine.undo().expect("undo");
+        assert!(matches!(app.doc().find_shape(id).expect("restored").kind, ShapeKind::Table(_)));
+        app.engine.redo().expect("redo");
+        assert!(matches!(app.doc().find_shape(id).expect("group").kind, ShapeKind::Group { .. }));
+    }
+
+    #[test]
     fn a_table_becomes_curves_with_its_cells_borders_and_text() {
         let mut app = App::headless();
         let border = Stroke::hairline(Color::BLACK);

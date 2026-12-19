@@ -29,6 +29,32 @@ pub fn is_spreadsheet(ext: &str) -> bool {
     EXTENSIONS.contains(&ext)
 }
 
+/// Keep worksheet coordinates, including blank rows. Never replace a full
+/// import with a truncated preview or silently drop anchored pictures.
+pub(crate) fn formatted_table(
+    bytes: &[u8], sheet: Option<&str>, range: &str, top_left: Point, fit: Option<Size>,
+) -> Option<Table> {
+    let view = tracedraw_io::xlsx::preview_selection(bytes, sheet, range).ok()?;
+    if view.clipped || !view.drawings.is_empty() || view.rows.is_empty()
+        || view.widths.is_empty() || view.heights_pt.is_empty() {
+        return None;
+    }
+    let mut table = crate::embed_file::workbook::table(view, Point::ZERO);
+    if let Some(room) = fit {
+        let scale = (room.width / table.rect.width()).min(room.height / table.rect.height()).min(1.);
+        if !scale.is_finite() || scale <= 0. { return None; }
+        for length in table.col_widths.iter_mut().chain(&mut table.row_heights) {
+            *length *= scale;
+        }
+        for span in table.cells.iter_mut().flat_map(|cell| &mut cell.text) {
+            span.size_pt *= scale;
+        }
+    }
+    table.rect = Rect::new(top_left.x, top_left.y, top_left.x, top_left.y);
+    table.refit();
+    Some(table)
+}
+
 /// Open embedded XLSX presentations as first-sheet tables when requested.
 /// Keep the attachment and the original shape's placement and identity.
 pub(crate) fn workbook_tables(doc: &mut Document) -> usize {
@@ -69,7 +95,8 @@ pub(crate) fn workbook_tables(doc: &mut Document) -> usize {
         } else {
             SIZE_PT
         };
-        let mut table = table_of(&rows, top_left, size);
+        let mut table = formatted_table(&bytes, None, "", top_left, Some(b.size()))
+            .unwrap_or_else(|| table_of(&rows, top_left, size));
         table.source_xlsx = Some(bytes);
         shape.kind = ShapeKind::Table(table);
         converted += 1;
@@ -232,7 +259,11 @@ pub fn document_from(
         }
         let mut part = vec![head.clone()];
         part.extend(chunk.iter().cloned());
-        let mut t = table_of(&part, Point::new(MARGIN, page.height - MARGIN), size_pt);
+        let top = Point::new(MARGIN, page.height - MARGIN);
+        let room = Size::new(page.width - 2. * MARGIN, page.height - 2. * MARGIN);
+        let mut t = source.as_deref().filter(|_| chunks.len() == 1)
+            .and_then(|bytes| formatted_table(bytes, None, "", top, Some(room)))
+            .unwrap_or_else(|| table_of(&part, top, size_pt));
         if chunks.len() == 1 {
             t.source_xlsx = source.clone();
         }
@@ -266,11 +297,10 @@ impl App {
         match read_sheet(path) {
             Ok((rows, source)) => {
                 let page = self.page_rect();
-                let mut t = table_of(
-                    &rows,
-                    Point::new(page.x0 + MARGIN, page.y1 - MARGIN),
-                    SIZE_PT,
-                );
+                let top = Point::new(page.x0 + MARGIN, page.y1 - MARGIN);
+                let mut t = source.as_deref()
+                    .and_then(|bytes| formatted_table(bytes, None, "", top, None))
+                    .unwrap_or_else(|| table_of(&rows, top, SIZE_PT));
                 t.source_xlsx = source;
                 let name = path
                     .file_stem()
@@ -413,6 +443,20 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows_from_bytes("csv", b"\n\n").is_err());
         assert!(rows_from_bytes("xlsx", b"not a zip").is_err());
+    }
+
+    #[test]
+    fn formatted_range_keeps_empty_cells_and_fits_its_bounds() {
+        let rows = vec![vec!["001".to_string(), "two".to_string()]];
+        let bytes = tracedraw_io::xlsx::write_rows_with_text_columns(&rows, &[], &[0]).expect("xlsx");
+        let top = Point::new(10., 60.);
+        let table = formatted_table(&bytes, None, "A1:C2", top, Some(Size::new(30., 20.)))
+            .expect("formatted range");
+        assert_eq!(table.cells.len(), 6);
+        assert_eq!(table.text_rows()[0][0], "001");
+        assert_eq!((table.rect.x0, table.rect.y1), (10., 60.));
+        assert!(table.rect.width() <= 30.0001 && table.rect.height() <= 20.0001);
+        assert!(formatted_table(b"invalid", None, "", top, None).is_none());
     }
 
     #[test]

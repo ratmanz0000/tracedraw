@@ -78,6 +78,14 @@ jobs:
               $filters += "$($Matches[1])::"
             }
           }
+          $io = @($files -match '^crates/io/')
+          if ($io.Count -and !($io -notmatch '^crates/io/src/xlsx(\.rs|/)')) {
+            $packages = @($packages | Where-Object { $_ -ne 'tracedraw-io' })
+            Invoke-ComponentTests tracedraw-io @('xlsx::')
+          }
+          if ($files -match '^(crates/io/src/xlsx|apps/tracedraw/src/(embed_file|embedded_spreadsheet|spreadsheet_import))') {
+            $filters += @('spreadsheet_import::','embed_file::','embedded_spreadsheet::','break_apart_table')
+          }
           if ($files -match '^crates/cdr-format/') { $packages += 'tracedraw-cdr' }
           if ($files -match '^vendor/kurbo/') { $packages += 'tracedraw-core' }
           if ($files -match '^crates/core/') { $filters += @('compact_move_history','undo_and_redo','pick_blocks') }

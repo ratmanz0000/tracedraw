@@ -57,7 +57,7 @@ fn column_mm(width: Option<f64>, digit: f64) -> f64 {
     px.max(1.0) * MM_PER_PIXEL
 }
 
-pub(super) fn table(view: Preview, center: Point) -> Table {
+pub(crate) fn table(view: Preview, center: Point) -> Table {
     let (height, width) = (view.heights_pt.len(), view.widths.len());
     let digit = digit_width(
         view.fonts
@@ -121,9 +121,10 @@ pub(super) fn table(view: Preview, center: Point) -> Table {
                 text,
                 view.fonts.get(style.font).or_else(|| view.fonts.first()),
             )];
-            if view.numeric.contains(&(r, c)) {
-                cell.align = TextAlign::Right;
-            }
+            cell.align = style.horizontal.unwrap_or_else(|| {
+                if view.numeric.contains(&(r, c)) { TextAlign::Right } else { TextAlign::Left }
+            });
+            cell.valign = style.vertical.unwrap_or(tracedraw_core::VerticalAlign::Bottom);
         }
         true
     });
@@ -153,12 +154,16 @@ mod tests {
         view.styles.push(tracedraw_io::xlsx::PreviewStyle {
             font: 0,
             fill: Some([40, 50, 60]),
+            horizontal: Some(TextAlign::Center),
+            vertical: Some(tracedraw_core::VerticalAlign::Center),
         });
         view.indices = vec![vec![0; 2]; 2];
         view.merges.push([0, 0, 0, 1]);
         let t = table(view, Point::new(50.0, 40.0));
         assert_eq!(t.cells.len(), 3);
         assert_eq!(t.cells[0].col_span, 2);
+        assert_eq!(t.cells[0].align, TextAlign::Center);
+        assert_eq!(t.cells[0].valign, tracedraw_core::VerticalAlign::Center);
         assert_eq!(t.cells[0].fill, Some(solid([40, 50, 60])));
         let s = &t.cells[0].text[0];
         assert_eq!(s.font_family, "Arial");

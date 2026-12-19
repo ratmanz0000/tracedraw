@@ -18,6 +18,18 @@ pub(crate) struct OpeningPreview {
     pub area: OnceLock<tracedraw_core::geometry::Rect>,
 }
 
+fn preview_side(free: u64) -> u32 {
+    // Budget up to 1/32 of available memory for three RGBA copies.
+    ((free / (32 * 12)) as f64).sqrt().clamp(1024., 2048.) as u32
+}
+
+#[test]
+fn opening_preview_tracks_memory_and_keeps_native_detail() {
+    assert_eq!(preview_side(0), 1024);
+    assert_eq!(preview_side(4 << 30), 2048);
+    assert!(preview_side(1 << 30) > 1600);
+}
+
 impl OpeningPreview {
     pub fn texture(&self, ctx: &egui::Context) -> &egui::TextureHandle {
         self.texture.get_or_init(|| {
@@ -35,8 +47,11 @@ impl OpeningPreview {
             let Some(mut pixels) = read() else {
                 return;
             };
-            if pixels.0.max(pixels.1) > 1024 {
-                pixels = tracedraw_core::file_preview::fitted(&pixels, 1024);
+            // Keep source detail for wide and high-DPI canvases. The preview
+            // has CPU, egui and GPU copies, so bound its area under pressure.
+            let side = preview_side(free_ram());
+            if pixels.0.max(pixels.1) > side {
+                pixels = tracedraw_core::file_preview::fitted(&pixels, side);
             }
             let (w, h, rgba) = &pixels;
             if *w == 0 || *h == 0 || rgba.len() != *w as usize * *h as usize * 4 {

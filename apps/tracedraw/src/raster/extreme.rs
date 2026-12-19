@@ -232,6 +232,19 @@ fn cached_marks_fill_only_the_exposed_strip_before_the_plain_bitmap() {
     assert_eq!((parts[2].id, parts[2].clip), (TextureId::Managed(3), rect(70., 100.)));
 }
 
+// Give completed native strips priority over projected older pictures.
+// Only subtract from the same plane. Transparent marks still need the
+// bitmap below them, and must never be blended with their older copy.
+fn native_strips(
+    layer: &Raster, pieces: &mut Vec<Piece>, view: &View, ppp: f32, viewport: Rect,
+) -> Vec<Rect> {
+    let Some((id, at, bands)) = layer.incoming(view, ppp) else { return Vec::new() };
+    let ready = opening_band_clips(viewport.intersect(at), true, None, bands);
+    let uv = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
+    pieces.extend(ready.iter().map(|&clip| Piece { id, at, clip, uv }));
+    ready
+}
+
 // Without a matching GPU front, a transparent vector band alone could
 // erase the map. Only replace the file picture where the bitmap is ready.
 fn opening_band_clips(
@@ -1390,7 +1403,8 @@ impl Direct {
             }
             if let Some((tex, at)) = picture {
                 let at = detail.align_pan_picture(tex, at, view, ppp);
-                let covered = detail.paint_other_pieces(tex, view, ppp, rect, &[], |id, at, clip| {
+                let ready = native_strips(detail, &mut background, view, ppp, rect);
+                let covered = detail.paint_other_pieces(tex, view, ppp, rect, &ready, |id, at, clip| {
                     background.push(Piece { id, at, clip, uv: detail.picture_uv(id) });
                 });
                 for clip in crate::canvas::outside(rect, &covered) {
@@ -1550,7 +1564,8 @@ impl Direct {
             let at = raster.align_pan_picture(tex, at, view, ppp);
             // A reused pan can have multiple textures. Paint each pixel only
             // once, otherwise translucent edges darken at strip boundaries.
-            let covered = raster.paint_other_pieces(tex, view, ppp, rect, &[], |id, at, clip| {
+            let ready = native_strips(raster, &mut background, view, ppp, rect);
+            let covered = raster.paint_other_pieces(tex, view, ppp, rect, &ready, |id, at, clip| {
                 background.push(Piece {
                     id,
                     at,

@@ -122,8 +122,15 @@ impl App {
         if !top_left.is_finite() {
             return Err("the presentation has no usable bounds".into());
         }
-        let rows = tracedraw_io::xlsx::read_range(workbook, worksheet, range)?;
-        let table = crate::spreadsheet_import::table_of(&rows, top_left, 10.0);
+        let table = match crate::spreadsheet_import::formatted_table(
+            workbook, Some(worksheet), range, top_left, Some(bounds.size()),
+        ) {
+            Some(table) => table,
+            None => {
+                let rows = tracedraw_io::xlsx::read_range(workbook, worksheet, range)?;
+                crate::spreadsheet_import::table_of(&rows, top_left, 10.0)
+            }
+        };
         self.engine
             .run_with_label(
                 &Command::SetShapeKind {

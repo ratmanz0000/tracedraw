@@ -2340,6 +2340,20 @@ impl Command {
                 let keep_holes = matches!(self, Command::BreakApartKeepHoles { .. });
                 let (layer_id, idx) = doc.locate(*shape)?;
                 let s = doc.shape(*shape)?.1.clone();
+                // Keep the table transform, effects, stacking position and
+                // attachment on the parent. Its local paint order is already
+                // defined by the same expansion used for rendering.
+                if !keep_holes && matches!(s.kind, ShapeKind::Table(_)) {
+                    if let Some(parts) = s.expand_table_cancellable(|| false) {
+                        if !parts.is_empty() {
+                            let children = parts.into_iter().map(|part| {
+                                part.with_fresh_ids(&mut || doc.ids_mut().shape())
+                            }).collect();
+                            doc.shape_mut(*shape)?.kind = ShapeKind::Group { children };
+                        }
+                    }
+                    return Ok(());
+                }
                 // A brush stroke: its band becomes a group of plain filled
                 // curves where it was, and its path a plain line right
                 // above it, keeping the object (a live test of 0.41: the
