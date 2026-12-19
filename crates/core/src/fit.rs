@@ -100,7 +100,7 @@ fn subpaths(path: &BezPath, tol: f64) -> Vec<(Vec<Point>, bool)> {
         }
         cur.clear();
     };
-    kurbo::flatten(
+    kurbo::flatten_for_fit(
         path.elements().iter().copied(),
         tol * 0.25,
         &mut |el| match el {

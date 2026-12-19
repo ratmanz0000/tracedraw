@@ -79,6 +79,7 @@ jobs:
             }
           }
           if ($files -match '^crates/cdr-format/') { $packages += 'tracedraw-cdr' }
+          if ($files -match '^vendor/kurbo/') { $packages += 'tracedraw-core' }
           if ($files -match '^crates/core/') { $filters += @('compact_move_history','undo_and_redo','pick_blocks') }
           if ($files -match '^apps/tracedraw/(lang/|src/ui/)') { $filters += @('every_language_covers','tip_audit::') }
           if ($files -match '^(vendor/(tiny-skia-extreme|raster-cache-extreme|png-extreme|tiff-extreme|kurbo)/|crates/render/|apps/tracedraw/src/(canvas|raster|extreme|gpu_fx))') {
@@ -97,17 +98,17 @@ jobs:
           if (!$filters.Count -and ($files -match '^(apps/tracedraw/|Cargo\.|vendor/)')) {
             $filters += @('a_window_whose_first_frame','every_language_covers','exact_zoom_return')
           }
-          foreach ($package in ($packages | Sort-Object -Unique)) { Invoke-ComponentTests $package }
+          foreach ($package in ($packages | Sort-Object -Unique -Descending)) { Invoke-ComponentTests $package }
           if ($filters.Count) { Invoke-ComponentTests tracedraw ($filters | Sort-Object -Unique) }
       - name: Full raster cache tests
         if: env.FULL == 'true'
         run: cargo test --locked --manifest-path vendor/raster-cache-extreme/Cargo.toml
       - name: Run the full workspace with Vello
         if: env.FULL == 'true'
-        run: cargo test --workspace --locked --features tracedraw/vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- --test-threads=2
+        run: cargo test --workspace --no-fail-fast --locked --features tracedraw/vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- --test-threads=2
 
   desktop:
-    if: github.repository == 'ratmanz0000/tracedraw' && github.event_name != 'schedule' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/codex/matrix-windows-14' && !startsWith(github.event.head_commit.message, '[tests only]')))
+    if: github.repository == 'ratmanz0000/tracedraw' && github.event_name != 'schedule' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref == 'refs/heads/codex/matrix-windows-14' && !startsWith(github.event.head_commit.message, '[tests only]')))
     runs-on: windows-2022
     timeout-minutes: 120
     env:

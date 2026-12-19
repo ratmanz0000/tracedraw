@@ -750,6 +750,24 @@ fn flatten_short(c: CubicBez, tol: f64, depth: u8, emit: &mut impl FnMut(PathEl)
 pub fn flatten(
     path: impl IntoIterator<Item = PathEl>,
     tolerance: f64,
+    callback: impl FnMut(PathEl),
+) {
+    flatten_impl::<true>(path, tolerance, callback);
+}
+
+/// Sample by curvature for repeated curve fitting. A display shortcut can
+/// satisfy a pixel error bound but change the weights in a least-squares fit.
+pub fn flatten_for_fit(
+    path: impl IntoIterator<Item = PathEl>,
+    tolerance: f64,
+    callback: impl FnMut(PathEl),
+) {
+    flatten_impl::<false>(path, tolerance, callback);
+}
+
+fn flatten_impl<const DISPLAY: bool>(
+    path: impl IntoIterator<Item = PathEl>,
+    tolerance: f64,
     mut callback: impl FnMut(PathEl),
 ) {
     let sqrt_tol = tolerance.sqrt();
@@ -767,7 +785,7 @@ pub fn flatten(
             }
             PathEl::QuadTo(p1, p2) => {
                 if let Some(p0) = last_pt {
-                    if chord_fits::<false>(p0, p1, p1, p2, tolerance) {
+                    if DISPLAY && chord_fits::<false>(p0, p1, p1, p2, tolerance) {
                         callback(PathEl::LineTo(p2));
                         last_pt = Some(p2);
                         continue;
@@ -788,7 +806,7 @@ pub fn flatten(
             }
             PathEl::CurveTo(p1, p2, p3) => {
                 if let Some(p0) = last_pt {
-                    if chord_fits::<true>(p0, p1, p2, p3, tolerance) {
+                    if DISPLAY && chord_fits::<true>(p0, p1, p2, p3, tolerance) {
                         callback(PathEl::LineTo(p3));
                         last_pt = Some(p3);
                         continue;
@@ -804,7 +822,7 @@ pub fn flatten(
                     // At depth four, 0.75 * 320 / 256 leaves 6.25% slack.
                     // Avoid subdivision at offsets too large for this tolerance.
                     let bound = tolerance * 320.0;
-                    if bound > 0.0
+                    if DISPLAY && bound > 0.0
                         && (bound * bound).is_finite()
                         && p0.x.abs() + p0.y.abs() + first.x.abs() + first.y.abs()
                             < tolerance * 1e12
