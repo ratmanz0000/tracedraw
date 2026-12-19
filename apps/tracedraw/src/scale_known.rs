@@ -143,6 +143,7 @@ impl App {
             self.status = e.to_string();
             return false;
         }
+        self.scale_effects_after(&cmds);
         self.select(others);
         true
     }
@@ -289,5 +290,48 @@ mod tests {
         app.select(vec![photo]);
         assert!(!app.can_scale_known());
         assert!(!app.scale_to_known(10.0, false, false));
+    }
+
+    #[test]
+    fn effects_scale_with_the_object_when_asked() {
+        let mut app = App::headless();
+        let square = || ShapeKind::Rect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            radius: 0.0,
+            corners: None,
+        };
+        // The one Scale to Known Size measures, then the one with a shadow.
+        let reference = app.new_shape(square()).expect("reference");
+        let id = app.new_shape(square()).expect("rect");
+        app.select(vec![id]);
+        app.run(Command::SetShadow {
+            shapes: vec![id],
+            shadow: Some(Default::default()),
+        });
+        let blur = |app: &App| {
+            app.doc()
+                .find_shape(id)
+                .and_then(|s| s.shadow)
+                .expect("shadow")
+                .blur
+        };
+        let double = Affine::scale(2.0);
+        // Off at first: the shadow keeps its measures.
+        app.transform_selection(double);
+        assert_eq!(blur(&app), 1.5);
+        app.settings.effects_scale_with_object = true;
+        app.transform_selection(double);
+        assert_eq!(blur(&app), 3.0);
+        // A move leaves it, and one Undo takes back a resize with it.
+        app.transform_selection(Affine::translate((5.0, 0.0)));
+        assert_eq!(blur(&app), 3.0);
+        app.transform_selection(double);
+        assert_eq!(blur(&app), 6.0);
+        app.engine.undo().expect("undo");
+        assert_eq!(blur(&app), 3.0);
+        // Scale to Known Size resizes by a batch of its own.
+        app.select(vec![reference, id]);
+        assert!(app.scale_to_known(20.0, false, true));
+        assert_eq!(blur(&app), 6.0);
     }
 }

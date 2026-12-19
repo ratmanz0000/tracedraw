@@ -245,6 +245,11 @@ pub fn settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) {
             row(ui, "", |ui| {
                 check(ui, &mut s.draw_sheets, "tracecut.draw_sheets")
             });
+            if !s.into_shape {
+                row(ui, "", |ui| {
+                    check(ui, &mut s.keep_position, "tracecut.nest_keep_position")
+                });
+            }
             output(ui, units, s.sheet.roll, &mut s.output);
         }
         ToolId::RectNesting => {

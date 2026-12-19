@@ -216,6 +216,10 @@ pub struct PdfOptions {
     pub text: PdfText,
     /// Bitmap resolution and compression (#550).
     pub images: PdfImages,
+    /// A plain PDF (no standard) carries `output_profile` as its output
+    /// intent, the colour space its colours are meant in (#6566). Off:
+    /// a plain PDF carries no profile, as before.
+    pub embed_profile: bool,
 }
 
 /// What went into a file besides the drawing: its fonts.
@@ -3433,6 +3437,19 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         // AES-256 (revision 6) came with PDF 1.7, extension level 8.
         catalog.push_str(" /Extensions << /ADBE << /BaseVersion /1.7 /ExtensionLevel 8 >> >>");
     }
+    if std_ == PdfStandard::None && opts.embed_profile {
+        if let Some(icc) = opts.output_profile.as_deref().filter(|i| icc_channels(i) > 0) {
+            let condition = profile_condition(icc);
+            let n = icc_channels(icc);
+            let id = pdf.stream(&format!("/N {n}"), icc);
+            let intent = pdf.add_str(format!(
+                "<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier {} /Info {} /DestOutputProfile {id} 0 R >>",
+                pdf_text_any(&condition),
+                pdf_text_any(&condition),
+            ));
+            let _ = write!(catalog, " /OutputIntents [{intent} 0 R]");
+        }
+    }
     if std_ != PdfStandard::None {
         let profile = output_profile(opts, doc);
         let condition = if !opts.output_condition.trim().is_empty() {
@@ -5682,6 +5699,19 @@ mod pdfx_tests {
         // A plain PDF still has no output intent.
         let text = pdfx(&doc, PdfOptions::default());
         assert!(!text.contains("/OutputIntents"));
+        // #6566: unless it is to carry its profile.
+        let text = pdfx(
+            &doc,
+            PdfOptions {
+                embed_profile: true,
+                output_profile: Some(tracedraw_core::icc::srgb_icc_bytes()),
+                ..Default::default()
+            },
+        );
+        assert!(text.contains("/OutputIntents"));
+        assert!(text.contains("/GTS_PDFA1"));
+        assert!(text.contains("/N 3"));
+        assert!(text.contains("(sRGB IEC61966-2.1)"));
     }
 
     #[test]

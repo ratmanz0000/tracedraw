@@ -245,7 +245,8 @@ pub fn store_install() -> bool {
 
 /// The Android app is updated by Google Play, whose policy refuses an app
 /// that downloads code of its own: it never asks GitHub for a release and
-/// never asks at its first start whether to.
+/// never asks at its first start whether to; a copy from the APK may only
+/// be told of one when its owner ticks that ([`apk_notice`], #6577).
 #[cfg(target_os = "android")]
 pub fn store_install() -> bool {
     true
@@ -253,6 +254,27 @@ pub fn store_install() -> bool {
 
 #[cfg(not(any(windows, target_os = "android")))]
 pub fn store_install() -> bool {
+    false
+}
+
+/// Whether this copy may tell of a newer release itself (#6577): an
+/// Android copy installed by hand from the release page's APK, which no
+/// store updates, when Options > Global > General has `notice` ticked. It
+/// only asks GitHub what the newest release is and shows the update card,
+/// whose button opens the release page; it never downloads anything.
+pub fn apk_notice(notice: bool) -> bool {
+    notice && apk_install()
+}
+
+/// An Android copy that Google Play did not install (the APK of the
+/// release page); never on other systems.
+#[cfg(target_os = "android")]
+pub fn apk_install() -> bool {
+    !crate::android::installer::from_play()
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn apk_install() -> bool {
     false
 }
 
@@ -2231,7 +2253,7 @@ mod tests {
         }
         // The x86_64 setup removes a 32-bit copy installed for all users
         // before its files go in, so the two do not stay side by side.
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         assert!(iss.contains("procedure RemoveOld32BitCopy;"));
         assert!(iss.contains("#if Arch == \"x86_64\"\n    RemoveOld32BitCopy;\n#endif\n    MoveAsideInUse"));
         assert!(iss.contains("french.Use64Setup="));
@@ -2288,7 +2310,7 @@ mod tests {
     #[test]
     fn the_release_builds_the_32_bit_windows_files() {
         let ci = include_str!("../../../.github/workflows/build.yml");
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         let cargo = include_str!("../../../.cargo/config.toml");
         assert!(ci.contains("target: i686-pc-windows-msvc"));
         assert!(ci.contains(r#"$arch = if ("${{ matrix.target }}" -like "i686-*") { "x86" }"#));
@@ -2787,7 +2809,7 @@ mod tests {
                 r"/LOG=C:\Users\Ana Maria\Temp\TraceDraw-0.29.0-setup.log"
             ]
         );
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         assert!(
             iss.contains("{param:relaunch|0}"),
             "tracedraw.iss reads /relaunch"
@@ -3502,7 +3524,7 @@ mod tests {
     /// running version tells that the update did not finish.
     #[test]
     fn an_update_held_up_by_a_file_in_use_goes_on_or_says_so() {
-        let iss = include_str!("../../../packaging/windows/tracedraw.iss");
+        let iss = include_str!("../../../packaging/windows/tracedraw.iss").replace("\r\n", "\n");
         assert!(iss.contains("CloseApplicationsFilter=*.exe\n"));
         assert!(iss.contains("if CurStep = ssInstall then\n  begin\n"));
         assert!(iss.contains("    MoveAsideInUse('tracedraw_thumbnailer.dll');\n  end"));

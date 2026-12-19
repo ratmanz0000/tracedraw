@@ -11882,14 +11882,17 @@ fn transparencies_go_into_the_record_and_fill_alphas_from_16() {
     }
 }
 
-/// #5852: a version 16+ graded transparency record holds no box, the
-/// object's own fill at byte 33 and the greys' fill at 105, 0 at 9 and
-/// -1 at 57, as the version 23 file of #5852 the program that reads the
-/// files saved holds them. The greys' number at 33 and the object's page
-/// box (#5399) left the object opaque in that program. A uniform record
-/// has no box either (the version 24 file of #1706).
+/// #6407: a version 16+ graded transparency record holds no box, -1 at
+/// byte 33, no points and the greys' fill at 105, 0 at 9 and -1 at 57;
+/// the greys' fill holds the run in the object's box (the block tagged
+/// 1700, 0 before its alphas), as the version 23 file of #6407 the
+/// program that reads the files saved holds them. The greys' number at
+/// 33 with the page box (#5399), then the object's own fill there with
+/// the points in the record (#5852), left the object opaque in that
+/// program. A uniform record has no box either (the version 24 file of
+/// #1706).
 #[test]
-fn a_graded_transparency_record_names_the_object_fill() {
+fn a_graded_transparency_record_keeps_its_run_in_the_greys_fill() {
     use tracedraw_core::live::{Effect, MergeMode};
     let mut doc = Document::new("w", Size::new(210.0, 297.0));
     let mut ids = doc.ids().clone();
@@ -11924,11 +11927,15 @@ fn a_graded_transparency_record_names_the_object_fill() {
     doc.set_ids(ids);
     let i32_at = |r: &[u8], at: usize| i32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("i32"));
     let u32_at = |r: &[u8], at: usize| u32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("u32"));
-    for v in [17u16, 27] {
+    for v in [17u16, 23, 27] {
         let bytes = document_to_cdr_version(&doc, v);
         let (_, tree, riff) = chunk_ids(&bytes);
         let mut objects: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut fills: Vec<Vec<u8>> = Vec::new();
         tree.root.walk(&mut |c, _| {
+            if c.is(b"fild") {
+                fills.push(tree.data(&riff, c).to_vec());
+            }
             if c.is(b"loda") {
                 let args = loda_args(tree.data(&riff, c));
                 let fill = args.iter().find(|(ty, _)| *ty == 20).map_or(0, |(_, b)| {
@@ -11952,10 +11959,44 @@ fn a_graded_transparency_record_names_the_object_fill() {
                 continue;
             }
             assert_eq!(i32_at(r, 57), -1, "{v}");
-            let (own, greys) = (u32_at(r, 33), u32_at(r, 105));
-            assert!(*object_fill != 0 && own == *object_fill, "{v}: {own} {object_fill}");
-            assert!(greys != 0 && greys != own, "{v}: {greys}");
+            assert_eq!(u32_at(r, 33), u32::MAX, "{v}");
+            let points: Vec<i32> = (0..4).map(|k| i32_at(r, 41 + 4 * k)).collect();
+            assert_eq!(points, [0, 0, 0, 0], "{v}: no points");
+            let greys = u32_at(r, 105);
+            assert!(greys != 0 && greys != *object_fill, "{v}: {greys}");
+            let fill = fills
+                .iter()
+                .find(|f| u32::from_le_bytes(f[..4].try_into().expect("id")) == greys)
+                .unwrap_or_else(|| panic!("{v}: fill {greys} written"));
+            // The block of the run: tag 1700, 90 bytes for two colours,
+            // its eight doubles then 0 (no clear colour).
+            let at = fill
+                .windows(8)
+                .position(|w| w == [0xa4, 6, 0, 0, 90, 0, 0, 0])
+                .unwrap_or_else(|| panic!("{v}: no run block {fill:02x?}"));
+            let flag = u32::from_le_bytes(fill[at + 8 + 64..at + 8 + 68].try_into().expect("u32"));
+            assert_eq!(flag, 0, "{v}");
         }
+        // The mask opens running where it was: white at the top edge.
+        let (back, _) = crate::open_bytes(&without_own_members(&bytes), "back").expect("reads back");
+        let top = &back.pages[0].layers[0].shapes[0];
+        let b = top.page_path().bounding_box();
+        let mask = top
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Transparency {
+                    mask: Fill::Fountain(f),
+                    ..
+                } => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{v}: no mask"));
+        let at = |y: f64| {
+            let t = mask.param_at(b, Point::new(b.center().x, y)).unwrap_or(f64::NAN);
+            mask.color_at(t.clamp(0.0, 1.0)).luminance()
+        };
+        assert!(at(b.y1) > 0.9 && at(b.y0) < 0.1, "{v}: {} {}", at(b.y1), at(b.y0));
     }
 }
 
@@ -12431,9 +12472,11 @@ fn a_scaled_objects_run_lies_in_its_records_box_from_13_to_15() {
 }
 
 /// #6053: from version 16 a uniform transparency record names a black
-/// uniform fill of its own at 105, with 0 before the percent, as the
-/// version 27 file of the issue holds them: the object's own fill was
-/// written there, and the program reading the file showed it opaque.
+/// uniform fill of its own at 105, as the version 27 file of the issue
+/// holds them: the object's own fill was written there, and the program
+/// reading the file showed it opaque. Before the percent, 0 in version
+/// 27 as that file holds it, -1 before as the version 23 file of #6407
+/// does.
 #[test]
 fn a_uniform_transparency_names_a_black_fill_from_16() {
     let mut doc = Document::new("w", Size::new(210.0, 297.0));
@@ -12470,7 +12513,7 @@ fn a_uniform_transparency_names_a_black_fill_from_16() {
         });
         assert_eq!(records.len(), 1, "{v}");
         let r = &records[0];
-        assert_eq!(u32_at(r, 57), 0, "{v}");
+        assert_eq!(u32_at(r, 57), if v >= 27 { 0 } else { u32::MAX }, "{v}");
         let id = u32_at(r, 105);
         let fill = fills
             .iter()

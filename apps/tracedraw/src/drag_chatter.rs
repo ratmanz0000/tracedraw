@@ -176,6 +176,7 @@ impl DragChatter {
         }
         self.pressed_at = None;
         self.moved = false;
+        self.detached = false;
     }
 }
 
@@ -198,6 +199,38 @@ mod tests {
 
     fn presses(events: &[Event]) -> Vec<bool> {
         events.iter().filter_map(|e| primary(e).map(|p| p.0)).collect()
+    }
+
+    /// #6686: the pointer leaves the window (or the window loses focus)
+    /// during a drag and the button is let go after: that release reaches
+    /// egui once, at once, and nothing is left held; a press after it is
+    /// a new press.
+    #[test]
+    fn a_release_after_the_pointer_left_ends_the_drag() {
+        for gone in [Event::PointerGone, Event::WindowFocused(false)] {
+            let mut f = DragChatter::default();
+            let mut ev = vec![button(10.0, 10.0, true)];
+            f.filter(&mut ev, 0.0);
+            assert_eq!(presses(&ev), [true]);
+            let mut ev = vec![moved(40.0, 25.0)];
+            f.filter(&mut ev, 0.016);
+            let mut ev = vec![gone.clone()];
+            f.filter(&mut ev, 0.032);
+            let mut ev = vec![button(45.0, 30.0, false)];
+            let wait = f.filter(&mut ev, 0.048);
+            assert_eq!(presses(&ev), [false], "{gone:?}");
+            assert!(wait.is_none());
+            let mut ev = Vec::new();
+            assert!(f.filter(&mut ev, 0.3).is_none());
+            assert!(ev.is_empty());
+            // Left with the button down and pressed again on coming back
+            // (the release was never seen): the new press goes through.
+            let mut ev = vec![button(10.0, 10.0, true), gone.clone()];
+            f.filter(&mut ev, 0.4);
+            let mut ev = vec![button(12.0, 12.0, true)];
+            f.filter(&mut ev, 0.5);
+            assert_eq!(presses(&ev), [true], "{gone:?}");
+        }
     }
 
     /// A pen that lifts for an instant in the middle of a drag: egui sees

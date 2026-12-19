@@ -44,6 +44,15 @@ impl MacroProject {
         &self.project.name
     }
 
+    /// The name of its copy's file, which tells it from the others in
+    /// every session.
+    pub fn file_name(&self) -> String {
+        self.file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
     /// The modules for the compiler (those with code).
     pub fn modules(&self) -> Vec<vba::Module> {
         self.project

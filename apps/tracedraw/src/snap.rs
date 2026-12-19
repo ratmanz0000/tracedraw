@@ -1048,7 +1048,14 @@ impl App {
                     );
                     continue;
                 }
-                self.page_target_geometry(sh, &mut g);
+                if long_outline(sh) {
+                    let pieces = self.snap_pieces_of(sh);
+                    g.extend(pieces.0.iter()
+                        .filter(|(bounds, _)| bounds.inflate(tol, tol).contains(p))
+                        .map(|(_, piece)| piece.clone()));
+                } else {
+                    self.page_target_geometry(sh, &mut g);
+                }
             }
         }
         g

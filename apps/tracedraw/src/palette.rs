@@ -160,6 +160,56 @@ pub fn default_cmyk() -> Vec<(String, Color)> {
     v
 }
 
+/// The name `name` shown in the interface's language when it is a
+/// built-in default palette's name for `c` ("White" reads "Branco" in
+/// Portuguese, #6395). Names of the user's, of the document palette given
+/// by hand and of spot inks stay as they are, and so does every name kept
+/// in a file: only what is shown changes.
+pub fn shown_color_name(name: &str, c: Color) -> String {
+    if !is_default_swatch(name, c) {
+        return name.to_string();
+    }
+    if let Some(n) = name
+        .strip_suffix("% Black")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return crate::i18n::trf("palette_color.pct_black", &[("n", n)]);
+    }
+    let key = format!("palette_color.{}", color_name_slug(name));
+    let shown = crate::i18n::tr(&key);
+    if shown == key {
+        name.to_string()
+    } else {
+        shown
+    }
+}
+
+/// "Dark Navy Blue" as the end of its i18n key: "dark_navy_blue".
+fn color_name_slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Whether `name` and `c` are a swatch of the default CMYK or RGB palette.
+fn is_default_swatch(name: &str, c: Color) -> bool {
+    static SWATCHES: std::sync::OnceLock<Vec<(String, Color)>> = std::sync::OnceLock::new();
+    SWATCHES
+        .get_or_init(|| {
+            let mut v = default_cmyk();
+            v.extend(default_rgb());
+            v
+        })
+        .iter()
+        .any(|(n, sc)| n == name && *sc == c)
+}
+
 /// The last swatch of [`default_cmyk`]: C100 M100 Y100 K100 (#3666).
 pub const REGISTRATION_BLACK: &str = "Registration Black";
 
@@ -1304,6 +1354,32 @@ mod tests {
             assert_eq!(*c, want, "{name}");
         }
         assert!(builtin_palettes().iter().any(|q| q.key == "palette.open_spot"));
+    }
+
+    /// #6395: every name of the default palettes has its translation key,
+    /// a built-in swatch's name is shown through it, and a name of the
+    /// user's (even "White" on another colour) stays as typed.
+    #[test]
+    fn default_palette_names_are_shown_in_the_interface_language() {
+        for (name, c) in default_cmyk().into_iter().chain(default_rgb()) {
+            if name.ends_with("% Black") {
+                assert_eq!(shown_color_name(&name, c), name);
+                continue;
+            }
+            let key = format!("palette_color.{}", color_name_slug(&name));
+            assert_ne!(crate::i18n::tr(&key), key, "{name} has no key");
+            assert_eq!(shown_color_name(&name, c), name, "English shows {name}");
+        }
+        assert_eq!(color_name_slug("Dark Navy Blue"), "dark_navy_blue");
+        assert_eq!(shown_color_name("White", Color::rgb8(250, 250, 250)), "White");
+        assert_eq!(shown_color_name("My White", Color::WHITE), "My White");
+        crate::i18n::with_thread_language("pt-BR", || {
+            let white = default_cmyk().into_iter().find(|(n, _)| n == "White").expect("white");
+            assert_eq!(shown_color_name(&white.0, white.1), "Branco");
+            let grey = default_cmyk().into_iter().find(|(n, _)| n == "90% Black").expect("90%");
+            assert_eq!(shown_color_name(&grey.0, grey.1), "90% Preto");
+            assert_eq!(shown_color_name("White", Color::rgb8(250, 250, 250)), "White");
+        });
     }
 
     /// The default palette follows its rule: the basics first (what the

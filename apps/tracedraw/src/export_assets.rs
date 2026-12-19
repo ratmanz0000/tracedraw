@@ -110,14 +110,57 @@ pub fn target_paths(assets: &[ExportAsset], folder: &Path) -> Vec<(usize, PathBu
     out
 }
 
+/// Where the guidelines cut `area`: its left edge, the vertical
+/// guidelines strictly inside it and its right edge, in order, and the
+/// same from top to bottom for the horizontal ones (#6570). Hidden and
+/// angled guidelines, and ones within a hundredth of a millimetre of an
+/// edge or of each other, are left out.
+pub fn guide_cuts(
+    guides: &[tracedraw_core::document::Guide],
+    area: tracedraw_core::geometry::Rect,
+) -> (Vec<f64>, Vec<f64>) {
+    use tracedraw_core::document::GuideLine;
+    const NEAR: f64 = 0.01;
+    let mut xs = vec![area.x0, area.x1];
+    let mut ys = vec![area.y0, area.y1];
+    for g in guides.iter().filter(|g| !g.hidden) {
+        let (v, lo, hi, list) = match g.line {
+            GuideLine::Vertical { x } => (x, area.x0, area.x1, &mut xs),
+            GuideLine::Horizontal { y } => (y, area.y0, area.y1, &mut ys),
+            GuideLine::Angled { .. } => continue,
+        };
+        if v.is_finite() && v > lo + NEAR && v < hi - NEAR {
+            list.push(v);
+        }
+    }
+    for list in [&mut xs, &mut ys] {
+        list.sort_by(f64::total_cmp);
+        list.dedup_by(|a, b| (*a - *b).abs() < NEAR);
+    }
+    (xs, ys)
+}
+
 impl App {
     /// Add every page as an asset (pages already listed are skipped).
     pub fn add_page_assets(&mut self) {
+        self.add_page_assets_where(None);
+    }
+
+    /// Add only the page being viewed as an asset (#6541), unless it is
+    /// listed already.
+    pub fn add_current_page_asset(&mut self) {
+        let page = self.page;
+        self.add_page_assets_where(Some(page));
+    }
+
+    /// Add the pages as assets, or only `only` when given.
+    fn add_page_assets_where(&mut self, only: Option<PageId>) {
         let pages: Vec<(PageId, String)> = self
             .doc()
             .pages
             .iter()
             .enumerate()
+            .filter(|(_, p)| only.is_none_or(|id| p.id == id))
             .map(|(i, p)| {
                 let name = if p.name.trim().is_empty() {
                     crate::i18n::trf("doc.page_n", &[("n", &(i + 1).to_string())])
@@ -227,6 +270,60 @@ impl App {
                         checked: true,
                     });
                 }
+            }
+        }
+    }
+
+    /// Add Slices by guidelines (#6570): the area of the selected
+    /// objects (the page when nothing is selected) cut where the
+    /// horizontal and vertical guidelines shown on the page cross it, each
+    /// piece an asset named by its row and column, as a carousel of cards
+    /// laid out side by side and exported to one folder. Angled and hidden
+    /// guidelines do not cut. With no guideline across the area it is one
+    /// slice.
+    pub fn add_guide_slice_assets(&mut self) {
+        let area = if self.selection.is_empty() {
+            self.page_rect()
+        } else {
+            let shapes = self.selected_shapes();
+            let mut b: Option<tracedraw_core::geometry::Rect> = None;
+            for s in &shapes {
+                let r = self.own_visual_bounds(s);
+                b = Some(b.map_or(r, |b| b.union(r)));
+            }
+            match b {
+                Some(b) => b,
+                None => return,
+            }
+        };
+        if area.width() <= 1e-6 || area.height() <= 1e-6 {
+            return;
+        }
+        let mut guides = self.page_guides();
+        guides.extend(self.other_guides_on_page());
+        let (xs, ys) = guide_cuts(&guides, area);
+        let name = crate::i18n::tr("export_docker.slice");
+        let (rows, cols) = (ys.len() - 1, xs.len() - 1);
+        for r in 0..rows {
+            for c in 0..cols {
+                let rect = tracedraw_core::geometry::Rect::new(xs[c], ys[r], xs[c + 1], ys[r + 1]);
+                let n = self.export_assets.assets.len() + 1;
+                let label = if rows * cols > 1 {
+                    format!("{name} {}-{}", r + 1, c + 1)
+                } else {
+                    format!("{name} {n}")
+                };
+                self.export_assets.assets.push(ExportAsset {
+                    name: label,
+                    source: AssetSource::Area {
+                        page: self.page,
+                        rect,
+                    },
+                    format: self.export_assets.format,
+                    dpi: self.export_assets.dpi,
+                    color_mode: self.export_assets.color_mode,
+                    checked: true,
+                });
             }
         }
     }
@@ -460,6 +557,20 @@ mod tests {
         );
     }
 
+    /// #6541: Add Current Page lists only the page being viewed, once.
+    #[test]
+    fn add_current_page_lists_only_the_page_in_view() {
+        let mut app = App::headless();
+        app.add_page();
+        let now = app.page;
+        app.add_current_page_asset();
+        app.add_current_page_asset();
+        assert_eq!(app.export_assets.assets.len(), 1);
+        assert_eq!(app.export_assets.assets[0].source, AssetSource::Page(now));
+        app.add_page_assets();
+        assert_eq!(app.export_assets.assets.len(), 2);
+    }
+
     #[test]
     fn pages_and_a_selection_export_together_to_one_folder() {
         let mut app = App::headless();
@@ -604,5 +715,70 @@ mod tests {
         app.add_slice_assets(2, 2);
         assert_eq!(app.export_assets.assets.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Add Slices by guidelines (#6570): with nothing selected the page
+    /// is cut where its vertical and horizontal guidelines cross it, a
+    /// hidden or angled one does not cut, and a selection's area is cut
+    /// by the guidelines inside it alone.
+    #[test]
+    fn slices_by_guides_cut_the_page_or_the_selection_at_the_guidelines() {
+        use tracedraw_core::document::{Guide, GuideLine};
+        let mut app = App::headless();
+        let page = app.page_rect();
+        let third = page.width() / 3.0;
+        app.add_guide(Guide::vertical(third));
+        app.add_guide(Guide::vertical(2.0 * third));
+        app.add_guide(Guide::horizontal(page.height() / 2.0));
+        let mut hidden = Guide::vertical(page.width() * 0.9);
+        hidden.hidden = true;
+        app.add_guide(hidden);
+        app.add_guide(Guide::from(GuideLine::Angled {
+            x: 10.0,
+            y: 10.0,
+            angle: 30.0,
+        }));
+        app.select(Vec::new());
+        app.export_assets = ExportAssets::new();
+        app.add_guide_slice_assets();
+        let names: Vec<_> = app
+            .export_assets
+            .assets
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            ["Slice 1-1", "Slice 1-2", "Slice 1-3", "Slice 2-1", "Slice 2-2", "Slice 2-3"]
+        );
+        let AssetSource::Area { rect: r, .. } = app.export_assets.assets[1].source else {
+            panic!("an area");
+        };
+        assert!((r.x0 - third).abs() < 1e-6 && (r.x1 - 2.0 * third).abs() < 1e-6, "{r:?}");
+        assert!(r.y0.abs() < 1e-6 && (r.y1 - page.height() / 2.0).abs() < 1e-6, "{r:?}");
+        // A selection lying between the guidelines is one slice.
+        let layer = app.active_layer().expect("a layer");
+        let id = app.engine.new_shape_id();
+        let mut s = tracedraw_core::Shape::new(
+            id,
+            tracedraw_core::ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(1.0, 1.0, third - 1.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        s.stroke = None;
+        app.run(tracedraw_core::Command::AddShape { layer, shape: s });
+        app.select(vec![id]);
+        app.export_assets = ExportAssets::new();
+        app.add_guide_slice_assets();
+        assert_eq!(app.export_assets.assets.len(), 1);
+        assert_eq!(app.export_assets.assets[0].name, "Slice 1");
+        // The plain Add Slices is as it was: nothing selected, nothing added.
+        app.select(Vec::new());
+        app.export_assets = ExportAssets::new();
+        app.add_slice_assets(2, 2);
+        assert!(app.export_assets.assets.is_empty());
+        assert!(!App::headless().slice_by_guides, "off unless ticked");
     }
 }

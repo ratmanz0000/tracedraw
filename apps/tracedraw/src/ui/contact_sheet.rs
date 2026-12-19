@@ -117,8 +117,9 @@ impl Default for ContactSheet {
 /// Most cells across, and most rows.
 pub const MAX_COLUMNS: u32 = 50;
 
-/// Most files a folder gives one sheet.
-pub const MAX_FOLDER_FILES: usize = 2000;
+/// Most files a folder gives one sheet (#6677: 2000 cut a folder of
+/// 4176 icons at the 20th page).
+pub const MAX_FOLDER_FILES: usize = 20_000;
 
 /// One cell of the sheet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1205,6 +1206,18 @@ mod tests {
                 .expect("png");
         }
         dir
+    }
+
+    #[test]
+    fn a_folder_of_thousands_of_icons_gives_them_all() {
+        let dir = std::env::temp_dir().join(format!("td-cs-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for i in 0..4176 {
+            std::fs::write(dir.join(format!("icon-{i:05}.svg")), b"<svg/>").expect("svg");
+        }
+        let all = folder_files_of(&dir, false, "");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(all.len(), 4176);
     }
 
     #[test]

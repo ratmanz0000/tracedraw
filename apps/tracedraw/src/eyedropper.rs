@@ -547,7 +547,8 @@ impl App {
                 return i.name.clone();
             }
         }
-        crate::ui::palette::name_of(self, c)
+        // A built-in palette's name in the interface's language (#6395).
+        crate::palette::shown_color_name(&crate::ui::palette::name_of(self, c), c)
     }
 
     /// The document palette's eyedropper clicked at `p`: the colour
@@ -1702,7 +1703,30 @@ impl App {
             if self.settings.eyedropper_pick_after_apply && !self.eyedropper_screen {
                 self.set_tool(crate::tools::Tool::Pick);
             }
+            // One colour taken by the One-Shot Color Eyedropper (#6565):
+            // the tool used before it comes back.
+            if self.eyedropper_one_shot && self.tool == crate::tools::Tool::ColorEyedropper {
+                let back = match self.previous_tool {
+                    crate::tools::Tool::ColorEyedropper => crate::tools::Tool::Pick,
+                    t => t,
+                };
+                self.set_tool(back);
+            }
         }
+        self.eyedropper_one_shot = false;
+    }
+
+    /// The One-Shot Color Eyedropper command (#6565, no shortcut at
+    /// first): the Color Eyedropper, sampling, for one colour. A click on
+    /// the drawing (or pressed in the window and let go anywhere on the
+    /// screen, where the system lets the screen be read) gives the
+    /// selection that colour as its fill, Shift+click as its outline, and
+    /// the tool used before comes back. With nothing selected the colour
+    /// is kept for Apply, as the Color Eyedropper does.
+    pub fn one_shot_eyedropper(&mut self) {
+        self.docker_eyedropper();
+        self.eyedropper_one_shot = true;
+        self.status = crate::i18n::tr("menu.tools.one_shot_eyedropper_desc");
     }
 
     /// The Color docker's eyedropper button: the Color Eyedropper tool,
@@ -3465,6 +3489,36 @@ mod tests {
         assert_ne!(c, Color::rgb8(255, 0, 0), "{c:?}");
         let [r, g, bl] = c.to_rgb8();
         assert!(r > 240 && g > 240 && bl > 240, "{c:?}");
+    }
+
+    /// #6565: the One-Shot Color Eyedropper takes one colour from the
+    /// drawing for the selection's fill (Shift: its outline) and the tool
+    /// used before comes back; another tool chosen meanwhile ends it.
+    #[test]
+    fn the_one_shot_eyedropper_colours_the_selection_and_goes_back() {
+        let mut app = App::headless();
+        let a = rect(&mut app, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let b = rect(&mut app, Rect::new(20.0, 0.0, 30.0, 10.0));
+        let red = Color::rgb8(200, 10, 10);
+        app.run(Command::SetFill {
+            shapes: vec![a],
+            fill: Fill::Solid(red),
+        });
+        app.select(vec![b]);
+        app.set_tool(crate::tools::Tool::Rectangle);
+        app.one_shot_eyedropper();
+        assert_eq!(app.tool, crate::tools::Tool::ColorEyedropper);
+        app.eyedropper_click(Point::new(5.0, 5.0), false, false, false);
+        assert_eq!(app.doc().find_shape(b).expect("b").fill, Fill::Solid(red));
+        assert_eq!(app.tool, crate::tools::Tool::Rectangle);
+        assert!(!app.eyedropper_one_shot);
+        // Chosen and left for another tool: the eyedropper works as usual.
+        app.one_shot_eyedropper();
+        app.set_tool(crate::tools::Tool::Pick);
+        assert!(!app.eyedropper_one_shot);
+        app.set_tool(crate::tools::Tool::ColorEyedropper);
+        app.eyedropper_click(Point::new(5.0, 5.0), false, false, false);
+        assert_eq!(app.tool, crate::tools::Tool::ColorEyedropper);
     }
 
     /// With objects selected, the colour sampled goes straight onto them

@@ -1960,7 +1960,30 @@ impl App {
             .map(|s| s.id)
             .collect();
         for clip in clips {
-            self.extract_keeping_frame(clip);
+            if self.settings.extract_frees_frame {
+                self.extract_freeing_frame(clip);
+            } else {
+                self.extract_keeping_frame(clip);
+            }
+        }
+    }
+
+    /// Extract Contents with Options > Clip Frames "Extract Contents
+    /// gives back the plain shape" on (#6564): the contents come out and
+    /// the frame goes back to the plain object it was made from, in one
+    /// undo step.
+    pub fn extract_freeing_frame(&mut self, clip: ShapeId) {
+        if !matches!(
+            self.doc().find_shape(clip).map(|s| &s.kind),
+            Some(ShapeKind::ClipFrame { .. })
+        ) {
+            return;
+        }
+        if let Err(e) = self
+            .engine
+            .run_batch("Extract Contents", &[Command::ExtractContents { clip }])
+        {
+            self.status = e.to_string();
         }
     }
 
@@ -7901,7 +7924,8 @@ impl App {
 pub(crate) fn with_stand_ins(missing: &[String]) -> String {
     missing
         .iter()
-        .map(|f| match tracedraw_text::fonts().substitute(f) {
+        .map(|f| match tracedraw_text::fonts().chosen_substitute(f)
+            .or_else(|| tracedraw_text::fonts().substitute(f)) {
             Some(s) if s != *f => format!("{f} ({s})"),
             _ => f.clone(),
         })
@@ -8548,6 +8572,18 @@ mod tests {
         app.extract_clip_contents();
         assert!(app.clip_frame_is_empty(clip), "still a clip frame, empty");
         assert_eq!(app.doc().top_level_of(inner), Some(inner), "out");
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1);
+        // #6564: with the option on, the frame goes back to the plain
+        // shape it was, in one step.
+        app.settings.extract_frees_frame = true;
+        let inner2 = rect(&mut app, 50.0);
+        app.place_inside(vec![inner2], clip);
+        let steps = app.engine.history_labels().0.len();
+        app.select(vec![clip]);
+        app.extract_clip_contents();
+        let plain = app.doc().find_shape(clip).expect("the frame's shape");
+        assert!(matches!(plain.kind, ShapeKind::Rect { .. }), "{:?}", plain.kind);
+        assert_eq!(app.doc().top_level_of(inner2), Some(inner2), "out");
         assert_eq!(app.engine.history_labels().0.len(), steps + 1);
     }
 
@@ -9988,6 +10024,37 @@ mod tests {
         assert!((b.center().x - 90.0).abs() < 1.0, "{b:?}");
         assert!(b.y0 > 155.0 && b.y0 < 161.0, "{b:?}");
         assert!(b.height() < 10.0, "{b:?}");
+    }
+
+    /// #6580: with Options > Edit "Mirror buttons flip at the object
+    /// origin" on, Mirror Horizontally flips across the origin chosen on
+    /// the property bar (the left edge here), so the copy lands beside the
+    /// original; off, across the centre as before.
+    #[test]
+    fn mirror_flips_at_the_object_origin_when_asked() {
+        let mut app = App::headless();
+        let r = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(100.0, 100.0, 140.0, 120.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rectangle");
+        app.selection = vec![r];
+        let bounds = |app: &App| app.selection_bounds().expect("bounds");
+        app.object_origin = (0, 1);
+        app.mirror(true);
+        let b = bounds(&app);
+        assert!((b.x0 - 100.0).abs() < 1e-6 && (b.x1 - 140.0).abs() < 1e-6, "{b:?}");
+        app.undo();
+        app.settings.mirror_from_origin = true;
+        app.mirror(true);
+        let b = bounds(&app);
+        assert!((b.x0 - 60.0).abs() < 1e-6 && (b.x1 - 100.0).abs() < 1e-6, "{b:?}");
+        app.object_origin = (1, 0);
+        app.mirror(false);
+        let b = bounds(&app);
+        assert!((b.y0 - 120.0).abs() < 1e-6 && (b.y1 - 140.0).abs() < 1e-6, "{b:?}");
     }
 
     /// #3255: the Pick tool's mirrors on a circle and the text fitted to

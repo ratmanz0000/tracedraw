@@ -45,14 +45,17 @@ fn middle_pan_delta(response: &egui::Response) -> Option<egui::Vec2> {
     }
     if pressed {
         from = response.ctx.input(|i| i.pointer.press_origin())
-            .filter(|p| response.is_pointer_button_down_on() && response.rect.contains(*p));
+            .filter(|p| response.enabled() && response.interact_rect.contains(*p)
+                && response.ctx.layer_id_at(*p) == Some(response.layer_id));
     }
     if !down {
         if from.is_some() {
             response.ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
         }
         let delta = release? - from?;
-        return (response.drag_stopped_by(middle) && delta != egui::Vec2::ZERO).then_some(delta);
+        let threshold = response.ctx.options(|o| o.input_options.max_click_dist);
+        return (delta != egui::Vec2::ZERO && (response.drag_stopped_by(middle)
+            || delta.length() > threshold)).then_some(delta);
     }
     if let Some(p) = if dragging { pos } else { from.filter(|_| pressed) } {
         response.ctx.data_mut(|d| d.insert_temp(id, p));
@@ -1979,9 +1982,12 @@ impl App {
             if s.transform == Affine::IDENTITY {
                 self.shape_hit_in(c, p, tol, depth, None)
             } else {
+                // Placed on the page, a blend's end and path with it: left
+                // in the group's space, the steps of a copied blend along a
+                // path were picked where the original lies (#6650).
                 let mut c = c.clone();
-                c.transform_by(s.transform);
-                self.shape_hit_in(&c, p, tol, depth, None)
+                c.absorb(s.transform);
+                self.shape_hit_in(&c, p, tol, depth)
             }
         };
         match &s.kind {
@@ -5588,7 +5594,30 @@ impl App {
             return;
         }
         if response.drag_started_by(PointerButton::Primary) {
-            // A line of clicks ends before a drag draws freehand.
+            // A drag while a line of clicks is being drawn goes on from
+            // it in the same curve: the press is the line's next node
+            // (its last one when pressed on it) and the freehand stroke
+            // starts there, so it joins the line once drawn. The line
+            // ended at its last click and the stroke became a curve of
+            // its own (#6647).
+            let mut p = p;
+            if self.tool == Tool::Freehand
+                && self.curve.as_ref().is_some_and(|c| !c.nodes.is_empty())
+            {
+                // (`p` is where the press was, at the drag's start.)
+                let press = p;
+                let reach = self.curve_end_reach_px() / self.view.zoom as f64;
+                let next = self.curve_point(self.snap_point(press), self.constrain_held(&mods));
+                if let Some(c) = self.curve.as_mut() {
+                    match c.nodes.last() {
+                        Some(last) if (last.0 - press).hypot() <= reach => p = last.0,
+                        _ => {
+                            c.nodes.push((next, None));
+                            p = next;
+                        }
+                    }
+                }
+            }
             if self.curve.as_ref().is_some_and(|c| c.nodes.len() >= 2) {
                 self.finish_curve();
             }

@@ -766,6 +766,7 @@ impl PublishState {
             images: self.prefs.bitmaps.options(),
             marks_margin_mm: 0.0,
             page_marks: Vec::new(),
+            embed_profile: false,
         }
     }
 

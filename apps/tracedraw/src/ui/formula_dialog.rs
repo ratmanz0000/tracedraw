@@ -410,11 +410,11 @@ mod tests {
         let b = tracedraw_core::geometry::Shape::bounding_box(path);
         let mid = b.x0 + 0.6 * b.width();
         let top = |right: bool| {
-            path.elements()
-                .iter()
-                .filter_map(|e| e.end_point())
-                .filter(|p| (p.x > mid) == right)
-                .map(|p| p.y)
+            // A font can put the highest point inside a Bezier segment.
+            path.segments()
+                .map(|segment| tracedraw_core::geometry::Shape::bounding_box(&segment))
+                .filter(|bounds| (bounds.center().x > mid) == right)
+                .map(|bounds| bounds.y1)
                 .fold(f64::MIN, f64::max)
         };
         assert!(

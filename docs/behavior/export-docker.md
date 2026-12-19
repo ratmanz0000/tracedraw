@@ -20,6 +20,15 @@ once, each in its own format, to one folder.
   numbered, or with "row-column" when cut into more than one; objects with
   an empty box are skipped. The link under the name goes to the page
   (`export_assets::tests::slices_export_the_areas_with_what_shows_in_them`).
+- By guidelines (a tick under Add Slices, off at first and not kept
+  between sessions, #6570): Add Slices takes the area of the selected
+  objects together, or the whole page with nothing selected, and cuts it
+  where the page's horizontal and vertical guidelines (and the master
+  page's) cross it, for the cards of a carousel post exported side by
+  side to one folder. Hidden and angled guidelines do not cut; with none
+  across the area it is one slice. The rows and columns fields are greyed
+  while it is ticked. Named "Slice row-column"
+  (`export_assets::tests::slices_by_guides_cut_the_page_or_the_selection_at_the_guidelines`).
 - New assets take the format, resolution and, for JPEG and TIFF, colour
   mode under "New assets" (default PNG at 150 dpi, RGB).
 - Each row: a tick (only ticked assets are exported), the name (the file

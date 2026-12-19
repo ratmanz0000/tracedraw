@@ -1096,6 +1096,9 @@ pub struct Raster {
     /// frame after frame: nothing moved and nothing changed.
     #[cfg(not(target_arch = "wasm32"))]
     rested: Option<f64>,
+    // A sharp resident mosaic can bypass the picture timer every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    backdrop_view: Option<(u64, PageId, f32, egui::Pos2, f64)>,
     /// The whole page drawn small, shown where the picture does not
     /// reach while the view moves (#2048).
     #[cfg(not(target_arch = "wasm32"))]
@@ -5483,6 +5486,19 @@ impl Raster {
             proof,
             quality,
         };
+        let now = ctx.input(|i| i.time);
+        let resident_since = if self.strict_sharp && !self.drawing()
+            && self.picture_zoom() == Some(view.zoom)
+        {
+            let since = self.backdrop_view.filter(|(rev, p, z, at, _)| {
+                *rev == revision && *p == page && *z == view.zoom && *at == view.origin
+            }).map_or(now, |v| v.4);
+            self.backdrop_view = Some((revision, page, view.zoom, view.origin, since));
+            Some(since)
+        } else {
+            self.backdrop_view = None;
+            None
+        };
         let have = self.backdrop.as_ref().is_some_and(|b| b.key == key);
         if !have && self.backdrop_job.is_none() && self.worker_ready(ctx) {
             let now = ctx.input(|i| i.time);
@@ -5496,7 +5512,7 @@ impl Raster {
                     && !i.pointer.any_down()
                     && i.keys_down.is_empty()
             });
-            match self.rested {
+            match resident_since.or(self.rested) {
                 Some(since) if now - since >= BACKDROP_REST && !idle => {
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(BACKDROP_IDLE));
                 }
@@ -7767,6 +7783,73 @@ mod tests {
     #[test]
     fn reduced_retention_keeps_a_four_k_zoom_without_cpu_copies_or_uploads() {
         four_k_zoom_survives_pressure(RetentionBudget::Reduced, RetentionBudget::Reduced);
+    }
+
+    /// #6623: on a large page drawn in tiles, the picture after a change
+    /// of the drawing is not shown a row at a time over the picture from
+    /// before it (white and dark strips, a new colour in bands): it comes
+    /// whole. A view moved over the same drawing still comes in rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_change_to_a_large_page_comes_whole_over_the_last_picture() {
+        use tracedraw_core::geometry::{Rect as PageRect, Size};
+        use tracedraw_core::{Shape, ShapeKind};
+
+        static TURNS: Turns = Turns::new();
+        let mut doc = Document::new("large change", Size::new(100.0, 80.0));
+        let page = doc.pages[0].id;
+        let layer = doc.pages[0].layers[0].id;
+        doc.layer_mut(layer).expect("layer").shapes.extend((1..=4096).map(|id| {
+            Shape::new(ShapeId(id), ShapeKind::Rect {
+                rect: PageRect::new(0.0, 0.0, 1.0, 1.0),
+                radius: 0.0,
+                corners: None,
+            })
+        }));
+        let first = std::sync::Arc::new(doc.clone());
+        doc.layer_mut(layer).expect("layer").shapes[0].fill =
+            tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK);
+        let changed = std::sync::Arc::new(doc);
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let mut raster = Raster {
+            snapshot: Some(first.clone()),
+            turns: Some(&TURNS),
+            ..Default::default()
+        };
+        let pass = |raster: &mut Raster, doc: &std::sync::Arc<Document>, revision: u64, x: f32| {
+            raster.snapshot = Some(doc.clone());
+            let view = View { zoom: 1.0, origin: egui::pos2(x, 240.0) };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                raster.texture(ui.ctx(), doc, page, &view, rect, None, revision, false, false,
+                    true, false, None, None);
+            });
+            out.textures_delta.clear();
+        };
+        let wait = |raster: &mut Raster, doc: &std::sync::Arc<Document>, revision: u64, x: f32| {
+            for _ in 0..1000 {
+                if raster.job.is_none() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                pass(raster, doc, revision, x);
+            }
+            panic!("the render ends");
+        };
+        pass(&mut raster, &first, 1, 0.0);
+        assert!(raster.job.as_ref().expect("first picture").bands.is_some());
+        wait(&mut raster, &first, 1, 0.0);
+        assert!(raster.texture.is_some());
+        pass(&mut raster, &changed, 2, 0.0);
+        let job = raster.job.as_ref().expect("the change on its thread");
+        assert!(job.bands.is_none(), "a change comes whole");
+        wait(&mut raster, &changed, 2, 0.0);
+        assert_eq!(raster.key.as_ref().map(|k| k.revision), Some(2));
+        pass(&mut raster, &changed, 2, -64.0);
+        if let Some(job) = raster.job.as_ref() {
+            assert!(job.bands.is_some(), "a moved view comes in rows");
+        }
+        wait(&mut raster, &changed, 2, -64.0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

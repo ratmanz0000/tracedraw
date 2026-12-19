@@ -9278,6 +9278,52 @@ fn freehand_clicks_add_nodes_and_a_double_click_ends_the_line() {
     assert_eq!(pts_of(&app).len(), 2);
 }
 
+/// #6647: Freehand, clicks placing straight segments and then a press
+/// and drag: the press is the line's next node and the drawn stretch goes
+/// on from it in the same curve, as it does from the last node when
+/// pressed on it. The line ended at its last click and the stretch became
+/// a curve of its own.
+#[test]
+fn a_freehand_drag_after_clicks_goes_on_in_the_same_curve() {
+    for press_at in [(190.0, 130.0), (160.0, 100.0)] {
+        let (ctx, mut app, _id) = setup();
+        app.set_tool(Tool::Freehand);
+        let view = app.view.clone();
+        let at = |x: f64, y: f64| view.to_screen(Point::new(x, y));
+        let before = shape_count(&app);
+        click_at(&ctx, &mut app, at(100.0, 100.0), Modifiers::NONE);
+        click_at(&ctx, &mut app, at(160.0, 100.0), Modifiers::NONE);
+        for _ in 0..60 {
+            frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+        }
+        drag(
+            &ctx,
+            &mut app,
+            at(press_at.0, press_at.1),
+            at(160.0, 160.0),
+            Modifiers::NONE,
+            Vec::new(),
+        );
+        assert!(app.curve.is_none());
+        assert_eq!(shape_count(&app), before + 1, "one curve: {press_at:?}");
+        check_ends(&app);
+    }
+}
+
+fn check_ends(app: &App) {
+    let path = last_path(app);
+    let els = path.elements();
+    let first = match els.first() {
+        Some(tracedraw_core::geometry::PathEl::MoveTo(p)) => *p,
+        other => panic!("{other:?}"),
+    };
+    let last = path.segments().last().expect("segments");
+    let ends = [first, kurbo::ParamCurve::end(&last)];
+    let ends_at = |q: Point| ends.iter().any(|e| (*e - q).hypot() < 1.0);
+    assert!(ends_at(Point::new(100.0, 100.0)), "{ends:?}");
+    assert!(ends_at(Point::new(160.0, 160.0)), "{ends:?}");
+}
+
 /// Freehand by clicks: a click on the first node of a line of three nodes
 /// or more closes it, where the pointer shows the close mark (#2339); it
 /// added a node there and the line went on, so a closed shape took a
@@ -18186,9 +18232,10 @@ fn the_edit_fill_eyedropper_picks_a_colour_from_the_drawing() {
     use crate::ui::dialogs::Dialog;
     use tracedraw_core::{Color, Fill};
     let (ctx, mut app, rect) = setup();
-    let red = Color::rgb8(220, 20, 20);
+    // Blue, so its hue is not the white fill's (#6643).
+    let picked = Color::rgb8(20, 120, 220);
     app.select(vec![rect]);
-    app.apply_fill(Fill::Solid(red));
+    app.apply_fill(Fill::Solid(picked));
     let other = app
         .new_shape(ShapeKind::Rect {
             rect: Rect::new(100.0, 10.0, 150.0, 40.0),
@@ -18209,7 +18256,9 @@ fn the_edit_fill_eyedropper_picks_a_colour_from_the_drawing() {
     let Dialog::EditFill(st) = &app.dialog else {
         panic!("the dialog stays open: {:?}", app.dialog);
     };
-    assert_eq!(st.fill, Fill::Solid(red));
+    assert_eq!(st.fill, Fill::Solid(picked));
+    // The viewer turns to the picked colour's hue (#6643).
+    assert_eq!(st.hue, crate::ui::color_picker::viewer_point(picked).0);
     assert_eq!(app.selection, vec![other], "no tool took the click");
     let _ = revision;
     // Esc stops a pick and leaves the dialog open.
@@ -37466,4 +37515,26 @@ fn alt_arrows_scroll_the_view_while_typing() {
     // Without Alt the arrows still move the cursor.
     press(&mut app, egui::Key::ArrowLeft, Modifiers::NONE);
     assert_ne!(caret(&app), at);
+}
+
+/// #6636: Rename Page opens with the page's name focused and selected,
+/// so typing replaces it at once; it had to be clicked into and selected
+/// first.
+#[test]
+fn rename_page_opens_with_the_name_selected() {
+    let (ctx, mut app, _) = setup();
+    app.dialog = crate::ui::dialogs::Dialog::RenamePage {
+        name: "Page 1".into(),
+    };
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("Cover".into())],
+        Modifiers::NONE,
+    );
+    let crate::ui::dialogs::Dialog::RenamePage { name } = &app.dialog else {
+        panic!("the dialog stays open: {:?}", app.dialog);
+    };
+    assert_eq!(name, "Cover");
 }

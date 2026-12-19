@@ -1350,6 +1350,55 @@ mod tests {
         assert!((centre_of(&app, a).y - 140.0).abs() < 0.01);
     }
 
+    /// #6650, #6633: a blend along a path copied and the copy moved away:
+    /// the copy's steps are picked and boxed where the copy lies, the
+    /// original stays pickable where it lies, and the copy ungrouped keeps
+    /// its steps along its own path. The steps were worked out in the
+    /// group's space but placed on the page, so they were picked and
+    /// boxed (and drawn, once ungrouped) on the original.
+    #[test]
+    fn a_copied_blend_on_a_path_is_picked_and_ungrouped_where_it_lies() {
+        let mut app = App::headless();
+        let (a, _, curve) = blend_and_curve(&mut app);
+        app.select(vec![a]);
+        app.set_blend_path(curve);
+        app.refresh_blends();
+        let original = app.selection[0];
+        app.duplicate();
+        app.refresh_blends();
+        let copy = app.selection[0];
+        assert_ne!(copy, original);
+        app.run(Command::TransformShapes {
+            shapes: vec![copy],
+            transform: Affine::translate((0.0, 60.0)),
+        });
+        app.refresh_blends();
+        let mid = |y: f64| tracedraw_core::geometry::Point::new(100.0, y);
+        assert_eq!(app.hit_test(mid(100.0)), Some(original), "the original");
+        assert_eq!(app.hit_test(mid(160.0)), Some(copy), "the copy");
+        let boxed = app.own_visual_bounds(app.doc().shape_on_page(copy).as_ref().expect("copy"));
+        assert!(boxed.y0 > 150.0 && boxed.y1 < 170.0, "{boxed:?}");
+        app.select(vec![copy]);
+        app.ungroup_selection();
+        app.refresh_blends();
+        let start = app
+            .selection
+            .iter()
+            .copied()
+            .find(|id| {
+                app.doc()
+                    .find_shape(*id)
+                    .is_some_and(|s| s.effects.iter().any(is_blend))
+            })
+            .expect("the copy's start");
+        let ys: Vec<f64> = steps_of(&app, start)
+            .iter()
+            .map(|s| s.bounds().center().y)
+            .collect();
+        assert_eq!(ys.len(), 3);
+        assert!(ys.iter().all(|y| (y - 160.0).abs() < 0.5), "{ys:?}");
+    }
+
     /// #5039: a double click on a blend's steps, or on the group of a
     /// blend and its path, brings the Blend tool with its acceleration
     /// guide on the whole blend; on the group's curve it picks the curve.

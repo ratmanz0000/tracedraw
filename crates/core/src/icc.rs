@@ -2117,10 +2117,115 @@ pub mod test_profiles {
     }
 }
 
+/// A small sRGB IEC61966-2.1 display profile, ICC v2 (matrix and
+/// 1024-entry curves, D50 PCS), for files that are to carry the RGB
+/// colour space their pixels are in when no profile file was chosen
+/// (#6566): PNG, JPEG, TIFF and PDF exports.
+pub fn srgb_icc_bytes() -> Vec<u8> {
+    fn s15(v: f64) -> [u8; 4] {
+        ((v * 65536.0).round() as i32).to_be_bytes()
+    }
+    fn xyz(v: [f64; 3]) -> Vec<u8> {
+        let mut t = b"XYZ \0\0\0\0".to_vec();
+        for c in v {
+            t.extend_from_slice(&s15(c));
+        }
+        t
+    }
+    let name = "sRGB IEC61966-2.1";
+    let mut desc = b"desc\0\0\0\0".to_vec();
+    desc.extend_from_slice(&((name.len() + 1) as u32).to_be_bytes());
+    desc.extend_from_slice(name.as_bytes());
+    desc.push(0);
+    desc.extend_from_slice(&[0; 8]); // Unicode language and count
+    desc.extend_from_slice(&[0; 3]); // ScriptCode code and count
+    desc.extend_from_slice(&[0; 67]);
+    let mut cprt = b"text\0\0\0\0".to_vec();
+    cprt.extend_from_slice(b"No copyright, use freely\0");
+    let mut curv = b"curv\0\0\0\0".to_vec();
+    let n = 1024u32;
+    curv.extend_from_slice(&n.to_be_bytes());
+    for i in 0..n {
+        let v = f64::from(i) / f64::from(n - 1);
+        let lin = if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        };
+        curv.extend_from_slice(&((lin * 65535.0).round() as u16).to_be_bytes());
+    }
+    // Columns of the D50-adapted sRGB matrix.
+    let tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"desc", desc),
+        (b"cprt", cprt),
+        (b"wtpt", xyz(D50)),
+        (b"rXYZ", xyz([0.436066, 0.222488, 0.013916])),
+        (b"gXYZ", xyz([0.385147, 0.716873, 0.097076])),
+        (b"bXYZ", xyz([0.143066, 0.060608, 0.714096])),
+        (b"rTRC", curv),
+    ];
+    let count = tags.len() + 2; // gTRC and bTRC share rTRC's data
+    let mut table = Vec::new();
+    let mut data = Vec::new();
+    let start = HEADER_LEN + 4 + count * 12;
+    let mut trc = (0u32, 0u32);
+    for (sig, body) in &tags {
+        while !(start + data.len()).is_multiple_of(4) {
+            data.push(0);
+        }
+        let at = (start + data.len()) as u32;
+        table.extend_from_slice(*sig);
+        table.extend_from_slice(&at.to_be_bytes());
+        table.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        if *sig == b"rTRC" {
+            trc = (at, body.len() as u32);
+        }
+        data.extend_from_slice(body);
+    }
+    for sig in [b"gTRC", b"bTRC"] {
+        table.extend_from_slice(sig);
+        table.extend_from_slice(&trc.0.to_be_bytes());
+        table.extend_from_slice(&trc.1.to_be_bytes());
+    }
+    while !data.len().is_multiple_of(4) {
+        data.push(0);
+    }
+    let size = start + data.len();
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&(size as u32).to_be_bytes());
+    out.extend_from_slice(&[0; 4]); // preferred CMM
+    out.extend_from_slice(&[2, 0x10, 0, 0]); // version 2.1
+    out.extend_from_slice(b"mntrRGB XYZ ");
+    out.extend_from_slice(&[0x07, 0xE6, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]); // 2022-01-01
+    out.extend_from_slice(b"acsp");
+    out.extend_from_slice(&[0; 24]); // platform, flags, maker, model, attributes
+    out.extend_from_slice(&[0; 4]); // perceptual
+    for c in D50 {
+        out.extend_from_slice(&s15(c));
+    }
+    out.extend_from_slice(&[0; 4]); // creator
+    out.resize(HEADER_LEN, 0);
+    out.extend_from_slice(&(count as u32).to_be_bytes());
+    out.extend_from_slice(&table);
+    out.extend_from_slice(&data);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_profiles::*;
     use super::*;
+
+    /// #6566: the built-in sRGB profile file reads back as sRGB.
+    #[test]
+    fn the_srgb_profile_file_reads_back() {
+        let data = srgb_icc_bytes();
+        assert_eq!(data.len() % 4, 0);
+        assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize, data.len());
+        let p = Profile::parse(&data).expect("a profile");
+        assert_eq!(p.color_space(), ColorSpace::Rgb);
+        assert_eq!(p.description(), Some("sRGB IEC61966-2.1"));
+    }
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol

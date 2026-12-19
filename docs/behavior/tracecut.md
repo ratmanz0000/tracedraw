@@ -416,6 +416,17 @@ objects the lowest in the stacking order is the original.
 step ("Delete Duplicates"), locked objects left alone; **Select them**
 selects them and changes nothing.
 
+**Cut shared edges once** (off at first, #6456): common-line cutting.
+Instead of deleting or selecting, OK adds a group "Cut once" of hairlines
+on the active layer, a copy of the outlines on which each stretch that
+runs along an edge met earlier (within the tolerance) is left out, so
+two parts placed side by side have the edge they share cut once, and an
+object lying on an earlier one goes. The drawing is left as it is. The
+preview draws the copy and marks the shared stretches in the colour of
+scored lines; the line under it says how many objects share edges and
+how long the stretches left out are
+(`tracecut::tests::shared_edges_are_cut_once_on_a_copy`).
+
 ### Find Crossings
 
 An outline crossing itself cuts badly, and objects crossing each other

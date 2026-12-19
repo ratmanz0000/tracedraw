@@ -488,11 +488,16 @@ fn settings(ui: &mut Ui, units: Units, st: &mut TraceCutState) {
                 )
             });
             row(ui, &tr("tracecut.on_ok"), |ui| {
-                ui.radio_value(&mut s.delete, true, tr("tracecut.delete_duplicates"))
-                    .rich_tip(crate::ui::tips::keyed("tracecut.delete_duplicates"));
-                ui.radio_value(&mut s.delete, false, tr("tracecut.select_duplicates"))
-                    .rich_tip(crate::ui::tips::keyed("tracecut.select_duplicates"));
+                ui.add_enabled_ui(!s.shared_edges, |ui| {
+                    ui.radio_value(&mut s.delete, true, tr("tracecut.delete_duplicates"))
+                        .rich_tip(crate::ui::tips::keyed("tracecut.delete_duplicates"));
+                    ui.radio_value(&mut s.delete, false, tr("tracecut.select_duplicates"))
+                        .rich_tip(crate::ui::tips::keyed("tracecut.select_duplicates"));
+                });
             });
+            // Common-line cutting (#6456), off unless ticked.
+            ui.checkbox(&mut s.shared_edges, tr("tracecut.shared_edges"))
+                .rich_tip(crate::ui::tips::keyed("tracecut.shared_edges"));
         }
         ToolId::FindCrossings => {
             let s = &mut st.settings.crossings;

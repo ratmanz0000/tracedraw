@@ -424,6 +424,9 @@ enum Row {
 struct ListState {
     /// What was typed in the field since it took the focus.
     typed: Option<String>,
+    /// The field was given the keyboard back after a family was clicked
+    /// in the list: taking it does not open the list again (#6688).
+    refocused: bool,
     /// The row the arrow keys moved to.
     highlight: Option<usize>,
     /// The family whose styles show under it.
@@ -517,6 +520,9 @@ fn font_list_with(
     st.filter_open = app.settings.font_filter_open;
     app.font_previews.refresh();
     let mut pick: Option<FontPick> = None;
+    // The family was taken with Enter (the field then lets the keyboard
+    // go), not clicked in the list.
+    let mut by_enter = false;
 
     // The field and its arrow.
     let mut text = st.typed.clone().unwrap_or_else(|| current.to_string());
@@ -596,7 +602,10 @@ fn font_list_with(
         embedded_tag(ui.painter(), field.rect.shrink2(Vec2::new(3.0, 1.0)), true);
     }
     let was_open = egui::Popup::is_id_open(&ctx, popup_id);
-    if field.gained_focus() {
+    if field.gained_focus() && std::mem::take(&mut st.refocused) {
+        // Given back after a click in the list: the name is selected
+        // already and the list stays closed (#6688).
+    } else if field.gained_focus() {
         // Typing replaces the name.
         if let Some(mut state) = egui::TextEdit::load_state(&ctx, field_id) {
             let n = text.chars().count();
@@ -790,6 +799,7 @@ fn font_list_with(
         }
         if enter {
             pick = st.highlight.and_then(|h| rows.get(h)).map(row_pick);
+            by_enter = pick.is_some();
         }
         if escape {
             egui::Popup::close_id(&ctx, popup_id);
@@ -798,6 +808,7 @@ fn font_list_with(
         }
     } else if field.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
         pick = st.highlight.and_then(|h| rows.get(h)).map(row_pick);
+        by_enter = pick.is_some();
     }
 
     // The list.
@@ -870,7 +881,23 @@ fn font_list_with(
         egui::Popup::close_id(&ctx, popup_id);
         st.typed = None;
         st.expanded = None;
-        field.surrender_focus();
+        if by_enter {
+            field.surrender_focus();
+        } else {
+            // A family clicked in the list: the field keeps the keyboard,
+            // its name selected, so Down and Up go on to the next family
+            // as before the click; they nudged the selected text (#6688).
+            st.refocused = !field.has_focus();
+            ctx.memory_mut(|m| m.request_focus(field_id));
+            let mut state = egui::TextEdit::load_state(&ctx, field_id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(p.family.chars().count()),
+                )));
+            state.store(&ctx, field_id);
+        }
     }
     app.settings.font_filter_open = st.filter_open;
     ctx.data_mut(|d| d.insert_temp(id, st));
@@ -2548,6 +2575,111 @@ mod live_tests {
             "{} for {first}",
             picked.family
         );
+    }
+
+    /// #6688: a family clicked in the list leaves the keyboard in the
+    /// field, its name selected, so Down goes on to the next family; the
+    /// field let it go and the arrows nudged the selected text instead.
+    #[test]
+    fn a_family_clicked_in_the_list_keeps_the_arrows_in_the_field() {
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let current = std::cell::RefCell::new(app.text_font.clone());
+        let base = egui::Id::new("font_bar").with(("font_list", "click_keys"));
+        let popup = base.with("popup");
+        let t = std::cell::Cell::new(0.0);
+        let run = |app: &mut App, events: Vec<egui::Event>| -> Option<FontPick> {
+            let mut picked = None;
+            let mut events = Some(events);
+            for _ in 0..4 {
+                t.set(t.get() + 0.1);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 700.0),
+                        )),
+                        events: events.take().unwrap_or_default(),
+                        time: Some(t.get()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        crate::ui::keynav::frame(ui.ctx(), false);
+                        egui::Area::new(egui::Id::new("font_bar"))
+                            .fixed_pos(egui::pos2(100.0, 100.0))
+                            .show(ui.ctx(), |ui| {
+                                let cur = current.borrow().clone();
+                                let (p, _) = font_list_live(app, ui, "click_keys", &cur, 180.0);
+                                if let Some(p) = &p {
+                                    *current.borrow_mut() = p.family.clone();
+                                }
+                                picked = picked.take().or(p);
+                            });
+                        crate::ui::keynav::end_frame(ui.ctx());
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            picked
+        };
+        let click = |app: &mut App, at: egui::Pos2| -> Option<FontPick> {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let a = run(app, vec![egui::Event::PointerMoved(at), button(true)]);
+            let b = run(app, vec![button(false), egui::Event::PointerGone]);
+            a.or(b)
+        };
+        run(&mut app, Vec::new());
+        let families = matching(&listed_families(&app, Show::All, true), None, &current.borrow());
+        assert!(families.len() >= 3, "{families:?}");
+        let arrow = ctx
+            .viewport(|v| {
+                v.this_pass
+                    .widgets
+                    .get_layer(egui::LayerId::new(egui::Order::Middle, egui::Id::new("font_bar")))
+                    .find(|w| {
+                        (w.rect.width() - 18.0).abs() < 0.5
+                            && w.sense.senses_click()
+                            && !w.sense.senses_drag()
+                    })
+                    .map(|w| w.rect.center())
+            })
+            .expect("the arrow");
+        assert_eq!(click(&mut app, arrow), None);
+        assert!(egui::Popup::is_id_open(&ctx, popup));
+        // A wide row of the list, well inside it.
+        let rows: Vec<egui::Rect> = ctx.viewport(|v| {
+            v.this_pass
+                .widgets
+                .get_layer(egui::LayerId::new(egui::Order::Foreground, popup))
+                .filter(|w| w.sense.senses_click() && w.rect.width() > 250.0)
+                .map(|w| w.rect)
+                .collect()
+        });
+        let row = rows.get(rows.len() / 2).copied().expect("rows of the list");
+        let picked = click(&mut app, row.center()).expect("a family clicked");
+        assert!(!egui::Popup::is_id_open(&ctx, popup), "the list closes");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(base.with("field")));
+        // Down: the family after the one clicked, the list still closed.
+        let next = run(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .expect("Down steps on to the next family");
+        let at = families.iter().position(|f| *f == picked.family).expect("listed");
+        assert_eq!(next.family, families[(at + 1).min(families.len() - 1)]);
+        assert!(!egui::Popup::is_id_open(&ctx, popup));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(base.with("field")));
     }
 
     /// Selecting a text shows its font and size, but the font and size of

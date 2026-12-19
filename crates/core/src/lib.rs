@@ -18,6 +18,7 @@ pub mod data_format;
 pub mod corner_cut;
 pub mod distort;
 pub mod document;
+pub mod effect_scale;
 pub mod effects;
 pub mod engine;
 pub mod envelope;

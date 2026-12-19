@@ -193,6 +193,14 @@ Updates opens the releases page).
   first-start answer): once a day, the same check runs in the background
   at start; only a newer release that was not skipped is shown (by the update
   card), nothing otherwise.
+- Android copies installed from the release page's APK (not from Google
+  Play): Options > Global > General, Tell me when a new version is out
+  (off at first, settings `apk_update_notice`, #6577). Ticked, the daily
+  check above runs (no first-start question) and a newer release shows
+  the update card; its button opens the release page, where the newer
+  APK is downloaded and installed by the system. The app downloads
+  nothing itself. Google Play copies never ask
+  (`android_package::tests::an_apk_copy_is_told_of_new_releases_only_when_asked`).
 - A failed check (no connection) says why and offers the releases page.
 
 ## Checks

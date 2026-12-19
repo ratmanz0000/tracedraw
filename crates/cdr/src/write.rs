@@ -2333,9 +2333,11 @@ fn fild_framed(v: Ver, id: u32, fill: &Fill, frame: Option<[f64; 8]>) -> Vec<u8>
                     .zeros(5)
                     .u16((s.pos.clamp(0.0, 1.0) * 100.0).round() as u16);
             }
-            // A fountain with clear colours (#5852): the colours end the
-            // body's first part, the block of their alphas follows it.
-            let alpha_frame = frame.filter(|_| late && has_clear_stops(f));
+            // A fountain with clear colours (#5852), or the greys of a
+            // graded transparency (#6407): the colours end the body's
+            // first part, the block of their run and alphas follows it.
+            // Callers give a frame only for those.
+            let alpha_frame = frame.filter(|_| late);
             if alpha_frame.is_none() {
                 inner.zeros(8);
                 if late {
@@ -2377,9 +2379,10 @@ fn has_clear_stops(f: &tracedraw_core::Fountain) -> bool {
 /// holds its run and each colour's transparency, as the version 23 file
 /// attached to #5852 has it after its fountain: `frame` (eight doubles:
 /// the run's centre, x and y, then a matrix a, c, e, b, d, f in the
-/// object box's units, as `parse::linear_frame` reads it), a 1, twelve
-/// zero bytes, then five bytes per colour (its alpha, 255 opaque to 0
-/// clear, two zero bytes, its midpoint in percent, a zero). With the
+/// object box's units, as `parse::linear_frame` reads it), a 1 (0 when
+/// every colour is opaque), twelve zero bytes, then five bytes per
+/// colour (its alpha, 255 opaque to 0 clear, two zero bytes, its
+/// midpoint in percent, a zero). With the
 /// style string's alphas alone the program that saved that file showed
 /// the clear colour opaque until it was clicked there.
 fn fountain_alpha_block(f: &tracedraw_core::Fountain, frame: [f64; 8]) -> Vec<u8> {
@@ -2387,7 +2390,9 @@ fn fountain_alpha_block(f: &tracedraw_core::Fountain, frame: [f64; 8]) -> Vec<u8
     for x in frame {
         data.f64(x);
     }
-    data.u32(1).zeros(12);
+    // 1 with clear colours (the file of #5852), 0 for the opaque greys
+    // of a graded transparency (the version 23 file of #6407).
+    data.u32(u32::from(has_clear_stops(f))).zeros(12);
     for s in f.stops.iter().take(64) {
         let alpha = (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mid = (s.mid.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -7192,11 +7197,37 @@ impl<'a> Writer<'a> {
                     };
                     st.opacity = 1.0;
                 }
+                // Version 16+: a linear run lies in the greys' record, in
+                // the box of the object's own outline (the block of
+                // #5852), and the record holds no points, as the version
+                // 23 file of #6407 the program that reads the files saved
+                // holds it; with the points here and none there that
+                // program opened the object opaque.
+                let frame = if self.v.0 >= 16 {
+                    let mut plain = grey.to_plain(64);
+                    crate::mirror_centred_stops(&mut plain);
+                    plain.handles = Some(h);
+                    // The box of the outline as written, in the space
+                    // `transform` maps to the page.
+                    let local = (inverse * s.page_path()).bounding_box();
+                    linear_frame_of(&plain, page_box, inverse, local)
+                } else {
+                    None
+                };
                 crate::turn_fountain(&mut grey, transform, -1.0, self.v.0 >= 16);
-                let grey_id = self.fill_id(&Fill::Fountain(grey));
-                let at_33 = if self.v.style_strings() { fill_id } else { grey_id };
+                let grey_id = self.fill_id_framed(&Fill::Fountain(grey), frame);
+                // Version 16+: -1 at 33, as that file holds it (and the
+                // version 18 records of #2960). The greys' number (#5399)
+                // and the object's own fill (#5852) there left the object
+                // opaque in that program.
+                let at_33 = if self.v.style_strings() { u32::MAX } else { grey_id };
                 rec.u32(1).u32(at_33).u16(kind).u16(0);
-                for x in [start.x, start.y, end.x, end.y] {
+                let points = if frame.is_some() {
+                    [0.0; 4]
+                } else {
+                    [start.x, start.y, end.x, end.y]
+                };
+                for x in points {
                     rec.i32(units(x));
                 }
                 // 125 at 57 in the version 13 and 15 files of #1257.
@@ -7218,8 +7249,13 @@ impl<'a> Writer<'a> {
                 // own fill was written there, and the program that reads
                 // the files saved showed the object opaque (#6053).
                 // Versions 13 to 15 keep -1 and the object's fill.
+                // Before 27, -1 before the percent, as the version 23
+                // file of #6407 holds it (0 there went out from 0.60.2 on
+                // and the object opened opaque); 27 keeps the 0 of the
+                // version 27 file of #6053.
                 let (at_65, at_105) = if self.v.style_strings() {
-                    (0, self.fill_id(&Fill::Solid(Color::BLACK)))
+                    let at_65 = if self.v.0 >= 27 { 0 } else { u32::MAX };
+                    (at_65, self.fill_id(&Fill::Solid(Color::BLACK)))
                 } else {
                     (u32::MAX, fill_id)
                 };

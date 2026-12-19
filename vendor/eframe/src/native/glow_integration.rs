@@ -1172,6 +1172,8 @@ impl GlutinWindowContext {
                 .map_err(|e| crate::Error::NoGlutinConfigs(config_template_builder.build(), e))?
         };
         if let Some(window) = &window {
+            // TraceDraw: the windows of panels are owned by this one (#6640).
+            super::tool_window::note_root(window);
             // TraceDraw: a maximized window is not given its size again (#787).
             egui_winit::apply_viewport_builder_to_window(
                 egui_ctx,
@@ -1322,6 +1324,10 @@ impl GlutinWindowContext {
                 &viewport.builder,
                 event_loop,
             );
+            // TraceDraw: a window kept off the taskbar is owned by the
+            // main one (#6640).
+            let window_attributes =
+                super::tool_window::owned(window_attributes, &viewport.builder);
             if window_attributes.transparent()
                 && self.gl_config.supports_transparency() == Some(false)
                 && !cfg!(target_os = "windows")

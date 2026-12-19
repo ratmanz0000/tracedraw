@@ -910,9 +910,14 @@ fn own_window(app: &mut App, ctx: &egui::Context, tab: DockerTab) {
         egui::ViewportBuilder::default().with_title(format!("TraceDraw - {}", tab_name_for(app, tab)));
     #[cfg(not(target_arch = "wasm32"))]
     let builder = builder.with_app_id(crate::splash::APP_ID);
+    // Off the taskbar: on Windows the panel's window then belongs to the
+    // main window, comes to the front with it and stays above it; it
+    // stayed behind the programs used in between and could be brought
+    // back only through the taskbar, one panel at a time (#6640).
     let mut builder = builder
         .with_inner_size(fd.size.max(OWN_WINDOW_MIN))
-        .with_min_inner_size(OWN_WINDOW_MIN);
+        .with_min_inner_size(OWN_WINDOW_MIN)
+        .with_taskbar(false);
     if let Some(at) = at {
         builder = builder.with_position(at);
     }

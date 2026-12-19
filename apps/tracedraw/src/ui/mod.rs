@@ -4,6 +4,7 @@
 //! palette under the canvas, status bar at the bottom.
 
 pub mod about;
+mod about_season;
 pub mod hover_open;
 pub mod ai_bar;
 pub mod ai_docker;

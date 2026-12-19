@@ -323,6 +323,13 @@ pub enum Command {
         shapes: Vec<ShapeId>,
         transform: Affine,
     },
+    /// Multiply the lengths of each shape's effects (shadow offset and
+    /// blur, contour distance, extrusion depth and the rest) by `factor`,
+    /// as after a resize by that much.
+    ScaleEffects {
+        shapes: Vec<ShapeId>,
+        factor: f64,
+    },
     SetFill {
         shapes: Vec<ShapeId>,
         fill: Fill,
@@ -894,6 +901,7 @@ impl Command {
             Command::AddShape { .. } => "Create Object",
             Command::DeleteShapes { .. } => "Delete",
             Command::TransformShapes { .. } => "Transform",
+            Command::ScaleEffects { .. } => "Scale Effects",
             Command::SetFill { .. } => "Fill",
             Command::SetStroke { .. } => "Outline",
             Command::PatchStroke { .. } => "Outline",
@@ -2642,6 +2650,14 @@ impl Command {
                     }
                     let layers = &mut doc.page_mut(*page)?.layers;
                     layers.insert((*index).min(layers.len()), moved);
+                }
+            }
+            Command::ScaleEffects { shapes, factor } => {
+                for id in shapes {
+                    any(doc, *id)?;
+                }
+                for id in shapes {
+                    any_mut(doc, *id)?.scale_effects(*factor);
                 }
             }
             Command::SetShadow { shapes, shadow } => {

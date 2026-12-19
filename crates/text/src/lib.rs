@@ -2520,8 +2520,24 @@ struct Metrics {
     win_ascent: f64,
     descent: f64,
     line_height: f64,
+    /// Ascent plus descent, without the face's line gap: the character
+    /// height of a text read from a .cdr file (#6689).
+    char_height: f64,
     underline_pos: f64,
     strike_pos: f64,
+}
+
+impl Metrics {
+    /// The height that a paragraph's spacing in percent of the
+    /// character height is taken of: the face's line height, or, for a
+    /// paragraph that says so, its ascent and descent alone (#6689).
+    fn char_height_for(&self, ps: &ParagraphStyle) -> f64 {
+        if ps.leading_without_gap {
+            self.char_height
+        } else {
+            self.line_height
+        }
+    }
 }
 
 struct Line {
@@ -4905,6 +4921,7 @@ impl FontSystem {
                 win_ascent: s * 0.8,
                 descent: s * 0.2,
                 line_height: s * 1.2,
+                char_height: s,
                 underline_pos: -s * 0.1,
                 strike_pos: s * 0.3,
             };
@@ -4919,6 +4936,7 @@ impl FontSystem {
             win_ascent: raw.win_ascent * scale,
             descent: raw.descent * scale,
             line_height: raw.line_height * scale,
+            char_height: raw.char_height * scale,
             underline_pos: raw.underline_pos * scale,
             strike_pos: raw.strike_pos * scale,
         }
@@ -4948,6 +4966,7 @@ impl FontSystem {
             win_ascent,
             descent,
             line_height: ascent + descent + f64::from(face.line_gap()),
+            char_height: ascent + descent,
             underline_pos: face.underline_metrics().map_or(-descent * 0.5, |m| f64::from(m.position)),
             strike_pos: face.strikeout_metrics().map_or(ascent * 0.35, |m| f64::from(m.position)),
         };
@@ -6732,7 +6751,7 @@ impl FontSystem {
                     let advance = if pi == 0 && k == 0 {
                         0.0
                     } else {
-                        ps.line_step(m.line_height, m.size)
+                        ps.line_step(m.char_height_for(ps), m.size)
                     };
                     y -= advance;
                     let start_char = if k == 0 {
@@ -6762,7 +6781,7 @@ impl FontSystem {
             // A drop cap takes the first glyph out of the first line and
             // narrows the lines beside it.
             let cap = glyphs.first().filter(|_| ps.drop_cap_lines > 1).map(|_| {
-                let step = ps.line_step(m_para.line_height, m_para.size);
+                let step = ps.line_step(m_para.char_height_for(ps), m_para.size);
                 let n = ps.drop_cap_lines as f64;
                 let (outline, advance) = drop_cap_outline(glyphs);
                 let below = drop_cap_room_below(step, m_para.ascent, m_para.descent);
@@ -6802,13 +6821,13 @@ impl FontSystem {
                 let Some(pp) = prev else {
                     return hang(m);
                 };
-                let mut a = ps.line_step(m.line_height, m.size);
+                let mut a = ps.line_step(m.char_height_for(ps), m.size);
                 if first {
                     // In percent of the character height, the space
                     // follows the line's font (#2613).
-                    a += ps.space_before_mm(m.line_height);
+                    a += ps.space_before_mm(m.char_height_for(ps));
                     if pp != pi {
-                        a += style_of(pp).1.space_after_mm(m.line_height);
+                        a += style_of(pp).1.space_after_mm(m.char_height_for(&style_of(pp).1));
                     }
                 }
                 a
@@ -6886,7 +6905,7 @@ impl FontSystem {
                     let nudge = if shaped_inside {
                         0.25
                     } else {
-                        (ps.line_step(m_est.line_height, m_est.size) / 4.0).max(0.25)
+                        (ps.line_step(m_est.char_height_for(ps), m_est.size) / 4.0).max(0.25)
                     };
                     let min_w = m_est.size.max(1.0);
                     let mut guard = 0usize;
@@ -7015,7 +7034,7 @@ impl FontSystem {
                 if let (Some(c), 0, Some(l)) = (cap, row, lines.last()) {
                     // The baseline of the cap's last line, in case the
                     // paragraph ends before it.
-                    let step = ps.line_step(m_para.line_height, m_para.size);
+                    let step = ps.line_step(m_para.char_height_for(ps), m_para.size);
                     let last = l.y - (c.lines as f64 - 1.0) * step;
                     cap_below = Some((indent + c.width, last, col, c.depth));
                 }
@@ -7149,7 +7168,7 @@ impl FontSystem {
                 // beside it was: a larger word on the first line made the
                 // letter wider than its room (#2575).
                 let mp = metrics.get(g.span).copied().unwrap_or(m);
-                let cap_step = ps.line_step(mp.line_height, mp.size);
+                let cap_step = ps.line_step(mp.char_height_for(ps), mp.size);
                 let below = drop_cap_room_below(cap_step, mp.ascent, mp.descent);
                 let (scale, baseline) =
                     drop_cap_placement(&outline, n, cap_step, line.y, mp.ascent, below);
@@ -7797,6 +7816,7 @@ fn line_metrics(glyphs: &[Glyph], metrics: &[Metrics], fallback: Metrics) -> Met
         m.win_ascent = m.win_ascent.max(gm.win_ascent);
         m.descent = m.descent.max(gm.descent);
         m.line_height = m.line_height.max(gm.line_height);
+        m.char_height = m.char_height.max(gm.char_height);
         m.size = m.size.max(gm.size);
     }
     m
@@ -7923,6 +7943,42 @@ fn tabbed_width(glyphs: &[Glyph], tabs: &[TabStop], step: f64, start: f64) -> f6
         }
     }
     x - start
+}
+
+/// [`tabbed_width`] as a line's fit is judged: the figures after the
+/// decimal point of text set at a decimal stop may run past the line's
+/// end (the stop lies inside it, the point and the decimals hang out),
+/// as prices set at a stop near a frame's right edge do; a price split
+/// from its decimals went to the next line (#6663).
+fn fitted_width(glyphs: &[Glyph], tabs: &[TabStop], step: f64, start: f64) -> f64 {
+    let mut x = start;
+    // Where the decimal point of the text at the last decimal stop
+    // stands, while the line goes on in that text.
+    let mut hang: Option<f64> = None;
+    for (i, g) in glyphs.iter().enumerate() {
+        if g.ch == '\t' {
+            let rest = glyphs.get(i + 1..).unwrap_or(&[]);
+            let (to, stop) = tab_to(x, tabs, step, rest);
+            x = to;
+            let seg = rest
+                .iter()
+                .position(|g| g.ch == '\t')
+                .map_or(rest, |n| rest.get(..n).unwrap_or(rest));
+            hang = match (stop.kind, seg.iter().position(|g| g.ch == '.' || g.ch == ',')) {
+                (TabKind::Decimal, Some(d)) => {
+                    let point = to + seg.iter().take(d).map(|g| g.advance).sum::<f64>();
+                    (point <= stop.pos + 1e-6).then_some(point)
+                }
+                _ => None,
+            };
+        } else {
+            x += g.advance;
+        }
+    }
+    match hang {
+        Some(point) => point.min(x) - start,
+        None => x - start,
+    }
 }
 
 /// The joins a justified line stretches with a kashida (#3827), as (the
@@ -8450,7 +8506,7 @@ impl<'a> Breaker<'a> {
                 Some(l) if l.ch == ' ' || l.ch == '\t' => gs.get(..gs.len() - 1).unwrap_or(gs),
                 _ => gs,
             };
-            tabbed_width(gs, tabs, self.tab_step, start)
+            fitted_width(gs, tabs, self.tab_step, start)
         };
         let mut line: Vec<Glyph> = Vec::new();
         loop {
@@ -11228,6 +11284,36 @@ mod tests {
         );
     }
 
+    /// A price set at a decimal stop near the line's end stays on the
+    /// line, its decimals hanging past the end, as menus set prices at a
+    /// stop a hair inside the frame's right edge; split at its space, the
+    /// "$" stayed and the figures went to the next line (#6663). Text
+    /// that does not reach the stop's point still wraps.
+    #[test]
+    fn a_price_at_a_decimal_stop_by_the_line_end_stays_on_the_line() {
+        let metrics = [Metrics::default()];
+        let lines = |text: &str, avail: f64| {
+            let glyphs = cells(text);
+            let tabs = [TabStop::new(9.0, TabKind::Decimal)];
+            let mut br = Breaker::new(&glyphs, false, &tabs, 5.0, &metrics, 0, 0);
+            let mut out = Vec::new();
+            while !br.done() && out.len() < 10 {
+                let l = br.next(avail, 0.0);
+                out.push(l.glyphs.iter().map(|g| g.ch).collect::<String>());
+            }
+            out
+        };
+        // "$ 4" ends at the stop (9), ".75" hangs out to 12, past 10.
+        assert_eq!(lines("ab\t$ 4.75", 10.0), vec!["ab\t$ 4.75".to_string()]);
+        // The stop past the line's end: the price goes to the next line.
+        assert_eq!(
+            lines("ab\t$ 4.75", 8.0),
+            vec!["ab\t".to_string(), "$ 4.75".to_string()]
+        );
+        // No point: the text ends at the stop and must fit.
+        assert_eq!(lines("ab\t$ 475", 9.5), vec!["ab\t$ 475".to_string()]);
+    }
+
     /// Kashida (#3827): each word stretches its best-ranked join, the
     /// last of equal ones; the joins share all the room up to their most,
     /// the spaces taking only what is left (#5210), with or without
@@ -11689,6 +11775,47 @@ mod tests {
             ..ParagraphStyle::default()
         });
         assert!((pct - 1.5 * size).abs() < 1e-6, "{pct}");
+    }
+
+    /// #6689: a text read from a .cdr file at 100 % of the character
+    /// height steps its lines by the face's ascent and descent alone; the
+    /// face's line gap (Arial has one) set a thousand lines about 3 %
+    /// longer than the file. Other texts keep the face's line height.
+    #[test]
+    fn a_cdr_texts_character_height_leaves_out_the_line_gap() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let mut checked = 0;
+        for family in ["Liberation Sans", "FreeSans", "DejaVu Sans", "Inter", "Carlito", "Caladea"] {
+            let mut s = span("one\ntwo");
+            s.font_family = family.into();
+            let m = f.metrics(&s);
+            if m.line_height - m.char_height < 1e-3 {
+                continue;
+            }
+            let gap = |para: ParagraphStyle| {
+                let l = f.layout(&TextRequest {
+                    spans: std::slice::from_ref(&s),
+                    frame: Some(Size::new(100.0, 100.0)),
+                    align: TextAlign::Left,
+                    para: &para,
+                    on_path: None,
+                });
+                l.lines[0].baseline - l.lines[1].baseline
+            };
+            let ours = gap(ParagraphStyle::default());
+            assert!((ours - m.line_height).abs() < 1e-6, "{family}: {ours}");
+            let cdr = gap(ParagraphStyle {
+                leading_without_gap: true,
+                ..ParagraphStyle::default()
+            });
+            assert!((cdr - m.char_height).abs() < 1e-6, "{family}: {cdr}");
+            assert!(cdr < ours, "{family}");
+            checked += 1;
+        }
+        assert!(checked > 0, "no face with a line gap");
     }
 
     /// A strike line or an underline crossing the letters fills with them:

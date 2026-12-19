@@ -2130,10 +2130,11 @@ mod tests {
             ..Default::default()
         };
         let mut painted = Vec::new();
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             painted = draw_other_pages(&app, &painter, screen, web_time::Instant::now(), false);
         });
+        output.textures_delta.clear();
         assert!(
             painted.iter().any(|(_, at, clip)| {
                 at.contains(bitmap) && clip.intersect(paper).contains(bitmap)

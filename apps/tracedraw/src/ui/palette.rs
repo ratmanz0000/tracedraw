@@ -131,7 +131,7 @@ fn name_list(
                 let label = if name.trim().is_empty() {
                     color_values(*c)
                 } else {
-                    name.clone()
+                    crate::palette::shown_color_name(name, *c)
                 };
                 painter.with_clip_rect(line).text(
                     pos2(cell.right() + 6.0, line.center().y),
@@ -625,6 +625,8 @@ pub fn swatch_tip(name: &str, c: Color) -> String {
     if name.is_empty() {
         values
     } else {
+        // A built-in palette's name in the interface's language (#6395).
+        let name = crate::palette::shown_color_name(name, c);
         format!("{name}\n{values}")
     }
 }
@@ -635,6 +637,7 @@ pub fn swatch_tip_ui(ui: &mut Ui, name: &str, c: Color) {
     ui.spacing_mut().item_spacing.y = 1.0;
     let size = ui.style().text_styles[&egui::TextStyle::Body].size;
     if !name.is_empty() {
+        let name = crate::palette::shown_color_name(name, c);
         ui.label(egui::RichText::new(name).font(crate::theme::bold(size)));
     }
     ui.label(color_lines(c));

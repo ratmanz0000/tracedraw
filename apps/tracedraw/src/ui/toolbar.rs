@@ -2763,6 +2763,30 @@ const TEXT_ALIGNS: [(tracedraw_core::TextAlign, crate::ui::propbar::Pic, &str); 
     ),
 ];
 
+/// The command id of the text alignment `align` on the property bar, for
+/// a shortcut of the user's (#6583). The list's own rows have no button
+/// of their own, so the Commands page lists these always.
+pub fn text_align_command(align: tracedraw_core::TextAlign) -> String {
+    format!("{}align.{align:?}", crate::ui::propbar::BAR_COMMAND)
+}
+
+/// The text alignments' command ids and names, as the Commands page lists
+/// them (#6583).
+pub fn text_align_commands() -> Vec<(String, String)> {
+    TEXT_ALIGNS
+        .iter()
+        .map(|(a, _, key)| (text_align_command(*a), tr(key)))
+        .collect()
+}
+
+/// The name of `id` when it is a text alignment's command.
+pub fn text_align_command_name(id: &str) -> Option<String> {
+    text_align_commands()
+        .into_iter()
+        .find(|(c, _)| c == id)
+        .map(|(_, n)| n)
+}
+
 /// The text part of the property bar: the font list, the size list, bold,
 /// italic and underline, the alignment list, bullets and drop cap (for
 /// paragraph text), the Text docker and Edit Text.
@@ -3561,6 +3585,13 @@ pub(crate) fn text_align_list(app: &mut App, ui: &mut Ui) -> bool {
     }
     crate::ui::keynav::list_button_keys(&ctx, &button, popup_id);
     let mut picked = None;
+    // A shortcut of the user's for one of the alignments (#6583); the
+    // built-in Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J and Ctrl+H stay as they are.
+    for (align, _, key) in TEXT_ALIGNS {
+        if crate::ui::propbar::bar_command_asked(&text_align_command(align), &tr(key), true) {
+            picked = Some(align);
+        }
+    }
     let current = app.text_align;
     egui::Popup::new(popup_id, ctx.clone(), button.rect, ui.layer_id())
         .open_memory(None)
@@ -5354,6 +5385,33 @@ pub fn node_selection_mode(app: &mut App, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::ui::dialogs::Dialog;
+
+    /// #6583: the five text alignments are commands of their own on the
+    /// Commands page, also before the text bar was shown, and a shortcut
+    /// of the user's for one picks it on the bar's alignment list.
+    #[test]
+    fn text_alignments_take_shortcuts_of_their_own() {
+        let ids: Vec<String> = text_align_commands().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids.len(), 5);
+        assert!(ids.iter().all(|id| id.starts_with(crate::ui::propbar::BAR_COMMAND)));
+        assert_eq!(
+            text_align_command_name(&text_align_command(tracedraw_core::TextAlign::Right)),
+            Some(tr("toolbar.align_right"))
+        );
+        let mut app = App::headless();
+        let ctx = egui::Context::default();
+        let id = text_align_command(tracedraw_core::TextAlign::ForceJustify);
+        crate::ui::propbar::fire_bar_command(&id);
+        crate::ui::propbar::arm_bar_command();
+        let mut picked = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            picked = text_align_list(&mut app, ui);
+        });
+        out.textures_delta.clear();
+        assert!(picked);
+        assert_eq!(app.text_align, tracedraw_core::TextAlign::ForceJustify);
+        assert_eq!(crate::ui::propbar::disarm_bar_command(), None);
+    }
 
     /// #3352: with the Speech Balloon tool and a balloon selected, a
     /// click on another style in the property bar turns that balloon to

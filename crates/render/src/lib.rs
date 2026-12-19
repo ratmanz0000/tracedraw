@@ -7961,13 +7961,26 @@ impl Renderer<'_> {
         (width_px, height_px): (u32, u32),
         png: &tracedraw_core::SharedBytes,
     ) -> bool {
-        let Some(img) = image_cache::decode_page_bitmap(png, 0, width_px, height_px, self.cancel) else {
-            return false;
-        };
         let b = page_path.bounding_box();
         let Some((layer_at, mut layer, screen)) = self.shadow_target(sh, b) else {
             return true;
         };
+        // From the reduced level of the picture near the size the shadow
+        // is drawn, as the picture is (#853): from the whole picture, a
+        // shadow kept every large photo's full pixels in memory beside
+        // the level shown, so a page of them went past the picture
+        // budget and each frame decoded them again (#6411).
+        let (w0, h0) = (f64::from(width_px.max(1)), f64::from(height_px.max(1)));
+        let level = bitmap_level(
+            screen
+                * sh.silhouette_transform(b)
+                * transform
+                * Affine::new([rect.width() / w0, 0.0, 0.0, -rect.height() / h0, rect.x0, rect.y1]),
+        );
+        let Some(img) = image_cache::decode_page_bitmap(png, level, width_px, height_px, self.cancel) else {
+            return false;
+        };
+        let size = if level == 0 { (width_px, height_px) } else { (img.width(), img.height()) };
         bitmap_silhouette(
             &mut layer,
             sh,
@@ -7975,7 +7988,7 @@ impl Renderer<'_> {
             screen,
             transform,
             rect,
-            (width_px, height_px),
+            size,
             &img,
         );
         let _screen = accel::on_screen(self.flags.draft);
@@ -23749,6 +23762,69 @@ mod tests {
             ..Default::default()
         });
         s
+    }
+
+    /// #6411: the shadow of a picture drawn much smaller than its pixels
+    /// is cast from the reduced level near the size drawn, as the picture
+    /// is. It was cast from the whole picture: each large photo's full
+    /// pixels stayed in memory beside the level shown, and a fine
+    /// pattern of see-through pixels sampled one in eight cast a speckled
+    /// shadow where an even half shade belongs.
+    #[test]
+    fn a_pictures_shadow_is_cast_from_the_level_drawn() {
+        let mut source = Pixmap::new(512, 512).expect("source");
+        for (i, pixel) in source.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = (i % 512, i / 512);
+            let alpha = if (x + y) % 2 == 0 { 255 } else { 0 };
+            *pixel = tiny_skia::ColorU8::from_rgba(0, 0, 0, alpha).premultiply();
+        }
+        let mut s = Shape::new(
+            ShapeId(1),
+            ShapeKind::Bitmap {
+                rect: Rect::new(0.0, 3.0, 61.0, 64.0),
+                width_px: 512,
+                height_px: 512,
+                png: source.encode_png().expect("png").into(),
+                fx: None,
+            },
+        );
+        s.fill = Fill::None;
+        s.stroke = None;
+        s.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(80.0, 0.0),
+            opacity: 1.0,
+            blur: 0.0,
+            color: Color::BLACK,
+            merge: tracedraw_core::live::MergeMode::Normal,
+            ..Default::default()
+        });
+        let (mut doc, page) = doc_with(vec![s]);
+        doc.pages[0].background = None;
+        let img = render_page(
+            &doc,
+            page,
+            &RenderOptions {
+                width: 160,
+                height: 64,
+                view: ViewTransform {
+                    zoom: 1.0,
+                    origin_x: 0.0,
+                    origin_y: 64.0,
+                    stretch_y: 1.0,
+                },
+                ..RenderOptions::default()
+            },
+        )
+        .expect("render");
+        let shade: Vec<u8> = (12..56)
+            .flat_map(|y| (88..134).map(move |x| (x, y)))
+            .map(|(x, y)| img.pixel(x, y).expect("pixel").alpha())
+            .collect();
+        let (lo, hi) = (shade.iter().min().copied(), shade.iter().max().copied());
+        assert!(
+            lo.zip(hi).is_some_and(|(lo, hi)| lo >= 96 && hi <= 160),
+            "an even half shade, not specks: {lo:?}..{hi:?}"
+        );
     }
 
     /// d#2596: the picture of a drop shadow for PDF output follows a

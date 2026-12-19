@@ -6,6 +6,51 @@ pub type DecodeSlot = Arc<OnceLock<Option<Arc<Vec<u8>>>>>;
 pub const BASE: usize = 32 << 20;
 pub const TOTAL: usize = 256 << 20;
 
+/// Optional levels built in one streaming pass, ordered from fine to coarse.
+/// Sizes are upper bounds on retained payload, not memory allocations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PyramidPlan {
+    bytes: [u64; 2],
+}
+
+impl PyramidPlan {
+    /// Start from the actual requested mip dimensions, including odd edges.
+    pub fn new(mut width: u32, mut height: u32, remaining: u32, headroom: usize) -> Self {
+        let mut plan = Self::default();
+        if headroom < 256 << 20 {
+            return plan;
+        }
+        for size in plan.bytes.iter_mut().take(remaining as usize) {
+            width = width.div_ceil(2);
+            height = height.div_ceil(2);
+            let pixels = u64::from(width) * u64::from(height);
+            if pixels < 4_000_000 {
+                break;
+            }
+            *size = pixels * 4;
+        }
+        plan
+    }
+
+    /// Include optional payload before the caller caps demand by free disk space.
+    pub fn demand(self, primary: u64) -> u64 {
+        self.bytes.into_iter().fold(primary, u64::saturating_add)
+    }
+
+    /// Only spend space left after protecting existing stores and the primary.
+    /// A missing parent ends the streaming chain, even if a smaller mip fits.
+    pub fn admitted(self, available: u64, held: u64, primary: u64, slots: usize) -> usize {
+        let mut spare = available.saturating_sub(held).saturating_sub(primary);
+        self.bytes.into_iter().take(slots).take_while(|&bytes| {
+            if bytes == 0 || bytes > spare {
+                return false;
+            }
+            spare -= bytes;
+            true
+        }).count()
+    }
+}
+
 /// Active window with a one-tile margin for small pans. No speculative allocation.
 pub fn window_budget([x, y, r, b]: [usize; 4], side: usize, available: Option<usize>) -> usize {
     if side == 0 || r <= x || b <= y {
@@ -166,5 +211,31 @@ mod tests {
             window_budget([0, 0, usize::MAX, usize::MAX], 256, Some(usize::MAX)),
             160 << 20
         );
+    }
+}
+
+#[cfg(test)]
+mod pyramid_tests {
+    use super::PyramidPlan;
+
+    #[test]
+    fn cold_map_accounts_for_both_levels_before_disk_clamping() {
+        let p = PyramidPlan::new(12000, 12000, 2, 256 << 20);
+        let root = 576_000_000;
+        assert_eq!(p.demand(root), 756_000_000);
+        assert_eq!(p.admitted(p.demand(root), 0, root, 2), 2);
+        assert_eq!(p.admitted(720_000_000, 0, root, 2), 1);
+        assert_eq!(p.admitted(720_000_000, 1, root, 2), 0);
+        assert_eq!(p.admitted(u64::MAX, 0, root, 1), 1);
+        assert_eq!(p.admitted(u64::MAX, 0, root, 0), 0);
+    }
+
+    #[test]
+    fn odd_edges_and_resource_limits() {
+        let p = PyramidPlan::new(8001, 8003, 1, usize::MAX);
+        assert_eq!(p.demand(0), 4001 * 4002 * 4);
+        assert_eq!(p.demand(u64::MAX), u64::MAX);
+        assert_eq!(PyramidPlan::new(12000, 12000, 2, 0).demand(42), 42);
+        assert_eq!(PyramidPlan::new(3998, 3998, 2, usize::MAX).demand(42), 42);
     }
 }

@@ -424,7 +424,7 @@ fn exact(key: &str) -> Option<Src> {
         "docker.fill" | "docker.add_fill" => Src::Tool(Tool::InteractiveFill),
         "docker.outline" | "docker.add_outline" | "docker.outline_pen_dialog"
         | "docker.outline_from_fill" | "outline_pen.default" => Src::Tool(Tool::OutlinePen),
-        "docker.edit_fill_dialog" => Src::Tool(Tool::InteractiveFill),
+        "docker.edit_fill_dialog" | "docker.ink_set_color" => Src::Tool(Tool::InteractiveFill),
         "docker.edit_line_style" | "line_style.add" | "line_style.replace" => Src::Tool(Tool::OutlinePen),
         "docker.edit_with_text_tool" | "menu.text.edit_text" => Src::Pic(Pic::EditText),
         "docker.swap_fills" | "docker.swap_colors" | "transparency.swap" | "dialog.swap" => Src::B(B::Swap),
@@ -481,7 +481,9 @@ fn exact(key: &str) -> Option<Src> {
         "docker.step" => Src::B(B::FindNext),
         "docker.reset_panel" | "toolbox.reset" => Src::B(B::Reset),
         // Pages, guides and the grid.
-        "menu.layout.insert_page" | "export_docker.add_pages" => Src::B(B::PagePlus),
+        "menu.layout.insert_page" | "export_docker.add_pages" | "export_docker.add_current_page" => {
+            Src::B(B::PagePlus)
+        }
         "options.add_page_frame" => Src::B(B::Border),
         "guides.add" | "guides.apply_presets" => Src::Action(Action::ShowGuidelines),
         "guides.show" | "print.view" => Src::B(B::Eye),

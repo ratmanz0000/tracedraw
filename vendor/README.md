@@ -191,6 +191,17 @@ to share decoded tiles and reuse image levels across zoom changes.
   nobody used it; the failed call had also consumed the context. A
   refused switch now skips that frame (its textures kept) and asks for
   the next one; the resize and immediate-viewport paths skip theirs.
+- Change: on Windows a window kept off the taskbar
+  (`ViewportBuilder::with_taskbar(false)`) is owned by the main window
+  (`native/tool_window.rs`: `note_root` keeps the main window's handle
+  when it is made, `owned` adds `with_owner_window` to the attributes of
+  such a window, in `epi_integration::create_window` and in
+  `glow_integration.rs`'s `initialize_window`) (#6640). TraceDraw keeps
+  its panels' own windows off the taskbar; owned, they come to the front
+  with the main window, stay above it and hide while it is minimized.
+  Unowned, a panel on another monitor stayed behind the programs used in
+  between when the main window was brought back. eframe has no way to
+  name an owner.
 - Drop the copy and the `[patch.crates-io]` entry when the workspace moves
   to egui/eframe 0.37 or later: what holds that back is the egui 0.37
   API migration across the app. The fixed-function painter has no

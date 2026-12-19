@@ -25,6 +25,7 @@ pub const HIDDEN_MENU_ROWS: &[&str] = &[
     // Edit
     "menu.edit.copy_properties_from",
     "menu.edit.copy_visible_area",
+    "menu.edit.copy_without_effects",
     "menu.edit.paste_at_pointer",
     "menu.edit.paste_above_selection",
     "menu.edit.paste_special",

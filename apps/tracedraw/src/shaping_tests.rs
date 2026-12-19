@@ -605,6 +605,38 @@ fn combine_inside_a_group_keeps_the_result_in_the_group() {
     assert_eq!(back, vec![a, b, c]);
 }
 
+/// Break Apart on a combined curve picked inside a group splits it there:
+/// its pieces take its place in the group, where they lay on the page,
+/// selected; one Undo brings the curve back (#6675: nothing happened).
+#[test]
+fn break_apart_inside_a_group_keeps_the_pieces_in_the_group() {
+    let mut app = App::headless();
+    let (group, [a, b, c], above) = grouped_squares(&mut app);
+    app.select(vec![a, b]);
+    app.combine();
+    let combined = children_of(&app, group)[0].id;
+    let bb = app.doc().shape_on_page(combined).expect("placed").bounds();
+    let layer_before = top_ids(&app);
+    app.select(vec![combined]);
+    app.break_apart();
+    assert_eq!(top_ids(&app), layer_before);
+    let kids = children_of(&app, group);
+    assert_eq!(kids.len(), 3, "{kids:?}");
+    assert_eq!(kids[2].id, c, "the third object stays above");
+    assert_eq!(app.selection.len(), 2);
+    assert!(app.selection.iter().all(|id| *id == kids[0].id || *id == kids[1].id));
+    let mut joined = app.doc().shape_on_page(kids[0].id).expect("piece").bounds();
+    joined = joined.union(app.doc().shape_on_page(kids[1].id).expect("piece").bounds());
+    assert!(
+        (joined.x0 - bb.x0).abs() < 1e-6 && (joined.y1 - bb.y1).abs() < 1e-6,
+        "{joined:?} {bb:?}"
+    );
+    assert_eq!(top_ids(&app).last(), Some(&above));
+    app.undo();
+    let back: Vec<ShapeId> = children_of(&app, group).iter().map(|k| k.id).collect();
+    assert_eq!(back, vec![combined, c]);
+}
+
 /// Simplify with a group at the bottom: each object of the group loses
 /// what is above it, the objects in front of it in the group included,
 /// and the group stays a group with their own fills. It became one curve

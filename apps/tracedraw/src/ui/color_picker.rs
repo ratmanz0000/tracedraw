@@ -465,6 +465,10 @@ pub fn eyedropper(ui: &mut Ui, id: Id, c: &mut Color) -> bool {
     if let Some(p) = take_pick(ui, id) {
         *c = p;
         changed = true;
+        // The viewer and the colour box drawn before the button in this
+        // frame show the picked colour in the next one, which nothing
+        // else would bring before the pointer moves (#6643).
+        ui.ctx().request_repaint();
     }
     let waiting = waiting(ui, id);
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
@@ -634,9 +638,11 @@ fn picker_popup_with(
     let mut open = ui.data(|d| d.get_temp::<Open>(id));
     // A colour its eyedropper asked for, picked from the drawing.
     let mut changed = false;
+    let mut picked = false;
     if let Some(p) = take_pick(ui, id) {
         *c = p;
         changed = true;
+        picked = true;
     }
     let was_picking = picking(ui.ctx());
     if clicked {
@@ -651,6 +657,11 @@ fn picker_popup_with(
         };
     }
     if let Some(mut st) = open {
+        // The viewer turns to a picked colour's hue: it kept the old one
+        // and showed another colour than the one picked (#6643).
+        if picked {
+            st.hue = viewer_point(*c).0;
+        }
         let screen = ui.ctx().content_rect();
         let placed = place(swatch, st.size, screen);
         // Dragged by its strip, kept inside the window.
@@ -825,13 +836,19 @@ pub fn from_channel_values(model: &str, v: &[f64]) -> Option<Color> {
 /// colour changed.
 pub fn precise_editor(ui: &mut Ui, id: Id, c: &mut Color, before: Color) -> bool {
     let mut changed = false;
+    let mut picked = false;
     if let Some(p) = take_pick(ui, id) {
         *c = p;
         changed = true;
+        picked = true;
     }
     let own = edit_model(*c);
     let hue_id = id.with("hue");
     let mut hue: f32 = ui.data(|d| d.get_temp(hue_id)).unwrap_or_else(|| viewer_point(*c).0);
+    // A picked colour's hue for the viewer (#6643).
+    if picked {
+        hue = viewer_point(*c).0;
+    }
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(250.0);

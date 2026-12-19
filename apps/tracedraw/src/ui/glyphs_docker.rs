@@ -428,6 +428,7 @@ fn cell(
             egui::Stroke::NONE,
         ));
         ui.interact(a, resp.id.with("alt"), Sense::click())
+            .rich_tip(format!("{ch}  U+{:04X}", ch as u32))
     });
     (resp.rich_tip(format!("{ch}  U+{:04X}", ch as u32)), arrow)
 }

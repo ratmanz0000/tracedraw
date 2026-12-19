@@ -37,6 +37,15 @@ selection (`App::selection_alone`); the SVG keeps the page, so positions
 survive a copy between two TraceDraw windows. Elsewhere (macOS) the text
 alone goes there.
 
+Edit > Copy Without Effects (#6628, no shortcut of its own) copies as
+Copy does but leaves the effects behind: live effects (bevel, contour,
+extrude, envelope, blend and the others), the ones switched off in the
+effect stack and drop shadows, also of the objects inside groups and
+clip frames, so a paste gives the plain text or shape. Fill, outline and
+transparency are copied; the objects in the drawing keep their effects.
+Other programs get the plain objects as SVG text
+(`clipboard::tests::copy_without_effects_leaves_the_effects_behind`).
+
 ## Paste (Ctrl+V, Edit > Paste)
 
 - The system clipboard still holds what the last copy here left there

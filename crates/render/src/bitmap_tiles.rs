@@ -221,6 +221,7 @@ pub(crate) struct Store {
     tile_width: usize,
     stripe_height: usize,
     staging: usize,
+    background: bool,
     disk_limit: u64,
     disk_floor: u64,
     decoded: Mutex<DecodedCache>,
@@ -292,6 +293,7 @@ impl Store {
             source_id: 0,
             adaptive: policy() == Pyramid::Adaptive,
             staging,
+            background: false,
             disk_limit: width.div_ceil(scale) as u64 * height.div_ceil(scale) as u64 * 4,
             disk_floor: 0,
             tile_width: SIDE,
@@ -330,6 +332,7 @@ impl Store {
             source_id: parent.source_id,
             adaptive: parent.adaptive,
             staging: 0,
+            background: false,
             disk_limit: 0,
             disk_floor: 0,
             decoded: Mutex::default(),
@@ -442,7 +445,7 @@ impl Store {
         // its send completes. Very wide sources use a rendezvous channel
         // and can hold at most those two stripes.
         let stripe_bytes = self.width * self.height.min(self.stripe_height) * 4;
-        let plan = if extra
+        let plan = if (self.background && !extra.is_empty()) || extra
             .iter()
             .any(|s| s.index.lock().is_ok_and(|i| i.warm.is_some()))
         {
@@ -1589,6 +1592,16 @@ fn source_store_in(
     None
 }
 
+// Both warm-up and interactive reads request the same disk levels.
+// Background builders must also fit the reducers into their stripe budget.
+fn pyramid_plan(store: &Store, level: u32, headroom: usize, mode: Pyramid) -> raster_cache_extreme::PyramidPlan {
+    let remaining = super::image_cache::MAX_LEVEL.saturating_sub(level);
+    if mode == Pyramid::Demand || (store.background && store.staging / (store.width * 16) < SIDE / 8) {
+        return Default::default();
+    }
+    raster_cache_extreme::PyramidPlan::new(store.width as u32, store.height as u32, remaining, headroom)
+}
+
 fn start_index(
     cache: &Mutex<Vec<Entry>>,
     source: &SharedBytes,
@@ -1600,6 +1613,7 @@ fn start_index(
     let mut store = Store::new(width as usize, height as usize, level)?;
     let idle = idle_limit.is_some();
     if let Some(limit) = idle_limit {
+        store.background = true;
         let row_pair = store.width.checked_mul(8)?;
         store.staging = store.staging.min(limit);
         store.stripe_height = (store.staging / row_pair).min(SIDE);
@@ -1630,7 +1644,9 @@ fn start_index(
         cache.lock().ok()?
     };
     let entries = &mut *guard;
-    let budget = disk::Budget::measure(entries, source, width, height, store.disk_limit, free)?;
+    let plan = pyramid_plan(&store, level, headroom, policy());
+    let demand = plan.demand(store.disk_limit);
+    let budget = disk::Budget::measure(entries, source, width, height, demand, free)?;
     let available = budget.limit.checked_sub(budget.scratch)?;
     if idle
         && (disk_count(entries) >= budget.files
@@ -1649,20 +1665,12 @@ fn start_index(
     reserve_files(entries, available, store.disk_limit, budget.files)?;
     store.disk_floor = budget.floor;
     let mut extra = Vec::new();
-    if !idle && policy() != Pyramid::Demand && headroom >= 256 << 20 {
-        let mut spare = available
-            .saturating_sub(budget.held)
-            .saturating_sub(store.disk_limit);
-        for next in level + 1..=(level + 2).min(super::image_cache::MAX_LEVEL) {
-            let scale = 1u32 << next;
-            let pixels = u64::from(width.div_ceil(scale)) * u64::from(height.div_ceil(scale));
-            if pixels < 4_000_000
-                || spare < pixels * 4
-                || disk_count(entries) + extra.len() + 1 >= budget.files
-                || entries
-                    .iter()
-                    .any(|(old, l, _)| *l == next && SharedBytes::ptr_eq(old, source))
-            {
+    let slots = budget.files.saturating_sub(disk_count(entries) + 1);
+    let admitted = plan.admitted(available, budget.held, store.disk_limit, slots);
+    if admitted > 0 {
+        for offset in 1..=admitted as u32 {
+            let next = level + offset;
+            if entries.iter().any(|(old, l, _)| *l == next && SharedBytes::ptr_eq(old, source)) {
                 break;
             }
             let Some(mut child) = Store::new(width as usize, height as usize, next) else {
@@ -1670,10 +1678,17 @@ fn start_index(
             };
             child.source_id = store.source_id;
             child.disk_floor = budget.floor;
-            spare -= child.disk_limit;
+            if idle {
+                // Half for two primary stripes, half for child stripes and scratch.
+                let rows = store.staging / (store.width * 16);
+                child.stripe_height = child.stripe_height.min(rows);
+            }
             extra.push(Arc::new(child));
         }
-        if store.adaptive && headroom >= 512 << 20 {
+        if idle && !extra.is_empty() {
+            store.stripe_height = store.stripe_height.min(store.staging / (store.width * 16));
+        }
+        if !idle && store.adaptive && headroom >= 512 << 20 {
             if let Some(last) = extra.last() {
                 let size = last.disk_limit;
                 let mut pixels = Vec::new();
@@ -1683,6 +1698,9 @@ fn start_index(
             }
         }
     }
+    log::trace!(target: "tracedraw::tile_cache",
+        "pyramid idle={idle} level={level} demand={demand} available={available} held={} primary={} children={}",
+        budget.held, store.disk_limit, extra.len());
     if store.adaptive && headroom >= 512 << 20 {
         store.children = extra.iter().map(Arc::downgrade).collect();
     }
@@ -1760,6 +1778,19 @@ mod pyramid_bench;
 mod tests {
     use super::*;
     use std::sync::mpsc::RecvTimeoutError;
+
+    #[test]
+    fn idle_and_visible_map_share_disk_demand_without_forcing_speculation() {
+        let mut root = Store::new(12000, 12000, 0).unwrap();
+        let need = |s: &Store, mode| pyramid_plan(s, 0, 512 << 20, mode).demand(s.disk_limit);
+        assert_eq!(need(&root, Pyramid::Adaptive), 756_000_000);
+        root.background = true;
+        root.staging = STAGED_BYTES;
+        assert_eq!(need(&root, Pyramid::Adaptive), 756_000_000);
+        assert_eq!(need(&root, Pyramid::Demand), root.disk_limit);
+        root.staging = 1 << 20;
+        assert_eq!(need(&root, Pyramid::Adaptive), root.disk_limit);
+    }
 
     #[test]
     fn adaptive_queue_bounds_and_focus() {

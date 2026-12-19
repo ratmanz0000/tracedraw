@@ -2354,6 +2354,14 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
                 "options.knife_open_cut_tip",
             ));
         ui.checkbox(
+            &mut app.settings.effects_scale_with_object,
+            tr("options.effects_scale_with_object"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.effects_scale_with_object",
+            "options.effects_scale_with_object_tip",
+        ));
+        ui.checkbox(
             &mut app.settings.copy_whole_layers,
             tr("options.copy_whole_layers"),
         )
@@ -2379,6 +2387,14 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
                 "options.butt_shapes",
                 "options.butt_shapes_tip",
             ));
+        ui.checkbox(
+            &mut app.settings.mirror_from_origin,
+            tr("options.mirror_from_origin"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.mirror_from_origin",
+            "options.mirror_from_origin_tip",
+        ));
         ui.checkbox(
             &mut app.settings.table_style_many,
             tr("options.table_style_many"),
@@ -2521,6 +2537,14 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
         ui.checkbox(&mut app.settings.rgb_viewer_through_profile, tr("options.rgb_viewer_through_profile"))
             .rich_tip(crate::ui::tips::pair("options.rgb_viewer_through_profile", "options.rgb_viewer_through_profile_tip"));
         ui.checkbox(
+            &mut app.settings.macros_remember_collapsed,
+            tr("options.macros_remember_collapsed"),
+        )
+        .rich_tip(crate::ui::tips::pair(
+            "options.macros_remember_collapsed",
+            "options.macros_remember_collapsed_tip",
+        ));
+        ui.checkbox(
             &mut app.settings.select_all_same_kind_first,
             tr("options.select_all_same_kind_first"),
         )
@@ -2530,6 +2554,8 @@ fn edit_page(app: &mut App, ui: &mut Ui) {
         ));
         ui.checkbox(&mut app.settings.fx_window, tr("options.fx_window"))
             .rich_tip(crate::ui::tips::pair("options.fx_window", "options.fx_window_tip"));
+        ui.checkbox(&mut app.settings.page_copy_next_number, tr("options.page_copy_next_number"))
+            .rich_tip(crate::ui::tips::pair("options.page_copy_next_number", "options.page_copy_next_number_tip"));
     }
 }
 
@@ -2849,6 +2875,12 @@ fn clip_frame_page(app: &mut App, ui: &mut Ui) {
             "options.shaping_frees_pictures",
             "options.shaping_frees_pictures_tip",
         ));
+        // Extract Contents leaves the plain shape (#6564).
+        ui.checkbox(&mut app.settings.extract_frees_frame, tr("options.extract_frees_frame"))
+            .rich_tip(crate::ui::tips::pair(
+                "options.extract_frees_frame",
+                "options.extract_frees_frame_tip",
+            ));
     }
 }
 
@@ -5159,6 +5191,12 @@ fn command_items(app: &App, category: Option<&str>, filter: &str) -> Vec<Command
         for (id, _) in app.settings.shortcuts.iter().chain(&app.settings.node_shortcuts) {
             if id.starts_with(crate::ui::propbar::BAR_COMMAND) && !ids.contains(id) {
                 ids.push(id.clone());
+            }
+        }
+        // The text alignments, also before the text bar was shown (#6583).
+        for (id, _) in crate::ui::toolbar::text_align_commands() {
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
         for id in ids {
@@ -7559,6 +7597,16 @@ fn global_general_page(app: &mut App, ui: &mut Ui) {
         ui.checkbox(&mut app.settings.check_updates, tr("options.check_updates"))
             .rich_tip(tr("options.check_updates_tip"));
     }
+    // An Android copy from the release page's APK (#6577), off unless
+    // ticked: told when a newer release is out.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::updates::apk_install() {
+        ui.checkbox(
+            &mut app.settings.apk_update_notice,
+            tr("options.apk_update_notice"),
+        )
+        .rich_tip(tr("options.apk_update_notice_tip"));
+    }
     // AI agents on this computer and the open drawing (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
     if adv && DesktopOnly::Agents.shown() {
@@ -8390,6 +8438,16 @@ fn background_page(app: &mut App, ui: &mut Ui) {
             }
         }
     }
+    // The background on screen only, as Print page background off does
+    // for printing (#6582).
+    ui.checkbox(
+        &mut app.settings.background_not_exported,
+        tr("options.background_not_exported"),
+    )
+    .rich_tip(crate::ui::tips::pair(
+        "options.background_not_exported",
+        "options.background_not_exported_tip",
+    ));
 }
 
 fn bleed_page(app: &mut App, ui: &mut Ui) {
@@ -8644,9 +8702,13 @@ mod tests {
         assert!(file.iter().all(|c| c.tool.is_none()));
         assert_eq!(tools.len(), crate::tools::Tool::ALL.len());
         let buttons = command_items(&app, Some(BUTTONS), "");
+        // The property bar's own rows: the text alignments are always
+        // there (#6583).
+        let bar = command_items(&app, Some(PROPERTY_BAR), "");
+        assert!(bar.len() >= 5);
         assert_eq!(
             all.len(),
-            app.shortcut_editor.entries.len() + tools.len() + buttons.len()
+            app.shortcut_editor.entries.len() + tools.len() + buttons.len() + bar.len()
         );
         let found = command_items(&app, None, "open");
         assert!(!found.is_empty() && found.len() < all.len());

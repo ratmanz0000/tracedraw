@@ -157,6 +157,16 @@ mod tests {
     }
 
     #[test]
+    fn cold_disk_budget_includes_mips_and_excludes_interlace_scratch() {
+        let plan = raster_cache_extreme::PyramidPlan::new(12000, 12000, 2, 512 << 20);
+        let root = 576_000_000;
+        for scratch in [0, root / 2] {
+            let budget = Budget::calculate(0, plan.demand(root), 1, scratch, 8 << 30);
+            assert_eq!(plan.admitted(budget.limit - scratch, 0, root, budget.files - 1), 2);
+        }
+    }
+
+    #[test]
     fn capacity_tracks_sources_and_counts_resident_files_once() {
         let gib = 1024 * MIB;
         let cold = Budget::calculate(0, 6 * gib, 20, 0, 12 * gib);

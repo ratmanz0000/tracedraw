@@ -509,8 +509,12 @@ fn uniform(ui: &mut Ui, st: &mut EditFillState) {
             ui.horizontal(|ui| {
                 ui.label(tr("edit_fill.color"));
                 crate::ui::color_picker::color_button(ui, c);
-                // A colour picked from the drawing (#814).
-                crate::ui::color_picker::eyedropper(ui, egui::Id::new("edit_fill_pick"), c);
+                // A colour picked from the drawing (#814), the viewer
+                // turned to its hue: it kept the old one, so the viewer
+                // showed another colour than the one picked (#6643).
+                if crate::ui::color_picker::eyedropper(ui, egui::Id::new("edit_fill_pick"), c) {
+                    st.hue = crate::ui::color_picker::viewer_point(*c).0;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(tr("docker.model"));

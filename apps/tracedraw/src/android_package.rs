@@ -166,6 +166,36 @@ mod tests {
         assert!(app.contains("self.open_url(crate::updates::store_page());"));
     }
 
+    /// A copy from the release page's APK may be told of a newer release
+    /// (#6577), only once Options has it ticked (off by default): the
+    /// daily check runs without the first-start question, the card shows,
+    /// and its button opens the release page; nothing is downloaded. A
+    /// copy from Google Play never asks.
+    #[test]
+    fn an_apk_copy_is_told_of_new_releases_only_when_asked() {
+        assert!(!crate::settings::Settings::default().apk_update_notice);
+        assert!(!crate::updates::apk_notice(false));
+        // Not on Android: never.
+        assert!(!crate::updates::apk_notice(true));
+        let updates = include_str!("updates.rs");
+        let apk = updates
+            .split("#[cfg(target_os = \"android\")]\npub fn apk_install() -> bool {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("an Android apk_install");
+        assert!(apk.trim() == "!crate::android::installer::from_play()", "{apk}");
+        assert!(updates.contains("notice && apk_install()"));
+        let app = include_str!("app.rs");
+        assert!(app.contains(
+            "if crate::updates::apk_notice(self.settings.apk_update_notice) {\n                self.update_tick_daily(now, ctx);"
+        ));
+        let card = include_str!("ui/update_card.rs");
+        assert!(card.contains("!crate::updates::apk_notice(app.settings.apk_update_notice))"));
+        assert!(card.contains(
+            "if crate::updates::store_install() {\n        app.open_url(crate::updates::store_page());"
+        ));
+    }
+
     const EMULATOR_CHECK: &str = include_str!("../../../scripts/android/emulator_check.sh");
     const SCREEN_CHECK: &str = include_str!("../../../scripts/android/screen_check.py");
 

@@ -24,7 +24,14 @@ or leaving the field, renames the ink in one undo step; an empty name or
 one another ink has changes nothing. Objects and swatches refer to the
 ink by its number, so they all take the new name, as do its separation
 in PDF, EPS and PostScript and the plate it prints on (#2187,
-`ui::color_docker::tests::a_spot_ink_is_renamed`). A spot colour's
+`ui::color_docker::tests::a_spot_ink_is_renamed`).
+
+Set color on an ink's row (#6498) gives the ink the colour chosen in the
+panel, in process inks, in one undo step ("Spot Inks"): it keeps its
+name, number and plate, and every object using it (fills, gradient
+stops, outlines, text, inside groups and symbols) and its swatches in
+the document palette show the new colour, each at its own tint
+(`ui::color_docker::tests::a_spot_ink_takes_a_new_colour_everywhere`). A spot colour's
 swatch, in the document palette and elsewhere, is named by its ink, and
 the status bar names a spot fill or outline by its ink and tint (#2186).
 

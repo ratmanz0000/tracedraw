@@ -964,6 +964,25 @@ fn dib_on_white(img: &image::RgbaImage) -> Vec<u8> {
     out
 }
 
+/// `s` and the objects inside it (groups, clip frames) without effects:
+/// live effects, the ones switched off in the effect stack, and the drop
+/// shadow (#6628).
+pub fn strip_effects(s: &mut tracedraw_core::Shape) {
+    s.effects.clear();
+    s.parked_effects.clear();
+    s.shadow = None;
+    match &mut s.kind {
+        tracedraw_core::ShapeKind::Group { children } => {
+            children.iter_mut().for_each(strip_effects);
+        }
+        tracedraw_core::ShapeKind::ClipFrame { frame, contents } => {
+            strip_effects(frame);
+            contents.iter_mut().for_each(strip_effects);
+        }
+        _ => {}
+    }
+}
+
 /// Put text on the system clipboard (best effort); whether it went there.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn write_text(text: &str) -> bool {
@@ -1103,6 +1122,36 @@ impl App {
             l.shapes = shapes;
         }
         Some(tracedraw_io::svg::page_to_svg(&tmp, 0))
+    }
+
+    /// Edit > Copy Without Effects (#6628): copy the selected objects as
+    /// Copy does, but without the effects applied to them (live effects
+    /// such as bevel, contour, extrude, envelope or blend, those switched
+    /// off in the effect stack, and drop shadows), also on the objects
+    /// inside groups and clip frames: a paste gives the plain text or
+    /// shape. The objects in the drawing keep their effects; fill,
+    /// outline and transparency are copied as they are. Other programs
+    /// get the plain objects as SVG text.
+    pub fn copy_without_effects(&mut self) {
+        if self.editing_text() || self.selection.is_empty() {
+            return;
+        }
+        self.copy();
+        let mut tmp = tracedraw_core::Document::new("clipboard", self.page_size());
+        tmp.symbols = self.doc().symbols.clone();
+        let Some(cb) = self.clipboard.as_mut() else {
+            return;
+        };
+        for s in cb.shapes.iter_mut() {
+            strip_effects(s);
+        }
+        let layer = tmp.pages[0].layers[0].id;
+        if let Ok(l) = tmp.layer_mut(layer) {
+            l.shapes = cb.shapes.clone();
+        }
+        let svg = tracedraw_io::svg::page_to_svg(&tmp, 0);
+        let written = write_text(&svg);
+        self.mark_system_clipboard(written.then_some(svg.as_str()));
     }
 
     /// Copy to the internal clipboard and, as SVG, to the system clipboard.
@@ -2794,6 +2843,73 @@ mod tests {
     fn svg_text_goes_only_without_a_picture() {
         assert!(!svg_text_beside(true));
         assert!(svg_text_beside(false));
+    }
+
+    /// Copy Without Effects (#6628): the copy, and what pastes from it,
+    /// has no live effect, effect switched off or drop shadow, also on an
+    /// object inside a group; the originals keep theirs, and the fill and
+    /// transparency are copied.
+    #[test]
+    fn copy_without_effects_leaves_the_effects_behind() {
+        use tracedraw_core::document::{Shadow, ShapeKind};
+        use tracedraw_core::live::Effect;
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 40.0, 30.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("a layer");
+        app.select(vec![id]);
+        app.apply_fill(tracedraw_core::style::Fill::Solid(tracedraw_core::color::Color::BLACK));
+        app.run(tracedraw_core::Command::SetEffects {
+            shape: id,
+            effects: vec![Effect::Feather { radius: 2.0 }],
+        });
+        app.run(tracedraw_core::Command::SetShadow {
+            shapes: vec![id],
+            shadow: Some(Shadow::default()),
+        });
+        app.run(tracedraw_core::Command::SetOpacity {
+            shapes: vec![id],
+            opacity: 0.5,
+        });
+        let plain = |s: &tracedraw_core::Shape| {
+            s.effects.is_empty() && s.parked_effects.is_empty() && s.shadow.is_none()
+        };
+        app.copy_without_effects();
+        let cb = app.clipboard.clone().expect("copied");
+        assert_eq!(cb.shapes.len(), 1);
+        assert!(plain(&cb.shapes[0]));
+        assert!((cb.shapes[0].opacity - 0.5).abs() < 1e-9, "transparency kept");
+        assert!(matches!(cb.shapes[0].fill, tracedraw_core::style::Fill::Solid(_)));
+        let original = app.doc().find_shape(id).expect("kept").clone();
+        assert!(!original.effects.is_empty() && original.shadow.is_some());
+        let before: Vec<_> = app.doc().all_layers().flat_map(|l| l.shapes.iter().map(|s| s.id)).collect();
+        app.paste();
+        let pasted: Vec<_> = app
+            .doc()
+            .all_layers()
+            .flat_map(|l| l.shapes.iter())
+            .filter(|s| !before.contains(&s.id))
+            .cloned()
+            .collect();
+        assert_eq!(pasted.len(), 1);
+        assert!(plain(&pasted[0]));
+        // Inside a group too; plain Copy still takes the effects.
+        let mut group = original.clone();
+        group.kind = ShapeKind::Group {
+            children: vec![original.clone()],
+        };
+        strip_effects(&mut group);
+        let ShapeKind::Group { children } = &group.kind else {
+            panic!("a group");
+        };
+        assert!(plain(&group) && plain(&children[0]));
+        app.select(vec![id]);
+        app.copy();
+        assert!(!app.clipboard.expect("copied").shapes[0].effects.is_empty());
     }
 
     /// Copy Visible Area (#3527) takes the picture the drawing window

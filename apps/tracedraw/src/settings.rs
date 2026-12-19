@@ -920,6 +920,16 @@ pub struct Settings {
     /// scaled in proportion. Off at first: the page as it was.
     #[serde(default)]
     pub size_by_measure: bool,
+    /// Options > Edit (Advanced): Duplicate Page names the copy of a page
+    /// named by a number with the next number (#6542). Off at first:
+    /// copies keep the usual copy name.
+    #[serde(default)]
+    pub page_copy_next_number: bool,
+    /// Options > Clip Frames: Extract Contents gives back the plain shape
+    /// the frame was made from instead of an empty frame (#6564). Off at
+    /// first: the frame stays, empty, as before.
+    #[serde(default)]
+    pub extract_frees_frame: bool,
     /// Options > Display: pictures drawn larger than their pixels are
     /// smoothed on screen (#4989). Off shows each pixel as a hard-edged
     /// square, for tracing low-resolution artwork; exports keep smoothing.
@@ -1327,12 +1337,22 @@ pub struct Settings {
     /// piece is closed along the cut and keeps its fill.
     #[serde(default)]
     pub knife_open_cut: bool,
+    /// Options > Edit: resizing an object resizes the measures of its
+    /// effects with it, as Scale with Object does for an outline (#6501).
+    /// Off at first: effects keep their measures.
+    #[serde(default)]
+    pub effects_scale_with_object: bool,
     /// Options > Edit: Copy on a layer in the Objects docker keeps the
     /// whole layer (name, settings and every object, hidden and locked
     /// ones too) and Paste brings it in as a new layer, in this drawing or
     /// another one (#5389). Off at first: Copy and Paste work on objects.
     #[serde(default)]
     pub copy_whole_layers: bool,
+    /// Options > Document > Background: exports leave the pages'
+    /// background out, as Print does with Print page background off
+    /// (#6582). Off at first: the background is exported.
+    #[serde(default)]
+    pub background_not_exported: bool,
     /// Options > Edit: the Envelope presets list offers more shapes (arc,
     /// lower arc, shells, wave, fish, rise, inflate; #5535). Off at first.
     #[serde(default)]
@@ -1349,6 +1369,11 @@ pub struct Settings {
     pub butt_shapes: bool,
     #[serde(default = "default_true")]
     pub table_style_many: bool,
+    /// Options > Edit: Mirror Horizontally and Mirror Vertically flip the
+    /// selection across the property bar's object origin, not its centre
+    /// (#6580). Off at first: they flip across the centre.
+    #[serde(default)]
+    pub mirror_from_origin: bool,
     /// Options > Text > Fonts: fonts installed or removed while the
     /// program is open show in the font lists when the window gets the
     /// focus back (#5550). Off at first.
@@ -1742,6 +1767,12 @@ pub struct Settings {
     /// its own, so the first start makes no network connection unasked.
     #[serde(default)]
     pub update_check_asked: bool,
+    /// Options > Global > General, Android copies installed from the
+    /// release page's APK (#6577, off unless ticked): once a day ask GitHub
+    /// whether a newer release is out and show the update card, whose
+    /// button opens the release page. Google Play's copies never ask.
+    #[serde(default)]
+    pub apk_update_notice: bool,
     /// When that check last ran, seconds since 1970.
     #[serde(default)]
     pub last_update_check: u64,
@@ -1853,6 +1884,14 @@ pub struct Settings {
     /// (#6064). Use the swatch transform unless explicitly disabled.
     #[serde(default = "default_true")]
     pub rgb_viewer_through_profile: bool,
+    /// Options > Edit: the Macro Manager opens with the projects collapsed
+    /// that were left collapsed (#6471). Off at first: all open.
+    #[serde(default)]
+    pub macros_remember_collapsed: bool,
+    /// The collapsed projects, by the file of their copy, kept while
+    /// `macros_remember_collapsed` is on.
+    #[serde(default)]
+    pub macros_collapsed: std::collections::BTreeSet<String>,
     /// Options > Edit: Ctrl+A with objects selected first takes every
     /// object of the page of the same kinds; a second Ctrl+A takes all
     /// (#5441). Off at first.
@@ -3783,6 +3822,8 @@ impl Default for Settings {
             progress_every_file: false,
             close_quit_keys: false,
             size_by_measure: false,
+            page_copy_next_number: false,
+            extract_frees_frame: false,
             smooth_bitmaps: true,
             fine_resampling: true,
             symbols_in_place: false,
@@ -3871,11 +3912,14 @@ impl Default for Settings {
             grid_along_constrained: false,
             copy_area_selection: false,
             knife_open_cut: false,
+            effects_scale_with_object: false,
             copy_whole_layers: false,
+            background_not_exported: false,
             more_envelope_presets: false,
             more_arrowheads: false,
             butt_shapes: false,
             table_style_many: true,
+            mirror_from_origin: false,
             watch_fonts: false,
             table_arrows_any: false,
             objects_arrow_keys: false,
@@ -4033,6 +4077,7 @@ impl Default for Settings {
             mcp_window: false,
             check_updates: true,
             update_check_asked: false,
+            apk_update_notice: false,
             last_update_check: 0,
             skipped_update: String::new(),
             pending_update: String::new(),
@@ -4058,6 +4103,8 @@ impl Default for Settings {
             layer_menu_delete_empty: false,
             bitmap_size_in_mb: false,
             rgb_viewer_through_profile: true,
+            macros_remember_collapsed: false,
+            macros_collapsed: Default::default(),
             select_all_same_kind_first: false,
             rows_columns_live: false,
             status_area: false,

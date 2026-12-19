@@ -329,6 +329,9 @@ pub enum Library {
     Folder(PathBuf),
     Favorites,
     Collection(usize),
+    /// The faces in none of the user's collections (#6529), listed under
+    /// the collections once there is one.
+    NoCollection,
 }
 
 /// One check box of the filters. Within a section any checked box lets a
@@ -597,6 +600,7 @@ impl Catalog {
                 .get(*i)
                 .map(|c| keep(self.all(), &c.fonts))
                 .unwrap_or_default(),
+            Library::NoCollection => outside_collections(self.all(), &prefs.collections),
         }
     }
 
@@ -650,6 +654,22 @@ impl Catalog {
 }
 
 /// The faces of `all` whose key is in `keys`, each once.
+/// The faces of `all` that no collection names, each once (#6529).
+fn outside_collections(all: Vec<FaceRecord>, collections: &[FontCollection]) -> Vec<FaceRecord> {
+    let named: BTreeSet<&str> = collections
+        .iter()
+        .flat_map(|c| c.fonts.iter().map(String::as_str))
+        .collect();
+    let mut seen = BTreeSet::new();
+    all.into_iter()
+        .filter(|r| {
+            !named.contains(r.key().as_str())
+                && !named.contains(alias_key(r).as_str())
+                && seen.insert(r.key())
+        })
+        .collect()
+}
+
 fn keep(all: Vec<FaceRecord>, keys: &[String]) -> Vec<FaceRecord> {
     let mut seen = BTreeSet::new();
     all.into_iter()
@@ -834,6 +854,7 @@ fn library_name(library: &Library, prefs: &FontManagerPrefs) -> String {
             .get(*i)
             .map(|c| c.name.clone())
             .unwrap_or_default(),
+        Library::NoCollection => tr("font_manager.no_collection"),
     }
 }
 
@@ -882,6 +903,7 @@ pub fn dialog(app: &mut App, ctx: &Context, st: &mut FontManagerState, close: &m
     let gone = match &st.library {
         Library::Folder(p) => !prefs.folders.contains(p),
         Library::Collection(i) => *i >= prefs.collections.len(),
+        Library::NoCollection => prefs.collections.is_empty(),
         _ => false,
     };
     if gone {
@@ -2099,6 +2121,21 @@ fn left_panes(
                                     }
                                 });
                             }
+                            if !prefs.collections.is_empty() {
+                                let lib = Library::NoCollection;
+                                let r = library_row(
+                                    ui,
+                                    &tr("font_manager.no_collection"),
+                                    st.library == lib,
+                                )
+                                .rich_tip(crate::ui::tips::pair(
+                                    "font_manager.no_collection",
+                                    "font_manager.no_collection_tip",
+                                ));
+                                if r.clicked() {
+                                    st.library = lib;
+                                }
+                            }
                             if ui
                                 .small_button(tr("font_manager.new_collection"))
                                 .rich_tip(crate::ui::tips::keyed("font_manager.new_collection"))
@@ -3032,6 +3069,10 @@ mod tests {
         assert_eq!(col[0].family, "Alpha");
         assert!(cat.faces(&Library::Collection(5), &prefs).is_empty());
         assert_eq!(cat.faces(&Library::MyFonts, &prefs).len(), 2);
+        // #6529: the faces of no collection.
+        let rest = cat.faces(&Library::NoCollection, &prefs);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].family, "Beta");
         // Kept in the settings file.
         let json = serde_json::to_string(&prefs).expect("json");
         let back: FontManagerPrefs = serde_json::from_str(&json).expect("back");

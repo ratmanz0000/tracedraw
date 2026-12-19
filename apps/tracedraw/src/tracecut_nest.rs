@@ -156,6 +156,33 @@ pub fn crop_marks(b: Rect, gap: f64) -> Vec<BezPath> {
     out
 }
 
+/// Move a whole nesting `layout` of `outlines` so that the box of the
+/// placed pieces starts at the top left corner of the box the pieces
+/// had (#6560): the sheets drawn move with them, the packing is the same.
+pub(crate) fn keep_in_place(layout: &mut Layout, outlines: &[Vec<BezPath>]) {
+    let before: Vec<BezPath> = outlines.iter().flatten().cloned().collect();
+    let after: Vec<BezPath> = outlines
+        .iter()
+        .zip(&layout.placements)
+        .filter_map(|(o, p)| p.as_ref().map(|p| (o, p.transform)))
+        .flat_map(|(o, t)| o.iter().map(move |q| t * q.clone()))
+        .collect();
+    let (Some(was), Some(now)) = (bounds_of(&before), bounds_of(&after)) else {
+        return;
+    };
+    let d = Vec2::new(was.x0 - now.x0, was.y1 - now.y1);
+    if d.hypot() < 1e-9 {
+        return;
+    }
+    let shift = Affine::translate(d);
+    for p in layout.placements.iter_mut().flatten() {
+        p.transform = shift * p.transform;
+    }
+    for r in &mut layout.sheet_rects {
+        *r = *r + d;
+    }
+}
+
 /// Shape nesting: the material, the turns, holes, accuracy and how long
 /// the search may take.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,6 +210,11 @@ pub struct ShapeNestSettings {
     /// The largest selected object holds the others instead of the
     /// sheets: a circle, a polygon, any closed shape (#4756).
     pub into_shape: bool,
+    /// The finished nest goes where the selection was, its top left
+    /// corner on the selection's, instead of on the sheet's place
+    /// (#6560). The starting corner still decides how the pieces pack.
+    /// Off at first: as before.
+    pub keep_position: bool,
 }
 
 impl ShapeNestSettings {
@@ -213,6 +245,7 @@ impl Default for ShapeNestSettings {
             smallest: false,
             output: NestOutput::default(),
             into_shape: false,
+            keep_position: false,
         }
     }
 }
@@ -590,7 +623,10 @@ impl App {
         };
         let start = web_time::Instant::now();
         let mut out_of_time = || start.elapsed().as_secs_f64() > limit;
-        let layout = shapes::nest_shapes(&outlines, &settings, &mut out_of_time);
+        let mut layout = shapes::nest_shapes(&outlines, &settings, &mut out_of_time);
+        if s.keep_position && !(s.output.pages && !s.sheet.roll) {
+            keep_in_place(&mut layout, &outlines);
+        }
         self.tracecut_layout_changes(
             "Shape Nesting",
             &ids,
@@ -1058,6 +1094,39 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6560: Keep Original Position moves the whole nest, sheets too,
+    /// so its box starts at the top left corner the pieces had.
+    #[test]
+    fn a_kept_nest_starts_where_the_pieces_were() {
+        let piece = |x: f64, y: f64| vec![Rect::new(x, y, x + 10.0, y + 10.0).to_path(0.01)];
+        let outlines = vec![piece(100.0, 200.0), piece(130.0, 180.0)];
+        let place = |dx: f64, dy: f64| {
+            Some(tracedraw_tracecut::nest::Placement {
+                sheet: 0,
+                transform: Affine::translate((dx, dy)),
+                angle: 0.0,
+            })
+        };
+        let mut layout = Layout {
+            placements: vec![place(-100.0, -200.0), place(-118.0, -180.0)],
+            sheet_rects: vec![Rect::new(0.0, 0.0, 50.0, 50.0)],
+            ..Default::default()
+        };
+        keep_in_place(&mut layout, &outlines);
+        let moved: Vec<BezPath> = outlines
+            .iter()
+            .zip(&layout.placements)
+            .flat_map(|(o, p)| o.iter().map(|q| p.as_ref().unwrap().transform * q.clone()))
+            .collect();
+        let b = bounds_of(&moved).unwrap();
+        assert!((b.x0 - 100.0).abs() < 1e-6 && (b.y1 - 210.0).abs() < 1e-6, "{b:?}");
+        assert!((layout.sheet_rects[0].x0 - 100.0).abs() < 1e-6);
+        // The pieces keep their places among themselves.
+        let d = layout.placements[1].unwrap().transform.translation()
+            - layout.placements[0].unwrap().transform.translation();
+        assert!((d.x + 18.0).abs() < 1e-6 && (d.y - 20.0).abs() < 1e-6);
+    }
     use tracedraw_core::ShapeKind;
 
     fn rect(app: &mut App, x: f64, y: f64, w: f64, h: f64) -> tracedraw_core::ShapeId {

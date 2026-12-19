@@ -27,7 +27,10 @@ pub enum Plan {
 
 /// The release the card is about: the one found, unless it was skipped.
 pub fn release(app: &App) -> Option<Release> {
-    if crate::files::WEB || crate::updates::store_install() {
+    if crate::files::WEB
+        || (crate::updates::store_install()
+            && !crate::updates::apk_notice(app.settings.apk_update_notice))
+    {
         return None;
     }
     match app.updates.get() {
@@ -55,6 +58,12 @@ pub fn plan(release: &Release, target: Option<InstallTarget>) -> Plan {
 /// Update now: start the install; where the copy cannot install by
 /// itself, show the Updates box, which offers Download.
 pub fn update_now(app: &mut App, ctx: &Context, release: &Release, target: Option<InstallTarget>) {
+    // An Android copy from the APK (#6577) downloads nothing itself: the
+    // release page offers the newer APK.
+    if crate::updates::store_install() {
+        app.open_url(crate::updates::store_page());
+        return;
+    }
     match plan(release, target) {
         Plan::Install(package, target) => {
             app.installer

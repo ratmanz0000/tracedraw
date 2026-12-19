@@ -1199,12 +1199,16 @@ impl UnownedWindow {
     }
 
     pub(crate) fn inner_position_physical(&self) -> (i32, i32) {
-        // This should be okay to unwrap since the only error XTranslateCoordinates can return
-        // is BadWindow, and if the window handle is bad we have bigger problems.
-        self.xconn
-            .translate_coords(self.xwindow, self.root)
-            .map(|coords| (coords.dst_x.into(), coords.dst_y.into()))
-            .unwrap()
+        // A lost or failing X connection (e.g. the session ending while the window position is
+        // read for saving) must not abort the program: fall back to the last position the server
+        // told us about.
+        match self.xconn.translate_coords(self.xwindow, self.root) {
+            Ok(coords) => (coords.dst_x.into(), coords.dst_y.into()),
+            Err(err) => {
+                warn!("X11: could not read the window position: {err:?}");
+                self.shared_state_lock().inner_position.unwrap_or((0, 0))
+            },
+        }
     }
 
     #[inline]

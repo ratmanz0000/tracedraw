@@ -1081,6 +1081,11 @@ impl Viewport {
         match epi_integration::create_window(egui_ctx, event_loop, &self.builder) {
             Ok(window) => {
                 windows_id.insert(window.id(), viewport_id);
+                // TraceDraw: the windows of panels are owned by the main
+                // one (#6640).
+                if viewport_id == ViewportId::ROOT {
+                    super::tool_window::note_root(&window);
+                }
 
                 let window = Arc::new(window);
 
@@ -1128,6 +1133,8 @@ fn create_window(
 
     // TraceDraw: a maximized window is not given its size again (#787).
     let window = epi_integration::create_window(egui_ctx, event_loop, &viewport_builder)?;
+    // TraceDraw: the windows of panels are owned by this one (#6640).
+    super::tool_window::note_root(&window);
     epi_integration::apply_window_settings(&window, window_settings);
     Ok((window, viewport_builder))
 }

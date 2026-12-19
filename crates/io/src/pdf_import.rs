@@ -583,7 +583,7 @@ struct GState {
     rise: f64,
     render_mode: i64,
     /// The luminosity soft mask objects are drawn under, as its fill.
-    soft_mask: Option<Fill>,
+    soft_mask: Option<SoftMask>,
     /// The blend mode (`BM`) objects are drawn with, as a merge mode;
     /// Normal when the state sets none.
     blend: tracedraw_core::live::MergeMode,
@@ -1136,18 +1136,59 @@ struct ActualText {
     broken: bool,
 }
 
+/// A luminosity soft mask as a fill, and for a fountain where it lies on
+/// the page (the start, the end and the third point of its frame, see
+/// [`crate::place_fountain`]): the fill's own nodes are relative to the box
+/// of the shape the mask painted, which is seldom the box of the object
+/// drawn under it.
+#[derive(Debug, Clone, PartialEq)]
+struct SoftMask {
+    fill: Fill,
+    frame: Option<[tracedraw_core::geometry::Point; 3]>,
+}
+
 /// An object drawn under a soft mask fades as the mask's fill shows: a
 /// transparency on the whole object, white keeping it, black clearing it.
-fn masked(shape: &mut Shape, mask: &Option<Fill>, blend: tracedraw_core::live::MergeMode) {
+/// A fountain mask is placed on the object's box where it lay on the page:
+/// left relative to the box of what the mask painted (a shading over the
+/// whole mask group, tens of metres across), a mask's fade round a sphere
+/// shrank to a speck, and the sphere's shading came in cut in two hard
+/// colours (#6575).
+fn masked(shape: &mut Shape, mask: &Option<SoftMask>, blend: tracedraw_core::live::MergeMode) {
+    use tracedraw_core::geometry::Shape as _;
+    let mask = mask
+        .as_ref()
+        .map(|m| crate::place_fountain(m.fill.clone(), m.frame, shape.page_path().bounding_box()));
     // A blend mode other than Normal goes in as the merge of a
     // transparency that keeps the object whole when there is no mask: it
     // was left out, so a multiplied shadow came in as a flat dark shape.
     let normal = blend == tracedraw_core::live::MergeMode::Normal;
+    // A blend mode alone over an object already under a mask of its own
+    // (a shading masked inside a group drawn multiplied): one
+    // transparency, the mask merged by that mode. A second one was left
+    // out when drawn, so the white of a multiplied shadow showed as a pale
+    // halo round it (#6575).
+    if mask.is_none() && !normal {
+        if let Some(tracedraw_core::live::Effect::Transparency { merge, .. }) =
+            shape.effects.iter_mut().find(|e| {
+                matches!(
+                    e,
+                    tracedraw_core::live::Effect::Transparency {
+                        merge: tracedraw_core::live::MergeMode::Normal,
+                        ..
+                    }
+                )
+            })
+        {
+            *merge = blend;
+            return;
+        }
+    }
     if mask.is_some() || !normal {
         shape
             .effects
             .push(tracedraw_core::live::Effect::Transparency {
-                mask: mask.clone().unwrap_or(Fill::Solid(Color::WHITE)),
+                mask: mask.unwrap_or(Fill::Solid(Color::WHITE)),
                 merge: blend,
                 target: 2,
             });
@@ -1235,7 +1276,7 @@ struct TextRun {
     /// an outline colour of its own ([`text_outline`]).
     outline: Option<Stroke>,
     /// The soft mask the run was drawn under.
-    mask: Option<Fill>,
+    mask: Option<SoftMask>,
     /// The blend mode the run was drawn with.
     blend: tracedraw_core::live::MergeMode,
     /// Drawn with a clipping render mode (4 to 7): the text clips what
@@ -2920,7 +2961,7 @@ impl<'a> Importer<'a> {
     /// a flat colour, as the drawing window's transparencies write it) as
     /// that fill: it comes in as the transparency of the objects drawn
     /// under it. Any other mask is left out.
-    fn soft_mask_fill(&mut self, sm: &Dictionary, gs: &GState, depth: usize) -> Option<Fill> {
+    fn soft_mask_fill(&mut self, sm: &Dictionary, gs: &GState, depth: usize) -> Option<SoftMask> {
         if depth >= MAX_FORM_DEPTH {
             return None;
         }
@@ -2948,20 +2989,44 @@ impl<'a> Importer<'a> {
         self.close_frame();
         let shapes = std::mem::replace(&mut self.shapes, saved);
         self.open = saved_open;
-        fn fills(shapes: &[Shape], out: &mut Vec<Fill>) {
+        // Each fill with the box of the shape it lies on.
+        fn fills(shapes: &[Shape], out: &mut Vec<(Fill, Rect)>) {
+            use tracedraw_core::geometry::Shape as _;
             for s in shapes {
                 match &s.kind {
                     ShapeKind::ClipFrame { contents, .. } => fills(contents, out),
                     ShapeKind::Group { children } => fills(children, out),
-                    _ if s.stroke.is_none() => out.push(s.fill.clone()),
-                    _ => out.push(Fill::None),
+                    _ if s.stroke.is_none() => {
+                        out.push((s.fill.clone(), s.page_path().bounding_box()))
+                    }
+                    _ => out.push((Fill::None, Rect::ZERO)),
                 }
             }
         }
         let mut found = Vec::new();
         fills(&shapes, &mut found);
+        // A mask that hides what lies outside its shapes paints black
+        // under them first (#6575); black hides, so with the fading
+        // shape on top the fade is the mask.
+        if found.len() > 1 {
+            let black = |f: &Fill| matches!(f, Fill::Solid(c) if c.luminance() < 0.01);
+            if found[1..].iter().all(|(f, _)| !black(f)) && black(&found[0].0) {
+                found.remove(0);
+            }
+        }
         match found.as_slice() {
-            [f @ (Fill::Fountain(_) | Fill::Solid(_))] => Some(f.clone()),
+            [(f @ Fill::Solid(_), _)] => Some(SoftMask {
+                fill: f.clone(),
+                frame: None,
+            }),
+            [(Fill::Fountain(f), b)] => {
+                let h = f.handles.unwrap_or_else(|| f.default_handles(*b));
+                let page = |p| tracedraw_core::Fountain::rel_to_page(*b, p);
+                Some(SoftMask {
+                    fill: Fill::Fountain(f.clone()),
+                    frame: Some([page(h.start), page(h.end), page(h.skew)]),
+                })
+            }
             _ => None,
         }
     }
@@ -4179,15 +4244,36 @@ impl<'a> Importer<'a> {
             let mut edges = vec![d0];
             edges.extend(bounds.iter().copied());
             edges.push(d1);
+            // Each part runs over its `Encode` pair: [1 0] runs it
+            // backwards. Read from 0 to 1 always, a part written reversed
+            // put its colours the wrong way round, so a sphere's shading
+            // jumped from red to black at the part's start (#6575).
+            let encode = self
+                .get(fd, b"Encode")
+                .map(|o| self.nums(o))
+                .unwrap_or_default();
             for (i, f) in funcs.iter().enumerate() {
                 let (lo, hi) = (
                     edges.get(i).copied().unwrap_or(0.0),
                     edges.get(i + 1).copied().unwrap_or(1.0),
                 );
+                let (e0, e1) = (
+                    encode.get(i * 2).copied().unwrap_or(0.0),
+                    encode.get(i * 2 + 1).copied().unwrap_or(1.0),
+                );
+                // A part that curves (an exponent other than 1) is
+                // sampled along its run, not only at its ends.
+                let curved = self
+                    .dict_of(f)
+                    .and_then(|d| self.get(d, b"N"))
+                    .and_then(Self::num)
+                    .is_some_and(|n| (n - 1.0).abs() > 1e-9);
+                let samples = if curved { 4 } else { 1 };
                 let span = (d1 - d0).abs().max(1e-9);
-                for (k, t) in [(0usize, 0.0f64), (1, 1.0)] {
-                    let _ = k;
-                    let comps = self.eval_function(f, t, 1);
+                for k in 0..=samples {
+                    let t = k as f64 / samples as f64;
+                    let sub_t = (e0 + (e1 - e0) * t).clamp(0.0, 1.0);
+                    let comps = self.eval_function(f, sub_t, 1);
                     if let Some(c) = color_from_components(&comps, cs) {
                         let pos = ((lo + (hi - lo) * t) - d0) / span;
                         stops.push(Stop::new(pos.clamp(0.0, 1.0), c));
@@ -7428,6 +7514,170 @@ mod tests {
             "<< {dict} /Length {} >>\nstream\n{content}\nendstream",
             content.len()
         )
+    }
+
+    /// #6575: a soft mask that hides what lies outside it paints black
+    /// under its fading shape first. The fade still comes in as the
+    /// object's transparency, so the object fades instead of standing
+    /// solid.
+    #[test]
+    fn a_fading_mask_painted_over_black_still_fades() {
+        let page = "0 0 1 rg 0 0 600 500 re f\nq /GS0 gs /Fm0 Do Q";
+        let shape = "q 100 100 400 300 re W n /Sh0 sh Q";
+        let mask = "0 g 0 0 600 500 re f\nq 100 100 400 300 re W n /Sh1 sh Q";
+        let bytes = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 500] /Contents 4 0 R \
+             /Resources << /ExtGState << /GS0 5 0 R >> /XObject << /Fm0 6 0 R >> >> >>"
+                .into(),
+            stream("", page),
+            "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 7 0 R >> >>".into(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 600 500] \
+                 /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /Shading << /Sh0 8 0 R >> >>",
+                shape,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 600 500] \
+                 /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh1 9 0 R >> >>",
+                mask,
+            ),
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [100 0 500 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [0.2 0 0] /C1 [0.2 0 0] /N 1 >> >>"
+                .into(),
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [100 0 500 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >>"
+                .into(),
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        fn walk<'a>(shapes: &'a [Shape], out: &mut Vec<&'a Shape>) {
+            for s in shapes {
+                match &s.kind {
+                    ShapeKind::ClipFrame { contents, .. } => walk(contents, out),
+                    ShapeKind::Group { children } => walk(children, out),
+                    _ => out.push(s),
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&imp.pages[0].shapes, &mut found);
+        let faded: Vec<_> = found
+            .iter()
+            .filter(|s| {
+                s.effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        tracedraw_core::live::Effect::Transparency {
+                            mask: Fill::Fountain(_),
+                            ..
+                        }
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(faded.len(), 1, "{found:#?} {:?}", imp.warnings);
+    }
+
+    /// #6575, the reporter's file: a sphere is a radial shading painted
+    /// in a circle under a luminosity mask whose group paints a grey
+    /// radial shading with no clip, and its colours run through a
+    /// stitched function with a part written backwards (`Encode [1 0]`).
+    /// The mask's fade was relative to the 30 m square the unclipped
+    /// shading fills, so on the 80 mm circle it shrank to a speck, and the
+    /// reversed part put black where its dark red goes: the sphere came in
+    /// cut in two hard colours. A group drawn multiplied over the masked
+    /// shading gives it one transparency, merged by Multiply.
+    #[test]
+    fn a_sphere_masked_by_an_unclipped_shading_keeps_its_fade_and_its_colours() {
+        let circle = "300 250 m 300 333 263 400 220 400 c 177 400 140 333 140 250 c \
+                      140 167 177 100 220 100 c 263 100 300 167 300 250 c";
+        let page = "q /GS1 gs /Fm0 Do Q".to_string();
+        let shape = format!("q {circle} W n q /GS0 gs /Sh0 sh Q Q");
+        let mask = "q 0 g 1 0 0 1 220 250 cm /Sh1 sh Q";
+        let bytes = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 500] /Contents 4 0 R \
+             /Resources << /ExtGState << /GS1 10 0 R >> /XObject << /Fm0 6 0 R >> >> >>"
+                .into(),
+            stream("", &page),
+            "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 7 0 R >> >>".into(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 600 500] \
+                 /Group << /S /Transparency /CS /DeviceRGB >> \
+                 /Resources << /ExtGState << /GS0 5 0 R >> /Shading << /Sh0 8 0 R >> >>",
+                &shape,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [-32768 -32768 32767 32767] \
+                 /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh1 9 0 R >> >>",
+                mask,
+            ),
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [220 250 0 220 250 150] /Extend [true true] \
+             /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 1 0] \
+             /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0.9 0.2 0.1] /C1 [0.6 0.1 0] /N 1 >> \
+             << /FunctionType 2 /Domain [0 1] /C0 [0.05 0.05 0.05] /C1 [0.6 0.1 0] /N 1 >>] >> >>"
+                .into(),
+            "<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [0 0 0 0 0 80] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >>"
+                .into(),
+            "<< /Type /ExtGState /BM /Multiply >>".into(),
+        ]);
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        fn walk<'a>(shapes: &'a [Shape], out: &mut Vec<&'a Shape>) {
+            for s in shapes {
+                match &s.kind {
+                    ShapeKind::ClipFrame { contents, .. } => walk(contents, out),
+                    ShapeKind::Group { children } => walk(children, out),
+                    _ => out.push(s),
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&imp.pages[0].shapes, &mut found);
+        let sphere: Vec<_> = found
+            .iter()
+            .filter(|s| matches!(s.fill, Fill::Fountain(_)))
+            .collect();
+        assert_eq!(sphere.len(), 1, "{found:#?} {:?}", imp.warnings);
+        let sphere = sphere[0];
+        // Its colours: red, dark red, then black at the edge.
+        let Fill::Fountain(f) = &sphere.fill else {
+            unreachable!()
+        };
+        let at = |pos: f64| {
+            f.stops
+                .iter()
+                .min_by(|a, b| (a.pos - pos).abs().total_cmp(&(b.pos - pos).abs()))
+                .map(|s| s.color.to_rgb8())
+                .unwrap()
+        };
+        assert!(at(0.5)[0] > 130, "{:?}", f.stops);
+        assert!(at(1.0)[0] < 30, "{:?}", f.stops);
+        // One transparency, multiplied, its fade as wide as the sphere.
+        let fades: Vec<_> = sphere
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                tracedraw_core::live::Effect::Transparency { mask, merge, .. } => Some((mask, *merge)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fades.len(), 1, "{:?}", sphere.effects);
+        assert_eq!(fades[0].1, tracedraw_core::live::MergeMode::Multiply);
+        let Fill::Fountain(m) = fades[0].0 else {
+            panic!("{:?}", fades[0].0);
+        };
+        use tracedraw_core::geometry::Shape as _;
+        let b = sphere.page_path().bounding_box();
+        let h = m.handles.unwrap_or_else(|| m.default_handles(b));
+        let (c, e) = (Fountain::rel_to_page(b, h.start), Fountain::rel_to_page(b, h.end));
+        let radius = (e - c).hypot();
+        // 80 pt, in mm.
+        assert!((radius - 80.0 * 25.4 / 72.0).abs() < 1.0, "{radius} {b:?} {h:?}");
     }
 
     fn one_page(content: &str, resources: &str, extra: &[String]) -> Vec<u8> {

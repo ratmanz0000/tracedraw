@@ -1687,6 +1687,9 @@ pub struct App {
     /// Sample from Screen: the next click anywhere in the window samples
     /// the colour shown there (#3040).
     pub eyedropper_screen: bool,
+    /// The One-Shot Color Eyedropper command (#6565) chose the tool: once
+    /// a colour went onto the selection, the tool before it comes back.
+    pub eyedropper_one_shot: bool,
     /// The colour eyedropper started from the status bar's outline part
     /// (#4671): the colour goes to the outline without Shift.
     pub eyedropper_to_outline: bool,
@@ -2959,6 +2962,9 @@ pub struct App {
     /// The Export docker's Add Slices grid: rows and columns each
     /// selected object's area is cut into.
     pub slice_grid: (u32, u32),
+    /// Add Slices cuts by the guidelines instead (#6570): off unless
+    /// ticked in the Export docker.
+    pub slice_by_guides: bool,
     /// The Frame Generator docker's settings.
     pub frame_gen: crate::frame_gen::FrameSettings,
     /// The Mockup docker's settings (Effects > Mockup).
@@ -4132,6 +4138,7 @@ impl App {
             eyedropper_shift_tap: None,
             eyedropper_sample: 1,
             eyedropper_screen: false,
+            eyedropper_one_shot: false,
             eyedropper_to_outline: false,
             color_target_outline: false,
             segment_bulge: 50.0,
@@ -4652,6 +4659,7 @@ impl App {
             symbol_brush_last: None,
             symbol_brush_stepped: false,
             slice_grid: (1, 1),
+            slice_by_guides: false,
             frame_gen: Default::default(),
             mockup: Default::default(),
             math: Default::default(),
@@ -7917,6 +7925,7 @@ impl App {
                 self.status = e.to_string();
             }
         }
+        self.scale_effects_after(std::slice::from_ref(&cmd));
         if let Some(k) = self.drawn_behind(&cmd) {
             if let Err(e) = self.engine.amend(&k) {
                 self.status = e.to_string();
@@ -8354,6 +8363,7 @@ impl App {
         }
         if self.tool != tool {
             self.zoom_one_shot = false;
+            self.eyedropper_one_shot = false;
             self.end_free_transform_group();
             self.finish_curve();
             self.finish_text();
@@ -10895,8 +10905,46 @@ impl App {
         if let Some(k) = keep {
             self.engine.amend(&k)?;
         }
+        self.scale_effects_after(cmds);
         self.remember_colors_of(cmds);
         Ok(())
+    }
+
+    /// With Options > Edit "Scale effects with the object" on, the
+    /// effects of the objects `cmds` just resized take the same factor, in
+    /// the same Undo step.
+    pub(crate) fn scale_effects_after(&mut self, cmds: &[Command]) {
+        if !self.settings.effects_scale_with_object {
+            return;
+        }
+        for cmd in cmds {
+            let Command::TransformShapes { shapes, transform } = cmd else {
+                continue;
+            };
+            // How much the area grows, as for an outline that scales with
+            // its object: a move, turn or mirror gives 1.
+            let factor = transform.determinant().abs().sqrt();
+            let changed: Vec<ShapeId> = shapes
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.doc().find_shape(*id).is_some_and(|s| {
+                        let mut scaled = s.clone();
+                        scaled.scale_effects(factor);
+                        scaled != *s
+                    })
+                })
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.engine.amend(&Command::ScaleEffects {
+                shapes: changed,
+                factor,
+            }) {
+                self.status = e.to_string();
+            }
+        }
     }
 
     /// Put `id`'s live effects back as they are now (those switched off
@@ -10967,7 +11015,13 @@ impl App {
         let Some(b) = self.selection_bounds() else {
             return;
         };
-        let c = b.center();
+        // Across the property bar's object origin when Options > Edit asks
+        // for it (#6580), else across the centre.
+        let c = if self.settings.mirror_from_origin {
+            crate::ui::propbar::origin_point(b, self.object_origin)
+        } else {
+            b.center()
+        };
         let t = if horizontal {
             Affine::translate((c.x, 0.0))
                 * Affine::scale_non_uniform(-1.0, 1.0)
@@ -12953,7 +13007,15 @@ impl App {
     /// by the update card (`ui/update_card.rs`). A copy
     /// installed from the Microsoft Store never checks: the Store updates it.
     pub fn update_tick(&mut self, now: u64, ctx: Option<egui::Context>) {
-        if crate::files::WEB || cfg!(test) || crate::updates::store_install() {
+        if crate::files::WEB || cfg!(test) {
+            return;
+        }
+        // An Android copy from the APK, when asked to (#6577): the daily
+        // check alone, with no first-start question.
+        if crate::updates::store_install() {
+            if crate::updates::apk_notice(self.settings.apk_update_notice) {
+                self.update_tick_daily(now, ctx);
+            }
             return;
         }
         self.update_tick_desktop(now, ctx);
@@ -12970,6 +13032,12 @@ impl App {
             }
             return;
         }
+        self.update_tick_daily(now, ctx);
+    }
+
+    /// The check once a day, and at every start while an update found
+    /// earlier is neither installed nor skipped.
+    fn update_tick_daily(&mut self, now: u64, ctx: Option<egui::Context>) {
         // Remember what the last check found, so that every start asks
         // again while the update is not installed (the card shows then).
         match self.updates.get() {
@@ -14753,6 +14821,16 @@ impl App {
             contents,
         });
         let new = self.doc().pages.iter().position(|p| !old.contains(&p.id));
+        if let Some(i) = new.filter(|_| self.settings.page_copy_next_number) {
+            let from = self.doc().page(page).map(|p| p.name.clone()).unwrap_or_default();
+            if let Some(name) = next_page_number(&from) {
+                let id = self.doc().pages[i].id;
+                let cmd = Command::RenamePage { page: id, name };
+                if let Err(e) = self.engine.amend_batch("Duplicate Page", &[cmd]) {
+                    self.status = e.to_string();
+                }
+            }
+        }
         if let Some(i) = new.filter(|_| contents && self.engine.revision() != revision) {
             let id = self.doc().pages[i].id;
             let cmds = self.relink_page_copies(&originals, &self.page_shapes(id));
@@ -15771,6 +15849,20 @@ pub(crate) fn is_whole_turn(a: &tracedraw_core::EllipseArc) -> bool {
     sweep.min(360.0 - sweep) < 1e-9
 }
 
+/// The name for a copy of a page named `name` when Options > Edit >
+/// "Duplicate Page numbers the copy" is on (#6542): a name of digits
+/// alone gives the next number, its leading zeros kept ("09" -> "10",
+/// "007" -> "008"). Any other name gives None and the copy keeps the
+/// usual name.
+pub(crate) fn next_page_number(name: &str) -> Option<String> {
+    let t = name.trim();
+    if t.is_empty() || t.len() > 18 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = t.parse().ok()?;
+    Some(format!("{:0width$}", n + 1, width = t.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15955,6 +16047,32 @@ mod tests {
         assert!(app.open_notice.is_none());
         assert!(app.open_notice_next.is_empty());
         assert_eq!(app.doc().pages[0].size, Size::new(123.0, 456.0));
+    }
+
+    /// #6542: with the option on, a copy of a page named by a number is
+    /// named by the next number; any other name keeps the usual copy
+    /// name, and with the option off nothing changes.
+    #[test]
+    fn a_numbered_page_copy_takes_the_next_number_when_asked() {
+        assert_eq!(next_page_number("14").as_deref(), Some("15"));
+        assert_eq!(next_page_number(" 09 ").as_deref(), Some("10"));
+        assert_eq!(next_page_number("99").as_deref(), Some("100"));
+        assert_eq!(next_page_number("Cover"), None);
+        assert_eq!(next_page_number("14 copy"), None);
+        assert_eq!(next_page_number(""), None);
+        let mut app = App::headless();
+        let page = app.page;
+        app.run(Command::RenamePage { page, name: "14".into() });
+        app.duplicate_page(false, true);
+        let plain = app.doc().pages[app.page_index()].name.clone();
+        assert_ne!(plain, "15");
+        app.settings.page_copy_next_number = true;
+        app.goto_page(0);
+        app.duplicate_page(false, true);
+        assert_eq!(app.doc().pages[app.page_index()].name, "15");
+        assert_eq!(app.doc().pages[0].name, "14");
+        app.engine.undo().unwrap();
+        assert_eq!(app.doc().pages.len(), 2);
     }
 
     /// #5612: a copy of an object picked inside a clip frame (Duplicate,

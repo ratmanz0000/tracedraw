@@ -118,6 +118,8 @@ pub fn create_window(
         viewport_builder,
         event_loop,
     );
+    // TraceDraw: a window kept off the taskbar is owned by the main one (#6640).
+    let window_attributes = super::tool_window::owned(window_attributes, viewport_builder);
     let window = event_loop.create_window(window_attributes)?;
     egui_winit::apply_viewport_builder_to_window(
         egui_ctx,

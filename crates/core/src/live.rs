@@ -1608,8 +1608,10 @@ impl Shape {
                     .iter()
                     .filter(|c| !c.is_empty_path())
                     .map(|c| {
+                        // Into the group's parent space, a blend's end and
+                        // path with it (#6650).
                         let mut c = c.clone();
-                        c.transform_by(self.transform);
+                        c.absorb(self.transform);
                         c.visual_bounds()
                     })
                     .reduce(|a, b| a.union(b))
@@ -2343,6 +2345,33 @@ fn warp_pictures(
             }
         }
         _ => {}
+    }
+    // An object of a group drawn as the picture its bitmap effects make
+    // (a blurred curve): its outline bends below, and the picture drawn
+    // in its place, made before, goes through the same warp, or the
+    // object is drawn as it was, out of the perspective (#6572). The
+    // picture lies in the object's own space; it is brought back there
+    // while the object's transform keeps straight lines straight along
+    // the axes (a scale and a move). A picture warped above has its
+    // transform anew.
+    let t = parent.map(|p| p * shape.transform);
+    if let (Some(t), Some(fx)) = (t, shape.raster_fx.as_mut()) {
+        let c = t.as_coeffs();
+        let axes = c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && t.determinant().abs() > 1e-12;
+        if axes && !fx.png.is_empty() && fx.effects.iter().any(|e| e.visible) {
+            let pic = crate::bitmap_warp::Picture {
+                rect: fx.rect,
+                width_px: fx.width_px,
+                height_px: fx.height_px,
+                png: fx.png.clone(),
+            };
+            if let Some(out) = f(&pic, t) {
+                fx.rect = t.inverse().transform_rect_bbox(out.rect);
+                fx.width_px = out.width_px;
+                fx.height_px = out.height_px;
+                fx.png = out.png;
+            }
+        }
     }
 }
 
@@ -4865,6 +4894,75 @@ fn one_level() -> u8 {
     1
 }
 
+/// A piece's part of a bevel's band (`None`: the whole band), its lit
+/// half-plane and its toned wedges (see [`bevel`]).
+type BevelLight = (Option<BezPath>, BezPath, Vec<(BezPath, f64)>);
+
+/// The pieces a bevel lights one by one: each outline of `path` not
+/// lying inside another (a letter, with its holes), the part of the
+/// band it takes (`None` for an object of one piece, which takes the
+/// whole band) and the box it is lit round. The band of a piece reaches
+/// `width` past its outline for the emboss and centre styles; a piece
+/// takes no part of the band an earlier one took.
+fn bevel_pieces(path: &BezPath, style: u8, width: f64) -> Vec<(Option<BezPath>, Rect)> {
+    let subs: Vec<BezPath> = crate::effects::subpaths(path)
+        .into_iter()
+        .filter(|(p, _)| p.elements().len() > 1)
+        .map(|(p, _)| p)
+        .collect();
+    let start = |p: &BezPath| match p.elements().first() {
+        Some(PathEl::MoveTo(q)) => Some(*q),
+        _ => None,
+    };
+    let outlines: Vec<&BezPath> = subs
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let Some(q) = start(p) else {
+                return false;
+            };
+            !subs
+                .iter()
+                .enumerate()
+                .any(|(j, o)| {
+                    j != *i
+                        && o.winding(q) != 0
+                        && o.bounding_box().area() > p.bounding_box().area()
+                })
+        })
+        .map(|(_, p)| p)
+        .collect();
+    if outlines.len() <= 1 {
+        let b = path.bounding_box();
+        let b = if style == 0 { b } else { b.inflate(width, width) };
+        return vec![(None, b)];
+    }
+    let mut taken: Option<BezPath> = None;
+    let mut out = Vec::new();
+    for o in outlines {
+        let reach = if style == 0 { 0.0 } else { width * 1.01 + 1e-3 };
+        let mut region = if reach > 0.0 {
+            crate::shaping::offset(o, reach)
+        } else {
+            o.clone()
+        };
+        if let Some(t) = &taken {
+            region = crate::shaping::overlay(&region, t, crate::shaping::Op::Trim);
+        }
+        if region.elements().is_empty() {
+            continue;
+        }
+        taken = Some(match taken {
+            Some(t) => crate::shaping::overlay(&t, &region, crate::shaping::Op::Weld),
+            None => region.clone(),
+        });
+        let b = o.bounding_box();
+        let b = if style == 0 { b } else { b.inflate(width, width) };
+        out.push((Some(region), b));
+    }
+    out
+}
+
 /// The shapes a [`Effect::Bevel`] draws over `shape`: the band cut into
 /// `level` steps, each split into a lit and a shaded half by the light
 /// direction. Soft edge puts the band inside the outline, emboss around it.
@@ -4916,47 +5014,64 @@ fn bevel(shape: &Shape, effect: &Effect) -> Vec<Shape> {
         light_angle.to_radians().sin(),
     );
     let mut outer = edge(0);
-    let b = outer.bounding_box();
-    let c = b.center();
-    // Lit half: the part of the band on the light side of the centre line.
-    let big = b.inflate(b.width(), b.height());
-    let half = crate::effects::polygon(&[
-        c + Vec2::new(-ldir.y, ldir.x) * big.width() * 2.0,
-        c + Vec2::new(ldir.y, -ldir.x) * big.width() * 2.0,
-        c + Vec2::new(ldir.y, -ldir.x) * big.width() * 2.0 + ldir * big.width() * 2.0,
-        c + Vec2::new(-ldir.y, ldir.x) * big.width() * 2.0 + ldir * big.width() * 2.0,
-    ]);
-    // Directional light: wedges round the centre, each toned by how
-    // squarely it faces the light (1 facing it, -1 facing away).
-    let wedges: Vec<(BezPath, f64)> = if *directional {
-        let reach = big.width().max(big.height()) * 2.0;
-        (0..BEVEL_WEDGES)
-            .map(|w| {
-                let step = std::f64::consts::TAU / BEVEL_WEDGES as f64;
-                let a0 = step * w as f64;
-                let a1 = a0 + step;
-                let at = |a: f64| c + Vec2::new(a.cos(), a.sin()) * reach;
-                let mid = a0 + step / 2.0;
-                let facing = mid.cos() * ldir.x + mid.sin() * ldir.y;
-                (crate::effects::polygon(&[c, at(a0), at(a1)]), facing)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Each piece of the object (an outline with the holes inside it, as
+    // a letter of a word) is lit round its own middle: lit round the
+    // middle of the whole object, the band of a word took the light on
+    // its first letters only and lay in shade on the last ones, as if
+    // fading out across the word (#6628).
+    let pieces = bevel_pieces(&path, *style, width);
+    let lights: Vec<BevelLight> = pieces
+        .iter()
+        .map(|(region, b)| {
+            let c = b.center();
+            // Lit half: the part of the band on the light side of the
+            // centre line.
+            let big = b.inflate(b.width(), b.height());
+            let half = crate::effects::polygon(&[
+                c + Vec2::new(-ldir.y, ldir.x) * big.width() * 2.0,
+                c + Vec2::new(ldir.y, -ldir.x) * big.width() * 2.0,
+                c + Vec2::new(ldir.y, -ldir.x) * big.width() * 2.0 + ldir * big.width() * 2.0,
+                c + Vec2::new(-ldir.y, ldir.x) * big.width() * 2.0 + ldir * big.width() * 2.0,
+            ]);
+            // Directional light: wedges round the centre, each toned by
+            // how squarely it faces the light (1 facing it, -1 facing
+            // away).
+            let wedges: Vec<(BezPath, f64)> = if *directional {
+                let reach = big.width().max(big.height()) * 2.0;
+                (0..BEVEL_WEDGES)
+                    .map(|w| {
+                        let step = std::f64::consts::TAU / BEVEL_WEDGES as f64;
+                        let a0 = step * w as f64;
+                        let a1 = a0 + step;
+                        let at = |a: f64| c + Vec2::new(a.cos(), a.sin()) * reach;
+                        let mid = a0 + step / 2.0;
+                        let facing = mid.cos() * ldir.x + mid.sin() * ldir.y;
+                        (crate::effects::polygon(&[c, at(a0), at(a1)]), facing)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (region.clone(), half, wedges)
+        })
+        .collect();
     let mut out = Vec::new();
     for i in 0..steps {
         let inner = edge(i + 1);
         if outer.elements().is_empty() || inner.elements().is_empty() {
             break;
         }
-        let band = crate::shaping::overlay(&outer, &inner, crate::shaping::Op::Trim);
+        let whole_band = crate::shaping::overlay(&outer, &inner, crate::shaping::Op::Trim);
         // The light fades from the band's outer edge inwards.
         let strength = (k * (steps - i) as f64 / steps as f64) as f32;
-        let parts: Vec<(BezPath, Color)> = if *directional {
-            wedges
-                .iter()
-                .map(|(wedge, facing)| {
+        let mut parts: Vec<(BezPath, Color)> = Vec::new();
+        for (region, half, wedges) in &lights {
+            let band = match region {
+                Some(r) => crate::shaping::overlay(&whole_band, r, crate::shaping::Op::Intersect),
+                None => whole_band.clone(),
+            };
+            if *directional {
+                parts.extend(wedges.iter().map(|(wedge, facing)| {
                     let p = crate::shaping::overlay(&band, wedge, crate::shaping::Op::Intersect);
                     let f = (*facing as f32 * strength).clamp(-1.0, 1.0);
                     let col = if f >= 0.0 {
@@ -4965,16 +5080,14 @@ fn bevel(shape: &Shape, effect: &Effect) -> Vec<Shape> {
                         lerp_color(base, *shadow_color, -f)
                     };
                     (p, col)
-                })
-                .collect()
-        } else {
-            let lit = crate::shaping::overlay(&band, &half, crate::shaping::Op::Intersect);
-            let dark = crate::shaping::overlay(&band, &half, crate::shaping::Op::Trim);
-            vec![
-                (lit, lerp_color(base, *light_color, strength)),
-                (dark, lerp_color(base, *shadow_color, strength)),
-            ]
-        };
+                }));
+            } else {
+                let lit = crate::shaping::overlay(&band, half, crate::shaping::Op::Intersect);
+                let dark = crate::shaping::overlay(&band, half, crate::shaping::Op::Trim);
+                parts.push((lit, lerp_color(base, *light_color, strength)));
+                parts.push((dark, lerp_color(base, *shadow_color, strength)));
+            }
+        }
         for (p, col) in parts {
             if p.elements().is_empty() {
                 continue;
@@ -5030,6 +5143,34 @@ pub fn carry_effects<'a>(effects: impl IntoIterator<Item = &'a mut Effect>, t: A
             // A line is the same turned half a turn.
             *angle = angle.rem_euclid(180.0);
             *center = p;
+        }
+    }
+}
+
+/// Carry what a blend holds in the space its object lives in (the copy
+/// of its end object, its path, its bend) into another space, `t` mapping
+/// the old space into the new: as an object leaves its group for the
+/// group's parent (Ungroup), or is placed on the page to be picked or
+/// measured. Left in the group's space, a copied group of a blend along a
+/// path moved off the original had its steps picked and boxed where the
+/// original lies, and ungrouped it drew them there (#6650, #6633).
+pub fn carry_effect_space<'a>(effects: impl IntoIterator<Item = &'a mut Effect>, t: Affine) {
+    if t == Affine::IDENTITY {
+        return;
+    }
+    for e in effects {
+        if let Effect::Blend {
+            end, path, options, ..
+        } = e
+        {
+            end.absorb(t);
+            if let Some(p) = path {
+                *p = t * p.clone();
+            }
+            if let Some(b) = &mut options.bend {
+                let [a, bb, c, d, _, _] = t.as_coeffs();
+                *b = Vec2::new(a * b.x + c * b.y, bb * b.x + d * b.y);
+            }
         }
     }
 }
@@ -6633,6 +6774,51 @@ mod tests {
             directional: false,
         });
         evaluate(&s)
+    }
+
+    /// #6628: a bevel on an object of several pieces, as the letters of
+    /// a word, lights each piece round its own middle: every letter has
+    /// its lit and its shaded side. Lit round the middle of the whole
+    /// word, the last letters lay wholly in the shade and the bevel
+    /// seemed to fade out across the word.
+    #[test]
+    fn a_bevel_lights_each_piece_of_a_word_on_its_own() {
+        for directional in [false, true] {
+            let mut path = BezPath::new();
+            for x in [0.0, 20.0, 40.0] {
+                path.extend(Rect::new(x, 0.0, x + 10.0, 10.0).to_path(0.1));
+            }
+            let mut s = Shape::new(
+                crate::ShapeId(1),
+                ShapeKind::Path { path, closed: true },
+            );
+            s.fill = Fill::Solid(Color::rgb8(255, 0, 0));
+            s.effects.push(Effect::Bevel {
+                distance: 2.0,
+                light_angle: 135.0,
+                intensity: 80.0,
+                style: 0,
+                shadow_color: Color::BLACK,
+                light_color: Color::WHITE,
+                level: 1,
+                emboss_color: None,
+                directional,
+            });
+            let ev = evaluate(&s);
+            for x in [0.0, 20.0, 40.0] {
+                let piece = Rect::new(x - 1.0, -1.0, x + 11.0, 11.0);
+                let tones: Vec<Color> = ev
+                    .above
+                    .iter()
+                    .filter(|p| piece.contains(p.bounds().center()))
+                    .filter_map(|p| p.fill.preview_color())
+                    .collect();
+                // Lit toward white (green up), shaded toward black.
+                let lit = tones.iter().any(|c| c.to_rgb8()[1] > 50);
+                let shaded = tones.iter().any(|c| c.to_rgb8()[0] < 200);
+                assert!(lit && shaded, "{directional} {x}: {tones:?}");
+            }
+        }
     }
 
     /// #1144: the centre style puts the band half inside and half
@@ -8480,6 +8666,62 @@ mod tests {
         let b = p.bounding_box();
         assert!((b.x0 - 0.0).abs() < 1e-6 && (b.x1 - 20.0).abs() < 1e-6);
         assert!((b.y1 - 20.0).abs() < 1e-6);
+    }
+
+    /// A blurred object in a group put in perspective follows it: the
+    /// picture its blur makes goes through the warp with its outline. It
+    /// stayed where the object was before, drawn out of the perspective
+    /// while the plain objects beside it bent (#6572).
+    #[test]
+    fn a_blurred_object_in_a_group_follows_the_groups_perspective() {
+        let rect = |id: u64, r: Rect| {
+            let mut s = Shape::new(crate::ShapeId(id), ShapeKind::Rect { rect: r, radius: 0.0, corners: None });
+            s.fill = Fill::Solid(crate::Color::rgb8(200, 30, 30));
+            s
+        };
+        let mut blurred = rect(2, Rect::new(80.0, 0.0, 100.0, 20.0));
+        blurred.transform = Affine::translate((-40.0, 0.0)) * Affine::scale_non_uniform(1.5, 1.0);
+        let px = vec![200u8; 30 * 20 * 4];
+        blurred.raster_fx = Some(Box::new(crate::document::RasterFx {
+            effects: vec![crate::document::BitmapEffect {
+                id: "gaussian_blur".into(),
+                params: Default::default(),
+                visible: true,
+            }],
+            rect: Rect::new(79.0, -1.0, 101.0, 21.0),
+            width_px: 30,
+            height_px: 20,
+            png: crate::bitmap_warp::encode_rgba(30, 20, &px).expect("png").into(),
+            source: 0,
+        }));
+        let mut g = Shape::new(
+            crate::ShapeId(1),
+            ShapeKind::Group {
+                children: vec![rect(3, Rect::new(0.0, 0.0, 110.0, 100.0)), blurred],
+            },
+        );
+        g.effects = vec![Effect::Perspective {
+            corners: [
+                Point::new(0.0, 0.0),
+                Point::new(110.0, 50.0),
+                Point::new(110.0, 150.0),
+                Point::new(0.0, 100.0),
+            ],
+        }];
+        let ev = evaluate(&g);
+        let ShapeKind::Group { children } = &ev.main.kind else {
+            panic!("a group")
+        };
+        let c = &children[1];
+        let outline = (c.transform * c.local_path()).bounding_box();
+        let fx = c.raster_fx.as_ref().expect("still blurred");
+        let picture = c.transform.transform_rect_bbox(fx.rect);
+        // The outline rose with the right side of the box...
+        assert!(outline.y0 > 20.0, "{outline:?}");
+        // ...and the picture with it, round the outline, not where it was.
+        assert!(picture.y0 < outline.y0 && picture.y1 > outline.y1, "{picture:?} {outline:?}");
+        assert!(picture.y0 > outline.y0 - 3.0 && picture.y1 < outline.y1 + 3.0, "{picture:?} {outline:?}");
+        assert!(picture.x0 < outline.x0 && picture.x1 > outline.x1, "{picture:?} {outline:?}");
     }
 
     /// A perspective whose top corners meet (the frame a triangle) still
