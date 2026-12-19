@@ -79,6 +79,29 @@ impl Default for KeyEventBuilder {
     }
 }
 impl KeyEventBuilder {
+    /// TraceDraw: a press and a release of Backspace for a `WM_CHAR` of a
+    /// backspace that no key press came before (#6427).
+    fn orphan_backspace() -> Vec<MessageAsKeyEvent> {
+        [ElementState::Pressed, ElementState::Released]
+            .into_iter()
+            .map(|state| MessageAsKeyEvent {
+                event: KeyEvent {
+                    physical_key: PhysicalKey::Code(KeyCode::Backspace),
+                    logical_key: Key::Named(NamedKey::Backspace),
+                    text: None,
+                    location: KeyLocation::Standard,
+                    state,
+                    repeat: false,
+                    platform_specific: KeyEventExtra {
+                        text_with_all_modifiers: None,
+                        key_without_modifiers: Key::Named(NamedKey::Backspace),
+                    },
+                },
+                is_synthetic: false,
+            })
+            .collect()
+    }
+
     /// TraceDraw: the text event of a `WM_CHAR` that no key press came
     /// before (#5889), its character `unit` (a UTF-16 unit, or a whole
     /// character): a press of no key that types the character, so that
@@ -220,6 +243,19 @@ impl KeyEventBuilder {
                         // Unicode posts some of the letters it types so)
                         // is text all the same; it was dropped (#5889).
                         drop(event_info);
+                        // TraceDraw: a backspace posted the same way is a
+                        // press and release of Backspace, as a system edit
+                        // box takes it: such programs take back a letter
+                        // with it to put a vowel sign or half letter in its
+                        // place, and the letters stayed in keyed order
+                        // (#6427, #6497).
+                        if wparam == 0x08 {
+                            *result = ProcResult::Value(0);
+                            *self.orphan_high.lock().unwrap() = None;
+                            return MatchResult::MessagesToDispatch(
+                                self.pending.complete_multi(Self::orphan_backspace()),
+                            );
+                        }
                         let Some(ev) = self.orphan_char(wparam as u32) else {
                             trace!("Received a CHAR message but no `event_info` was available.");
                             return MatchResult::Nothing;

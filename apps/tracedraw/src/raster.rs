@@ -7814,6 +7814,8 @@ mod tests {
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
         let mut raster = Raster {
             snapshot: Some(first.clone()),
+            main_viewport: Some(rect),
+            strict_sharp: true,
             turns: Some(&TURNS),
             ..Default::default()
         };

@@ -4175,32 +4175,28 @@ fn blend(
     });
     let turned =
         (same_nodes && local == end.local_path()).then(|| local.bounding_box().center());
-    let fa = start.fill.preview_color();
-    let fb = end.fill.preview_color();
+    // A group blended as one outline is coloured as its objects are:
+    // the group itself has no fill or outline, so its steps drew nothing
+    // and the blend showed only in Wireframe (#6617).
+    let (sa, sb) = (blend_style(start), blend_style(end));
+    let fa = sa.fill.preview_color();
+    let fb = sb.fill.preview_color();
     // An outline on one object only: the steps take it, so a blend from
     // an object without an outline to an outlined one draws every step
     // outlined (they drew none when the start had none).
-    let stroke = start.stroke.clone().or_else(|| end.stroke.clone());
-    let ca = start
+    let stroke = sa.stroke.clone().or_else(|| sb.stroke.clone());
+    let ca = sa.stroke.as_ref().or(sb.stroke.as_ref()).map(|s| s.color);
+    let cb = sb.stroke.as_ref().or(sa.stroke.as_ref()).map(|s| s.color);
+    let wa = sa
         .stroke
         .as_ref()
-        .or(end.stroke.as_ref())
-        .map(|s| s.color);
-    let cb = end
-        .stroke
-        .as_ref()
-        .or(start.stroke.as_ref())
-        .map(|s| s.color);
-    let wa = start
-        .stroke
-        .as_ref()
-        .or(end.stroke.as_ref())
+        .or(sb.stroke.as_ref())
         .map(|s| s.width)
         .unwrap_or(0.0);
-    let wb = end
+    let wb = sb
         .stroke
         .as_ref()
-        .or(start.stroke.as_ref())
+        .or(sa.stroke.as_ref())
         .map(|s| s.width)
         .unwrap_or(0.0);
     let ba = a.bounding_box();
@@ -4279,7 +4275,8 @@ fn blend(
             .iter()
             .any(|e| matches!(e, PathEl::ClosePath));
         s.kind = ShapeKind::Path { path: geo, closed };
-        if let Some(f) = blend_fountains(&start.fill, &end.fill, tc as f32, options.color_blend) {
+        s.fill = sa.fill.clone();
+        if let Some(f) = blend_fountains(&sa.fill, &sb.fill, tc as f32, options.color_blend) {
             // Two fountain fills: each step a fountain between them, not
             // one flat colour (#5111: steps between two balls shaded by
             // radial fountains drew as flat discs).
@@ -4457,6 +4454,23 @@ fn spine_place(
         }
     }
     Some(Affine::translate(pos.to_vec2()) * Affine::rotate(ang))
+}
+
+/// Where a blend's step takes its fill and outline from: the object
+/// itself, or for a group (which has neither) its first object with a
+/// fill, else its first object.
+fn blend_style(s: &Shape) -> &Shape {
+    // Only paint attributes are read. Borrow the first painted leaf
+    // without transforming or cloning the remaining group members.
+    fn painted<'a>(s: &'a Shape, first: &mut Option<&'a Shape>) -> Option<&'a Shape> {
+        if let ShapeKind::Group { children } = &s.kind {
+            return children.iter().find_map(|child| painted(child, first));
+        }
+        first.get_or_insert(s);
+        (!matches!(s.fill, Fill::None)).then_some(s)
+    }
+    let mut first = None;
+    painted(s, &mut first).or(first).unwrap_or(s)
 }
 
 /// The objects of `s` that draw, in page space: a group's at any depth
@@ -9112,6 +9126,49 @@ mod tests {
         assert_eq!(evaluate(&linked).above.len(), 9);
         let mid = ev.above[4].bounds().center();
         assert!((mid.x - 60.0).abs() < 1.0, "{mid:?}");
+    }
+
+    /// Two groups blended as one outline (Blend by objects off): the
+    /// steps are filled between the groups' colours. They had no fill, the
+    /// group's own, so the blend showed only in Wireframe (#6617).
+    #[test]
+    fn groups_blended_as_one_outline_draw_filled_steps() {
+        let part = |x: f64, y: f64, c: Color| {
+            let mut r = rect_shape();
+            r.transform = Affine::translate((x, y));
+            r.fill = Fill::Solid(c);
+            r
+        };
+        let red = Color::rgb8(255, 0, 0);
+        let blue = Color::rgb8(0, 0, 255);
+        let a = Shape::new(
+            crate::ShapeId(1),
+            ShapeKind::Group {
+                children: vec![part(0.0, 0.0, red), part(0.0, 30.0, red)],
+            },
+        );
+        let b = Shape::new(
+            crate::ShapeId(2),
+            ShapeKind::Group {
+                children: vec![part(200.0, 0.0, blue), part(200.0, 30.0, blue)],
+            },
+        );
+        let mut s = a.clone();
+        s.effects.push(Effect::Blend {
+            end: Box::new(b.clone()),
+            steps: 3,
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+            rotation: 0.0,
+            path: None,
+            rotate_on_path: false,
+            end_id: Some(b.id),
+            options: BlendOptions::default(),
+        });
+        let steps = evaluate(&s).above;
+        assert_eq!(steps.len(), 3);
+        let mid = steps[1].fill.preview_color().expect("a filled step").to_rgb8();
+        assert!(mid[0] > 60 && mid[2] > 60, "between red and blue: {mid:?}");
     }
 
     /// Two groups blended part by part: each step is a group with an

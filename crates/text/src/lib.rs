@@ -4952,8 +4952,7 @@ impl FontSystem {
         }
         let (data, index) = self.face_data(id)?;
         let face = ttf_parser::Face::parse(&data, index).ok()?;
-        let ascent = f64::from(face.ascender());
-        let descent = -f64::from(face.descender());
+        let (ascent, descent, gap) = face_line_metrics(&face);
         let win_ascent = face
             .tables()
             .os2
@@ -4965,7 +4964,7 @@ impl FontSystem {
             ascent,
             win_ascent,
             descent,
-            line_height: ascent + descent + f64::from(face.line_gap()),
+            line_height: ascent + descent + gap,
             char_height: ascent + descent,
             underline_pos: face.underline_metrics().map_or(-descent * 0.5, |m| f64::from(m.position)),
             strike_pos: face.strikeout_metrics().map_or(ascent * 0.35, |m| f64::from(m.position)),
@@ -8964,6 +8963,38 @@ fn decoration_rects(
     } else {
         vec![Rect::new(a, anchor - thick / 2.0, b, anchor + thick / 2.0)]
     }
+}
+
+/// A face's line ascent, descent (below the baseline, positive) and
+/// line gap in font units. Most faces say these in their line metrics;
+/// some faces for Indian scripts give a descender above the baseline
+/// (a positive number) or no room at all there, which put the caret and
+/// a frame's lines above the letters (#6615). Such a face goes by its
+/// typographic metrics instead, or else by its Windows metrics.
+pub(crate) fn face_line_metrics(face: &ttf_parser::Face) -> (f64, f64, f64) {
+    let em = f64::from(face.units_per_em());
+    let sane = |asc: f64, desc: f64| asc > 0.0 && desc >= 0.0 && asc + desc >= 0.5 * em;
+    let (asc, desc) = (f64::from(face.ascender()), -f64::from(face.descender()));
+    if sane(asc, desc) {
+        return (asc, desc, f64::from(face.line_gap()));
+    }
+    if let Some(os2) = face.tables().os2 {
+        let (ta, td) = (
+            f64::from(os2.typographic_ascender()),
+            -f64::from(os2.typographic_descender()),
+        );
+        if sane(ta, td) {
+            return (ta, td, f64::from(os2.typographic_line_gap()).max(0.0));
+        }
+        let (wa, wd) = (
+            f64::from(os2.windows_ascender()),
+            f64::from(os2.windows_descender()).abs(),
+        );
+        if sane(wa, wd) {
+            return (wa, wd, 0.0);
+        }
+    }
+    (asc, desc.abs(), f64::from(face.line_gap()))
 }
 
 #[cfg(test)]
@@ -13236,6 +13267,40 @@ mod tests {
     /// lines, rings), as the glyph layout gives them.
     fn marks(f: &FontSystem, spans: &[TextSpan]) -> BezPath {
         marks_layout(f, spans).rest
+    }
+
+    /// #6615: a face whose line metrics put its descender above the
+    /// baseline (some faces for Indian scripts do) goes by its other
+    /// metrics, so the caret and a frame's lines take the letters' room
+    /// as for a well made face.
+    #[test]
+    fn a_descender_given_above_the_baseline_still_gives_room_below_it() {
+        let good = system_with(&[SELAWIK]).metrics(&TextSpan::new("II", "Selawik", 70.0));
+        let face = ttf_parser::Face::parse(SELAWIK, 0).expect("font");
+        let mut hhea = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"hhea"))
+            .expect("hhea")
+            .to_vec();
+        let flipped = -face.descender();
+        hhea[6..8].copy_from_slice(&flipped.to_be_bytes());
+        let mut os2 = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+            .expect("OS/2")
+            .to_vec();
+        // typographic descender flipped too: the Windows metrics are left.
+        let typo = i16::from_be_bytes([os2[70], os2[71]]);
+        os2[70..72].copy_from_slice(&(-typo).to_be_bytes());
+        let bad = with_table(&with_table(SELAWIK, b"hhea", &hhea), b"OS/2", &os2);
+        let m = system_with(&[&bad]).metrics(&TextSpan::new("II", "Selawik", 70.0));
+        let size = 70.0 * PT_MM;
+        assert!(m.descent > 0.1 * size, "{m:?} {good:?}");
+        assert!(m.ascent > 0.7 * size, "{m:?}");
+        assert!(
+            m.line_height >= good.ascent + good.descent - 1e-6 || m.line_height > size,
+            "{m:?} {good:?}"
+        );
     }
 
     /// #4674: an underline moved down by a share of the size and made

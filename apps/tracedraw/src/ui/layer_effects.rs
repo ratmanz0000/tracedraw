@@ -743,6 +743,10 @@ fn length(app: &App, ui: &mut Ui, label: &str, mm: &mut f64, max: f64) -> bool {
                 .range(0.0..=app.units.world_from_mm(max))
                 .length_decimals(app.settings.precision.min(10) as usize)
                 .unit_mm(app.units.world_to_mm(1.0))
+                // About a millimetre a step in inches or centimetres, as
+                // the contour offset (#6142): a whole inch went past the
+                // whole range of a blur radius (#6482).
+                .length_step(app.units.world_to_mm(1.0))
                 .suffix(format!(" {}", app.units.short()))
                 .width(70.0),
         )
@@ -2084,6 +2088,64 @@ fn range_bar(ui: &mut Ui, salt: &str, range: &mut [f64; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6482: in inches the blur radius steps a hundredth of an inch
+    /// with the wheel; it stepped a whole inch, so from 0.39 in the wheel
+    /// went to 1.39 in and then back to 0.
+    #[test]
+    fn a_blur_radius_in_inches_steps_a_hundredth_with_the_wheel() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.units = crate::app::Units::Inches;
+        let mut mm = 0.39 * 25.4;
+        let run = |app: &App, mm: &mut f64, events: Vec<egui::Event>| -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("blur"))
+                        .fixed_pos(egui::pos2(100.0, 100.0))
+                        .show(ui.ctx(), |ui| {
+                            rect = ui
+                                .horizontal(|ui| length(app, ui, "layer_fx.radius", mm, 50.0))
+                                .response
+                                .rect;
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            rect
+        };
+        run(&app, &mut mm, Vec::new());
+        let r = run(&app, &mut mm, Vec::new());
+        // The box is the right part of the row, after the label.
+        let at = egui::pos2(r.right() - 20.0, r.center().y);
+        let wheel = |mm: &mut f64, up: bool| {
+            run(&app, mm, vec![egui::Event::PointerMoved(at)]);
+            run(
+                &app,
+                mm,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, if up { 1.0 } else { -1.0 }),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+        wheel(&mut mm, true);
+        assert!((mm / 25.4 - 0.40).abs() < 1e-6, "{}", mm / 25.4);
+        wheel(&mut mm, false);
+        wheel(&mut mm, false);
+        assert!((mm / 25.4 - 0.38).abs() < 1e-6, "{}", mm / 25.4);
+    }
     use tracedraw_core::geometry::Rect;
     use tracedraw_core::ShapeKind;
 

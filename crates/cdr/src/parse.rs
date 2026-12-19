@@ -7184,6 +7184,15 @@ impl<'a> Ctx<'a> {
             // object (#1192), read later: that object is the start and
             // holds the blend, its steps drawn above it.
             let end = out[at - 1].clone();
+            // Paragraph text takes no blend in the file's program: a blend
+            // record beside a text frame is left over from objects no
+            // longer there and draws nothing (#6562: steps from a page
+            // number into a list of names blurred the names).
+            if paragraph_text(&out[at]) || paragraph_text(&end) {
+                self.report
+                    .warn("a blend with a paragraph text at an end; left out");
+                continue;
+            }
             let end_id = end.id;
             // Ends whose outlines run opposite ways round fold flat in
             // the middle in versions 9 and 13 (#597); later versions pair
@@ -10030,6 +10039,11 @@ fn share_nearest(path: &BezPath, p: Point) -> f64 {
         }
     }
     best.1
+}
+
+/// Whether `s` is paragraph text: a text in a frame (#6562).
+fn paragraph_text(s: &Shape) -> bool {
+    matches!(s.kind, ShapeKind::Text { frame: Some(_), .. })
 }
 
 /// Where a blend's steps start on an end object, in its own coordinates:
@@ -17430,6 +17444,30 @@ pub(crate) mod tests {
         assert!((b - Point::new(10.0, 0.0)).hypot() < 1e-9, "{b:?}");
         // A flat rectangle has no way to run.
         assert!(blend_nodes(&rect(-5.0, 0.0, 0.0, 0.0)).is_none());
+    }
+
+    /// #6562: paragraph text takes no blend; a blend record beside a text
+    /// frame is left out, while artistic text and curves keep theirs.
+    #[test]
+    fn a_blend_with_a_paragraph_text_end_is_left_out() {
+        let text = |frame: Option<tracedraw_core::geometry::Size>| {
+            let mut s = Shape::new(
+                tracedraw_core::ShapeId(1),
+                ShapeKind::Text {
+                    spans: Vec::new(),
+                    origin: Point::ZERO,
+                    frame,
+                    align: Default::default(),
+                    para: Default::default(),
+                    on_path: None,
+                },
+            );
+            s.fill = Fill::None;
+            s
+        };
+        let frame = tracedraw_core::geometry::Size::new(60.0, 20.0);
+        assert!(paragraph_text(&text(Some(frame))));
+        assert!(!paragraph_text(&text(None)));
     }
 
     /// The ends of #6067 (version 27): a triangle run from its top point

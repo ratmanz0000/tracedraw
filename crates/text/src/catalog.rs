@@ -465,8 +465,8 @@ pub fn sample_outline(data: &[u8], index: u32, text: &str) -> Option<(BezPath, f
     if !any {
         return None;
     }
-    let ascent = f64::from(f.ascender()) * k;
-    let descent = -f64::from(f.descender()) * k;
+    let (ascent, descent, _) = crate::face_line_metrics(&f);
+    let (ascent, descent) = (ascent * k, descent * k);
     Some((path, x, ascent.max(0.0), descent.max(0.0)))
 }
 

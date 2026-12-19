@@ -229,7 +229,9 @@ mod tests {
             f.filter(&mut ev, 0.4);
             let mut ev = vec![button(12.0, 12.0, true)];
             f.filter(&mut ev, 0.5);
-            assert_eq!(presses(&ev), [true], "{gone:?}");
+            // The fork explicitly ends the lost press before the new one.
+            assert_eq!(presses(&ev), [false, true], "{gone:?}");
+            assert_eq!(primary(&ev[0]), Some((false, egui::pos2(10., 10.))));
         }
     }
 

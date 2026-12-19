@@ -521,10 +521,20 @@ impl RunStyle {
             strikethrough: self.strikethrough.or(base.strikethrough),
             position: self.position.or(base.position),
             caps: self.caps.or(base.caps),
-            caps_features: self
-                .caps_features
-                .clone()
-                .or_else(|| base.caps_features.clone()),
+            // The capitals features belong to the font they came with too:
+            // a run naming a font of its own and none of them is set
+            // without them (#6562: a title's small capitals, set on the
+            // object's style for a face that has none, came to the
+            // article's runs in another face and turned it to capitals).
+            caps_features: if self.caps_features.is_some()
+                || !(self.font_id.is_some() || self.family.is_some())
+            {
+                self.caps_features
+                    .clone()
+                    .or_else(|| base.caps_features.clone())
+            } else {
+                None
+            },
             // The axes belong to the font they came with.
             font_axes: if self.font_id.is_some() || self.family.is_some() {
                 self.font_axes.clone()
@@ -4211,6 +4221,11 @@ mod tests {
         // A record naming none keeps the paragraph's.
         let over = RunStyle::default().over(&small);
         assert_eq!(over.caps_features, Some(vec!["smcp"]));
+        // One naming a font of its own and none of them goes without
+        // (#6562); one naming them keeps its own.
+        let other_font = parse_style_string(r#"{"character":{"latin":{"font":"Calibri"}}}"#);
+        assert_eq!(other_font.over(&small).caps_features, None);
+        assert_eq!(small.over(&plain).caps_features, Some(vec!["smcp"]));
     }
 
     #[test]
