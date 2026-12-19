@@ -58,6 +58,7 @@ pub(super) fn reset(app: &mut App, ctx: &Context, raw: &mut RawInput) {
         fresh || !matches!(event, Event::PointerButton { .. } | Event::PointerMoved(_))
     });
     if resume.is_none() {
-        raw.modifiers = egui::Modifiers::NONE;
+        raw.events
+            .push(Event::ModifiersChanged(egui::Modifiers::NONE));
     }
 }

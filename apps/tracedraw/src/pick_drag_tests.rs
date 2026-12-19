@@ -414,14 +414,13 @@ fn focus_loss_cancels_unreleased_move_without_committing_the_preview() {
     assert!(matches!(app.drag, Drag::Move { .. }));
     app.drag_copy = true;
     let mut raw = egui::RawInput {
-        modifiers: Modifiers::ALT,
-        events: vec![Event::WindowFocused(false)],
+        events: vec![Event::ModifiersChanged(Modifiers::ALT), Event::WindowFocused(false)],
         ..Default::default()
     };
     crate::desktop_focus::reset(&mut app, &ctx, &mut raw);
     assert!(matches!(app.drag, Drag::None));
     assert!(!app.drag_copy);
-    assert_eq!(raw.modifiers, mods);
+    assert!(matches!(raw.events.last(), Some(Event::ModifiersChanged(m)) if *m == mods));
     assert!(!ctx.input(|i| i.pointer.any_down()));
     frame(&ctx, &mut app, raw.events, mods);
     let release = button(to, false, PointerButton::Primary, mods);
