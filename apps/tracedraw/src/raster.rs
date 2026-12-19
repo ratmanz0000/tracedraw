@@ -4020,6 +4020,13 @@ impl Raster {
     }
 
     /// Zoom of the visible picture, including a sharp resident mosaic.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn pending_trace(&self) -> String {
+        format!("renders={} settle={:?} job={:?} front={:?} requested={:?} pan={:?} viewport={:?} area={:?} awaiting={} strict={}",
+            self.render_count(), self.settle, self.job.as_ref().map(|job| (&job.key, job.pan_viewport_ready, job.cancel.load(std::sync::atomic::Ordering::Relaxed))),
+            self.key, self.requested_picture, self.pan_viewport_request, self.main_viewport, self.page_rect, self.awaiting_page, self.strict_sharp)
+    }
+
     #[cfg(test)]
     pub fn picture_zoom(&self) -> Option<f32> {
         #[cfg(not(target_arch = "wasm32"))]

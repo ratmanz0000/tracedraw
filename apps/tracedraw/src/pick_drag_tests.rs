@@ -19803,10 +19803,10 @@ fn zooming_out_shows_the_whole_page_small_where_the_picture_does_not_reach() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(ready, "backdrop={} busy={} drawing={} shown={:?} target={} revision={} current={}",
+    assert!(ready, "backdrop={} busy={} drawing={} shown={:?} target={} revision={} current={} {}",
         app.raster.borrow().has_backdrop(revision), app.raster.borrow().backdrop_drawing(),
         app.raster.borrow().drawing(), app.raster.borrow().picture_zoom(), app.view.zoom,
-        revision, app.engine.revision());
+        revision, app.engine.revision(), app.raster.borrow().pending_trace());
     let back = app.raster.borrow().backdrop_texture();
     assert!(back.is_some());
     // At rest the picture covers the canvas: no backdrop painted.
@@ -19920,10 +19920,10 @@ fn zooming_out_shows_what_is_drawn_beside_the_page_at_once() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(ready, "backdrop={} busy={} drawing={} shown={:?} target={} revision={} current={}",
+    assert!(ready, "backdrop={} busy={} drawing={} shown={:?} target={} revision={} current={} {}",
         app.raster.borrow().has_backdrop(revision), app.raster.borrow().backdrop_drawing(),
         app.raster.borrow().drawing(), app.raster.borrow().picture_zoom(), app.view.zoom,
-        revision, app.engine.revision());
+        revision, app.engine.revision(), app.raster.borrow().pending_trace());
     let back = app.raster.borrow().backdrop_texture();
     // No picture kept of the zoom before, as a first zoom out (#3894).
     app.raster.borrow_mut().forget_kept_zooms();
