@@ -1987,7 +1987,7 @@ impl App {
                 // path were picked where the original lies (#6650).
                 let mut c = c.clone();
                 c.absorb(s.transform);
-                self.shape_hit_in(&c, p, tol, depth)
+                self.shape_hit_in(&c, p, tol, depth, None)
             }
         };
         match &s.kind {

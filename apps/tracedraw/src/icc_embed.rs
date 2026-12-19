@@ -46,7 +46,7 @@ fn png(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
     }
     let ihdr_len = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
     let after = 8 + 12 + ihdr_len;
-    if bytes.len() < after || bytes.windows(4).any(|w| w == b"iCCP") {
+    if bytes.len() < after {
         return None;
     }
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -60,7 +60,25 @@ fn png(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&((body.len() - 4) as u32).to_be_bytes());
     out.extend_from_slice(&body);
     out.extend_from_slice(&crc32(&body).to_be_bytes());
-    out.extend_from_slice(&bytes[after..]);
+    // sRGB and iCCP are mutually exclusive. Walk chunk headers only,
+    // since compressed pixels can contain the same four bytes.
+    let mut pos = after;
+    while pos < bytes.len() {
+        let header = bytes.get(pos..pos.checked_add(8)?)?;
+        let size = u32::from_be_bytes(header.get(..4)?.try_into().ok()?) as usize;
+        let end = pos.checked_add(12)?.checked_add(size)?;
+        let chunk = bytes.get(pos..end)?;
+        match header.get(4..)? {
+            b"iCCP" => return None,
+            b"sRGB" => {}
+            b"IDAT" => {
+                out.extend_from_slice(bytes.get(pos..)?);
+                break;
+            }
+            _ => out.extend_from_slice(chunk),
+        }
+        pos = end;
+    }
     Some(out)
 }
 
@@ -195,6 +213,22 @@ mod tests {
 
     /// The profile goes into each format, the file still opens with the
     /// same pixels, and a decoder finds the profile.
+    #[test]
+    fn png_profile_replaces_the_srgb_marker() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+            encoder.write_header().unwrap().write_image_data(&[1, 2, 3]).unwrap();
+        }
+        let profile = icc();
+        let tagged = super::png(&bytes, &profile).unwrap();
+        let reader = png::Decoder::new(std::io::Cursor::new(tagged)).read_info().unwrap();
+        assert!(reader.info().srgb.is_none());
+        assert_eq!(reader.info().icc_profile.as_deref(), Some(profile.as_slice()));
+    }
+
     #[test]
     fn each_format_carries_the_profile_and_still_opens() {
         use image::ImageDecoder;

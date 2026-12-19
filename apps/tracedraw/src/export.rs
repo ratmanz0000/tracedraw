@@ -570,7 +570,7 @@ fn write_page_file(
             write_cmyk_tiff_rows(file, doc, pid, st, icc).map_err(std::io::Error::other)
         }).map_err(|error| error.to_string());
     }
-    if rgb_icc.is_none() && matches!(ext, "png" | "tif") && st.color_mode_for(ext) != ExportColorMode::Cmyk
+    if matches!(ext, "png" | "tif") && st.color_mode_for(ext) != ExportColorMode::Cmyk
         && !crate::files::WEB && !crate::files::is_document_path(path)
     {
         let page = doc.pages.get(k).ok_or("no page")?;
@@ -585,7 +585,7 @@ fn write_page_file(
             return crate::files::write_seekable_export(path, keep_existing, |file| {
                 write_streamed_picture(
                     file, doc, page.id, fit, ext, plan, st.anti_alias, st.supersample_mode(),
-                    STRIP_PIXELS,
+                    STRIP_PIXELS, rgb_icc,
                 )
                     .map_err(std::io::Error::other)
             }).map_err(|error| error.to_string());
@@ -944,7 +944,7 @@ struct PngPlan {
 
 fn encode_png_in_mode(pm: &tiny_skia::Pixmap, plan: PngPlan) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    write_png_strips(&mut out, pm.width(), pm.height(), pm.height(), plan, &|_| Ok(pm))?;
+    write_png_strips(&mut out, pm.width(), pm.height(), pm.height(), plan, None, &|_| Ok(pm))?;
     Ok(out)
 }
 
@@ -963,6 +963,7 @@ fn write_png_strips<W: std::io::Write, P: std::borrow::Borrow<tiny_skia::Pixmap>
     h: u32,
     rows: u32,
     plan: PngPlan,
+    rgb_icc: Option<&[u8]>,
     strip: &impl Fn(u32) -> Result<P, String>,
 ) -> Result<(), String> {
     use std::collections::HashMap;
@@ -1042,7 +1043,9 @@ fn write_png_strips<W: std::io::Write, P: std::borrow::Borrow<tiny_skia::Pixmap>
             }
         }
     }
-    let mut enc = png::Encoder::new(out, w, h);
+    let mut info = png::Info::with_size(w, h);
+    info.icc_profile = rgb_icc.map(std::borrow::Cow::Borrowed);
+    let mut enc = png::Encoder::with_info(out, info).map_err(|e| e.to_string())?;
     enc.set_color(color);
     enc.set_depth(depth);
     enc.set_compression(match plan.quality {
@@ -1055,7 +1058,9 @@ fn write_png_strips<W: std::io::Write, P: std::borrow::Borrow<tiny_skia::Pixmap>
     enc.set_pixel_dims(Some(png::PixelDimensions { xppu: per_metre, yppu: per_metre, unit: png::Unit::Meter }));
     // The renderer already transforms document working colours to sRGB.
     // Tag those samples, not the document's unconverted working profile.
-    enc.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    if rgb_icc.is_none() {
+        enc.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    }
     if color == ColorType::Indexed {
         if palette.is_empty() { return Err("PNG palette is empty".into()); }
         enc.set_palette(palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>());
@@ -1281,7 +1286,7 @@ fn streamed_picture(
 ) -> Result<Vec<u8>, String> {
     let mut file = std::io::Cursor::new(Vec::new());
     write_streamed_picture(
-        &mut file, doc, pid, fit, ext, plan, anti_alias, supersample, strip_pixels,
+        &mut file, doc, pid, fit, ext, plan, anti_alias, supersample, strip_pixels, None,
     )?;
     Ok(file.into_inner())
 }
@@ -1296,6 +1301,7 @@ fn write_streamed_picture<W: std::io::Write + std::io::Seek>(
     anti_alias: bool,
     supersample: tracedraw_render::Supersample,
     strip_pixels: u64,
+    rgb_icc: Option<&[u8]>,
 ) -> Result<(), String> {
     if w == 0 || h == 0 {
         return Err("Invalid export dimensions".into());
@@ -1322,7 +1328,7 @@ fn write_streamed_picture<W: std::io::Write + std::io::Seek>(
         if plan.transparent { Ok(pm) } else { on_white(&pm).ok_or_else(|| too_large(w, h, ext)) }
     };
     if ext == "png" {
-        return write_png_strips(file, w, h, rows, plan, &strip);
+        return write_png_strips(file, w, h, rows, plan, rgb_icc, &strip);
     }
     let dpi = plan.dpi;
     let dpi = if dpi.is_finite() && dpi >= 1.0 {
@@ -1353,13 +1359,14 @@ fn write_streamed_picture<W: std::io::Write + std::io::Seek>(
             .saturating_add(u64::from(h.div_ceil(rows)) * 8);
         match (gray, bytes > u64::from(u32::MAX) - (1 << 20)) {
             (true, true) => write_tiff_strips::<_, _, colortype::Gray8>(TiffEncoder::new_big(file).map_err(|e| e.to_string())?, dims, None, &encoded_strip),
-            (false, true) => write_tiff_strips::<_, _, colortype::RGB8>(TiffEncoder::new_big(file).map_err(|e| e.to_string())?, dims, Some(srgb_tiff_profile()), &encoded_strip),
+            (false, true) => write_tiff_strips::<_, _, colortype::RGB8>(TiffEncoder::new_big(file).map_err(|e| e.to_string())?, dims, rgb_icc, &encoded_strip),
             (true, false) => write_tiff_strips::<_, _, colortype::Gray8>(TiffEncoder::new(file).map_err(|e| e.to_string())?, dims, None, &encoded_strip),
-            (false, false) => write_tiff_strips::<_, _, colortype::RGB8>(TiffEncoder::new(file).map_err(|e| e.to_string())?, dims, Some(srgb_tiff_profile()), &encoded_strip),
+            (false, false) => write_tiff_strips::<_, _, colortype::RGB8>(TiffEncoder::new(file).map_err(|e| e.to_string())?, dims, rgb_icc, &encoded_strip),
         }
 }
 
 /// Matrix/TRC profile for the renderer's D50-adapted sRGB output.
+#[cfg(test)]
 fn srgb_tiff_profile() -> &'static [u8] {
     static PROFILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PROFILE.get_or_init(|| {
@@ -5888,6 +5895,27 @@ mod tests {
     /// carry the RGB profile (sRGB when none is chosen) and a plain PDF
     /// an output intent; off, none does.
     #[test]
+    fn streamed_rgb_carries_only_the_requested_profile() {
+        use image::ImageDecoder;
+        let app = App::headless();
+        let doc = app.doc();
+        let page = &doc.pages[0];
+        let fit = tracedraw_render::ViewTransform::whole_page(page.size.width, page.size.height, 1.);
+        let profile = tracedraw_core::icc::srgb_icc_bytes();
+        for (ext, format) in [("png", image::ImageFormat::Png), ("tif", image::ImageFormat::Tiff)] {
+            for icc in [None, Some(profile.as_slice())] {
+                let mut file = std::io::Cursor::new(Vec::new());
+                write_streamed_picture(&mut file, doc, page.id, fit, ext,
+                    PngPlan { mode: ExportColorMode::Rgb, transparent: false, dpi: 25.4, quality: 2 },
+                    true, tracedraw_render::Supersample::Off, 1024, icc).expect(ext);
+                file.set_position(0);
+                let mut decoder = image::ImageReader::with_format(file, format).into_decoder().expect(ext);
+                assert_eq!(decoder.icc_profile().expect(ext).as_deref(), icc, "{ext}");
+            }
+        }
+    }
+
+    #[test]
     fn an_export_carries_the_rgb_profile_when_asked() {
         use image::ImageDecoder;
         let mut app = App::headless();
@@ -7518,7 +7546,7 @@ mod tests {
             let plan = PngPlan { mode, transparent, dpi: 144.0, quality: 50 };
             let whole = encode_png_in_mode(&pm, plan).unwrap();
             let mut strips = Vec::new();
-            write_png_strips(&mut strips, pm.width(), pm.height(), 3, plan, &|y| {
+            write_png_strips(&mut strips, pm.width(), pm.height(), 3, plan, None, &|y| {
                 let rect = tiny_skia::IntRect::from_xywh(0, y as i32, pm.width(), (pm.height() - y).min(3))
                     .ok_or("test rectangle")?;
                 pm.clone_rect(rect).ok_or_else(|| "test strip".to_string())
