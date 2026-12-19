@@ -2,21 +2,38 @@
   <img src="assets/icon/tracedraw-256.png" alt="TraceDraw" width="120">
 </p>
 
-<h1 align="center">TraceDraw | Experimental mapping fork</h1>
+<h1 align="center">TraceDraw Maps | Experimental fork</h1>
 
-This experimental fork of [TraceDraw](https://github.com/tracedraw/tracedraw)
-is based on **0.60.2**. It focuses on editing large maps and keeping zooming
-and panning responsive in documents with dense vector layers and raster imagery.
+This fork of [TraceDraw](https://github.com/tracedraw/tracedraw) focuses on
+editing large maps with dense vector layers, labels and high-resolution imagery.
+Use three reference points to [calibrate a map against the GK-42 grid](docs/help/en/objects/gk42.md).
 
-- **Map calibration.** Use three reference points to align a rotated or stretched
-  map with the [GK-42 coordinate grid](docs/help/en/objects/gk42.md).
-- **Rendering optimizations.** Reuse cached tiles across views, update exposed
-  texture regions during panning and avoid decoding off-screen images.
+### Windows x64
 
-**[Download the experimental Windows x86-64 ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-windows/TraceDraw-maps-windows-x86_64.zip)**.
-Extract and run `tracedraw.exe`. The archive contains just the unsigned
-desktop application. Settings use the normal user profile.
-See the [build details and SHA-256](https://github.com/ratmanz0000/tracedraw/releases/tag/maps-windows).
+| Download | Contents |
+| --- | --- |
+| [Public ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-windows/TraceDraw-maps-windows-x86_64.zip) | Published build. Check the [source commit and SHA-256](https://github.com/ratmanz0000/tracedraw/releases/tag/maps-windows) before comparing versions. |
+| [0.62.0 development ZIP](https://github.com/ratmanz0000/tracedraw/actions/runs/50489931382/artifacts/17312450778) | [Build 8846ce4a2](https://github.com/ratmanz0000/tracedraw/actions/runs/50489931382). GitHub sign-in is required and Actions artifacts expire. |
+
+Extract the ZIP and run `tracedraw.exe`. The executable is unsigned and uses
+the normal user profile. Keep a backup of your drawing when trying development builds.
+
+### Changes in the 0.62.0 development build
+
+- **Zoom and pan.** The renderer keeps raster tiles and vector details separately.
+  Cached details fill uncovered areas over the bitmap while the next frame is prepared.
+  Returning to a view can still require a redraw when its cached frame was evicted.
+- **Geometry and effects.** [Vello Extreme](https://github.com/ratmanz0000/vello-extreme)
+  handles GPU rendering. [tiny-skia Extreme v9](https://github.com/ratmanz0000/tracedraw/tree/8846ce4a2dafcbefd118f6d09f2dbbd436324e38/vendor/tiny-skia-extreme)
+  builds on [tiny-skia](https://github.com/linebender/tiny-skia) for CPU rendering.
+  The fork uses [Kurbo Extreme](https://github.com/ratmanz0000/kurbo-extreme)
+  with separate curve sampling for editing and display.
+- **CDR export.** Text outlines retain their width and dash settings in exported drawings.
+
+[Build checks](https://github.com/ratmanz0000/tracedraw/actions/workflows/maps-windows.yml)
+select tests by changed component on the development branch. The release workflow
+requires a successful full test run and a verified Windows build before updating the public ZIP.
+
 The downloads and store links below refer to upstream TraceDraw releases.
 
 ## Upstream TraceDraw
