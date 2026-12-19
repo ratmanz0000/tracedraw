@@ -15,8 +15,8 @@ grid, merged ranges, font settings, solid fills and supported cell alignment.
 Recovering a selected range of an embedded workbook uses this layout too.
 It fits within the presentation bounds without enlarging smaller sheets.
 The text-only fallback remains for paginated sheets, clipped previews and
-ranges with anchored drawings. Individual border styles are approximated
-by the table grid. The attached workbook is kept when recovering a range.
+ranges with anchored drawings. Each side of a cell keeps its own colour and approximate thickness.
+Dashed and double borders use a solid stroke. The attached workbook is kept when recovering a range.
 
 Select a live table and choose Object > Break Apart to turn it into a group
 of editable text frames, cell fills, graphics and border paths. Ungroup to

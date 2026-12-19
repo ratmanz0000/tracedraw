@@ -110,6 +110,29 @@ pub(crate) fn table(view: Preview, center: Point) -> Table {
             .and_then(|i| view.styles.get(*i))
             .copied()
             .unwrap_or_default();
+        // A merged cell may store its bottom and right strokes on the
+        // outer grid slots, which are removed from the editable cell list.
+        if let Some(edges) = style.edges {
+            use tracedraw_core::{CellBorders, EdgeBorder};
+            let end = r + cell.row_span.saturating_sub(1) as usize;
+            let last = c + cell.col_span.saturating_sub(1) as usize;
+            let edge = |side: usize, row: usize, col: usize| {
+                let value = view.indices.get(row).and_then(|v| v.get(col))
+                    .and_then(|i| view.styles.get(*i))
+                    .and_then(|s| s.edges)
+                    .and_then(|e| e.get(side).copied().flatten())
+                    .or_else(|| edges.get(side).copied().flatten());
+                match value {
+                    Some((pt, [red, green, blue])) => EdgeBorder::Stroke(Box::new(
+                        Stroke::new(Color::rgb8(red, green, blue), pt * 25.4 / 72.0))),
+                    None => EdgeBorder::None,
+                }
+            };
+            cell.borders = CellBorders {
+                top: edge(0, r, c), right: edge(1, r, last),
+                bottom: edge(2, end, c), left: edge(3, r, c),
+            };
+        }
         cell.fill = style.fill.map(solid);
         if let Some(text) = view
             .rows
@@ -154,14 +177,21 @@ mod tests {
         view.styles.push(tracedraw_io::xlsx::PreviewStyle {
             font: 0,
             fill: Some([40, 50, 60]),
+            edges: Some([None; 4]),
             horizontal: Some(TextAlign::Center),
             vertical: Some(tracedraw_core::VerticalAlign::Center),
         });
-        view.indices = vec![vec![0; 2]; 2];
+        view.styles.push(tracedraw_io::xlsx::PreviewStyle {
+            edges: Some([None, Some((1.5, [40, 50, 60])), None, None]),
+            ..Default::default()
+        });
+        view.indices = vec![vec![0, 1], vec![0, 0]];
         view.merges.push([0, 0, 0, 1]);
         let t = table(view, Point::new(50.0, 40.0));
         assert_eq!(t.cells.len(), 3);
         assert_eq!(t.cells[0].col_span, 2);
+        assert!(matches!(t.cells[0].borders.right, tracedraw_core::EdgeBorder::Stroke(_)));
+        assert_eq!(t.cells[0].borders.left, tracedraw_core::EdgeBorder::None);
         assert_eq!(t.cells[0].align, TextAlign::Center);
         assert_eq!(t.cells[0].valign, tracedraw_core::VerticalAlign::Center);
         assert_eq!(t.cells[0].fill, Some(solid([40, 50, 60])));

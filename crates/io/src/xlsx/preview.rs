@@ -20,6 +20,9 @@ pub struct PreviewStyle {
     pub font: usize,
     pub horizontal: Option<tracedraw_core::TextAlign>,
     pub vertical: Option<tracedraw_core::VerticalAlign>,
+    /// Top, right, bottom and left. Width in points and RGB colour.
+    /// An absent border record differs from an explicitly empty record.
+    pub edges: Option<[Option<(f64, Rgb)>; 4]>,
     pub fill: Option<Rgb>,
 }
 
@@ -131,6 +134,21 @@ impl Preview {
                 .unwrap_or(0.0);
             Some(tint(base, t))
         };
+        let borders: Vec<_> = child(root, "borders").into_iter()
+            .flat_map(|n| n.children()).filter(|n| n.has_tag_name("border"))
+            .take(65536).map(|border| {
+                ["top", "right", "bottom", "left"].map(|side| {
+                    let edge = child(border, side)?;
+                    let width = match edge.attribute("style")? {
+                        "none" => return None,
+                        "hair" => 0.25,
+                        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => 1.5,
+                        "thick" | "double" => 2.25,
+                        _ => 0.75,
+                    };
+                    Some((width, child(edge, "color").and_then(color).unwrap_or([0; 3])))
+                })
+            }).collect();
         if let Some(fonts) = child(root, "fonts") {
             for f in fonts
                 .children()
@@ -220,6 +238,7 @@ impl Preview {
                         _ => None,
                     },
                     font: id("fontId", "applyFont"),
+                    edges: borders.get(id("borderId", "applyBorder")).copied(),
                     fill: fills.get(id("fillId", "applyFill")).copied().flatten(),
                 });
             }
@@ -317,7 +336,7 @@ impl Preview {
                     .get(y)
                     .and_then(|r| r.get(x))
                     .and_then(|i| self.styles.get(*i))
-                    .is_some_and(|s| s.fill.is_some());
+                    .is_some_and(|s| s.fill.is_some() || s.edges.is_some_and(|e| e.iter().any(Option::is_some)));
                 if !text.is_empty() || (filled && self.explicit.contains(&(y, x))) {
                     height = height.max(y + 1);
                     width = width.max(x + 1);
@@ -370,7 +389,7 @@ pub(super) fn used(data: Node, view: &mut Preview) -> Result<CellRange, String> 
                 .attribute("s")
                 .and_then(|s| s.parse::<usize>().ok())
                 .and_then(|i| view.styles.get(i))
-                .is_some_and(|s| s.fill.is_some());
+                .is_some_and(|s| s.fill.is_some() || s.edges.is_some_and(|e| e.iter().any(Option::is_some)));
             if !filled
                 && !cell.descendants().any(|n| {
                     (n.has_tag_name("v") || n.has_tag_name("t") || n.has_tag_name("f"))
@@ -430,12 +449,13 @@ pub(super) fn used(data: Node, view: &mut Preview) -> Result<CellRange, String> 
 
 #[test]
 fn xlsx_alignment_respects_the_base_style_and_apply_flag() {
-    let xml = r#"<styleSheet><cellStyleXfs><xf><alignment horizontal="right"/></xf></cellStyleXfs>
+    let xml = r#"<styleSheet><borders><border><right style="medium"><color rgb="FF112233"/></right></border></borders><cellStyleXfs><xf><alignment horizontal="right"/></xf></cellStyleXfs>
         <cellXfs><xf xfId="0" applyAlignment="0"><alignment horizontal="left"/></xf>
         <xf><alignment horizontal="center" vertical="bottom"/></xf></cellXfs></styleSheet>"#;
     let doc = roxmltree::Document::parse(xml).expect("styles");
     let mut preview = Preview::default();
     preview.read_styles(doc.root_element(), None);
+    assert_eq!(preview.styles[0].edges.expect("edges")[1], Some((1.5, [17, 34, 51])));
     assert_eq!(preview.styles[0].horizontal, Some(tracedraw_core::TextAlign::Right));
     assert_eq!(preview.styles[1].horizontal, Some(tracedraw_core::TextAlign::Center));
     assert_eq!(preview.styles[1].vertical, Some(tracedraw_core::VerticalAlign::Bottom));

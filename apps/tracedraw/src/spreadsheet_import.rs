@@ -46,8 +46,16 @@ pub(crate) fn formatted_table(
         for length in table.col_widths.iter_mut().chain(&mut table.row_heights) {
             *length *= scale;
         }
-        for span in table.cells.iter_mut().flat_map(|cell| &mut cell.text) {
-            span.size_pt *= scale;
+        for cell in &mut table.cells {
+            for span in &mut cell.text {
+                span.size_pt *= scale;
+            }
+            let b = &mut cell.borders;
+            for edge in [&mut b.top, &mut b.right, &mut b.bottom, &mut b.left] {
+                if let tracedraw_core::EdgeBorder::Stroke(stroke) = edge {
+                    stroke.width *= scale;
+                }
+            }
         }
     }
     table.rect = Rect::new(top_left.x, top_left.y, top_left.x, top_left.y);
@@ -81,13 +89,19 @@ pub(crate) fn workbook_tables(doc: &mut Document) -> usize {
         if !b.is_finite() || b.width() <= 0.0 || b.height() <= 0.0 {
             continue;
         }
+        let top_left = Point::new(b.x0, b.y1);
+        if let Some(mut table) = formatted_table(&bytes, None, "", top_left, Some(b.size())) {
+            table.source_xlsx = Some(bytes);
+            shape.kind = ShapeKind::Table(table);
+            converted += 1;
+            continue;
+        }
         let Ok(rows) = tracedraw_io::xlsx::read_rows(&bytes) else {
             continue;
         };
         if rows.is_empty() {
             continue;
         }
-        let top_left = Point::new(b.x0, b.y1);
         let natural = table_of(&rows, top_left, SIZE_PT).rect;
         let scale = (b.width() / natural.width()).min(b.height() / natural.height());
         let size = if scale.is_finite() && scale > 0.0 {
@@ -95,8 +109,7 @@ pub(crate) fn workbook_tables(doc: &mut Document) -> usize {
         } else {
             SIZE_PT
         };
-        let mut table = formatted_table(&bytes, None, "", top_left, Some(b.size()))
-            .unwrap_or_else(|| table_of(&rows, top_left, size));
+        let mut table = table_of(&rows, top_left, size);
         table.source_xlsx = Some(bytes);
         shape.kind = ShapeKind::Table(table);
         converted += 1;
