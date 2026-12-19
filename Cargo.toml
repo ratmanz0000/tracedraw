@@ -76,6 +76,9 @@ opt-level = 2
 # OpenGL 2.1 driver gets a compatibility context, #616); see
 # vendor/README.md. Drop it when moving to egui 0.37 or later.
 [patch.crates-io]
+# Extreme v9 changes both path construction and rasterization.
+tiny-skia = { path = "vendor/tiny-skia-extreme/tiny-skia" }
+tiny-skia-path = { path = "vendor/tiny-skia-extreme/tiny-skia-path" }
 i_overlay = { path = "vendor/i_overlay" }
 # Keep epaint on the same public CPU API and feature set.
 vello_cpu = { git = "https://github.com/ratmanz0000/vello-cpu-extreme.git", rev = "265a07dfc6f7bae46c54b157c49b72ff0385bb7a" }

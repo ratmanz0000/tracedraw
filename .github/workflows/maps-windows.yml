@@ -3,6 +3,8 @@ name: Maps Windows x86-64
 on:
   push:
     branches: [main, codex/matrix-windows-14]
+  schedule:
+    - cron: '17 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -10,15 +12,16 @@ permissions:
 
 concurrency:
   # A test-only follow-up on the development branch must not cancel a running release build.
-  group: maps-windows-${{ github.ref }}-061${{ github.ref == 'refs/heads/codex/matrix-windows-14' && startsWith(github.event.head_commit.message, '[tests only]') && '-tests' || '' }}
+  group: maps-windows-${{ github.ref }}-${{ github.event_name }}${{ github.ref == 'refs/heads/codex/matrix-windows-14' && startsWith(github.event.head_commit.message, '[tests only]') && '-tests' || '' }}
   cancel-in-progress: true
 
 jobs:
   raster-tests:
-    if: github.repository == 'ratmanz0000/tracedraw' && github.ref == 'refs/heads/codex/matrix-windows-14'
+    if: github.repository == 'ratmanz0000/tracedraw'
     runs-on: windows-2022
     timeout-minutes: 150
     env:
+      FULL: ${{ github.event_name != 'push' || github.ref == 'refs/heads/main' }}
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       # Debug menu tests construct several editor instances on a test thread.
@@ -28,65 +31,85 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: maps-editor-windows-test-v1
           cache-on-failure: true
-      - name: Optimize hot editor dependencies for tests
-        shell: pwsh
-        run: |
-          # Keep debug assertions, overflow checks and the normal test harness.
-          # Avoid optimizing the entire GPU and platform dependency tree.
-          $hot = @('egui', 'epaint', 'tiny-skia', 'tiny-skia-path', 'kurbo',
-                   'vello_cpu', 'vello_common', 'rustybuzz', 'skrifa',
-                   'tracedraw-core', 'tracedraw-render', 'tracedraw-text')
-          foreach ($package in $hot) {
-            Add-Content -LiteralPath .cargo/config.toml -Value "`n[profile.test.package.'$package']`nopt-level = 2"
-          }
       - name: Verify the CPU renderer actually enabled for epaint
         run: |
           $tree = cargo tree --locked -p tracedraw --features vello-draft -e normal --prefix none
           if ($LASTEXITCODE) { exit 1 }
+          foreach ($package in @('tiny-skia', 'tiny-skia-path')) {
+            $source = cargo tree -p $package --locked --depth 0 --prefix none
+            if ($LASTEXITCODE -or !($source -match 'vendor[\\/]tiny-skia-extreme[\\/]')) { throw "Expected Extreme for $package" }
+            Write-Host $source
+          }
           $tree | Select-String '^vello_cpu |^glifo |^epaint '
           if (-not ($tree -match '^vello_cpu v0\.1\.0 .*ratmanz0000/vello-cpu-extreme')) { throw 'CPU source mismatch' }
-      - name: Check compact history and shared render snapshots
-        run: |
-          cargo test --locked -p tracedraw-core --config 'profile.dev.package."*".opt-level=0' -j 2 --test translation_history
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p tracedraw-core --config 'profile.dev.package."*".opt-level=0' -j 2 --lib -- engine::tests:: engine::move_dependencies:: text_flow::tests:: transform_checks_all_targets
-      - name: Check Vello startup, sharp zoom returns and pan cache
+      - name: Test changed components
+        if: env.FULL != 'true'
+        shell: pwsh
         env:
+          BEFORE: ${{ github.event.before }}
           TRACEDRAW_GLIFO: "1"
         run: |
-          cargo test --locked -p tracedraw-cdr --lib --config 'profile.dev.package."*".opt-level=0' -j 2 -- an_aligned_ole_range_becomes_one_editable_table
-          if ($LASTEXITCODE) { exit 1 }
-          cargo test --locked -p tracedraw-text --lib --config 'profile.dev.package."*".opt-level=0' -j 2 -- repeated_short_preview character_offsets_match preview_keeps_exact_fallback_and_export_positions_without_letter_paths
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p tracedraw-render --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- move_planes::tests:: move_tiles_skip translucent_group_shadow_matches underlay_damage_keeps move_damage_matches --test-threads=1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p tracedraw-render --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- move_planes_keep_upper tight_drag_and_commit_agree pinned_blur_ warm_candidate_ bitmap_tiles::tests::cancelling_a_row_wait bitmap_tiles::tests::a_window_can_read phased_window_ fractional_bitmap_window_ bitmap_window_pieces_ cold_pyramid_ flat_shadow_planning_ extreme_scene:: shadow_tiles:: effect_scratch:: flat_shadow_band_tests:: --test-threads=1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p tracedraw --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- shapes_with_the_same_id_use_their_own_bounds selection_bounds_reuse commands_share_the_live_area snap_blocks_follow pick_blocks_keep_unmoved compact_move_history undo_and_redo_select_what cursor_hit_follows releasing_move_sources shadow_tool::tests:: stretching_nodes_snaps_the_handle copy_properties_between_grouped_calendar_months cold_bands_leave_room overview_ early_base_survives three_map_mips raster::extreme:: underlay_returns_to_two_sharp_zooms large_underlay_pan paper_pan_roundtrip failed_handoff a_renderer_that_fails a_window_whose_first_frame single_translation move_planes_keep_upper frames_of_a_large_move a_move_let_go_shows_the_objects moved_objects_laid_over drag_budget_counts a_close_up_move a_small_translation_patch a_committed_pan_without cancelled_move_layer queued_views_coalesce cancelled_preview_stops tolerant_level_restore outside_covers_each a_full_first_preview_band partial_first_preview_band exact_zoom_return four_k_zoom --test-threads=1
-
-      - name: Check raster budgets and editor regressions
-        shell: pwsh
-        run: |
-          cargo test --locked --manifest-path vendor/raster-cache-extreme/Cargo.toml
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p tracedraw-render --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- idle_and_visible_map cold_disk_budget adaptive_queue_bounds one_pass_odd --test-threads=1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p tracedraw --lib --features vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- an_apk_copy_is_told disabling_the_accelerator the_card_blurs_exactly every_language_covers artwork_on_the_facing a_middle_drag_arriving zooming_out_shows long_curves_snap an_object_goes_into_the_cell catalog_operations_have a_formula_comes_in_upright a_font_chosen_for_the_session every_bar_docker_dialog a_32_bit_copy an_update_held_up the_release_builds_the_32_bit a_change_to_a_large_page a_release_after_the_pointer_left an_export_carries streamed_rgb_carries png_profile_replaces --test-threads=1
-
+          $base = $env:BEFORE
+          if (!$base -or $base -match '^0+$') { $base = 'origin/main' }
+          $files = @(git diff --name-only --no-renames $base HEAD)
+          if ($LASTEXITCODE) { throw 'Cannot identify changed files' }
+          $common = @('--locked','--config','profile.dev.package."*".opt-level=0','-j','2')
+          function Invoke-ComponentTests([string]$package, [string[]]$filters = @()) {
+            $opts = @('-p', $package) + $common
+            if ($package -in 'tracedraw','tracedraw-render') { $opts += @('--features','vello-draft') }
+            if ($filters.Count) { $opts += '--lib' }
+            Write-Host "Testing $package $filters"
+            $opts += @('--') + $filters + @('--test-threads=2')
+            cargo test @opts
+            if ($LASTEXITCODE) { throw "Tests failed for $package" }
+          }
+          $packages = @()
+          $filters = @()
+          foreach ($file in $files) {
+            if ($file -match '^crates/([a-z-]+)/') { $packages += "tracedraw-$($Matches[1])" }
+            if ($file -match '^apps/(tracedraw-[a-z-]+)/') { $packages += $Matches[1] }
+            if ($file -match '^apps/tracedraw/src/(?:.*/)?([a-z0-9_]+)\.rs$') {
+              $filters += "$($Matches[1])::"
+            }
+          }
+          if ($files -match '^crates/cdr-format/') { $packages += 'tracedraw-cdr' }
+          if ($files -match '^crates/core/') { $filters += @('compact_move_history','undo_and_redo','pick_blocks') }
+          if ($files -match '^apps/tracedraw/(lang/|src/ui/)') { $filters += @('every_language_covers','tip_audit::') }
+          if ($files -match '^(vendor/(tiny-skia-extreme|raster-cache-extreme|png-extreme|tiff-extreme|kurbo)/|crates/render/|apps/tracedraw/src/(canvas|raster|extreme|gpu_fx))') {
+            $filters += @('cached_marks','native_hold','zooming_out_shows','exact_zoom_return','underlay_','move_planes','four_k_zoom','translucent_')
+            if ('tracedraw-render' -notin $packages) {
+              Invoke-ComponentTests tracedraw-render @('move_planes::','move_tiles_skip','translucent_group_shadow_matches','shadow_tiles::','flat_shadow_band_tests::','cold_pyramid_','bitmap_tiles::','extreme_scene::')
+            }
+          }
+          if ($files -match '^vendor/raster-cache-extreme/') {
+            cargo test --locked --manifest-path vendor/raster-cache-extreme/Cargo.toml
+            if ($LASTEXITCODE) { throw 'Raster cache tests failed' }
+          }
+          if ($files -match '^(vendor/(egui|eframe|winit)/|apps/tracedraw/src/(app|interaction|tools|ops|pick))') {
+            $filters += @('a_middle_drag','a_release_after','undo_and_redo','selection_bounds','a_window_whose_first_frame')
+          }
+          if (!$filters.Count -and ($files -match '^(apps/tracedraw/|Cargo\.|vendor/)')) {
+            $filters += @('a_window_whose_first_frame','every_language_covers','exact_zoom_return')
+          }
+          foreach ($package in ($packages | Sort-Object -Unique)) { Invoke-ComponentTests $package }
+          if ($filters.Count) { Invoke-ComponentTests tracedraw ($filters | Sort-Object -Unique) }
+      - name: Full raster cache tests
+        if: env.FULL == 'true'
+        run: cargo test --locked --manifest-path vendor/raster-cache-extreme/Cargo.toml
       - name: Run the full workspace with Vello
+        if: env.FULL == 'true'
         run: cargo test --workspace --locked --features tracedraw/vello-draft --config 'profile.dev.package."*".opt-level=0' -j 2 -- --test-threads=2
 
   desktop:
-    if: github.repository == 'ratmanz0000/tracedraw' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/codex/matrix-windows-14' && !startsWith(github.event.head_commit.message, '[tests only]')))
+    if: github.repository == 'ratmanz0000/tracedraw' && github.event_name != 'schedule' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/codex/matrix-windows-14' && !startsWith(github.event.head_commit.message, '[tests only]')))
     runs-on: windows-2022
     timeout-minutes: 120
-    permissions:
-      contents: write
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'
@@ -126,8 +149,6 @@ jobs:
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash verify/tracedraw.exe).Hash) {
             throw 'Archive round trip failed'
           }
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-          "Experimental unsigned Windows x86-64 build. Extract and run tracedraw.exe.`n`nSource commit $env:GITHUB_SHA`n`nZIP SHA-256: $hash" | Set-Content notes.md
       - name: Upload the verified executable as a ZIP artifact
         uses: actions/upload-artifact@v4
         with:
@@ -135,9 +156,27 @@ jobs:
           path: target/x86_64-pc-windows-msvc/release/tracedraw.exe
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'schedule'
+    needs: [desktop, raster-tests]
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TraceDraw-maps-windows-x86_64
+      - name: Prepare release
+        shell: pwsh
+        run: |
+          Compress-Archive -LiteralPath tracedraw.exe -DestinationPath TraceDraw-maps-windows-x86_64.zip -CompressionLevel Optimal
+          $zip = 'TraceDraw-maps-windows-x86_64.zip'
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "Experimental unsigned Windows x86-64 build. Extract and run tracedraw.exe.`n`nSource commit $env:GITHUB_SHA`n`nZIP SHA-256: $hash" | Set-Content notes.md
       - name: Publish the single-EXE ZIP
-        if: github.ref == 'refs/heads/main'
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |

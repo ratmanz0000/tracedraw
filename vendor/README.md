@@ -1,5 +1,10 @@
 # Patched dependencies
 
+The two libraries in `tiny-skia-extreme` are the local Extreme v9 sources
+based on [tiny-skia 0.12.0](https://github.com/linebender/tiny-skia).
+Both retain their BSD licenses. The manifests omit standalone examples and
+integration targets. Update both libraries together.
+
 Copies of published crates with a small change TraceDraw needs before the
 upstream release that carries it can be used. They are not workspace
 members (`exclude` in the root `Cargo.toml`) and are wired in with

@@ -163,10 +163,15 @@ fn cached_marks_prefer_native_scale_before_newer_reprojections() {
 fn fill_cached_marks(
     background: &mut Vec<Piece>, marks_start: usize, raster: &Raster, view: &View, ppp: f32, rect: Rect,
 ) {
-    if raster.job.is_none() || (raster.pan_regions.is_empty() && raster.levels.is_empty()) {
+    if raster.pan_regions.is_empty() && raster.levels.is_empty() {
         return;
     }
-    let Some(key) = raster.key.as_ref() else { return };
+    // A queued worker may not own a job yet. Match the requested drawing,
+    // never the revision of a stale front still shown during the handoff.
+    let Some(key) = raster.requested_picture.as_ref() else { return };
+    if key.preview.is_some() || key.focus.is_some() || key.draft || raster.picture_failed {
+        return;
+    }
     let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
     let cached = raster.pan_regions.iter().rev().chain(raster.levels.iter().rev());
     let levels = matching_scale_first(cached, |level| {
@@ -1504,6 +1509,12 @@ impl Direct {
                     None,
                 ));
             }
+            if picture.is_none() && bitmap.is_some() && gpu.is_some()
+                && raster.requested_picture.as_ref().is_some_and(|k| k.page == page && k.revision == revision)
+            {
+                let start = background.len();
+                fill_cached_marks(&mut background, start, raster, view, ppp, rect);
+            }
             // A new lower layer may be queued behind the bitmap. Keep
             // presenting the registered background and GPU front instead
             // of starting a second full-document CPU render.
@@ -1570,8 +1581,9 @@ impl Direct {
                     });
                 }
             }
+            // A separate bitmap cannot cover holes in the transparent marks.
+            fill_cached_marks(&mut background, marks_start, raster, view, ppp, rect);
             if bitmap.is_none() {
-                fill_cached_marks(&mut background, marks_start, raster, view, ppp, rect);
                 if let Some((id, bounds)) = self.canvas.overview().filter(|_| !split) {
                     let at = bitmap_rect(view, screen, ppp, bounds);
                     if at.is_finite() && at.is_positive() {
@@ -2045,6 +2057,37 @@ mod tests {
         direct.startup = None;
         assert!(!direct.reserve_startup(&owner, start));
         assert!(!direct.canvas.awaiting_first());
+    }
+
+    #[test]
+    fn cached_marks_survive_a_queued_bitmap_handoff_but_not_an_edit() {
+        let ctx = Context::default();
+        let texture = ctx.load_texture("marks", egui::ColorImage::filled([4, 4], Color32::WHITE),
+            egui::TextureOptions::LINEAR);
+        let key = super::super::Key {
+            page: PageId(1), revision: 4, zoom: 1., ppp: 1., size: (4, 4),
+            offset: vec2(0., 0.), draft: false,
+            quality: super::super::ViewQuality::current(false, false, true),
+            preview: None, focus: None, pixels: None, wireframe: false,
+            simulate_overprints: false, complex_effects: false, proof: false,
+        };
+        let view = View { origin: pos2(0., 4.), zoom: 1. };
+        let area = tracedraw_core::geometry::Rect::new(0., 0., 4., 4.);
+        let rect = view.rect_to_screen(area);
+        let mut raster = Raster { requested_picture: Some(key.clone()), ..Default::default() };
+        let level = raster.parked_texture(key.clone(), texture.clone(), area);
+        raster.levels.push(level);
+        let bitmap = Piece { id: TextureId::Managed(999), at: rect, clip: rect, uv: rect };
+        let mut pieces = vec![bitmap];
+        fill_cached_marks(&mut pieces, 1, &raster, &view, 1., rect);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[1].id, texture.id());
+        fill_cached_marks(&mut pieces, 1, &raster, &view, 1., rect);
+        assert_eq!(pieces.len(), 2);
+        pieces.truncate(1);
+        raster.requested_picture = Some(super::super::Key { revision: 5, ..key });
+        fill_cached_marks(&mut pieces, 1, &raster, &view, 1., rect);
+        assert_eq!(pieces.len(), 1);
     }
 
     #[test]
