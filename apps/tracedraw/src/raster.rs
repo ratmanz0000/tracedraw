@@ -413,7 +413,28 @@ struct MovePatch {
     pixels: ColorImage,
 }
 
-/// Turns to render on a thread: one page job runs at a time in the whole
+// A split view can paint its transparent marks while the raster reads
+// tiles. Both workers retain immutable snapshots and own separate outputs.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq)]
+struct SplitView {
+    page: PageId,
+    revision: u64,
+    zoom: f32,
+    ppp: f32,
+    origin: egui::Pos2,
+    viewport: Rect,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum Plane {
+    Single,
+    Bitmap(SplitView),
+    Marks(SplitView),
+}
+
+/// Turns to render on a thread: one page runs at a time in the whole
 /// program (each holds a copy of the drawing and decodes on band threads
 /// of its own; Multipage view used to start one per slow page at once,
 /// and a job made stale kept running beside the next one). The page being
@@ -426,6 +447,8 @@ struct Turns(std::sync::Mutex<TurnState>);
 #[derive(Default)]
 struct TurnState {
     busy: bool,
+    bitmap: Option<SplitView>,
+    companion: bool,
     /// Only a neighbouring page can be interrupted by the active page.
     neighbour: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
     /// The current page asked while a job ran.
@@ -446,6 +469,8 @@ impl Turns {
     const fn new() -> Self {
         Turns(std::sync::Mutex::new(TurnState {
             busy: false,
+            bitmap: None,
+            companion: false,
             neighbour: None,
             current_waits: false,
             kept_until: None,
@@ -465,9 +490,20 @@ impl Turns {
         self.request(current, false)
     }
 
+    #[cfg(test)]
     fn request(&'static self, current: bool, zoom_now: bool) -> Option<Turn> {
+        self.request_plane(current, zoom_now, Plane::Single)
+    }
+
+    fn request_plane(&'static self, current: bool, zoom_now: bool, plane: Plane) -> Option<Turn> {
         let mut st = self.state();
-        if st.busy {
+        if st.busy || st.companion {
+            if let Plane::Marks(view) = plane {
+                if current && !st.companion && st.bitmap == Some(view) {
+                    st.companion = true;
+                    return Some(Turn(self, true));
+                }
+            }
             st.current_waits |= current;
             // Let the worker release its own turn and buffers before the
             // zoom starts. Repeated frames need only signal it once.
@@ -482,6 +518,10 @@ impl Turns {
             return None;
         }
         st.busy = true;
+        st.bitmap = match plane {
+            Plane::Bitmap(view) if current => Some(view),
+            _ => None,
+        };
         #[cfg(test)]
         if !current {
             st.to_others += 1;
@@ -490,7 +530,7 @@ impl Turns {
             st.current_waits = false;
             st.kept_until = None;
         }
-        Some(Turn(self))
+        Some(Turn(self, false))
     }
 
     /// How long until a refused page should ask again, or `None` when a
@@ -499,7 +539,7 @@ impl Turns {
     /// whoever was refused must ask for a repaint of its own (#1384).
     fn retry_after(&self, current: bool) -> Option<std::time::Duration> {
         let st = self.state();
-        if st.busy {
+        if st.busy || st.companion {
             return None;
         }
         // The worker may have finished between request and retry_after.
@@ -515,14 +555,22 @@ impl Turns {
 
 /// A job's turn, given back when it is dropped.
 #[cfg(not(target_arch = "wasm32"))]
-struct Turn(&'static Turns);
+struct Turn(&'static Turns, bool);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut st = self.0.state();
-        st.busy = false;
-        st.neighbour = None;
+        if self.1 {
+            st.companion = false;
+        } else {
+            st.busy = false;
+            st.bitmap = None;
+            st.neighbour = None;
+        }
+        if st.busy || st.companion {
+            return;
+        }
         if std::mem::take(&mut st.current_waits) {
             st.kept_until = Some(web_time::Instant::now() + KEEP_FOR_CURRENT);
         }
@@ -908,6 +956,9 @@ pub struct Raster {
     underlay_overview: bool,
     #[cfg(not(target_arch = "wasm32"))]
     bitmap_detail: bool,
+    // A projected picture returned before a worker could own this frame.
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    waiting_for_turn: bool,
     // The isolated effects pass is composited over a separate GPU image.
     transparent_base: bool,
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
@@ -4228,6 +4279,10 @@ impl Raster {
         focus: Option<(Vec<ShapeId>, f32)>,
         pixel_dpi: Option<f64>,
     ) -> Option<(TextureId, Rect)> {
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        {
+            self.waiting_for_turn = false;
+        }
         // A texture from another page cannot stand in for the requested
         // one. Quick pages replace it immediately, slow pages leave paper.
         let turned_page = self.picture_page.replace(page).is_some_and(|old| old != page);
@@ -4259,7 +4314,7 @@ impl Raster {
             }
         }
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
-        if self.retention_budget != RetentionBudget::Separate
+        if self.extreme_underlay || self.retention_budget != RetentionBudget::Separate
             || !self.levels.is_empty()
             || !self.pan_regions.is_empty()
             || !self.pan_fragments.is_empty()
@@ -5040,7 +5095,32 @@ impl Raster {
                 "page"
             };
             let turns = self.turns.unwrap_or_else(program_turns);
-            let Some(turn) = turns.request(!self.follows_zoom, zoom_now) else {
+            // The bitmap is submitted first. Its matching transparent
+            // plane need not wait for I/O. Never overlap document copies,
+            // editing previews, oversized views or critical memory pressure.
+            let plane = if self.extreme_underlay && !self.follows_zoom
+                && self.snapshot.is_some() && self.retention_budget != RetentionBudget::Critical
+                && key.preview.is_none() && key.focus.is_none() && !key.draft
+                && u64::from(key.size.0) * u64::from(key.size.1) <= 4096 * 2160
+            {
+                let target = SplitView {
+                    page, revision, zoom: key_view.zoom, ppp, origin: key_view.origin, viewport: rect,
+                };
+                if self.bitmap_detail {
+                    Plane::Bitmap(target)
+                } else if self.transparent_base {
+                    Plane::Marks(target)
+                } else {
+                    Plane::Single
+                }
+            } else {
+                Plane::Single
+            };
+            let Some(turn) = turns.request_plane(!self.follows_zoom, zoom_now, plane) else {
+                #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+                {
+                    self.waiting_for_turn = true;
+                }
                 if edge_trace_enabled() {
                     log::info!(target: "tracedraw::edge_trace",
                         "render wait ms={} job={} zoom={:.4} current={} zoom_now={zoom_now} layer={trace_layer}",
@@ -5052,6 +5132,11 @@ impl Raster {
                 return fixed_view.and_then(|viewport| fixed_picture(self, viewport, &key))
                     .or_else(|| self.shown_meanwhile(view, screen));
             };
+            if turn.1 && edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "render companion ms={} revision={revision} zoom={} layer={trace_layer}",
+                    edge_trace_ms(), key.zoom);
+            }
             let (doc, stale) = match self.snapshot.clone() {
                 Some(shared) => (shared, None),
                 None => self.copy_of(doc, key.revision),
@@ -8898,6 +8983,32 @@ mod tests {
         drop(mine);
         done_tx.send(()).expect("sent");
         other.join().expect("joined");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn underlay_shares_only_the_matching_bitmap_turn() {
+        static TURNS: Turns = Turns::new();
+        let view = SplitView {
+            page: PageId(1), revision: 7, zoom: 4., ppp: 1.,
+            origin: egui::Pos2::ZERO, viewport: Rect::EVERYTHING,
+        };
+        let marks = |target| TURNS.request_plane(true, false, Plane::Marks(target));
+        for bitmap_first in [true, false] {
+            let bitmap = TURNS.request_plane(true, false, Plane::Bitmap(view)).unwrap();
+            assert!(marks(SplitView { revision: 8, ..view }).is_none());
+            assert!(marks(SplitView { zoom: 5., ..view }).is_none());
+            assert!(marks(SplitView { origin: egui::pos2(1., 0.), ..view }).is_none());
+            assert!(TURNS.request_plane(false, false, Plane::Marks(view)).is_none());
+            let overlay = marks(view).unwrap();
+            assert!(marks(view).is_none());
+            let (first, last) = if bitmap_first { (bitmap, overlay) } else { (overlay, bitmap) };
+            drop(first);
+            assert!(TURNS.take(true).is_none());
+            assert_eq!(TURNS.retry_after(true), None);
+            drop(last);
+            assert!(TURNS.take(true).is_some());
+        }
     }
 
     /// Two slow pages drawn every frame, the other page asked first and

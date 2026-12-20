@@ -9,6 +9,14 @@ pub(crate) struct Sample {
     pub(crate) mip_us: u128,
     pub(crate) wait_us: u128,
     pub(crate) tile_us: u128,
+    pub(crate) tile_open_us: u128,
+    pub(crate) tile_rows_us: u128,
+    pub(crate) tile_lock_us: u128,
+    pub(crate) tile_join_us: u128,
+    pub(crate) tile_read_us: u128,
+    pub(crate) tile_inflate_us: u128,
+    pub(crate) tile_mip_us: u128,
+    pub(crate) tile_build_us: u128,
     pub(crate) hits: u32,
     pub(crate) surface_us: u128,
     pub(crate) live_us: u128,
@@ -25,6 +33,14 @@ thread_local! {
 
 pub(crate) fn sample() -> Option<Sample> {
     CURRENT.get()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn joined_tile(started: Instant) {
+    if let Some(mut sample) = CURRENT.get() {
+        sample.tile_join_us += started.elapsed().as_micros();
+        CURRENT.set(Some(sample));
+    }
 }
 
 pub(crate) fn hit() {
@@ -54,6 +70,15 @@ pub(crate) fn measure<T>(enabled: bool, run: impl FnOnce() -> T) -> (T, Sample) 
 // Phase timings are inclusive subsets of object time, not additional work.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn phases(sample: &Sample, row: Option<u32>) {
+    if sample.tile_us != 0 {
+        // Open includes admission locks and waiting for a previous build.
+        // Mip time includes child reads. Mapped faults occur during inflate.
+        log::info!(target: "tracedraw::edge_trace",
+            "tile phases row={row:?} open_us={} rows_wait_us={} lock_us={} slot_wait_us={} read_us={} inflate_us={} mip_us={} build_wait_us={}",
+            sample.tile_open_us, sample.tile_rows_us, sample.tile_lock_us,
+            sample.tile_join_us, sample.tile_read_us, sample.tile_inflate_us,
+            sample.tile_mip_us, sample.tile_build_us);
+    }
     log::info!(target: "tracedraw::edge_trace",
         "zoom phases row={row:?} surface_us={} live_us={} box_blur_us={} composite_us={} slowest_id_us={:?}",
         sample.surface_us, sample.live_us, sample.blur_us, sample.composite_us,
@@ -129,6 +154,15 @@ pub(crate) fn timed<T>(field: fn(&mut Sample) -> &mut u128, run: impl FnOnce() -
         CURRENT.set(Some(sample));
     }
     value
+}
+
+#[test]
+fn tile_phase_accounting_survives_nested_timers() {
+    let (_, s) = measure(true, || timed(|p| &mut p.tile_us, || {
+        timed(|p| &mut p.tile_mip_us, hit)
+    }));
+    assert_eq!(s.hits, 1);
+    assert!(s.tile_us >= s.tile_mip_us);
 }
 
 #[test]

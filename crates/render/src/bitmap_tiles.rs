@@ -16,6 +16,8 @@ use std::{
 use tiny_skia::{IntSize, Pixmap};
 use tracedraw_core::SharedBytes;
 
+use crate::edge_profile::timed;
+
 const SIDE: usize = 256;
 const MAX_SIDE: usize = 65_536;
 mod disk;
@@ -148,15 +150,23 @@ impl DecodedCache {
     fn trim(&mut self, limit: usize) {
         self.balance(self.limit.unwrap_or(MAX_DECODED));
         while self.bytes > limit {
-            let victim = self.order.values().copied().find(|tile| {
-                self.slots
-                    .get(tile)
-                    .is_some_and(|(slot, _, _)| slot.get().is_some())
-            });
-            let Some(tile) = victim else {
-                break;
-            };
-            self.remove(tile);
+            // A run of pending reads can precede every reclaimable tile.
+            // Walk it once per batch rather than once per victim.
+            let mut victims = [0usize; 32];
+            let mut n = 0;
+            let mut needed = self.bytes - limit;
+            for &tile in self.order.values() {
+                let Some((slot, size, _)) = self.slots.get(&tile) else { continue };
+                if slot.get().is_none() { continue; }
+                victims[n] = tile;
+                n += 1;
+                needed = needed.saturating_sub(*size);
+                if needed == 0 || n == victims.len() { break; }
+            }
+            if n == 0 { break; }
+            for &tile in &victims[..n] {
+                self.remove(tile);
+            }
         }
     }
 
@@ -932,7 +942,11 @@ impl Store {
         super::raster_probe::record(self.source_id, |c| c.tile_requests += 1);
         if self.finer.is_some() {
             return self.shared_tile(tile, size, reducing, || {
-                self.reduce_tile(tile, size, cancel)
+                if reducing {
+                    self.reduce_tile(tile, size, cancel)
+                } else {
+                    timed(|p| &mut p.tile_mip_us, || self.reduce_tile(tile, size, cancel))
+                }
             });
         }
         self.shared_tile(tile, size, reducing, || {
@@ -957,7 +971,8 @@ impl Store {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).ok()?;
         bytes.resize(len, 0);
-        tile_io::read(self.file.as_ref()?, offset, &mut bytes).ok()?;
+        let file = self.file.as_ref()?;
+        timed(|p| &mut p.tile_read_us, || tile_io::read(file, offset, &mut bytes)).ok()?;
         super::raster_probe::record(self.source_id, |c| c.read_tile_bytes += len as u64);
         if len == size {
             return Some(Arc::new(bytes));
@@ -970,9 +985,9 @@ impl Store {
         pixels.try_reserve_exact(size).ok()?;
         pixels.resize(size, 0);
         super::raster_probe::record(self.source_id, |c| c.inflations += 1);
-        DeflateDecoder::new(bytes)
-            .read_exact(&mut pixels)
-            .ok()?;
+        timed(|p| &mut p.tile_inflate_us, || {
+            DeflateDecoder::new(bytes).read_exact(&mut pixels)
+        }).ok()?;
         Some(Arc::new(pixels))
     }
 
@@ -985,10 +1000,22 @@ impl Store {
     ) -> Option<Arc<Vec<u8>>> {
         let mut read = Some(read);
         loop {
-            let slot = self.decoded.lock().ok()?.acquire(tile, size, reducing);
-            let result = slot.get_or_init(|| {
-                let load = read.take()?;
-                load()
+            let slot = timed(|p| &mut p.tile_lock_us, || self.decoded.lock())
+                .ok()?.acquire(tile, size, reducing);
+            let result = slot.get().unwrap_or_else(|| {
+                // Only a losing reader waits. The owner records I/O or
+                // reduction separately and must not count that as a wait.
+                let started = crate::edge_profile::sample().map(|_| std::time::Instant::now());
+                let result = slot.get_or_init(|| {
+                    let load = read.take()?;
+                    load()
+                });
+                if read.is_some() {
+                    if let Some(started) = started {
+                        crate::edge_profile::joined_tile(started);
+                    }
+                }
+                result
             });
             if let Some(pixels) = result {
                 return Some(Arc::clone(pixels));
@@ -1086,7 +1113,7 @@ impl Store {
             // still producing the bottom of the requested rectangle.
             let complete = self.finer.is_some() || self.persisted.load(Ordering::Acquire);
             if !complete {
-                self.wait_for_rows((by + bh).min(y1), cancel)?;
+                timed(|p| &mut p.tile_rows_us, || self.wait_for_rows((by + bh).min(y1), cancel))?;
             }
             // Read the live rows before looking at the disk index. Completed
             // stripes stay readable in RAM until their tiles are published.
@@ -1509,7 +1536,14 @@ pub(crate) fn source_store(
     level: u32,
     cancel: Option<&AtomicBool>,
 ) -> Option<Arc<Store>> {
-    source_store_in(&CACHE, source, width, height, level, cancel)
+    if crate::is_cancelled(cancel) {
+        return None;
+    }
+    timed(|p| &mut p.tile_open_us, || {
+        super::image_cache::frame_tile_store((source.buffer_id(), width, height, level), || {
+            source_store_in(&CACHE, source, width, height, level, cancel)
+        })
+    })
 }
 
 // Share one pool between resident source levels. Rebalance on access
@@ -1543,7 +1577,13 @@ fn rebalance(entries: &[Entry]) {
         if let Ok(mut cache) = store.decoded.lock() {
             cache.limit = Some(share);
             if cache.bytes > share {
+                let before = cache.bytes;
+                let count = cache.slots.len();
                 cache.trim(share);
+                log::trace!(target: "tracedraw::tile_cache",
+                    "pressure source={} size={}x{} share={share} before={before} after={} evicted={} pending_excess={}",
+                    store.source_id, store.width, store.height, cache.bytes,
+                    count - cache.slots.len(), cache.bytes.saturating_sub(share));
             }
         }
     }
@@ -1560,7 +1600,7 @@ fn source_store_in(
     let mut opening = None;
     // A single writer reserves only the worst case for its own level.
     while !crate::is_cancelled(cancel) {
-        let mut entries = cache.lock().ok()?;
+        let mut entries = timed(|p| &mut p.tile_lock_us, || cache.lock()).ok()?;
         if let Some(index) = entries
             .iter()
             .position(|(old, old_level, _)| *old_level == level && SharedBytes::ptr_eq(old, source))
@@ -1632,14 +1672,14 @@ fn source_store_in(
             // another requester started this level while we were waiting.
             drop(entries);
             drop(opening.take());
-            building.wait_for_build(cancel)?;
+            timed(|p| &mut p.tile_build_us, || building.wait_for_build(cancel))?;
             continue;
         }
         drop(entries);
         if opening.is_none() {
             // Recheck both the exact key and the finer levels after the
             // previous opener has finished admitting its store.
-            opening = Some(OPENING.lock().ok()?);
+            opening = Some(timed(|p| &mut p.tile_lock_us, || OPENING.lock()).ok()?);
             continue;
         }
         return start_index(cache, source, width, height, level, None);
@@ -1655,6 +1695,18 @@ fn pyramid_plan(store: &Store, level: u32, headroom: usize, mode: Pyramid) -> ra
         return Default::default();
     }
     raster_cache_extreme::PyramidPlan::new(store.width as u32, store.height as u32, remaining, headroom)
+}
+
+// An idle build can use only unclaimed space. Compressed input size is
+// a hint, never a guarantee: independent deflate blocks lose PNG filtering.
+// Require room for four encoded copies before speculating. The writer still
+// checks every block against the actual cap and the volume's free-space floor.
+fn idle_disk_limit(raw: u64, encoded: u64, available: u64, held: u64) -> Option<u64> {
+    let cap = raw.min(available.checked_sub(held)?);
+    if cap == 0 || (cap < raw && (encoded == 0 || encoded.saturating_mul(4) > cap)) {
+        return None;
+    }
+    Some(cap)
 }
 
 fn start_index(
@@ -1703,21 +1755,25 @@ fn start_index(
     let demand = plan.demand(store.disk_limit);
     let budget = disk::Budget::measure(entries, source, width, height, demand, free)?;
     let available = budget.limit.checked_sub(budget.scratch)?;
-    if idle
-        && (disk_count(entries) >= budget.files
-            || budget.held.saturating_add(store.disk_limit) > available)
-    {
-        return None;
-    }
-    // When raw pixels alone exceed the allowance, try lossless compression
-    // in spare space. Do not sacrifice the old viewport on a speculative fit.
-    if store.disk_limit > available {
+    if idle {
+        let cap = idle_disk_limit(store.disk_limit, source.len() as u64, available, budget.held);
+        let slot = disk_count(entries) < budget.files;
+        log::trace!(target: "tracedraw::tile_cache",
+            "idle admission raw={} encoded={} available={available} held={} cap={cap:?} slot={slot}",
+            store.disk_limit, source.len(), budget.held);
+        if !slot { return None; }
+        store.disk_limit = cap?;
+    } else if store.disk_limit > available {
         store.disk_limit = available.checked_sub(budget.held)?;
         if store.disk_limit == 0 || disk_count(entries) >= budget.files {
             return None;
         }
     }
-    reserve_files(entries, available, store.disk_limit, budget.files)?;
+    // Idle admission already checked the spare bytes and slot. Never
+    // run the eviction path for speculative work.
+    if !idle {
+        reserve_files(entries, available, store.disk_limit, budget.files)?;
+    }
     store.disk_floor = budget.floor;
     let mut extra = Vec::new();
     let slots = budget.files.saturating_sub(disk_count(entries) + 1);
@@ -1821,7 +1877,11 @@ fn start_index(
     for (i, child) in extra.into_iter().enumerate() {
         entries.push((source.clone(), level + i as u32 + 1, child));
     }
-    rebalance(entries);
+    // An idle writer only publishes compressed stripes. Its first reader
+    // rebalances the decoded pool under the registry lock before taking a tile.
+    if !idle {
+        rebalance(entries);
+    }
     Some(store)
 }
 
@@ -2194,6 +2254,25 @@ mod tests {
     }
 
     #[test]
+    fn band_store_hint_respects_level_source_and_eviction() {
+        use crate::image_cache::{frame_tile_store, with_frame_image, FrameImageLease};
+        let lease = Arc::new(FrameImageLease::default());
+        let key = (42, 8, 8, 0);
+        let store = Arc::new(Store::new(8, 8, 0).unwrap());
+        with_frame_image(&lease, || {
+            frame_tile_store(key, || Some(store.clone())).unwrap();
+        });
+        with_frame_image(&lease, || {
+            let hit = frame_tile_store(key, || panic!("second lookup")).unwrap();
+            assert!(Arc::ptr_eq(&hit, &store));
+            assert!(frame_tile_store((42, 8, 8, 1), || None).is_none());
+            assert!(frame_tile_store((43, 8, 8, 0), || None).is_none());
+        });
+        drop(store);
+        with_frame_image(&lease, || assert!(frame_tile_store(key, || None).is_none()));
+    }
+
+    #[test]
     fn reverse_zoom_after_ram_eviction_uses_the_original_scratch_file() {
         let mut image = Pixmap::new(513, 259).unwrap();
         for (i, pixel) in image.data_mut().chunks_exact_mut(4).enumerate() {
@@ -2238,6 +2317,35 @@ mod tests {
             assert_eq!(cache.order.len(), cache.slots.len());
         }
         assert!(Arc::ptr_eq(&first, &cache.slot(0, 128)));
+    }
+
+    #[test]
+    fn compressed_idle_build_never_borrows_occupied_disk_space() {
+        let raw = 576_000_000;
+        assert_eq!(idle_disk_limit(raw, 19_000_000, 191_689_728, 0), Some(191_689_728));
+        assert_eq!(idle_disk_limit(raw, 19_000_000, 200_000_000, 90_000_000), Some(110_000_000));
+        assert_eq!(idle_disk_limit(raw, 19_000_000, 100_000_000, 90_000_000), None);
+        assert_eq!(idle_disk_limit(raw, u64::MAX, 100, 0), None);
+        assert_eq!(idle_disk_limit(raw, 0, raw, 0), Some(raw));
+        assert_eq!(idle_disk_limit(raw, 1, 10, 11), None);
+    }
+
+    #[test]
+    fn pressure_reclaims_ready_batches_in_priority_order() {
+        let mut cache = DecodedCache::default();
+        let pending = cache.slot(0, 64);
+        for i in 1..=80 {
+            cache.slot(i, 64).set(Some(Arc::new(vec![0; 64]))).unwrap();
+        }
+        cache.slot(1, 64);
+        cache.limit = Some(4 * 64);
+        cache.trim(4 * 64);
+        assert_eq!(cache.bytes, 4 * 64);
+        assert!(Arc::ptr_eq(&pending, &cache.slot(0, 64)));
+        for id in [1, 79, 80] {
+            assert!(cache.slots.contains_key(&id));
+        }
+        assert_eq!(cache.order.len(), 4);
     }
 
     #[test]

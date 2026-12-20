@@ -240,6 +240,22 @@ fn cached_marks_fill_only_the_exposed_strip_before_the_plain_bitmap() {
     assert_eq!((parts[2].id, parts[2].clip), (TextureId::Managed(3), rect(70., 100.)));
 }
 
+// A reprojected texture can keep the map visible while the requested
+// scale is queued, but must not become the saved front for that scale.
+fn native_plane(layer: &Raster, primary: TextureId, view: &View, ppp: f32) -> bool {
+    let key = if layer.texture.as_ref().is_some_and(|t| t.id() == primary) {
+        layer.key.as_ref()
+    } else {
+        layer.levels.iter().find(|l| l.texture.id() == primary).map(|l| &l.key)
+    };
+    key.is_some_and(|k| k.zoom == view.zoom && k.ppp == ppp && !k.draft
+        && layer.requested_picture.as_ref().is_some_and(|requested| k.same_but_view(requested, true)))
+}
+
+fn pending_plane(layer: &Raster, primary: TextureId, view: &View, ppp: f32) -> bool {
+    layer.waiting_for_turn || (layer.job.is_some() && !native_plane(layer, primary, view, ppp))
+}
+
 // Give completed native strips priority over projected older pictures.
 // Only subtract from the same plane. Transparent marks still need the
 // bitmap below them, and must never be blended with their older copy.
@@ -249,12 +265,7 @@ fn native_coverage(
     let start = pieces.len();
     let mut ready = native_strips(layer, pieces, view, ppp, viewport);
     // A stretched primary would hide native tiles before gap filling runs.
-    let key = if layer.texture.as_ref().is_some_and(|t| t.id() == primary) {
-        layer.key.as_ref()
-    } else {
-        layer.levels.iter().find(|l| l.texture.id() == primary).map(|l| &l.key)
-    };
-    if !key.is_some_and(|k| k.zoom == view.zoom && k.ppp == ppp && !k.draft) {
+    if !native_plane(layer, primary, view, ppp) {
         let before = pieces.len();
         cached_marks(pieces, start, layer, view, ppp, viewport, true);
         ready.extend(pieces.iter().skip(before).map(|piece| piece.clip));
@@ -1511,6 +1522,8 @@ impl Direct {
         let overview = if pending.is_some() { self.canvas.bitmap() } else { self.canvas.overview() };
         let split = window.is_some();
         let mut waiting_for_detail = false;
+        let mut bitmap_pending = false;
+        let mut marks_pending = false;
         let native_front = gpu.and_then(|(id, actual)| {
             let desired = camera(view, screen, ppp);
             (cold
@@ -1612,6 +1625,7 @@ impl Direct {
             let picture = detail.texture(ctx, source, page, view, rect, None, revision,
                 false, false, complex_effects, false, None, None);
             detail.snapshot = None;
+            bitmap_pending = picture.is_none_or(|(id, _)| pending_plane(detail, id, view, ppp));
             // An overview is not a native detail tile. Never composite it
             // under a translucent incoming tile during the opening handoff.
             let opening_detail = cold && owner.opening_preview.is_some() && picture.is_none();
@@ -1816,6 +1830,7 @@ impl Direct {
             self.lower = None;
             // Only marks occlude cached marks. The bitmap plane must remain
             // underneath even when the transparent plane is incomplete.
+            marks_pending = pending_plane(raster, tex, view, ppp);
             let marks_start = background.len();
             let at = raster.align_pan_picture(tex, at, view, ppp);
             // A reused pan can have multiple textures. Paint each pixel only
@@ -1898,6 +1913,21 @@ impl Direct {
         // worker reallocates the two targets for a resized window.
         let (w, h) = self.canvas.front_size().unwrap_or((width, height));
         let at = project_front(view, screen, ppp, actual, (w, h));
+        // The split bitmap and transparent marks complete independently.
+        // Show the native front immediately, with marks above the overview,
+        // but do not park this mixed resolution frame for a later zoom.
+        if !cold && split && (bitmap_pending || marks_pending)
+            && (w, h) == (width, height) && actual == camera(view, screen, ppp)
+            && !background.is_empty()
+        {
+            if super::edge_trace_enabled() {
+                log::info!(target: "tracedraw::edge_trace",
+                    "extreme native handoff ms={} revision={revision} bitmap_pending={bitmap_pending} marks_pending={marks_pending} pieces={}",
+                    super::edge_trace_ms(), background.len());
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Some((Frame { background, top: Some(top), early: None, enlarged: None, at }, None));
+        }
         let enlarged = if camera(view, screen, ppp).zoom > actual.zoom
             && at.is_finite() && at.is_positive()
         {
@@ -2357,8 +2387,15 @@ mod tests {
         let mut right = bitmap;
         right.clip.min.x = 2.;
         let mut split = vec![left, right];
+        assert!(native_plane(&raster, texture.id(), &view, 1.));
+        assert!(!native_plane(&raster, texture.id(), &view, 2.));
         let zoomed = View { origin: view.origin, zoom: 2. };
         raster.requested_picture = Some(super::super::Key { zoom: 2., ..key.clone() });
+        assert!(!native_plane(&raster, texture.id(), &zoomed, 1.));
+        raster.waiting_for_turn = true;
+        assert!(pending_plane(&raster, texture.id(), &zoomed, 1.));
+        raster.waiting_for_turn = false;
+        assert!(!pending_plane(&raster, texture.id(), &view, 1.));
         pending_marks(&raster, &mut split, key.page, 4, &zoomed, 1., rect);
         assert_eq!(split.len(), 2, "never magnify cached labels");
         raster.requested_picture = Some(key.clone());
@@ -2380,6 +2417,7 @@ mod tests {
         assert_eq!(pieces.len(), 2);
         pieces.truncate(1);
         raster.requested_picture = Some(super::super::Key { revision: 5, ..key });
+        assert!(!native_plane(&raster, texture.id(), &view, 1.));
         fill_cached_marks(&mut pieces, 1, &raster, &view, 1., rect);
         assert_eq!(pieces.len(), 1);
     }

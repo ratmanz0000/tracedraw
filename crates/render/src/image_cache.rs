@@ -1213,12 +1213,18 @@ fn offer_recent_image(key: ImageKey, image: &Arc<Pixmap>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type TileHint = ((u64, u32, u32, u32), std::sync::Weak<crate::bitmap_tiles::Store>);
+
 /// One oversized original retained until all bands of a frame finish.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct FrameImageLease {
     plan: plan::Plan,
     entry: Mutex<Option<(ImageKey, Slot)>>,
+    // A weak hint reuses the common split-bitmap store between bands
+    // without pinning its file or bypassing disk eviction.
+    tile_hint: Mutex<Option<TileHint>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1259,6 +1265,28 @@ impl FrameImageLease {
 thread_local! {
     static FRAME_IMAGE: std::cell::RefCell<Option<Arc<FrameImageLease>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn frame_tile_store(
+    key: (u64, u32, u32, u32),
+    open: impl FnOnce() -> Option<Arc<crate::bitmap_tiles::Store>>,
+) -> Option<Arc<crate::bitmap_tiles::Store>> {
+    let Some(frame) = FRAME_IMAGE.with(|slot| slot.borrow().clone()) else {
+        return open();
+    };
+    if let Ok(hint) = frame.tile_hint.try_lock() {
+        if let Some((_, weak)) = hint.as_ref().filter(|(k, _)| *k == key) {
+            if let Some(store) = weak.upgrade() {
+                return Some(store);
+            }
+        }
+    }
+    let store = open()?;
+    if let Ok(mut hint) = frame.tile_hint.try_lock() {
+        *hint = Some((key, Arc::downgrade(&store)));
+    }
+    Some(store)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
