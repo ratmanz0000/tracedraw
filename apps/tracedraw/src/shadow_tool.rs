@@ -664,7 +664,7 @@ impl App {
         if self.tool != expected_tool {
             return None;
         }
-        let key = egui::Id::new(("shadow_preset_snapshot", self.engine.revision(), self.active_doc, self.page, &self.selection, preset, inner));
+        let key = egui::Id::new(("shadow_preset_snapshot", self.engine.revision(), self.active_doc, self.page, self.selection.as_slice(), preset, inner));
         type Snapshot = (egui::Id, std::sync::Arc<tracedraw_core::Document>);
         let cache = egui::Id::new("shadow_preset_snapshot");
         if let Some((kept, doc)) = ctx.data(|data| data.get_temp::<Snapshot>(cache)) {
