@@ -7430,6 +7430,31 @@ impl<'a> Ctx<'a> {
             if !fits {
                 self.report
                     .warn("text fitted to a path that could not be placed on it; drawn straight");
+                continue;
+            }
+            // Only the single guide in a group is unambiguous. A geometric
+            // match alone must not make edits to a nearby path move a label.
+            if let [only] = curves.as_slice() {
+                if group {
+                    let Some(guide) = shapes.get_mut(*only) else {
+                        continue;
+                    };
+                    let shape = guide.id;
+                    let uid = *guide.uid.get_or_insert_with(|| {
+                        use std::hash::BuildHasher;
+                        self.spids.get(&shape).copied().unwrap_or_else(|| {
+                            let mut seed =
+                                std::collections::hash_map::RandomState::new().hash_one(shape);
+                            tracedraw_core::document::Uid::next(&mut seed)
+                        })
+                    });
+                    if let Some(ShapeKind::Text {
+                        on_path: Some(tp), ..
+                    }) = shapes.get_mut(ti).map(|s| &mut s.kind)
+                    {
+                        tp.source = Some(tracedraw_core::text_path::PathSource { shape, uid });
+                    }
+                }
             }
         }
     }
@@ -15732,6 +15757,18 @@ pub(crate) mod tests {
             ]
             .concat(),
         );
+        // A missing guide must not bind the text to a different object.
+        let missing = list(b"grp ", &text);
+        let malformed = [
+            chunk(b"mcfg", &mcfg(12, 2_540_000, 2_540_000)),
+            list(b"page", &list(b"layr", &missing)),
+        ]
+        .concat();
+        let (_, report) = parse(&riff(b"CDRC", &malformed), 12);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("whose path was not found")));
         // Front to back in the file: text, curve.
         let grp = list(b"grp ", &[text, curve].concat());
         let rect = list(
@@ -15766,6 +15803,47 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let guide_id = children[0].id;
+        let label_id = children[1].id;
+        let source = tracedraw_core::text_path::PathSource {
+            shape: guide_id,
+            uid: children[0].uid.expect("identity for the guide"),
+        };
+        let mut bytes = Vec::new();
+        doc.write_tdraw_version(&mut bytes, tracedraw_core::document::TDRAW_FORMAT_VERSION)
+            .expect("save");
+        let mut engine =
+            tracedraw_core::Engine::new(Document::from_tdraw_bytes(&bytes).expect("load"));
+        let baseline = |engine: &tracedraw_core::Engine| {
+            let label = engine.document().find_shape(label_id).expect("label");
+            let ShapeKind::Text {
+                on_path: Some(tp), ..
+            } = &label.kind
+            else {
+                panic!("missing fitted text");
+            };
+            assert_eq!(tp.source, Some(source));
+            tp.path.clone()
+        };
+        let initial = baseline(&engine);
+        let mut bent = BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.quad_to((25.4, 12.0), (50.8, 0.0));
+        engine
+            .run(&tracedraw_core::Command::SetShapeKind {
+                shape: guide_id,
+                kind: ShapeKind::Path {
+                    path: bent,
+                    closed: false,
+                },
+            })
+            .expect("edit guide");
+        let updated = baseline(&engine);
+        assert_ne!(updated, initial);
+        engine.undo().expect("undo");
+        assert_eq!(baseline(&engine), initial);
+        engine.redo().expect("redo");
+        assert_eq!(baseline(&engine), updated);
         assert_eq!(rep.shapes, 2);
     }
 
