@@ -1671,8 +1671,9 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // Direct rendering manages its own coverage. Other views need the
     // whole-page backdrop to avoid white gaps during zoom and pan (#2048).
     #[cfg(not(target_arch = "wasm32"))]
+    // A mosaic covers only the current viewport. Keep the wider backdrop
+    // ready for the first zoom-out frame, including off-page artwork.
     let backdrop = if !direct_active
-        && !(strict_sharp && app.raster.borrow().cached_mosaic(view, painter.ctx().pixels_per_point(), rect).is_some())
         && preview.is_none()
         && no_focus
         && app.view_mode != crate::app::ViewMode::Pixels
