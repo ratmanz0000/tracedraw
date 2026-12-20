@@ -331,3 +331,5 @@ records" in `docs/cdr-format.md`.
 
 
 2026-12-20. Fitted text export. Inspected our own v24 sample containing one five-letter label and one curve. Observed the document link table, object numbers, frame path settings and per-unit records. See docs/cdr-format.md.
+
+The 2026-12-20 fitted-label.riff test inlines the two object records and link from our own v24 line and Hello drawing, with synthetic page framing and no embedded font or preview.

@@ -775,3 +775,5 @@ as bent.
 ### Fitted text links, 2026-12-20
 
 Our own v24 sample pairs artistic text spnd 1 and curve spnd 2. The lnkt words are 52, 1, 12, 20, 52, 0x40, 1, 2 and five zeros. The txsm path flag is 1, followed by ten words (0, 4, 0, 0, 0, 4, 0, 1, 0, 0) and eight zero bytes. The five letters are followed by byte 1 and five 24-byte records. Their individual placement is not decoded. The writer uses neutral records. Multi-label tables and use across other recent versions are inferred and need independent verification.
+
+The 2026-12-20 fitted-label.riff test inlines the two object records and link from our own v24 line and Hello drawing, with synthetic page framing and no embedded font or preview.

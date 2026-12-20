@@ -7546,9 +7546,9 @@ impl<'a> Ctx<'a> {
             .map(|(i, _)| i)
             .collect();
         for (ti, fitted) in texts {
-            let explicit = shapes.get(ti)
-                .and_then(|label| self.guide_for_label.get(&label.id))
-                .and_then(|number| self.spnd_shapes.get(number))
+            let requested = shapes.get(ti)
+                .and_then(|label| self.guide_for_label.get(&label.id));
+            let explicit = requested.and_then(|number| self.spnd_shapes.get(number))
                 .and_then(|id| curves.iter().copied().find(|&ci| {
                     shapes.get(ci).is_some_and(|shape| shape.id == *id)
                 }));
@@ -7563,7 +7563,9 @@ impl<'a> Ctx<'a> {
                     }),
             });
             let Some((curve, anchor, link)) = found.and_then(|(ci, a, unique)| {
-                shapes.get(ci).cloned().map(|c| (c, a, unique.then_some(ci)))
+                // A dangling number must never bind to a lookalike.
+                let live = unique && (requested.is_none() || explicit.is_some());
+                shapes.get(ci).cloned().map(|c| (c, a, live.then_some(ci)))
             })
             else {
                 self.report
@@ -16042,6 +16044,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn numbered_fitted_label_keeps_its_guide_when_edited_and_exported() {
+        // Original object records from a fitted label, with the external
+        // data references inlined. No fonts, previews or private metadata.
+        let data = include_bytes!("../tests/fixtures/fitted-label.riff");
+        let (doc, _) = parse(data, 24);
+        let mut engine = tracedraw_core::Engine::new(doc);
+        let pair = |doc: &Document| {
+            let (source, path) = doc.pages[0].layers.iter().flat_map(|l| &l.shapes)
+                .find_map(|s| match &s.kind {
+                    ShapeKind::Text { spans, on_path: Some(tp), .. }
+                        if spans.iter().any(|span| span.text == "Hello") =>
+                            Some((tp.source.expect("live guide"), tp.path.clone())),
+                    _ => None,
+                }).expect("editable fitted label");
+            let guide = doc.find_shape(source.shape).expect("guide");
+            assert_eq!(guide.uid, Some(source.uid));
+            (source.shape, path)
+        };
+        let (id, before) = pair(engine.document());
+        let mut bent = BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.quad_to((30.0, 8.0), (60.0, 0.0));
+        engine.run(&tracedraw_core::Command::SetShapeKind {
+            shape: id,
+            kind: ShapeKind::Path { path: bent, closed: false },
+        }).expect("edit guide");
+        assert_ne!(pair(engine.document()).1, before);
+        engine.undo().expect("undo");
+        assert_eq!(pair(engine.document()).1, before);
+        let exported = crate::write::document_to_cdr_version(engine.document(), 24);
+        if let Some(file) = std::env::var_os("TRACEDRAW_GUIDE_SAMPLE") {
+            std::fs::write(file, &exported).expect("write the interoperability sample");
+        }
+        let (back, _) = crate::open_bytes(&exported, "fitted").expect("read back");
+        pair(&back);
+    }
+
+    #[test]
     fn group_lists_become_groups_and_text_on_path_follows_the_curve() {
         let styles = [Style7 {
             chars: 5,
@@ -16123,10 +16163,6 @@ pub(crate) mod tests {
             uid: children[0].uid.expect("identity for the guide"),
         };
         let exported = crate::write::document_to_cdr_version(&doc, 21);
-        if let Some(file) = std::env::var_os("TRACEDRAW_GUIDE_SAMPLE") {
-            std::fs::write(file, crate::write::document_to_cdr_version(&doc, 24))
-                .expect("write the synthetic interoperability sample");
-        }
         let (back, _) = crate::open_bytes(&exported, "grouped guide").expect("read CDR");
         let group = back.pages[0].layers[0].shapes.iter().find_map(|s| match &s.kind {
             ShapeKind::Group { children } => Some(children),
