@@ -174,6 +174,13 @@ pub(crate) fn encode(doc: &Document, static_ids: &HashMap<ShapeId, u32>) -> Opti
             named_uids(v, &mut named);
         }
         dimension_anchor_ids(&s.data, &mut referenced_shapes);
+        // Path labels live in the effects member. Their guides may have
+        // no data of their own but still need a persistent identity.
+        if let ShapeKind::Text { on_path: Some(tp), .. } = &s.kind {
+            if let Some(source) = tp.source {
+                named.insert(source.uid.0);
+            }
+        }
     }
     let is_named = |s: &Shape| s.uid.is_some_and(|u| named.contains(&u.0));
     let mut objects: Vec<KeptData> = shapes
@@ -197,7 +204,7 @@ pub(crate) fn encode(doc: &Document, static_ids: &HashMap<ShapeId, u32>) -> Opti
         .collect();
     if objects
         .iter()
-        .all(|o| o.data.is_empty() && o.style.is_none())
+        .all(|o| o.data.is_empty() && o.style.is_none() && o.uid.is_none())
     {
         return None;
     }

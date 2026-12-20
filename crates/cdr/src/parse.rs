@@ -1643,6 +1643,32 @@ pub(crate) fn parse_document_kept_data(
             );
         }
         crate::kept_data::restore(&mut doc, kept_data, &ids);
+        // The effects member stores the original guide ID. Trust only a
+        // matching persistent identity that survived data restoration.
+        let mut guides = None;
+        for effect in kept_effects {
+            let ShapeKind::Text { on_path: Some(tp), .. } = &effect.source.kind else {
+                continue;
+            };
+            let Some(source) = tp.source else { continue };
+            let Some(&label) = effect.objects.get(effect.main).and_then(|key| ids.get(key)) else {
+                continue;
+            };
+            let guides = guides.get_or_insert_with(|| {
+                kept_data.iter().filter_map(|data| {
+                    Some(((data.id, data.uid?), *ids.get(&data.usdn)?))
+                }).collect::<HashMap<_, _>>()
+            });
+            let target = guides.get(&(source.shape.raw(), source.uid)).copied()
+                .filter(|&id| id != label && doc.find_shape(id).is_some_and(|s| s.uid == Some(source.uid)));
+            if let Some(ShapeKind::Text { on_path: Some(restored), .. }) =
+                doc.find_shape_mut(label).map(|s| &mut s.kind)
+            {
+                if restored.source == Some(source) {
+                    restored.source = target.map(|shape| tracedraw_core::text_path::PathSource { shape, ..source });
+                }
+            }
+        }
         give_object_data(&mut doc, &object_data, &ids);
     }
     for (i, (name, cmyk)) in ctx.named_spots.iter().enumerate() {
@@ -15809,6 +15835,19 @@ pub(crate) mod tests {
             shape: guide_id,
             uid: children[0].uid.expect("identity for the guide"),
         };
+        let exported = crate::write::document_to_cdr_version(&doc, 21);
+        let (back, _) = crate::open_bytes(&exported, "grouped guide").expect("read CDR");
+        let group = back.pages[0].layers[0].shapes.iter().find_map(|s| match &s.kind {
+            ShapeKind::Group { children } => Some(children),
+            _ => None,
+        }).expect("group");
+        let ShapeKind::Text { on_path: Some(label), .. } = &group[1].kind else {
+            panic!("missing restored label");
+        };
+        let link = label.source.expect("restored link");
+        assert_eq!(link.shape, group[0].id);
+        assert_eq!(Some(link.uid), group[0].uid);
+        assert_eq!(link.uid, source.uid);
         let mut bytes = Vec::new();
         doc.write_tdraw_version(&mut bytes, tracedraw_core::document::TDRAW_FORMAT_VERSION)
             .expect("save");
