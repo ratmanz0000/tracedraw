@@ -1470,7 +1470,10 @@ impl Direct {
         }
         let view = if has_lower { requested } else { held.as_ref().unwrap_or(requested) };
         let mut background = Vec::new();
-        let bitmap = self.canvas.bitmap();
+        // Start the isolated bitmap before the expensive transparent marks
+        // claim the CPU worker. The old mip fills only uncovered pixels.
+        let pending = self.canvas.pending_window(camera(view, screen, ppp).zoom);
+        let bitmap = self.canvas.bitmap().filter(|_| pending.is_none());
         if let Some((id, bounds)) = bitmap {
             let at = bitmap_rect(view, screen, ppp, bounds);
             if !at.is_finite() || !at.is_positive() {
@@ -1483,7 +1486,8 @@ impl Direct {
                 clip: rect,
             });
         }
-        let window = self.canvas.bitmap_window();
+        let window = self.canvas.bitmap_window().or(pending);
+        let overview = if pending.is_some() { self.canvas.bitmap() } else { self.canvas.overview() };
         let split = window.is_some();
         let mut waiting_for_detail = false;
         let native_front = gpu.and_then(|(id, actual)| {
@@ -1528,7 +1532,7 @@ impl Direct {
         }
         let returning = window.and_then(|_| {
             let (_, front) = gpu?;
-            let (id, bounds) = self.canvas.overview()?;
+            let (id, bounds) = overview?;
             let desired = camera(view, screen, ppp);
             if !returning_mip(self.resident_zoom, id, desired.zoom, front.zoom) {
                 return None;
@@ -1578,6 +1582,7 @@ impl Direct {
             detail.main_viewport = Some(rect);
             detail.extreme_underlay = true;
             detail.underlay_overview = true;
+            detail.bitmap_detail = true;
             detail.snapshot = Some(Arc::clone(source));
             detail.pan_reuse = owner.pan_reuse;
             detail.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);
@@ -1589,7 +1594,7 @@ impl Direct {
             // An overview is not a native detail tile. Never composite it
             // under a translucent incoming tile during the opening handoff.
             let opening_detail = cold && owner.opening_preview.is_some() && picture.is_none();
-            waiting_for_detail = opening_detail || (picture.is_none() && self.canvas.overview().is_none());
+            waiting_for_detail = opening_detail || (picture.is_none() && overview.is_none());
             if detail.picture_failed {
                 return None;
             }
@@ -1606,7 +1611,7 @@ impl Direct {
             // Native detail from a previous pan takes precedence over the
             // overview. Only uncovered rectangles can receive another layer.
             fill_cached_marks(&mut background, 0, detail, view, ppp, rect);
-            if let Some((id, bounds)) = self.canvas.overview().filter(|_| !opening_detail) {
+            if let Some((id, bounds)) = overview.filter(|_| !opening_detail) {
                 let at = bitmap_rect(view, screen, ppp, bounds);
                 if at.is_finite() && at.is_positive() {
                     fill_gaps(&mut background, Piece {
@@ -1660,7 +1665,7 @@ impl Direct {
             raster.main_viewport = Some(rect);
             raster.transparent_base = bitmap.is_some() || split;
             raster.extreme_underlay = true;
-            raster.underlay_overview = bitmap.is_some() || self.canvas.overview().is_some();
+            raster.underlay_overview = bitmap.is_some() || overview.is_some();
             raster.snapshot = Some(Arc::clone(base));
             raster.pan_reuse = owner.pan_reuse;
             raster.margin = owner.margin.min((limit as u32 - width.max(height)) / 2);

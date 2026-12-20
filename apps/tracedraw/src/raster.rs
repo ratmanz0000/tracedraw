@@ -426,6 +426,8 @@ struct Turns(std::sync::Mutex<TurnState>);
 #[derive(Default)]
 struct TurnState {
     busy: bool,
+    /// Only a neighbouring page can be interrupted by the active page.
+    neighbour: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
     /// The current page asked while a job ran.
     current_waits: bool,
     /// Until when a freed turn is kept for the current page.
@@ -444,6 +446,7 @@ impl Turns {
     const fn new() -> Self {
         Turns(std::sync::Mutex::new(TurnState {
             busy: false,
+            neighbour: None,
             current_waits: false,
             kept_until: None,
             #[cfg(test)]
@@ -457,10 +460,22 @@ impl Turns {
 
     /// The turn for the current page (`current`) or another one, unless a
     /// job holds it or it is kept for the current page.
+    #[cfg(test)]
     fn take(&'static self, current: bool) -> Option<Turn> {
+        self.request(current, false)
+    }
+
+    fn request(&'static self, current: bool, zoom_now: bool) -> Option<Turn> {
         let mut st = self.state();
         if st.busy {
             st.current_waits |= current;
+            // Let the worker release its own turn and buffers before the
+            // zoom starts. Repeated frames need only signal it once.
+            if current && zoom_now {
+                if let Some(cancel) = st.neighbour.take().and_then(|weak| weak.upgrade()) {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             return None;
         }
         if !current && st.kept_until.is_some_and(|t| web_time::Instant::now() < t) {
@@ -482,10 +497,15 @@ impl Turns {
     /// job holds the turn (its end repaints the window). A turn that is
     /// only kept for the current page has no job to wake the window, so
     /// whoever was refused must ask for a repaint of its own (#1384).
-    fn retry_after(&self) -> Option<std::time::Duration> {
+    fn retry_after(&self, current: bool) -> Option<std::time::Duration> {
         let st = self.state();
         if st.busy {
             return None;
+        }
+        // The worker may have finished between request and retry_after.
+        // The reservation delays neighbours only.
+        if current {
+            return Some(std::time::Duration::ZERO);
         }
         Some(st.kept_until.map_or(std::time::Duration::ZERO, |t| {
             t.saturating_duration_since(web_time::Instant::now())
@@ -502,6 +522,7 @@ impl Drop for Turn {
     fn drop(&mut self) {
         let mut st = self.0.state();
         st.busy = false;
+        st.neighbour = None;
         if std::mem::take(&mut st.current_waits) {
             st.kept_until = Some(web_time::Instant::now() + KEEP_FOR_CURRENT);
         }
@@ -545,6 +566,9 @@ struct Level {
     pixels: Option<std::sync::Arc<ColorImage>>,
     #[cfg(not(target_arch = "wasm32"))]
     committed_viewport: bool,
+    // Sampling provenance survives eviction of the optional CPU seed.
+    #[cfg(not(target_arch = "wasm32"))]
+    stable_grid: bool,
     bytes: u64,
     #[cfg(not(target_arch = "wasm32"))]
     parked_at: u64,
@@ -812,6 +836,12 @@ fn zoom_distance(source: f32, wanted: f32) -> f32 {
     }
 }
 
+fn better_zoom(candidate: f32, current: f32, wanted: f32) -> bool {
+    let score = zoom_distance(candidate, wanted);
+    let previous = zoom_distance(current, wanted);
+    score.is_finite() && (score < previous || (score == previous && candidate > current))
+}
+
 /// Which of the pictures (their zoom and the part of the page they show,
 /// page mm) to show for a view at `zoom` showing `visible`: among those
 /// that cover all of it, the nearest in zoom; `None` when none does
@@ -876,6 +906,8 @@ pub struct Raster {
     extreme_underlay: bool,
     #[cfg(not(target_arch = "wasm32"))]
     underlay_overview: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    bitmap_detail: bool,
     // The isolated effects pass is composited over a separate GPU image.
     transparent_base: bool,
     #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
@@ -4635,11 +4667,12 @@ impl Raster {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(old_viewport) = job.pan_viewport_ready {
-                if zoom_target.is_none() && job.key.zoom == key.zoom
-                    && job.key.same_but_view(&key, true)
-                    && (pan_reversed || self.main_viewport.is_some_and(|wanted| {
-                        !view.rect_to_screen(old_viewport).expand(0.5 / ppp).contains_rect(wanted)
-                    }))
+                let new_scale = zoom_distance(job.key.zoom, key.zoom) > 1.0 + 1e-6;
+                if job.key.same_but_view(&key, true)
+                    && (new_scale || (zoom_target.is_none() && job.key.zoom == key.zoom
+                        && (pan_reversed || self.main_viewport.is_some_and(|wanted| {
+                            !view.rect_to_screen(old_viewport).expand(0.5 / ppp).contains_rect(wanted)
+                        }))))
                 {
                     // The viewport is safe in its own texture. A reserve
                     // for the previous visible area must not block this one.
@@ -4903,8 +4936,8 @@ impl Raster {
             }
         }
         // The browser draws on its one thread: never set there; the
-        // program draws on a thread whatever the zoom (#3440).
-        #[cfg(any(target_arch = "wasm32", not(test)))]
+        // native queue uses this flag to prioritise the current page.
+        #[cfg(target_arch = "wasm32")]
         let _ = zoom_now;
         // A pan rested at the zoom shown: the pixels still in view are
         // kept, moved by whole device pixels, and only the edge the pan
@@ -4999,9 +5032,21 @@ impl Raster {
             // picture shows meanwhile, and the job holding the turn
             // repaints when it ends. A page beside the current one
             // yields to it.
+            let trace_layer = if self.bitmap_detail {
+                "bitmap"
+            } else if self.extreme_underlay {
+                "underlay"
+            } else {
+                "page"
+            };
             let turns = self.turns.unwrap_or_else(program_turns);
-            let Some(turn) = turns.take(!self.follows_zoom) else {
-                if let Some(wait) = turns.retry_after() {
+            let Some(turn) = turns.request(!self.follows_zoom, zoom_now) else {
+                if edge_trace_enabled() {
+                    log::info!(target: "tracedraw::edge_trace",
+                        "render wait ms={} job={} zoom={:.4} current={} zoom_now={zoom_now} layer={trace_layer}",
+                        edge_trace_ms(), self.renders + 1, key.zoom, !self.follows_zoom);
+                }
+                if let Some(wait) = turns.retry_after(!self.follows_zoom) {
                     ctx.request_repaint_after(wait);
                 }
                 return fixed_view.and_then(|viewport| fixed_picture(self, viewport, &key))
@@ -5032,6 +5077,9 @@ impl Raster {
             #[cfg(test)]
             let hold = self.hold.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if self.follows_zoom {
+                turns.state().neighbour = Some(std::sync::Arc::downgrade(&cancel));
+            }
             let gives_up = cancel.clone();
             // Reveal finished rows only when zooming the same drawing. A
             // changed revision must replace the picture in one piece (#3562).
@@ -5195,7 +5243,7 @@ impl Raster {
                 let t = web_time::Instant::now();
                 if edge_trace_enabled() {
                     log::info!(target: "tracedraw::edge_trace",
-                        "render start ms={} job={trace_id} revision={trace_revision} zoom={trace_zoom:.4} area={picture_rect:?} progressive={progressive_zoom}",
+                        "render start ms={} job={trace_id} revision={trace_revision} zoom={trace_zoom:.4} area={picture_rect:?} progressive={progressive_zoom} layer={trace_layer}",
                         edge_trace_ms());
                 }
                 let viewport_ready = |bounds, reused, image| {
@@ -5379,7 +5427,7 @@ impl Raster {
                 }));
                 if edge_trace_enabled() {
                     log::info!(target: "tracedraw::edge_trace",
-                        "render end ms={} job={trace_id} revision={trace_revision} ready={} pan_patches={from_patches} move_patches={from_move}", edge_trace_ms(), image.is_some());
+                        "render end ms={} job={trace_id} revision={trace_revision} ready={} pan_patches={from_patches} move_patches={from_move} layer={trace_layer}", edge_trace_ms(), image.is_some());
                 }
                 // Keep the completion notification, but release stale pixels
                 // here instead of retaining them until the next UI poll.
@@ -5818,7 +5866,7 @@ impl Raster {
                 if region.1.contains_rect(wanted) {
                     return vec![region];
                 }
-                partial(region, level.pixels.is_some() || !level.display_pieces.is_empty(), &mut regions);
+                partial(region, level.stable_grid, &mut regions);
             }
             regions.extend(level.other_textures().filter_map(|(key, area, texture)| locate(key, area, texture)));
         }
@@ -5876,24 +5924,32 @@ impl Raster {
             return None;
         }
         let distance = |zoom: f32| zoom_distance(zoom, view.zoom);
-        let mut best = self.sharp_frame.as_ref().map_or(f32::INFINITY, |f| distance(f.view.zoom));
-        if let Some(current) = self.key.as_ref().filter(|k| k.same_but_view(key, true)) {
-            best = best.min(distance(current.zoom));
+        // Incompatible or partial frames must not veto a covering texture.
+        let mut best_zoom = self.sharp_frame.as_ref()
+            .filter(|f| f.key.same_but_view(key, true) && f.ppp == key.ppp)
+            .map_or(0.0, |f| f.view.zoom);
+        if let Some(current) = self.key.as_ref().filter(|k| !self.picture_failed
+            && k.same_but_view(key, true)
+            && self.page_rect.is_some_and(|area| view.rect_to_screen(area).contains_rect(wanted)))
+        {
+            if better_zoom(current.zoom, best_zoom, view.zoom) {
+                best_zoom = current.zoom;
+            }
         }
+        let best = distance(best_zoom);
         if best <= 1.0 {
             return None;
         }
         let mut picture = None;
         for level in self.levels.iter().rev() {
-            let score = distance(level.key.zoom);
-            if score >= best || level.key.zoom <= 0.0 || !level.key.same_but_view(key, true)
+            if !better_zoom(level.key.zoom, best_zoom, view.zoom) || !level.key.same_but_view(key, true)
                 || !level.pieces.is_empty() || !level.display_pieces.is_empty()
             {
                 continue;
             }
             let at = view.rect_to_screen(level.page_rect);
             if at.contains_rect(wanted) {
-                best = score;
+                best_zoom = level.key.zoom;
                 picture = Some((level.texture.id(), at));
             }
         }
@@ -6683,6 +6739,8 @@ impl Raster {
             #[cfg(not(target_arch = "wasm32"))]
             committed_viewport: false,
             #[cfg(not(target_arch = "wasm32"))]
+            stable_grid: false,
+            #[cfg(not(target_arch = "wasm32"))]
             parked_at: {
                 self.retention_clock = self.retention_clock.saturating_add(1);
                 self.retention_clock
@@ -6725,6 +6783,7 @@ impl Raster {
             let mut level = level;
             if let Some((pixels, true)) = &self.pan_pixels {
                 level.bytes += pixels.pixels.len() as u64 * 4;
+                level.stable_grid = true;
                 level.pixels = Some(pixels.clone());
             }
             level
@@ -6750,6 +6809,7 @@ impl Raster {
             level.pixels = Some(piece.pixels);
             level.bytes += pieces.iter().map(|p| p.texture.byte_size() as u64 + p.pixels.pixels.len() as u64 * 4).sum::<u64>();
             level.pieces = pieces;
+            level.stable_grid = true;
             level.committed_viewport = true;
             self.levels.push(level);
             self.trim_retained_textures();
@@ -8224,6 +8284,29 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn exact_zoom_return_keeps_grid_after_releasing_cpu_seed() {
+        let ctx = Context::default();
+        let doc = Document::new("grid", Size::new(100.0, 50.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+        let key = raster.key.clone().expect("key");
+        let area = raster.page_rect.expect("page");
+        let texture = raster.texture.take().expect("texture");
+        let image = ColorImage::filled(texture.size(), egui::Color32::WHITE);
+        raster.pan_pixels = Some((std::sync::Arc::new(image), true));
+        let mut entry = raster.parked_front_texture(key.clone(), texture.clone(), area);
+        entry.discard_cpu_pixels();
+        assert!(entry.stable_grid && entry.pixels.is_none());
+        raster.pan_pixels = None;
+        assert!(!raster.parked_front_texture(key, texture, area).stable_grid);
+        assert!(better_zoom(4.0, 1.0, 2.0));
+        assert!(!better_zoom(1.0, 4.0, 2.0));
+        assert!(!better_zoom(f32::NAN, 1.0, 2.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn tolerant_level_restore_records_the_requested_offset() {
         let ctx = Context::default();
         let doc = Document::new("restore", Size::new(100.0, 50.0));
@@ -8698,6 +8781,29 @@ mod tests {
             draw(&mut r, time + 2.0);
             assert_eq!(r.renders, if refine { 2 } else { 1 }, "nothing more once it came");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn immediate_zoom_interrupts_only_a_neighbour_and_waits_for_release() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static TURNS: Turns = Turns::new();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let other = TURNS.take(false).expect("neighbour");
+        TURNS.state().neighbour = Some(std::sync::Arc::downgrade(&cancel));
+        assert!(TURNS.take(true).is_none());
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(TURNS.request(true, true).is_none());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(TURNS.take(true).is_none());
+        assert_eq!(TURNS.retry_after(true), None);
+        drop(other);
+        assert_eq!(TURNS.retry_after(true), Some(std::time::Duration::ZERO));
+        assert!(TURNS.take(false).is_none());
+        let current = TURNS.request(true, true).expect("zoom");
+        assert!(TURNS.request(true, true).is_none());
+        assert!(TURNS.state().neighbour.is_none());
+        drop(current);
     }
 
     /// One page job at a time, and the current page first: another page

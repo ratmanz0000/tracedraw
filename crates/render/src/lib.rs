@@ -1807,6 +1807,47 @@ pub struct BandCandidateStats {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
+fn whole_zoom_keeps_prepared_layers_and_lens_pixels() {
+    use tracedraw_core::live::{Effect, Lens};
+    let mut document = Document::new("page", tracedraw_core::geometry::Size::new(100.0, 100.0));
+    let shapes = &mut document.pages[0].layers[0].shapes;
+    let mut base = Shape::new(ShapeId(100), ShapeKind::Rect {
+        rect: Rect::new(10.0, 10.0, 60.0, 80.0), radius: 0.0, corners: None,
+    });
+    base.fill = Fill::Solid(Color::BLACK);
+    shapes.push(base);
+    let mut lens = Shape::new(ShapeId(101), ShapeKind::Rect {
+        rect: Rect::new(30.0, 20.0, 90.0, 90.0), radius: 0.0, corners: None,
+    });
+    lens.effects.push(Effect::Lens(Lens::Magnify { amount: 2.0 }));
+    shapes.push(lens);
+    let doc = std::sync::Arc::new(document);
+    let page = doc.pages[0].id;
+    let prepared = ProgressivePage::new(doc.clone(), page);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for (size, zoom) in [(512, 5.0), (512, 6.0), (100, 1.0)] {
+        let opts = RenderOptions {
+            width: size, height: size, view: ViewTransform {
+                zoom, origin_x: 0.0, origin_y: size as f64, stretch_y: 1.0,
+            }, ..Default::default()
+        };
+        let expected = render_page_whole(&doc, page, &opts, None).unwrap();
+        PAINT_RESOLVES.with(|n| n.set(0));
+        let result = visit_progressive_page(
+            &doc, page, &opts, &cancel, 0, &|_, _| None, Some(&prepared), true, |_| {},
+        ).unwrap();
+        let ProgressivePaint::Whole(actual) = result else { panic!("expected whole page") };
+        assert_eq!(PAINT_RESOLVES.with(|n| n.get()), 0);
+        assert!(prepared.paint_layers.get().is_some());
+        if work_queue::limit() >= 2 {
+            assert!(prepared.bounds.get().is_some());
+        }
+        assert_eq!(actual.data(), expected.data());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
 fn prepared_zoom_matches_uncached_zoom_and_rejects_other_snapshots() {
     let mut document = Document::new("page", tracedraw_core::geometry::Size::new(100.0, 100.0));
     let layer = document.pages[0].layers[0].id;
@@ -1896,15 +1937,34 @@ pub fn visit_progressive_page(
         return None;
     }
     let cores = work_queue::limit() as u32;
-    if cores < 2 || (w as u64) * (h as u64) < 250_000 || h < 128 {
-        return render_page_whole(doc, page, opts, Some(cancel)).map(ProgressivePaint::Whole);
-    }
     let start = std::time::Instant::now();
     let prepared = prepared.filter(|p| p.matches(doc, page) && opts.preview.is_none() && opts.focus.is_none());
+    let serial = cores < 2 || (w as u64) * (h as u64) < 250_000 || h < 128;
+    let reused_bounds = prepared.is_some_and(|p| p.bounds.get().is_some());
     let layers = match prepared {
         Some(p) => p.layers()?,
+        None if serial && rest_hidden(opts) => Vec::new(),
         None => doc.layers_drawn_for_page(page).ok()?,
     };
+    // A lens can sample outside the viewport. Keep the full layer stack
+    // even when a previous zoom has already built a spatial index.
+    let whole = |reason: &str| {
+        let boxes = prepared.and_then(|p| p.bounds.get());
+        let paint = measure_candidates.then(std::time::Instant::now);
+        let picture = render_page_whole_with_backdrop(
+            doc, page, opts, Some(cancel), boxes, None, Some(&layers), None,
+        );
+        if let Some(paint) = paint {
+            log::info!(target: "tracedraw::edge_trace",
+                "zoom whole reason={reason} prepared={} reused_bounds={} prepare_us={} render_us={} ready={}",
+                prepared.is_some(), reused_bounds, paint.duration_since(start).as_micros(),
+                paint.elapsed().as_micros(), picture.is_some());
+        }
+        picture.map(ProgressivePaint::Whole)
+    };
+    if serial {
+        return whole(if cores < 2 { "serial" } else { "small" });
+    }
     let local_reach = std::sync::OnceLock::new();
     let reach = prepared.map_or(&local_reach, |p| &p.reach);
     if reach.get().is_none() {
@@ -1921,7 +1981,16 @@ pub fn visit_progressive_page(
         band_layout(h, count, blur_margin(blur_mm, opts.view.zoom))
     };
     let Some(mut bands) = bands.filter(|b| b.len() > 1) else {
-        return render_page_whole(doc, page, opts, Some(cancel)).map(ProgressivePaint::Whole);
+        if let Some(p) = prepared.filter(|p| p.bounds.get().is_none()) {
+            // Cache effect positions too, so subsequent zooms need only
+            // inspect shapes that could change the required band margins.
+            let boxes = page_bounds_cache_in_view(
+                &layers, Some(cancel), Some(visible_page_rect(opts)), &doc.symbols,
+            )?;
+            if cancelled() { return None; }
+            let _ = p.bounds.set(boxes);
+        }
+        return whole(if lens { "lens" } else { "margin" });
     };
     let middle = |b: &(u32, u32, u32, u32)| (b.0 + b.1) / 2;
     bands.sort_by_key(|b| middle(b).abs_diff(first));
@@ -1937,7 +2006,7 @@ pub fn visit_progressive_page(
             break reservation;
         }
         if workers == 1 {
-            return render_page_whole(doc, page, opts, Some(cancel)).map(ProgressivePaint::Whole);
+            return whole("memory");
         }
         workers = (workers / 2).max(1);
     };

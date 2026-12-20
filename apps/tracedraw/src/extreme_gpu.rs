@@ -71,6 +71,9 @@ struct Resident {
     texture: wgpu::Texture,
     rect: tracedraw_core::geometry::Rect,
     key: (u32, bool),
+    // Share the worker's level calculation and isolated bitmap without
+    // registering the window as an additional visible layer.
+    preview: Option<(Arc<BitmapBase>, Arc<Document>)>,
 }
 
 #[cfg(test)]
@@ -80,6 +83,10 @@ use tracedraw_render::extreme::{Work, viewport::keep_small_mips};
 fn three_map_mips_fit_only_within_the_small_texture_budget() {
     assert!(keep_small_mips(750 * 750 + 1500 * 1500 + 3000 * 3000));
     assert!(!keep_small_mips(4096 * 4096 + 2048 * 2048 + 1024 * 1024));
+}
+
+fn window_needed(base: &BitmapBase, zoom: f64, limit: u32) -> bool {
+    base.level(zoom, limit).is_none() && tracedraw_render::smooth_bitmaps()
 }
 
 fn resident_image(
@@ -106,7 +113,7 @@ fn resident_image(
         }
         texture
     };
-    Some(Resident { texture, rect: base.rect, key })
+    Some(Resident { texture, rect: base.rect, key, preview: None })
 }
 
 // The source has passed BitmapBase's independent layer checks. Keep
@@ -134,7 +141,7 @@ fn matching_window(
 
 struct PreparedBase {
     window: Option<Arc<Document>>,
-    base: Option<BitmapBase>,
+    base: Option<Arc<BitmapBase>>,
     images: ImagePyramid,
     separated: bool,
 }
@@ -151,7 +158,7 @@ impl PreparedBase {
             }
         });
         Self {
-            base,
+            base: base.map(Arc::new),
             window: None,
             images: ImagePyramid::default(),
             separated: false,
@@ -170,7 +177,7 @@ impl PreparedBase {
         // Decide bitmap visibility before sharing the snapshot. The worker
         // keeps this exact Arc and resident cache, even if a later zoom
         // requires switching back to an embedded CPU bitmap.
-        let bitmap = self
+        let mut bitmap = self
             .base
             .as_ref()
             .filter(|_| tracedraw_render::smooth_bitmaps())
@@ -194,6 +201,9 @@ impl PreparedBase {
             u64::from(r.texture.width()) * u64::from(r.texture.height()), None,
         )) && self.base.as_ref().is_some_and(|b| b.matrices(0).is_none()) {
             self.window = bitmap_page(lower, page);
+            if let Some(resident) = &mut bitmap {
+                resident.preview = self.base.clone().zip(self.window.clone());
+            }
         }
         Ready {
             preserved: None,
@@ -471,7 +481,7 @@ impl Worker {
             suppressed = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
-            let bitmap = base
+            let mut bitmap = base
                 .as_ref()
                 .filter(|_| tracedraw_render::smooth_bitmaps())
                 .and_then(|base| {
@@ -479,11 +489,14 @@ impl Worker {
                 });
             if wake.0.strong_count() == 0 { break; }
             let bitmap_us = sent.map_or(0, |t| t.elapsed().as_micros().saturating_sub(queue_us));
+            if let Some(resident) = &mut bitmap {
+                resident.preview = base.clone().zip(window.clone());
+            }
             let detail = window.as_ref().filter(|_| bitmap.is_none() && tracedraw_render::smooth_bitmaps());
             if select_bitmap_mode(
                 &mut lower,
                 &mut alternate,
-                base.as_ref(),
+                base.as_deref(),
                 &mut separated,
                 bitmap.is_some() || detail.is_some(),
             )
@@ -845,7 +858,11 @@ impl Session {
         if self.bitmap.is_none() && self.overview.as_ref().zip(bitmap.as_ref())
             .is_some_and(|((old, _), next)| old.texture == next.texture)
         {
+            // Reuse the registration, but follow the new source snapshot.
             self.bitmap = self.overview.take();
+            if let (Some((registered, _)), Some(next)) = (&mut self.bitmap, bitmap) {
+                registered.preview = next.preview;
+            }
             self.underlay = underlay;
             return;
         }
@@ -889,6 +906,8 @@ impl Session {
                 );
                 (r, id)
             });
+        } else if let (Some((registered, _)), Some(next)) = (&mut self.bitmap, bitmap) {
+            registered.preview = next.preview;
         }
         self.underlay = underlay;
     }
@@ -1043,6 +1062,8 @@ fn early_base_survives_a_change_of_bitmap_mode_on_the_first_frame() {
     shape.stroke = None;
     doc.pages[0].layers[0].shapes.push(shape);
     let base = BitmapBase::split(&doc, page).unwrap();
+    assert!(!window_needed(&base, 1., 2));
+    assert_eq!(window_needed(&base, 1., 1), tracedraw_render::smooth_bitmaps());
     let mut hidden = Arc::new(doc.clone());
     base.set_cpu_bitmap(&mut hidden, false).unwrap();
     let isolated = bitmap_page(&hidden, page).unwrap();
@@ -1226,6 +1247,16 @@ impl Canvas {
         self.0
             .as_ref()
             .is_some_and(|s| s.pending && s.front.is_none() && !s.failed)
+    }
+
+    pub(crate) fn pending_window(&self, zoom: f64) -> Option<&Arc<Document>> {
+        let session = self.0.as_ref()?;
+        if !session.pending || zoom <= session.front?.1.zoom {
+            return None;
+        }
+        let (base, source) = session.bitmap.as_ref()?.0.preview.as_ref()?;
+        let limit = session.state.device.limits().max_texture_dimension_2d;
+        window_needed(base, zoom, limit).then_some(source)
     }
 
     pub(crate) fn bitmap_window(&self) -> Option<&Arc<Document>> {
