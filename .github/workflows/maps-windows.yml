@@ -105,8 +105,8 @@ jobs:
           }
           if ($files -match '^apps/tracedraw/src/(app|selection_ids|shape_tool|contour_tool|saving|raster|text_follow)\.rs$|^\.github/workflows/maps-windows\.yml$') {
             $filters += @('selection_ids::','mass_properties_','translated_layer_preview_','outline_index_requires_',
-              'handle_hit_','contour_snap_','text_follow::','a_copy_of_an_object_inside_a_clip_frame',
-              'saving::tests::','a_large_drawing_is_saved_off','zoom_fallback_moves_','a_full_first_preview_band')
+              'handle_hit_','contour_tool::','text_follow::','a_copy_of_an_object_inside_a_clip_frame',
+              'saving::tests::','a_large_drawing_is_saved_off','zoom_fallback_moves_','selection_bounds','exact_zoom_return','four_k_zoom','a_release_after','a_full_first_preview_band')
             Invoke-ComponentTests tracedraw-core @('a_palette_change_and_an_undo_copy_no_objects')
           }
           if (!$filters.Count -and ($files -match '^(apps/tracedraw/|Cargo\.|vendor/)')) {

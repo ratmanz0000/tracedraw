@@ -160,7 +160,7 @@ impl FromIterator<ShapeId> for SelectionIds {
         let mut count = 1;
         let mut reverse = false;
         let mut explicit: Option<Vec<ShapeId>> = None;
-        for id in input {
+        while let Some(id) = input.next() {
             if count == 1 {
                 reverse = id < last;
             }
