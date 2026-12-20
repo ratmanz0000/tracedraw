@@ -978,6 +978,8 @@ struct Ctx<'a> {
     /// Paragraph texts placed inside objects, from the link table
     /// (#5502): the two numbers of each pair, the text's and the object's.
     texts_in_objects: Vec<(u32, u32)>,
+    text_guides: HashMap<u32, u32>,
+    guide_for_label: HashMap<tracedraw_core::ShapeId, u32>,
     /// While `links` has any: the objects read, by their numbers
     /// (`spnd`), and the file's identities (`spid`) of each.
     spnd_shapes: HashMap<u32, tracedraw_core::ShapeId>,
@@ -1090,6 +1092,8 @@ impl<'a> Ctx<'a> {
             links: HashMap::new(),
             blend_paths: HashMap::new(),
             texts_in_objects: Vec::new(),
+            text_guides: HashMap::new(),
+            guide_for_label: HashMap::new(),
             spnd_shapes: HashMap::new(),
             painter_links: false,
             spids: HashMap::new(),
@@ -1273,6 +1277,8 @@ pub(crate) fn parse_document_kept_data(
             ctx.blend_paths.extend(paths);
             let inside = crate::artistic::texts_in_objects(ctx.data(c));
             ctx.texts_in_objects.extend(inside);
+            let guides = crate::artistic::texts_on_paths(ctx.data(c));
+            ctx.text_guides.extend(guides);
         } else if c.is(b"ole2") {
             let pictures = crate::ole::embedded_pictures(ctx.data(c));
             ctx.embedded.extend(pictures);
@@ -7354,6 +7360,9 @@ impl<'a> Ctx<'a> {
             .and_then(|k| self.reader(self.data(k)).u32())
         {
             self.spnd_shapes.insert(n, shape);
+            if let Some(&guide) = self.text_guides.get(&n) {
+                self.guide_for_label.insert(shape, guide);
+            }
         }
         if let Some(u) = c
             .children
@@ -7537,17 +7546,25 @@ impl<'a> Ctx<'a> {
             .map(|(i, _)| i)
             .collect();
         for (ti, fitted) in texts {
-            let found = match curves.as_slice() {
-                [only] if group => Some((*only, None)),
+            let explicit = shapes.get(ti)
+                .and_then(|label| self.guide_for_label.get(&label.id))
+                .and_then(|number| self.spnd_shapes.get(number))
+                .and_then(|id| curves.iter().copied().find(|&ci| {
+                    shapes.get(ci).is_some_and(|shape| shape.id == *id)
+                }));
+            let found = explicit.map(|ci| (ci, None, true)).or_else(|| match curves.as_slice() {
+                [only] if group => Some((*only, None, true)),
                 _ => path_for_text(shapes, ti, &curves, &fitted)
-                    .map(|ci| (ci, None))
+                    .map(|(ci, unique)| (ci, None, unique))
                     .or_else(|| {
                         let cap = shapes.get(ti).map(cap_height_mm).unwrap_or(0.0);
                         anchored_path_for_text(shapes, &curves, &fitted, cap)
+                            .map(|(ci, anchor)| (ci, anchor, false))
                     }),
-            };
-            let Some((curve, anchor)) =
-                found.and_then(|(ci, a)| shapes.get(ci).cloned().map(|c| (c, a)))
+            });
+            let Some((curve, anchor, link)) = found.and_then(|(ci, a, unique)| {
+                shapes.get(ci).cloned().map(|c| (c, a, unique.then_some(ci)))
+            })
             else {
                 self.report
                     .warn("text fitted to a path whose path was not found; drawn straight");
@@ -7565,28 +7582,26 @@ impl<'a> Ctx<'a> {
                     .warn("text fitted to a path that could not be placed on it; drawn straight");
                 continue;
             }
-            // Only the single guide in a group is unambiguous. A geometric
-            // match alone must not make edits to a nearby path move a label.
-            if let [only] = curves.as_slice() {
-                if group {
-                    let Some(guide) = shapes.get_mut(*only) else {
-                        continue;
-                    };
-                    let shape = guide.id;
-                    let uid = *guide.uid.get_or_insert_with(|| {
-                        use std::hash::BuildHasher;
-                        self.spids.get(&shape).copied().unwrap_or_else(|| {
-                            let mut seed =
-                                std::collections::hash_map::RandomState::new().hash_one(shape);
-                            tracedraw_core::document::Uid::next(&mut seed)
-                        })
-                    });
-                    if let Some(ShapeKind::Text {
-                        on_path: Some(tp), ..
-                    }) = shapes.get_mut(ti).map(|s| &mut s.kind)
-                    {
-                        tp.source = Some(tracedraw_core::text_path::PathSource { shape, uid });
-                    }
+            // Only bind an explicit group guide or a unique baseline match.
+            // Tie breaks and approximate anchors are for display only.
+            if let Some(index) = link {
+                let Some(guide) = shapes.get_mut(index) else {
+                    continue;
+                };
+                let shape = guide.id;
+                let uid = *guide.uid.get_or_insert_with(|| {
+                    use std::hash::BuildHasher;
+                    self.spids.get(&shape).copied().unwrap_or_else(|| {
+                        let mut seed =
+                            std::collections::hash_map::RandomState::new().hash_one(shape);
+                        tracedraw_core::document::Uid::next(&mut seed)
+                    })
+                });
+                if let Some(ShapeKind::Text {
+                    on_path: Some(tp), ..
+                }) = shapes.get_mut(ti).map(|s| &mut s.kind)
+                {
+                    tp.source = Some(tracedraw_core::text_path::PathSource { shape, uid });
                 }
             }
         }
@@ -9589,7 +9604,7 @@ fn path_for_text(
     text: usize,
     curves: &[usize],
     fitted: &OnPathText,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     // The text's start lies on its path, inside the text's box or just
     // outside it (text set below a path, seen in version 12 files: 0.8 mm
     // out on a 340 mm box), so the box grows by 2 % of its size.
@@ -9618,7 +9633,7 @@ fn path_for_text(
         .min_by(|a, c| a.1.total_cmp(&c.1))
         .map(|(ci, _)| *ci);
     if found.len() < 2 {
-        return nearest;
+        return nearest.map(|ci| (ci, true));
     }
     let mut best: Option<(usize, f64)> = None;
     for (ci, _) in &found {
@@ -9633,7 +9648,7 @@ fn path_for_text(
         let edges = [r.x0, r.y0, r.x1, r.y1];
         if !edges.iter().all(|v| v.is_finite()) || r.width() <= 0.0 || r.height() <= 0.0 {
             // No text engine to measure the letters.
-            return nearest;
+            return nearest.map(|ci| (ci, false));
         }
         let miss = (r.x0 - pb.x0).abs()
             + (r.y0 - pb.y0).abs()
@@ -9644,7 +9659,7 @@ fn path_for_text(
             best = Some((*ci, miss));
         }
     }
-    best.map(|(ci, _)| ci).or(nearest)
+    best.map(|(ci, _)| ci).or(nearest).map(|ci| (ci, false))
 }
 
 /// Where a fitted text lies along its path when the file's settings do
@@ -16108,6 +16123,10 @@ pub(crate) mod tests {
             uid: children[0].uid.expect("identity for the guide"),
         };
         let exported = crate::write::document_to_cdr_version(&doc, 21);
+        if let Some(file) = std::env::var_os("TRACEDRAW_GUIDE_SAMPLE") {
+            std::fs::write(file, crate::write::document_to_cdr_version(&doc, 24))
+                .expect("write the synthetic interoperability sample");
+        }
         let (back, _) = crate::open_bytes(&exported, "grouped guide").expect("read CDR");
         let group = back.pages[0].layers[0].shapes.iter().find_map(|s| match &s.kind {
             ShapeKind::Group { children } => Some(children),
@@ -17847,6 +17866,24 @@ pub(crate) mod tests {
             txsm21_on_path("Starts", 128_400, 0, false),
             [-535_000, 120_000, 600_000, 0],
         );
+        // With two identical siblings, only the link table identifies the guide.
+        let numbered = |object: &[u8], number| {
+            list(b"obj ", &[chunk(b"spnd", &u32s(&[number])), object[12..].to_vec()].concat())
+        };
+        let linked = [
+            chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
+            chunk(b"font", &font_chunk(5, "Georgia")),
+            chunk(b"lnkt", &u32s(&[32, 1, 12, 20, 32, 0x40, 1, 2])),
+            list(b"page", &list(b"layr", &[
+                numbered(&starts, 1), numbered(&curve, 3), numbered(&curve, 2),
+            ].concat())),
+        ].concat();
+        let (linked_doc, _) = parse(&riff(b"CDRL", &linked), v);
+        let siblings = &linked_doc.pages[0].layers[0].shapes;
+        let ShapeKind::Text { on_path: Some(path), .. } = &siblings[2].kind else {
+            panic!("missing linked text");
+        };
+        assert_eq!(path.source.expect("explicit link").shape, siblings[0].id);
         let body = [
             chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
             chunk(b"font", &font_chunk(5, "Georgia")),
@@ -17868,6 +17905,10 @@ pub(crate) mod tests {
         else {
             panic!("not on a path: {:?} {:?}", sh.kind, rep.warnings);
         };
+        let link = tp.source.expect("unique sibling guide");
+        let guide = doc.find_shape(link.shape).expect("guide");
+        assert_eq!(guide.uid, Some(link.uid));
+        assert_ne!(guide.id, sh.id);
         assert_eq!(*align, TextAlign::Left);
         let (p, _) = tp.baseline().at(tp.offset).expect("point");
         let page = sh.transform * Affine::translate(origin.to_vec2());

@@ -13015,3 +13015,44 @@ fn old_versions_keep_thai_and_cyrillic_text_in_their_fonts_code_page() {
     assert_eq!(super::old_text_bytes("สวัสดี", Some(0)), None);
     assert_eq!(super::old_text_bytes("abc", Some(222)).map(|(_, c)| c), Some(None));
 }
+
+#[test]
+fn native_labels_share_a_guide_but_not_a_reused_shape_id() {
+    use tracedraw_core::{document::Uid, text_path::PathSource, TextOnPath};
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.line_to((80.0, 0.0));
+    let mut guide = Shape::new(ids.shape(), ShapeKind::Path { path: path.clone(), closed: false });
+    guide.uid = Some(Uid(7));
+    guide.transform = Affine::translate((50.0, 50.0));
+    let mut label = |name: &str, uid| {
+        let mut t = text_shape(&mut ids, vec![TextSpan::new(name, "Arial", 12.0)], TextAlign::Left);
+        if let ShapeKind::Text { on_path, .. } = &mut t.kind {
+            *on_path = Some(TextOnPath {
+                path: path.clone(),
+                source: Some(PathSource { shape: guide.id, uid }),
+                ..Default::default()
+            });
+        }
+        t
+    };
+    let first = label("First", Uid(7));
+    let second = label("Second", Uid(7));
+    let stale = label("Stale", Uid(8));
+    doc.pages[0].layers[0].shapes = vec![first, guide, second, stale];
+    doc.set_ids(ids);
+    let bytes = without_own_members(&document_to_cdr_version(&doc, 24));
+    let records = txsm_records(&bytes);
+    assert_eq!(records.len(), 2);
+    let (back, report) = crate::open_bytes(&bytes, "back").expect("native CDR");
+    let shapes = &back.pages[0].layers[0].shapes;
+    let labels: Vec<_> = shapes.iter().filter_map(|shape| match &shape.kind {
+        ShapeKind::Text { on_path: Some(tp), .. } => tp.source,
+        _ => None,
+    }).collect();
+    assert_eq!(labels.len(), 2, "{:?}", report.warnings);
+    assert_eq!(labels[0], labels[1]);
+    assert!(shapes.iter().any(|s| s.id == labels[0].shape && s.uid == Some(labels[0].uid)));
+}

@@ -117,6 +117,15 @@ const LINK_TEXT_IN_OBJECT: u32 = 0xd0;
 /// a text inside: 1 and 2, 3 and 4, 5 and 6). Which one is the text is
 /// told by what was read.
 pub(crate) fn texts_in_objects(d: &[u8]) -> Vec<(u32, u32)> {
+    typed_pairs(d, LINK_TEXT_IN_OBJECT)
+}
+
+/// The text number followed by its guide number, both from spnd.
+pub(crate) fn texts_on_paths(d: &[u8]) -> Vec<(u32, u32)> {
+    typed_pairs(d, 0x40)
+}
+
+fn typed_pairs(d: &[u8], kind: u32) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let (Some(count), Some(table)) = (u32_at(d, 4), u32_at(d, 8)) else {
         return out;
@@ -131,7 +140,7 @@ pub(crate) fn texts_in_objects(d: &[u8]) -> Vec<(u32, u32)> {
             break;
         };
         let field = |i: usize| entry.checked_add(4 * i).and_then(|at| u32_at(d, at));
-        if field(0) != Some(LINK_TEXT_IN_OBJECT) {
+        if field(0) != Some(kind) {
             continue;
         }
         if let (Some(a), Some(b)) = (field(1), field(2)) {
@@ -199,6 +208,20 @@ mod tests {
     fn texts_inside_objects_are_entries_of_kind_0xd0() {
         let d = table(&[(0xd0, 1, 2), (0xd0, 3, 4), (0x40, 7, 8)]);
         assert_eq!(texts_in_objects(&d), vec![(1, 2), (3, 4)]);
+    }
+
+    #[test]
+    fn path_links_ignore_truncation_self_links_and_other_kinds() {
+        let bytes: Vec<u8> = [32u32, 1, 12, 20, 32, 0x40, 1, 2]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(super::texts_on_paths(&bytes), vec![(1, 2)]);
+        assert!(super::texts_in_objects(&bytes).is_empty());
+        for n in 0..bytes.len() {
+            assert!(super::texts_on_paths(&bytes[..n]).is_empty());
+        }
+        let mut bad = bytes;
+        bad[28] = 1;
+        assert!(super::texts_on_paths(&bad).is_empty());
     }
 
     #[test]

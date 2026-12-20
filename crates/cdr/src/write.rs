@@ -5044,6 +5044,8 @@ struct Writer<'a> {
     next_bitmap: u32,
     /// The next text object's `spnd` number.
     next_spnd: u32,
+    path_guides: HashMap<(tracedraw_core::ShapeId, tracedraw_core::document::Uid), u32>,
+    path_links: Vec<(u32, u32)>,
     /// Text formats met so far (versions 7 to 15), see [`TextFormat`].
     text_formats: Vec<TextFormat>,
     guid_seed: u64,
@@ -5284,6 +5286,8 @@ impl<'a> Writer<'a> {
             bitmap_fills: Vec::new(),
             bitmap_images: Vec::new(),
             next_spnd: 1,
+            path_guides: HashMap::new(),
+            path_links: Vec::new(),
             text_formats: Vec::new(),
             guid_seed: seed,
             guids: master_guids.len() as u64,
@@ -5649,6 +5653,19 @@ impl<'a> Writer<'a> {
                 }
             }
             docl.push(list(b"fntt", fonts));
+        }
+        if !self.path_links.is_empty() {
+            let n = self.path_links.len() as u32;
+            let first = 16 + 4 * n;
+            let mut table = Buf::default();
+            table.u32(first + n * 32).u32(n).u32(12);
+            for i in 0..=n {
+                table.u32(first + i * 32);
+            }
+            for &(label, guide) in &self.path_links {
+                table.u32(0x40).u32(label).u32(guide).zeros(20);
+            }
+            docl.push(chunk(b"lnkt", table.done()));
         }
         // The table naming each instance's `spnd` and the `spnd` of its
         // definition, as the version 15 file holds it: after `fntt` and
@@ -6127,6 +6144,32 @@ impl<'a> Writer<'a> {
             return (Placed { nodes, bounds }, ids);
         }
         let pairs = self.blend_pairs(shapes);
+        // Reserve the guide numbers before writing either end. A label
+        // can precede its guide in the file or share it with other labels.
+        let outer_guides = std::mem::take(&mut self.path_guides);
+        if self.v.0 >= 21 && self.drawing_effects == 0 {
+            let mut wanted = std::collections::HashSet::new();
+            for s in shapes {
+                let ShapeKind::Text { on_path: Some(tp), frame: None, .. } = &s.kind else {
+                    continue;
+                };
+                if let Some(source) = tp.source.filter(|_| s.effects.is_empty()) {
+                    wanted.insert((source.shape, source.uid));
+                }
+            }
+            if !wanted.is_empty() {
+                for (i, guide) in shapes.iter().enumerate() {
+                    let Some(uid) = guide.uid else { continue };
+                    if wanted.contains(&(guide.id, uid))
+                        && guide.effects.is_empty() && pairs[i].is_none()
+                        && matches!(guide.kind, ShapeKind::Path { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Rect { .. })
+                    {
+                        self.path_guides.insert((guide.id, uid), self.next_spnd);
+                        self.next_spnd += 1;
+                    }
+                }
+            }
+        }
         let mut written = vec![false; shapes.len()];
         for (i, s) in shapes.iter().enumerate().rev() {
             if written[i] {
@@ -6174,6 +6217,7 @@ impl<'a> Writer<'a> {
             }
             nodes.extend(p.nodes);
         }
+        self.path_guides = outer_guides;
         (Placed { nodes, bounds }, ids)
     }
 
@@ -7021,7 +7065,9 @@ impl<'a> Writer<'a> {
         if clear_curve {
             flags[2] |= CLEAR_CURVE_FLAG;
         }
-        if text.is_some() {
+        if let Some(guide) = s.uid.and_then(|uid| self.path_guides.get(&(s.id, uid))) {
+            body.push(chunk(b"spnd", guide.to_le_bytes().to_vec()));
+        } else if text.is_some() {
             body.push(chunk(b"spnd", self.next_spnd.to_le_bytes().to_vec()));
             self.next_spnd += 1;
             if (14..18).contains(&v.0) {
@@ -7901,16 +7947,22 @@ impl<'a> Writer<'a> {
                     .u32(pie);
                 self.place(s, OBJ_ELLIPSE, c.done(), &s.fill, t, page_box, None, centre)
             }
-            // Text fitted to a path goes out as the outline of its letters
-            // (below); other text as text.
+            // Detached paths retain their outline fallback below.
             ShapeKind::Text {
                 spans,
                 origin,
                 align,
                 para,
                 frame,
-                on_path: None,
-            } => {
+                on_path,
+            } if on_path.is_none() || (frame.is_none() && on_path.as_ref()
+                .and_then(|tp| tp.source)
+                .is_some_and(|src| self.path_guides.contains_key(&(src.shape, src.uid)))) => {
+                if let Some(number) = on_path.as_ref().and_then(|tp| tp.source)
+                    .and_then(|src| self.path_guides.get(&(src.shape, src.uid)))
+                {
+                    self.path_links.push((self.next_spnd, *number));
+                }
                 // Each paragraph goes out with its own alignment (and line
                 // spacing from version 16); the object takes the first
                 // paragraph's.
@@ -8019,6 +8071,7 @@ impl<'a> Writer<'a> {
                         s.stroke.as_ref(),
                         Affine::translate(-centre.to_vec2()) * t,
                         frame,
+                        on_path.as_ref(),
                     )
                 } else {
                     self.txsm7(spans, own_align, &s.fill, frame)
@@ -8585,6 +8638,7 @@ impl<'a> Writer<'a> {
         stroke: Option<&Stroke>,
         m: Affine,
         frame: Option<Size>,
+        path: Option<&tracedraw_core::TextOnPath>,
     ) -> Vec<u8> {
         let v = self.v;
         let mut t = Buf::default();
@@ -8622,7 +8676,7 @@ impl<'a> Writer<'a> {
             .u16(if recent { 1800 } else { 1700 })
             .zeros(3);
         // One frame, numbered as the text object (its `spnd`), the text's
-        // matrix, not on a path, 8 unknown. A frame number other than the
+        // matrix, optional path settings and 8 unknown bytes. A frame number other than the
         // object's own makes the program that opens the file hang.
         t.u32(1).u32(self.next_spnd);
         let c = m.as_coeffs();
@@ -8636,7 +8690,22 @@ impl<'a> Writer<'a> {
         ] {
             t.f64(if x.is_finite() { x } else { 0.0 });
         }
-        t.u32(0).zeros(8);
+        t.u32(u32::from(path.is_some()));
+        if let Some(tp) = path {
+            let length = tp.baseline().length();
+            let offset = tp.offset + match align {
+                TextAlign::Center => length * 0.5,
+                TextAlign::Right => length,
+                _ => 0.0,
+            };
+            let offset = if tp.mirror { length - offset } else { offset };
+            let distance = if tp.mirror { -tp.distance } else { tp.distance };
+            t.u32(0).u32(4).zeros(8).i32(units(offset)).u32(4)
+                .i32(units(distance)).u32(1)
+                .u32(u32::from(tp.mirror ^ tp.mirror_h))
+                .u32(u32::from(tp.mirror ^ tp.mirror_v));
+        }
+        t.zeros(8);
         if let Some(f) = frame {
             // The frame as files of versions 19, 22 and 27 hold it: 0,
             // its height going down from its top, 0, its width, then its
@@ -8766,7 +8835,10 @@ impl<'a> Writer<'a> {
                     None => bytes.extend_from_slice(&unit.to_le_bytes()),
                 }
             }
-            t.u32(bytes.len() as u32).bytes(&bytes).u8(0);
+            t.u32(bytes.len() as u32).bytes(&bytes).u8(u8::from(path.is_some()));
+            if path.is_some() {
+                t.zeros(index.len() * 24);
+            }
         }
         if v.0 >= 22 {
             t.u32(0);

@@ -38,6 +38,7 @@ jobs:
           shared-key: maps-editor-windows-test-v1
           cache-on-failure: true
       - name: Verify the CPU renderer actually enabled for epaint
+        if: "!startsWith(github.event.head_commit.message, '[tests only] CDR guide')"
         run: |
           $tree = cargo tree --locked -p tracedraw --features vello-draft -e normal --prefix none
           if ($LASTEXITCODE) { exit 1 }
@@ -54,7 +55,13 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           TRACEDRAW_GLIFO: "1"
+          CDR_GUIDE: ${{ startsWith(github.event.head_commit.message, '[tests only] CDR guide') }}
         run: |
+          if ($env:CDR_GUIDE -eq 'true') {
+            $env:TRACEDRAW_GUIDE_SAMPLE = Join-Path $env:RUNNER_TEMP 'guide.cdr'
+            cargo test --locked -p tracedraw-cdr --config 'profile.dev.package."*".opt-level=0' -j 2 --lib -- --test-threads=2
+            exit $LASTEXITCODE
+          }
           $base = $env:BEFORE
           if (!$base -or $base -match '^0+$') { $base = 'origin/main' }
           $files = @(git diff --name-only --no-renames $base HEAD)
@@ -114,6 +121,14 @@ jobs:
           }
           foreach ($package in ($packages | Sort-Object -Unique -Descending)) { Invoke-ComponentTests $package }
           if ($filters.Count) { Invoke-ComponentTests tracedraw ($filters | Sort-Object -Unique) }
+      - name: Collect the synthetic fitted label for interoperability checks
+        if: always() && github.event_name == 'push' && startsWith(github.event.head_commit.message, '[tests only] CDR guide')
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdr-guide
+          path: ${{ runner.temp }}/guide.cdr
+          if-no-files-found: error
+          retention-days: 2
       - name: Compare shadow regressions with the previous application revision
         if: always() && github.event_name == 'push' && startsWith(github.event.head_commit.message, '[tests only] Compare zoom and shadow regressions')
         shell: pwsh
