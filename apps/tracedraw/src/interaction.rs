@@ -2963,23 +2963,27 @@ impl App {
         self.moved_pivot(self.selection_bounds()?)
     }
 
+    fn selection_pivot_key(&self) -> std::rc::Rc<Vec<tracedraw_core::ShapeId>> {
+        self.derived_selection("rotation.pivot.ids", || {
+            let mut ids = Vec::with_capacity(self.selection.len());
+            ids.extend(self.selection.ordered_ids());
+            ids.sort_unstable();
+            ids
+        })
+    }
+
     /// The centre of rotation moved for the selection, in page space.
     fn moved_pivot(&self, b: Rect) -> Option<Point> {
-        let p = match self.selection.as_slice() {
-            [] => return None,
-            [one] => {
-                let local = self.pivots.single.get(one)?;
-                self.doc().shape_on_page(*one)?.transform * *local
+        let p = if let Some(id) = self.selection.single() {
+            let local = self.pivots.single.get(&id)?;
+            self.doc().shape_on_page(id)?.transform * *local
+        } else {
+            if self.pivots.several.is_empty() || self.selection.is_empty() {
+                return None;
             }
-            // Most selections have no centre of rotation of their own:
-            // no copy and sort of thousands of ids a frame for them.
-            _ if self.pivots.several.is_empty() => return None,
-            many => {
-                let mut key = many.to_vec();
-                key.sort();
-                let (u, v) = self.pivots.several.get(&key)?;
-                Point::new(b.x0 + u * b.width(), b.y0 + v * b.height())
-            }
+            let key = self.selection_pivot_key();
+            let (u, v) = self.pivots.several.get(key.as_ref())?;
+            Point::new(b.x0 + u * b.width(), b.y0 + v * b.height())
         };
         (p.x.is_finite() && p.y.is_finite()).then_some(p)
     }
@@ -2987,43 +2991,33 @@ impl App {
     /// Put the selection's centre of rotation at `p` (page space), kept
     /// with the object (or the objects) for the next time.
     pub fn set_pivot(&mut self, p: Point) {
-        match self.selection.clone().as_slice() {
-            [] => {}
-            [one] => {
-                let Some(t) = self.doc().shape_on_page(*one).map(|s| s.transform) else {
-                    return;
-                };
-                let det = t.determinant();
-                if det.is_finite() && det.abs() > 1e-12 {
-                    self.pivots.single.insert(*one, t.inverse() * p);
-                }
+        if let Some(id) = self.selection.single() {
+            let Some(t) = self.doc().shape_on_page(id).map(|s| s.transform) else {
+                return;
+            };
+            let det = t.determinant();
+            if det.is_finite() && det.abs() > 1e-12 {
+                self.pivots.single.insert(id, t.inverse() * p);
             }
-            many => {
-                let Some(b) = self.selection_bounds() else {
-                    return;
-                };
-                let (w, h) = (b.width().max(1e-9), b.height().max(1e-9));
-                let mut key = many.to_vec();
-                key.sort();
-                self.pivots
-                    .several
-                    .insert(key, ((p.x - b.x0) / w, (p.y - b.y0) / h));
+        } else if !self.selection.is_empty() {
+            let Some(b) = self.selection_bounds() else { return };
+            let key = self.selection_pivot_key();
+            let uv = ((p.x - b.x0) / b.width().max(1e-9), (p.y - b.y0) / b.height().max(1e-9));
+            if let Some(value) = self.pivots.several.get_mut(key.as_ref()) {
+                *value = uv;
+            } else {
+                self.pivots.several.insert((*key).clone(), uv);
             }
         }
     }
 
-    /// The selection's centre of rotation goes back to its middle.
+    /// Reset the centre of rotation to the middle of the selection.
     pub fn reset_pivot(&mut self) {
-        match self.selection.as_slice() {
-            [] => {}
-            [one] => {
-                self.pivots.single.remove(one);
-            }
-            many => {
-                let mut key = many.to_vec();
-                key.sort();
-                self.pivots.several.remove(&key);
-            }
+        if let Some(id) = self.selection.single() {
+            self.pivots.single.remove(&id);
+        } else if !self.pivots.several.is_empty() && !self.selection.is_empty() {
+            let key = self.selection_pivot_key();
+            self.pivots.several.remove(key.as_ref());
         }
     }
 

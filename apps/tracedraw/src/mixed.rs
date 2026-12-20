@@ -215,16 +215,23 @@ pub fn mask_colors(mask: &Fill) -> Option<(tracedraw_core::Color, tracedraw_core
 }
 
 /// Which transparency settings differ across `ts`.
+#[cfg(test)]
 pub fn transparency_mixed(ts: &[ShapeTransparency]) -> Vec<TransparencyField> {
+    transparency_summary(ts.iter().cloned()).1
+}
+
+fn transparency_summary(
+    mut ts: impl Iterator<Item = ShapeTransparency>,
+) -> (Option<ShapeTransparency>, Vec<TransparencyField>) {
     let mut out = Vec::new();
-    let Some(first) = ts.first() else {
-        return out;
+    let Some(first) = ts.next() else {
+        return (None, out);
     };
     let fountain = |t: &ShapeTransparency| match &t.mask {
         Some(Fill::Fountain(f)) => Some((f.angle, f.kind)),
         _ => None,
     };
-    for t in &ts[1..] {
+    for t in ts {
         let mut push = |f| {
             if !out.contains(&f) {
                 out.push(f);
@@ -236,7 +243,7 @@ pub fn transparency_mixed(ts: &[ShapeTransparency]) -> Vec<TransparencyField> {
         if t.kind == 1 && first.kind == 1 && t.amount != first.amount {
             push(TransparencyField::Amount);
         }
-        if let (Some(a), Some(b)) = (fountain(first), fountain(t)) {
+        if let (Some(a), Some(b)) = (fountain(&first), fountain(&t)) {
             if a.0 != b.0 {
                 push(TransparencyField::MaskAngle);
             }
@@ -253,7 +260,7 @@ pub fn transparency_mixed(ts: &[ShapeTransparency]) -> Vec<TransparencyField> {
             }
         }
     }
-    out
+    (Some(first), out)
 }
 
 /// The fill and outline a shape is seen with: a text's characters' own
@@ -538,10 +545,15 @@ impl App {
 
     /// The transparency of each object the Transparency part changes.
     pub fn selection_transparency(&self) -> Vec<ShapeTransparency> {
-        self.selected_shapes()
-            .iter()
-            .map(ShapeTransparency::of)
-            .collect()
+        self.read_selection(|selected| selected.iter().map(|s| ShapeTransparency::of(s)).collect())
+    }
+
+    pub(crate) fn transparency_summary(
+        &self,
+    ) -> std::rc::Rc<(Option<ShapeTransparency>, Vec<TransparencyField>)> {
+        self.from_selection_refs("transparency.summary", |selected| {
+            transparency_summary(selected.iter().map(|s| ShapeTransparency::of(s)))
+        })
     }
 
     /// Show the selection's transparency in merge mode `want` while a
@@ -1210,6 +1222,22 @@ mod tests {
         assert!(app.live_merge_was.is_none());
         let (_, kind, _, _) = crate::ui::toolbar::transparency_state(&app);
         assert_eq!(kind, Some(0));
+    }
+
+    #[test]
+    fn transparency_summary_reuses_the_result_until_an_edit() {
+        let mut app = App::headless();
+        let (_, b) = two_rects(&mut app);
+        let before = app.transparency_summary();
+        assert!(before.1.is_empty());
+        assert!(std::rc::Rc::ptr_eq(&before, &app.transparency_summary()));
+        app.run(Command::SetOpacity {
+            shapes: vec![b],
+            opacity: 0.5,
+        });
+        let after = app.transparency_summary();
+        assert_eq!(after.0.as_ref(), app.selection_transparency().first());
+        assert_eq!(after.1, vec![TransparencyField::Kind]);
     }
 
     #[test]

@@ -104,7 +104,7 @@ jobs:
             $filters += @('a_middle_drag','a_release_after','undo_and_redo','selection_bounds','a_window_whose_first_frame')
           }
           if ($files -match '^apps/tracedraw/src/(app|selection_ids|shape_tool|contour_tool|saving|raster|text_follow)\.rs$|^\.github/workflows/maps-windows\.yml$') {
-            $filters += @('selection_ids::','mass_properties_','translated_layer_preview_','outline_index_requires_',
+            $filters += @('selection_ids::','mass_properties_','transparency_summary_','transform_docker::','tolerant_level_restore','the_nearest_covering_level','zoom_and_pan_can_borrow','cached_marks_','visited_pan_regions_','translated_layer_preview_','outline_index_requires_',
               'handle_hit_','contour_tool::','text_follow::','a_copy_of_an_object_inside_a_clip_frame',
               'saving::tests::','a_large_drawing_is_saved_off','zoom_fallback_moves_','selection_bounds','exact_zoom_return','four_k_zoom','a_release_after','a_full_first_preview_band')
             Invoke-ComponentTests tracedraw-core @('a_palette_change_and_an_undo_copy_no_objects')

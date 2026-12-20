@@ -86,7 +86,14 @@ impl SelectionIds {
         self.mask.is_some()
     }
 
-    pub(super) fn generation(&self) -> &Rc<()> {
+    pub(super) fn reversed_mask(&self) -> Option<impl Iterator<Item = ShapeId> + '_> {
+        if self.ids.get().is_some() {
+            return None;
+        }
+        Some(self.mask.as_ref()?.ordered(!self.reverse))
+    }
+
+    pub(crate) fn generation(&self) -> &Rc<()> {
         self.token.get_or_init(|| Rc::new(()))
     }
 
@@ -102,6 +109,23 @@ impl SelectionIds {
                 .filter(move |_| flat.is_none())
                 .flat_map(move |m| m.ordered(self.reverse)),
         )
+    }
+
+    fn materialize(&self) -> Vec<ShapeId> {
+        let mut ids = Vec::with_capacity(self.len());
+        ids.extend(self.ordered_ids());
+        ids
+    }
+
+    pub fn reverse(&mut self) {
+        self.token.take();
+        if let Some(ids) = self.ids.get_mut() {
+            ids.reverse();
+        } else if self.mask.is_some() {
+            self.reverse = !self.reverse;
+        } else {
+            self.mutable.reverse();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -198,7 +222,7 @@ impl std::ops::Deref for SelectionIds {
         if self.mask.is_none() {
             return &self.mutable;
         }
-        self.ids.get_or_init(|| self.ordered_ids().collect())
+        self.ids.get_or_init(|| self.materialize())
     }
 }
 
@@ -209,7 +233,7 @@ impl std::ops::DerefMut for SelectionIds {
             let ids = self
                 .ids
                 .take()
-                .unwrap_or_else(|| self.ordered_ids().collect());
+                .unwrap_or_else(|| self.materialize());
             self.mutable = ids;
             self.mask = None;
         }
@@ -271,6 +295,20 @@ mod tests {
             assert!(!ids.contains(&ShapeId(88)));
             assert!(!Rc::ptr_eq(&old, ids.generation()));
         }
+    }
+
+    #[test]
+    fn reversing_a_mask_preserves_compaction_and_invalidates_generation() {
+        let mut ids: SelectionIds = (0..1001).map(ShapeId).collect();
+        let old = ids.generation().clone();
+        ids.reverse();
+        assert!(!Rc::ptr_eq(&old, ids.generation()));
+        assert!(ids.ordered_ids().eq((0..1001).rev().map(ShapeId)));
+        assert!(ids.reversed_mask().unwrap().eq((0..1001).map(ShapeId)));
+        assert!(ids.ids.get().is_none());
+        assert_eq!(ids.as_slice().first(), Some(&ShapeId(1000)));
+        ids.reverse();
+        assert!(ids.ordered_ids().eq((0..1001).map(ShapeId)));
     }
 
     #[test]

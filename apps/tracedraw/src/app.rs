@@ -3516,6 +3516,7 @@ pub struct SelectedCache {
     shapes: std::cell::OnceCell<std::rc::Rc<Vec<Shape>>>,
     roots: std::cell::OnceCell<Option<Vec<SelectionRun>>>,
     mixed: std::cell::OnceCell<MixedSelection>,
+    whole_union: std::cell::Cell<Option<(u64, Rect)>>,
     /// Their visual bounds, once asked for.
     bounds: std::cell::RefCell<Option<SelectionBounds>>,
     /// Answers worked out from them, by name, once asked for (see
@@ -7493,6 +7494,7 @@ impl App {
             shapes: Default::default(),
             roots: Default::default(),
             mixed: Default::default(),
+            whole_union: Default::default(),
             bounds: Default::default(),
             derived: Default::default(),
         });
@@ -7546,8 +7548,31 @@ impl App {
             if ids.peek().is_none() {
                 return Some(runs);
             }
-            // Restart with a fresh run builder in the requested order.
+            // A fully reversed selection matches just its first ID in
+            // forward order. Avoid a position table for this case too.
+            let one = matches!(runs.as_slice(), [r] if r.end == r.first + 1);
             runs.clear();
+            if one {
+                if let Some(backward) = self.selection.reversed_mask() {
+                    let mut ids = backward.peekable();
+                    for (k, layer) in doc.all_layers().enumerate() {
+                        for (i, shape) in layer.shapes.iter().enumerate() {
+                            if ids.peek() == Some(&shape.id) {
+                                append(&mut runs, k, i);
+                                ids.next();
+                                if ids.peek().is_none() {
+                                    runs.reverse();
+                                    for run in &mut runs {
+                                        run.reverse = true;
+                                    }
+                                    return Some(runs);
+                                }
+                            }
+                        }
+                    }
+                    runs.clear();
+                }
+            }
         }
         // Keep the first root for each ID, including malformed duplicates.
         let mut positions: std::collections::HashMap<_, _> =
@@ -7726,7 +7751,13 @@ impl App {
         }
         if self.selection.len() >= 128 {
             if let Some(runs) = cache.roots.get_or_init(|| self.root_runs(&cache)) {
+                if let Some((font, rect)) = cache.whole_union.get() {
+                    if font == self.font_generation {
+                        return Some(rect);
+                    }
+                }
                 if let Some(rect) = self.whole_layer_union(runs) {
+                    cache.whole_union.set(Some((self.font_generation, rect)));
                     return Some(rect);
                 }
             }
@@ -7777,15 +7808,30 @@ impl App {
         if let Some(bounds) = cache.bounds.borrow().as_ref() {
             return bounds.clone();
         }
-        let bounds = self.read_selection(|refs| {
-            let mut union: Option<Rect> = None;
-            let boxes = refs.iter().map(|shape| {
-                let b = self.own_visual_bounds(shape);
-                union = Some(union.map_or(b, |u| u.union(b)));
-                b
-            }).collect();
-            SelectionBounds { boxes: std::rc::Rc::new(boxes), union }
-        });
+        let mut union: Option<Rect> = None;
+        let mut measure = |shape: &Shape| {
+            let b = self.own_visual_bounds(shape);
+            union = Some(union.map_or(b, |u| u.union(b)));
+            b
+        };
+        // Stream roots straight into the result, without a second array
+        // of references proportional to the number of selected objects.
+        let boxes = cache.roots.get_or_init(|| self.root_runs(&cache)).as_ref()
+            .and_then(|runs| {
+                let layers: Vec<_> = self.doc().all_layers().collect();
+                let mut boxes = Vec::with_capacity(self.selection.len());
+                for run in runs {
+                    let part = layers.get(run.layer)?.shapes.get(run.first..run.end)?;
+                    if run.reverse {
+                        boxes.extend(part.iter().rev().map(&mut measure));
+                    } else {
+                        boxes.extend(part.iter().map(&mut measure));
+                    }
+                }
+                Some(boxes)
+            })
+            .unwrap_or_else(|| self.read_selection(|refs| refs.iter().copied().map(measure).collect()));
+        let bounds = SelectionBounds { boxes: std::rc::Rc::new(boxes), union };
         *cache.bounds.borrow_mut() = Some(bounds.clone());
         bounds
     }
@@ -8650,6 +8696,7 @@ impl App {
     }
 
     fn install_selection(&mut self, ids: SelectionIds) {
+        self.selected_cache.get_mut().take();
         self.selection = ids;
         if let Some(id) = self.selection.single() {
             self.style_source = Some(id);
@@ -16181,6 +16228,11 @@ mod tests {
         assert_eq!(*refs, 132);
         let full = app.selection_bounds().expect("bounds");
         assert_eq!(app.layer_extents.borrow().unions.len(), 1);
+        {
+            let _busy = app.layer_extents.borrow_mut();
+            assert_eq!(app.selection_bounds(), Some(full));
+            assert!(app.selection_cache().bounds.borrow().is_none());
+        }
         assert!(app.cached_selected().is_none());
         let first = app.selection.ordered_ids().next().expect("first");
         app.select(vec![first]);
@@ -16192,6 +16244,10 @@ mod tests {
         assert_eq!(app.selection_bounds(), Some(full));
         assert!(app.cached_selected().is_none());
         assert_eq!(app.with_selected_roots(|refs| refs.last().map(|s| s.id)), Some(Some(first)));
+        assert!(app.selection.has_mask());
+        let boxes = app.selected_bounds();
+        assert_eq!(boxes.len(), 132);
+        assert_eq!(boxes.last(), Some(&app.own_visual_bounds(app.doc().shape(first).unwrap().1)));
     }
 
     #[test]

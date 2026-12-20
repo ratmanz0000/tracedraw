@@ -1672,6 +1672,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     // whole-page backdrop to avoid white gaps during zoom and pan (#2048).
     #[cfg(not(target_arch = "wasm32"))]
     let backdrop = if !direct_active
+        && !(strict_sharp && app.raster.borrow().cached_mosaic(view, painter.ctx().pixels_per_point(), rect).is_some())
         && preview.is_none()
         && no_focus
         && app.view_mode != crate::app::ViewMode::Pixels
@@ -1833,7 +1834,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             fallback.clear();
             hold_zoom = true;
         }
-        if !fallback.is_empty() && preview_ids.is_none() && app.text_edit.is_none()
+        if regions.is_empty() && !fallback.is_empty() && preview_ids.is_none() && app.text_edit.is_none()
             && matches!(app.drag, Drag::None)
             && *ATOMIC_ZOOM.get_or_init(|| std::env::var_os("TRACEDRAW_ATOMIC_ZOOM").is_some_and(|v| v == "1"))
         {
@@ -1852,7 +1853,8 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             covered.push(visible);
         }
         let live = preview_ids.as_ref().is_some_and(|(ids, _)| !ids.is_empty());
-        let complete = (remember || live) && outside(rect, &covered).is_empty();
+        let complete = covered.iter().any(|r| r.contains_rect(rect))
+            || ((remember || live) && outside(rect, &covered).is_empty());
         if remember && complete {
             raster.remember_mosaic_clips(*view, rect, clips);
         }
@@ -1860,7 +1862,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         live_ready = live && complete;
         // A move preview switches as a whole, not a strip at a time.
         let mut strip_submitted = false;
-        if let Some((tex, at, bands)) = (preview_ids.is_none() && !hold_zoom)
+        if let Some((tex, at, bands)) = (preview_ids.is_none() && !hold_zoom && !complete)
             .then(|| raster.incoming(view, ppp)).flatten()
         {
             for band in bands {
@@ -1878,7 +1880,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         if preview_ids.is_none() && crate::raster::edge_trace_enabled() {
             raster.trace_strict_edge(rect, &covered, strip_submitted);
         }
-        for (tex, at, band) in raster.zoom_band_fallbacks(*view).take_while(|_| !hold_zoom) {
+        for (tex, at, band) in raster.zoom_band_fallbacks(*view).take_while(|_| !hold_zoom && !complete) {
             let visible = band.intersect(rect);
             if !visible.is_positive() {
                 continue;
@@ -1888,7 +1890,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             }
             covered.push(visible);
         }
-        for (tex, at) in fallback {
+        for (tex, at) in fallback.into_iter().take_while(|_| !complete) {
             let visible = at.intersect(rect);
             for part in outside(visible, &covered) {
                 painter.with_clip_rect(part).image(tex, at, raster.picture_uv(tex), Color32::WHITE);

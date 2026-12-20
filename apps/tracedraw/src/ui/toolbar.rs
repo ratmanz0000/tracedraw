@@ -3099,16 +3099,16 @@ pub(crate) type TransparencyState = (
 /// Uniform, the bar widened and moved the list out from under the
 /// pointer, and the preview went on and off (#5181).
 pub(crate) fn transparency_state(app: &App) -> TransparencyState {
-    use crate::mixed::{transparency_mixed, TransparencyField as F};
+    use crate::mixed::TransparencyField as F;
     if app.live_merge.is_some() {
         if let Some(was) = &app.live_merge_was {
             return was.clone();
         }
     }
-    let ts = app.selection_transparency();
-    let mixed = transparency_mixed(&ts);
-    let has_selection = !ts.is_empty();
-    let (set, current) = match ts.first() {
+    let summary = app.transparency_summary();
+    let (first, mixed) = summary.as_ref();
+    let has_selection = first.is_some();
+    let (set, current) = match first {
         Some(t) => {
             let mut set = app.transparency_default.clone();
             if t.kind >= 1 {
@@ -3128,7 +3128,7 @@ pub(crate) fn transparency_state(app: &App) -> TransparencyState {
         }
         None => (app.transparency_default.clone(), Some(0)),
     };
-    (set, current, mixed, has_selection)
+    (set, current, mixed.clone(), has_selection)
 }
 
 /// `f` in a row of its own when `stacked`, else straight in `ui`.

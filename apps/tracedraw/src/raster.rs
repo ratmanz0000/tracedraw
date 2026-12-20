@@ -568,22 +568,31 @@ impl Level {
     }
 }
 
+/// Exact return needs the texture. Keep CPU seeds for subsequent pans
+/// only when the retained pictures fit together.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_optional_pixels<'a>(
+    levels: impl Iterator<Item = &'a mut Level>,
+    total: &mut u128,
+    budget: u64,
+) {
+    for level in levels {
+        if *total <= u128::from(budget) {
+            break;
+        }
+        let before = level.bytes;
+        level.discard_cpu_pixels();
+        *total -= u128::from(before - level.bytes);
+    }
+}
+
 /// Evict from the front without asking the texture manager for sizes again.
 fn trim_kept_levels(levels: &mut Vec<Level>, max_count: usize, max_bytes: u64) {
     let excess = levels.len().saturating_sub(max_count);
     levels.drain(..excess);
     let mut bytes: u128 = levels.iter().map(|level| u128::from(level.bytes)).sum();
     #[cfg(not(target_arch = "wasm32"))]
-    for level in levels.iter_mut() {
-        if bytes <= u128::from(max_bytes) {
-            break;
-        }
-        // The texture is enough for an exact return. Give up the oldest
-        // optional CPU copies before evicting a resident picture.
-        let before = level.bytes;
-        level.discard_cpu_pixels();
-        bytes -= u128::from(before - level.bytes);
-    }
+    release_optional_pixels(levels.iter_mut(), &mut bytes, max_bytes);
     while bytes > u128::from(max_bytes) && !levels.is_empty() {
         bytes -= u128::from(levels.remove(0).bytes);
     }
@@ -793,12 +802,22 @@ pub(crate) fn allow_spare_scene(ctx: &Context) -> bool {
     { let _ = ctx; true }
 }
 
+// A twofold enlargement and a twofold reduction have the same scale
+// distance. Prefer the higher resolution source when distances tie.
+fn zoom_distance(source: f32, wanted: f32) -> f32 {
+    if source > 0.0 && wanted > 0.0 && source.is_finite() && wanted.is_finite() {
+        (source / wanted).max(wanted / source)
+    } else {
+        f32::INFINITY
+    }
+}
+
 /// Which of the pictures (their zoom and the part of the page they show,
 /// page mm) to show for a view at `zoom` showing `visible`: among those
 /// that cover all of it, the nearest in zoom; `None` when none does
 /// (#3894).
 fn nearest_level(
-    pictures: &[(f32, tracedraw_core::geometry::Rect)],
+    pictures: impl IntoIterator<Item = (f32, tracedraw_core::geometry::Rect)>,
     zoom: f32,
     visible: tracedraw_core::geometry::Rect,
 ) -> Option<usize> {
@@ -809,15 +828,13 @@ fn nearest_level(
             && r.x1 >= visible.x1 - slack
             && r.y1 >= visible.y1 - slack
     };
-    pictures
-        .iter()
-        .enumerate()
-        .filter(|(_, (z, r))| *z > 0.0 && zoom > 0.0 && covers(r))
-        .min_by(|a, b| {
-            let d = |z: f32| (z / zoom).ln().abs();
-            d(a.1 .0).total_cmp(&d(b.1 .0))
+    pictures.into_iter().enumerate()
+        .filter_map(|(i, (z, area))| {
+            let score = zoom_distance(z, zoom);
+            (score.is_finite() && covers(&area)).then_some((i, score, z))
         })
-        .map(|(i, _)| i)
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)))
+        .map(|(i, _, _)| i)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -5858,7 +5875,7 @@ impl Raster {
         if self.strict_pan || self.levels.is_empty() || view.zoom <= 0.0 {
             return None;
         }
-        let distance = |zoom: f32| (zoom / view.zoom).max(view.zoom / zoom);
+        let distance = |zoom: f32| zoom_distance(zoom, view.zoom);
         let mut best = self.sharp_frame.as_ref().map_or(f32::INFINITY, |f| distance(f.view.zoom));
         if let Some(current) = self.key.as_ref().filter(|k| k.same_but_view(key, true)) {
             best = best.min(distance(current.zoom));
@@ -6114,10 +6131,18 @@ impl Raster {
                     a.x.max(b.x),
                     a.y.max(b.y),
                 );
-                let mut pictures = vec![(cur.zoom, cur_rect)];
-                pictures.extend(self.levels.iter().map(|l| (l.key.zoom, l.page_rect)));
-                if let Some(i) = nearest_level(&pictures, view.zoom, visible).filter(|i| *i > 0) {
-                    let l = &self.levels[i - 1];
+                let target = self.requested_picture.as_ref().unwrap_or(cur);
+                let pictures = std::iter::once((cur.zoom, cur_rect)).chain(
+                    self.levels.iter().map(|level| {
+                        // Preserve indices, but never show a different revision,
+                        // proof mode or a fragment as a complete picture.
+                        let usable = level.key.same_but_view(target, true)
+                            && level.other_textures().next().is_none();
+                        (if usable { level.key.zoom } else { 0.0 }, level.page_rect)
+                    }),
+                );
+                if let Some(i) = nearest_level(pictures, view.zoom, visible).filter(|i| *i > 0) {
+                    let l = self.levels.get(i - 1)?;
                     return Some((l.texture.id(), view.rect_to_screen(l.page_rect)));
                 }
             }
@@ -6319,10 +6344,7 @@ impl Raster {
             if let (Some(old), Some(k), Some(r)) =
                 (self.texture.take(), self.key.take(), self.page_rect)
             {
-                if !self.parked_texture_id(old.id()) {
-                    let level = self.parked_front_texture(k, old, r);
-                    self.levels.push(level);
-                }
+                self.park_whole_picture(k, old, r);
             }
         }
         if let Some(incoming) = incoming {
@@ -6679,6 +6701,23 @@ impl Raster {
         })
     }
 
+    // Keep one complete picture per exact view. A mosaic with the same
+    // primary key can cover other regions and must remain independent.
+    fn park_whole_picture(&mut self, key: Key, texture: TextureHandle, area: tracedraw_core::geometry::Rect) {
+        if self.parked_texture_id(texture.id()) {
+            return;
+        }
+        self.levels.retain(|old| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if old.committed_viewport || old.other_textures().next().is_some() {
+                return true;
+            }
+            old.page_rect != area || old.key != key
+        });
+        let entry = self.parked_front_texture(key, texture, area);
+        self.levels.push(entry);
+    }
+
     fn parked_front_texture(&mut self, key: Key, texture: TextureHandle, rect: tracedraw_core::geometry::Rect) -> Level {
         let level = self.parked_texture(key, texture, rect);
         #[cfg(not(target_arch = "wasm32"))]
@@ -6762,25 +6801,22 @@ impl Raster {
                 RetentionBudget::Reduced => KEPT_TEXTURE_BYTES / 2,
                 RetentionBudget::Shared => KEPT_TEXTURE_BYTES * 2,
             };
-            // A parked 4K mosaic can fit by itself after dropping CPU seeds.
-            // Keep its exact GPU coverage even when the pressure budget is small.
-            if self.retention_budget == RetentionBudget::Reduced {
-                for level in &mut self.levels {
-                    if !level.pieces.is_empty() && level.bytes > max_bytes {
-                        let original = level.bytes;
-                        level.discard_cpu_pixels();
-                        if edge_trace_enabled() {
-                            log::info!(target: "tracedraw::edge_trace", "parked zoom dropped CPU pixels zoom={:.4} bytes_before={original} bytes_after={} budget={max_bytes}", level.key.zoom, level.bytes);
-                        }
-                    }
-                }
-            }
-            if self.extreme_underlay {
-                self.trim_underlay_pan(max_bytes);
-            }
             let mut bytes: u128 = self.levels.iter().chain(&self.pan_regions)
                 .map(|level| u128::from(level.bytes))
                 .sum();
+            // Drop optional pan seeds before zoom seeds. Do this before
+            // computing the space left for pan textures in the underlay.
+            release_optional_pixels(
+                self.pan_regions.iter_mut().chain(self.levels.iter_mut()),
+                &mut bytes,
+                max_bytes,
+            );
+            if self.extreme_underlay {
+                self.trim_underlay_pan(max_bytes);
+                bytes = self.levels.iter().chain(&self.pan_regions)
+                    .map(|level| u128::from(level.bytes))
+                    .sum();
+            }
             while bytes > u128::from(max_bytes)
                 || self.levels.len() + self.pan_regions.len() > ZOOM_PICTURES_KEPT + PAN_PICTURES_KEPT
             {
@@ -6916,7 +6952,7 @@ impl Raster {
     /// to a zoom it showed): made the picture shown, the one it replaces
     /// kept in its place (#3894). True when there was one.
     fn back_to_level(&mut self, key: &Key) -> bool {
-        let Some(i) = self.levels.iter().position(|l| {
+        let Some(i) = self.levels.iter().rposition(|l| {
             #[cfg(not(target_arch = "wasm32"))]
             if l.other_textures().next().is_some() {
                 // A fragment cannot restore the whole view on its own.
@@ -6933,6 +6969,11 @@ impl Raster {
                 "restore level ms={} zoom={} offset={:?}", edge_trace_ms(), key.zoom, key.offset);
         }
         // A tolerant view match must still record the exact requested view.
+        #[cfg(not(target_arch = "wasm32"))]
+        if level.key.offset != key.offset || level.key.zoom != key.zoom {
+            // A tolerated display offset is not an exact pixel grid for edits.
+            level.pixels = None;
+        }
         level.key = key.clone();
         self.restore_level(level);
         true
@@ -6942,15 +6983,22 @@ impl Raster {
         if let (Some(t), Some(k), Some(r)) = (self.texture.take(), self.key.take(), self.page_rect)
         {
             if !self.picture_failed && k.same_cache_family(&level.key, true) {
-                let entry = self.parked_front_texture(k, t, r);
-                self.levels.push(entry);
+                self.park_whole_picture(k, t, r);
             }
         }
         self.trim_retained_textures();
         self.picture_failed = false;
-        self.texture = Some(level.texture);
         #[cfg(not(target_arch = "wasm32"))]
-        { self.pan_pixels = None; }
+        {
+            // A whole stable picture can seed the next pan after a zoom
+            // return. Never treat a mosaic fragment as a full CPU image.
+            self.pan_pixels = level.pixels.filter(|image| {
+                !level.committed_viewport
+                    && image.size == [level.key.size.0 as usize, level.key.size.1 as usize]
+                    && self.wants_pan_seed(&level.key, Some(level.page_rect), image.pixels.len() as u64, true)
+            }).map(|image| (image, true));
+        }
+        self.texture = Some(level.texture);
         self.page_rect = Some(level.page_rect);
         self.key = Some(level.key);
         self.shown_fine = false;
@@ -8122,6 +8170,60 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn exact_zoom_return_drops_optional_pixels_before_evicting_a_texture() {
+        let ctx = Context::default();
+        let doc = Document::new("return", Size::new(100.0, 50.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        for (pressure, budget) in [
+            (RetentionBudget::Reduced, KEPT_TEXTURE_BYTES / 2),
+            (RetentionBudget::Shared, KEPT_TEXTURE_BYTES * 2),
+        ] {
+            let mut raster = Raster::default();
+            pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+            let key = raster.key.clone().expect("picture key");
+            let page = raster.page_rect.expect("page");
+            raster.retention_budget = pressure;
+            for _ in 0..2 {
+                let image = ColorImage::filled([1, 1], egui::Color32::WHITE);
+                let handle = ctx.load_texture("retained", image.clone(), TextureOptions::LINEAR);
+                let mut level = raster.parked_texture(key.clone(), handle, page);
+                level.bytes = budget / 2 + 2;
+                level.pixels = Some(std::sync::Arc::new(image));
+                raster.levels.push(level);
+            }
+            raster.trim_retained_textures();
+            assert_eq!(raster.levels.len(), 2);
+            assert!(raster.levels[0].pixels.is_none());
+            assert!(raster.levels[1].pixels.is_some());
+            assert_eq!(raster.levels.iter().map(|l| l.bytes).sum::<u64>(), budget);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn exact_zoom_return_replaces_duplicate_whole_pictures_only() {
+        let ctx = Context::default();
+        let doc = Document::new("replace", Size::new(100.0, 50.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+        let key = raster.key.clone().expect("key");
+        let page = raster.page_rect.expect("page");
+        let make = || ctx.load_texture("whole", ColorImage::filled([1, 1], egui::Color32::WHITE), CANVAS_FILTER);
+        raster.park_whole_picture(key.clone(), make(), page);
+        let mut mosaic = raster.parked_texture(key.clone(), make(), page);
+        mosaic.committed_viewport = true;
+        raster.levels.push(mosaic);
+        let replacement = make();
+        let id = replacement.id();
+        raster.park_whole_picture(key, replacement, page);
+        assert_eq!(raster.levels.len(), 2);
+        assert!(raster.levels[0].committed_viewport);
+        assert_eq!(raster.levels[1].texture.id(), id);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn tolerant_level_restore_records_the_requested_offset() {
         let ctx = Context::default();
         let doc = Document::new("restore", Size::new(100.0, 50.0));
@@ -8130,6 +8232,17 @@ mod tests {
         pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
         let mut key = raster.key.clone().expect("picture key");
         let texture = raster.texture.take().expect("texture");
+        raster.main_viewport = Some(screen);
+        let pixels = std::sync::Arc::new(ColorImage::filled(
+            [key.size.0 as usize, key.size.1 as usize], egui::Color32::WHITE,
+        ));
+        raster.pan_pixels = Some((pixels.clone(), true));
+        let entry = raster.parked_front_texture(key.clone(), texture, raster.page_rect.expect("page"));
+        raster.pan_pixels = None;
+        raster.levels.push(entry);
+        assert!(raster.back_to_level(&key));
+        assert!(raster.pan_pixels.as_ref().is_some_and(|(p, stable)| *stable && std::sync::Arc::ptr_eq(p, &pixels)));
+        let texture = raster.texture.take().expect("restored texture");
         let entry = raster.parked_texture(key.clone(), texture, raster.page_rect.expect("page"));
         raster.levels.push(entry);
         key.offset.x += 0.005;
@@ -11189,10 +11302,12 @@ mod tests {
             (2.0, R::new(5.0, 5.0, 60.0, 45.0)),
             (3.9, R::new(20.0, 20.0, 30.0, 30.0)),
         ];
+        assert_eq!(nearest_level([(1.0, visible), (4.0, visible)], 2.0, visible), Some(1));
+        assert_eq!(nearest_level([(f32::NAN, visible)], 2.0, visible), None);
         // 3.9 is nearest to 4 but shows too little; 2 covers it all.
-        assert_eq!(nearest_level(&pictures, 4.0, visible), Some(1));
-        assert_eq!(nearest_level(&pictures, 1.2, visible), Some(0));
-        assert_eq!(nearest_level(&pictures[2..], 4.0, visible), None);
+        assert_eq!(nearest_level(pictures, 4.0, visible), Some(1));
+        assert_eq!(nearest_level(pictures, 1.2, visible), Some(0));
+        assert_eq!(nearest_level(pictures[2..].iter().copied(), 4.0, visible), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

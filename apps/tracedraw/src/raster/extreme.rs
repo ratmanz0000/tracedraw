@@ -164,6 +164,13 @@ fn cached_marks_prefer_native_scale_before_newer_reprojections() {
 fn fill_cached_marks(
     background: &mut Vec<Piece>, marks_start: usize, raster: &Raster, view: &View, ppp: f32, rect: Rect,
 ) {
+    cached_marks(background, marks_start, raster, view, ppp, rect, false);
+}
+
+fn cached_marks(
+    background: &mut Vec<Piece>, marks_start: usize, raster: &Raster, view: &View, ppp: f32,
+    rect: Rect, exact_only: bool,
+) {
     if raster.pan_regions.is_empty() && raster.levels.is_empty() {
         return;
     }
@@ -185,7 +192,7 @@ fn fill_cached_marks(
             return None;
         }
         let at = super::exact_placement(&level.key, key, level.page_rect, view, ppp)
-            .unwrap_or_else(|| view.rect_to_screen(level.page_rect));
+            .or_else(|| (!exact_only).then(|| view.rect_to_screen(level.page_rect)))?;
         (at.is_finite() && at.intersect(rect).is_positive())
             .then(|| Piece { id: level.texture.id(), at, clip: rect, uv: full })
     });
@@ -236,6 +243,25 @@ fn cached_marks_fill_only_the_exposed_strip_before_the_plain_bitmap() {
 // Give completed native strips priority over projected older pictures.
 // Only subtract from the same plane. Transparent marks still need the
 // bitmap below them, and must never be blended with their older copy.
+fn native_coverage(
+    layer: &Raster, pieces: &mut Vec<Piece>, view: &View, ppp: f32, viewport: Rect, primary: TextureId,
+) -> Vec<Rect> {
+    let start = pieces.len();
+    let mut ready = native_strips(layer, pieces, view, ppp, viewport);
+    // A stretched primary would hide native tiles before gap filling runs.
+    let key = if layer.texture.as_ref().is_some_and(|t| t.id() == primary) {
+        layer.key.as_ref()
+    } else {
+        layer.levels.iter().find(|l| l.texture.id() == primary).map(|l| &l.key)
+    };
+    if !key.is_some_and(|k| k.zoom == view.zoom && k.ppp == ppp && !k.draft) {
+        let before = pieces.len();
+        cached_marks(pieces, start, layer, view, ppp, viewport, true);
+        ready.extend(pieces.iter().skip(before).map(|piece| piece.clip));
+    }
+    ready
+}
+
 fn native_strips(
     layer: &Raster, pieces: &mut Vec<Piece>, view: &View, ppp: f32, viewport: Rect,
 ) -> Vec<Rect> {
@@ -1569,7 +1595,7 @@ impl Direct {
             }
             if let Some((tex, at)) = picture {
                 let at = detail.align_pan_picture(tex, at, view, ppp);
-                let ready = native_strips(detail, &mut background, view, ppp, rect);
+                let ready = native_coverage(detail, &mut background, view, ppp, rect, tex);
                 let covered = detail.paint_other_pieces(tex, view, ppp, rect, &ready, |id, at, clip| {
                     background.push(Piece { id, at, clip, uv: detail.picture_uv(id) });
                 });
@@ -1757,7 +1783,7 @@ impl Direct {
             let at = raster.align_pan_picture(tex, at, view, ppp);
             // A reused pan can have multiple textures. Paint each pixel only
             // once, otherwise translucent edges darken at strip boundaries.
-            let ready = native_strips(raster, &mut background, view, ppp, rect);
+            let ready = native_coverage(raster, &mut background, view, ppp, rect, tex);
             let covered = raster.paint_other_pieces(tex, view, ppp, rect, &ready, |id, at, clip| {
                 background.push(Piece {
                     id,
@@ -2287,6 +2313,11 @@ mod tests {
         raster.levels.push(level);
         let bitmap = Piece { id: TextureId::Managed(999), at: rect, clip: rect, uv: rect };
         let mut pieces = vec![bitmap];
+        let stale = TextureId::Managed(998);
+        assert!(native_coverage(&raster, &mut pieces, &view, 2., rect, stale).is_empty());
+        assert_eq!(native_coverage(&raster, &mut pieces, &view, 1., rect, stale), vec![rect]);
+        assert_eq!(pieces[1].id, texture.id());
+        pieces.truncate(1);
         fill_cached_marks(&mut pieces, 1, &raster, &view, 1., rect);
         assert_eq!(pieces.len(), 2);
         assert_eq!(pieces[1].id, texture.id());

@@ -31,7 +31,9 @@ use crate::ui::propbar::{origin_point, pic_button, Pic};
 use crate::ui::tips::RichTip;
 use egui::{Color32, Rect, Sense, Stroke, Ui, Vec2};
 use tracedraw_core::geometry::{Affine, Point, Rect as PageRect, Vec2 as PageVec};
-use tracedraw_core::{Command, ShapeId};
+use tracedraw_core::Command;
+#[cfg(test)]
+use tracedraw_core::ShapeId;
 
 /// A face of an isometric cube an object can be set on (Skew page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +217,7 @@ pub struct TransformForm {
     pub pivot: Option<Point>,
     /// The selection, its bounds and its moved centre of rotation the
     /// absolute fields were last filled from.
-    synced: Option<(Vec<ShapeId>, PageRect, Option<Point>)>,
+    synced: Option<(std::rc::Rc<()>, PageRect, Option<Point>, Point)>,
 }
 
 impl Default for TransformForm {
@@ -288,17 +290,18 @@ impl TransformForm {
 
     /// Fill the absolute fields from the selection when it or its bounds
     /// changed since the last time.
-    pub fn sync(&mut self, selection: &[ShapeId], bounds: Option<PageRect>, origin: Point) {
+    pub fn sync(&mut self, selection: &crate::app::SelectionIds, bounds: Option<PageRect>, origin: Point) {
         let Some(b) = bounds else {
             self.synced = None;
             return;
         };
-        if self.synced.as_ref().is_some_and(|(ids, sb, pv)| {
-            ids.as_slice() == selection && *sb == b && *pv == self.pivot
+        if self.synced.as_ref().is_some_and(|(token, sb, pv, old_origin)| {
+            std::rc::Rc::ptr_eq(token, selection.generation())
+                && *sb == b && *pv == self.pivot && *old_origin == origin
         }) {
             return;
         }
-        self.synced = Some((selection.to_vec(), b, self.pivot));
+        self.synced = Some((selection.generation().clone(), b, self.pivot, origin));
         let a = origin_point(b, self.anchor);
         if !self.relative_position {
             self.position = [a.x - origin.x, a.y - origin.y];
@@ -739,11 +742,10 @@ fn label(ui: &mut Ui, key: &str) {
 pub fn transformations(app: &mut App, ui: &mut Ui) {
     let bounds = target_bounds(app);
     let origin = app.ruler_origin();
-    let selection = app.selection.clone();
     app.transform.pivot = app
         .moved_rotation_center()
         .or_else(|| app.guide_rotation_center());
-    app.transform.sync(&selection, bounds, origin);
+    app.transform.sync(&app.selection, bounds, origin);
     let has = bounds.is_some();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -1186,9 +1188,8 @@ mod tests {
     /// centre of rotation, then fill the absolute fields.
     fn frame_sync(app: &mut App) {
         app.transform.pivot = app.moved_rotation_center();
-        let sel = app.selection.clone();
         let (b, o) = (app.selection_bounds(), app.ruler_origin());
-        app.transform.sync(&sel, b, o);
+        app.transform.sync(&app.selection, b, o);
     }
 
     #[test]
@@ -1248,6 +1249,23 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_multi_selection_pivot_updates_the_cached_key() {
+        let mut app = App::headless();
+        let a = square(&mut app);
+        let b = square(&mut app);
+        app.select(vec![a, b]);
+        let center = app.selection_bounds().expect("bounds").center();
+        app.set_pivot(center);
+        let moved = Point::new(center.x + 1.0, center.y);
+        app.set_pivot(moved);
+        assert_eq!(app.pivots.several.len(), 1);
+        app.select(vec![b, a]);
+        assert!((app.moved_rotation_center().expect("pivot") - moved).hypot() < 1e-6);
+        app.reset_pivot();
+        assert!(app.moved_rotation_center().is_none());
+    }
+
+    #[test]
     fn absolute_fields_follow_the_selection() {
         let mut app = App::headless();
         square(&mut app);
@@ -1264,6 +1282,9 @@ mod tests {
         form.position = [1.0, 1.0];
         form.sync(&app.selection, app.selection_bounds(), origin);
         assert_eq!(form.position, [1.0, 1.0]);
+        let shifted = Point::new(origin.x + 1.0, origin.y);
+        form.sync(&app.selection, app.selection_bounds(), shifted);
+        assert_eq!(form.position, [10.0 - shifted.x, 20.0 - shifted.y]);
         form.resync();
         form.sync(&app.selection, app.selection_bounds(), origin);
         assert_eq!(form.position, [10.0 - origin.x, 20.0 - origin.y]);
@@ -1301,17 +1322,15 @@ mod tests {
             })
             .expect("shape");
         app.select(vec![tall]);
-        let selection = app.selection.clone();
-        app.transform
-            .sync(&selection, app.selection_bounds(), origin);
+        let bounds = app.selection_bounds();
+        app.transform.sync(&app.selection, bounds, origin);
         assert_eq!(app.transform.position, [0.0, 40.0]);
         // ...until a value is typed.
         app.transform.position = [3.0, 3.0];
         app.transform.typed_position();
         square(&mut app);
-        let selection = app.selection.clone();
-        app.transform
-            .sync(&selection, app.selection_bounds(), origin);
+        let bounds = app.selection_bounds();
+        app.transform.sync(&app.selection, bounds, origin);
         assert_eq!(app.transform.position, [3.0, 3.0]);
         // With Relative position off the boxes are points again.
         app.transform.relative_position = false;
