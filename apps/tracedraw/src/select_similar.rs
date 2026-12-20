@@ -249,19 +249,22 @@ impl App {
     /// unlocked layers neither locked nor holding a locked object (the
     /// contents only while a clip frame's are edited).
     pub fn selectable_ids(&self) -> Vec<ShapeId> {
+        self.selectable_roots().collect()
+    }
+
+    pub(crate) fn selectable_roots(&self) -> impl Iterator<Item = ShapeId> + '_ {
         // Resolve the active layer once, before walking the spread.
         let across = self.settings.edit_across_layers;
         let active = if across { None } else { self.active_layer() };
         self.page_layers()
             .into_iter()
-            .filter(|l| !l.locked && (across || active == Some(l.id)))
+            .filter(move |l| !l.locked && (across || active == Some(l.id)))
             .flat_map(|l| &l.shapes)
             // A locked object is never taken, nor a group holding one,
             // which would carry it along (#2901).
             .filter(|s| !holds_locked(s))
             .map(|s| s.id)
-            .filter(|id| !self.outside_clip_edit(*id))
-            .collect()
+            .filter(move |id| !self.outside_clip_edit(*id))
     }
 
     /// Edit > Select All > Text and a double click on the Text tool

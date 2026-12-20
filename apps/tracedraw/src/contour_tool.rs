@@ -594,8 +594,11 @@ impl App {
                 }
                 ShapeKind::ClipFrame { frame, .. } => walk(frame, t, id, p, tol, best),
                 _ => {
-                    let mut placed = s.clone();
-                    placed.transform = t;
+                    // Top-level objects are already in page coordinates.
+                    let mut placed = std::borrow::Cow::Borrowed(s);
+                    if parent != tracedraw_core::geometry::Affine::IDENTITY {
+                        placed.to_mut().transform = t;
+                    }
                     // Far objects are passed by their box.
                     if !placed.bounds().inflate(tol, tol).contains(p) {
                         return;
@@ -677,7 +680,7 @@ impl App {
         }
         st.offset = (d / st.steps.max(1) as f64).max(0.01);
         self.contour = st.clamped();
-        if self.selection != vec![dd.id] {
+        if self.selection.single() != Some(dd.id) {
             self.select(vec![dd.id]);
         }
         let e = self.contour.effect();
@@ -788,6 +791,22 @@ mod tests {
     /// A contour dragged onto the edge of a neighbouring object stops on
     /// it: it reaches as far as that edge lies from the object (#4084: it
     /// ran past the edge). Away from any edge the drag sets it as before.
+    #[test]
+    fn contour_snap_skips_the_source_and_distant_objects() {
+        let mut app = App::headless();
+        let id = square(&mut app);
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(200.0, 0.0, 220.0, 20.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("neighbour");
+        assert_eq!(app.contour_edge_near(id, Point::new(20.0, 10.0)), None);
+        let edge = Point::new(200.0, 10.0);
+        let hit = app.contour_edge_near(id, edge).expect("edge");
+        assert!((hit - edge).hypot() < 1e-6);
+    }
+
     #[test]
     fn a_contour_dragged_to_a_neighbour_stops_on_its_edge() {
         let mut app = App::headless();

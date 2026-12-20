@@ -155,7 +155,7 @@ impl App {
                 _ => {}
             }
         }
-        let tables = self.from_selection("selected_tables", |shapes| {
+        let tables = self.from_selection_refs("selected_tables", |shapes| {
             let mut out = Vec::new();
             for shape in shapes {
                 walk(shape, &mut out);
@@ -1075,7 +1075,7 @@ impl App {
         let set = self.table_ui.border_set;
         if self.table_edit.is_none() && set != BorderSet::All {
             return self
-                .from_selection(set.key(), |_| t.whole_table_border(set).cloned())
+                .from_selection_refs(set.key(), |_| t.whole_table_border(set).cloned())
                 .as_ref()
                 .clone();
         }

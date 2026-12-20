@@ -3890,24 +3890,12 @@ fn target_layers(app: &App, clicked: LayerId) -> Vec<LayerId> {
 /// Shared by the menu and its action. Stop at the first eligible shape
 /// when checking availability. A locked descendant also locks its container.
 fn layer_objects<'a>(app: &App, layer: &'a Layer, page: usize) -> impl Iterator<Item = ShapeId> + 'a {
-    fn unlocked(shape: &Shape) -> bool {
-        if shape.locked {
-            return false;
-        }
-        match &shape.kind {
-            ShapeKind::Group { children } => children.iter().all(unlocked),
-            ShapeKind::ClipFrame { frame, contents } => {
-                unlocked(frame) && contents.iter().all(unlocked)
-            }
-            _ => true,
-        }
-    }
     let enabled = layer.visible && !layer.locked && app.doc().layer_shows_on(layer, page);
     enabled
         .then_some(layer)
         .into_iter()
         .flat_map(|l| &l.shapes)
-        .filter(|s| s.visible && unlocked(s))
+        .filter(|s| s.visible && !crate::select_similar::holds_locked(s))
         .map(|s| s.id)
 }
 
@@ -3931,23 +3919,26 @@ fn select_layer_objects(app: &mut App, layer: LayerId) -> bool {
     // Keep explicit selections across ordinary pages, but test each
     // shared layer against the page reached by the clicked range.
     let page = app.page_index();
-    let mut ids: Vec<ShapeId> = Vec::new();
-    if let Some(mut pending) = aimed {
-        for l in app.doc().all_layers() {
-            if pending.remove(&l.id) {
-                ids.extend(layer_objects(app, l, page));
-                if pending.is_empty() {
-                    break;
+    let ids: crate::app::SelectionIds = if let Some(mut pending) = aimed {
+        app.doc().all_layers()
+            .scan(&mut pending, |remaining, layer| {
+                if remaining.is_empty() {
+                    return None;
                 }
-            }
-        }
-    } else if let Ok(l) = app.doc().layer(layer) {
-        ids.extend(layer_objects(app, l, page));
-    }
+                Some(remaining.remove(&layer.id).then_some(layer))
+            })
+            .flatten()
+            .flat_map(|l| layer_objects(app, l, page))
+            .collect()
+    } else {
+        app.doc().layer(layer).into_iter()
+            .flat_map(|l| layer_objects(app, l, page))
+            .collect()
+    };
     app.picked_layer = Some(layer);
     app.selected_layers.clear();
     let any = !ids.is_empty();
-    app.select_unlocked_roots(ids);
+    app.select_layer_roots(ids);
     any
 }
 

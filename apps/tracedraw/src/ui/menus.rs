@@ -5070,9 +5070,9 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         // the one round it (#4110).
         let edited = app.clip_frame_edit.as_ref().map(|(f, _)| *f);
         let inner = clip_editing
-            && app.selected_rc().iter().any(|s| {
+            && app.read_selection(|refs| refs.iter().any(|s| {
                 matches!(s.kind, ShapeKind::ClipFrame { .. }) && Some(s.id) != edited
-            });
+            }));
         if (!editing || inner || invoke::active())
             && item(
                 ui,
@@ -5083,11 +5083,9 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         {
             app.edit_clip_frame();
         }
-        let locked = app
-            .selected_rc()
-            .iter()
+        let locked = is_clip && app.read_selection(|refs| refs.iter()
             .filter(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
-            .all(|s| app.clip_frame_locked(s.id));
+            .all(|s| app.clip_frame_locked(s.id)));
         if check(ui, "menu.object.clip_frame_lock", "", is_clip && locked) && is_clip {
             app.toggle_clip_frame_lock();
         }
@@ -5096,17 +5094,15 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         sep(ui);
         for (key, mode) in CLIP_FIT_ROWS {
             if item(ui, key, "", is_clip && !editing) {
-                let clips: Vec<_> = app.selected_rc().iter().map(|s| s.id).collect();
+                let clips: Vec<_> = app.read_selection(|refs| refs.iter().map(|s| s.id).collect());
                 app.fit_clips_contents(&clips, mode);
             }
         }
         sep(ui);
-        let masks: Vec<_> = app
-            .selected_rc()
-            .iter()
+        let masks = app.from_selection_refs("menus.masks", |refs| refs.iter()
             .filter(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
             .map(|s| s.opacity_mask)
-            .collect();
+            .collect::<Vec<_>>());
         let masked = !masks.is_empty() && masks.iter().all(|m| m.is_some());
         if check(ui, "menu.object.clip_frame_opacity_mask", "", masked) && is_clip {
             app.set_opacity_masks(!masked, false);
@@ -5472,12 +5468,10 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
             app.extract_from_group();
         }
         // How the selected groups put their members together.
-        let looks: Vec<_> = app
-            .selected_rc()
-            .iter()
+        let looks = app.from_selection_refs("menus.looks", |refs| refs.iter()
             .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
             .map(|s| s.group_look.unwrap_or_default())
-            .collect();
+            .collect::<Vec<_>>());
         let any_group = !looks.is_empty();
         let as_one = any_group && looks.iter().all(|l| l.as_one);
         if check(ui, "menu.object.group_as_one", "", as_one) && any_group {
@@ -5991,16 +5985,14 @@ fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
         // Grayscale, RGB and CMYK are the bitmaps' colour mode: the mode
         // of every selected bitmap is ticked (#1254); a grayscale PNG is
         // a grayscale bitmap (#2330), as the status bar names it.
-        let modes: Vec<crate::bitmap_fx::ColorMode> = app
-            .selected_rc()
-            .iter()
+        let modes = app.from_selection_refs("menus.modes", |refs| refs.iter()
             .filter_map(|s| match &s.kind {
                 ShapeKind::Bitmap { png, .. } => {
                     Some(crate::bitmap_fx::mode_of(s.cmyk_bitmap, png))
                 }
                 _ => None,
             })
-            .collect();
+            .collect::<Vec<_>>());
         let all = |m| has_bitmap && modes.iter().all(|x| *x == m);
         let all_gray = all(crate::bitmap_fx::ColorMode::Grayscale);
         let all_rgb = all(crate::bitmap_fx::ColorMode::Rgb);

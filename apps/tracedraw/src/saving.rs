@@ -46,7 +46,7 @@ impl Saving {
     /// `path` in format `version`.
     pub fn start(
         path: PathBuf,
-        doc: tracedraw_core::Document,
+        doc: Arc<tracedraw_core::Document>,
         version: u32,
         state: (u64, u64),
     ) -> Result<Saving, String> {
@@ -141,6 +141,9 @@ pub fn hold_input(raw: &mut egui::RawInput) {
                 | egui::Event::WindowFocused(_)
                 | egui::Event::ModifiersChanged(_)
                 | egui::Event::Key { pressed: false, .. }
+                // A drag started before saving must be allowed to end.
+                | egui::Event::PointerButton { pressed: false, .. }
+                | egui::Event::PointerGone
                 // A finger lifting: one on the Shift, Ctrl or Alt key on
                 // the drawing lets it go, which stayed down for good when
                 // the finger lifted while the drawing was saved (#6318).
@@ -200,6 +203,25 @@ pub fn window(app: &mut crate::app::App, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_releases_an_existing_drag_without_accepting_new_presses() {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut raw = egui::RawInput {
+            events: vec![button(false), egui::Event::PointerGone, button(true)],
+            ..Default::default()
+        };
+        hold_input(&mut raw);
+        assert!(matches!(
+            raw.events.as_slice(),
+            [egui::Event::PointerButton { pressed: false, .. }, egui::Event::PointerGone]
+        ));
+    }
 
     /// #5412: Ctrl let go while a drawing is written is let go in egui
     /// too, and so is the S of Ctrl+S; a key pressed meanwhile is held
@@ -263,7 +285,7 @@ mod tests {
             let path = dir.join(name);
             // Written over a file already there, too.
             for _ in 0..2 {
-                let job = Saving::start(path.clone(), doc.clone(), version, (1, 2)).expect("starts");
+                let job = Saving::start(path.clone(), Arc::new(doc.clone()), version, (1, 2)).expect("starts");
                 job.wait().expect("written");
                 assert_eq!(job.written.load(Ordering::Relaxed), want.len() as u64);
                 assert_eq!(std::fs::read(&path).expect("file"), want, "{name}");
@@ -272,7 +294,7 @@ mod tests {
             assert!(!is_large(&path, &doc));
         }
         let gone = dir.join("no").join("folder").join("x.tdraw");
-        let job = Saving::start(gone.clone(), doc.clone(), 2, (0, 0)).expect("starts");
+        let job = Saving::start(gone.clone(), Arc::new(doc.clone()), 2, (0, 0)).expect("starts");
         let done = loop {
             if let Some(r) = job.poll() {
                 break r;

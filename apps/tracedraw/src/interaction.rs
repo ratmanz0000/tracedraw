@@ -3628,11 +3628,9 @@ impl App {
     /// outline, which a handle must not scale (#4173).
     fn selection_flat_axes(&self) -> (bool, bool) {
         const FLAT: f64 = 1e-9;
-        let Some(g) = self
-            .selected_rc()
-            .iter()
-            .map(|s| s.bounds())
-            .reduce(|a, b| a.union(b))
+        let Some(g) = *self.from_selection_refs("interaction.flat", |shapes| {
+            shapes.iter().map(|s| s.bounds()).reduce(|a, b| a.union(b))
+        })
         else {
             return (false, false);
         };
@@ -8118,10 +8116,7 @@ impl App {
             self.ungroup_selection();
         }
         // Bitmap adjustments of the Effects menu.
-        if self
-            .selected_rc()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }))
+        if *self.from_selection_refs("shortcut.Bitmap", |shapes| shapes.iter().any(|s| matches!(s.kind, ShapeKind::Bitmap { .. })))
         {
             for (key, mods, id) in [
                 (Key::B, cmd, "brightness_contrast_intensity"),
@@ -8186,10 +8181,7 @@ impl App {
         // selects the group again (a second time also zooms to it). With
         // text selected Ctrl+8 and Ctrl+2 (and Ctrl+4 and Ctrl+6, #5203)
         // keep changing the text size.
-        let text_selected = self
-            .selected_rc()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::Text { .. }));
+        let text_selected = *self.from_selection_refs("shortcut.Text", |shapes| shapes.iter().any(|s| matches!(s.kind, ShapeKind::Text { .. })));
         for (n, k) in [
             Key::Num0,
             Key::Num1,
@@ -8414,10 +8406,7 @@ impl App {
         }
         // Ctrl+8 and Ctrl+2: selected text one keyboard text increment
         // larger or smaller (Options > Text).
-        if self
-            .selected_rc()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::Text { .. }))
+        if *self.from_selection_refs("shortcut.Text", |shapes| shapes.iter().any(|s| matches!(s.kind, ShapeKind::Text { .. })))
         {
             if pressed(Key::Num8, cmd) {
                 self.step_text_size(true);

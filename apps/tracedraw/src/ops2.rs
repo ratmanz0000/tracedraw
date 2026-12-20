@@ -1616,7 +1616,7 @@ impl App {
 
     /// The symmetry effect of the first selected object.
     pub fn selected_symmetry(&self) -> Option<(ShapeId, Point, f64, u8)> {
-        self.selected_rc().iter().find_map(|s| {
+        *self.from_selection_refs("symmetry.first", |refs| refs.iter().find_map(|s| {
             s.effects.iter().find_map(|e| match e {
                 Effect::Symmetry {
                     center,
@@ -1626,7 +1626,7 @@ impl App {
                 } => Some((s.id, *center, *angle, *lines)),
                 _ => None,
             })
-        })
+        }))
     }
 
     /// Object > Symmetry > Remove Symmetry: the copies disappear.
@@ -3896,9 +3896,9 @@ impl App {
         }
 
         let mut seen = std::collections::HashSet::new();
-        self.selected_rc()
-            .iter()
-            .any(|shape| walk(shape, Affine::IDENTITY, &mut seen, &mut visit));
+        self.read_selection(|refs| {
+            refs.iter().any(|shape| walk(shape, Affine::IDENTITY, &mut seen, &mut visit))
+        });
     }
 
     pub(crate) fn first_selected_text(&self) -> Option<Shape> {
@@ -4666,7 +4666,7 @@ impl App {
     /// Whether any selected object wraps paragraph text, and the wrap
     /// style of the first one.
     pub fn wrap_state(&self) -> (bool, tracedraw_core::TextWrap) {
-        *self.from_selection("wrap_state", |shapes| {
+        *self.from_selection_refs("wrap_state", |shapes| {
             (
                 shapes.iter().any(|s| s.wrap_text),
                 shapes.first().map(|s| s.wrap_style).unwrap_or_default(),

@@ -28,7 +28,7 @@ impl App {
     /// The selected texts and the text being edited that have a content
     /// link, with their link.
     fn linked_selection(&self) -> Vec<(ShapeId, u64)> {
-        let links = self.from_selection("content_link.selected", |shapes| {
+        let links = self.from_selection_refs("content_link.selected", |shapes| {
             shapes
                 .iter()
                 .filter_map(|s| link_of(s).map(|l| (s.id, l)))
@@ -49,7 +49,7 @@ impl App {
     /// Text > Link Text Content can run: two texts or more selected that
     /// are not all in one link already.
     pub fn can_link_text_content(&self) -> bool {
-        *self.from_selection("content_link.can_link", |selected| {
+        *self.from_selection_refs("content_link.can_link", |selected| {
             let mut texts = selected
                 .iter()
                 .filter(|s| matches!(s.kind, ShapeKind::Text { .. }));

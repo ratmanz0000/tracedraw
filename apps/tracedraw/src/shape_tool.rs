@@ -442,17 +442,18 @@ impl App {
         let reach = 3.0 * self.settings.nodes.pick_px() / self.view.zoom as f64;
         let shown = self.handle_nodes();
         for id in &self.node_targets() {
-            let Some((path, _, t)) = self.path_of(*id) else {
+            let Some((path, _, t)) = self.path_ref(*id) else {
                 continue;
             };
-            for n in nodes::nodes(&(t * path)) {
+            for n in nodes::iter_nodes(path) {
                 let chosen = shown.contains(&(*id, n.index));
-                let mut spots = vec![n.pos];
-                if chosen {
-                    spots.extend(n.ctrl_in);
-                    spots.extend(n.ctrl_out);
-                }
-                if spots.iter().any(|q| (*q - p).hypot() <= reach) {
+                if (t * n.pos - p).hypot() <= reach
+                    || (chosen
+                        && [n.ctrl_in, n.ctrl_out]
+                            .into_iter()
+                            .flatten()
+                            .any(|q| (t * q - p).hypot() <= reach))
+                {
                     return true;
                 }
             }
@@ -497,10 +498,10 @@ impl App {
         let [(id, index)] = self.node_selection[..] else {
             return Vec::new();
         };
-        let Some((path, _, _)) = self.path_of(id) else {
+        let Some((path, _, _)) = self.path_ref(id) else {
             return Vec::new();
         };
-        nodes::handle_neighbours(&path, index)
+        nodes::handle_neighbours(path, index)
             .into_iter()
             .map(|n| (id, n))
             .collect()
@@ -522,12 +523,12 @@ impl App {
             }
         };
         if let Some((id, index)) = self.chosen_segment().filter(|s| s.1 > 0) {
-            if let Some((path, _, t)) = self.path_of(id) {
-                for n in nodes::nodes(&(t * path)) {
+            if let Some((path, _, t)) = self.path_ref(id) {
+                for n in nodes::iter_nodes(path) {
                     if n.index + 1 == index {
-                        take((id, n.index, Which::Out), n.ctrl_out);
+                        take((id, n.index, Which::Out), n.ctrl_out.map(|q| t * q));
                     } else if n.index == index {
-                        take((id, n.index, Which::In), n.ctrl_in);
+                        take((id, n.index, Which::In), n.ctrl_in.map(|q| t * q));
                     }
                 }
             }
@@ -539,13 +540,13 @@ impl App {
             if shown[..k].iter().any(|s| s.0 == id) {
                 continue;
             }
-            let Some((path, _, t)) = self.path_of(id) else {
+            let Some((path, _, t)) = self.path_ref(id) else {
                 continue;
             };
-            for n in nodes::nodes(&(t * path)) {
+            for n in nodes::iter_nodes(path) {
                 if shown.contains(&(id, n.index)) {
-                    take((id, n.index, Which::In), n.ctrl_in);
-                    take((id, n.index, Which::Out), n.ctrl_out);
+                    take((id, n.index, Which::In), n.ctrl_in.map(|q| t * q));
+                    take((id, n.index, Which::Out), n.ctrl_out.map(|q| t * q));
                 }
             }
         }
@@ -3399,6 +3400,20 @@ mod bitmap_node_tests {
         app.node_selection = vec![(id, z)];
         app.selected_segments_to_curve();
         assert_eq!(curves(&path_of(&app)), 1);
+    }
+
+    #[test]
+    fn handle_hit_uses_the_selected_curve() {
+        let mut app = App::headless();
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.curve_to((30.0, 50.0), (70.0, 50.0), (100.0, 0.0));
+        let id = app.new_shape(ShapeKind::Path { path, closed: false }).expect("curve");
+        app.select(vec![id]);
+        app.node_selection = vec![(id, 0)];
+        let p = Point::new(30.0, 50.0);
+        assert!(matches!(app.ctrl_handle_at(p), Some((hit, 0, Which::Out)) if hit == id));
+        assert!(app.near_selected_nodes(p));
     }
 
     /// Smooth on every node of two rectangles converted to curves and

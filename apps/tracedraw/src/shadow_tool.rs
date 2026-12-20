@@ -394,9 +394,9 @@ impl App {
     /// property bar shows its settings, also with objects of no shadow
     /// picked before it.
     pub fn selected_shadow(&self) -> Option<(ShapeId, Shadow, Rect)> {
-        self.selected_rc()
-            .iter()
-            .find_map(|s| Some((s.id, s.shadow?, shadow_box(s))))
+        *self.from_selection_refs("shadow.first", |refs| {
+            refs.iter().find_map(|s| Some((s.id, s.shadow?, shadow_box(s))))
+        })
     }
 
     /// The settings the Drop Shadow property bar shows: the selected

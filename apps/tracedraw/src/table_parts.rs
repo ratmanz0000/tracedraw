@@ -482,13 +482,13 @@ impl App {
 /// page to the next one (bottom middle to top middle), and a part whose
 /// next one is on another page says which (#4691).
 pub fn draw_table_links(app: &App, painter: &egui::Painter) {
-    let chains: Vec<String> = app
-        .selected_rc()
-        .iter()
-        .filter(|s| matches!(s.kind, ShapeKind::Table(_)))
-        .filter_map(Part::of)
-        .map(|p| p.chain)
-        .collect();
+    let chains = app.from_selection_refs("table.chains", |refs| {
+        refs.iter().copied()
+            .filter(|s| matches!(s.kind, ShapeKind::Table(_)))
+            .filter_map(Part::of)
+            .map(|p| p.chain)
+            .collect::<Vec<String>>()
+    });
     if chains.is_empty() {
         return;
     }
@@ -498,7 +498,7 @@ pub fn draw_table_links(app: &App, painter: &egui::Painter) {
     let color = crate::theme::Tokens::SELECTION;
     let stroke = egui::Stroke::new(1.2, color);
     let mut done: Vec<&str> = Vec::new();
-    for chain in &chains {
+    for chain in chains.iter() {
         if done.contains(&chain.as_str()) {
             continue;
         }

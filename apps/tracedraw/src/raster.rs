@@ -129,12 +129,8 @@ fn releasing_move_sources_keeps_worker_and_other_documents_alive() {
 /// rendered anew instead of showing the last render moved into place.
 pub const SETTLE_SECONDS: f64 = 0.12;
 
-// A cached canvas is already antialiased at its own scale. When zooming in,
-// enlarge those texels without mixing them while the next render is pending.
-const CANVAS_FILTER: TextureOptions = TextureOptions {
-    magnification: egui::TextureFilter::Nearest,
-    ..TextureOptions::LINEAR
-};
+// Smooth cached pictures while the new zoom is rendering (#6460).
+const CANVAS_FILTER: TextureOptions = TextureOptions::LINEAR;
 
 /// How long the drawing must rest at a revision, seconds, before a render
 /// still running for an earlier one is asked to give up (#4233): a few
@@ -4947,7 +4943,7 @@ impl Raster {
             vt.origin_y / vt.zoom,
         );
         let page_rect = window.is_none().then_some(picture_rect);
-        // Pixel view also uses nearest sampling when shrinking the pixels.
+        // Pixel view keeps individual pixels distinct at every zoom.
         let filter = if window.is_some() {
             TextureOptions::NEAREST
         } else {
@@ -7437,6 +7433,7 @@ fn a_full_first_preview_band_needs_only_one_upload() {
     let mut delta = ctx.tex_manager().write().take_delta();
     let mut uploads = delta.set.get(&id).expect("preview uploads").iter();
     let first = uploads.next().expect("first preview upload");
+    assert_eq!(first.options.magnification, egui::TextureFilter::Linear);
     assert_eq!(first.pos, None);
     let egui::ImageData::Color(image) = &first.image;
     assert!(std::sync::Arc::ptr_eq(image, &rows));
@@ -9748,7 +9745,7 @@ mod tests {
             .meta(fallback[0].0)
             .expect("fallback texture")
             .options;
-        assert_eq!(sampling.magnification, egui::TextureFilter::Nearest);
+        assert_eq!(sampling.magnification, egui::TextureFilter::Linear);
         assert_eq!(sampling.minification, egui::TextureFilter::Linear);
         assert!(fallback[0].1.min.distance(egui::pos2(-20.0, -30.0)) < 0.01);
         assert!((fallback[0].1.size() - egui::vec2(200.0, 160.0)).length() < 0.01);

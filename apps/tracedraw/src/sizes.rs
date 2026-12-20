@@ -47,16 +47,16 @@ pub struct PageRow {
 
 /// The sizes of `shapes` (each object's box; dimensions are left out).
 pub fn object_sizes(shapes: &[Shape]) -> ObjectSizes {
-    measure_objects(shapes, true)
+    measure_objects(shapes.iter(), true)
 }
 
 /// The status bar only needs totals. A distinct-size search per shape can
 /// otherwise become quadratic when almost every object has different bounds.
-pub(crate) fn area_totals(shapes: &[Shape]) -> ObjectSizes {
-    measure_objects(shapes, false)
+pub(crate) fn area_totals(shapes: &[&Shape]) -> ObjectSizes {
+    measure_objects(shapes.iter().copied(), false)
 }
 
-fn measure_objects(shapes: &[Shape], group_sizes: bool) -> ObjectSizes {
+fn measure_objects<'a>(shapes: impl Iterator<Item = &'a Shape>, group_sizes: bool) -> ObjectSizes {
     let mut out = ObjectSizes::default();
     for s in shapes {
         if crate::dimensions::is_dimension(s) {
@@ -228,7 +228,7 @@ mod tests {
         let s = object_sizes(&shapes);
         let mut expected = s.clone();
         expected.rows.clear();
-        assert_eq!(area_totals(&shapes), expected);
+        assert_eq!(area_totals(&shapes.iter().collect::<Vec<_>>()), expected);
         assert_eq!(s.objects, 4);
         assert_eq!(s.rows.len(), 2);
         assert_eq!(s.rows[0].count, 3);

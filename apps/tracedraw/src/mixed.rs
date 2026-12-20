@@ -286,15 +286,16 @@ impl App {
     /// The first of [`Self::paint_targets`], without copying the others
     /// (the bars ask for it every frame, #345).
     pub fn first_paint_target(&self) -> Option<Shape> {
-        let selected = self.selected_rc();
-        let mut first = Vec::new();
-        for s in selected.iter() {
-            leaf_refs(s, &mut first);
-            if let Some(f) = first.first() {
-                return Some((*f).clone());
+        (*self.from_selection_refs("paint.first", |selected| {
+            let mut first = Vec::new();
+            for s in selected {
+                leaf_refs(s, &mut first);
+                if let Some(f) = first.first() {
+                    return Some((**f).clone());
+                }
             }
-        }
-        None
+            None
+        })).clone()
     }
 
     /// The fill and outline the status bar shows (#5317): the selected
@@ -307,8 +308,16 @@ impl App {
             let stroke = self.text_selection_stroke().flatten();
             return Some((fill, stroke));
         }
-        let s = self.first_paint_target()?;
-        Some(shown_text_paint(&s))
+        (*self.from_selection_refs("paint.shown", |selected| {
+            let mut first = Vec::new();
+            for s in selected {
+                leaf_refs(s, &mut first);
+                if let Some(f) = first.first() {
+                    return Some(shown_text_paint(f));
+                }
+            }
+            None
+        })).clone()
     }
 
     /// Whether the painted objects of the selection overprint their fill
@@ -316,12 +325,23 @@ impl App {
     /// none, `None` mixed or nothing selected. Read by reference, as the
     /// status bar asks it every frame.
     pub fn selection_overprint(&self, fill: bool) -> Option<bool> {
-        let name = if fill {
-            "overprint_fill"
-        } else {
-            "overprint_outline"
-        };
-        *self.from_selection(name, |selected| overprint_of(selected, fill))
+        let paint = self.paint_summary();
+        if fill { paint.fill_overprint } else { paint.stroke_overprint }
+    }
+
+    fn paint_summary(&self) -> std::rc::Rc<PaintSummary> {
+        self.from_selection_refs("paint.summary", |selected| {
+            let mut leaves = Vec::with_capacity(selected.len());
+            for shape in selected {
+                leaf_refs(shape, &mut leaves);
+            }
+            PaintSummary {
+                stroke: stroke_mixed(leaves.iter().map(|s| s.stroke.as_ref())),
+                fill: fill_mixed(leaves.iter().map(|s| &s.fill)),
+                fill_overprint: overprint_of(&leaves, true),
+                stroke_overprint: overprint_of(&leaves, false),
+            }
+        })
     }
 
     pub fn paint_targets(&self) -> Vec<Shape> {
@@ -334,28 +354,12 @@ impl App {
 
     /// How the outlines of the selection differ.
     pub fn selection_stroke_mix(&self) -> StrokeMix {
-        // Asked by the bars and the status bar every frame.
-        (*self.from_selection("stroke_mix", |selected| {
-            let mut shapes = Vec::new();
-            for s in selected {
-                leaf_refs(s, &mut shapes);
-            }
-            stroke_mixed(shapes.iter().map(|s| s.stroke.as_ref()))
-        }))
-        .clone()
+        self.paint_summary().stroke.clone()
     }
 
     /// How the fills of the selection differ.
     pub fn selection_fill_mix(&self) -> FillMix {
-        // Asked by the bars and the status bar every frame.
-        (*self.from_selection("fill_mix", |selected| {
-            let mut shapes = Vec::new();
-            for s in selected {
-                leaf_refs(s, &mut shapes);
-            }
-            fill_mixed(shapes.iter().map(|s| &s.fill))
-        }))
-        .clone()
+        self.paint_summary().fill.clone()
     }
 
     /// An outline editor showed `old` and the user made it `new`: send the
@@ -826,17 +830,14 @@ impl App {
     /// left, top right, bottom left, bottom right (the radii in `Corners`
     /// order), scaling]`.
     pub fn selection_corner_mix(&self) -> Option<(Corners, [bool; 6])> {
-        *self.from_selection("corner_mix", |shapes| self.corner_mix_of(shapes))
+        *self.from_selection_refs("corner_mix", |shapes| self.corner_mix_of(shapes))
     }
 
-    fn corner_mix_of(&self, shapes: &[Shape]) -> Option<(Corners, [bool; 6])> {
-        let all: Vec<Corners> = shapes
-            .iter()
-            .filter_map(|s| self.corners_as_seen(s))
-            .collect();
-        let first = *all.first()?;
+    fn corner_mix_of(&self, shapes: &[&Shape]) -> Option<(Corners, [bool; 6])> {
+        let mut all = shapes.iter().filter_map(|s| self.corners_as_seen(s));
+        let first = all.next()?;
         let mut mix = [false; 6];
-        for c in &all[1..] {
+        for c in all {
             mix[0] |= c.kind != first.kind;
             for i in 0..4 {
                 mix[i + 1] |= (c.radii[i] - first.radii[i]).abs() > 1e-9;
@@ -847,12 +848,14 @@ impl App {
     }
 }
 
-/// [`App::selection_overprint`] of the objects `selected`.
-fn overprint_of(selected: &[Shape], fill: bool) -> Option<bool> {
-    let mut leaves = Vec::new();
-    for s in selected {
-        leaf_refs(s, &mut leaves);
-    }
+struct PaintSummary {
+    stroke: StrokeMix,
+    fill: FillMix,
+    fill_overprint: Option<bool>,
+    stroke_overprint: Option<bool>,
+}
+
+fn overprint_of(leaves: &[&Shape], fill: bool) -> Option<bool> {
     let count = leaves
         .iter()
         .filter(|s| {

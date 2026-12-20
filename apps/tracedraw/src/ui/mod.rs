@@ -204,6 +204,16 @@ use crate::app::App;
 
 #[derive(Default)]
 struct SelectionFlags {
+    count: usize,
+    first: Option<tracedraw_core::ShapeId>,
+    all_text: bool,
+    all_bitmap: bool,
+    all_connectors: bool,
+    all_callouts: bool,
+    all_dimensions: bool,
+    single_table: bool,
+    single_contour: bool,
+    common_kind: u8,
     bitmap: bool,
     text: bool,
     paragraph: bool,
@@ -218,9 +228,35 @@ struct SelectionFlags {
 // of the active tool and menu so it survives changes of focus.
 fn selection_flags(app: &App) -> std::rc::Rc<SelectionFlags> {
     use tracedraw_core::ShapeKind;
-    app.from_selection("ui.selection_flags", |shapes| {
-        let mut flags = SelectionFlags::default();
-        for shape in shapes {
+    app.from_selection_refs("ui.selection_flags", |shapes| {
+        let mut flags = SelectionFlags {
+            count: shapes.len(),
+            first: shapes.first().map(|s| s.id),
+            all_text: !shapes.is_empty(),
+            all_bitmap: !shapes.is_empty(),
+            all_connectors: !shapes.is_empty(),
+            all_callouts: !shapes.is_empty(),
+            all_dimensions: !shapes.is_empty(),
+            ..Default::default()
+        };
+        for (index, &shape) in shapes.iter().enumerate() {
+            flags.all_text &= matches!(shape.kind, ShapeKind::Text { .. });
+            flags.all_bitmap &= matches!(shape.kind, ShapeKind::Bitmap { .. });
+            flags.all_connectors = flags.all_connectors && crate::connectors::Connection::of(shape).is_some();
+            flags.all_callouts = flags.all_callouts && crate::callouts::Callout::of(shape).is_some();
+            flags.all_dimensions = flags.all_dimensions && crate::dimensions::is_dimension(shape);
+            if shapes.len() == 1 {
+                flags.single_table = matches!(shape.kind, ShapeKind::Table(_));
+                flags.single_contour = shape.effects.iter().any(|e| matches!(e, tracedraw_core::live::Effect::Contour { .. }));
+            }
+            let kind = match shape.kind {
+                ShapeKind::Rect { .. } => 1,
+                ShapeKind::Ellipse { .. } => 2,
+                ShapeKind::Polygon { .. } => 3,
+                _ => 0,
+            };
+            if index == 0 { flags.common_kind = kind; }
+            else if flags.common_kind != kind { flags.common_kind = 0; }
             flags.overprint_fill |= shape.overprint_fill;
             flags.overprint_outline |= shape.overprint_outline;
             flags.wrap |= shape.wrap_text;

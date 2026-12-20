@@ -91,9 +91,24 @@ pub fn tool_hint_for(tool: Tool, nothing_selected: bool) -> String {
 /// "Rectangle on Layer 1", "3 Objects Selected on Layer 1", and with the
 /// Shape tool "Curve: 17 Nodes". Empty with nothing selected.
 pub fn object_info(app: &App) -> String {
+    object_info_with_area(app, true)
+}
+
+// Present the count before measuring complex paths. The flag is scoped to
+// this selection and revision, so a superseded request never starts work.
+fn bar_info(app: &App, ui: &Ui) -> String {
+    let ready = app.selection.len() < 1024 || !app.settings.status_area
+        || app.derived_selection("status.area_ready", || std::cell::Cell::new(false)).replace(true);
+    if !ready {
+        ui.ctx().request_repaint();
+    }
+    if ready { object_info(app) } else { object_info_plain(app) }
+}
+
+fn object_info_with_area(app: &App, ready: bool) -> String {
     let info = object_info_plain(app);
     // Options > Display: the selection's area after it (#5508).
-    if !app.settings.status_area || app.text_edit.is_some() || app.selection.is_empty() {
+    if !ready || !app.settings.status_area || app.text_edit.is_some() || app.selection.is_empty() {
         return info;
     }
     let area = selection_area_text(app);
@@ -110,7 +125,7 @@ pub fn object_info(app: &App) -> String {
 /// cover and the area of their boxes, added up, in the drawing's units
 /// through the drawing scale (#5508).
 fn selection_area_text(app: &App) -> String {
-    let sizes = app.from_selection("status.area", crate::sizes::area_totals);
+    let sizes = app.from_selection_refs("status.area", crate::sizes::area_totals);
     area_line(app.units, &sizes)
 }
 
@@ -147,7 +162,6 @@ fn object_info_plain(app: &App) -> String {
         }
         return tr("status.editing_text");
     }
-    let shapes = app.selected_rc();
     // An object inside a group is on its group's layer.
     let layer_of = |id| {
         let doc = app.doc();
@@ -156,6 +170,23 @@ fn object_info_plain(app: &App) -> String {
             .map(|(l, _)| l.name.clone())
             .unwrap_or_default()
     };
+    if app.selection.len() > 1 {
+        let common = app.derived_selection("status.common_layer", || {
+            if let Some(name) = app.selected_root_layer_name() {
+                return name;
+            }
+            let mut ids = app.selection.ordered_ids();
+            let first = layer_of(ids.next()?);
+            ids.all(|id| layer_of(id) == first).then_some(first)
+        });
+        let n = app.selection.len().to_string();
+        return if let Some(first) = common.as_ref() {
+            trf("status.n_selected_on_layer", &[("n", &n), ("l", first)])
+        } else {
+            trf("status.n_selected_on_layers", &[("n", &n)])
+        };
+    }
+    let shapes = app.selected_rc();
     match shapes.as_slice() {
         [] => String::new(),
         [s] => {
@@ -242,27 +273,7 @@ fn object_info_plain(app: &App) -> String {
                 &[("k", &kind), ("l", &layer_of(s.id))],
             )
         }
-        many => {
-            let common = app.from_selection("status.common_layer", |selected| {
-                let first = layer_of(selected.first()?.id);
-                let mut names = std::collections::HashMap::new();
-                for layer in app.doc().all_layers() {
-                    for shape in &layer.shapes {
-                        names.entry(shape.id).or_insert(layer.name.as_str());
-                    }
-                }
-                selected.iter().skip(1).all(|s| match names.get(&s.id) {
-                    Some(name) => *name == first.as_str(),
-                    None => layer_of(s.id) == first,
-                }).then_some(first)
-            });
-            let n = many.len().to_string();
-            if let Some(first) = common.as_ref() {
-                trf("status.n_selected_on_layer", &[("n", &n), ("l", first)])
-            } else {
-                trf("status.n_selected_on_layers", &[("n", &n)])
-            }
-        }
+        _ => String::new(),
     }
 }
 
@@ -514,7 +525,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
         });
 
     // Fill and outline of the selection, or of new objects.
-    let shapes = app.selected_rc();
     // A clip frame shows its frame's, a group its first member's.
     // Characters with their own colour show it (#5317).
     let (fill, stroke) = match app.status_paint() {
@@ -523,7 +533,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     };
     // Values that differ across the selection read "Mixed", as in the
     // Properties panel.
-    let several = shapes.len() > 1;
+    let several = app.selection.len() > 1;
     let fill_mixed = several && !app.selection_fill_mix().is_empty();
     let stroke_mixed = several && !app.selection_stroke_mix().is_empty();
     // The colours behind the swatches and whether each overprints, for the
@@ -617,7 +627,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     }
     // Left field and object information.
     let (left, info) = if let Some(drag) = drag {
-        (drag, object_info(app))
+        (drag, bar_info(app, ui))
     } else if !doc {
         let hint = tr("status.tool_hints");
         let left = if app.status.is_empty() {
@@ -649,7 +659,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
         } else {
             app.status.clone()
         };
-        (left, object_info(app))
+        (left, bar_info(app, ui))
     };
     let text_x = gear_end;
     let info_w = if info.is_empty() {
@@ -1387,6 +1397,10 @@ mod tests {
         app.tool = Tool::Pick;
         app.select(vec![a, b]);
         assert_eq!(object_info(&app), "2 Objects Selected on Layer 1");
+        app.settings.status_area = true;
+        assert_eq!(object_info_with_area(&app, false), "2 Objects Selected on Layer 1");
+        assert_ne!(object_info(&app), object_info_with_area(&app, false));
+        app.settings.status_area = false;
         // A bitmap names its colour mode (#1254).
         let png = {
             let mut pm = tiny_skia::Pixmap::new(1, 1).expect("pixmap");

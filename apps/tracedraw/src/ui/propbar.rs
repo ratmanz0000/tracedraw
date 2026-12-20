@@ -2435,8 +2435,8 @@ fn live_bounds(app: &App, b: GeoRect, t: Affine) -> GeoRect {
     use tracedraw_core::geometry::Shape as _;
     let [a, bb, c, d, _, _] = t.as_coeffs();
     let axis_aligned = bb.abs() < 1e-12 && c.abs() < 1e-12 && a > 0.0 && d > 0.0;
-    let shapes = app.selected_rc();
-    if !axis_aligned && shapes.len() <= 64 {
+    if !axis_aligned && app.selection.len() <= 64 {
+        let shapes = app.selected_rc();
         let doc = app.doc();
         let mut out: Option<GeoRect> = None;
         for s in shapes.iter() {
@@ -2459,8 +2459,8 @@ fn live_bounds(app: &App, b: GeoRect, t: Affine) -> GeoRect {
 /// The rotation of the single selected object (degrees), from its
 /// transform (and the turn being dragged, #4468).
 fn selection_angle(app: &App) -> f64 {
-    let shapes = app.selected_rc();
     let live = live_drag(app);
+    let calculate = |shapes: &[&tracedraw_core::Shape]| {
     let angle_of = |t: Affine| {
         let c = t.as_coeffs();
         c[1].atan2(c[0]).to_degrees()
@@ -2481,6 +2481,12 @@ fn selection_angle(app: &App) -> f64 {
         tidy(lead)
     } else {
         tidy(live.map_or(0.0, angle_of))
+    }
+    };
+    if live.is_some() {
+        app.read_selection(calculate)
+    } else {
+        *app.from_selection_refs("propbar.angle", calculate)
     }
 }
 
@@ -2544,9 +2550,9 @@ fn percentage_scale_transform(app: &App, sx: f64, sy: f64, reference: Point) -> 
     {
         return None;
     }
-    let shapes = app.selected_rc();
+    app.read_selection(|shapes| {
     let scale = Affine::scale_non_uniform(sx, sy);
-    let linear = match shapes.as_slice() {
+    let linear = match shapes {
         [shape] if sx != sy => {
             let [a, b, c, d, _, _] = shape.transform.as_coeffs();
             let basis = Affine::new([a, b, c, d, 0.0, 0.0]);
@@ -2572,6 +2578,7 @@ fn percentage_scale_transform(app: &App, sx: f64, sy: f64, reference: Point) -> 
                 .all(|v| v.is_finite())
         }))
     .then_some(transform)
+    })
 }
 
 /// The box of the shape being drawn with a shape tool, which the bar
@@ -3439,13 +3446,13 @@ pub(crate) fn lean_bar_shows_arrowheads(app: &App) -> bool {
     ) {
         return true;
     }
-    app.selected_rc().iter().any(|s| match &s.kind {
+    *app.from_selection_refs("propbar.open_path", |shapes| shapes.iter().any(|s| match &s.kind {
         ShapeKind::Path { path, .. } => !path
             .elements()
             .iter()
             .any(|e| matches!(e, tracedraw_core::geometry::PathEl::ClosePath)),
         _ => false,
-    })
+    }))
 }
 
 pub(crate) fn arrow_label(a: &tracedraw_core::Arrowhead) -> String {
@@ -4049,11 +4056,7 @@ pub fn edit_corners(app: &mut App, edit: CornerEdit) {
 /// that position on the page) with the lock that edits them together, and
 /// relative corner scaling.
 pub fn rectangle_part(app: &mut App, ui: &mut Ui) {
-    let current = app
-        .selected_rc()
-        .iter()
-        .find_map(|s| app.corners_as_seen(s))
-        .unwrap_or(app.rect_corners);
+    let current = app.selection_corner_mix().map(|(first, _)| first).unwrap_or(app.rect_corners);
     // Values that differ across the selected rectangles show as mixed.
     let mix = app.selection_corner_mix().map_or([false; 6], |(_, m)| m);
     let mut edit = None;
@@ -4160,23 +4163,8 @@ pub fn rectangle_part(app: &mut App, ui: &mut Ui) {
 /// (rectangle corners, ellipse arcs, polygon points); true when one was
 /// drawn.
 pub fn kind_part(app: &mut App, ui: &mut Ui) -> bool {
-    let kinds: Vec<u8> = app
-        .selected_rc()
-        .iter()
-        .map(|s| match s.kind {
-            ShapeKind::Rect { .. } => 1,
-            ShapeKind::Ellipse { .. } => 2,
-            ShapeKind::Polygon { .. } => 3,
-            _ => 0,
-        })
-        .collect();
-    let Some(first) = kinds.first().copied() else {
-        return false;
-    };
-    if first == 0 || kinds.iter().any(|k| *k != first) {
-        return false;
-    }
-    match first {
+    match super::selection_flags(app).common_kind {
+        0 => return false,
         1 => rectangle_part(app, ui),
         2 => ellipse_part(app, ui),
         _ => polygon_part(app, ui, false),
@@ -4247,7 +4235,12 @@ pub fn zoom_bar(app: &mut App, ui: &mut Ui) {
 /// What the arrange part offers for the selected `shapes`: several
 /// objects (group, combine, shape), a group (ungroup), a curve of several
 /// parts (break apart); `None` when nothing applies.
+#[cfg(test)]
 pub fn arrange_offers(shapes: &[tracedraw_core::Shape]) -> Option<(bool, bool, bool)> {
+    arrange_targets(shapes.iter())
+}
+
+fn arrange_targets<'a>(shapes: impl ExactSizeIterator<Item = &'a tracedraw_core::Shape>) -> Option<(bool, bool, bool)> {
     let many = shapes.len() >= 2;
     // A clip frame whose frame is a group ungroups, one whose frame is a
     // curve of several parts breaks apart (#1605, #1607).
@@ -4265,7 +4258,7 @@ pub fn arrange_offers(shapes: &[tracedraw_core::Shape]) -> Option<(bool, bool, b
 
 pub fn arrange_part(app: &mut App, ui: &mut Ui) -> bool {
     use crate::ops::Shaping;
-    let offers = app.from_selection("ui.arrange_offers", arrange_offers);
+    let offers = app.from_selection_refs("ui.arrange_offers", |shapes| arrange_targets(shapes.iter().copied()));
     let Some((many, groups, parts)) = *offers else {
         return false;
     };
@@ -4389,7 +4382,7 @@ pub fn arrange_part(app: &mut App, ui: &mut Ui) -> bool {
         if need_many {
             app.shaping_ready(op)
         } else {
-            !app.selected_rc().is_empty()
+            super::selection_flags(app).count > 0
         }
     };
     if on_bar(app, MORE_SHAPING) {

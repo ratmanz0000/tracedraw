@@ -1700,19 +1700,17 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
         let v = ui.visuals_mut();
         v.widgets.inactive.weak_bg_fill = crate::theme::Tokens::field();
         v.widgets.hovered.weak_bg_fill = crate::theme::Tokens::field();
-        let shapes = app.selected_rc();
+        let flags = super::selection_flags(app);
         match app.tool {
             Tool::Shape => shape_tool_bar(app, ui),
             Tool::Pick | Tool::FreeformPick
-                if shapes.is_empty() && !app.selected_guides.is_empty() =>
+                if flags.count == 0 && !app.selected_guides.is_empty() =>
             {
                 crate::ui::propbar::guide_bar(app, ui)
             }
-            Tool::Pick | Tool::FreeformPick if shapes.is_empty() => page_properties(app, ui),
+            Tool::Pick | Tool::FreeformPick if flags.count == 0 => page_properties(app, ui),
             Tool::Pick | Tool::FreeformPick
-                if shapes
-                    .iter()
-                    .all(|s| matches!(s.kind, ShapeKind::Text { .. })) =>
+                if flags.all_text =>
             {
                 // Text selected with the Pick tool: the object fields, then
                 // the text fields. With Options > Edit "Text fields first"
@@ -1722,8 +1720,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 // (#5536). A text fitted to a path also gets how it follows
                 // the path (placement, distance, mirrors); a separate arm
                 // for it came after this one and was never reached (#193).
-                if let Some(first) = shapes.first() {
-                    let id = first.id;
+                if let Some(id) = flags.first {
                     app.sync_text_defaults_from(id);
                 }
                 if app.settings.text_fields_first {
@@ -1748,9 +1745,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::propbar::arrange_part(app, ui);
             }
             Tool::Pick | Tool::FreeformPick
-                if shapes
-                    .iter()
-                    .all(|s| crate::connectors::Connection::of(s).is_some()) =>
+                if flags.all_connectors =>
             {
                 // Connectors selected with the Pick tool: the object
                 // fields, then how they run and their outline.
@@ -1759,9 +1754,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::connector_bar::connector_bar(app, ui);
             }
             Tool::Pick | Tool::FreeformPick
-                if shapes
-                    .iter()
-                    .all(|s| crate::callouts::Callout::of(s).is_some()) =>
+                if flags.all_callouts =>
             {
                 // Callouts selected with the Pick tool: the object fields,
                 // then the callout style.
@@ -1770,7 +1763,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::callout_bar::callout_bar(app, ui);
             }
             Tool::Pick | Tool::FreeformPick
-                if shapes.iter().all(crate::dimensions::is_dimension) =>
+                if flags.all_dimensions =>
             {
                 // Dimensions selected with the Pick tool: the object
                 // fields, then the dimension style.
@@ -1779,10 +1772,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::dimension_bar::dimension_bar(app, ui);
             }
             Tool::Pick | Tool::FreeformPick
-                if shapes.len() == 1
-                    && shapes
-                        .first()
-                        .is_some_and(|s| matches!(s.kind, ShapeKind::Table(_))) =>
+                if flags.single_table =>
             {
                 // A table selected with the Pick tool: the object fields,
                 // then the Table tool's fields, so its rows, columns,
@@ -1799,9 +1789,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::table_bar::table_bar(app, ui, false);
             }
             Tool::Pick | Tool::FreeformPick
-                if shapes
-                    .iter()
-                    .all(|s| matches!(s.kind, ShapeKind::Bitmap { .. })) =>
+                if flags.all_bitmap =>
             {
                 // Bitmaps selected with the Pick tool: the object fields,
                 // then the bitmap commands of the Bitmaps menu.
@@ -1813,12 +1801,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 crate::ui::propbar::arrange_part(app, ui);
             }
             Tool::Pick | Tool::FreeformPick
-                if shapes.len() == 1
-                    && shapes.first().is_some_and(|s| {
-                        s.effects
-                            .iter()
-                            .any(|e| matches!(e, tracedraw_core::live::Effect::Contour { .. }))
-                    }) =>
+                if flags.single_contour =>
             {
                 // An object with a contour selected with the Pick tool:
                 // the object fields, then the contour's, so it changes
@@ -1835,7 +1818,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 // come right after the object fields, before the fields
                 // of single objects, so they stay in view when the bar
                 // is longer than the window (#3973).
-                let many = shapes.len() >= 2;
+                let many = flags.count >= 2;
                 if many {
                     crate::ui::propbar::arrange_part(app, ui);
                 }
@@ -1853,8 +1836,8 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 }
                 // One clip frame: show or hide the dashed outline of its
                 // contents, also in Options > Display (#5775).
-                if shapes.len() == 1
-                    && shapes.first().is_some_and(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+                if flags.count == 1
+                    && flags.clip
                 {
                     crate::ui::propbar::sep(ui);
                     ui.itoggle(
@@ -2119,7 +2102,10 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 }
                 crate::ui::propbar::bar_hint(ui, tr("status.anchor_hint"));
             }
-            Tool::DropShadow => shadow_bar(app, ui, &shapes),
+            Tool::DropShadow => {
+                let shapes = app.selected_rc();
+                shadow_bar(app, ui, &shapes)
+            }
             Tool::Transparency => {
                 // The two ways of the tool: a click makes the whole object
                 // evenly transparent, or a drag lays a gradient.
@@ -2131,7 +2117,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                     app.set_transparency_way(true);
                     // The selection takes it at once when it has none or
                     // another kind; a uniform one keeps its amount.
-                    if !shapes.is_empty() {
+                    if flags.count > 0 {
                         use crate::mixed::TransparencyField as F;
                         let mut set = app.transparency_default.clone();
                         set.set_kind(0);
@@ -2148,7 +2134,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 }
                 vsep(ui);
                 transparency_part(app, ui);
-                if shapes.is_empty() {
+                if flags.count == 0 {
                     let hint = if app.transparency_uniform_mode {
                         "transparency.hint_uniform"
                     } else {
@@ -2174,7 +2160,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 )
                 .rich_tip(crate::ui::tips::keyed("toolbar.apply_to_duplicate"));
                 vsep(ui);
-                if !shapes.is_empty() {
+                if flags.count > 0 {
                     object_properties(app, ui);
                 } else {
                     crate::ui::propbar::bar_hint(ui, tr("hint.bar_free_transform"));
@@ -2314,7 +2300,7 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
             Tool::BlockShadow => {
                 use tracedraw_core::{geometry::Vec2 as CVec2, live::Effect};
                 // The selected object's block shadow, else the defaults.
-                let current = shapes.first().and_then(|s| {
+                let current = app.selected_rc().first().and_then(|s| {
                     s.effects.iter().find_map(|e| match e {
                         Effect::BlockShadow {
                             offset,
@@ -2429,7 +2415,10 @@ pub fn property_bar(app: &mut App, ui: &mut Ui) {
                 }
             }
             Tool::InnerShadow => inner_shadow_bar(app, ui),
-            Tool::InteractiveFill => interactive_fill_bar(app, ui, &shapes),
+            Tool::InteractiveFill => {
+                let shapes = app.selected_rc();
+                interactive_fill_bar(app, ui, &shapes)
+            }
             Tool::ShapeRecognition | Tool::Sketch => crate::ui::drawing_bars::drawing_bar(app, ui),
             Tool::AreaFill => crate::ui::fill_tool_bars::smart_fill_bar(app, ui),
             Tool::MeshFill => crate::ui::fill_tool_bars::mesh_bar(app, ui),

@@ -2027,7 +2027,7 @@ fn mesh_node_transparency_row(app: &mut App, ui: &mut Ui) {
 /// fills nonzero); a selection that differs shows the box mixed.
 fn fill_winding_row(app: &mut App, ui: &mut Ui) {
     use tracedraw_core::shaping::FillRule;
-    let summary = app.from_selection("properties-fill-winding", |shapes| {
+    let summary = app.from_selection_refs("properties-fill-winding", |shapes| {
         let mut ids = Vec::new();
         let mut nonzero = 0;
         for s in shapes {

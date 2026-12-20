@@ -271,7 +271,7 @@ fn cursor_over_selection(app: &App, p: tracedraw_core::geometry::Point) -> bool 
     let layer = (!app.settings.edit_across_layers).then(|| app.active_layer());
     let key = (p, app.view.zoom, app.object_pick_tol(), layer, app.wireframe,
         app.settings.text_on_letters, app.settings.treat_all_filled);
-    let entry = app.from_selection("pick_cursor_hover", |_| std::cell::Cell::new(None));
+    let entry = app.derived_selection("pick_cursor_hover", || std::cell::Cell::new(None));
     if let Some((previous, hit)) = entry.get() {
         if previous == key {
             return hit;

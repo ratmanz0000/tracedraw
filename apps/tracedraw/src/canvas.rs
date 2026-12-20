@@ -1499,8 +1499,8 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
         raster.light_zoom = app.settings.light_zoom;
         #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
         {
-            raster.stationary_target = match app.selection.as_slice() {
-                [id] if preview.is_none() && app.text_edit.is_none() => Some(*id),
+            raster.stationary_target = match app.selection.single() {
+                Some(id) if preview.is_none() && app.text_edit.is_none() => Some(id),
                 _ => None,
             };
         }
@@ -3550,12 +3550,15 @@ fn draw_frame_links(app: &App, painter: &Painter) {
     let stroke = EStroke::new(1.0, Tokens::SELECTION);
     // Only linked paragraph text has a chain (asking for every selected
     // object searched the drawing for each, #367).
-    let linked: Vec<tracedraw_core::ShapeId> = app
-        .selected_rc()
-        .iter()
-        .filter(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }) && !s.data.is_empty())
-        .map(|s| s.id)
-        .collect();
+    let linked = app.from_selection_refs("canvas.linked_frames", |shapes| {
+        shapes.iter()
+            .filter(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }) && !s.data.is_empty())
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    });
+    if linked.is_empty() {
+        return;
+    }
     // Each chain once, however many of its frames are selected (#4775:
     // its links were drawn again for each selected member).
     let mut drawn: std::collections::HashSet<tracedraw_core::ShapeId> = Default::default();
@@ -3597,7 +3600,7 @@ fn draw_frame_links(app: &App, painter: &Painter) {
             );
         }
     };
-    for id in &linked {
+    for id in linked.iter() {
         if drawn.contains(id) {
             continue;
         }
@@ -3802,10 +3805,46 @@ fn shows_transform_outline(app: &App, live: bool) -> bool {
     !live || app.settings.transform_outline_over_objects
 }
 
+// A plain layer in exact selection order can use the same broad phase as
+// picking. Transformed text, symbols and effects can extend beyond those
+// boxes, so they keep the full preview.
+fn outline_layer(app: &App, shapes: &[&tracedraw_core::Shape]) -> Option<tracedraw_core::LayerId> {
+    let first = shapes.first()?;
+    let layer = app.page_layers().into_iter().find(|l| {
+        l.shapes.len() == shapes.len() && l.shapes.first().is_some_and(|s| std::ptr::eq(s, *first))
+    })?;
+    layer.shapes.iter().zip(shapes).all(|(s, selected)| {
+        std::ptr::eq(s, *selected) && !s.has_live_effects() && s.raster_fx.is_none()
+            && matches!(s.kind, ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. }
+                | ShapeKind::Path { .. } | ShapeKind::Bitmap { .. })
+    }).then_some(layer.id)
+}
+
+fn indexed_outline(
+    app: &App, clip: ERect, t: Affine, draw: &mut impl FnMut(&tracedraw_core::Shape),
+) -> bool {
+    let [a, b, c, d, x, y] = t.as_coeffs();
+    if app.selection.len() < 1024 || [a, b, c, d] != [1., 0., 0., 1.] || !t.is_finite() {
+        return false;
+    }
+    let layer_id = app.from_selection_refs("canvas.outline_layer", |shapes| outline_layer(app, shapes));
+    let Some(layer) = layer_id.as_ref().and_then(|id| app.doc().layer(id).ok()) else { return false };
+    let clip = clip.expand(4.);
+    let delta = tracedraw_core::Vec2::new(x, y);
+    let area = Rect::from_points(app.view.to_page(clip.min) - delta, app.view.to_page(clip.max) - delta);
+    let Some((hits, tail)) = app.indexed_pick_slots(layer, area) else { return false };
+    for i in hits.iter().copied().chain(tail) {
+        if let Some(shape) = layer.shapes.get(i) {
+            draw(shape);
+        }
+    }
+    true
+}
+
 pub fn draw_transform_outline(app: &App, painter: &Painter, t: Affine) {
     let halo = EStroke::new(3.0, Color32::from_white_alpha(220));
     let line = EStroke::new(1.0, Tokens::DRAG_OUTLINE);
-    for s in app.selected_rc().iter() {
+    let mut draw = |s: &tracedraw_core::Shape| {
         // What the release will make: rounded corners keep their size,
         // and a paragraph text flows anew in the frame it is given (when
         // that is quick enough to do every frame, #1327).
@@ -3820,6 +3859,11 @@ pub fn draw_transform_outline(app: &App, painter: &Painter, t: Affine) {
                 painter.add(egui::Shape::line(pts, line));
             }
         }
+    };
+    if !indexed_outline(app, painter.clip_rect(), t, &mut draw)
+        && app.with_selected_roots(|roots| roots.iter().copied().for_each(&mut draw)).is_none()
+    {
+        app.selected_rc().iter().for_each(draw);
     }
 }
 
@@ -4137,8 +4181,7 @@ fn draw_selection(app: &App, painter: &Painter) {
     {
         return;
     }
-    let shapes = app.selected_rc();
-    if shapes.is_empty() {
+    if app.selection.is_empty() {
         return;
     }
     let view = &app.view;
@@ -4224,11 +4267,19 @@ fn draw_selection(app: &App, painter: &Painter) {
         );
         return;
     }
-    if pick {
+    if pick && app.selection.len() == 1 {
+        let shapes = app.selected_rc();
         draw_clip_contents_outline(app, painter, &shapes);
         draw_clip_frame_outline(app, painter, &shapes);
     }
-    let bounds = app.selection_bounds().unwrap_or(Rect::ZERO);
+    let Some(bounds) = app.selection_bounds() else { return };
+    let ink = if app.settings.symbol_handles_blue {
+        *app.from_selection_refs("canvas.all_symbols", |shapes| {
+            handle_ink_refs(app, shapes.iter().copied())
+        })
+    } else {
+        Color32::BLACK
+    };
     let r = view.rect_to_screen(bounds);
     if app.rotate_mode && pick {
         // Rotation arrows at corners, skew arrows at edges, the centre of
@@ -4243,7 +4294,6 @@ fn draw_selection(app: &App, painter: &Painter) {
         painter.circle_filled(c, 3.0, Color32::WHITE);
         painter.circle_stroke(c, 8.0, EStroke::new(2.0, Color32::BLACK));
         painter.circle_filled(c, 2.0, Color32::BLACK);
-        let ink = handle_ink(app, &shapes);
         for (h, p) in app.handle_positions(bounds) {
             draw_rotate_handle(painter, p, h, ink);
         }
@@ -4255,7 +4305,6 @@ fn draw_selection(app: &App, painter: &Painter) {
         let size = app.handle_size();
         // Black with a white edge, so they show on a dark drawing (#670).
         let edge = EStroke::new(1.0, Color32::WHITE);
-        let ink = handle_ink(app, &shapes);
         for (_, p) in app.handle_positions(bounds) {
             if nested {
                 painter.circle(p, size / 2.0 + 0.5, ink, edge);
@@ -4275,13 +4324,20 @@ fn draw_selection(app: &App, painter: &Painter) {
     // first-node marks used to tell the objects apart (#1145).
     if matches!(app.tool, Tool::Pick | Tool::FreeformPick) {
         let every = app.settings.nodes.mark_every_node;
-        let key = std::rc::Rc::downgrade(&shapes);
-        let mut cache = app.pick_marks_cache.borrow_mut();
-        if !cache.as_ref().is_some_and(|(old, mode, _)| old.ptr_eq(&key) && *mode == every) {
-            *cache = Some((key, every, pick_node_marks(&shapes, every)));
-        }
-        for &p in cache.iter().flat_map(|(_, _, marks)| marks) {
+        let name = if every { "canvas.every_mark" } else { "canvas.first_mark" };
+        let marks = app.from_selection_refs(name, |shapes| {
+            if every {
+                marks_every(shapes.iter().copied())
+            } else {
+                marks_first(shapes.iter().copied())
+            }
+        });
+        let clip = painter.clip_rect().expand(3.0);
+        for &p in marks.iter() {
             let p = view.to_screen(p);
+            if !clip.contains(p) {
+                continue;
+            }
             painter.rect(
                 ERect::from_center_size(p, egui::vec2(5.0, 5.0)),
                 0.0,
@@ -4311,24 +4367,17 @@ fn draw_selection(app: &App, painter: &Painter) {
 /// would cover the drawing (and take long to draw), so none show.
 const PICK_NODE_MARKS_MAX: usize = 1000;
 
-/// Where the Pick tool marks the selected `shapes` (#1145), in page
-/// space: [`pick_node_marks_every`] when Options > Nodes and Handles >
-/// "Mark every node of one selected object" is on (#3258), else
-/// [`pick_node_marks_first`], as before.
-pub(crate) fn pick_node_marks(shapes: &[tracedraw_core::Shape], every: bool) -> Vec<Point> {
-    if every {
-        pick_node_marks_every(shapes)
-    } else {
-        pick_node_marks_first(shapes)
-    }
-}
-
 /// The marks with the option on (#3258). A single object shows all its nodes; a multiple selection shows
 /// one first-node mark per object. Bitmaps use their corners and clip
 /// frames use their frame's nodes, without marking their contents. Groups,
 /// texts and other objects without nodes show none; selections with more
 /// than [`PICK_NODE_MARKS_MAX`] marks show none.
+#[cfg(test)]
 pub(crate) fn pick_node_marks_every(shapes: &[tracedraw_core::Shape]) -> Vec<Point> {
+    marks_every(shapes.iter())
+}
+
+fn marks_every<'a>(shapes: impl ExactSizeIterator<Item = &'a tracedraw_core::Shape>) -> Vec<Point> {
     let mut out = Vec::new();
     let limit = if shapes.len() == 1 {
         PICK_NODE_MARKS_MAX + 1
@@ -4349,11 +4398,6 @@ pub(crate) fn pick_node_marks_every(shapes: &[tracedraw_core::Shape]) -> Vec<Poi
             ShapeKind::Path { .. } if crate::formula::FormulaSpec::of_shape(s).is_some() => {}
             ShapeKind::Path { path, .. } if s.spline.is_none() && limit == 1 => {
                 out.extend(tracedraw_core::nodes::start_points(path).next().map(|p| transform * p));
-            }
-            // One mark an object: the first node, read without listing
-            // every node of a long curve (#4928).
-            ShapeKind::Path { path, .. } if s.spline.is_none() && limit == 1 => {
-                out.extend(tracedraw_core::nodes::first_node_pos(path).map(|p| transform * p));
             }
             ShapeKind::Path { path, .. } if s.spline.is_none() => {
                 out.extend(
@@ -4395,7 +4439,12 @@ pub(crate) fn pick_node_marks_every(shapes: &[tracedraw_core::Shape]) -> Vec<Poi
 /// of a rectangle (its first corner), an ellipse (its start), a polygon
 /// or a B-spline. Groups, texts, pictures and other objects show none;
 /// nor does a selection of more than [`PICK_NODE_MARKS_MAX`] subpaths.
+#[cfg(test)]
 pub(crate) fn pick_node_marks_first(shapes: &[tracedraw_core::Shape]) -> Vec<Point> {
+    marks_first(shapes.iter())
+}
+
+fn marks_first<'a>(shapes: impl ExactSizeIterator<Item = &'a tracedraw_core::Shape>) -> Vec<Point> {
     let mut out = Vec::new();
     for s in shapes {
         match &s.kind {
@@ -4440,11 +4489,15 @@ pub(crate) const SYMBOL_HANDLE: Color32 = Color32::from_rgb(0, 102, 204);
 /// The colour of the selection handles: black, or blue when every
 /// selected object is a symbol instance and Customization > Appearance asks for
 /// it (#5163), so a symbol is told apart from a plain object at a glance.
+#[cfg(test)]
 fn handle_ink(app: &App, shapes: &[tracedraw_core::Shape]) -> Color32 {
+    handle_ink_refs(app, shapes.iter())
+}
+
+fn handle_ink_refs<'a>(app: &App, mut shapes: impl ExactSizeIterator<Item = &'a tracedraw_core::Shape>) -> Color32 {
     let symbols = app.settings.symbol_handles_blue
-        && !shapes.is_empty()
+        && shapes.len() != 0
         && shapes
-            .iter()
             .all(|s| matches!(s.kind, ShapeKind::SymbolInstance { .. }));
     if symbols {
         SYMBOL_HANDLE
@@ -7696,6 +7749,52 @@ mod tests {
     /// same as listing every node gave (each subpath start by default, one
     /// first node an object with the every-node option on a multiple
     /// selection), without listing the nodes.
+    #[test]
+    fn translated_layer_preview_queries_the_original_viewport_and_keeps_the_tail() {
+        let mut app = App::headless();
+        let mut doc = tracedraw_core::Document::default();
+        let mut ids = Vec::new();
+        for i in 0..1024 {
+            let id = doc.ids_mut().shape();
+            ids.push(id);
+            let x = i as f64 * 20.;
+            let mut s = tracedraw_core::Shape::new(id, ShapeKind::Rect {
+                rect: Rect::new(x, 0., x + 5., 5.), radius: 0., corners: None,
+            });
+            s.fill = tracedraw_core::Fill::Solid(tracedraw_core::Color::BLACK);
+            doc.pages[0].layers[0].shapes.push(s);
+        }
+        app.page = doc.pages[0].id;
+        app.engine = tracedraw_core::Engine::new(doc);
+        app.view.zoom = 4.;
+        app.select(ids.clone());
+        let clip = app.view.rect_to_screen(Rect::new(0., 0., 6., 6.));
+        let mut seen = Vec::new();
+        assert!(indexed_outline(&app, clip, Affine::translate((-200., 0.)), &mut |s| seen.push(s.id)));
+        assert!(seen.contains(&ids[10]));
+        assert!(!seen.contains(&ids[0]));
+        assert_eq!(seen.last(), ids.last());
+        assert!(!indexed_outline(&app, clip, Affine::scale(2.), &mut |_| {}));
+    }
+
+    #[test]
+    fn outline_index_requires_the_exact_layer_order() {
+        let mut app = App::headless();
+        for x in [0., 10.] {
+            app.new_shape(ShapeKind::Rect {
+                rect: Rect::new(x, 0., x + 5., 5.), radius: 0., corners: None,
+            }).expect("rectangle");
+        }
+        let layer = app.page_layers().into_iter().find(|l| l.shapes.len() == 2).unwrap();
+        let mut roots: Vec<_> = layer.shapes.iter().collect();
+        assert_eq!(outline_layer(&app, &roots), Some(layer.id));
+        assert_eq!(marks_first(roots.iter().copied()), pick_node_marks_first(&layer.shapes));
+        roots.reverse();
+        assert_eq!(outline_layer(&app, &roots), None);
+        roots.pop();
+        assert_eq!(outline_layer(&app, &roots), None);
+    }
+
     #[test]
     fn pick_marks_on_long_curves_need_no_node_lists() {
         let curve = |dx: f64, compound: bool| {
