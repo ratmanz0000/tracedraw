@@ -293,7 +293,7 @@ impl App {
         }
         if !cmds.is_empty() {
             match self.engine.run_batch("Workflow", &cmds) {
-                Ok(()) => self.selection = placed,
+                Ok(()) => *self.selection = placed,
                 Err(e) => errors.push(e.to_string()),
             }
         }

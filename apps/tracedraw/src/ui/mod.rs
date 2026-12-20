@@ -201,6 +201,44 @@ pub mod writing_tools;
 mod panel_layout_tests;
 
 use crate::app::App;
+
+#[derive(Default)]
+struct SelectionFlags {
+    bitmap: bool,
+    text: bool,
+    paragraph: bool,
+    symbol: bool,
+    clip: bool,
+    overprint_fill: bool,
+    overprint_outline: bool,
+    wrap: bool,
+}
+
+// Shared by menu enablement and the property bar. Keep this independent
+// of the active tool and menu so it survives changes of focus.
+fn selection_flags(app: &App) -> std::rc::Rc<SelectionFlags> {
+    use tracedraw_core::ShapeKind;
+    app.from_selection("ui.selection_flags", |shapes| {
+        let mut flags = SelectionFlags::default();
+        for shape in shapes {
+            flags.overprint_fill |= shape.overprint_fill;
+            flags.overprint_outline |= shape.overprint_outline;
+            flags.wrap |= shape.wrap_text;
+            match &shape.kind {
+                ShapeKind::Bitmap { .. } => flags.bitmap = true,
+                ShapeKind::Text { frame, .. } => {
+                    flags.text = true;
+                    flags.paragraph |= frame.is_some();
+                }
+                ShapeKind::SymbolInstance { .. } => flags.symbol = true,
+                ShapeKind::ClipFrame { .. } => flags.clip = true,
+                _ => {}
+            }
+        }
+        flags
+    })
+}
+
 use crate::canvas;
 use crate::i18n::tr;
 use crate::theme::Tokens;

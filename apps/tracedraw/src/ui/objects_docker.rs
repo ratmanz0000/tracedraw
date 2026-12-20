@@ -6269,7 +6269,7 @@ pub(crate) mod tests {
         }
         app.select(picked);
         let reference = start.elapsed();
-        let expected = std::mem::take(&mut app.selection);
+        let expected = std::mem::take(&mut *app.selection);
         for _ in 0..3 {
             let start = std::time::Instant::now();
             select_row(&mut app, last, &rows, first, true, false);
@@ -6403,7 +6403,7 @@ pub(crate) mod tests {
         app.settings.objects_all_pages = true;
         let ctx = crate::theme::ui_context();
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.selection = vec![a, b];
+            *app.selection = vec![a, b];
             let (first, _) = remember_selection(&app, ui);
             let (same, changed) = remember_selection(&app, ui);
             assert!(!changed);
@@ -7775,7 +7775,7 @@ pub(crate) mod tests {
         let b = app.new_shape(rect_kind()).expect("second");
         let c = app.new_shape(rect_kind()).expect("third");
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.selection = vec![a, b];
+            *app.selection = vec![a, b];
             let (first, _) = remember_selection(&app, ui);
             let (again, changed) = remember_selection(&app, ui);
             assert!(!changed);

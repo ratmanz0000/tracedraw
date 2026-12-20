@@ -1479,7 +1479,7 @@ fn apply_with_preview(
         }
     }
     app.page = page;
-    app.selection = selection
+    *app.selection = selection
         .into_iter()
         .filter(|id| app.doc().find_shape(*id).is_some())
         .collect();

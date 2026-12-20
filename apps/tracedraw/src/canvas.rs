@@ -1497,6 +1497,13 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     {
         let mut raster = app.raster.borrow_mut();
         raster.light_zoom = app.settings.light_zoom;
+        #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+        {
+            raster.stationary_target = match app.selection.as_slice() {
+                [id] if preview.is_none() && app.text_edit.is_none() => Some(*id),
+                _ => None,
+            };
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             raster.drag_backdrop_enabled = preview.is_some()
@@ -3629,7 +3636,8 @@ fn draw_frame_links(app: &App, painter: &Painter) {
 /// edited, each text of the page linked with it is outlined with dashes
 /// and carries a small chain mark, as the selected ones do.
 fn draw_content_links(app: &App, painter: &Painter) {
-    if !app.selection_has_content_link() {
+    let (linked, others) = app.content_link_markers();
+    if linked.is_empty() {
         return;
     }
     // Only a linked text is selected from here on: the drawing is
@@ -3654,12 +3662,12 @@ fn draw_content_links(app: &App, painter: &Painter) {
             );
         }
     };
-    for id in app.linked_selection_ids() {
+    for id in linked {
         if let Some(s) = doc.shape_on_page(id).filter(|_| on_page(id)) {
             chain_at(view.rect_to_screen(s.bounds()));
         }
     }
-    for id in app.content_linked_others() {
+    for id in others {
         let Some(s) = doc.shape_on_page(id).filter(|_| on_page(id)) else {
             continue;
         };

@@ -47,6 +47,16 @@ pub struct PageRow {
 
 /// The sizes of `shapes` (each object's box; dimensions are left out).
 pub fn object_sizes(shapes: &[Shape]) -> ObjectSizes {
+    measure_objects(shapes, true)
+}
+
+/// The status bar only needs totals. A distinct-size search per shape can
+/// otherwise become quadratic when almost every object has different bounds.
+pub(crate) fn area_totals(shapes: &[Shape]) -> ObjectSizes {
+    measure_objects(shapes, false)
+}
+
+fn measure_objects(shapes: &[Shape], group_sizes: bool) -> ObjectSizes {
     let mut out = ObjectSizes::default();
     for s in shapes {
         if crate::dimensions::is_dimension(s) {
@@ -62,6 +72,9 @@ pub fn object_sizes(shapes: &[Shape]) -> ObjectSizes {
         if let Some(a) = crate::ui::dockers::selection_area_mm2(s) {
             out.filled_area += a;
             out.closed += 1;
+        }
+        if !group_sizes {
+            continue;
         }
         match out
             .rows
@@ -211,7 +224,11 @@ mod tests {
         }
         ids.push(rect(&mut app, Rect::new(0.0, 100.0, 100.0, 300.0)));
         app.select(ids);
-        let s = object_sizes(&app.selected_shapes());
+        let shapes = app.selected_shapes();
+        let s = object_sizes(&shapes);
+        let mut expected = s.clone();
+        expected.rows.clear();
+        assert_eq!(area_totals(&shapes), expected);
         assert_eq!(s.objects, 4);
         assert_eq!(s.rows.len(), 2);
         assert_eq!(s.rows[0].count, 3);

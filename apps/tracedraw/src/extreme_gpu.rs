@@ -242,6 +242,30 @@ struct Mailbox(
 
 struct Wake(Weak<Mailbox>);
 
+// An ordinary reply transfers ownership to the UI. A promoted reply
+// contains a filtered copy, so its complete source must stay on the worker.
+fn park_lower(lower: &mut Option<Arc<Document>>, reply: Option<&Arc<Document>>) -> Option<Weak<Document>> {
+    let source = lower.as_ref()?;
+    if !Arc::ptr_eq(source, reply?) { return None; }
+    let weak = Arc::downgrade(source);
+    *lower = None;
+    Some(weak)
+}
+
+#[test]
+fn parked_lower_does_not_pin_the_ui_snapshot_or_discard_a_promoted_source() {
+    let reply = Arc::new(Document::new("base", tracedraw_core::Size::new(1., 1.)));
+    let mut worker = Some(reply.clone());
+    let filtered = Arc::new((*reply).clone());
+    assert!(park_lower(&mut worker, Some(&filtered)).is_none());
+    assert!(worker.is_some());
+    let parked = park_lower(&mut worker, Some(&reply)).unwrap();
+    assert_eq!(Arc::strong_count(&reply), 1);
+    assert!(Arc::ptr_eq(&parked.upgrade().unwrap(), &reply));
+    drop(reply);
+    assert!(parked.upgrade().is_none());
+}
+
 // Share the camera FIFO without pinning intermediate document revisions.
 // A later move may supersede the weak reference before the worker wakes.
 enum WorkItem {
@@ -308,6 +332,7 @@ fn cold_bands_leave_room_before_idle_preparation() {
     assert!(!idle_guard_allowed(false, None));
     assert!(!idle_guard_allowed(false, Some(1024 << 20)));
     assert!(!idle_guard_allowed(true, Some(384 << 20)));
+    assert!(!idle_guard_allowed(true, Some(565_403_648)));
     assert!(!idle_guard_allowed(true, Some((768 << 20) - 1)));
     assert!(idle_guard_allowed(true, Some(768 << 20)));
     assert!(idle_guard_allowed(true, None));
@@ -358,7 +383,6 @@ impl Worker {
             std::env::var_os("TRACEDRAW_COLD_BANDS").is_none_or(|v| v != "0")
                 && cold_bands(threads, tracedraw_render::render_memory_headroom()),
         );
-        let mut pressure_check = None;
         let mut suppressed = false;
         let mut anchors = ReturnAnchors::default();
         let mut warm_pending = false;
@@ -397,16 +421,11 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let spare = crate::raster::allow_spare_scene(ctx);
-                        // Suppression blocks until the next real request. Recheck
-                        // once before blocking even inside the normal debounce.
-                        let free = if !spare || pressure_check.is_none_or(|last: std::time::Instant| {
-                            last.elapsed() >= Duration::from_secs(1)
-                        }) {
-                            pressure_check = Some(std::time::Instant::now());
-                            tracedraw_render::render_memory_headroom().map(|bytes| bytes as u64)
-                        } else {
-                            None
-                        };
+                        // A new camera request can consume most of the previous
+                        // margin. Never pass unknown headroom during a debounce
+                        // interval: that would admit speculation after a denial.
+                        // Only the idle worker samples here, never the input path.
+                        let free = tracedraw_render::render_memory_headroom().map(|bytes| bytes as u64);
                         if !idle_guard_allowed(spare, free) {
                             suppressed = true;
                             if crate::raster::edge_trace_enabled() {
@@ -488,6 +507,9 @@ impl Worker {
             } else {
                 lower.clone()
             };
+            // Ready, then the session, owns this snapshot until the next
+            // camera is claimed. A move supersedes the weak key via Lower.
+            pending_lower = park_lower(&mut lower, underlay.as_ref());
             // Resolve all lower layers for this exact camera before publishing
             // an anchor. The live viewport and its next slot stay untouched.
             anchors.resize(size);
@@ -1103,7 +1125,13 @@ impl Canvas {
                 && prev.after == change.before && change.after.is_finite()
                 && change.before.as_coeffs().get(..4) == change.after.as_coeffs().get(..4)
         });
-        if repeated && Arc::strong_count(lower) == 1 {
+        // Discard obsolete lower snapshots before testing exclusivity.
+        // Upper textures and the worker's camera anchors stay resident.
+        let owners_before = Arc::strong_count(lower);
+        s.previous = None;
+        s.preserved = [None, None];
+        let owners = Arc::strong_count(lower);
+        let mode = if repeated && owners == 1 {
             // The same isolated shape has already passed the split proof.
             // Preserve the layer's chosen bitmap visibility. make_mut also
             // detaches weak keys, so no earlier revision aliases this one.
@@ -1112,21 +1140,23 @@ impl Canvas {
                 .and_then(|l| l.shapes.get_mut(change.index)) else { return false };
             if shape.id != change.target || shape.transform != change.before { return false; }
             shape.transform = change.after;
+            "repeat"
         } else {
-            let Some(updated) = MapScene::translated_underlay(change, doc, page, lower) else { return false };
-            *lower = updated;
-        }
+            match MapScene::refresh_underlay(change, doc, page, lower) {
+                Some(true) => "in_place",
+                Some(false) => "prefix_copy",
+                None => return false,
+            }
+        };
         if s.requests.send(WorkItem::Lower(Arc::downgrade(lower))).is_err() {
             s.failed = true;
             return false;
         }
         s.last_lower_move = Some(change);
-        s.previous = None;
-        s.preserved = [None, None];
         s.doc = Arc::downgrade(doc);
         s.revision = revision;
         if crate::raster::edge_trace_enabled() {
-            log::info!(target: "tracedraw::edge_trace", "extreme retained upper revision={revision}");
+            log::info!(target: "tracedraw::edge_trace", "extreme retained upper revision={revision} lower={mode} owners_before={owners_before} owners={owners}");
         }
         true
     }

@@ -251,7 +251,7 @@ impl App {
         }
         match self.engine.run_batch("Join Nodes", &cmds) {
             Ok(()) => {
-                self.selection = changed;
+                *self.selection = changed;
                 self.node_selection.clear();
                 joins
             }

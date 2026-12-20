@@ -758,7 +758,7 @@ impl App {
                 }
             }
             if changed {
-                self.selection = sel;
+                *self.selection = sel;
             }
         }
         if fit != before {

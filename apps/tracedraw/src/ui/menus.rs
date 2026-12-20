@@ -3296,7 +3296,7 @@ mod tests {
                 .unwrap_or_default()
         };
         let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
-        let back = |app: &mut App| app.selection = vec![first];
+        let back = |app: &mut App| *app.selection = vec![first];
 
         // Desktop: Ctrl+PgUp shown and run; Alt+PgUp does nothing.
         crate::shortcuts::set_web_keys_for_test(false);
@@ -5005,10 +5005,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
     });
     sep(ui);
     sub(ui, "menu.object.clip_frame", |ui| {
-        let is_clip = app
-            .selected_shapes()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }));
+        let is_clip = super::selection_flags(app).clip;
         if item(ui, "menu.object.clip_frame_place_inside", "", has) {
             app.pending_clip_frame = true;
             app.status = tr("status.click_frame");
@@ -5073,7 +5070,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         // the one round it (#4110).
         let edited = app.clip_frame_edit.as_ref().map(|(f, _)| *f);
         let inner = clip_editing
-            && app.selected_shapes().iter().any(|s| {
+            && app.selected_rc().iter().any(|s| {
                 matches!(s.kind, ShapeKind::ClipFrame { .. }) && Some(s.id) != edited
             });
         if (!editing || inner || invoke::active())
@@ -5087,7 +5084,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
             app.edit_clip_frame();
         }
         let locked = app
-            .selected_shapes()
+            .selected_rc()
             .iter()
             .filter(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
             .all(|s| app.clip_frame_locked(s.id));
@@ -5099,13 +5096,13 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         sep(ui);
         for (key, mode) in CLIP_FIT_ROWS {
             if item(ui, key, "", is_clip && !editing) {
-                let clips: Vec<_> = app.selected_shapes().iter().map(|s| s.id).collect();
+                let clips: Vec<_> = app.selected_rc().iter().map(|s| s.id).collect();
                 app.fit_clips_contents(&clips, mode);
             }
         }
         sep(ui);
         let masks: Vec<_> = app
-            .selected_shapes()
+            .selected_rc()
             .iter()
             .filter(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
             .map(|s| s.opacity_mask)
@@ -5150,10 +5147,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
     });
     sub(ui, "menu.object.symbol", |ui| {
         let has_symbols = !app.doc().symbols.is_empty();
-        let has_instance = app
-            .selected_shapes()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::SymbolInstance { .. }));
+        let has_instance = super::selection_flags(app).symbol;
         if item(ui, "menu.object.symbol_new", "", has) {
             app.create_symbol_and_name();
         }
@@ -5479,7 +5473,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         }
         // How the selected groups put their members together.
         let looks: Vec<_> = app
-            .selected_shapes()
+            .selected_rc()
             .iter()
             .filter(|s| matches!(s.kind, ShapeKind::Group { .. }))
             .map(|s| s.group_look.unwrap_or_default())
@@ -5690,15 +5684,11 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
     sep(ui);
     // The overprint switches, in one submenu (#4565).
     sub(ui, "menu.object.overprint", |ui| {
-        let has_fill = app
-            .selected_shapes()
-            .iter()
-            .any(|s| !matches!(s.fill, tracedraw_core::Fill::None));
         if check(
             ui,
             "menu.object.overprint_fill",
             "",
-            app.selected_shapes().iter().any(|s| s.overprint_fill),
+            super::selection_flags(app).overprint_fill,
         ) {
             app.toggle_overprint(true);
         }
@@ -5706,20 +5696,16 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
             ui,
             "menu.object.overprint_outline",
             "",
-            app.selected_shapes().iter().any(|s| s.overprint_outline),
+            super::selection_flags(app).overprint_outline,
         ) {
             app.toggle_overprint(false);
         }
-        let _ = has_fill;
-        let has_bitmap = app
-            .selected_shapes()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }));
+        let has_bitmap = super::selection_flags(app).bitmap;
         if check(
             ui,
             "menu.object.overprint_bitmap",
             "",
-            has_bitmap && app.selected_shapes().iter().any(|s| s.overprint_fill),
+            has_bitmap && super::selection_flags(app).overprint_fill,
         ) && has_bitmap
         {
             app.toggle_overprint(true);
@@ -5750,10 +5736,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
 
 fn effects_menu(app: &mut App, ui: &mut Ui) {
     let has = !app.selection.is_empty();
-    let has_bitmap = app
-        .selected_shapes()
-        .iter()
-        .any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }));
+    let has_bitmap = super::selection_flags(app).bitmap;
     if item(ui, "menu.effects.flatten", "", has) {
         app.flatten_effects();
     }
@@ -5770,7 +5753,7 @@ fn effects_menu(app: &mut App, ui: &mut Ui) {
     // Shapes joined live into one outline with rounded necks.
     let can_merge = app.selection.len() >= 2
         || app
-            .selected_shapes()
+            .selected_rc()
             .first()
             .is_some_and(|s| app.selection.len() == 1 && matches!(s.kind, ShapeKind::Group { .. }));
     if item(ui, "menu.effects.merge_shapes", "", can_merge) {
@@ -5872,10 +5855,7 @@ pub(crate) fn effect_docker_open(app: &App, tab: DockerTab) -> bool {
 
 fn bitmaps_menu(app: &mut App, ui: &mut Ui) {
     let has = !app.selection.is_empty();
-    let has_bitmap = app
-        .selected_shapes()
-        .iter()
-        .any(|s| matches!(s.kind, ShapeKind::Bitmap { .. }));
+    let has_bitmap = super::selection_flags(app).bitmap;
     if item(ui, "menu.bitmaps.convert_to_bitmap", "", has) {
         app.dialog = Dialog::ConvertToBitmap(Default::default());
     }
@@ -6166,14 +6146,8 @@ pub(crate) fn convert_text_label(is_paragraph: bool) -> &'static str {
 }
 
 fn text_menu(app: &mut App, ui: &mut Ui) {
-    let is_text = app
-        .selected_shapes()
-        .iter()
-        .any(|s| matches!(s.kind, ShapeKind::Text { .. }));
-    let is_para = app
-        .selected_shapes()
-        .iter()
-        .any(|s| matches!(s.kind, ShapeKind::Text { frame: Some(_), .. }));
+    let is_text = super::selection_flags(app).text;
+    let is_para = super::selection_flags(app).paragraph;
     if item(ui, "menu.text.tabs", "", true) {
         app.dialog = Dialog::TextTabs;
     }
@@ -6507,9 +6481,7 @@ fn table_menu(app: &mut App, ui: &mut Ui) {
         ui,
         "menu.table.convert_text_to_table",
         "",
-        app.selected_shapes()
-            .iter()
-            .any(|s| matches!(s.kind, ShapeKind::Text { .. })),
+        super::selection_flags(app).text,
     ) {
         if let Some(text) = app.selected_text_for_table() {
             app.dialog = Dialog::TextToTable(crate::table::TextToTable::detect(&text));

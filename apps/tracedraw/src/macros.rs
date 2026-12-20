@@ -999,7 +999,7 @@ impl App {
                 self.page = page;
             }
         }
-        self.selection = c
+        *self.selection = c
             .selection
             .into_iter()
             .filter(|id| self.doc().find_shape(*id).is_some())

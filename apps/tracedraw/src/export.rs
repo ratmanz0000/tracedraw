@@ -6209,7 +6209,7 @@ mod tests {
             [0, 1]
         );
         let mut app = app;
-        app.selection = vec![marker];
+        *app.selection = vec![marker];
         let selection = print_sheets(
             &app,
             &PrintState {
@@ -9028,7 +9028,7 @@ mod tests {
         if let Some(p) = app.doc().pages.first() {
             app.page = p.id;
         }
-        app.selection = ids.to_vec();
+        *app.selection = ids.to_vec();
         (app, ids)
     }
 
@@ -9531,7 +9531,7 @@ mod tests {
         app.select(vec![a, b]);
         app.blend_selection(3, 0.0, 0.0, 0.0);
         app.refresh_blends();
-        app.selection = vec![a, b];
+        *app.selection = vec![a, b];
         // The start, the end and the steps of the first sheet, on the
         // sheet: (bounds, colour) each.
         let printed_blend = |doc: &Document| {
@@ -9604,7 +9604,7 @@ mod tests {
         between(&p);
         // Exported alone, the start keeps its steps running to the end's
         // place beside it.
-        app.selection = vec![a];
+        *app.selection = vec![a];
         let (doc, bounds) = export_document(
             &app,
             &ExportState {
@@ -9677,7 +9677,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let eps = EXPORT_FORMATS.iter().position(|f| f.1 == "eps").unwrap();
-        app.selection = vec![a];
+        *app.selection = vec![a];
         let st = |sel: bool| ExportState {
             format: eps,
             selection_only: sel,
@@ -9718,7 +9718,7 @@ mod tests {
         );
         s.stroke = Some(Stroke::new(Color::rgb8(0, 0, 255), 2.0));
         app.run(Command::AddShape { layer, shape: s });
-        app.selection = vec![id];
+        *app.selection = vec![id];
         let st = ExportState {
             selection_only: true,
             ..ExportState::default()
@@ -9736,7 +9736,7 @@ mod tests {
         assert!(svg.contains("viewBox=\"0 0 32 22\""), "{svg}");
 
         // Grouped: the group has no outline of its own, its rectangle has.
-        app.selection = vec![id];
+        *app.selection = vec![id];
         app.group_selection();
         assert_eq!(app.selection.len(), 1);
         let (_, grouped) = export_document(&app, &st);
@@ -9774,7 +9774,7 @@ mod tests {
         s.fill = Fill::Solid(ink.color(1.0));
         s.stroke = None;
         app.run(Command::AddShape { layer, shape: s });
-        app.selection = vec![id];
+        *app.selection = vec![id];
         let (doc, _) = export_document(
             &app,
             &ExportState {

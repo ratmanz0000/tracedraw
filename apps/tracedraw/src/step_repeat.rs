@@ -255,7 +255,7 @@ impl App {
             self.status = e.to_string();
             return;
         }
-        self.selection = new_sel;
+        *self.selection = new_sel;
     }
 }
 

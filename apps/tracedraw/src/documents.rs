@@ -139,7 +139,7 @@ impl App {
         slot.page = Some(self.page);
         self.page = page;
         std::mem::swap(&mut self.view, &mut slot.view);
-        std::mem::swap(&mut self.selection, &mut slot.selection);
+        std::mem::swap(&mut *self.selection, &mut slot.selection);
         std::mem::swap(&mut self.fit_pending, &mut slot.fit_pending);
         std::mem::swap(&mut self.page_views, &mut slot.page_views);
         std::mem::swap(&mut self.open_view_pending, &mut slot.open_view_pending);
@@ -218,7 +218,7 @@ impl App {
                 .copied()
                 .filter(|id| doc.find_shape(*id).is_some())
                 .collect();
-            self.selection = kept;
+            *self.selection = kept;
         }
         self.selected_layers.retain(|id| doc.layer(*id).is_ok());
         if self

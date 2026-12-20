@@ -2454,7 +2454,7 @@ impl App {
         ];
         let _ = self.engine.run_batch("Extract Subpath", &cmds);
         self.node_selection.clear();
-        self.selection = vec![new_id];
+        *self.selection = vec![new_id];
     }
 
     /// Object > Align with Pixel Grid: move the selection so its bounds

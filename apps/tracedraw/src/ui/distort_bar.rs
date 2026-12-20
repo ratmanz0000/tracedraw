@@ -169,7 +169,7 @@ pub fn distort_bar(app: &mut App, ui: &mut Ui) {
     {
         app.bake_distortion();
     }
-    let undistorted = app.selected_shapes().iter().any(|sh| {
+    let undistorted = app.selected_rc().iter().any(|sh| {
         crate::distort_tool::distortion_of(&sh.effects).is_none()
             && !matches!(
                 sh.kind,

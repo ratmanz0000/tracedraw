@@ -596,7 +596,7 @@ impl App {
                 te.created = None;
                 te.goal_x = None;
             }
-            self.selection = vec![at.0];
+            *self.selection = vec![at.0];
         }
         at.1
     }
@@ -1183,7 +1183,7 @@ impl App {
                     t.goal_x = None;
                     t.typing = None;
                 }
-                self.selection = vec![prev];
+                *self.selection = vec![prev];
                 if n > 0 {
                     self.text_delete_backward();
                 }

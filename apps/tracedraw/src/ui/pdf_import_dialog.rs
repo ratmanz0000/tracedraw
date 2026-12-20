@@ -205,7 +205,7 @@ impl App {
                 .map(|s| s.id)
                 .collect();
             if !ids.is_empty() {
-                self.selection = ids;
+                *self.selection = ids;
                 self.convert_to_bitmap_with(&options);
             }
             if t.elapsed().as_secs_f64() >= seconds {

@@ -1230,7 +1230,7 @@ pub struct App {
     /// The Zoom tool was picked with F2: after one zoom (a click, a
     /// right click or a marquee) the tool before it comes back (#1039).
     pub zoom_one_shot: bool,
-    pub selection: Vec<ShapeId>,
+    pub selection: SelectionIds,
     /// Focus mode: the object being edited on its own (see `focus.rs`).
     pub focus: Vec<ShapeId>,
     /// Second click on a selected object switches to rotate/skew handles.
@@ -1800,7 +1800,7 @@ pub struct App {
     /// [`App::selected_outlines`]).
     #[allow(clippy::type_complexity)]
     pub outline_cache:
-        std::cell::RefCell<Option<(std::rc::Rc<Vec<Shape>>, i32, u64, std::rc::Rc<Vec<Vec<Point>>>)>>,
+        std::cell::RefCell<Option<(std::rc::Weak<Vec<Shape>>, i32, u64, std::rc::Rc<Vec<Vec<Point>>>)>>,
     /// Where the canvas began on screen when it was last drawn, so the
     /// drawing stays put in its window when the window moves (see
     /// `App::anchor_view`).
@@ -3501,6 +3501,66 @@ impl DockerTab {
 /// The most outline points Mask Outside Page draws for the selection.
 pub const SELECTED_OUTLINE_POINTS: usize = 200_000;
 
+/// Ordered IDs. All writable access invalidates the shared generation, including
+/// indexing, reordering, document swaps and temporary selection replacement.
+/// Allocate a token only when a reader actually caches this selection.
+#[derive(Default)]
+pub struct SelectionIds {
+    ids: Vec<ShapeId>,
+    token: std::cell::OnceCell<std::rc::Rc<()>>,
+}
+
+impl SelectionIds {
+    fn generation(&self) -> &std::rc::Rc<()> {
+        self.token.get_or_init(|| std::rc::Rc::new(()))
+    }
+}
+
+impl std::ops::Deref for SelectionIds {
+    type Target = Vec<ShapeId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
+impl std::ops::DerefMut for SelectionIds {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.token.take();
+        &mut self.ids
+    }
+}
+
+impl std::fmt::Debug for SelectionIds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.ids, f)
+    }
+}
+
+impl<'a> IntoIterator for &'a SelectionIds {
+    type Item = &'a ShapeId;
+    type IntoIter = std::slice::Iter<'a, ShapeId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ids.iter()
+    }
+}
+
+impl<T: ?Sized> PartialEq<T> for SelectionIds
+where
+    Vec<ShapeId>: PartialEq<T>,
+{
+    fn eq(&self, other: &T) -> bool {
+        self.ids.eq(other)
+    }
+}
+
+impl PartialEq<SelectionIds> for Vec<ShapeId> {
+    fn eq(&self, other: &SelectionIds) -> bool {
+        self == &other.ids
+    }
+}
+
 /// The selected objects as [`App::selected_rc`] gathered them: the
 /// drawing's engine, its revision and the page, and the selection.
 #[derive(Debug, Clone)]
@@ -3508,7 +3568,7 @@ pub struct SelectedCache {
     /// The drawing, its revision, the page and the symmetry edited (its
     /// copies are left out of the bounds while it is).
     key: (u64, u64, tracedraw_core::PageId, Option<ShapeId>),
-    selection: Vec<ShapeId>,
+    generation: std::rc::Rc<()>,
     shapes: std::rc::Rc<Vec<Shape>>,
     /// Their visual bounds, once asked for.
     bounds: std::cell::RefCell<Option<SelectionBounds>>,
@@ -3947,7 +4007,7 @@ impl App {
             previous_tool: Tool::Pick,
             tool_chosen: 0,
             zoom_one_shot: false,
-            selection: Vec::new(),
+            selection: SelectionIds::default(),
             focus: Vec::new(),
             rotate_mode: false,
             pivots: Pivots::default(),
@@ -7415,7 +7475,10 @@ impl App {
     /// with its group's transform taken in).
     pub fn selected_shapes(&self) -> Vec<Shape> {
         if self.selection.len() > 8 {
-            return (*self.selected_rc()).clone();
+            // A cold owned request should build just the returned vector.
+            if let Some(shapes) = self.cached_selected() {
+                return (*shapes).clone();
+            }
         }
         self.gather_selected()
     }
@@ -7426,30 +7489,40 @@ impl App {
     /// thousand selected objects made a frame take a fifth of a second,
     /// #367).
     pub fn selected_rc(&self) -> std::rc::Rc<Vec<Shape>> {
-        let key = (
-            self.engine.instance(),
-            self.engine.revision(),
-            self.page,
-            self.symmetry_edit,
-        );
-        if let Ok(cache) = self.selected_cache.try_borrow() {
-            if let Some(c) = cache.as_ref() {
-                if c.key == key && c.selection == self.selection {
-                    return c.shapes.clone();
-                }
-            }
+        if let Some(shapes) = self.cached_selected() {
+            return shapes;
         }
+        let key = self.selected_key();
         let shapes = std::rc::Rc::new(self.gather_selected());
         if let Ok(mut cache) = self.selected_cache.try_borrow_mut() {
             *cache = Some(SelectedCache {
                 key,
-                selection: self.selection.clone(),
+                generation: self.selection.generation().clone(),
                 shapes: shapes.clone(),
                 bounds: Default::default(),
                 derived: Default::default(),
             });
         }
         shapes
+    }
+
+    fn selected_key(&self) -> (u64, u64, tracedraw_core::PageId, Option<ShapeId>) {
+        (self.engine.instance(), self.engine.revision(), self.page, self.symmetry_edit)
+    }
+
+    fn cached_selected(&self) -> Option<std::rc::Rc<Vec<Shape>>> {
+        let key = self.selected_key();
+        let cache = self.selected_cache.try_borrow().ok()?;
+        let c = cache.as_ref()?;
+        if c.key == key && std::rc::Rc::ptr_eq(&c.generation, self.selection.generation()) {
+            return Some(c.shapes.clone());
+        }
+        // Release the prior selection before materializing another large one.
+        drop(cache);
+        if let Ok(mut slot) = self.selected_cache.try_borrow_mut() {
+            *slot = None;
+        }
+        None
     }
 
     fn gather_selected(&self) -> Vec<Shape> {
@@ -7463,7 +7536,7 @@ impl App {
     /// last.
     pub fn selected_shapes_target_last(&self) -> Vec<Shape> {
         let mut shapes = self.selected_shapes();
-        if self.marquee_selection.as_ref() == Some(&self.selection) {
+        if self.marquee_selection.as_ref() == Some(&*self.selection) {
             let doc = self.doc();
             let layers = self.page_layers();
             // Sort keys are queried repeatedly. Resolve layer positions in
@@ -7538,9 +7611,7 @@ impl App {
         if self.selection.len() == 1 {
             return self.selected_bounds().first().copied();
         }
-        *self.from_selection("selection_union", |_| {
-            self.cached_selection_bounds().union
-        })
+        self.cached_selection_bounds().union
     }
 
     /// The boxes ([`Self::own_visual_bounds`]) of each of
@@ -7634,7 +7705,7 @@ impl App {
         let bucket = crate::canvas::outline_zoom_bucket(f64::from(self.view.zoom.max(1e-6)));
         if let Ok(cache) = self.outline_cache.try_borrow() {
             if let Some((s, z, font, lines)) = cache.as_ref() {
-                if Some(*z) == bucket && *font == self.font_generation && std::rc::Rc::ptr_eq(s, &shapes) {
+                if Some(*z) == bucket && *font == self.font_generation && s.ptr_eq(&std::rc::Rc::downgrade(&shapes)) {
                     return lines.clone();
                 }
             }
@@ -7686,7 +7757,7 @@ impl App {
         }
         let lines = std::rc::Rc::new(lines);
         if let (Some(bucket), Ok(mut cache)) = (bucket, self.outline_cache.try_borrow_mut()) {
-            *cache = Some((shapes, bucket, self.font_generation, lines.clone()));
+            *cache = Some((std::rc::Rc::downgrade(&shapes), bucket, self.font_generation, lines.clone()));
         }
         lines
     }
@@ -8445,7 +8516,7 @@ impl App {
     }
 
     fn finish_selection(&mut self, ids: Vec<ShapeId>) {
-        self.selection = ids;
+        *self.selection = ids;
         if let [id] = self.selection.as_slice() {
             self.style_source = Some(*id);
         }
@@ -9441,7 +9512,7 @@ impl App {
         if self.selection.is_empty() {
             return;
         }
-        let taken = std::mem::take(&mut self.selection);
+        let taken = std::mem::take(&mut *self.selection);
         let mut shapes = self.with_whole_callouts(taken);
         // The dimensions measuring what goes, when so set (#4211).
         if self.settings.delete_dimensions_with_object {
@@ -9453,7 +9524,7 @@ impl App {
         if let Some(cmds) = self.dimension_part_delete_commands(&shapes) {
             if let Err(e) = self.engine.run_batch("Delete", &cmds) {
                 self.status = e.to_string();
-                self.selection = shapes;
+                *self.selection = shapes;
                 return;
             }
             if let Some(rec) = &mut self.recording {
@@ -11078,14 +11149,14 @@ impl App {
             .filter(|id| !texts.contains(id))
             .collect();
         if !rest.is_empty() {
-            self.selection = rest;
+            *self.selection = rest;
             self.transform_selection(t);
         }
         if let Err(e) = self.engine.run_batch("Mirror", &cmds) {
             self.status = e.to_string();
         }
         self.engine.end_group(mark, "Mirror");
-        self.selection = all;
+        *self.selection = all;
         true
     }
 
@@ -15946,6 +16017,24 @@ mod tests {
     }
 
     #[test]
+    fn selection_generation_tracks_same_length_mutations_and_restores() {
+        let mut ids = SelectionIds::default();
+        ids.extend([ShapeId(1), ShapeId(2)]);
+        let original = ids.generation().clone();
+        assert_eq!(ids.as_slice(), &[ShapeId(1), ShapeId(2)]);
+        assert!(std::rc::Rc::ptr_eq(&original, ids.generation()));
+        ids.swap(0, 1);
+        let reordered = ids.generation().clone();
+        assert!(!std::rc::Rc::ptr_eq(&original, &reordered));
+        ids[0] = ShapeId(3);
+        assert!(!std::rc::Rc::ptr_eq(&reordered, ids.generation()));
+        let before = ids.generation().clone();
+        let saved = std::mem::take(&mut *ids);
+        *ids = saved;
+        assert!(!std::rc::Rc::ptr_eq(&before, ids.generation()));
+    }
+
+    #[test]
     fn selection_bounds_reuse_the_same_boxes_until_the_selection_or_revision_changes() {
         let mut app = App::headless();
         let rectangle = |app: &mut App, rect| {
@@ -17105,7 +17194,14 @@ mod tests {
         let mut sel: Vec<ShapeId> = ids[2..].iter().rev().copied().collect();
         sel.push(ids[0]);
         app.select(sel.clone());
+        app.selected_cache.get_mut().take();
+        let owned = app.selected_shapes();
+        assert!(app.selected_cache.borrow().is_none());
         let a = app.selected_rc();
+        assert_eq!(*a, owned);
+        let lines = app.selected_outlines();
+        assert!(std::rc::Rc::ptr_eq(&lines, &app.selected_outlines()));
+        assert_eq!(std::rc::Rc::strong_count(&a), 2);
         let b = app.selected_rc();
         assert!(std::rc::Rc::ptr_eq(&a, &b), "kept while nothing changes");
         let got: Vec<ShapeId> = a.iter().map(|s| s.id).collect();
@@ -17118,9 +17214,22 @@ mod tests {
         assert!(app.selection_nested());
         let union = app.selected_bounds().iter().copied().reduce(|a, b| a.union(b));
         assert_eq!(app.selection_bounds(), union);
-        assert_eq!(*app.from_selection("selection_union", |_| -> Option<Rect> {
-            panic!("selection bounds should already be cached")
-        }), union);
+        // Both queries must use the same cached boxes and union.
+        let boxes = app.selected_bounds();
+        assert_eq!(app.selection_bounds(), union);
+        let cache = app.selected_cache.borrow();
+        let bounds = cache.as_ref().expect("selection").bounds.borrow();
+        let cached = bounds.as_ref().expect("cached bounds");
+        assert_eq!(cached.union, union);
+        assert!(std::rc::Rc::ptr_eq(&boxes, &cached.boxes));
+        drop(bounds);
+        drop(cache);
+        app.selection.swap(0, 1);
+        let reordered = app.selected_rc();
+        assert_eq!(reordered[0].id, sel[1]);
+        assert_eq!(reordered[1].id, sel[0]);
+        app.selection.swap(0, 1);
+        assert_eq!(app.selected_rc()[0].id, sel[0]);
         // A change of the drawing: gathered again, with the change.
         app.run(Command::SetOpacity {
             shapes: vec![ids[5]],
@@ -18008,10 +18117,10 @@ mod tests {
                 rect_shape(&mut app, Rect::new(x, 0.0, x + 10.0, 10.0), true)
             })
             .collect();
-        app.selection = ids.clone();
+        *app.selection = ids.clone();
         app.group_selection();
         let outer = app.selection[0];
-        app.selection = vec![ids[1], ids[2], ids[3]];
+        *app.selection = vec![ids[1], ids[2], ids[3]];
         app.group_selection();
         let [inner] = app.selection.as_slice() else {
             panic!("one group selected: {:?}", app.selection);

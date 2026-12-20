@@ -288,7 +288,7 @@ fn the_extrusion_line_moves_its_vanishing_point() {
 fn the_blend_line_moves_the_whole_blend() {
     let (ctx, mut app, a) = setup(Tool::Pick);
     let b = rect(&mut app, Rect::new(110.0, 60.0, 130.0, 80.0));
-    app.selection = vec![a, b];
+    *app.selection = vec![a, b];
     app.blend_selection(5, 0.0, 0.0, 0.0);
     app.set_tool(Tool::Blend);
     app.select(vec![a]);
@@ -514,7 +514,7 @@ fn ctrl_turns_a_distortion_handle_all_the_way_round_at_its_length() {
 fn the_blend_bend_handle_curves_the_line() {
     let (ctx, mut app, a) = setup(Tool::Pick);
     let b = rect(&mut app, Rect::new(110.0, 60.0, 130.0, 80.0));
-    app.selection = vec![a, b];
+    *app.selection = vec![a, b];
     app.blend_selection(5, 0.0, 0.0, 0.0);
     app.set_tool(Tool::Blend);
     app.select(vec![a]);

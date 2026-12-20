@@ -35,7 +35,7 @@ fn the_blend_tool_blends_two_texts_and_a_text_with_a_shape() {
     let a = text(&mut app, Point::new(20.0, 200.0), "ABC");
     let b = text(&mut app, Point::new(120.0, 120.0), "XYZ");
     // A press on a letter of the first text, a release on the second.
-    app.selection = vec![a, b];
+    *app.selection = vec![a, b];
     let (sa, sb) = (center(&app, a), center(&app, b));
     assert!(
         app.hit_test_inside(sa).is_some(),
@@ -82,7 +82,7 @@ fn the_blend_tool_blends_two_texts_and_a_text_with_a_shape() {
             corners: None,
         })
         .expect("rect");
-    app.selection = vec![b, r];
+    *app.selection = vec![b, r];
     app.blend_selection(5, 0.0, 0.0, 0.0);
     let s = app.doc().find_shape(b).expect("b").clone();
     let ev = tracedraw_core::live::evaluate(&s);
@@ -743,7 +743,7 @@ fn the_blend_tool_picks_a_text_blend_and_its_sliders_tune_it() {
         shapes: vec![b],
         fill: Fill::Solid(Color::rgb8(0, 160, 80)),
     });
-    app.selection = vec![a, b];
+    *app.selection = vec![a, b];
     app.blend_selection(20, 0.0, 0.0, 0.0);
     assert!(blend_of(&app, a).is_some());
     app.set_tool(crate::tools::Tool::Blend);
@@ -850,7 +850,7 @@ fn a_colour_dropped_on_a_blend_s_square_fills_that_end() {
     app.show_welcome = false;
     let a = text(&mut app, Point::new(30.0, 150.0), "A");
     let b = text(&mut app, Point::new(150.0, 150.0), "A");
-    app.selection = vec![a, b];
+    *app.selection = vec![a, b];
     app.blend_selection(20, 0.0, 0.0, 0.0);
     app.set_tool(crate::tools::Tool::Blend);
     app.select(Vec::new());
@@ -898,7 +898,7 @@ fn the_blend_tool_s_end_squares_move_and_pick_the_end_objects() {
     let b = text(&mut app, Point::new(150.0, 150.0), "A");
     let c = text(&mut app, Point::new(150.0, 60.0), "A");
     let d = text(&mut app, Point::new(30.0, 60.0), "A");
-    app.selection = vec![a, b];
+    *app.selection = vec![a, b];
     app.blend_selection(20, 0.0, 0.0, 0.0);
     app.set_tool(crate::tools::Tool::Blend);
     app.select(Vec::new());

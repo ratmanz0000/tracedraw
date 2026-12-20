@@ -2846,9 +2846,9 @@ mod tests {
         app.text_insert("Curve");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         assert!(app.fitted_text().is_some());
         for width in [1100.0f32, 1366.0, 1600.0] {
             let ctx = crate::theme::ui_context();

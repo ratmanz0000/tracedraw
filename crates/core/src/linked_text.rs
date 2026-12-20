@@ -117,6 +117,11 @@ impl Document {
         out
     }
 
+    /// Visit all linked texts in document order in one pass.
+    pub fn visit_content_links(&self, mut visit: impl FnMut(u64, ShapeId)) {
+        each_linked_text(self, &mut |link, shape| visit(link, shape.id));
+    }
+
     /// The other text objects whose content is linked with `id` (empty
     /// when it has no content link, or is alone in its link).
     pub fn content_linked_with(&self, id: ShapeId) -> Vec<ShapeId> {

@@ -14,7 +14,6 @@ use crate::ui::tips::RichTip;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 use tracedraw_core::document::ShapeKind;
-use tracedraw_core::ShapeId;
 
 /// Height of the bar: a 1 px line, then 41 px.
 pub const BAR_H: f32 = 42.0;
@@ -107,25 +106,12 @@ pub fn object_info(app: &App) -> String {
     }
 }
 
-thread_local! {
-    /// The area text of the selection last asked for, by drawing,
-    /// revision and selection: worked out once, not every frame.
-    static AREA_TEXT: std::cell::RefCell<Option<((u64, u64, Vec<ShapeId>), String)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// "Area 0.2919 m² · Box area 0.3716 m²": what the selected objects
 /// cover and the area of their boxes, added up, in the drawing's units
 /// through the drawing scale (#5508).
 fn selection_area_text(app: &App) -> String {
-    let key = (app.engine.instance(), app.engine.revision(), app.selection.clone());
-    if let Some(t) = AREA_TEXT.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
-        return t;
-    }
-    let sizes = crate::sizes::object_sizes(&app.selected_rc());
-    let text = area_line(app.units, &sizes);
-    AREA_TEXT.with(|c| *c.borrow_mut() = Some((key, text.clone())));
-    text
+    let sizes = app.from_selection("status.area", crate::sizes::area_totals);
+    area_line(app.units, &sizes)
 }
 
 /// The area line for `sizes`: the area covered by the closed objects
@@ -257,24 +243,22 @@ fn object_info_plain(app: &App) -> String {
             )
         }
         many => {
-            // The layer of each object on a layer, from one pass (a search
-            // of the drawing for each made Select All slow, #367).
-            let mut on_layer: std::collections::HashMap<tracedraw_core::ShapeId, &str> =
-                std::collections::HashMap::new();
-            for l in app.doc().all_layers() {
-                for s in &l.shapes {
-                    on_layer.entry(s.id).or_insert(l.name.as_str());
+            let common = app.from_selection("status.common_layer", |selected| {
+                let first = layer_of(selected.first()?.id);
+                let mut names = std::collections::HashMap::new();
+                for layer in app.doc().all_layers() {
+                    for shape in &layer.shapes {
+                        names.entry(shape.id).or_insert(layer.name.as_str());
+                    }
                 }
-            }
-            let layer_of = |id| match on_layer.get(&id) {
-                Some(name) => name.to_string(),
-                None => layer_of(id),
-            };
-            let first = layer_of(many[0].id);
-            let same = many.iter().all(|s| layer_of(s.id) == first);
+                selected.iter().skip(1).all(|s| match names.get(&s.id) {
+                    Some(name) => *name == first.as_str(),
+                    None => layer_of(s.id) == first,
+                }).then_some(first)
+            });
             let n = many.len().to_string();
-            if same {
-                trf("status.n_selected_on_layer", &[("n", &n), ("l", &first)])
+            if let Some(first) = common.as_ref() {
+                trf("status.n_selected_on_layer", &[("n", &n), ("l", first)])
             } else {
                 trf("status.n_selected_on_layers", &[("n", &n)])
             }

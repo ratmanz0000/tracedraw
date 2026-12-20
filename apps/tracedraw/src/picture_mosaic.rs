@@ -707,7 +707,7 @@ impl crate::app::App {
             self.status = e.to_string();
             return false;
         }
-        self.selection = vec![new_id];
+        *self.selection = vec![new_id];
         true
     }
 }

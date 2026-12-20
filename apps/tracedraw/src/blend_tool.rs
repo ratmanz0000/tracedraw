@@ -545,7 +545,7 @@ impl App {
         ];
         self.effect_edit_step = None;
         match self.engine.run_batch("Blend", &cmds) {
-            Ok(()) => self.selection = vec![to],
+            Ok(()) => *self.selection = vec![to],
             Err(e) => self.status = e.to_string(),
         }
     }

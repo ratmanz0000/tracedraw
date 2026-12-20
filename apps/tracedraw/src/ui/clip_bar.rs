@@ -51,7 +51,7 @@ fn selected_clip(app: &App) -> Option<tracedraw_core::ShapeId> {
     if app.selection.len() != 1 {
         return None;
     }
-    let shapes = app.selected_shapes();
+    let shapes = app.selected_rc();
     match shapes.as_slice() {
         [s] if matches!(s.kind, ShapeKind::ClipFrame { .. }) => Some(s.id),
         _ => None,
@@ -64,7 +64,7 @@ fn selected_clips(app: &App) -> Vec<tracedraw_core::ShapeId> {
     if app.selection.len() < 2 || app.selection.len() > 500 {
         return Vec::new();
     }
-    let shapes = app.selected_shapes();
+    let shapes = app.selected_rc();
     if shapes
         .iter()
         .all(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))

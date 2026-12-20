@@ -1203,7 +1203,7 @@ impl App {
         // so nothing was selected after Combine.
         let mut kept = shapes.clone();
         self.doc().retain_existing(&mut kept);
-        self.selection = kept;
+        *self.selection = kept;
     }
 
     /// [`Self::combine`] on artistic texts of one layer, turned alike:
@@ -2987,7 +2987,7 @@ impl App {
         // one picked first, so the one picked last cuts (#3898).
         let first_is_target = op == Shaping::Trim
             && self.settings.trim_last_cuts
-            && self.marquee_selection.as_ref() != Some(&self.selection);
+            && self.marquee_selection.as_ref() != Some(&*self.selection);
         let target = if first_is_target {
             shapes.first()
         } else {

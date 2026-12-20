@@ -160,7 +160,7 @@ impl App {
                     .max_by_key(|s| s.id)
             })
             .map(|g| g.id);
-        self.selection = group.into_iter().collect();
+        *self.selection = group.into_iter().collect();
         self.raster.borrow_mut().invalidate();
         over
     }

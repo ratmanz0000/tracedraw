@@ -114,9 +114,9 @@ impl App {
         let Some(id) = self.fill_target(at) else {
             return false;
         };
-        let saved = std::mem::replace(&mut self.selection, vec![id]);
+        let saved = std::mem::replace(&mut *self.selection, vec![id]);
         self.apply_fill(fill);
-        self.selection = saved;
+        *self.selection = saved;
         true
     }
 
@@ -145,15 +145,15 @@ impl App {
                 None => false,
             },
             ColorTarget::Fill(id) => {
-                let saved = std::mem::replace(&mut self.selection, vec![id]);
+                let saved = std::mem::replace(&mut *self.selection, vec![id]);
                 self.apply_fill(color.map(Fill::Solid).unwrap_or(Fill::None));
-                self.selection = saved;
+                *self.selection = saved;
                 true
             }
             ColorTarget::Outline(id) => {
-                let saved = std::mem::replace(&mut self.selection, vec![id]);
+                let saved = std::mem::replace(&mut *self.selection, vec![id]);
                 self.apply_outline_color(color);
-                self.selection = saved;
+                *self.selection = saved;
                 true
             }
             ColorTarget::Shadow(id) => match color {

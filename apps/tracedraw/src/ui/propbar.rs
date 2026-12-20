@@ -4251,20 +4251,22 @@ pub fn arrange_offers(shapes: &[tracedraw_core::Shape]) -> Option<(bool, bool, b
     let many = shapes.len() >= 2;
     // A clip frame whose frame is a group ungroups, one whose frame is a
     // curve of several parts breaks apart (#1605, #1607).
-    let groups = shapes
-        .iter()
-        .any(|s| matches!(s.kind, ShapeKind::Group { .. }) || s.is_clip_frame_of_group());
-    let parts = shapes.iter().any(|s| match &s.kind {
-        ShapeKind::Path { .. } | ShapeKind::ClipFrame { .. } => s.breaks_into_parts(),
-        _ => false,
-    });
+    let (mut groups, mut parts) = (false, false);
+    for s in shapes {
+        groups = groups || matches!(s.kind, ShapeKind::Group { .. }) || s.is_clip_frame_of_group();
+        parts = parts || (matches!(s.kind, ShapeKind::Path { .. } | ShapeKind::ClipFrame { .. })
+            && s.breaks_into_parts());
+        if groups && parts {
+            break;
+        }
+    }
     (many || groups || parts).then_some((many, groups, parts))
 }
 
 pub fn arrange_part(app: &mut App, ui: &mut Ui) -> bool {
     use crate::ops::Shaping;
-    let shapes = app.selected_rc();
-    let Some((many, groups, parts)) = arrange_offers(&shapes) else {
+    let offers = app.from_selection("ui.arrange_offers", arrange_offers);
+    let Some((many, groups, parts)) = *offers else {
         return false;
     };
     sep(ui);
@@ -4531,7 +4533,7 @@ pub fn wrap_offset_field(app: &mut App, ui: &mut Ui, offset: f64) {
 /// picture alone or any one object shows it, not only a mixed selection
 /// (#2620, discussion #2618).
 pub fn wrap_part(app: &mut App, ui: &mut Ui) {
-    let wrap = app.selected_rc().iter().any(|s| s.wrap_text);
+    let wrap = super::selection_flags(app).wrap;
     if pic_button(
         ui,
         Pic::WrapText,
@@ -5001,6 +5003,33 @@ mod tests {
         );
         let after = corner(&app);
         assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn shared_ui_flags_follow_selection_and_document_changes() {
+        use crate::ui::selection_flags;
+        use std::rc::Rc;
+
+        let mut app = App::headless();
+        let ids: Vec<_> = (0..16).map(|i| {
+            let x = f64::from(i) * 3.0;
+            app.new_shape(ShapeKind::Rect {
+                rect: R::new(x, 0.0, x + 2.0, 2.0),
+                radius: 0.0,
+                corners: None,
+            }).expect("rect")
+        }).collect();
+        app.select(vec![ids[0]]);
+        app.toggle_overprint(true);
+        app.select(ids.clone());
+        let flags = selection_flags(&app);
+        assert!(flags.overprint_fill);
+        assert!(!flags.text && !flags.bitmap);
+        assert!(Rc::ptr_eq(&flags, &selection_flags(&app)));
+        app.select(ids[1..].to_vec());
+        assert!(!selection_flags(&app).overprint_fill);
+        app.toggle_overprint(false);
+        assert!(selection_flags(&app).overprint_outline);
     }
 
     /// #5504: with several objects selected the angle box shows their

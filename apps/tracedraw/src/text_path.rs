@@ -376,7 +376,7 @@ impl App {
             .collect();
         if !rest.is_empty() {
             // A path object the text follows takes it along as it moves.
-            self.selection = rest;
+            *self.selection = rest;
             self.transform_selection(m);
         }
         let mut cmds = Vec::new();
@@ -425,7 +425,7 @@ impl App {
             self.status = e.to_string();
         }
         self.engine.end_group(mark, "Mirror");
-        self.selection = all;
+        *self.selection = all;
         true
     }
 
@@ -822,7 +822,7 @@ mod tests {
         app.text_insert("Path");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, l];
+        *app.selection = vec![t, l];
         app.begin_fit_text_to_path();
         t
     }
@@ -837,7 +837,7 @@ mod tests {
         let mut app = App::headless();
         app.settings.autocorrect.enabled = false;
         let t = fitted_on_line(&mut app);
-        app.selection = vec![t];
+        *app.selection = vec![t];
         app.begin_text_edit(t);
         app.text_set_caret_at(2, false);
         let (top, bottom, _) = app.text_caret_geometry().expect("caret");
@@ -888,9 +888,9 @@ mod tests {
         app.text_insert(text);
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         app.begin_text_edit(t);
         let (layout, to_page) = app.text_layout_of(t).expect("layout");
         let line = layout.lines.first().expect("line").clone();
@@ -935,9 +935,9 @@ mod tests {
         app.text_insert("Path");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, l];
+        *app.selection = vec![t, l];
         app.begin_fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         app.begin_text_edit(t);
         app.text_set_caret_at(2, false);
         let (top, bottom, _) = app.text_caret_geometry().expect("caret");
@@ -965,7 +965,7 @@ mod tests {
         // Reselected: the values come back from the text.
         app.selection.clear();
         assert!(app.fitted_text().is_none());
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let ft = app.fitted_text().expect("fitted");
         assert_eq!(ft.on_path.orientation, PathTextOrientation::Upright);
         assert_eq!(ft.on_path.vertical, PathTextVertical::Center);
@@ -974,7 +974,7 @@ mod tests {
         assert_eq!(ft.align, TextAlign::Right);
         // One step back undoes all of it.
         app.undo();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let ft = app.fitted_text().expect("fitted");
         assert_eq!(ft.on_path.orientation, PathTextOrientation::Rotate);
         assert_eq!(ft.on_path.distance, 0.0);
@@ -988,7 +988,7 @@ mod tests {
     fn dragging_moves_the_text_along_and_away_from_the_path() {
         let mut app = App::headless();
         let t = fitted_on_line(&mut app);
-        app.selection = vec![t];
+        *app.selection = vec![t];
         // 20 mm along the line and 4 mm above it.
         let ft = app
             .along_path_settings(Point::new(40.0, 50.0), Point::new(60.0, 54.0))
@@ -1018,7 +1018,7 @@ mod tests {
     fn tick_snapping_moves_the_text_off_the_path_in_steps() {
         let mut app = App::headless();
         let t = fitted_on_line(&mut app);
-        app.selection = vec![t];
+        *app.selection = vec![t];
         app.settings.path_tick_snap = true;
         app.settings.path_tick_mm = 2.5;
         let ft = app
@@ -1108,9 +1108,9 @@ mod tests {
         app.text_insert("CENTRE");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let mut ft = app.fitted_text().expect("fitted");
         // Moved so its middle is on an extreme, then 1.5 mm past it.
         let d0 = app.centre_snap_shift(&ft, 1e9).expect("an extreme");
@@ -1147,9 +1147,9 @@ mod tests {
         app.text_insert("CENTRE");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let ft = app.fitted_text().expect("fitted");
         let d0 = app.centre_snap_shift(&ft, 1e9).expect("an extreme");
         // 4 mm (16 pixels) past a centre: held there.
@@ -1203,14 +1203,14 @@ mod tests {
         };
         // Squeezed to half its width with the Pick tool.
         let t = text(&mut app);
-        app.selection = vec![t];
+        *app.selection = vec![t];
         app.transform_selection(
             Affine::translate((10.0, 0.0))
                 * Affine::scale_non_uniform(0.5, 1.0)
                 * Affine::translate((-10.0, 0.0)),
         );
         let e = circle(&mut app);
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
         let sh = app.doc().shape(t).expect("text").1.clone();
         let [a, b, c, d, _, _] = sh.transform.as_coeffs();
@@ -1228,10 +1228,10 @@ mod tests {
         app.redo();
         // As a text set at 50 % width and fitted to the same circle.
         let u = text(&mut app);
-        app.selection = vec![u];
+        *app.selection = vec![u];
         app.set_char_attrs("Character Width", |sp| sp.width_pct = 50.0);
         let e2 = circle(&mut app);
-        app.selection = vec![u, e2];
+        *app.selection = vec![u, e2];
         app.fit_text_to_path();
         let box_of = |app: &App, id| {
             let sh = app.doc().shape(id).expect("text").1.clone();
@@ -1260,9 +1260,9 @@ mod tests {
         app.text_insert("BOTTOM TEXT");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let middle = |app: &App| {
             let sh = app.doc().shape(t).expect("text").1.clone();
             app.visual_bounds(&sh).center()
@@ -1332,7 +1332,7 @@ mod tests {
         let target = app.text_path_target(p).expect("target");
         app.pending_text_path = false;
         app.fit_text_to_picked_path(target, Some(p));
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let ft = app.fitted_text().expect("fitted");
         assert!((ft.on_path.distance - 10.0).abs() < 0.3);
         let sh = app.doc().shape(t).expect("text").1.clone();
@@ -1359,16 +1359,16 @@ mod tests {
         app.text_insert("@sr_saborequinte");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let path_box = |app: &App| {
             let ft = app.fitted_text().expect("fitted");
             (ft.to_page * ft.on_path.path.clone()).bounding_box()
         };
         for horizontal in [false, true, false, true] {
             app.mirror(horizontal);
-            app.selection = vec![t];
+            *app.selection = vec![t];
             let b = path_box(&app);
             assert!(
                 (b.x0 - rect.x0).abs() < 0.05
@@ -1394,9 +1394,9 @@ mod tests {
         app.text_insert("HOME");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         assert!(app.fitted_text_closed());
         assert_eq!(app.fitted_text_round_placement(), Some(false));
         let start = |app: &App| {
@@ -1428,7 +1428,7 @@ mod tests {
         );
         // An open path has no top or bottom.
         let l = fitted_on_line(&mut app);
-        app.selection = vec![l];
+        *app.selection = vec![l];
         assert!(!app.fitted_text_closed());
         let before = app.fitted_text().expect("fitted").on_path;
         app.place_fitted_text_round(true);
@@ -1460,9 +1460,9 @@ mod tests {
         app.text_insert("ERNAKULAM");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         app.edit_fitted_text(|tp, _| tp.set_distance(-8.0));
         for bottom in [true, false] {
             app.place_fitted_text_round(bottom);

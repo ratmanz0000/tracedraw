@@ -779,7 +779,7 @@ impl App {
                     new_sel.push(id);
                 }
             }
-            self.selection = new_sel;
+            *self.selection = new_sel;
         }
     }
 
@@ -1274,7 +1274,7 @@ impl App {
                     .map(|g| g.id);
                 new_sel.extend(group);
             }
-            self.selection = new_sel;
+            *self.selection = new_sel;
         }
     }
 
@@ -1348,7 +1348,7 @@ impl App {
             let Some(g) = self.newest_group() else {
                 return;
             };
-            self.selection = vec![g];
+            *self.selection = vec![g];
             shapes = self.selected_shapes();
         }
         for s in shapes {
@@ -1410,7 +1410,7 @@ impl App {
             self.status = e.to_string();
             return;
         }
-        self.selection = vec![id];
+        *self.selection = vec![id];
         self.edit_symmetry();
     }
 
@@ -1515,7 +1515,7 @@ impl App {
             self.status = e.to_string();
         }
         self.symmetry_edit = Some(new);
-        self.selection = ids;
+        *self.selection = ids;
     }
 
     /// Object > Symmetry > Edit Symmetry (Alt+E): the symmetry editing
@@ -2988,7 +2988,7 @@ impl App {
             self.status = e.to_string();
             return 0;
         }
-        self.selection = vec![keep];
+        *self.selection = vec![keep];
         n
     }
 
@@ -3510,7 +3510,7 @@ impl App {
         if let Err(e) = self.engine.run_batch("Convert to Bitmap", &cmds) {
             self.status = e.to_string();
         }
-        self.selection = vec![id];
+        *self.selection = vec![id];
     }
 
     /// Object > Flatten Transparency: the selected objects become one
@@ -3627,7 +3627,7 @@ impl App {
             self.status = e.to_string();
             return;
         }
-        self.selection = vec![id];
+        *self.selection = vec![id];
     }
 
     /// Where an object that replaces `ids` goes in the stack: the layer of
@@ -3869,7 +3869,7 @@ impl App {
             if let Err(e) = self.engine.run_batch("Trace Bitmap", &cmds) {
                 self.status = e.to_string();
             }
-            self.selection = new_sel;
+            *self.selection = new_sel;
         }
     }
 
@@ -4364,7 +4364,7 @@ impl App {
             Command::DeleteShapes { shapes: rest },
         ];
         match self.engine.run_batch("Join Lines into Paragraph", &cmds) {
-            Ok(()) => self.selection = vec![keep],
+            Ok(()) => *self.selection = vec![keep],
             Err(e) => self.status = e.to_string(),
         }
     }
@@ -4824,7 +4824,7 @@ impl App {
             .find(|s| s.id != path_id && matches!(s.kind, ShapeKind::Text { .. }))
             .map(|s| s.id);
         if let Some(t) = text {
-            self.selection = vec![t, path_id];
+            *self.selection = vec![t, path_id];
             self.fit_text_to_path_at(at);
             return;
         }
@@ -4895,7 +4895,7 @@ impl App {
         };
         // Fitted again just as it was: no step that undoes nothing.
         if kind == text.kind && transform == text.transform {
-            self.selection = vec![text.id];
+            *self.selection = vec![text.id];
             return;
         }
         let (text_id, curve_id) = (text.id, curve.id);
@@ -4931,7 +4931,7 @@ impl App {
         let grouped = group
             .then(|| self.doc().top_level_of(text_id))
             .flatten();
-        self.selection = vec![grouped.unwrap_or(text_id)];
+        *self.selection = vec![grouped.unwrap_or(text_id)];
     }
 
     /// The fitted text and its path lie on one layer, outside any group,
@@ -6564,7 +6564,7 @@ impl App {
         if let Err(e) = self.engine.run_batch("Step and Repeat", &cmds) {
             self.status = e.to_string();
         }
-        self.selection = new_sel;
+        *self.selection = new_sel;
     }
 }
 
@@ -6953,7 +6953,7 @@ impl App {
         if let Err(e) = self.engine.run_batch("Blend", &cmds) {
             self.status = e.to_string();
         }
-        self.selection = vec![shapes[0].id];
+        *self.selection = vec![shapes[0].id];
     }
 
     /// Attach a path to the blend of the selected object (click on a curve).
@@ -7077,7 +7077,7 @@ impl App {
                 .first()
                 .and_then(|(id, _)| self.doc().ancestors(*id).first().copied())
             {
-                self.selection = vec![g];
+                *self.selection = vec![g];
             }
         }
     }
@@ -7131,7 +7131,7 @@ impl App {
         if let Err(e) = self.engine.run_batch("New Symbol", &cmds) {
             self.status = e.to_string();
         }
-        self.selection = vec![id];
+        *self.selection = vec![id];
     }
 
     /// Symbols docker > By similarity: every group copying the selected
@@ -7292,7 +7292,7 @@ impl App {
         inst.fill = Fill::None;
         inst.stroke = None;
         self.run(Command::AddShape { layer, shape: inst });
-        self.selection = vec![id];
+        *self.selection = vec![id];
     }
 
     /// Symbols docker > Revert to objects: replace selected instances by
@@ -7384,7 +7384,7 @@ impl App {
             return;
         }
         let reverted = new_sel.len();
-        self.selection = new_sel;
+        *self.selection = new_sel;
         if let Some(index) = only {
             self.symbol_replace_source = None;
             let name = symbols
@@ -8231,9 +8231,9 @@ mod tests {
             app.text_insert("Abdullah");
             app.finish_text();
             let t = app.selection[0];
-            app.selection = vec![t, e];
+            *app.selection = vec![t, e];
             app.begin_fit_text_to_path();
-            app.selection = vec![e, t];
+            *app.selection = vec![e, t];
             (app, t)
         };
         for horizontal in [false, true] {
@@ -9859,7 +9859,7 @@ mod tests {
             app.insert_text("abc");
             app.finish_text();
             app.straighten_text();
-            app.selection = vec![text, path];
+            *app.selection = vec![text, path];
             app.pending_text_path = false;
             app.begin_fit_text_to_path();
             (app, text, path)
@@ -9875,7 +9875,7 @@ mod tests {
         assert_eq!(app.doc().top_level_of(path), Some(group));
         assert_eq!(app.selection, vec![group]);
         // The text reached inside the group keeps its path bar (#4826).
-        app.selection = vec![text];
+        *app.selection = vec![text];
         let ft = app.fitted_text().expect("fitted text in the group");
         app.edit_fitted_text(|t, _| t.offset = ft.on_path.offset + 5.0);
         let ft2 = app.fitted_text().expect("fitted text in the group");
@@ -9920,7 +9920,7 @@ mod tests {
         app.finish_text();
         let text = id;
         app.straighten_text();
-        app.selection = vec![text, path];
+        *app.selection = vec![text, path];
         app.pending_text_path = false;
         app.begin_fit_text_to_path();
         assert!(!app.pending_text_path);
@@ -9937,7 +9937,7 @@ mod tests {
         // Fitted again to the same path, just as it is: no step that
         // undoes nothing.
         let steps = app.engine.history_labels().0.len();
-        app.selection = vec![text, path];
+        *app.selection = vec![text, path];
         app.fit_text_to_path();
         assert_eq!(app.engine.history_labels().0.len(), steps);
         assert_eq!(app.selection, vec![text]);
@@ -10003,7 +10003,7 @@ mod tests {
         app.text_insert("sasadsa");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.begin_fit_text_to_path();
         assert_eq!(app.selection, vec![t]);
         // Still one text and the ellipse: the text itself went on the path.
@@ -10040,7 +10040,7 @@ mod tests {
                 corners: None,
             })
             .expect("rectangle");
-        app.selection = vec![r];
+        *app.selection = vec![r];
         let bounds = |app: &App| app.selection_bounds().expect("bounds");
         app.object_origin = (0, 1);
         app.mirror(true);
@@ -10075,10 +10075,10 @@ mod tests {
         app.text_insert("Abdullah");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.begin_fit_text_to_path();
         let before = fitted(&app, t);
-        app.selection = vec![e, t];
+        *app.selection = vec![e, t];
         app.mirror(false);
         assert_eq!(app.engine.undo_label(), Some("Mirror"));
         assert_eq!(app.selection, vec![e, t]);
@@ -10096,7 +10096,7 @@ mod tests {
             assert!((b.center().x - 90.0).abs() < 1.0, "{b:?}");
             assert!(b.y0 > 99.0 && b.y1 < 125.0, "{b:?}");
             // Bottom centre puts it just so: it reads left to right.
-            app.selection = vec![t];
+            *app.selection = vec![t];
             app.place_fitted_text_round(true);
             let c = bounds(&app);
             assert!(
@@ -10104,7 +10104,7 @@ mod tests {
                 "{b:?} {c:?}"
             );
             app.undo();
-            app.selection = vec![e, t];
+            *app.selection = vec![e, t];
         }
         // Left to right it stays inside the bottom, centred.
         app.mirror(true);
@@ -10139,7 +10139,7 @@ mod tests {
             app.text_insert("Abdullah");
             app.finish_text();
             let t = app.selection[0];
-            app.selection = vec![t, e];
+            *app.selection = vec![t, e];
             app.begin_fit_text_to_path();
             (app, t, e)
         };
@@ -10156,7 +10156,7 @@ mod tests {
             // The text alone: the circle stays, the text mirrors along it.
             let (mut app, t, e) = setup();
             let circle = app.doc().shape(e).expect("circle").1.clone();
-            app.selection = vec![t];
+            *app.selection = vec![t];
             let before = fitted(&app, t);
             let on_page = fitted_on_page(&app, t);
             let box_before = app.doc().shape(t).expect("text").1.bounds();
@@ -10191,7 +10191,7 @@ mod tests {
             // The text with its circle: both mirror, the letters flipped
             // to the circle's other side.
             let (mut app, t, e) = setup();
-            app.selection = vec![e, t];
+            *app.selection = vec![e, t];
             let before = fitted(&app, t);
             let box_before = app.doc().shape(t).expect("text").1.bounds();
             drag(&mut app, horizontal);
@@ -10230,7 +10230,7 @@ mod tests {
         app.text_insert("Line");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, l];
+        *app.selection = vec![t, l];
         app.begin_fit_text_to_path();
         let tp = fitted(&app, t);
         assert!(!tp.baseline().is_closed());
@@ -10432,7 +10432,7 @@ mod tests {
         );
         app.text_insert("HOME");
         app.finish_text();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         if tracedraw_text::fonts().families().is_empty() {
             return;
         }
@@ -10480,7 +10480,7 @@ mod tests {
         app.text_insert("Card");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, l];
+        *app.selection = vec![t, l];
         app.begin_fit_text_to_path();
         app.edit_fitted_text(|tp, _| tp.offset = 30.0);
         app.mirror_fitted_text(true, false);

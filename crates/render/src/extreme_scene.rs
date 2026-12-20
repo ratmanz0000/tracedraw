@@ -1246,6 +1246,19 @@ impl MapScene {
         page: PageId,
         lower: &Arc<Document>,
     ) -> Option<Arc<Document>> {
+        let mut next = Arc::clone(lower);
+        Self::refresh_underlay(change, after, page, &mut next)?;
+        Some(next)
+    }
+
+    /// Check the same adjacent translation proof before mutating an exclusive
+    /// prefix. Returns true for an in-place edit and false for a fresh prefix.
+    pub fn refresh_underlay(
+        change: tracedraw_core::MoveChange,
+        after: &Document,
+        page: PageId,
+        lower: &mut Arc<Document>,
+    ) -> Option<bool> {
         fn isolated(s: &Shape, depth: usize) -> bool {
             if depth >= 32 || s.wrap_text || s.content_link.is_some() || s.live_area.is_some()
                 || s.page_number.is_some() || s.toc.is_some()
@@ -1295,9 +1308,20 @@ impl MapScene {
         // Match the prefix-only copy in build(), including nested groups.
         // Keep the bitmap visibility chosen for the current GPU size limit.
         BitmapBase::split_impl(after, page, true, Some(end))?;
+        // A promoted snapshot may omit some objects. Never turn that
+        // reduced representation into the worker's canonical prefix.
+        let complete = prefix.get(..end)?.iter().zip(new.get(..end)?)
+            .all(|(x, y)| x.id == y.id && x.shapes.len() == y.shapes.len());
+        if complete && Arc::strong_count(lower) == 1 {
+            let target = Arc::make_mut(lower).page_mut(page).ok()?.layers
+                .get_mut(layer)?.shapes.get_mut(change.index)?;
+            target.transform = change.after;
+            return Some(true);
+        }
         let mut next = after.clone_with_layer_prefix(page, end)?;
         next.page_mut(page).ok()?.layers.first_mut()?.visible = prefix.first()?.visible;
-        Some(Arc::new(next))
+        *lower = Arc::new(next);
+        Some(false)
     }
 
     pub fn underlay(&self) -> Option<&Arc<Document>> {
@@ -1804,6 +1828,13 @@ mod tests {
         assert_eq!(layer, 1);
         assert!(crate::compact_move_bounds(&moved, &moved, page, change).is_none());
         let refreshed = MapScene::translated_underlay(change, &moved, page, lower).unwrap();
+        let mut owned = Arc::new((**lower).clone());
+        let shapes = owned.pages[0].layers[1].shapes.as_ptr();
+        let old = Arc::downgrade(&owned);
+        assert_eq!(MapScene::refresh_underlay(change, &moved, page, &mut owned), Some(true));
+        assert!(old.upgrade().is_none());
+        assert_eq!(owned.pages[0].layers[1].shapes.as_ptr(), shapes);
+        assert_eq!(owned, refreshed);
         assert_eq!(refreshed.pages[0].layers[1], moved.pages[0].layers[1]);
         assert!(refreshed.pages[0].layers[2].shapes.is_empty());
         let inverse = tracedraw_core::MoveChange { before: change.after, after: change.before, ..change };

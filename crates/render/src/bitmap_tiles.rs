@@ -280,6 +280,15 @@ fn temporary() -> Option<(Temporary, File)> {
     None
 }
 
+// A broad zoom can touch every compressed block. Limit each mapped level
+// to a fraction of headroom so a pyramid scan cannot make a large second
+// working set alongside decoded tiles and GPU surfaces. Direct reads use
+// the same file and decoder, with a temporary buffer of at most one tile.
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+fn mapping_fits(bytes: u64, free: Option<usize>) -> bool {
+    bytes > 0 && bytes <= (free.unwrap_or_default() / 8).max(SIDE * SIDE * 4) as u64
+}
+
 impl Store {
     fn new(width: usize, height: usize, level: u32) -> Option<Self> {
         if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
@@ -801,7 +810,11 @@ impl Store {
         // Map on that worker, without faulting in the entire pyramid.
         #[cfg(all(windows, target_pointer_width = "64"))]
         if success {
-            if let Some(file) = &self.file {
+            if let Some(file) = self.file.as_ref().filter(|file| {
+                file.metadata().is_ok_and(|meta| {
+                    mapping_fits(meta.len(), crate::render_memory_headroom())
+                })
+            }) {
                 // SAFETY: exclusive create_new handle with sharing disabled.
                 // Successful stores are immutable until dropped. Failed stores
                 // are truncated only before any mapping can be published.
@@ -1820,6 +1833,16 @@ mod pyramid_bench;
 mod tests {
     use super::*;
     use std::sync::mpsc::RecvTimeoutError;
+
+    #[test]
+    fn large_mappings_require_spare_memory_for_the_decoded_cache() {
+        assert!(mapping_fits(4096, None));
+        assert!(!mapping_fits(0, Some(usize::MAX)));
+        assert!(!mapping_fits(128 << 20, None));
+        assert!(!mapping_fits(128 << 20, Some(512 << 20)));
+        assert!(mapping_fits(128 << 20, Some(1024 << 20)));
+        assert!(!mapping_fits(u64::MAX, Some(usize::MAX)));
+    }
 
     #[test]
     fn idle_and_visible_map_share_disk_demand_without_forcing_speculation() {

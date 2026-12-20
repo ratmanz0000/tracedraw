@@ -1120,7 +1120,7 @@ impl crate::app::App {
             self.status = e.to_string();
             return false;
         }
-        self.selection = vec![group_id];
+        *self.selection = vec![group_id];
         self.shape_3d.editing = Some(group_id);
         true
     }
@@ -1290,7 +1290,7 @@ impl crate::app::App {
             self.status = e.to_string();
             return false;
         }
-        self.selection = vec![group_id];
+        *self.selection = vec![group_id];
         self.shape_3d.editing = Some(group_id);
         true
     }
@@ -1321,7 +1321,7 @@ impl crate::app::App {
             self.status = e.to_string();
             return false;
         }
-        self.selection = vec![cid];
+        *self.selection = vec![cid];
         self.shape_3d = Settings3d {
             editing: None,
             ..live.settings

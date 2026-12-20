@@ -160,7 +160,7 @@ impl App {
             self.status = e.to_string();
             return 0;
         }
-        self.selection = new_sel;
+        *self.selection = new_sel;
         let n = found.len();
         self.status = trf("symbol_copies.done", &[("count", &n.to_string())]);
         n

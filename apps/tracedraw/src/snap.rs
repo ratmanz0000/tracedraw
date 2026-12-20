@@ -4427,7 +4427,7 @@ mod tests {
         app.settings.snap.threshold_px = 3.0;
         rect(&mut app, 100.0, 100.0, 160.0, 140.0);
         let moving = rect(&mut app, 170.0, 103.3, 194.6, 113.3);
-        app.selection = vec![moving];
+        *app.selection = vec![moving];
         let b = Rect::new(170.0, 103.3, 194.6, 113.3);
         // Grabbed by its top right corner, well away from the other
         // rectangle's points and from the grid lines; the left side

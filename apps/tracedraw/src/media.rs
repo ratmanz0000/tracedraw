@@ -275,7 +275,7 @@ impl App {
             });
         }
         self.engine.run_batch("Brush Strokes", &cmds).ok()?;
-        self.selection = vec![id];
+        *self.selection = vec![id];
         Some(id)
     }
 
@@ -499,7 +499,7 @@ impl App {
         }
         if !cmds.is_empty() {
             let _ = self.engine.run_batch("Brush Strokes", &cmds);
-            self.selection = new_sel;
+            *self.selection = new_sel;
         }
     }
 }
@@ -700,7 +700,7 @@ mod tests {
                 closed: false,
             })
             .expect("curve");
-        app.selection = vec![id];
+        *app.selection = vec![id];
         app.media_mode = MediaMode::Sprayer;
         app.apply_media_to_selection();
         app.media_mode = MediaMode::Tiles;

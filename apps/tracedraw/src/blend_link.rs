@@ -634,7 +634,7 @@ mod tests {
         let a = square(&mut app, 0.0, Color::BLACK);
         let b = square(&mut app, 100.0, Color::WHITE);
         let c = square(&mut app, 200.0, Color::BLACK);
-        app.selection = vec![a, b, c];
+        *app.selection = vec![a, b, c];
         let depth = app.engine.history_labels().0.len();
         app.blend_selection(4, 0.0, 0.0, 0.0);
         assert_eq!(app.engine.history_labels().0.len(), depth + 1);
@@ -663,7 +663,7 @@ mod tests {
         let mut app = App::headless();
         let a = square(&mut app, 0.0, Color::BLACK);
         let b = square(&mut app, 100.0, Color::WHITE);
-        app.selection = vec![a, b];
+        *app.selection = vec![a, b];
         app.blend_selection(4, 0.0, 0.0, 0.0);
         app.refresh_blends();
         app.select(vec![a, b]);
@@ -761,7 +761,7 @@ mod tests {
                 square(&mut app, 100.0, Color::WHITE),
             )
         };
-        app.selection = vec![a, b];
+        *app.selection = vec![a, b];
         app.blend_selection(4, 0.0, 0.0, 0.0);
         app.refresh_blends();
         app.select(vec![a, b]);

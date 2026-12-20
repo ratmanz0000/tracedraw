@@ -534,7 +534,7 @@ mod tests {
         app.finish_text();
         let t = app.selection[0];
         app.tool = crate::tools::Tool::Shape;
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let texts = bar_texts(&mut app);
         for b in ["B", "I", "U"] {
             assert!(texts.iter().any(|s| s == b), "{b}: {texts:?}");
@@ -547,7 +547,7 @@ mod tests {
             })
             .expect("rect");
         app.tool = crate::tools::Tool::Shape;
-        app.selection = vec![r];
+        *app.selection = vec![r];
         let texts = bar_texts(&mut app);
         assert!(!texts.iter().any(|s| s == "B"), "{texts:?}");
     }
@@ -566,7 +566,7 @@ mod tests {
         app.finish_text();
         let t = app.selection[0];
         app.tool = crate::tools::Tool::Shape;
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let bold_of = |app: &App| match &app.doc().find_shape(t).expect("text").kind {
             ShapeKind::Text { spans, .. } => spans
                 .iter()
@@ -617,13 +617,13 @@ mod tests {
         app.text_insert("COCHIN");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let straighten = tr("menu.text.straighten_text");
         let plain = bar_texts(&mut app);
         assert!(!plain.contains(&straighten), "{plain:?}");
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         assert!(app.fitted_text().is_some());
         let fitted = bar_texts(&mut app);
         assert!(fitted.contains(&straighten), "{fitted:?}");

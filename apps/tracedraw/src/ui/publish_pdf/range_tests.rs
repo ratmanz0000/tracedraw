@@ -70,7 +70,7 @@ fn range_layers_keep_source_membership_when_publishing_selected_pages() {
     assert!(out.pages[0].layers.iter().all(|l| l.shapes.is_empty()));
     assert!(out.pages[1].layers.iter().any(|l| !l.shapes.is_empty()));
     app.page = app.doc().pages[0].id;
-    app.selection = vec![marker];
+    *app.selection = vec![marker];
     state.pages = Pages::Selection;
     state.fit_selection = false;
     let selected = document_for(&app, &state);

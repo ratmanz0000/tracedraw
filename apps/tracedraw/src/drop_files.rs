@@ -230,7 +230,7 @@ impl App {
             let shapes = self.selection.clone();
             if self.engine.amend(&tracedraw_core::Command::Group { shapes: shapes.clone() }).is_ok() {
                 if let Some(g) = self.doc().top_level_of(shapes[0]) {
-                    self.selection = vec![g];
+                    *self.selection = vec![g];
                 }
             }
         }

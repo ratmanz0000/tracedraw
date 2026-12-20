@@ -219,7 +219,7 @@ fn apply_on_enter(app: &mut App) {
 /// round its opaque pixels, as a drag with the tool gives it: Apply was
 /// left off the bar and the panel for pictures (#5098).
 fn has_bare(app: &App) -> bool {
-    app.selected_shapes().iter().any(|s| {
+    app.selected_rc().iter().any(|s| {
         !s.effects
             .iter()
             .any(|e| matches!(e, tracedraw_core::live::Effect::Contour { .. }))

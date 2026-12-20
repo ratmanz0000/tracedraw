@@ -13048,7 +13048,7 @@ mod booklet_fields_tests {
                 corners: None,
             })
             .expect("rect");
-        app.selection = vec![id];
+        *app.selection = vec![id];
         for (range, pages, parity, expect) in [
             (0, "", 1, 3),
             (1, "", 0, 1),

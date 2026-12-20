@@ -534,7 +534,7 @@ impl crate::app::App {
             self.status = e.to_string();
             return false;
         }
-        self.selection = vec![group_id];
+        *self.selection = vec![group_id];
         true
     }
 }

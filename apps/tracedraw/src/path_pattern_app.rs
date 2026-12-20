@@ -225,9 +225,9 @@ impl App {
     /// Paste: the clipboard's objects become the pattern of object
     /// `id`'s Pattern Along Path (not linked).
     pub fn paste_path_pattern(&mut self, id: ShapeId) {
-        let keep = std::mem::replace(&mut self.selection, vec![id]);
+        let keep = std::mem::replace(&mut *self.selection, vec![id]);
         let roles = self.path_pattern_roles();
-        self.selection = keep;
+        *self.selection = keep;
         let (Some((_, pattern, _)), Some((_, Effect::PathPattern { options, .. }))) =
             (roles, self.selected_path_pattern_of(id))
         else {

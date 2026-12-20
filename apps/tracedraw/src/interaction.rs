@@ -2832,7 +2832,7 @@ impl App {
             .copied()
             .filter(|s| *s != id && !above.contains(s) && !doc.ancestors(*s).contains(&id))
             .collect();
-        self.selection = keep;
+        *self.selection = keep;
         self.selection.push(id);
         self.rotate_mode = false;
     }
@@ -6644,7 +6644,7 @@ impl App {
             }
             Drag::Connector { from, current, .. } if self.tool == Tool::Blend => {
                 if let Some(to) = self.hit_test_inside(current).filter(|id| *id != from) {
-                    self.selection = vec![from, to];
+                    *self.selection = vec![from, to];
                     let (steps, o, c, r) = (
                         self.blend_steps,
                         self.blend_accel_objects,
@@ -6971,7 +6971,7 @@ impl App {
                         .collect();
                     if !cmds.is_empty() {
                         let _ = self.engine.run_batch("Brush Strokes", &cmds);
-                        self.selection = ids;
+                        *self.selection = ids;
                     }
                 }
             }

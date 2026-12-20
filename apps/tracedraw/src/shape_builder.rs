@@ -1658,7 +1658,7 @@ pub fn draw(app: &App, painter: &Painter) {
     }
     // The stretches of lines Alt takes away, in red: those a drag has
     // crossed, or the one an Alt click under the pointer would (#4223).
-    let scope = Some(&app.selection);
+    let scope = Some(&*app.selection);
     if app.builder.segment_mode {
         draw_segments(app, painter, color);
         return;
@@ -1709,7 +1709,7 @@ pub fn draw(app: &App, painter: &Painter) {
 /// under the pointer, marked in `color` (red when they go); no area is
 /// lit.
 fn draw_segments(app: &App, painter: &Painter, color: Color32) {
-    let scope = Some(&app.selection);
+    let scope = Some(&*app.selection);
     let marked: Vec<BezPath> = match &app.drag {
         Drag::Freehand { points } => app.virtual_segments_along(points, scope),
         Drag::None if !app.selection.is_empty() => painter

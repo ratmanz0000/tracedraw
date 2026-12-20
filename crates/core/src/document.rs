@@ -8893,6 +8893,10 @@ fn batch_shape_lookup_matches_individual_lookup_after_tree_edits() {
         children.remove(0);
     }
     check(&doc);
+    let mut duplicate = make(1);
+    duplicate.opacity = 0.25;
+    doc.pages[0].layers[0].shapes.push(duplicate);
+    assert_eq!(doc.shapes_on_page(&[ShapeId(1); 10]), vec![make(1); 10]);
 }
 
 #[test]
@@ -9716,64 +9720,73 @@ impl Document {
     /// Gather a selection in input order, with nested transforms in page
     /// space. Missing IDs are omitted and repeated IDs are retained.
     pub fn shapes_on_page(&self, ids: &[ShapeId]) -> Vec<Shape> {
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashMap;
         if ids.len() <= 8 {
             return ids.iter().filter_map(|&id| self.shape_on_page(id)).collect();
         }
-        let mut wanted: HashSet<_> = ids.iter().copied().collect();
-        let mut found = HashMap::with_capacity(wanted.len());
+        // One slot per requested ID. The first match wins, even across layers.
+        type Slots<'a> = HashMap<ShapeId, Option<(&'a Shape, Option<Affine>)>>;
+        let mut slots: Slots<'_> = ids.iter().map(|&id| (id, None)).collect();
+        let mut remaining = slots.len();
         let roots = || self.all_layers().flat_map(|layer| &layer.shapes);
         // As in shape_on_page, prefer a layer object over a nested one
         // if an imported drawing has duplicate IDs.
         for shape in roots() {
-            if wanted.remove(&shape.id) {
-                found.insert(shape.id, (shape, None));
-                if wanted.is_empty() { break; }
+            if let Some(slot @ None) = slots.get_mut(&shape.id) {
+                *slot = Some((shape, None));
+                remaining -= 1;
+                if remaining == 0 { break; }
             }
         }
         fn visit<'a>(
             shape: &'a Shape,
             parent: Option<Affine>,
-            wanted: &mut HashSet<ShapeId>,
-            found: &mut HashMap<ShapeId, (&'a Shape, Option<Affine>)>,
+            slots: &mut Slots<'a>,
+            remaining: &mut usize,
         ) {
-            if wanted.is_empty() { return; }
-            if parent.is_some() && wanted.remove(&shape.id) {
-                found.insert(shape.id, (shape, parent));
+            if *remaining == 0 { return; }
+            if parent.is_some() {
+                if let Some(slot @ None) = slots.get_mut(&shape.id) {
+                    *slot = Some((shape, parent));
+                    *remaining -= 1;
+                }
             }
             match &shape.kind {
                 ShapeKind::Group { children } => {
                     let inner = Some(parent.unwrap_or(Affine::IDENTITY) * shape.transform);
                     for child in children {
-                        if wanted.is_empty() { break; }
-                        visit(child, inner, wanted, found);
+                        if *remaining == 0 { break; }
+                        visit(child, inner, slots, remaining);
                     }
                 }
                 ShapeKind::ClipFrame { frame, contents } => {
                     let inner = Some(parent.unwrap_or(Affine::IDENTITY) * shape.transform);
-                    visit(frame, inner, wanted, found);
+                    visit(frame, inner, slots, remaining);
                     for child in contents {
-                        if wanted.is_empty() { break; }
-                        visit(child, inner, wanted, found);
+                        if *remaining == 0 { break; }
+                        visit(child, inner, slots, remaining);
                     }
                 }
                 _ => {}
             }
         }
-        if !wanted.is_empty() {
+        if remaining != 0 {
             for shape in roots() {
-                visit(shape, None, &mut wanted, &mut found);
-                if wanted.is_empty() { break; }
+                visit(shape, None, &mut slots, &mut remaining);
+                if remaining == 0 { break; }
             }
         }
-        ids.iter().filter_map(|id| {
-            let &(shape, parent) = found.get(id)?;
+        // Avoid repeatedly reallocating the large Shape vector on Select All.
+        let mut shapes = Vec::with_capacity(slots.len() - remaining);
+        for id in ids {
+            let Some(&Some((shape, parent))) = slots.get(id) else { continue };
             let mut shape = shape.clone();
             if let Some(parent) = parent {
                 shape.transform = parent * shape.transform;
             }
-            Some(shape)
-        }).collect()
+            shapes.push(shape);
+        }
+        shapes
     }
 
     /// The groups and clip frames holding `id`, outermost first (empty for

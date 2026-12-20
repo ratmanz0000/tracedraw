@@ -28,11 +28,14 @@ impl App {
     /// The selected texts and the text being edited that have a content
     /// link, with their link.
     fn linked_selection(&self) -> Vec<(ShapeId, u64)> {
-        let mut out: Vec<(ShapeId, u64)> = self
-            .selected_rc()
-            .iter()
-            .filter_map(|s| link_of(s).map(|l| (s.id, l)))
-            .collect();
+        let links = self.from_selection("content_link.selected", |shapes| {
+            shapes
+                .iter()
+                .filter_map(|s| link_of(s).map(|l| (s.id, l)))
+                .collect::<Vec<_>>()
+        });
+        // The editing target can change without a selection or document change.
+        let mut out = (*links).clone();
         if let Some(te) = &self.text_edit {
             if !out.iter().any(|(id, _)| *id == te.shape) {
                 if let Some(l) = self.doc().find_shape(te.shape).and_then(link_of) {
@@ -46,24 +49,16 @@ impl App {
     /// Text > Link Text Content can run: two texts or more selected that
     /// are not all in one link already.
     pub fn can_link_text_content(&self) -> bool {
-        let ids = self.selected_text_ids();
-        if ids.len() < 2 {
-            return false;
-        }
-        let links: Vec<Option<u64>> = ids
-            .iter()
-            .map(|id| self.doc().find_shape(*id).and_then(link_of))
-            .collect();
-        !(links[0].is_some() && links.iter().all(|l| *l == links[0]))
-    }
-
-    /// The selected texts and the text being edited that have a content
-    /// link (the canvas marks them).
-    pub fn linked_selection_ids(&self) -> Vec<ShapeId> {
-        self.linked_selection()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect()
+        *self.from_selection("content_link.can_link", |selected| {
+            let mut texts = selected
+                .iter()
+                .filter(|s| matches!(s.kind, ShapeKind::Text { .. }));
+            let Some(first) = texts.next() else {
+                return false;
+            };
+            let link = link_of(first);
+            texts.any(|s| link.is_none() || link_of(s) != link)
+        })
     }
 
     /// A selected text (or the text being edited) has its content linked.
@@ -116,25 +111,28 @@ impl App {
         }
     }
 
-    /// The texts whose content is linked with a selected text or the text
-    /// being edited, each once, the selection itself left out: the canvas
-    /// marks them.
-    pub fn content_linked_others(&self) -> Vec<ShapeId> {
+    /// Selected or edited linked texts, then their remaining peers by link.
+    pub fn content_link_markers(&self) -> (Vec<ShapeId>, Vec<ShapeId>) {
+        use std::collections::{BTreeMap, HashSet};
         let mine = self.linked_selection();
-        let mut links: Vec<u64> = mine.iter().map(|(_, l)| *l).collect();
-        links.sort_unstable();
-        links.dedup();
-        let mut out: Vec<ShapeId> = Vec::new();
-        for l in links {
-            for other in self.doc().content_link_members(l) {
-                let selected = self.selection.contains(&other)
-                    || self.text_edit.as_ref().is_some_and(|t| t.shape == other);
-                if !selected && !out.contains(&other) {
-                    out.push(other);
+        if mine.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut groups = BTreeMap::<u64, Vec<ShapeId>>::new();
+        let mut ids = Vec::with_capacity(mine.len());
+        for (id, link) in mine {
+            groups.entry(link).or_default();
+            ids.push(id);
+        }
+        let mut seen: HashSet<_> = ids.iter().copied().collect();
+        self.doc().visit_content_links(|link, id| {
+            if let Some(group) = groups.get_mut(&link) {
+                if seen.insert(id) {
+                    group.push(id);
                 }
             }
-        }
-        out
+        });
+        (ids, groups.into_values().flatten().collect())
     }
 
     /// The Blend panel's "Link text content of the ends": the blend's two
@@ -216,6 +214,32 @@ mod tests {
     }
 
     #[test]
+    fn multiple_links_keep_marker_order_and_exclude_selected_members() {
+        let mut app = App::headless();
+        let a = text(&mut app, "A", "Sans", None);
+        let b = text(&mut app, "B", "Sans", None);
+        let c = text(&mut app, "C", "Sans", None);
+        let d = text(&mut app, "D", "Sans", None);
+        app.select(vec![a, b]);
+        app.link_text_content();
+        app.select(vec![c, d]);
+        app.link_text_content();
+        app.select(vec![c, a]);
+        assert!(app.can_link_text_content());
+        let (mine, others) = app.content_link_markers();
+        assert_eq!(
+            mine,
+            app.linked_selection()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        );
+        let mut expected = vec![b, d];
+        expected.sort_by_key(|id| app.doc().find_shape(*id).and_then(link_of));
+        assert_eq!(others, expected);
+    }
+
+    #[test]
     fn typing_in_either_linked_text_changes_both_and_undo_takes_both_back() {
         crate::i18n::set_language("en");
         let mut app = App::headless();
@@ -242,7 +266,7 @@ mod tests {
         app.finish_text();
         // The other text marks the one linked to it.
         app.select(vec![a]);
-        assert_eq!(app.content_linked_others(), vec![b]);
+        assert_eq!(app.content_link_markers(), (vec![a], vec![b]));
         // One step for the typing: one Undo takes both texts back.
         app.undo();
         assert_eq!(chars(&app, a), "SALE");

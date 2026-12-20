@@ -991,6 +991,8 @@ pub struct Raster {
     /// is drawn anew once, when the view has rested
     /// [`LIGHT_SETTLE_SECONDS`], instead of at every step of the zoom.
     pub light_zoom: bool,
+    #[cfg(all(feature = "vello-draft", feature = "gpu", target_os = "windows"))]
+    pub(crate) stationary_target: Option<ShapeId>,
     /// Reuse pixels when panning (Options > Tools > Zoom/Pan, #5458):
     /// a pan that rests at the zoom of the picture shown
     /// keeps that picture's pixels still in view, moved by whole device

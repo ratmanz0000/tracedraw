@@ -329,7 +329,7 @@ mod tests {
         }
         let g = Shape::new(gid, ShapeKind::Group { children: kids });
         app.run(Command::AddShape { layer, shape: g });
-        app.selection = vec![gid];
+        *app.selection = vec![gid];
         assert!(app.symbol_brush_targets().is_empty());
         app.symbol_scatter.brush_on = true;
         assert_eq!(app.symbol_brush_targets(), vec![gid]);

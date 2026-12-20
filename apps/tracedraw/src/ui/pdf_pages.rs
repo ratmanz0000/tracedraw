@@ -242,7 +242,7 @@ impl App {
                 if ids.is_empty() {
                     continue;
                 }
-                self.selection = ids;
+                *self.selection = ids;
                 self.convert_to_bitmap_with(&options);
                 if k == 0 {
                     pictures = self.selection.clone();
@@ -261,7 +261,7 @@ impl App {
             };
             let mut pictures = Vec::new();
             for ids in sets {
-                self.selection = ids;
+                *self.selection = ids;
                 self.convert_to_bitmap_with(&options);
                 pictures.extend(self.selection.iter().copied());
             }

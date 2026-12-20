@@ -370,7 +370,7 @@ impl App {
                 }
                 AssetSource::Objects { page, shapes } => {
                     self.page = *page;
-                    self.selection = shapes.clone();
+                    *self.selection = shapes.clone();
                     st.selection_only = true;
                 }
                 AssetSource::Area { page, rect } => {
@@ -385,7 +385,7 @@ impl App {
             }
         }
         self.page = page;
-        self.selection = selection;
+        *self.selection = selection;
         (written, errors)
     }
 

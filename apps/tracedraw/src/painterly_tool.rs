@@ -99,7 +99,7 @@ impl App {
         shape.stroke = Some(stroke);
         shape.name = Some(tr("painterly.object_name"));
         self.run(Command::AddShape { layer, shape });
-        self.selection = vec![id];
+        *self.selection = vec![id];
         Some(id)
     }
 

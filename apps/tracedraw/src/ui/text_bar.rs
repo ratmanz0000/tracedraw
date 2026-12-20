@@ -117,9 +117,10 @@ pub fn reset(app: &mut App) {
 /// selected text.
 fn first_text(app: &App) -> Option<Shape> {
     app.active_cell_text_shape().or_else(|| {
-        app.selected_shapes()
-            .into_iter()
+        app.selected_rc()
+            .iter()
             .find(|s| matches!(s.kind, ShapeKind::Text { .. }))
+            .cloned()
     })
 }
 

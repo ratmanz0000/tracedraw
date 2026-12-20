@@ -84,9 +84,9 @@ impl App {
             .copied()
             .filter(|id| self.doc().find_shape(*id).is_some())
             .collect();
-        let now = std::mem::replace(&mut self.selection, kept);
+        let now = std::mem::replace(&mut *self.selection, kept);
         self.run_view_step(step);
-        self.selection = now;
+        *self.selection = now;
     }
 
     /// Take a step a script asked for, once its objects are in the

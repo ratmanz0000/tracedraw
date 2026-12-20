@@ -32,6 +32,7 @@ pub(super) struct Direct {
     background: Layers<Document, Raster>,
     carry: Option<UnderlaySeed>,
     undo_pixels: ReturnSlot,
+    idle_move: Option<IdleMove>,
     stationary: Option<Arc<PendingStationary>>,
     detail: Option<Box<Raster>>,
     // Moving Canvas into the next revision must not lose the identity
@@ -432,6 +433,44 @@ struct ReturnFrame {
     patches: Vec<super::MovePatch>,
 }
 
+// Adjacent strips of an axial translation cover one exact rectangle.
+// Only coalesce disjoint pieces when no undamaged pixel would be included.
+fn compact_history_areas(areas: &mut Vec<[u32; 4]>) {
+    if areas.len() < 2 { return; }
+    let Some(bounds) = areas.iter().copied().reduce(|a, b| [
+        a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3]),
+    ]) else { return };
+    let area = |a: &[u32; 4]| u64::from(a[2] - a[0]) * u64::from(a[3] - a[1]);
+    if areas.iter().map(area).sum::<u64>() == area(&bounds) {
+        areas.clear();
+        areas.push(bounds);
+    }
+}
+
+// Once the old history has a single owner, its premultiplied pixels
+// can become the next inverse patch in place, including transparent edges.
+fn exchange_history(
+    image: &mut egui::ColorImage, patches: &mut [super::MovePatch],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<()> {
+    let [w, h] = image.size;
+    for patch in patches {
+        let [x, y] = patch.at;
+        let [pw, ph] = patch.pixels.size;
+        if pw == 0 || ph == 0 || x.checked_add(pw)? > w || y.checked_add(ph)? > h
+            || patch.pixels.pixels.len() != pw.checked_mul(ph)?
+        {
+            return None;
+        }
+        for (row, src) in patch.pixels.pixels.chunks_exact_mut(pw).enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            let from = (y + row).checked_mul(w)?.checked_add(x)?;
+            image.pixels.get_mut(from..from.checked_add(pw)?)?.swap_with_slice(src);
+        }
+    }
+    Some(())
+}
+
 #[derive(Clone)]
 struct Translation {
     location: (usize, usize, tracedraw_core::ShapeId),
@@ -582,7 +621,8 @@ impl UnderlaySeed {
         if let (Some(previous), Some(next)) = (self.grid, prepared.filter(|p| p.matches(doc, self.key.page))) {
             next.reuse_damage_grid(previous);
         }
-        let reverse = self.incoming.get().filter(|prior| {
+        let mut incoming = self.incoming;
+        let reverse = incoming.get().is_some_and(|prior| {
             prior.destination.ptr_eq(&source)
                 && prior.key.revision.checked_add(1) == Some(self.key.revision)
                 && prior.key.same_but_revision(&self.key) && prior.area == self.area
@@ -593,7 +633,21 @@ impl UnderlaySeed {
         let damage = change.damage;
         let page = self.key.page;
         let pixels = self.pixels;
-        let areas = super::disjoint_move_areas(opts, damage)?;
+        if reverse {
+            if let Some(prior) = Arc::get_mut(&mut incoming).and_then(|slot| slot.get_mut()) {
+                let mut image = Arc::unwrap_or_clone(pixels);
+                exchange_history(&mut image, &mut prior.patches, cancel)?;
+                if cancel.load(Ordering::Relaxed) { return None; }
+                let _ = self.outgoing.set(ReturnFrame {
+                    destination: Arc::downgrade(doc),
+                    key: self.key, area: self.area, change,
+                    patches: std::mem::take(&mut prior.patches),
+                });
+                return Some((image, "reverse"));
+            }
+        }
+        let mut areas = super::disjoint_move_areas(opts, damage)?;
+        compact_history_areas(&mut areas);
         // Store only pixels that this move can replace. The previous and next
         // bounds include painted effects, and their overlap is captured once.
         // Failure to allocate optional history must not fail the current draw.
@@ -614,7 +668,8 @@ impl UnderlaySeed {
             Some((image, mode))
         };
         let mut image = Arc::unwrap_or_clone(pixels);
-        if let Some(prior) = reverse {
+        if reverse {
+            let prior = incoming.get()?;
             // Replace premultiplied pixels, including zero alpha. Compositing
             // them again would leave trails at soft edges and old shadows.
             super::apply_move_patches(&mut image, &prior.patches)?;
@@ -743,6 +798,28 @@ fn test_seed(
             simulate_overprints: false, complex_effects: false, proof: false,
         },
     }
+}
+
+#[test]
+fn move_history_preserves_gaps_and_exchanges_alpha_in_place() {
+    let mut areas = vec![[0, 0, 2, 2], [2, 0, 3, 2]];
+    compact_history_areas(&mut areas);
+    assert_eq!(areas, vec![[0, 0, 3, 2]]);
+    let mut diagonal = vec![[0, 0, 2, 2], [2, 1, 3, 2]];
+    compact_history_areas(&mut diagonal);
+    assert_eq!(diagonal.len(), 2);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut image = egui::ColorImage::filled([4, 3], egui::Color32::WHITE);
+    let mut patches = [super::MovePatch {
+        at: [1, 1], pixels: egui::ColorImage::filled([2, 2], egui::Color32::TRANSPARENT),
+    }];
+    let ptr = patches[0].pixels.pixels.as_ptr();
+    exchange_history(&mut image, &mut patches, &stop).unwrap();
+    assert_eq!(image.pixels[5], egui::Color32::TRANSPARENT);
+    assert_eq!(image.pixels[4], egui::Color32::WHITE);
+    assert_eq!(patches[0].pixels.pixels.as_ptr(), ptr);
+    exchange_history(&mut image, &mut patches, &stop).unwrap();
+    assert!(image.pixels.iter().all(|&p| p == egui::Color32::WHITE));
 }
 
 #[test]
@@ -1032,6 +1109,29 @@ fn transferred_bitmap_matches_only_the_original_window() {
     assert_eq!(Arc::strong_count(&doc), 1);
 }
 
+// A keyboard nudge bypasses the drag worker. Speculate only once for a
+// settled single selection (a group also has one root), never during motion.
+struct IdleMove {
+    target: tracedraw_core::ShapeId,
+    key: super::Key,
+    viewport: Rect,
+    since: Instant,
+}
+
+const MOVE_DWELL: Duration = Duration::from_millis(350);
+
+fn remaining_dwell(start: Instant, now: Instant) -> Option<Duration> {
+    MOVE_DWELL.checked_sub(now.saturating_duration_since(start)).filter(|d| !d.is_zero())
+}
+
+#[test]
+fn idle_move_waits_for_stable_selection() {
+    let start = Instant::now();
+    assert_eq!(remaining_dwell(start, start), Some(MOVE_DWELL));
+    assert_eq!(remaining_dwell(start, start + MOVE_DWELL), None);
+    assert_eq!(remaining_dwell(start, start + MOVE_DWELL * 2), None);
+}
+
 #[derive(Default)]
 struct PendingStationary {
     ready: Arc<std::sync::OnceLock<Arc<tracedraw_render::StationaryUnderlay>>>,
@@ -1083,7 +1183,6 @@ impl Direct {
     pub(super) fn stationary_task(
         &mut self, key: &super::Key, ids: &[tracedraw_core::ShapeId],
     ) -> Option<impl FnOnce() + Send + 'static> {
-        self.stationary = None;
         let &[id] = ids else { return None };
         let trace = super::edge_trace_enabled();
         let rejected = |why: &str| {
@@ -1108,9 +1207,23 @@ impl Direct {
         if trace {
             log::info!(target: "tracedraw::edge_trace", "stationary candidate id={id:?} old_gate={old_gate}");
         }
-        let page = key.page;
         let doc = self.canvas.underlay().or_else(|| { rejected("underlay"); None })?;
-        let raster = self.background.select(doc, false, |_| false);
+        let raster = self.background.select(doc, true, |_| false);
+        Self::prepare_stationary(&mut self.stationary, &mut self.idle_move, raster, doc, key, id, None)
+    }
+
+    fn prepare_stationary(
+        slot: &mut Option<Arc<PendingStationary>>, idle: &mut Option<IdleMove>,
+        raster: &Raster, doc: &Arc<Document>, key: &super::Key,
+        id: tracedraw_core::ShapeId, background: Option<&Context>,
+    ) -> Option<impl FnOnce() + Send + 'static> {
+        let trace = super::edge_trace_enabled() && background.is_none();
+        let rejected = |why: &str| {
+            if trace {
+                log::info!(target: "tracedraw::edge_trace", "stationary skip id={id:?} reason={why}");
+            }
+        };
+        let page = key.page;
         let (seed, _) = raster.move_seed.as_ref().or_else(|| { rejected("seed"); None })?;
         if raster.key.as_ref() != Some(seed) || !raster.extreme_underlay
             || raster.picture_failed || raster.job.is_some()
@@ -1127,14 +1240,25 @@ impl Direct {
             }
             return None;
         };
+        let now = Instant::now();
+        if !idle.as_ref().is_some_and(|m| m.target == id && m.key == *seed && m.viewport == rect) {
+            *idle = Some(IdleMove { target: id, key: seed.clone(), viewport: rect, since: now });
+            *slot = None;
+        }
+        if slot.is_some() { return None; }
+        if let Some(ctx) = background {
+            if let Some(delay) = remaining_dwell(idle.as_ref()?.since, now) {
+                ctx.request_repaint_after(delay);
+                return None;
+            }
+        }
         let paper = opts.paper;
         let prepared = raster.progressive_page.as_ref().filter(|p| p.matches(doc, page))
             .map(Arc::downgrade);
         let doc = Arc::downgrade(doc);
-        let slot = Arc::new(PendingStationary::default());
+        let slot = slot.insert(Arc::new(PendingStationary::default()));
         let ready = slot.ready.clone();
         let cancel = slot.cancel.clone();
-        self.stationary = Some(slot);
         Some(move || {
             let Some(doc) = doc.upgrade() else { return };
             let prepared = prepared.and_then(|p| p.upgrade());
@@ -1183,6 +1307,7 @@ impl Direct {
             background: Layers::default(),
             carry: None,
             undo_pixels: Default::default(),
+            idle_move: None,
             stationary: None,
             detail: None,
             transferred_window: Default::default(),
@@ -1531,6 +1656,33 @@ impl Direct {
                 None,
             );
             raster.snapshot = None;
+            // A drag takes over an existing preparation. Discard speculative
+            // work when the selection or camera changes before a commit.
+            if owner.move_hint.is_none() && self.idle_move.as_ref().is_some_and(|m| {
+                owner.stationary_target != Some(m.target) || owner.zoom_target.is_some()
+                    || raster.key.as_ref() != Some(&m.key) || !retain
+            }) {
+                self.stationary = None;
+                self.idle_move = None;
+            }
+            if let Some(id) = owner.stationary_target.filter(|_| {
+                retain && !cold && !hold && !self.cpu_only && owner.zoom_target.is_none()
+                    && owner.move_hint.is_none() && picture.is_some() && raster.job.is_none()
+                    && raster.pan_fragments.is_empty() && raster.composite_pan.is_none()
+                    && self.undo_pixels.get().is_none()
+            }) {
+                if let Some(key) = raster.key.as_ref().filter(|k| k.page == page
+                    && k.revision == revision && k.zoom == view.zoom && k.ppp == ppp)
+                {
+                    if let Some(task) = Self::prepare_stationary(
+                        &mut self.stationary, &mut self.idle_move, raster, base, key, id, Some(ctx),
+                    ) {
+                        if super::start_worker("canvas-idle-move", task).is_err() {
+                            self.stationary = None;
+                        }
+                    }
+                }
+            }
             // A separate raster owns the lower layers. Starting a full
             // document render here would compete for the same worker turn
             // and paint the entire map twice. Wait for a worker turn even

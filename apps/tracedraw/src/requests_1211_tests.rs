@@ -113,7 +113,7 @@ fn collapse_layer_folds_the_layer_of_the_selection() {
             corners: None,
         })
         .expect("box");
-    app.selection = vec![id];
+    *app.selection = vec![id];
     let (layer, _) = app.doc().locate(id).expect("on a layer");
     app.collapse_selection_layers();
     assert!(app.objects_collapsed.contains(&layer));
@@ -144,7 +144,7 @@ fn the_tracecut_panel_opens_one_tool_and_clicks_add_weeding_lines() {
             .expect("box"),
         );
     }
-    app.selection = ids.clone();
+    *app.selection = ids.clone();
     // Halfway between the two boxes, in the outlines' page space.
     use tracedraw_core::geometry::Shape as _;
     let o = app.tracecut_outlines(&ids);

@@ -1405,7 +1405,7 @@ impl App {
         crate::ui::pixel_mode::leave(self, &pe);
         self.pixel_opts = pe.opts;
         if self.doc().find_shape(pe.shape).is_some() {
-            self.selection = vec![pe.shape];
+            *self.selection = vec![pe.shape];
         }
         if !pe.changed {
             self.status.clear();
@@ -1487,7 +1487,7 @@ impl App {
             crate::ui::pixel_mode::leave(self, &pe);
             self.pixel_opts = pe.opts;
             if self.doc().find_shape(pe.shape).is_some() {
-                self.selection = vec![pe.shape];
+                *self.selection = vec![pe.shape];
             }
         }
         self.status = tr("pixel.status.cancelled");

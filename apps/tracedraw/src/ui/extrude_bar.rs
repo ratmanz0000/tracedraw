@@ -309,7 +309,7 @@ fn degrees(ui: &mut Ui, v: &mut f64, range: std::ops::RangeInclusive<f64>, tip: 
 /// Break Apart.
 pub fn extrude_actions(app: &mut App, ui: &mut Ui) {
     let extruded = app.selected_extrusion().is_some();
-    let bare = app.selected_shapes().iter().any(|s| {
+    let bare = app.selected_rc().iter().any(|s| {
         !s.effects
             .iter()
             .any(|e| matches!(e, tracedraw_core::live::Effect::Extrude { .. }))
