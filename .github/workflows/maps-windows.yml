@@ -104,7 +104,7 @@ jobs:
             $filters += @('a_middle_drag','a_release_after','undo_and_redo','selection_bounds','a_window_whose_first_frame')
           }
           if ($files -match '^apps/tracedraw/src/(app|selection_ids|shape_tool|contour_tool|saving|raster|text_follow)\.rs$|^\.github/workflows/maps-windows\.yml$') {
-            $filters += @('selection_ids::','mass_properties_','transparency_summary_','transform_docker::','tolerant_level_restore','the_nearest_covering_level','zoom_and_pan_can_borrow','cached_marks_','visited_pan_regions_','translated_layer_preview_','outline_index_requires_',
+            $filters += @('selection_ids::','immediate_zoom_interrupts_','early_base_survives_','zooming_out_shows','mass_properties_','transparency_summary_','transform_docker::','tolerant_level_restore','the_nearest_covering_level','zoom_and_pan_can_borrow','cached_marks_','visited_pan_regions_','translated_layer_preview_','outline_index_requires_',
               'handle_hit_','contour_tool::','text_follow::','a_copy_of_an_object_inside_a_clip_frame',
               'saving::tests::','a_large_drawing_is_saved_off','zoom_fallback_moves_','selection_bounds','exact_zoom_return','four_k_zoom','a_release_after','a_full_first_preview_band')
             Invoke-ComponentTests tracedraw-core @('a_palette_change_and_an_undo_copy_no_objects')
@@ -114,6 +114,20 @@ jobs:
           }
           foreach ($package in ($packages | Sort-Object -Unique -Descending)) { Invoke-ComponentTests $package }
           if ($filters.Count) { Invoke-ComponentTests tracedraw ($filters | Sort-Object -Unique) }
+      - name: Compare shadow regressions with the previous application revision
+        if: always() && github.event_name == 'push' && startsWith(github.event.head_commit.message, '[tests only] Compare zoom and shadow regressions')
+        shell: pwsh
+        run: |
+          $baseline = git rev-parse HEAD~2
+          if ($LASTEXITCODE) { throw 'Cannot resolve comparison revision' }
+          git worktree add --detach ../shadow-baseline $baseline
+          if ($LASTEXITCODE) { throw 'Cannot prepare comparison revision' }
+          Push-Location ../shadow-baseline
+          Write-Host "Shadow baseline $baseline"
+          cargo test -p tracedraw-render --lib --locked --config 'profile.dev.package."*".opt-level=0' -j 2 -- a_clip_frame_with_a_shadow_draws_no_line_at_its_edge offscreen_contoured_shadows_are_left_out_without_changing_a_pixel --test-threads=2
+          $result = $LASTEXITCODE
+          Pop-Location
+          exit $result
       - name: Full raster cache tests
         if: env.FULL == 'true'
         run: cargo test --locked --manifest-path vendor/raster-cache-extreme/Cargo.toml
