@@ -10,6 +10,11 @@ pub(crate) struct Sample {
     pub(crate) wait_us: u128,
     pub(crate) tile_us: u128,
     pub(crate) hits: u32,
+    pub(crate) surface_us: u128,
+    pub(crate) live_us: u128,
+    pub(crate) composite_us: u128,
+    pub(crate) blur_us: u128,
+    slowest: Option<(super::ShapeId, u64)>,
     pub(crate) object_count: [u32; 6],
     pub(crate) object_ns: [u64; 6],
 }
@@ -46,6 +51,29 @@ pub(crate) fn measure<T>(enabled: bool, run: impl FnOnce() -> T) -> (T, Sample) 
     (result, sample)
 }
 
+// Phase timings are inclusive subsets of object time, not additional work.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn phases(sample: &Sample, row: Option<u32>) {
+    log::info!(target: "tracedraw::edge_trace",
+        "zoom phases row={row:?} surface_us={} live_us={} box_blur_us={} composite_us={} slowest_id_us={:?}",
+        sample.surface_us, sample.live_us, sample.blur_us, sample.composite_us,
+        sample.slowest.map(|(id, ns)| (id, ns / 1000)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn whole<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
+    if !enabled {
+        return run();
+    }
+    let (result, s) = measure(true, run);
+    phases(&s, None);
+    log::info!(target: "tracedraw::edge_trace",
+        "zoom whole details bitmap_us={} decode_us={} mip_us={} cache_wait_us={} tile_us={} hits={} classes=effects,shadow,text,stroke,solid,other count={:?} elapsed_us={:?}",
+        s.bitmap_us, s.decode_us, s.mip_us, s.wait_us, s.tile_us, s.hits,
+        s.object_count, s.object_ns.map(|ns| ns / 1000));
+    result
+}
+
 /// Attribute each top-level candidate once, including all nested draws.
 /// Sum nanoseconds before conversion so sub-microsecond shapes still count.
 #[inline]
@@ -70,7 +98,11 @@ pub(crate) fn object(shape: &super::Shape, draw: impl FnOnce()) {
     draw();
     if let Some(mut sample) = CURRENT.get() {
         sample.object_count[class] += 1;
-        sample.object_ns[class] += start.elapsed().as_nanos() as u64;
+        let ns = start.elapsed().as_nanos() as u64;
+        sample.object_ns[class] += ns;
+        if sample.slowest.is_none_or(|(_, previous)| ns > previous) {
+            sample.slowest = Some((shape.id, ns));
+        }
         CURRENT.set(Some(sample));
     }
 }
@@ -82,6 +114,7 @@ fn object_accounting_preserves_nested_counters() {
     });
     let (_, profile) = measure(true, || object(&shape, hit));
     assert_eq!(profile.hits, 1);
+    assert_eq!(profile.slowest.map(|(id, _)| id), Some(shape.id));
     assert_eq!(profile.object_count.iter().sum::<u32>(), 1);
 }
 

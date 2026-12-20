@@ -79,7 +79,7 @@ impl ProgressivePage {
 // Walk only the compact rows already measured for the page. Keep masks,
 // casts, symbols and uncertain bounds on the original band_shapes path.
 // The grid stores no object IDs, pointers, or device-space coordinates.
-fn refresh(
+pub(super) fn refresh(
     previous: Option<PanIndex>,
     layers: &[PaintLayer<'_>],
     boxes: &PageBounds,

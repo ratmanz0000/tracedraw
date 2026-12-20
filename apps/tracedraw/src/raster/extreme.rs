@@ -262,6 +262,27 @@ fn native_coverage(
     ready
 }
 
+// A split bitmap is still a valid background while its transparent marks
+// are rendering. Subtract only native strips of the same plane from cached
+// marks. The GPU suffix remains above both, never baked into either.
+fn pending_marks(
+    raster: &Raster, background: &mut Vec<Piece>, page: PageId, revision: u64,
+    view: &View, ppp: f32, rect: Rect,
+) {
+    if raster.picture_failed || background.is_empty()
+        || !raster.requested_picture.as_ref().is_some_and(|key| {
+            key.page == page && key.revision == revision && key.zoom == view.zoom
+                && key.ppp == ppp && !key.draft && key.preview.is_none() && key.focus.is_none()
+        })
+    {
+        return;
+    }
+    let start = background.len();
+    native_strips(raster, background, view, ppp, rect);
+    // Do not project overview labels onto the sharp GPU plane.
+    cached_marks(background, start, raster, view, ppp, rect, true);
+}
+
 fn native_strips(
     layer: &Raster, pieces: &mut Vec<Piece>, view: &View, ppp: f32, viewport: Rect,
 ) -> Vec<Rect> {
@@ -1608,6 +1629,9 @@ impl Direct {
                     background.push(Piece { id: tex, at, clip, uv: detail.picture_uv(tex) });
                 }
             }
+            if picture.is_none() && !opening_detail && !waiting_for_detail {
+                native_strips(detail, &mut background, view, ppp, rect);
+            }
             // Native detail from a previous pan takes precedence over the
             // overview. Only uncovered rectangles can receive another layer.
             fill_cached_marks(&mut background, 0, detail, view, ppp, rect);
@@ -1747,12 +1771,6 @@ impl Direct {
                     None,
                 ));
             }
-            if picture.is_none() && bitmap.is_some() && gpu.is_some()
-                && raster.requested_picture.as_ref().is_some_and(|k| k.page == page && k.revision == revision)
-            {
-                let start = background.len();
-                fill_cached_marks(&mut background, start, raster, view, ppp, rect);
-            }
             // A new lower layer may be queued behind the bitmap. Keep
             // presenting the registered background and GPU front instead
             // of starting a second full-document CPU render.
@@ -1762,6 +1780,20 @@ impl Direct {
                 if let Some((top, actual)) = gpu {
                     let size = self.canvas.front_size().unwrap_or((width, height));
                     let at = project_front(view, screen, ppp, actual, size);
+                    let native = size == (width, height) && actual == camera(view, screen, ppp);
+                    let lower = background.len();
+                    if native {
+                        pending_marks(raster, &mut background, page, revision, view, ppp, rect);
+                    } else if bitmap.is_some() && raster.requested_picture.as_ref()
+                        .is_some_and(|k| k.page == page && k.revision == revision)
+                    {
+                        fill_cached_marks(&mut background, lower, raster, view, ppp, rect);
+                    }
+                    if super::edge_trace_enabled() {
+                        log::info!(target: "tracedraw::edge_trace",
+                            "extreme pending composition ms={} revision={revision} native={native} split={split} lower={lower} marks={}",
+                            super::edge_trace_ms(), background.len() - lower);
+                    }
                     ctx.request_repaint_after(Duration::from_millis(32));
                     return Some((Frame { background, top: Some(top), early: None, enlarged: None, at }, None));
                 }
@@ -2318,6 +2350,24 @@ mod tests {
         raster.levels.push(level);
         let bitmap = Piece { id: TextureId::Managed(999), at: rect, clip: rect, uv: rect };
         let mut pieces = vec![bitmap];
+        // The split window has no single bitmap texture. Its two halves
+        // must not clip away transparent marks from the same scale.
+        let mut left = bitmap;
+        left.clip.max.x = 2.;
+        let mut right = bitmap;
+        right.clip.min.x = 2.;
+        let mut split = vec![left, right];
+        let zoomed = View { origin: view.origin, zoom: 2. };
+        raster.requested_picture = Some(super::super::Key { zoom: 2., ..key.clone() });
+        pending_marks(&raster, &mut split, key.page, 4, &zoomed, 1., rect);
+        assert_eq!(split.len(), 2, "never magnify cached labels");
+        raster.requested_picture = Some(key.clone());
+        pending_marks(&raster, &mut split, key.page, 5, &view, 1., rect);
+        pending_marks(&raster, &mut split, key.page, 4, &view, 2., rect);
+        assert_eq!(split.len(), 2);
+        pending_marks(&raster, &mut split, key.page, 4, &view, 1., rect);
+        assert_eq!(split.len(), 3);
+        assert_eq!((split[2].id, split[2].clip), (texture.id(), rect));
         let stale = TextureId::Managed(998);
         assert!(native_coverage(&raster, &mut pieces, &view, 2., rect, stale).is_empty());
         assert_eq!(native_coverage(&raster, &mut pieces, &view, 1., rect, stale), vec![rect]);

@@ -1916,6 +1916,61 @@ pub enum ProgressivePaint {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
+fn with_zoom_index<T>(
+    prepared: Option<&ProgressivePage>,
+    layers: &[PaintLayer<'_>],
+    opts: &RenderOptions,
+    boxes: &PageBounds,
+    reused_bounds: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    whole: bool,
+    select: impl FnOnce(Option<&PanIndex>) -> Option<T>,
+) -> Option<T> {
+    if is_cancelled(Some(cancel)) { return None; }
+    // Keep the first render and near-full views on the linear path.
+    // A small overhang (including conservative stroke margins) is
+    // unlikely to repay building or sorting the spatial index.
+    let visible = visible_page_rect(opts);
+    let near_full = visible.inflate(visible.width() * 0.05, visible.height() * 0.05);
+    if let Some(p) = prepared.filter(|_| reused_bounds
+        && boxes.indexed_extent.is_some_and(|extent|
+            extent.x0 < near_full.x0 || extent.y0 < near_full.y0
+                || extent.x1 > near_full.x1 || extent.y1 > near_full.y1)
+        && layers.iter().filter(|l| l.visible).map(|l| l.shapes.len()).sum::<usize>() >= 4096)
+    {
+        if let Some(index) = p.pan_index.get() {
+            return select(Some(index));
+        }
+        // Borrow the verified grid only for culling. A worker refreshing
+        // another snapshot must never block painting or lend stale positions.
+        return p.with_damage_index(|cached| {
+            if cached.is_some() || p.damage_grid().is_some() {
+                return select(cached);
+            }
+            // A whole viewport only needs one query. Use the compact grid
+            // for sparse effects and publish it in the shared pan slot.
+            let grid = if whole {
+                boxes.effect_positions.as_deref().zip(boxes.indexed_extent)
+                    .and_then(|(effects, extent)| damage_grid::refresh(
+                        None, layers, boxes, effects, extent, Some(cancel),
+                    ))
+            } else {
+                None
+            };
+            if is_cancelled(Some(cancel)) { return None; }
+            let index = match grid {
+                Some(index) => index,
+                None => PanIndex::new(layers, boxes, &p.document.symbols, cancel)?,
+            };
+            let _ = p.pan_index.set(index);
+            select(p.pan_index.get())
+        });
+    }
+    select(None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub fn visit_progressive_page(
     doc: &Document,
     page: PageId,
@@ -1950,15 +2005,38 @@ pub fn visit_progressive_page(
     // even when a previous zoom has already built a spatial index.
     let whole = |reason: &str| {
         let boxes = prepared.and_then(|p| p.bounds.get());
+        // Only the margin fallback has ruled out lenses and can afford a
+        // new index. A memory fallback must not allocate another large list.
+        let query = measure_candidates.then(std::time::Instant::now);
+        let (backend, lists) = match boxes {
+            Some(b) if reason == "margin" => with_zoom_index(
+                prepared, &layers, opts, b, reused_bounds, cancel, true, |index| {
+                    let Some(index) = index else { return Some(("none", None)) };
+                    let backend = match index.root.as_ref() {
+                        Some(PanTree::Grid { .. }) => "wide_grid",
+                        Some(PanTree::Packed { .. }) => "packed",
+                        _ => "spatial",
+                    };
+                    let lists = band_shapes(
+                        &doc.symbols, &layers, opts, &[(0, h, 0, h)], b, Some(cancel), Some(index), None,
+                    )?;
+                    Some((backend, lists))
+                },
+            )?,
+            _ => ("none", None),
+        };
+        let candidates = lists.as_ref().and_then(|l| l.first()).map(Vec::as_slice);
+        if cancelled() { return None; }
         let paint = measure_candidates.then(std::time::Instant::now);
-        let picture = render_page_whole_with_backdrop(
-            doc, page, opts, Some(cancel), boxes, None, Some(&layers), None,
-        );
-        if let Some(paint) = paint {
+        let picture = edge_profile::whole(measure_candidates, || render_page_whole_with_backdrop(
+            doc, page, opts, Some(cancel), boxes, candidates, Some(&layers), None,
+        ));
+        if let (Some(query), Some(paint)) = (query, paint) {
             log::info!(target: "tracedraw::edge_trace",
-                "zoom whole reason={reason} prepared={} reused_bounds={} prepare_us={} render_us={} ready={}",
-                prepared.is_some(), reused_bounds, paint.duration_since(start).as_micros(),
-                paint.elapsed().as_micros(), picture.is_some());
+                "zoom whole reason={reason} prepared={} reused_bounds={} prepare_us={} render_us={} ready={} index={backend} candidates={:?} query_us={}",
+                prepared.is_some(), reused_bounds, query.duration_since(start).as_micros(),
+                paint.elapsed().as_micros(), picture.is_some(),
+                candidates.map(|list| list.len()), paint.duration_since(query).as_micros());
         }
         picture.map(ProgressivePaint::Whole)
     };
@@ -1972,14 +2050,19 @@ pub fn visit_progressive_page(
         if cancelled() { return None; }
         let _ = reach.set(result);
     }
-    let (lens, blur_mm) = view_effect_reach(&layers, &doc.symbols, opts, *reach.get()?, Some(cancel), prepared.and_then(|p| p.bounds.get()))?;
-    let bands = if lens {
-        None
-    } else {
-        // Bands of at least 64 rows, about three for each core.
-        let count = (cores * PROGRESS_BANDS_PER_CORE).min(h / 64).max(cores);
-        band_layout(h, count, blur_margin(blur_mm, opts.view.zoom))
-    };
+    let count = cores.saturating_mul(PROGRESS_BANDS_PER_CORE).min(h / 64).max(2);
+    let mut rows = ZoomMargins::new(h, count);
+    let (lens, blur_mm) = view_effect_reach_rows(
+        &layers, &doc.symbols, opts, *reach.get()?, Some(cancel),
+        prepared.and_then(|p| p.bounds.get()), Some(&mut rows),
+    )?;
+    let bands = if lens { None } else { rows.plan(h) };
+    if measure_candidates {
+        log::info!(target: "tracedraw::edge_trace",
+            "zoom layout lens={lens} blur_mm={blur_mm} requested={count} bands={} padded_rows={} height={h}",
+            bands.as_ref().map_or(0, Vec::len),
+            bands.iter().flatten().map(|&(_, _, a, b)| u64::from(b - a)).sum::<u64>());
+    }
     let Some(mut bands) = bands.filter(|b| b.len() > 1) else {
         if let Some(p) = prepared.filter(|p| p.bounds.get().is_none()) {
             // Cache effect positions too, so subsequent zooms need only
@@ -2025,25 +2108,10 @@ pub fn visit_progressive_page(
     let geometry = start.elapsed();
     let candidate_start = std::time::Instant::now();
     let mut stats = BandCandidateStats { bands: bands.len(), ..Default::default() };
-    // Keep the first render and near-full views on the linear path.
-    // A small overhang (including conservative stroke margins) is
-    // unlikely to repay building or sorting the spatial index.
-    let visible = visible_page_rect(opts);
-    let near_full = visible.inflate(visible.width() * 0.05, visible.height() * 0.05);
-    let index = if let Some(p) = prepared.filter(|_| reused_bounds
-        && boxes.indexed_extent.is_some_and(|extent|
-            extent.x0 < near_full.x0 || extent.y0 < near_full.y0
-                || extent.x1 > near_full.x1 || extent.y1 > near_full.y1)
-        && layers.iter().filter(|l| l.visible).map(|l| l.shapes.len()).sum::<usize>() >= 4096)
-    {
-        if p.pan_index.get().is_none() {
-            let _ = p.pan_index.set(PanIndex::new(&layers, boxes, &doc.symbols, cancel)?);
-        }
-        p.pan_index.get()
-    } else {
-        None
-    };
-    let shapes = band_shapes(&doc.symbols, &layers, opts, &bands, boxes, Some(cancel), index, measure_candidates.then_some(&mut stats))?;
+    let shapes = with_zoom_index(prepared, &layers, opts, boxes, reused_bounds, cancel, false, |index| {
+        band_shapes(&doc.symbols, &layers, opts, &bands, boxes, Some(cancel), index,
+            measure_candidates.then_some(&mut stats))
+    })?;
     report(ProgressivePreparation { geometry, candidates: candidate_start.elapsed(), reused_bounds, stats });
     let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(&boxes.raster_inputs, opts, workers as usize));
     work_queue::run(bands.len(), workers as usize, work_queue::Start::Parallel, cancel, |i| {
@@ -2063,6 +2131,7 @@ pub fn visit_progressive_page(
         });
         if let Some(started) = started {
             let render_us = started.elapsed().as_micros();
+            edge_profile::phases(&profile, Some(y0));
             log::info!(target: "tracedraw::edge_trace",
                 "band render row={y0} height={} ready={} render_us={render_us} non_bitmap_us={} bitmap_us={} decode_us={} mip_us={} cache_wait_us={} tile_us={}",
                 y1 - y0, part.is_some(), render_us.saturating_sub(profile.bitmap_us + profile.tile_us),
@@ -3496,10 +3565,26 @@ fn view_effect_reach(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     boxes: Option<&PageBounds>,
 ) -> Option<(bool, f64)> {
+    view_effect_reach_rows(layers, symbols, opts, global, cancel, boxes, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn view_effect_reach_rows(
+    layers: &[PaintLayer<'_>],
+    symbols: &[tracedraw_core::Symbol],
+    opts: &RenderOptions,
+    global: (bool, f64),
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    boxes: Option<&PageBounds>,
+    mut rows: Option<&mut ZoomMargins>,
+) -> Option<(bool, f64)> {
     if (!global.0 && global.1 <= 0.0) || opts.preview.is_some() || opts.focus.is_some()
         || !opts.view.zoom.is_finite() || opts.view.zoom <= 0.0
         || !opts.view.stretch_y.is_finite() || opts.view.stretch_y <= 0.0
     {
+        if let Some(r) = rows {
+            r.floor = blur_margin(global.1, opts.view.zoom);
+        }
         return Some(global);
     }
     let pad = (f64::from(blur_margin(global.1, opts.view.zoom)) + 32.0)
@@ -3507,9 +3592,12 @@ fn view_effect_reach(
     let view = visible_page_rect(opts);
     let lens_view = view.inflate(pad, pad);
     if !lens_view.is_finite() {
+        if let Some(r) = rows {
+            r.floor = blur_margin(global.1, opts.view.zoom);
+        }
         return Some(global);
     }
-    let mut local = (false, 0.0);
+    let mut local = (false, 0.0_f64);
     let positions = boxes.and_then(|b| b.effect_positions.as_deref());
     let selected = positions.into_iter().flatten()
         .filter_map(|&(l, i)| layers.get(l)?.shapes.get(i));
@@ -3520,17 +3608,24 @@ fn view_effect_reach(
         if plain_lens_output(s, None).is_some_and(|b| disjoint(b, lens_view)) {
             continue;
         }
-        if plain_shadow_output(s, None, opts).is_some_and(|b| {
+        let shadow = plain_shadow_output(s, None, opts);
+        if shadow.is_some_and(|b| {
             disjoint(b, view) || s.shadow.is_some_and(|shadow| shadow.opacity <= 0.0)
         }) {
             continue;
         }
         if has_effect_reach(s) {
-            reach_walk(s, symbols, &mut local.0, &mut local.1);
+            let mut blur = 0.0;
+            reach_walk(s, symbols, &mut local.0, &mut blur);
+            local.1 = local.1.max(blur);
+            if let Some(r) = rows.as_deref_mut() {
+                let span = shadow.map(|b| opts.view.affine().transform_rect_bbox(b));
+                r.include(span, blur_margin(blur, opts.view.zoom));
+            }
             // OR and max can only grow. Once a visible effect attains both
             // page bounds, later objects cannot increase the band margin.
             // Symbol recursion may use a different visited set per instance.
-            if symbols.is_empty() && local == global {
+            if symbols.is_empty() && local == global && (rows.is_none() || local.0) {
                 return Some(local);
             }
         }
@@ -3560,6 +3655,88 @@ pub fn colour_preview_padding(blur: f64, zoom: f64) -> u32 {
 
 fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// Collect per-strip overlap during the existing effect scan. Unknown
+// footprints apply everywhere. Only bounded flat shadows get local padding.
+#[cfg(not(target_arch = "wasm32"))]
+struct ZoomMargins {
+    floor: u32,
+    strips: Vec<(u32, u32, u32)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ZoomMargins {
+    fn new(h: u32, count: u32) -> Self {
+        let strips = band_layout(h, count, 0).unwrap_or_default().into_iter()
+            .map(|(a, b, _, _)| (a, b, 0)).collect();
+        Self { floor: BAND_ALIGN, strips }
+    }
+
+    fn include(&mut self, span: Option<Rect>, margin: u32) {
+        if margin <= self.floor { return; }
+        let Some(b) = span.filter(|b| b.is_finite()) else {
+            self.floor = margin;
+            return;
+        };
+        let start = self.strips.partition_point(|&(_, end, _)| f64::from(end) < b.y0);
+        for (y, _, pad) in self.strips.iter_mut().skip(start) {
+            if f64::from(*y) > b.y1 { break; }
+            *pad = (*pad).max(margin);
+        }
+    }
+
+    fn plan(mut self, h: u32) -> Option<Vec<(u32, u32, u32, u32)>> {
+        while self.strips.len() > 1 {
+            let padded = |&(y0, y1, pad): &(u32, u32, u32)| {
+                let margin = pad.max(self.floor);
+                (y0, y1, y0.saturating_sub(margin), y1.saturating_add(margin).min(h))
+            };
+            let mut bands: Vec<_> = self.strips.iter().map(padded).collect();
+            // band_shapes binary-searches both edges. Keep them monotone
+            // even if a large shadow encloses a neighbouring interval.
+            let mut end = 0;
+            for band in &mut bands {
+                end = end.max(band.3);
+                band.3 = end;
+            }
+            let mut start = h;
+            for band in bands.iter_mut().rev() {
+                start = start.min(band.2);
+                band.2 = start;
+            }
+            let cost: u64 = bands.iter().map(|&(_, _, a, b)| u64::from(b - a)).sum();
+            // Avoid drawing two complete copies. Adjacent strips already
+            // share the same aligned pixel grid, so merging needs no rescan.
+            if cost < 2 * u64::from(h) {
+                return Some(bands);
+            }
+            self.strips = self.strips.chunks(2).map(|pair| {
+                let (a, b, m) = pair[0];
+                pair.get(1).map_or((a, b, m), |&(_, end, other)| (a, end, m.max(other)))
+            }).collect();
+        }
+        None
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn zoom_rows_keep_local_overlap_and_merge_wide_effects() {
+    let mut local = ZoomMargins::new(1024, 8);
+    local.include(Some(Rect::new(0., 240., 10., 260.)), 144);
+    let bands = local.plan(1024).expect("local");
+    assert_eq!(bands.len(), 8);
+    assert_eq!(bands[1], (128, 256, 0, 400));
+    assert_eq!(bands[2], (256, 384, 112, 528));
+    assert_eq!(bands[4].2, 512 - BAND_ALIGN);
+    assert!(bands.windows(2).all(|w| w[0].2 <= w[1].2 && w[0].3 <= w[1].3));
+    let mut wide = ZoomMargins::new(1024, 8);
+    wide.include(None, 272);
+    assert_eq!(wide.plan(1024), Some(vec![(0, 512, 0, 784), (512, 1024, 240, 1024)]));
+    let mut huge = ZoomMargins::new(1024, 8);
+    huge.include(None, u32::MAX);
+    assert!(huge.plan(1024).is_none());
 }
 
 /// Render disjoint patches of the same view, with effect margins. Coordinates
@@ -4705,11 +4882,15 @@ fn render_page_whole_seeded(
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     let (mut pixmap, seeded, _reservation) = match surface {
         PaintSurface::New => {
-            let (pixmap, reservation) = render_memory::surface(w, h)?;
+            let (pixmap, reservation) =
+                edge_profile::timed(|s| &mut s.surface_us, || render_memory::surface(w, h))?;
             (pixmap, false, reservation)
         }
         #[cfg(not(target_arch = "wasm32"))]
-        PaintSurface::Reserved => (render_memory::allocate(w, h)?, false, None),
+        PaintSurface::Reserved => (
+            edge_profile::timed(|s| &mut s.surface_us, || render_memory::allocate(w, h))?,
+            false, None,
+        ),
         #[cfg(not(target_arch = "wasm32"))]
         PaintSurface::Seed(pixmap) => (pixmap, true, None),
     };
@@ -4884,6 +5065,7 @@ fn render_page_whole_seeded(
             let start = reuse.and_then(|(_, pos)| pos).or(scene_resume).unwrap_or_default();
             #[cfg(target_arch = "wasm32")]
             let start = scene_resume.unwrap_or_default();
+            let trace_objects = edge_profile::sample().is_some();
             for (i, layer) in layers.iter().enumerate().skip(start.0).filter(|(_, layer)| layer.visible) {
                 r.flags.wire_color = if opts.wireframe && wire_layer_colors() {
                     doc.layer_color(layer.id)
@@ -4930,7 +5112,11 @@ fn render_page_whole_seeded(
                     }
                     if !r.out_of_sight(shape, &visible) {
                         let extra = r.child_transform(shape, Affine::IDENTITY);
-                        r.draw_shape(shape, extra);
+                        if trace_objects {
+                            edge_profile::object(shape, || r.draw_shape(shape, extra));
+                        } else {
+                            r.draw_shape(shape, extra);
+                        }
                     }
                 }
             }
@@ -6140,7 +6326,10 @@ impl Renderer<'_> {
         // the pixel effects (lens, non-uniform transparency).
         if !shape.effects.is_empty() {
             self.draw_text_decorations(shape, parent);
-            let ev = tracedraw_core::live::evaluate_with(shape, self.symbols);
+            let ev = edge_profile::timed(
+                |s| &mut s.live_us,
+                || tracedraw_core::live::evaluate_with(shape, self.symbols),
+            );
             // Learn the exact page-space extent during paint. Never fit a
             // contour just to plan a zoom, or use a partial raster as a bound.
             #[cfg(not(target_arch = "wasm32"))]
@@ -12070,6 +12259,15 @@ pub fn composite_layer(
     at: (i32, i32),
     merge: tracedraw_core::live::MergeMode,
 ) {
+    edge_profile::timed(|s| &mut s.composite_us, || composite_layer_inner(target, layer, at, merge));
+}
+
+fn composite_layer_inner(
+    target: &mut Pixmap,
+    layer: &Pixmap,
+    at: (i32, i32),
+    merge: tracedraw_core::live::MergeMode,
+) {
     use tracedraw_core::live::MergeMode as M;
     if merge == M::Invert {
         let mut inverted = layer.clone();
@@ -12216,6 +12414,10 @@ pub fn box_blur(pm: &mut Pixmap, radius: i32) {
 
 /// Box blur with `passes` passes each way on premultiplied RGBA.
 pub fn box_blur_passes(pm: &mut Pixmap, radius: i32, passes: usize) {
+    edge_profile::timed(|s| &mut s.blur_us, || box_blur_passes_inner(pm, radius, passes));
+}
+
+fn box_blur_passes_inner(pm: &mut Pixmap, radius: i32, passes: usize) {
     let w = pm.width() as usize;
     let h = pm.height() as usize;
     if w == 0 || h == 0 || passes == 0 {
@@ -12329,7 +12531,7 @@ mod blur_buffer_tests {
                 let mut after = before.clone();
                 reference_box_blur(&mut before, r, passes);
                 box_blur_passes(&mut after, r, passes);
-                assert_eq!(before.data(), after.data(), "{w}Г—{h}, {r}, {passes}");
+                assert_eq!(before.data(), after.data(), "{w}Р вЂњРІР‚вЂќ{h}, {r}, {passes}");
             }
         }
     }
@@ -12349,7 +12551,7 @@ mod blur_buffer_tests {
                     let mut after = before.clone();
                     reference_pinned_blur(&mut before, pins, max);
                     blur_by_pins(&mut after, pins, max, false);
-                    assert_eq!(before.data(), after.data(), "{w}Г—{h}, {max}, {pins:?}");
+                    assert_eq!(before.data(), after.data(), "{w}Р вЂњРІР‚вЂќ{h}, {max}, {pins:?}");
                 }
             }
         }
@@ -16614,6 +16816,94 @@ mod tests {
         assert!(bounds.placed(&first, &symbols, None, None).is_none());
         assert!(bounds.placed(&second, &symbols, None, None).is_none());
         assert_eq!(bounds.0.len(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_zoom_margins_keep_transparent_shadow_seams() {
+        let mut caster = rect(1, Rect::new(10., 58., 45., 66.), Color::BLACK);
+        caster.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(5., 2.),
+            opacity: 0.65,
+            blur: 2.,
+            ..Default::default()
+        });
+        let mut front = rect(2, Rect::new(18., 50., 54., 72.), Color::rgb8(250, 50, 30));
+        front.opacity = 0.45;
+        let (doc, page) = doc_with(vec![caster, front]);
+        let opts = RenderOptions {
+            width: 512, height: 1024, paper: false,
+            view: ViewTransform { zoom: 8., origin_x: 0., origin_y: 1024., stretch_y: 1. },
+            ..Default::default()
+        };
+        let expected = render_page_whole(&doc, page, &opts, None).unwrap();
+        let layers = doc.layers_drawn_for_page(page).unwrap();
+        let mut rows = ZoomMargins::new(opts.height, 8);
+        let reach = page_reach(&doc, page);
+        view_effect_reach_rows(&layers, &doc.symbols, &opts, reach, None, None, Some(&mut rows)).unwrap();
+        let bands = rows.plan(opts.height).unwrap();
+        assert!(bands.iter().any(|&(y, _, a, _)| y - a > BAND_ALIGN));
+        assert!(bands.iter().any(|&(y, _, a, _)| y - a == BAND_ALIGN));
+        let stride = opts.width as usize * 4;
+        for (y0, y1, start, end) in bands {
+            let mut part = opts.clone();
+            part.height = end - start;
+            part.view.origin_y -= f64::from(start);
+            let actual = render_page_whole(&doc, page, &part, None).unwrap();
+            let core = &actual.data()[(y0 - start) as usize * stride..(y1 - start) as usize * stride];
+            let original = &expected.data()[y0 as usize * stride..y1 as usize * stride];
+            assert!(core == original, "RGBA changed in rows {y0}..{y1}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn whole_zoom_index_keeps_shadow_order_and_cancels_before_build() {
+        use std::sync::atomic::AtomicBool;
+        let mut shapes: Vec<_> = (1..=4096).map(|i| {
+            let x = 500.0 + i as f64;
+            rect(i, Rect::new(x, 1., x + 1., 3.), Color::BLACK)
+        }).collect();
+        let mut caster = rect(5001, Rect::new(180., 15., 195., 28.), Color::BLACK);
+        caster.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::geometry::Vec2::new(-150., 0.),
+            blur: 2.1,
+            ..Default::default()
+        });
+        shapes.push(caster);
+        let mut foreground = rect(5002, Rect::new(25., 12., 36., 21.), Color::rgb8(180, 20, 80));
+        foreground.opacity = 0.55;
+        shapes.push(foreground);
+        let (doc, page) = doc_with(shapes);
+        let p = ProgressivePage::new(std::sync::Arc::new(doc), page);
+        let opts = RenderOptions {
+            width: 160, height: 160, paper: false,
+            view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 160., stretch_y: 1. },
+            ..Default::default()
+        };
+        let layers = p.layers().unwrap();
+        let boxes = page_bounds_cache(&layers, None).unwrap();
+        let build = |stop| with_zoom_index(
+            Some(&p), &layers, &opts, &boxes, true, &AtomicBool::new(stop), true, |index| {
+                let Some(PanTree::Grid { grid, .. }) = &index.unwrap().root else {
+                    panic!("expected a shared zoom grid");
+                };
+                let lists = band_shapes(&p.document.symbols, &layers, &opts, &[(0, 160, 0, 160)],
+                    &boxes, None, index, None)??;
+                Some((grid.bounds().as_ptr(), lists))
+            },
+        );
+        assert!(build(true).is_none());
+        assert!(p.damage_grid().is_none());
+        let (ptr, lists) = build(false).unwrap();
+        assert_eq!(ptr, build(false).unwrap().0);
+        assert!(p.pan_index.get().is_some());
+        assert!(p.damage_grid().is_none());
+        assert_eq!(lists[0].iter().map(|s| s.id).collect::<Vec<_>>(), [ShapeId(5001), ShapeId(5002)]);
+        let paint = |list: Option<&[&Shape]>| render_page_whole_with_backdrop(
+            &p.document, page, &opts, None, Some(&boxes), list, Some(&layers), None,
+        ).unwrap();
+        assert_eq!(paint(Some(&lists[0])).data(), paint(None).data());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
