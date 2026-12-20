@@ -6146,7 +6146,10 @@ impl<'a> Writer<'a> {
         let pairs = self.blend_pairs(shapes);
         // Reserve the guide numbers before writing either end. A label
         // can precede its guide in the file or share it with other labels.
-        let outer_guides = std::mem::take(&mut self.path_guides);
+        // Stand-ins are emitted beside their source's siblings. Keep their
+        // guide numbers across drawn_as, but isolate real groups and layers.
+        let outer_guides = (self.drawing_effects == 0)
+            .then(|| std::mem::take(&mut self.path_guides));
         if self.v.0 >= 21 && self.drawing_effects == 0 {
             let mut wanted = std::collections::HashSet::new();
             for s in shapes {
@@ -6217,7 +6220,9 @@ impl<'a> Writer<'a> {
             }
             nodes.extend(p.nodes);
         }
-        self.path_guides = outer_guides;
+        if let Some(outer) = outer_guides {
+            self.path_guides = outer;
+        }
         (Placed { nodes, bounds }, ids)
     }
 
