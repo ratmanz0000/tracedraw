@@ -4011,6 +4011,8 @@ mod tests {
         tracedraw_text::install();
         app.settings.autocorrect.enabled = false;
         let ctx = crate::theme::ui_context();
+        // Fit only after the desktop chrome has assigned the actual canvas.
+        overlay_frame(&ctx, &mut app);
         app.zoom_to_page();
         overlay_frame(&ctx, &mut app);
         app.start_text(
@@ -4033,6 +4035,9 @@ mod tests {
             (c.texture.id(), std::sync::Arc::clone(&c.image))
         };
         let (id, first) = cached(&app);
+        let original = app.edit_spans().unwrap();
+        let key = |app: &App| app.text_edit_overlay.borrow().cached.as_ref().unwrap().key.clone();
+        let first_key = key(&app);
         let mut mirror = (*first).clone();
         let [w, h] = mirror.size;
         let mut partial = 0;
@@ -4071,6 +4076,12 @@ mod tests {
         }
         assert!(partial >= 3, "typing and erasing sent parts, not whole images ({partial})");
         // Two letters typed, two erased: back to the first picture.
+        assert_eq!(app.edit_spans().unwrap(), original);
+        let last = key(&app);
+        assert_eq!(last.origin_bits, first_key.origin_bits);
+        assert_eq!(last.zoom_bits, first_key.zoom_bits);
+        assert_eq!(last.interim, first_key.interim);
+        assert_eq!(changed_box(&first, &mirror), None);
         assert!(mirror.pixels == first.pixels);
     }
 
@@ -4598,7 +4609,9 @@ mod tests {
             .as_ref()
             .expect("session")
             .bg_revision;
-        let small_rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(800.0, 500.0));
+        // Coordinates in the menus or dockers are outside the rendered sheet.
+        let small_rect = app.canvas_rect.shrink(10.0);
+        assert!(small_rect.is_positive());
         assert!(app.raster.borrow().covers_plain_picture(
             bg_rev,
             app.page,
@@ -4606,6 +4619,10 @@ mod tests {
             small_rect,
             ctx.pixels_per_point(),
             app.rasterize_complex_effects,
+        ));
+        assert!(matches!(
+            app.prepare_edited_text_bg(&ctx, small_rect),
+            Some((None, revision)) if revision == bg_rev
         ));
     }
 }

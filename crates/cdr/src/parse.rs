@@ -16346,6 +16346,16 @@ pub(crate) mod tests {
             shape: guide_id,
             uid: children[0].uid.expect("identity for the guide"),
         };
+        // Older files have no persistent guide ID. Opening the same bytes
+        // again must reproduce both endpoints of the generated link.
+        let (again, _) = parse(&riff(b"CDRC", &body), 12);
+        assert_eq!(again.find_shape(guide_id).expect("reopened guide").uid, Some(source.uid));
+        let ShapeKind::Text { on_path: Some(path), .. } =
+            &again.find_shape(label_id).expect("reopened label").kind
+        else {
+            panic!("reopened label is not on its path");
+        };
+        assert_eq!(path.source, Some(source));
         let exported = crate::write::document_to_cdr_version(&doc, 21);
         let (back, _) = crate::open_bytes(&exported, "grouped guide").expect("read CDR");
         let group = back.pages[0].layers[0].shapes.iter().find_map(|s| match &s.kind {

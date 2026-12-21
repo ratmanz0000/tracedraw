@@ -457,6 +457,12 @@ mod tests {
         assert!(data_link(&app, text).is_some());
         app.undo();
         assert!(data_link(&app, text).is_none());
+        app.redo();
+        assert!(data_link(&app, text).expect("restored path link").follow);
+        app.redo();
+        assert!((page_start(&app, text).expect("restored start").y - 30.0).abs() < 1e-6);
+        app.redo();
+        assert!(!data_link(&app, text).expect("restored switch").follow);
     }
 
     /// With Follow Path on, moving or reshaping the path fits the text
