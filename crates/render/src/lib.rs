@@ -20,6 +20,10 @@ pub mod halftone;
 mod drag_dest;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod edge_profile;
+#[cfg(not(target_arch = "wasm32"))]
+mod contour_visibility;
+#[cfg(not(target_arch = "wasm32"))]
+mod screen_work;
 mod primitive_scratch;
 mod effect_scratch;
 mod image_cache;
@@ -445,7 +449,7 @@ fn page_bounds_cache_in_view(
     visible: Option<Rect>,
     symbols: &[tracedraw_core::Symbol],
 ) -> Option<PageBounds> {
-    prepare_page_boxes(layers, cancel, visible, symbols, false)
+    prepare_page_boxes(layers, cancel, visible, symbols, false, None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -455,6 +459,7 @@ fn prepare_page_boxes(
     visible: Option<Rect>,
     symbols: &[tracedraw_core::Symbol],
     pan: bool,
+    snapshot: Option<&ProgressivePage>,
 ) -> Option<PageBounds> {
     // Keep at most this many keys per prepared page. The font engine still
     // owns and budgets the actual glyph outlines.
@@ -477,7 +482,7 @@ fn prepare_page_boxes(
         if !s.visible {
             return Some(Reach::Nothing);
         }
-        if borrowed {
+        if borrowed && !s.effects.is_empty() {
             tracedraw_core::live::ContourCache::register(&mut map.contours, s);
         }
         let text_key = if borrowed && map.text_keys.len() < TEXT_KEYS_KEPT {
@@ -568,7 +573,11 @@ fn prepare_page_boxes(
         }
         Some(reach)
     }
-    let mut map = PageBounds { index_contours: pan, ..Default::default() };
+    let mut map = PageBounds {
+        index_contours: pan,
+        contours: snapshot.and_then(|p| p.contour_paths.get()).cloned(),
+        ..Default::default()
+    };
     // Avoid retaining a second dense list for an effects-only drawing.
     let count = layers.iter().filter(|l| l.visible).map(|l| l.shapes.len()).sum::<usize>();
     let mut effects = (count >= 4096).then(Vec::new);
@@ -613,6 +622,9 @@ fn prepare_page_boxes(
         map.top.insert(layer.id, top);
     }
     map.effect_positions = effects;
+    if let Some(p) = snapshot {
+        p.share_contours(&mut map.contours);
+    }
     Some(map)
 }
 
@@ -1560,6 +1572,8 @@ pub fn page_has_draft_fills_with(doc: &Document, page: PageId, quality: DraftQua
 /// Reusable geometry for one immutable document snapshot and page.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ProgressivePage {
+    work: std::sync::OnceLock<screen_work::ScreenWork>,
+    contour_paths: std::sync::OnceLock<std::sync::Arc<tracedraw_core::live::ContourCache>>,
     // Drop the weak field identity before releasing the document to compact Undo.
     paint_layers: ResolvedLayers,
     document: std::sync::Arc<Document>,
@@ -1578,7 +1592,7 @@ pub struct ProgressivePage {
 #[cfg(not(target_arch = "wasm32"))]
 impl ProgressivePage {
     pub fn new(document: std::sync::Arc<Document>, page: PageId) -> Self {
-        Self { document, page, reach: Default::default(), bounds: Default::default(), pan_index: Default::default(), damage_grid: Default::default(), paint_layers: Default::default(), underlay: Default::default(), stable_pan: None, road_geometry: None, road_strokes: Default::default(), stroke_preview: Default::default() }
+        Self { document, page, work: Default::default(), contour_paths: Default::default(), reach: Default::default(), bounds: Default::default(), pan_index: Default::default(), damage_grid: Default::default(), paint_layers: Default::default(), underlay: Default::default(), stable_pan: None, road_geometry: None, road_strokes: Default::default(), stroke_preview: Default::default() }
     }
 
     /// Paint an immutable underlay using the ordinary first-frame band layout.
@@ -1599,11 +1613,21 @@ impl ProgressivePage {
         }
         let pixels = u64::from(opts.width.max(1)) * u64::from(opts.height.max(1));
         if pixels > MAX_PIXELS { return None; }
+        let cold_layers = (opts.on_screen && self.work.get().is_none() && (pixels < 250_000 || opts.height < 128
+            || work_queue::limit() < 2)).then(|| self.layers()).flatten();
+        if let Some(layers) = &cold_layers {
+            self.screen_work(layers, Some(cancel))?;
+        }
         let image = render_page_in_bands_with_backdrop(
             doc, self.page, opts, Some(cancel), None, Some(self), None,
         ).or_else(|| {
             if is_cancelled(Some(cancel)) { return None; }
-            render_page_whole(doc, self.page, opts, Some(cancel))
+            let layers = match cold_layers { Some(layers) => layers, None => self.layers()? };
+            let work = self.screen_work(&layers, Some(cancel))?;
+            let _scope = work.contours.as_ref().map(|cache| cache.enter());
+            render_page_whole_with_backdrop(
+                doc, self.page, opts, Some(cancel), self.bounds.get(), None, Some(&layers), None,
+            )
         })?;
         (!is_cancelled(Some(cancel))).then_some(image)
     }
@@ -2091,17 +2115,26 @@ pub fn visit_progressive_page(
     let cores = work_queue::limit() as u32;
     let start = std::time::Instant::now();
     let prepared = prepared.filter(|p| p.matches(doc, page) && opts.preview.is_none() && opts.focus.is_none());
-    let serial = cores < 2 || (w as u64) * (h as u64) < 250_000 || h < 128;
+    let small = u64::from(w) * u64::from(h) < 250_000;
+    let serial = cores < 2 || small || h < 128;
     let reused_bounds = prepared.is_some_and(|p| p.bounds.get().is_some());
     let layers = match prepared {
         Some(p) => p.layers()?,
         None if serial && rest_hidden(opts) => Vec::new(),
         None => doc.layers_drawn_for_page(page).ok()?,
     };
+    let work = match prepared.filter(|_| serial && opts.on_screen) {
+        Some(p) => Some(p.screen_work(&layers, Some(cancel))?),
+        None => None,
+    };
+    let dense = cores >= 2 && small && work.is_some_and(|work| {
+        work.split(w, h, render_memory::recent_headroom())
+    });
     // A lens can sample outside the viewport. Keep the full layer stack
     // even when a previous zoom has already built a spatial index.
     let whole = |reason: &str| {
         let boxes = prepared.and_then(|p| p.bounds.get());
+        let _scope = work.and_then(|work| work.contours.as_ref()).map(|cache| cache.enter());
         // Only the margin fallback has ruled out lenses and can afford a
         // new index. A memory fallback must not allocate another large list.
         let query = measure_candidates.then(std::time::Instant::now);
@@ -2137,7 +2170,7 @@ pub fn visit_progressive_page(
         }
         picture.map(ProgressivePaint::Whole)
     };
-    if serial {
+    if serial && !dense {
         return whole(if cores < 2 { "serial" } else { "small" });
     }
     let local_reach = std::sync::OnceLock::new();
@@ -2147,7 +2180,7 @@ pub fn visit_progressive_page(
         if cancelled() { return None; }
         let _ = reach.set(result);
     }
-    let count = cores.saturating_mul(PROGRESS_BANDS_PER_CORE).min(h / 64).max(2);
+    let count = if dense { 2 } else { cores.saturating_mul(PROGRESS_BANDS_PER_CORE).min(h / 64).max(2) };
     let mut rows = ZoomMargins::new(h, count);
     let (lens, blur_mm) = view_effect_reach_rows(
         &layers, &doc.symbols, opts, *reach.get()?, Some(cancel),
@@ -2164,8 +2197,8 @@ pub fn visit_progressive_page(
         if let Some(p) = prepared.filter(|p| p.bounds.get().is_none()) {
             // Cache effect positions too, so subsequent zooms need only
             // inspect shapes that could change the required band margins.
-            let boxes = page_bounds_cache_in_view(
-                &layers, Some(cancel), Some(visible_page_rect(opts)), &doc.symbols,
+            let boxes = prepare_page_boxes(
+                &layers, Some(cancel), Some(visible_page_rect(opts)), &doc.symbols, false, Some(p),
             )?;
             if cancelled() { return None; }
             let _ = p.bounds.set(boxes);
@@ -2197,7 +2230,7 @@ pub fn visit_progressive_page(
     let reused_bounds = bounds.get().is_some();
     if !reused_bounds {
         let visible = (opts.preview.is_none() && opts.focus.is_none()).then(|| visible_page_rect(opts));
-        let result = page_bounds_cache_in_view(&layers, Some(cancel), visible, &doc.symbols)?;
+        let result = prepare_page_boxes(&layers, Some(cancel), visible, &doc.symbols, false, prepared)?;
         if cancelled() { return None; }
         let _ = bounds.set(result);
     }
@@ -4117,7 +4150,7 @@ fn visit_pan_regions(
     if bounds.get().is_none() {
         log::trace!(target: "tracedraw::tile_cache", "prepare page bounds for pan");
         let start = trace_setup.then(std::time::Instant::now);
-        let _ = bounds.set(prepare_page_boxes(&layers, Some(cancel), None, &doc.symbols, stable.is_some())?);
+        let _ = bounds.set(prepare_page_boxes(&layers, Some(cancel), None, &doc.symbols, stable.is_some(), prepared)?);
         if let Some(start) = start {
             log::trace!(target: "tracedraw::tile_cache", "page bounds {:?}", start.elapsed());
         }
@@ -4417,8 +4450,13 @@ fn render_page_in_bands_with_backdrop(
 ) -> Option<Pixmap> {
     let (w, h) = (opts.width.max(1), opts.height.max(1));
     let cores = work_queue::limit() as u32;
-    let can_split = cores >= 2 && (250_000..=MAX_PIXELS).contains(&(u64::from(w) * u64::from(h)))
-        && h >= BAND_ALIGN * 4;
+    let pixels = u64::from(w) * u64::from(h);
+    let dense = cores >= 2 && pixels < 250_000 && rows.is_none() && opts.on_screen
+        && prepared.and_then(|p| p.work.get()).is_some_and(|work| {
+            work.split(w, h, render_memory::recent_headroom())
+        });
+    let cores = if dense { 2 } else { cores };
+    let can_split = dense || (cores >= 2 && (250_000..=MAX_PIXELS).contains(&pixels) && h >= BAND_ALIGN * 4);
     if !can_split && rows.is_none() {
         return None;
     }
@@ -4444,7 +4482,7 @@ fn render_page_in_bands_with_backdrop(
     // them before computing both global and visible effect margins.
     if let Some(p) = prepared.filter(|_| rows.is_some() && backdrop.is_none() && shared.is_none()) {
         if p.bounds.get().is_none() {
-            let boxes = page_bounds_cache_in_view(&layers, cancel, Some(visible_page_rect(opts)), &doc.symbols)?;
+            let boxes = prepare_page_boxes(&layers, cancel, Some(visible_page_rect(opts)), &doc.symbols, false, Some(p))?;
             if is_cancelled(cancel) { return None; }
             let _ = p.bounds.set(boxes);
         }
@@ -4526,7 +4564,7 @@ fn render_page_in_bands_with_backdrop(
         &shared.1
     } else if let Some(p) = prepared {
         if p.bounds.get().is_none() {
-            let boxes = page_bounds_cache_in_view(&layers, cancel, Some(visible_page_rect(opts)), &doc.symbols)?;
+            let boxes = prepare_page_boxes(&layers, cancel, Some(visible_page_rect(opts)), &doc.symbols, false, Some(p))?;
             if is_cancelled(cancel) { return None; }
             let _ = p.bounds.set(boxes);
         }
@@ -5171,6 +5209,14 @@ fn render_page_whole_seeded(
     }
     if !rest_hidden {
         let visible = visible_page_rect(opts);
+        #[cfg(not(target_arch = "wasm32"))]
+        let screen_cast = if prepared_layers.is_some() && opts.on_screen && !opts.wireframe
+            && opts.preview.is_none() && opts.focus.is_none() && backdrop.is_none()
+        {
+            flat_shadow_tile_view(opts.view, 0.0, visible)
+        } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let screen_cast = None;
         if let Some(candidates) = candidates.filter(|_| !opts.wireframe || !wire_layer_colors()) {
             #[cfg(all(test, feature = "vello-draft", target_os = "windows"))]
             let extreme = r.flags.draft && backdrop.is_none() && opts.preview.is_none()
@@ -5211,9 +5257,9 @@ fn render_page_whole_seeded(
                     }
                 }
                 if trace_objects {
-                    edge_profile::object(shape, || r.draw_shape(shape, Affine::IDENTITY));
+                    edge_profile::object(shape, || r.draw_shape_in_view(shape, Affine::IDENTITY, screen_cast));
                 } else {
-                    r.draw_shape(shape, Affine::IDENTITY);
+                    r.draw_shape_in_view(shape, Affine::IDENTITY, screen_cast);
                 }
             }
         } else {
@@ -5222,14 +5268,7 @@ fn render_page_whole_seeded(
             #[cfg(target_arch = "wasm32")]
             let start = scene_resume.unwrap_or_default();
             let trace_objects = edge_profile::sample().is_some();
-            #[cfg(not(target_arch = "wasm32"))]
-            let cast_view = if prepared_layers.is_some() && opts.on_screen && !opts.wireframe
-                && opts.preview.is_none() && opts.focus.is_none() && backdrop.is_none()
-            {
-                flat_shadow_tile_view(opts.view, 0.0, visible)
-            } else { None };
-            #[cfg(target_arch = "wasm32")]
-            let cast_view = None;
+            let cast_view = screen_cast;
             for (i, layer) in layers.iter().enumerate().skip(start.0).filter(|(_, layer)| layer.visible) {
                 r.flags.wire_color = if opts.wireframe && wire_layer_colors() {
                     doc.layer_color(layer.id)
@@ -6560,10 +6599,14 @@ impl Renderer<'_> {
         // Live effects: geometry warps, extra objects below and above, and
         // the pixel effects (lens, non-uniform transparency).
         if !shape.effects.is_empty() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if parent == Affine::IDENTITY && _cast_view.is_some_and(|view| contour_visibility::outside(shape, view)) {
+                return;
+            }
             self.draw_text_decorations(shape, parent);
-            let ev = edge_profile::timed(
+            let mut ev = edge_profile::timed(
                 |s| &mut s.live_us,
-                || tracedraw_core::live::evaluate_with(shape, self.symbols),
+                || tracedraw_core::live::evaluate_shared_with(shape, self.symbols),
             );
             // On the first small zoom the index is still cold. Reuse the
             // actual fitted steps, including mitres, before painting a
@@ -6618,12 +6661,15 @@ impl Renderer<'_> {
             }
             // Simple wireframe: the steps and bodies stay out (#6180).
             let simple = leaves_steps_out(self.flags.wireframe, simple_wireframe(), shape);
-            for mut b in ev.below.into_iter().filter(|_| !simple) {
-                b.effects.clear();
-                if whole {
-                    b.shadow = None;
+            for b in ev.below.iter().filter(|_| !simple) {
+                if b.effects.is_empty() && (!whole || b.shadow.is_none()) {
+                    self.draw_shape(b, parent);
+                } else {
+                    let mut part = b.clone();
+                    part.effects.clear();
+                    if whole { part.shadow = None; }
+                    self.draw_shape(&part, parent);
                 }
-                self.draw_shape(&b, parent);
             }
             let lens = shape.effects.iter().find_map(|e| match e {
                 tracedraw_core::live::Effect::Lens(l) => Some(l.clone()),
@@ -6637,19 +6683,28 @@ impl Renderer<'_> {
                 } => Some((mask.clone(), *merge, *target)),
                 _ => None,
             });
-            let mut main = ev.main;
+            // Mutate a private evaluation in place. Shared evaluations keep
+            // their original effect stack for picking and export.
+            let mut private;
+            let main = if std::sync::Arc::strong_count(&ev) == 1 {
+                &mut std::sync::Arc::make_mut(&mut ev).main
+            } else {
+                private = ev.main.clone();
+                &mut private
+            };
             main.effects.clear();
             if whole {
                 main.shadow = None;
             }
+            let main = &*main;
             let was_text = self.flags.text_outline;
             self.flags.text_outline |= matches!(shape.kind, ShapeKind::Text { .. });
             if !self.flags.complex_effects || self.flags.wireframe {
                 // Complex effects off: the object is drawn as it is, with
                 // no pixel work for lenses or transparency masks.
-                self.draw_shape(&main, parent);
+                self.draw_shape(main, parent);
             } else if let Some(l) = lens {
-                self.draw_lens(&main, parent, &l);
+                self.draw_lens(main, parent, &l);
             } else if let Some((mask, merge, target)) = transparency {
                 // The transparency's target: the fill alone (0), the
                 // outline alone (1) or the whole object (2). The part it
@@ -6672,7 +6727,7 @@ impl Renderer<'_> {
                     })
                     .cloned()
                     .collect();
-                for (mut part, faded) in tracedraw_core::live::transparency_parts(&main, target) {
+                for (mut part, faded) in tracedraw_core::live::transparency_parts(main, target) {
                     part.effects.clone_from(&soft);
                     if faded {
                         self.draw_with_mask(&part, parent, &mask, merge);
@@ -6703,17 +6758,17 @@ impl Renderer<'_> {
             } else if let Some((shade, strength, mean)) = surface_shading(shape) {
                 // Displace's shading: the photo's shadows and highlights
                 // taken onto the object (#3595).
-                self.draw_surface_shaded(&main, parent, shade, strength, mean);
+                self.draw_surface_shaded(main, parent, shade, strength, mean);
             } else if let (blur, grain @ Some(_)) | (blur @ Some(_), grain) =
                 (gaussian_blur(shape), grain_of(shape))
             {
                 // Gaussian blur (#1141), even or by pins, and grain: the
                 // object drawn on its own, blurred, then grained.
-                self.draw_blurred(&main, parent, blur, grain);
+                self.draw_blurred(main, parent, blur, grain);
             } else if let Some(radius) = feather(shape) {
-                self.draw_feathered(&main, parent, radius);
+                self.draw_feathered(main, parent, radius);
             } else {
-                self.draw_shape(&main, parent);
+                self.draw_shape(main, parent);
             }
             self.flags.text_outline = was_text;
             // An inner shadow, over the object and cut to its shape
@@ -6780,7 +6835,12 @@ impl Renderer<'_> {
                 e.shadow = None;
                 self.draw_shape(&e, parent);
             }
-            for mut a in ev.above.into_iter().filter(|_| !simple) {
+            for step in ev.above.iter().filter(|_| !simple) {
+                if step.effects.is_empty() && (!whole || step.shadow.is_none()) {
+                    self.draw_shape(step, parent);
+                    continue;
+                }
+                let mut a = step.clone();
                 // A mirrored copy keeps its transparency or lens (#2121).
                 a.effects.retain(|e| {
                     matches!(
@@ -7028,7 +7088,7 @@ impl Renderer<'_> {
                     // Cast by the frame as bent by its live warps (#5999).
                     let page_path = if frame.has_outline_warp() {
                         transform
-                            * tracedraw_core::live::evaluate_with(frame, self.symbols)
+                            * tracedraw_core::live::evaluate_shared_with(frame, self.symbols)
                                 .main
                                 .page_path()
                     } else {
@@ -8094,7 +8154,7 @@ impl Renderer<'_> {
         // they were cut to the outline before the warp, so they showed
         // outside the frame's letters and missed parts of them (#5999).
         let frame_page = if fill_only.has_outline_warp() {
-            tracedraw_core::live::evaluate_with(fill_only, self.symbols)
+            tracedraw_core::live::evaluate_shared_with(fill_only, self.symbols)
                 .main
                 .page_path()
         } else {
@@ -21412,7 +21472,7 @@ mod tests {
         });
         let (doc, page) = doc_with(vec![s]);
         let layers = doc.layers_drawn_for_page(page).unwrap();
-        let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, true).unwrap();
+        let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, true, None).unwrap();
         let index = PanIndex::new(&layers, &boxes, &doc.symbols, &Default::default()).unwrap();
         assert!(index.always.is_empty());
         for (x, expected) in [(31.0, 1), (100.0, 1), (200.0, 0)] {
@@ -21434,7 +21494,7 @@ mod tests {
         });
         let (doc, page) = doc_with(shapes);
         let layers = doc.layers_drawn_for_page(page).unwrap();
-        let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, false).unwrap();
+        let boxes = prepare_page_boxes(&layers, None, None, &doc.symbols, false, None).unwrap();
         assert_eq!(boxes.effect_positions.as_deref(), Some(&[(0, 100)][..]));
         assert_eq!(damage_effect_reach(&layers, &doc.symbols, &boxes, None),
             page_reach_until(&layers, &doc.symbols, None));

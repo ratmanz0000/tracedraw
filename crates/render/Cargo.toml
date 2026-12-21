@@ -6,7 +6,7 @@ license.workspace = true
 description = "CPU rasterizer for TraceDraw documents (tiny-skia)"
 
 [features]
-vello-draft = ["dep:vello-extreme", "dep:glifo", "dep:pollster", "dep:rayon"]
+vello-draft = ["dep:vello-extreme", "dep:glifo", "dep:pollster", "dep:rayon", "tracedraw-core/effect-profile"]
 
 [dependencies]
 tracedraw-core.workspace = true

@@ -14,6 +14,7 @@ use crate::style::{lerp_color, Fill};
 pub use crate::style::{blend_color, ColorBlend};
 use crate::Color;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "lowercase")]
@@ -1921,60 +1922,111 @@ const EVALUATION_MEMORY: usize = 512;
 /// dragged or edited are both asked for in a frame.
 const VERSIONS_PER_OBJECT: usize = 4;
 
-/// The kept evaluations, by object id, each with the shape it was made
-/// from and when it was last asked for.
+// Slots are stable until reused. Both links refer only to internal cache
+// indices, never to object ids supplied by a document.
+struct EvaluationSlot {
+    source: Shape,
+    value: Arc<Evaluated>,
+    older: Option<usize>,
+    newer: Option<usize>,
+}
+
+impl EvaluationSlot {
+    fn new(shape: &Shape, value: Arc<Evaluated>) -> Box<Self> {
+        Box::new(Self {
+            source: shape.clone(),
+            value,
+            older: None,
+            newer: None,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Evaluations {
-    by_id: std::collections::HashMap<crate::ShapeId, Vec<(Shape, Evaluated, u64)>>,
-    len: usize,
-    tick: u64,
+    // At most four versions per id, in least to most recently used order.
+    by_id: std::collections::HashMap<crate::ShapeId, Vec<usize>>,
+    // Reallocation must not move hundreds of large Shape values.
+    #[allow(clippy::vec_box)]
+    slots: Vec<Box<EvaluationSlot>>,
+    oldest: Option<usize>,
+    newest: Option<usize>,
 }
 
 impl Evaluations {
-    fn get(&mut self, shape: &Shape) -> Option<Evaluated> {
-        self.tick += 1;
-        let tick = self.tick;
-        // The id first: a shape of another id never pays the comparison of
-        // whole paths and children. The full comparison still guards the
-        // hit, so a changed shape of the same id is worked out again (#3765).
-        let kept = self.by_id.get_mut(&shape.id)?;
-        let hit = kept.iter_mut().find(|(from, _, _)| from == shape)?;
-        hit.2 = tick;
-        Some(hit.1.clone())
+    fn unlink(&mut self, index: usize) {
+        let (older, newer) = (self.slots[index].older, self.slots[index].newer);
+        if let Some(i) = older {
+            self.slots[i].newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(i) = newer {
+            self.slots[i].older = older;
+        } else {
+            self.newest = older;
+        }
     }
 
-    fn put(&mut self, shape: &Shape, ev: &Evaluated) {
-        self.tick += 1;
-        let tick = self.tick;
-        let kept = self.by_id.entry(shape.id).or_default();
-        if kept.len() >= VERSIONS_PER_OBJECT {
-            if let Some(i) = (0..kept.len()).min_by_key(|&i| kept[i].2) {
-                kept.remove(i);
-                self.len -= 1;
-            }
+    fn append(&mut self, index: usize) {
+        self.slots[index].older = self.newest;
+        self.slots[index].newer = None;
+        if let Some(i) = self.newest {
+            self.slots[i].newer = Some(index);
+        } else {
+            self.oldest = Some(index);
         }
-        kept.push((shape.clone(), ev.clone(), tick));
-        self.len += 1;
-        // Over the limit, the evaluation asked for longest ago goes; this
-        // walks the kept ones, but only when a new one is worked out.
-        while self.len > EVALUATION_MEMORY {
-            let Some((id, i)) = self
-                .by_id
-                .iter()
-                .flat_map(|(id, v)| v.iter().enumerate().map(move |(i, e)| (e.2, *id, i)))
-                .min_by_key(|e| e.0)
-                .map(|(_, id, i)| (id, i))
-            else {
-                break;
-            };
-            if let Some(v) = self.by_id.get_mut(&id) {
-                v.remove(i);
-                if v.is_empty() {
-                    self.by_id.remove(&id);
+        self.newest = Some(index);
+    }
+
+    fn get(&mut self, shape: &Shape) -> Option<Arc<Evaluated>> {
+        let versions = self.by_id.get_mut(&shape.id)?;
+        let pos = versions
+            .iter()
+            .position(|&i| self.slots[i].source == *shape)?;
+        let index = versions[pos];
+        if self.newest != Some(index) {
+            versions[pos..].rotate_left(1);
+            self.unlink(index);
+            self.append(index);
+        }
+        Some(Arc::clone(&self.slots[index].value))
+    }
+
+    // Return the old allocation for destruction after releasing the lock.
+    fn put(&mut self, slot: Box<EvaluationSlot>) -> Option<Box<EvaluationSlot>> {
+        let id = slot.source.id;
+        let versions = self.by_id.get(&id);
+        // Two band workers can miss the same version concurrently.
+        let victim = versions
+            .and_then(|v| {
+                v.iter()
+                    .copied()
+                    .find(|&i| self.slots[i].source == slot.source)
+                    .or_else(|| (v.len() >= VERSIONS_PER_OBJECT).then(|| v[0]))
+            })
+            .or_else(|| {
+                self.oldest
+                    .filter(|_| self.slots.len() >= EVALUATION_MEMORY)
+            });
+        let (index, retired) = if let Some(i) = victim {
+            self.unlink(i);
+            let old_id = self.slots[i].source.id;
+            if let Some(v) = self.by_id.get_mut(&old_id) {
+                v.retain(|&n| n != i);
+                if v.is_empty() && old_id != id {
+                    self.by_id.remove(&old_id);
                 }
             }
-            self.len -= 1;
-        }
+            (i, Some(std::mem::replace(&mut self.slots[i], slot)))
+        } else {
+            let i = self.slots.len();
+            self.slots.push(slot);
+            (i, None)
+        };
+        self.by_id.entry(id).or_default().push(index);
+        self.append(index);
+        retired
     }
 }
 
@@ -2067,6 +2119,20 @@ pub fn evaluate_with(shape: &Shape, symbols: &[crate::document::Symbol]) -> Eval
     ev
 }
 
+/// Shared equivalent of [`evaluate_with`] for read-only drawing. A symbol
+/// substitution depends on the current document and stays private to this call.
+pub fn evaluate_shared_with(shape: &Shape, symbols: &[crate::document::Symbol]) -> Arc<Evaluated> {
+    if !symbols.is_empty()
+        && shape
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::LivePaint { .. }))
+    {
+        return Arc::new(evaluate_with(shape, symbols));
+    }
+    evaluate_impl(shape, std::convert::identity)
+}
+
 /// Evaluate every effect of `shape` in order. Geometry effects replace the
 /// main shape's kind with a path; object effects add shapes.
 ///
@@ -2074,31 +2140,40 @@ pub fn evaluate_with(shape: &Shape, symbols: &[crate::document::Symbol]) -> Eval
 /// it to draw, to measure and to pick: the evaluations of the latest
 /// shapes are kept, so the same shape is worked out once (#897).
 pub fn evaluate(shape: &Shape) -> Evaluated {
+    evaluate_impl(shape, Arc::unwrap_or_clone)
+}
+
+// Uncached effects can still return owned results without an allocation.
+fn evaluate_impl<T: From<Evaluated>>(shape: &Shape, shared: impl FnOnce(Arc<Evaluated>) -> T) -> T {
     if matches!(shape.effects.as_slice(), [Effect::Contour { .. }]) {
         if let Some(ev) = contour_cache::evaluate(shape) {
-            return ev;
+            return ev.into();
         }
     }
     // A warp of a group or clip frame bends every object inside it, each
     // path of each nested level: an envelope on a clip frame holding
     // layers of groups was worked out again for every band of every frame
     // (#4799). Kept too.
-    let container = matches!(shape.kind, ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. });
+    let container = matches!(
+        shape.kind,
+        ShapeKind::Group { .. } | ShapeKind::ClipFrame { .. }
+    );
     if !shape
         .effects
         .iter()
         .any(|e| e.draws_from_outline() || e.costly_warp() || (container && e.warps_outline()))
     {
-        return evaluate_now(shape);
+        return evaluate_now(shape).into();
     }
     #[cfg(all(feature = "effect-profile", not(target_arch = "wasm32")))]
     let profile = contour_profile::watches(shape);
-    if let Some(ev) = EVALUATED.lock().ok().and_then(|mut k| k.get(shape)) {
+    let hit = EVALUATED.lock().ok().and_then(|mut k| k.get(shape));
+    if let Some(ev) = hit {
         #[cfg(all(feature = "effect-profile", not(target_arch = "wasm32")))]
         if profile {
             contour_profile::hit();
         }
-        return ev;
+        return shared(ev);
     }
     #[cfg(all(feature = "effect-profile", not(target_arch = "wasm32")))]
     let started = profile.then(std::time::Instant::now);
@@ -2107,10 +2182,11 @@ pub fn evaluate(shape: &Shape) -> Evaluated {
     if let Some(started) = started {
         contour_profile::recalculated(started);
     }
-    if let Ok(mut kept) = EVALUATED.lock() {
-        kept.put(shape, &ev);
-    }
-    ev
+    let ev = Arc::new(ev);
+    let slot = EvaluationSlot::new(shape, Arc::clone(&ev));
+    let retired = EVALUATED.lock().ok().and_then(|mut kept| kept.put(slot));
+    drop(retired);
+    shared(ev)
 }
 
 /// The box of the object's outline where the effect at `at` of its list
@@ -7554,6 +7630,46 @@ mod tests {
         assert_eq!(WORKED_OUT.with(|n| n.get()), 2, "a changed one anew");
     }
 
+    #[test]
+    fn shared_evaluations_survive_version_eviction_and_duplicate_insertion() {
+        let mut cache = Evaluations::default();
+        let version = |x: usize| {
+            let mut s = rect_shape();
+            s.id = crate::ShapeId(71);
+            s.transform = Affine::translate((x as f64, 0.0));
+            s
+        };
+        let put = |cache: &mut Evaluations, i| {
+            let s = version(i);
+            let value = Arc::new(evaluate_now(&s));
+            cache.put(EvaluationSlot::new(&s, value));
+        };
+        for i in 0..VERSIONS_PER_OBJECT {
+            put(&mut cache, i);
+        }
+        let old = cache.get(&version(1)).unwrap();
+        let hot = cache.get(&version(0)).unwrap();
+        assert!(Arc::ptr_eq(&hot, &cache.get(&version(0)).unwrap()));
+        for i in 2..VERSIONS_PER_OBJECT {
+            put(&mut cache, i);
+        }
+        put(&mut cache, VERSIONS_PER_OBJECT);
+        assert!(cache.get(&version(1)).is_none());
+        assert_eq!(old.main.transform, version(1).transform);
+        assert!(Arc::ptr_eq(&hot, &cache.get(&version(0)).unwrap()));
+        assert_eq!(cache.slots.len(), VERSIONS_PER_OBJECT);
+        let mut seen = Vec::new();
+        let mut next = cache.oldest;
+        while let Some(i) = next {
+            assert!(!seen.contains(&i));
+            assert_eq!(cache.slots[i].older, seen.last().copied());
+            seen.push(i);
+            next = cache.slots[i].newer;
+        }
+        assert_eq!(seen.len(), cache.slots.len());
+        assert_eq!(seen.last().copied(), cache.newest);
+    }
+
     /// #4193: hundreds of objects keep their evaluations; past the limit
     /// the one asked for longest ago goes, and one object keeps only its
     /// latest few versions.
@@ -7572,26 +7688,29 @@ mod tests {
             s
         };
         for k in 0..400 {
-            kept.put(&shape(k), &ev(&shape(k)));
+            kept.put(EvaluationSlot::new(&shape(k), Arc::new(ev(&shape(k)))));
         }
         assert!((0..400).all(|k| kept.get(&shape(k)).is_some()));
         // Asked for again, the first is newer than the second.
         kept.get(&shape(0));
         for k in 400..(EVALUATION_MEMORY as u64 + 1) {
-            kept.put(&shape(k), &ev(&shape(k)));
+            kept.put(EvaluationSlot::new(&shape(k), Arc::new(ev(&shape(k)))));
         }
-        assert_eq!(kept.len, EVALUATION_MEMORY);
+        assert_eq!(kept.slots.len(), EVALUATION_MEMORY);
         assert!(kept.get(&shape(0)).is_some());
         assert!(kept.get(&shape(1)).is_none());
         // Versions of one object.
         let mut v = shape(0);
         for x in 0..10 {
             v.transform = Affine::translate((x as f64, 0.0));
-            kept.put(&v, &ev(&v));
+            kept.put(EvaluationSlot::new(&v, Arc::new(ev(&v))));
         }
         assert_eq!(kept.by_id[&v.id].len(), VERSIONS_PER_OBJECT);
         assert!(kept.get(&v).is_some());
-        assert_eq!(kept.len, kept.by_id.values().map(Vec::len).sum::<usize>());
+        assert_eq!(
+            kept.slots.len(),
+            kept.by_id.values().map(Vec::len).sum::<usize>()
+        );
     }
 
     /// #2577: the contour of an open curve is a closed band round both

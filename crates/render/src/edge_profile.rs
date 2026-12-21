@@ -61,6 +61,15 @@ pub(crate) fn measure<T>(enabled: bool, run: impl FnOnce() -> T) -> (T, Sample) 
         }
     }
     let restore = Restore(CURRENT.replace(Some(Sample::default())));
+    #[cfg(all(feature = "vello-draft", not(target_arch = "wasm32")))]
+    let result = {
+        let (value, paths) = tracedraw_core::live::contour_profile::measure(run);
+        log::info!(target: "tracedraw::edge_trace",
+            "contour cache prepared={} shared={} rebuilt={} fit_us={}",
+            paths.prepared_hits, paths.shared_hits, paths.recalculated, paths.calculation.as_micros());
+        value
+    };
+    #[cfg(not(all(feature = "vello-draft", not(target_arch = "wasm32"))))]
     let result = run();
     let sample = CURRENT.get().unwrap_or_default();
     drop(restore);

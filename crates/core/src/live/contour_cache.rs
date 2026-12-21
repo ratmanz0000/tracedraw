@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_CONTOURS: usize = 4096;
 const PATH_BUDGET: usize = 16 << 20;
@@ -14,8 +14,10 @@ type Paths = Arc<[BezPath]>;
 
 #[derive(Default)]
 struct Slot {
-    inside: Mutex<Option<Paths>>,
-    outside: Mutex<Option<Paths>>,
+    inside: OnceLock<Paths>,
+    outside: OnceLock<Paths>,
+    // Only cold builders wait. The paths are immutable in a page snapshot.
+    build: Mutex<()>,
     over_budget: AtomicBool,
 }
 
@@ -112,11 +114,17 @@ impl PreparedContour<'_> {
         } else {
             &self.slot.inside
         };
-        let mut kept = slot.lock().ok();
-        if let Some(paths) = kept.as_deref().and_then(Option::as_ref) {
+        let hit = |paths: &Paths| {
             #[cfg(all(feature = "effect-profile", not(target_arch = "wasm32")))]
             super::contour_profile::prepared_hit();
-            return Arc::clone(paths);
+            Arc::clone(paths)
+        };
+        if let Some(paths) = slot.get() {
+            return hit(paths);
+        }
+        let guard = self.slot.build.lock().ok();
+        if let Some(paths) = slot.get() {
+            return hit(paths);
         }
 
         #[cfg(all(feature = "effect-profile", not(target_arch = "wasm32")))]
@@ -127,7 +135,7 @@ impl PreparedContour<'_> {
             super::contour_profile::recalculated(start);
         }
 
-        if let Some(kept) = kept.as_deref_mut() {
+        if guard.is_some() {
             let bytes = paths.iter().fold(32usize, |total, path| {
                 total
                     .saturating_add(std::mem::size_of::<BezPath>() + 32)
@@ -145,7 +153,9 @@ impl PreparedContour<'_> {
                 })
                 .is_ok()
             {
-                *kept = Some(Arc::clone(&paths));
+                if slot.set(Arc::clone(&paths)).is_err() {
+                    self.cache.remaining.fetch_add(bytes, Ordering::Relaxed);
+                }
             } else {
                 self.slot.over_budget.store(true, Ordering::Relaxed);
             }
@@ -206,11 +216,40 @@ mod tests {
         assert_eq!(again.below, expected.below);
         assert_eq!(again.above, expected.above);
         let slot = &cache.slots[&address(&original)];
-        assert!(slot.inside.lock().unwrap().is_some());
-        assert!(slot.outside.lock().unwrap().is_some());
+        assert!(slot.inside.get().is_some());
+        assert!(slot.outside.get().is_some());
         assert!(evaluate(&edited).is_none());
         let edited_result = super::super::evaluate(&edited);
         assert_ne!(edited_result.below, expected.below);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn workers_share_one_fit_and_one_budget_charge_across_views() {
+        let cache = ContourCache::default();
+        let slot = Slot::default();
+        let prepared = PreparedContour {
+            cache: &cache,
+            slot: &slot,
+        };
+        let fits = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let result = prepared.paths(true, || {
+                        fits.fetch_add(1, Ordering::Relaxed);
+                        vec![BezPath::new()]
+                    });
+                    assert!(Arc::ptr_eq(&result, slot.outside.get().unwrap()));
+                });
+            }
+        });
+        assert_eq!(fits.load(Ordering::Relaxed), 1);
+        let left = cache.remaining.load(Ordering::Relaxed);
+        assert!(left < PATH_BUDGET);
+        let again = prepared.paths(true, || panic!("a warm scale must reuse the fit"));
+        assert!(Arc::ptr_eq(&again, slot.outside.get().unwrap()));
+        assert_eq!(left, cache.remaining.load(Ordering::Relaxed));
     }
 
     #[test]
