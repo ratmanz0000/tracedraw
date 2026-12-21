@@ -53,8 +53,16 @@ impl Demand {
     }
 }
 
-fn room() -> usize {
+pub(crate) fn building() -> usize {
+    BUILDING.load(Relaxed)
+}
+
+fn snapshot_room() -> usize {
     system_budget_recent().map_or(super::BUDGET, |(ram, commit, _)| ram.min(commit))
+}
+
+fn room() -> usize {
+    snapshot_room().saturating_sub(*crate::render_memory::surface_usage())
 }
 
 pub(super) fn available() -> usize {
@@ -95,10 +103,12 @@ impl Claim {
         if bytes == 0 {
             return true;
         }
-        let cap = limit.min(room() / 2);
+        let free = snapshot_room();
         let Ok(_guard) = GATE.try_lock() else {
             return false;
         };
+        let surfaces = crate::render_memory::surface_usage();
+        let cap = limit.min(free.saturating_sub(*surfaces) / 2);
         let Some(total) = BUILDING.load(Relaxed).checked_add(bytes) else {
             return false;
         };
@@ -170,12 +180,15 @@ impl Claim {
             if crate::is_cancelled(cancel) {
                 return None;
             }
-            let free = room();
+            let free = snapshot_room();
+            let surfaces = crate::render_memory::surface_usage();
+            let free = free.saturating_sub(*surfaces);
             let pending = BUILDING.load(Relaxed);
             let cap = limit.min(free / 2);
             if bytes > cap {
                 // No wait can make this request fit the frame's limit.
                 // Never poison the PNG slot with a transient refusal.
+                drop(surfaces);
                 drop(guard);
                 super::ALLOCATION_FAILURES.with(|n| n.set(n.get().wrapping_add(1)));
                 super::plan::reject();
@@ -186,6 +199,7 @@ impl Claim {
                 BUILDING.store(pending.checked_add(bytes)?, Relaxed);
                 break (free, pending);
             }
+            drop(surfaces);
             guard = RELEASED
                 .wait_timeout(guard, Duration::from_millis(20))
                 .unwrap_or_else(|e| e.into_inner())

@@ -107,6 +107,34 @@ fn overview_fills_pan_gaps_without_double_blending() {
     assert_eq!(away[1].clip, base.clip);
 }
 
+// Check only the visible bitmap plane, before transparent marks are added.
+// A partial pan texture may span the page but still be clipped to one strip.
+fn bitmap_covered(pieces: &[Piece], visible: Rect) -> bool {
+    if !visible.is_finite() { return false; }
+    if !visible.is_positive() { return true; }
+    let clips = pieces.iter().map(|p| p.at.intersect(p.clip));
+    if clips.clone().any(|r| r.contains_rect(visible)) { return true; }
+    let covered: Vec<_> = clips.filter(|r| r.is_positive()).collect();
+    crate::canvas::outside(visible, &covered).is_empty()
+}
+
+#[test]
+fn bitmap_window_needs_coverage_before_marks_can_be_shown() {
+    let rect = |x, y| Rect::from_min_max(pos2(x, 0.), pos2(y, 10.));
+    let viewport = rect(0., 100.);
+    let base = Piece {
+        id: TextureId::Managed(1), at: viewport, clip: viewport,
+        uv: Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+    };
+    let mut pieces = vec![Piece { clip: rect(0., 49.), ..base }, Piece { at: rect(50., 100.), ..base }];
+    assert!(!bitmap_covered(&[], viewport));
+    assert!(!bitmap_covered(&pieces, viewport));
+    assert!(bitmap_covered(&pieces, rect(50., 100.)));
+    fill_gaps(&mut pieces, Piece { id: TextureId::Managed(2), ..base });
+    assert!(bitmap_covered(&pieces, viewport));
+    assert_eq!(pieces.last().unwrap().clip, rect(49., 50.));
+}
+
 // Bound temporary draw calls during a pan. If the limit is reached,
 // remaining gaps still have the plain bitmap underneath.
 const MAX_MARK_CLIPS: usize = 16;
@@ -1657,7 +1685,7 @@ impl Direct {
             // An overview is not a native detail tile. Never composite it
             // under a translucent incoming tile during the opening handoff.
             let opening_detail = cold && owner.opening_preview.is_some() && picture.is_none();
-            waiting_for_detail = opening_detail || (picture.is_none() && overview.is_none());
+            waiting_for_detail = opening_detail;
             if detail.picture_failed {
                 return None;
             }
@@ -1671,7 +1699,7 @@ impl Direct {
                     background.push(Piece { id: tex, at, clip, uv: detail.picture_uv(tex) });
                 }
             }
-            if picture.is_none() && !opening_detail && !waiting_for_detail {
+            if picture.is_none() && !opening_detail {
                 native_strips(detail, &mut background, view, ppp, rect);
             }
             // Native detail from a previous pan takes precedence over the
@@ -1684,6 +1712,22 @@ impl Direct {
                         id, at, clip: rect,
                         uv: Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
                     });
+                }
+            }
+            // BitmapBase requires an untransformed full-page bitmap. Keep the
+            // normal canvas fallback eligible if the detail worker has no
+            // overview and its native or parked strips still leave a gap.
+            // Returning a marks-only frame here would disable both fallbacks.
+            if !opening_detail && overview.is_none() {
+                let visible = bitmap_rect(view, screen, ppp, source.page(page).ok()?.rect()).intersect(rect);
+                if !bitmap_covered(&background, visible) {
+                    if super::edge_trace_enabled() {
+                        log::info!(target: "tracedraw::edge_trace",
+                            "extreme incomplete bitmap ms={} zoom={} pieces={}",
+                            super::edge_trace_ms(), view.zoom, background.len());
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(32));
+                    return None;
                 }
             }
         } else if let Some(detail) = &mut self.detail {

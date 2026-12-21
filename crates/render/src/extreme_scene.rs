@@ -413,13 +413,13 @@ fn supported(s: &Shape) -> bool {
     }
 }
 
-// Only split a large, otherwise CPU-only layer. The snapshot costs a document
-// copy. Never move a command across an unsupported object.
+// A standalone split must repay its snapshot. An existing isolated
+// underlay can share a shorter tail. Never cross an unsupported object.
 const MIN_VECTOR_TAIL: usize = 256;
 
-fn vector_tail(shapes: &[Shape]) -> Option<usize> {
+fn vector_tail(shapes: &[Shape], minimum: usize) -> Option<usize> {
     let cut = shapes.iter().rposition(|s| s.visible && !supported(s))? + 1;
-    shapes.get(cut..)?.iter().filter(|s| s.visible).nth(MIN_VECTOR_TAIL - 1)?;
+    shapes.get(cut..)?.iter().filter(|s| s.visible).nth(minimum.checked_sub(1)?)?;
     shapes.iter().filter(|s| s.visible).all(|s| {
         independent(s) || (matches!(s.kind, ShapeKind::Text { .. }) && supported(s))
     }).then_some(cut)
@@ -1100,13 +1100,18 @@ impl MapScene {
         let upper = suffix.iter().filter(|l| l.visible)
             .flat_map(|l| l.shapes.iter()).filter(|s| s.visible);
         let boundary = start.checked_sub(1).and_then(|i| p.layers.get(i));
+        // An isolated bitmap prefix already pays for a separate scene.
+        // Its contiguous tail can join the upper layers without crossing
+        // a shadow, regardless of the length of that tail.
+        let isolated_prefix = start > 0 && start < p.layers.len()
+            && BitmapBase::split_impl(doc, page, true, Some(start)).is_some();
         let cut = boundary
-            .filter(|_| !mixed && upper.clone().next().is_none())
-            .and_then(|l| vector_tail(&l.shapes))
+            .filter(|_| !mixed && (isolated_prefix || upper.clone().next().is_none()))
+            .and_then(|l| vector_tail(&l.shapes, if isolated_prefix { 1 } else { MIN_VECTOR_TAIL }))
             .filter(|_| {
                 // Other layers can reference hidden objects. Keep the complete
                 // graph unless every lower layer is independent.
-                p.layers.iter().take(start.saturating_sub(1)).chain(doc.master.iter())
+                isolated_prefix || p.layers.iter().take(start.saturating_sub(1)).chain(doc.master.iter())
                     .flat_map(|l| l.shapes.iter())
                     .all(independent)
             });
@@ -1126,15 +1131,14 @@ impl MapScene {
             // Copy only a validated independent prefix or isolated bitmap.
             // Other layer boundaries retain the full reference graph.
             let lower = if let Some(n) = cut {
+                overlap = isolated_prefix && labels::overlap(visible_suffix.clone());
                 let i = start.checked_sub(1)?;
                 let mut prefix = doc.clone_with_layer_prefix(page, i)?;
                 let layer = prefix.page_mut(page).ok()?.layers.get_mut(i)?;
                 layer.visible = true;
                 layer.shapes.extend_from_slice(boundary?.shapes.get(..n)?);
                 prefix
-            } else if start > 0 && start < p.layers.len()
-                && BitmapBase::split_impl(doc, page, true, Some(start)).is_some()
-            {
+            } else if isolated_prefix {
                 overlap = !mixed && labels::overlap(visible_suffix.clone());
                 doc.clone_with_layer_prefix(page, start)?
             } else {
@@ -1312,13 +1316,33 @@ impl MapScene {
         // reduced representation into the worker's canonical prefix.
         let complete = prefix.get(..end)?.iter().zip(new.get(..end)?)
             .all(|(x, y)| x.id == y.id && x.shapes.len() == y.shapes.len());
-        if complete && Arc::strong_count(lower) == 1 {
+        // Reconstructing a complete prefix would double-paint the GPU tail.
+        // Only a validated contiguous prefix can be patched in place.
+        let boundary = end.checked_sub(1)?;
+        let cut = if complete {
+            None
+        } else {
+            let n = vector_tail(&new.get(boundary)?.shapes, 1)?;
+            if !prefix.get(..end)?.iter().zip(new.get(..end)?).enumerate().all(|(i,(x,y))| {
+                x.id == y.id && x.shapes.len() == if i == boundary { n } else { y.shapes.len() }
+                    && x.shapes.iter().zip(&y.shapes).all(|(old, next)| old.id == next.id)
+            }) {
+                return None;
+            }
+            Some(n)
+        };
+        if Arc::strong_count(lower) == 1 {
             let target = Arc::make_mut(lower).page_mut(page).ok()?.layers
                 .get_mut(layer)?.shapes.get_mut(change.index)?;
             target.transform = change.after;
             return Some(true);
         }
-        let mut next = after.clone_with_layer_prefix(page, end)?;
+        let mut next = after.clone_with_layer_prefix(page, if cut.is_some() { boundary } else { end })?;
+        if let Some(n) = cut {
+            let layer = next.page_mut(page).ok()?.layers.get_mut(boundary)?;
+            layer.visible = true;
+            layer.shapes.extend_from_slice(new.get(boundary)?.shapes.get(..n)?);
+        }
         next.page_mut(page).ok()?.layers.first_mut()?.visible = prefix.first()?.visible;
         *lower = Arc::new(next);
         Some(false)
@@ -1356,11 +1380,23 @@ impl MapScene {
 
     pub fn reduced_underlay(&self, doc: &Document, page: PageId) -> Option<Arc<Document>> {
         let p = self.promoted.as_ref()?;
-        let mut copy = doc.clone();
-        let layer = copy.page_mut(page).ok()?.layers.get_mut(p.layer)?;
-        if layer.shapes.len() != p.selected.len() {
+        let layers = &doc.page(page).ok()?.layers;
+        let source = layers.get(p.layer)?;
+        if source.shapes.len() != p.selected.len() {
             return None;
         }
+        // Preserve hidden dependency layers when present. For an isolated
+        // prefix, clone only the objects that remain on the CPU.
+        if layers.get(p.layer + 1..)?.iter().all(|l| !l.visible && l.shapes.is_empty()) {
+            let mut copy = doc.clone_with_layer_prefix(page, p.layer)?;
+            let layer = copy.page_mut(page).ok()?.layers.get_mut(p.layer)?;
+            layer.visible = source.visible;
+            layer.shapes = source.shapes.iter().zip(&p.selected)
+                .filter_map(|(s, selected)| (!*selected).then_some(s)).cloned().collect();
+            return Some(Arc::new(copy));
+        }
+        let mut copy = doc.clone();
+        let layer = copy.page_mut(page).ok()?.layers.get_mut(p.layer)?;
         let mut selected = p.selected.iter();
         layer
             .shapes
@@ -1807,6 +1843,21 @@ mod tests {
         }).unwrap();
         assert_eq!(with_vectors.styles.len(), 1);
         assert_eq!(doc.pages[0].layers[1].shapes.len(), 1);
+        // A translucent vector above the last shadow must precede the
+        // existing upper layer and disappear from the CPU snapshot.
+        let mut layered = doc.clone();
+        let mut marks = Layer::new(layered.ids_mut().layer(), "marks");
+        let mut shadow = square(110, 30);
+        shadow.shadow = Some(Default::default());
+        marks.shapes.extend([shadow, square(111, 40)]);
+        layered.pages[0].layers.insert(1, marks);
+        let scene = MapScene::new(&layered, page).unwrap();
+        let base_layer = &scene.underlay().unwrap().pages[0].layers[1];
+        assert_eq!(base_layer.shapes.len(), 1);
+        assert!(base_layer.shapes[0].shadow.is_some());
+        assert_eq!(scene.styles.len(), 2);
+        assert_eq!(scene.styles[0].paint, Color::from_rgba8(40, 20, 50, 128));
+        assert_eq!(scene.styles[1].paint, Color::from_rgba8(20, 20, 50, 128));
         let mut middle = Layer::new(doc.ids_mut().layer(), "group");
         middle.shapes.push(Shape::new(ShapeId(102), ShapeKind::Group {
             children: vec![square(103, 40), square(104, 90)],

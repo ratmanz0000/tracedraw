@@ -4192,11 +4192,11 @@ fn visit_pan_regions(
                     visible.is_finite().then_some(visible)
                 };
                 let mut candidates = index.zip(index_view).map(|(i, index_view)| {
-                    let shadow_visible = if stable.is_some() {
-                        flat_shadow_tile_view(sub.view, blur, visible)
-                    } else {
-                        None
-                    };
+                    // The translated underlay uses the same padded cast bounds as
+                    // stable tiles. Unknown effects stay in the unconditional list.
+                    let shadow_visible = (stable.is_some() || (sub.on_screen && !sub.wireframe
+                        && sub.focus.is_none() && sub.preview.is_none()))
+                        .then(|| flat_shadow_tile_view(sub.view, blur, visible)).flatten();
                     i.candidates(index_view, mask_visible, shadow_visible, &layers)
                 });
                 if let (Some(shapes), Some(index)) = (&candidates, index) {
@@ -17502,11 +17502,13 @@ mod tests {
         let query = flat_shadow_tile_view(opts.view, 2.2, visible);
         let candidates = index.candidates(visible, None, query, &layers);
         assert_eq!(candidates.iter().map(|shape| shape.id).collect::<Vec<_>>(), [ShapeId(712), ShapeId(714)]);
-        let render = |candidates: Option<&[&Shape]>| {
-            render_page_whole_seeded(&doc, page, &opts, None, Some(&bounds), candidates,
-                Some(&layers), None, PaintSurface::New, true, None).expect("exact render")
-        };
-        assert_eq!(render(Some(&candidates)).data(), render(None).data());
+        for stable in [true, false] {
+            let render = |candidates: Option<&[&Shape]>| {
+                render_page_whole_seeded(&doc, page, &opts, None, Some(&bounds), candidates,
+                    Some(&layers), None, PaintSurface::New, stable, None).expect("exact render")
+            };
+            assert_eq!(render(Some(&candidates)).data(), render(None).data());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

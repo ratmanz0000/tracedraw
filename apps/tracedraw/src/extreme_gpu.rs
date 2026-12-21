@@ -182,7 +182,16 @@ impl PreparedBase {
             .as_ref()
             .filter(|_| tracedraw_render::smooth_bitmaps())
             .and_then(|base| {
-                let bitmap = resident_image(base, device, queue, zoom, &mut self.images)?;
+                let bitmap = if window_needed(base, zoom, device.limits().max_texture_dimension_2d)
+                    && base.matrices(0).is_none() && prior_window.is_none()
+                {
+                    // Start deep views with a small bridge. The first real
+                    // camera requests the native window independently.
+                    let scale = 256.0 / base.rect.width().max(base.rect.height());
+                    resident_image(base, device, queue, scale, &mut self.images)?
+                } else {
+                    resident_image(base, device, queue, zoom, &mut self.images)?
+                };
                 base.set_cpu_bitmap(lower, false)?;
                 Some(bitmap)
             });
@@ -302,6 +311,12 @@ impl Mailbox {
 }
 
 impl Wake {
+    fn peek(&self) -> Option<RenderRequest> {
+        let mailbox = self.0.upgrade()?;
+        let slot = mailbox.0.lock().ok()?;
+        slot.as_ref().map(|(request, _)| *request)
+    }
+
     fn claim(&self) -> Option<RenderRequest> {
         let mailbox = self.0.upgrade()?;
         let mut slot = mailbox.0.lock().ok()?;
@@ -316,6 +331,7 @@ fn queued_views_coalesce_until_claimed_but_pinned_returns_stay_exact() {
     let b = ViewTransform { zoom: 2., origin_x: 3., ..a };
     let request = (a, (800, 600), None);
     let wake = mailbox.enqueue(request, false).unwrap();
+    assert_eq!(wake.peek().unwrap().1, (800, 600));
     mailbox.update(b, (900, 600));
     let (actual, size, _) = wake.claim().unwrap();
     assert!(exact_zoom_return(actual, b, size, (900, 600)));
@@ -497,21 +513,28 @@ impl Worker {
                     continue;
                 }
             };
-            let Some((view, size, sent)) = wake.claim() else { break };
+            let Some((preview, _, preview_sent)) = wake.peek() else { break };
             if let Some(source) = pending_lower.take() {
                 let Some(current) = source.upgrade() else { break };
                 lower = Some(current);
             }
             suppressed = false;
             retry_guard = false;
-            let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
-            let c = camera(view);
-            let mut bitmap = base
+            let queued = preview_sent.map_or(0, |t| t.elapsed().as_micros());
+            let mut load = |zoom| base
                 .as_ref()
                 .filter(|_| tracedraw_render::smooth_bitmaps())
                 .and_then(|base| {
-                    resident_image(base, &self.device, &self.queue, c.zoom, self.viewport.images())
+                    resident_image(base, &self.device, &self.queue, zoom, self.viewport.images())
                 });
+            // Leave unpinned requests replaceable throughout cold decoding.
+            let mut bitmap = load(preview.zoom);
+            let Some((view, size, sent)) = wake.claim() else { break };
+            let c = camera(view);
+            if view.zoom != preview.zoom {
+                bitmap = load(c.zoom);
+            }
+            let queue_us = if sent == preview_sent { queued } else { 0 };
             if wake.0.strong_count() == 0 { break; }
             let bitmap_us = sent.map_or(0, |t| t.elapsed().as_micros().saturating_sub(queue_us));
             if let Some(resident) = &mut bitmap {

@@ -20,7 +20,7 @@ use tiny_skia::Pixmap;
 pub(crate) mod batch;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod memory;
+pub(crate) mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plan;
 #[cfg(not(target_arch = "wasm32"))]

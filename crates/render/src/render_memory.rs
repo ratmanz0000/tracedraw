@@ -19,7 +19,33 @@ pub(crate) struct SurfaceReservation<'a> {
     bytes: usize,
 }
 
+// Decoder admission and large surface reservations share one accounting
+// section. Never acquire a decoder gate while holding this guard.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn surface_usage() -> std::sync::MutexGuard<'static, usize> {
+    SURFACES.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unclaimed(free: usize, surfaces: usize, decoders: usize) -> usize {
+    free.saturating_sub(surfaces).saturating_sub(decoders)
+}
+
+#[test]
+fn both_sides_of_a_zoom_share_the_same_headroom() {
+    assert_eq!(unclaimed(100, 40, 25), 35);
+    assert_eq!(unclaimed(100, 40, 65), 0);
+    assert_eq!(unclaimed(100, usize::MAX, 65), 0);
+}
+
 impl SurfaceBudget {
+    fn decoders(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::ptr::eq(self, &SURFACES) {
+            return crate::image_cache::memory::building();
+        }
+        0
+    }
+
     // Small surfaces skip the memory query only while their aggregate fits.
     fn small(&self, bytes: usize) -> Option<SurfaceReservation<'_>> {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -51,7 +77,7 @@ impl SurfaceBudget {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let available = snapshot.map(|(physical, commit, total)| {
             let headroom = (total / 16).clamp(MIN_HEADROOM, MAX_HEADROOM);
-            physical.min(commit).saturating_sub(headroom).saturating_sub(*held)
+            unclaimed(physical.min(commit).saturating_sub(headroom), *held, self.decoders())
         });
         let (result, bytes) = plan(available)?;
         if available.is_some_and(|limit| bytes > limit) {
@@ -147,7 +173,7 @@ pub(crate) fn track_scratch(bytes: usize) -> Option<SurfaceReservation<'static>>
 
 fn remaining((physical, commit, _): (usize, usize, usize)) -> Option<usize> {
     let held = SURFACES.0.lock().unwrap_or_else(|e| e.into_inner());
-    Some(physical.min(commit).saturating_sub(*held))
+    Some(unclaimed(physical.min(commit), *held, SURFACES.decoders()))
 }
 
 pub(crate) fn recent_headroom() -> Option<usize> {

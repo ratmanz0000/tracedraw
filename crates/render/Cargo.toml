@@ -27,6 +27,7 @@ memmap2 = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 glifo = { version = "=0.6.0", default-features = false, features = ["std"], optional = true }
-vello-extreme = { git = "https://github.com/ratmanz0000/vello-extreme.git", rev = "1d537058d047f450f23b1bc6f4707b2c562e9df9", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
+# Snapshot 1d537058 with small-view tile sizing and superseded camera handling.
+vello-extreme = { path = "../../vendor/vello-extreme-1d53705", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
 rayon = { version = "1.12", optional = true }
 pollster = { version = "0.4", optional = true }
