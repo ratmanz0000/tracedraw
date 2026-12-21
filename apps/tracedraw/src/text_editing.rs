@@ -4612,6 +4612,14 @@ mod tests {
         // Coordinates in the menus or dockers are outside the rendered sheet.
         let small_rect = app.canvas_rect.shrink(10.0);
         assert!(small_rect.is_positive());
+        assert!(!app.raster.borrow().covers_plain_picture(
+            bg_rev.wrapping_add(1),
+            app.page,
+            &app.view,
+            small_rect,
+            ctx.pixels_per_point(),
+            app.rasterize_complex_effects,
+        ));
         assert!(app.raster.borrow().covers_plain_picture(
             bg_rev,
             app.page,
