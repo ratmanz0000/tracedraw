@@ -1866,6 +1866,44 @@ pub fn decode_picture(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
     decode_picture_within(bytes, picture_decode_limit())
 }
 
+/// Decode a bounded PNG thumbnail without allocating the full pixel grid.
+/// Full document imports use decode_picture_within and retain their resolution.
+pub(crate) fn png_thumbnail(bytes: &[u8], side: u32) -> Option<image::DynamicImage> {
+    if side == 0 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return None; }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let (w, h) = decoder.read_header_info().ok()?.size();
+    let longest = w.max(h);
+    if longest == 0 { return None; }
+    let dim = |n: u32| ((u64::from(n) * u64::from(side.min(longest)) / u64::from(longest)) as u32).max(1);
+    let (tw, th) = (dim(w), dim(h));
+    let len = usize::try_from(u64::from(tw) * u64::from(th)).ok()?.checked_mul(4)?;
+    if len > 16 << 20 { return None; }
+    let mut data = vec![0; len];
+    let info = decoder.read_preview(tw, th, &mut data).ok()?;
+    data.truncate(info.buffer_size());
+    use image::DynamicImage as I;
+    Some(match info.color_type {
+        png::ColorType::Rgba => I::ImageRgba8(image::RgbaImage::from_raw(tw, th, data)?),
+        png::ColorType::Rgb => I::ImageRgb8(image::RgbImage::from_raw(tw, th, data)?),
+        png::ColorType::Grayscale => I::ImageLuma8(image::GrayImage::from_raw(tw, th, data)?),
+        png::ColorType::GrayscaleAlpha => I::ImageLumaA8(image::GrayAlphaImage::from_raw(tw, th, data)?),
+        _ => return None,
+    })
+}
+
+#[test]
+fn thumbnail_preserves_alpha_and_full_import_dimensions() {
+    let img = image::RgbaImage::from_pixel(32, 16, image::Rgba([8, 12, 16, 96]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let small = png_thumbnail(bytes.get_ref(), 8).unwrap().into_rgba8();
+    assert_eq!(small.dimensions(), (8, 4));
+    assert_eq!(small.get_pixel(0, 0).0, [8, 12, 16, 96]);
+    assert_eq!(decode_picture_within(bytes.get_ref(), 4096).unwrap().width(), 32);
+    assert!(png_thumbnail(b"invalid", 8).is_none());
+}
+
 /// Decode a picture file taking at most `limit` bytes, turned the way
 /// its Exif orientation says (a photo taken with the camera on its side
 /// stands upright, #2167).

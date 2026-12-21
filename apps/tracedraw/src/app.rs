@@ -2187,7 +2187,9 @@ pub struct App {
     pub text_edit_overlay: std::cell::RefCell<crate::text_editing::TextEditOverlay>,
     /// What the backdrop covers (see [`Self::backdrop_area`]), with the
     /// revision, page and page box it was worked out for.
-    backdrop_area: std::cell::Cell<Option<(u64, PageId, Rect, Rect)>>,
+    backdrop_area: std::cell::Cell<Option<(u64, u64, PageId, Rect, Rect)>>,
+    pub(crate) reach_blocks: std::cell::RefCell<Option<crate::ops2::ReachBlocks>>,
+    pub(crate) object_selection_stamp: std::cell::RefCell<Option<(std::rc::Rc<()>, std::sync::Weak<[ShapeId]>)>>,
     pub view_mode: ViewMode,
     pub proof_colors: bool,
     pub show_page_border: bool,
@@ -4372,6 +4374,8 @@ impl App {
             page_snapshot: Default::default(),
             text_edit_overlay: Default::default(),
             backdrop_area: Default::default(),
+            reach_blocks: Default::default(),
+            object_selection_stamp: Default::default(),
             view_mode: ViewMode::Enhanced,
             proof_colors: false,
             show_page_border: true,
@@ -7379,8 +7383,9 @@ impl App {
     /// Worked out once a change of the drawing, at `revision`.
     pub fn backdrop_area(&self, revision: u64) -> Rect {
         let page = self.page_rect();
-        if let Some((r, p, b, area)) = self.backdrop_area.get() {
-            if r == revision && p == self.page && b == page {
+        let instance = self.engine.instance();
+        if let Some((engine, r, p, b, area)) = self.backdrop_area.get() {
+            if engine == instance && r == revision && p == self.page && b == page {
                 return area;
             }
         }
@@ -7403,7 +7408,7 @@ impl App {
             })
             .map_or(page, |b| page.union(b));
         self.backdrop_area
-            .set(Some((revision, self.page, page, area)));
+            .set(Some((instance, revision, self.page, page, area)));
         area
     }
 

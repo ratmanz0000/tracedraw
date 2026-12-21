@@ -227,7 +227,8 @@ impl App {
         }
         let texture = thumbnail_path(path)
             .and_then(|p| crate::files::read(p).ok())
-            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .and_then(|bytes| crate::files::png_thumbnail(&bytes, SIZE as u32)
+                .or_else(|| image::load_from_memory(&bytes).ok()))
             .map(|img| {
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];

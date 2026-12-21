@@ -30,7 +30,7 @@ struct Key {
     moved: (usize, u64),
     view: (u64, u64, u64),
     width: u32,
-    flags: [bool; 6],
+    flags: [bool; 7],
     quality: super::DraftQuality,
     smooth_bitmaps: bool,
 }
@@ -118,6 +118,7 @@ pub(crate) fn look(
         ),
         width: opts.width,
         flags: [
+            opts.on_screen,
             opts.wireframe,
             opts.simulate_overprints,
             opts.complex_effects,
@@ -171,18 +172,19 @@ impl Band {
     /// Keeps `pixels`, the band drawn up to the cut, for the next frames
     /// of the same drag, while there is room.
     pub(crate) fn keep(&self, pixels: &Pixmap) {
-        let Ok(mut kept) = KEPT.lock() else {
-            return;
-        };
-        let Some(k) = kept.as_mut().filter(|k| k.key == self.key) else {
-            return;
-        };
         let size = pixels.data().len();
-        if k.bands.iter().any(|(b, _)| *b == self.band) || k.bytes + size > KEPT_BYTES {
+        let fits = |k: &Kept| k.key == self.key
+            && size <= KEPT_BYTES.saturating_sub(k.bytes)
+            && !k.bands.iter().any(|(b, _)| *b == self.band);
+        if !KEPT.lock().is_ok_and(|kept| kept.as_ref().is_some_and(fits)) {
             return;
         }
-        k.bytes += size;
-        k.bands.push((self.band, Arc::new(pixels.clone())));
+        let copy = Arc::new(pixels.clone());
+        let Ok(mut kept) = KEPT.lock() else { return };
+        if let Some(k) = kept.as_mut().filter(|k| fits(k)) {
+            k.bytes += size;
+            k.bands.push((self.band, copy));
+        }
     }
 }
 
@@ -194,14 +196,29 @@ fn first_moved(
     moved: &std::collections::HashSet<ShapeId>,
 ) -> (usize, usize) {
     fn holds(s: &Shape, moved: &std::collections::HashSet<ShapeId>) -> bool {
-        moved.contains(&s.id)
-            || match &s.kind {
-                ShapeKind::Group { children } => children.iter().any(|c| holds(c, moved)),
-                ShapeKind::ClipFrame { frame, contents } => {
-                    holds(frame, moved) || contents.iter().any(|c| holds(c, moved))
+        let mut parents = Vec::new();
+        let mut pending = std::slice::from_ref(s);
+        loop {
+            let Some((shape, rest)) = pending.split_first() else {
+                let Some(next) = parents.pop() else { return false };
+                pending = next;
+                continue;
+            };
+            if moved.contains(&shape.id) { return true; }
+            pending = rest;
+            match &shape.kind {
+                ShapeKind::Group { children } => {
+                    if !rest.is_empty() { parents.push(rest); }
+                    pending = children;
                 }
-                _ => false,
+                ShapeKind::ClipFrame { frame, contents } => {
+                    if !rest.is_empty() { parents.push(rest); }
+                    if !contents.is_empty() { parents.push(contents.as_slice()); }
+                    pending = std::slice::from_ref(frame.as_ref());
+                }
+                _ => {}
             }
+        }
     }
     for (li, l) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
         if let Some(si) = l.shapes.iter().position(|s| holds(s, moved)) {

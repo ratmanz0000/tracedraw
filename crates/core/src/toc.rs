@@ -227,6 +227,32 @@ mod tests {
         doc
     }
 
+    #[test]
+    fn snapshot_fields_follow_revisions_and_share_headings_across_pages() {
+        use crate::document::DocumentFields;
+        use std::sync::Arc;
+        let mut doc = book(3);
+        for page in &mut doc.pages[..2] {
+            let mut toc = text("(contents)", 10.0, 190.0, None);
+            toc.toc = Some(TocField { title: "Contents".into(), levels: 2 });
+            page.layers[0].shapes.push(toc);
+        }
+        doc.pages[2].layers[0].shapes.push(text("Chapter", 10.0, 50.0, Some(1)));
+        let mut doc = Arc::new(doc);
+        let fields = DocumentFields::for_snapshot(&doc);
+        let shown = |doc: &Arc<Document>, index: usize| {
+            let layers = doc.layers_drawn_for_snapshot(doc.pages[index].id, &fields).unwrap();
+            match &layers[0].shapes[0].kind {
+                ShapeKind::Text { spans, .. } => spans_text(spans),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(shown(&doc, 0), "Contents\nChapter\t3");
+        assert_eq!(shown(&doc, 1), "Contents\nChapter\t3");
+        Arc::make_mut(&mut doc).pages[2].layers[0].shapes.clear();
+        assert!(!shown(&doc, 0).contains("Chapter"));
+    }
+
     /// Headings are listed page by page, top down on a page, with their
     /// page numbers; the list follows the drawing as it changes.
     #[test]

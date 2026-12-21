@@ -71,7 +71,7 @@ pub fn render_move_planes(
     ids: &[ShapeId],
     cancel: &AtomicBool,
 ) -> Option<MovePlanes> {
-    render_drag(doc, page, opts, ids, cancel, false, DragSource::Borrowed)
+    render_drag(doc, page, opts, ids, cancel, false, DragSource::Borrowed, None)
 }
 
 /// The stationary images retain viewport size. The moving image may have
@@ -83,7 +83,7 @@ pub fn render_move_planes_with_margin(
     ids: &[ShapeId],
     cancel: &AtomicBool,
 ) -> Option<MovePlanes> {
-    render_drag(doc, page, opts, ids, cancel, true, DragSource::Borrowed)
+    render_drag(doc, page, opts, ids, cancel, true, DragSource::Borrowed, None)
 }
 
 /// Consume the worker's snapshot. On large, sparsely visible pages release
@@ -110,8 +110,45 @@ pub fn render_move_snapshot_prepared(
 ) -> Option<MovePlanes> {
     let cached = prepared.filter(|p| p.matches(&source, page)
         && p.stable_pan.is_none() && p.bounds.get().is_some()
-        && p.paint_layers.get().is_some());
-    render_drag(source, page, opts, ids, cancel, true, DragSource::Worker(cached))
+        && p.paint_layers.layers.get().is_some());
+    render_drag(source, page, opts, ids, cancel, true, DragSource::Worker(cached), None)
+}
+
+/// Like the full snapshot, with a device origin for an interior moving plane.
+/// A zero origin retains the existing symmetric margin convention.
+pub fn render_move_snapshot_cropped(
+    source: std::sync::Arc<Document>, page: PageId, opts: &RenderOptions,
+    ids: &[ShapeId], cancel: &AtomicBool, prepared: Option<std::sync::Arc<ProgressivePage>>,
+) -> Option<(MovePlanes, [usize; 2])> {
+    let cached = prepared.filter(|p| p.matches(&source, page)
+        && p.stable_pan.is_none() && p.bounds.get().is_some()
+        && p.paint_layers.layers.get().is_some());
+    let mut offset = [0; 2];
+    let planes = render_drag(source, page, opts, ids, cancel, true, DragSource::Worker(cached), Some(&mut offset))?;
+    Some((planes, offset))
+}
+
+fn interior_drag(middle: &[&Shape], boxes: &PageBounds, opts: &RenderOptions) -> Option<(RenderOptions, [usize; 2])> {
+    let mut bounds: Option<Rect> = None;
+    for s in middle {
+        if !local_primitive(s, 0) { return None; }
+        let r = if matches!(s.kind, ShapeKind::Group { .. }) {
+            *boxes.reach.get(&s.id)?
+        } else {
+            Renderer::reach_of(s, Affine::IDENTITY, *boxes.get(&s.id)?)?
+        };
+        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+    }
+    let r = opts.view.affine().transform_rect_bbox(bounds?).inflate(4., 4.);
+    if !(r.x0 >= 1. && r.y0 >= 1. && r.x1 < f64::from(opts.width - 1)
+        && r.y1 < f64::from(opts.height - 1)) { return None; }
+    let (x, y) = (r.x0.floor(), r.y0.floor());
+    let mut local = opts.clone();
+    local.width = (r.x1.ceil() - x) as u32;
+    local.height = (r.y1.ceil() - y) as u32;
+    local.view.origin_x -= x;
+    local.view.origin_y -= y;
+    Some((local, [x as usize, y as usize]))
 }
 
 enum DragSource {
@@ -159,6 +196,7 @@ fn visible_drag_copy(
     Some(local)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_drag(
     source: impl std::ops::Deref<Target = Document>,
     page: PageId,
@@ -167,6 +205,7 @@ fn render_drag(
     cancel: &AtomicBool,
     allow_margin: bool,
     mode: DragSource,
+    offset: Option<&mut [usize; 2]>,
 ) -> Option<MovePlanes> {
     let doc = &*source;
     let pixels = u64::from(opts.width) * u64::from(opts.height);
@@ -228,20 +267,20 @@ fn render_drag(
                 &layers, Some(cancel), Some(visible_page_rect(opts)), &local.symbols,
             )?;
             let visible: Vec<_> = layer.shapes.iter().collect();
-            return paint_drag(&local, page, opts, ids, cancel, allow_margin, &boxes, &visible);
+            return paint_drag(&local, page, opts, ids, cancel, allow_margin, &boxes, &visible, offset);
         }
         if std::env::var_os("TRACEDRAW_EDGE_TRACE").is_some() {
             log::info!(target: "tracedraw::edge_trace",
                 "move snapshot shared visible={} total={count} symbols={}", shapes.len(), doc.symbols.len());
         }
     }
-    paint_drag(doc, page, opts, ids, cancel, allow_margin, boxes, &shapes)
+    paint_drag(doc, page, opts, ids, cancel, allow_margin, boxes, &shapes, offset)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_drag(
     doc: &Document, page: PageId, opts: &RenderOptions, ids: &[ShapeId],
-    cancel: &AtomicBool, allow_margin: bool, boxes: &PageBounds, shapes: &[&Shape],
+    cancel: &AtomicBool, allow_margin: bool, boxes: &PageBounds, shapes: &[&Shape], offset: Option<&mut [usize; 2]>,
 ) -> Option<MovePlanes> {
     if is_cancelled(Some(cancel)) { return None; }
     let mut selection = std::collections::HashSet::with_capacity(ids.len());
@@ -279,8 +318,11 @@ fn paint_drag(
     if is_cancelled(Some(cancel)) {
         return None;
     }
-    let count = if above.is_empty() { 2 } else { 3 };
-    let bytes = render_memory::surface_bytes(opts.width, opts.height)?.checked_mul(count)?;
+    let crop = offset.as_ref().and_then(|_| interior_drag(middle, boxes, opts));
+    let moving = crop.as_ref().map_or(opts, |(view, _)| view);
+    let count = if above.is_empty() { 1 } else { 2 };
+    let bytes = render_memory::surface_bytes(opts.width, opts.height)?.checked_mul(count)?
+        .checked_add(render_memory::surface_bytes(moving.width, moving.height)?)?;
     let _reservation = render_memory::reserve(bytes)?;
     let lease = std::sync::Arc::new(image_cache::FrameImageLease::planned(
         &boxes.raster_inputs,
@@ -315,12 +357,15 @@ fn paint_drag(
         })
     };
     let base = paint(below, false, opts)?;
-    let mut moved = paint(middle, true, opts)?;
+    let mut moved = paint(middle, true, moving)?;
+    if let (Some(out), Some((_, origin))) = (offset, &crop) {
+        *out = *origin;
+    }
     // Only rerender the moving selection when a device edge cuts its alpha.
     // The guard band also covers shadows whose silhouette starts off screen.
     let w = opts.width as usize;
     let mut _guard_reservation = None;
-    if allow_margin && moved.pixels().chunks_exact(w).enumerate().any(|(i, row)| {
+    if allow_margin && crop.is_none() && moved.pixels().chunks_exact(w).enumerate().any(|(i, row)| {
         if i == 0 || i + 1 == opts.height as usize {
             row.iter().any(|p| p.alpha() != 0)
         } else {
@@ -375,16 +420,19 @@ impl StationarySplit<'_> {
                 let mut upper = Vec::new();
                 let mut prefix = 0;
                 let mut last = None;
+                // Lists are in paint order. Never scan an earlier layer again.
+                let mut first_layer = 0;
                 for &s in list.iter() {
                     if is_cancelled(Some(cancel)) { return None; }
                     let addr = std::ptr::from_ref(s);
-                    let slot = layers.iter().enumerate().find_map(|(li, layer)| {
+                    let slot = layers.iter().enumerate().skip(first_layer).find_map(|(li, layer)| {
                         let shapes = &layer.shapes;
                         if !shapes.as_ptr_range().contains(&addr) { return None; }
                         let i = (addr as usize - shapes.as_ptr() as usize) / std::mem::size_of::<Shape>();
                         std::ptr::eq(shapes.get(i)?, s).then_some((li, i))
                     })?;
                     if last.is_some_and(|prev| prev >= slot) { return None; }
+                    first_layer = slot.0;
                     last = Some(slot);
                     if slot < cut {
                         prefix += 1;
@@ -446,6 +494,7 @@ pub struct StationaryUnderlay {
     complex_effects: bool,
     bands: Vec<Band>,
     smooth_bitmaps: bool,
+    on_screen: bool,
     above: Option<Vec<Vec<(usize, usize)>>>,
     pixels: Pixmap,
 }
@@ -493,7 +542,7 @@ impl StationaryUnderlay {
             source: std::sync::Arc::downgrade(doc), page, location: (layer, index, id),
             view: opts.view, complex_effects: opts.complex_effects,
             bands: split.bands.into_inner()?, pixels,
-            above: split.above.into_inner(), smooth_bitmaps: opts.smooth_bitmaps,
+            above: split.above.into_inner(), smooth_bitmaps: opts.smooth_bitmaps, on_screen: opts.on_screen,
         })
     }
 
@@ -511,6 +560,7 @@ impl StationaryUnderlay {
             else if location != self.location { Some("location") }
             else if !Self::accepts(opts) { Some("options") }
             else if self.above.is_some() != opts.paper { Some("paper") }
+            else if self.on_screen != opts.on_screen { Some("destination") }
             else if self.smooth_bitmaps != opts.smooth_bitmaps { Some("smoothing") }
             else if self.view != opts.view { Some("view") }
             else if self.complex_effects != opts.complex_effects { Some("effects") }
@@ -528,7 +578,7 @@ impl StationaryUnderlay {
         let layer = layers.get(location.0)?;
         let shape = layer.shapes.get(location.1)?;
         if !layer.visible || !shape.visible || shape.id != location.2 { return None; }
-        let mut out = render_memory::allocate(opts.width, opts.height)?;
+        let (mut out, _output_reservation) = render_memory::surface(opts.width, opts.height)?;
         // Paper bands replace every output row, including transparent pixels.
         if self.above.is_none() {
             out.data_mut().copy_from_slice(self.pixels.data());
@@ -689,6 +739,14 @@ mod tests {
         assert_eq!(copy.pages[0].layers[0].shapes.len(), 2);
         let reference = render_move_planes_with_margin(&doc, page, &opts, &ids, &cancel).unwrap();
         let source = std::sync::Arc::new(doc);
+        let (cropped, [x, y]) = render_move_snapshot_cropped(
+            source.clone(), page, &opts, &ids, &cancel, None,
+        ).unwrap();
+        assert!(x > 0 && y > 0);
+        let mut restored = Pixmap::new(opts.width, opts.height).unwrap();
+        composite_layer(&mut restored, &cropped.moved, (x as i32, y as i32), MergeMode::Normal);
+        assert_eq!(restored.data(), reference.moved.data());
+        assert_eq!(cropped.upper.unwrap().data(), reference.upper.as_ref().unwrap().data());
         let actual = render_move_snapshot(source.clone(), page, &opts, &ids, &cancel).unwrap();
         assert_eq!(actual.base.data(), reference.base.data());
         assert_eq!(actual.moved.data(), reference.moved.data());

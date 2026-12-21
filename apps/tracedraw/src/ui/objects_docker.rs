@@ -1000,16 +1000,31 @@ fn remember_selection(app: &App, ui: &Ui) -> (SeenSelection, bool) {
     let key = egui::Id::new(SEEN_SELECTION);
     let source = (app.engine.instance(), app.page);
     if let Some(last) = ui.data(|d| d.get_temp::<SeenSelection>(key)) {
-        if last.source == source && last.order.as_ref() == app.selection.as_slice() {
-            return (last, false);
+        if last.source == source {
+            let same = app.object_selection_stamp.borrow().as_ref().is_some_and(|(token, order)| {
+                std::rc::Rc::ptr_eq(token, app.selection.generation())
+                    && order.ptr_eq(&Arc::downgrade(&last.order))
+            });
+            if same || last.order.iter().copied().eq(app.selection.ordered_ids()) {
+                if !same {
+                    *app.object_selection_stamp.borrow_mut() = Some((
+                        app.selection.generation().clone(), Arc::downgrade(&last.order),
+                    ));
+                }
+                return (last, false);
+            }
         }
     }
     // Build outside the egui data lock, and only on selection changes.
+    let order: Arc<[ShapeId]> = app.selection.ordered_ids().collect();
     let seen = SeenSelection {
         source,
-        order: Arc::from(app.selection.as_slice()),
-        selected: Arc::new(app.selection.iter().copied().collect()),
+        selected: Arc::new(order.iter().copied().collect()),
+        order,
     };
+    *app.object_selection_stamp.borrow_mut() = Some((
+        app.selection.generation().clone(), Arc::downgrade(&seen.order),
+    ));
     ui.data_mut(|d| d.insert_temp(key, seen.clone()));
     (seen, true)
 }
@@ -1539,12 +1554,22 @@ fn layer_rows(
     );
     // A collapsed layer shows that it holds the selection: a mark at the
     // end of its row, as its hidden rows would be highlighted (#4135).
-    let holds = !open
-        && !act.selected.is_empty()
-        && layer
-            .shapes
-            .iter()
-            .any(|s| holds_selection(&act.selected, s));
+    let holds = !open && !act.selected.is_empty() && {
+        type Mark = (u64, std::sync::Weak<std::collections::HashSet<ShapeId>>, bool);
+        let key = row_id.with("contains_selection");
+        let revision = app.engine.revision();
+        let selection = Arc::downgrade(&act.selected);
+        let prior = ui.data(|d| d.get_temp::<Mark>(key));
+        if let Some((_, _, value)) = prior.filter(|(r, ids, _)| {
+            *r == revision && ids.ptr_eq(&selection)
+        }) {
+            value
+        } else {
+            let value = layer.shapes.iter().any(|s| holds_selection(&act.selected, s));
+            ui.data_mut(|d| d.insert_temp(key, (revision, selection, value)));
+            value
+        }
+    };
     let resp = resp.rich_tip_with(|| {
         let range = layer
             .page_range

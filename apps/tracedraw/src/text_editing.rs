@@ -462,6 +462,7 @@ impl App {
         let Some(te) = self.text_edit.clone() else {
             return;
         };
+        self.note_overlay_edit_bounds(te.shape);
         let Some(s) = self.doc().find_shape(te.shape).cloned() else {
             return;
         };
@@ -1809,7 +1810,13 @@ impl App {
         let key = (self.engine.instance(), self.engine.revision(), self.page, editing,
             tracedraw_text::fonts().generation());
         if let Some((k, marks)) = self.page_spelling_marks.borrow().as_ref() {
-            if *k == key {
+            if *k == key
+                || (k.0 == key.0
+                    && k.2 == key.2
+                    && k.3 == key.3
+                    && k.4 == key.4
+                    && editing.is_some_and(|id| self.engine.unchanged_except(id, k.1)))
+            {
                 return marks.clone();
             }
         }
@@ -4361,6 +4368,226 @@ mod tests {
             "the page with the text drawn, the old letters go"
         );
     }
+
+    #[test]
+    fn typing_after_overlay_suspends_updates_the_cached_overlay_immediately() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        let b = app.doc().find_shape(text).expect("text").bounds();
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(b.x1 + 20.0, b.y0, b.x1 + 40.0, b.y1),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("object above");
+        overlay_frame(&ctx, &mut app);
+        app.begin_text_edit(text);
+        let bg = |app: &App| {
+            app.text_edit_overlay
+                .borrow()
+                .session
+                .as_ref()
+                .map(|s| s.bg_revision)
+        };
+        for _ in 0..200 {
+            overlay_frame(&ctx, &mut app);
+            if bg(&app).is_some() && app.raster.borrow().shown_revision() == bg(&app) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bg_rev = bg(&app).expect("overlay session");
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        app.raster.borrow_mut().hold_renders(hold.clone());
+        let held = hold.lock().expect("hold");
+        for _ in 0..30 {
+            app.text_insert("W");
+            overlay_frame(&ctx, &mut app);
+        }
+        assert!(app.text_edit_overlay.borrow().session.is_none());
+        let before_rev = app
+            .text_edit_overlay
+            .borrow()
+            .cached
+            .as_ref()
+            .expect("cached before")
+            .key
+            .revision;
+        assert_eq!(before_rev, app.engine.revision());
+
+        // Typing another character while suspended updates the cached overlay
+        // in the same frame instead of staying stuck on `before_rev`.
+        app.text_insert("X");
+        overlay_frame(&ctx, &mut app);
+        {
+            let ov = app.text_edit_overlay.borrow();
+            let c = ov.cached.as_ref().expect("updated cached overlay");
+            assert_eq!(c.key.revision, app.engine.revision());
+            assert_ne!(c.key.revision, before_rev);
+            assert_eq!(c.bg_revision, Some(bg_rev));
+            assert!(c.key.interim);
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn covered_text_and_table_cell_show_typing_immediately_while_page_renders() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        let text_box = app.doc().find_shape(text).expect("text").bounds();
+        let cover = app
+            .new_shape(ShapeKind::Rect {
+                rect: text_box.inflate(2.0, 2.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("cover");
+        app.run(Command::SetFill {
+            shapes: vec![cover],
+            fill: Fill::Solid(Color::rgba8(255, 255, 0, 80)),
+        });
+        let settle = |app: &mut App, target: u64| {
+            for _ in 0..200 {
+                overlay_frame(&ctx, app);
+                if app.raster.borrow().shown_revision() == Some(target) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("page did not reach revision {target}");
+        };
+        settle(&mut app, app.engine.revision());
+
+        let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
+        app.raster.borrow_mut().hold_renders(hold.clone());
+        let held = hold.lock().expect("hold");
+
+        // Covered text: session stays None, but the newly typed character
+        // appears in the fallback overlay in the same frame.
+        app.begin_text_edit(text);
+        app.text_insert("!");
+        overlay_frame(&ctx, &mut app);
+        let first_pixels = {
+            let ov = app.text_edit_overlay.borrow();
+            assert!(ov.session.is_none());
+            let c = ov.cached.as_ref().expect("fallback overlay for covered text");
+            assert_eq!(c.key.revision, app.engine.revision());
+            assert!(c.key.interim);
+            c.image.pixels.clone()
+        };
+
+        // Backspace updates the fallback overlay immediately too.
+        app.text_delete_backward();
+        overlay_frame(&ctx, &mut app);
+        {
+            let ov = app.text_edit_overlay.borrow();
+            let c = ov.cached.as_ref().expect("updated fallback overlay");
+            assert_eq!(c.key.revision, app.engine.revision());
+            assert_ne!(c.image.pixels, first_pixels);
+        }
+        drop(held);
+        settle(&mut app, app.engine.revision());
+        overlay_frame(&ctx, &mut app);
+        assert!(app.text_edit_overlay.borrow().cached.is_none());
+
+        // Table cell editing: typing while the background render is held
+        // produces an immediate fallback overlay at the new revision.
+        app.finish_text();
+        let mut tbl = tracedraw_core::Table::new(Rect::new(20.0, 20.0, 120.0, 80.0), 2, 2);
+        tbl.refit();
+        let tid = app
+            .new_shape(ShapeKind::Table(tbl))
+            .expect("table");
+        settle(&mut app, app.engine.revision());
+        let held = hold.lock().expect("hold table");
+        app.table_edit = Some(crate::table::TableEdit::new(tid, vec![(0, 0)], 0));
+        app.cell_insert("Cell");
+        overlay_frame(&ctx, &mut app);
+        {
+            let ov = app.text_edit_overlay.borrow();
+            let c = ov.cached.as_ref().expect("fallback overlay for table cell");
+            assert_eq!(c.key.revision, app.engine.revision());
+            assert!(c.key.interim);
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn page_misspelled_marks_reuses_cached_marks_across_isolated_typing() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.settings.spelling.underline_misspelled = true;
+        app.settings.spelling.underline_every_text = true;
+        app.new_shape(ShapeKind::Text {
+            spans: vec![TextSpan::new("qzxvbn", "Selawik", 18.0)],
+            origin: Point::new(20.0, 40.0),
+            frame: None,
+            align: tracedraw_core::TextAlign::Left,
+            para: Default::default(),
+            on_path: None,
+        })
+        .expect("other text");
+        app.start_text(Point::new(20.0, 100.0), None);
+        app.text_insert("Hello");
+        let before = app.page_misspelled_marks();
+        app.text_insert(" world");
+        let after = app.page_misspelled_marks();
+        assert!(std::rc::Rc::ptr_eq(&before, &after));
+    }
+
+    #[test]
+    fn prepare_edited_text_bg_reuses_wider_sheet_without_cloning_document() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        app.begin_text_edit(text);
+        let start = std::time::Instant::now();
+        loop {
+            overlay_frame(&ctx, &mut app);
+            let bg = app
+                .text_edit_overlay
+                .borrow()
+                .session
+                .as_ref()
+                .map(|s| s.bg_revision);
+            if bg.is_some() && app.raster.borrow().shown_revision() == bg && !app.raster.borrow().drawing() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 30, "background did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let bg_rev = app
+            .text_edit_overlay
+            .borrow()
+            .session
+            .as_ref()
+            .expect("session")
+            .bg_revision;
+        let small_rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(800.0, 500.0));
+        assert!(app.raster.borrow().covers_plain_picture(
+            bg_rev,
+            app.page,
+            &app.view,
+            small_rect,
+            ctx.pixels_per_point(),
+            app.rasterize_complex_effects,
+        ));
+    }
 }
 
 /// The first letter of `text` is of a script written from right to left
@@ -4387,6 +4614,10 @@ const TEXT_EDIT_BG_TAG: u64 = 1u64 << 59;
 pub struct TextEditOverlay {
     session: Option<OverlaySession>,
     cached: Option<CachedOverlay>,
+    /// Previous page-space bounds of the shape being edited when the
+    /// isolated overlay session is inactive, so shrinking edits (Backspace,
+    /// Delete) still cover the erased characters in the same frame.
+    last_rect: Option<(u64, tracedraw_core::PageId, ShapeId, Rect)>,
     #[cfg(test)]
     overlay_renders: u64,
 }
@@ -4462,7 +4693,7 @@ struct CachedOverlay {
     /// the part that changed (#6079).
     image: std::sync::Arc<egui::ColorImage>,
     page_rect: Rect,
-    bg_revision: u64,
+    bg_revision: Option<u64>,
 }
 
 impl TextEditOverlay {
@@ -4750,7 +4981,7 @@ impl App {
             sess.bg_revision
         };
         let ppp = ctx.pixels_per_point();
-        let exact_hit = self.raster.borrow().has_exact_plain_picture(
+        let exact_hit = self.raster.borrow().covers_plain_picture(
             bg_rev,
             self.page,
             &self.view,
@@ -4773,6 +5004,30 @@ impl App {
             sess.hidden_doc = Some(std::sync::Arc::new(d));
         }
         Some((sess.hidden_doc.clone(), bg_rev))
+    }
+
+    /// Remember the pre-edit bounds of `shape` when the isolated overlay
+    /// session is not active, so shrinking edits (such as Backspace) cover
+    /// the erased characters immediately on the fallback overlay.
+    pub(crate) fn note_overlay_edit_bounds(&self, shape: ShapeId) {
+        if self.text_edit_overlay.borrow().session.is_some() {
+            return;
+        }
+        let chain = self.is_linked_frame(shape).then(|| self.chain_of(shape));
+        let Some(region) = edit_overlay_region(self, self.doc(), shape, chain.as_deref()) else {
+            return;
+        };
+        let instance = self.engine.instance();
+        let mut ov = self.text_edit_overlay.borrow_mut();
+        let merged = match ov.last_rect {
+            Some((inst, page, id, prev))
+                if inst == instance && page == self.page && id == shape =>
+            {
+                prev.union(region)
+            }
+            _ => region,
+        };
+        ov.last_rect = Some((instance, self.page, shape, merged));
     }
 
     /// Paint an overlay picture where it belongs. One drawn with all in
@@ -4801,74 +5056,21 @@ impl App {
         p.image(c.texture.id(), at, uv_full, egui::Color32::WHITE);
     }
 
-    /// Paint the small transparent overlay of the edited text shape over the
-    /// cached page picture, and keep it visible right after editing ends
-    /// until the full-page background render catches up (#3904).
-    pub(crate) fn paint_edited_text_overlay(
+    #[allow(clippy::too_many_arguments)]
+    fn render_overlay_region(
         &self,
         painter: &egui::Painter,
         canvas_rect: egui::Rect,
-    ) {
-        let shown_rev = self.raster.borrow().shown_revision();
-        let mut ov = self.text_edit_overlay.borrow_mut();
-        let Some(sess) = ov.session.as_ref() else {
-            let keep = !self.wireframe
-                && !self.simulate_overprints
-                && !self.proof_colors
-                && self.view_mode != crate::app::ViewMode::Pixels
-                && self.render_focus().is_none()
-                && ov.cached.as_ref().is_some_and(|c| {
-                    // Typed on while the overlay stepped aside (the
-                    // text's box reached an object above it): the page
-                    // shown is still the one without the text, so the
-                    // letters drawn last stay over it until the page
-                    // with the text is drawn, or the text vanished
-                    // meanwhile, a flicker at each step aside on a full
-                    // page (#5814).
-                    let typed_on = self.text_edit.as_ref().is_some_and(|te| {
-                        te.shape == c.key.shape
-                            && self.engine.unchanged_except(c.key.shape, c.key.revision)
-                    });
-                    c.key.instance == self.engine.instance()
-                        && c.key.page == self.page
-                        && (c.key.revision == self.engine.revision() || typed_on)
-                        && shown_rev == Some(c.bg_revision)
-                });
-            if keep {
-                if let Some(c) = &ov.cached {
-                    self.paint_overlay_texture(painter, canvas_rect, c);
-                }
-            } else {
-                ov.cached = None;
-            }
-            return;
-        };
-        // The page without the text is not drawn yet (it is started when
-        // the editing starts and takes a while on a full page): the text
-        // still shows at once, drawn with what lies under and over it in
-        // its box over the paper, its old letters covered, so typing never
-        // waits for the whole page (#4156).
-        let interim = !sess.fresh && shown_rev != Some(sess.bg_revision);
-        let Some((_, now)) = sess.checked_rev else {
-            ov.cached = None;
-            return;
-        };
-        let first = if interim {
-            sess.first_region.flatten()
-        } else {
-            None
-        };
-        let region = match (now, first) {
-            (Some(a), Some(b)) => a.union(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => {
-                ov.cached = None;
-                return;
-            }
-        };
-        let shape = sess.shape;
-        let bg_revision = sess.bg_revision;
-        let instance = sess.instance;
+        ov: &mut TextEditOverlay,
+        doc: &tracedraw_core::Document,
+        region: Rect,
+        shape: ShapeId,
+        revision: u64,
+        bg_revision: Option<u64>,
+        interim: bool,
+        max_pixels: Option<u64>,
+    ) -> bool {
+        let instance = self.engine.instance();
         let ppp = painter.ctx().pixels_per_point();
         let canvas_w = (canvas_rect.width() * ppp).round().max(1.0) as u32;
         let canvas_h = (canvas_rect.height() * ppp).round().max(1.0) as u32;
@@ -4879,7 +5081,7 @@ impl App {
             stretch_y: 1.0,
         };
         if !vt.zoom.is_finite() || vt.zoom <= 0.0 {
-            return;
+            return false;
         }
         let x0 =
             ((vt.zoom * region.x0 + vt.origin_x).floor() - 2.0).clamp(0.0, canvas_w as f64) as u32;
@@ -4890,9 +5092,12 @@ impl App {
         let y1 =
             ((vt.origin_y - vt.zoom * region.y0).ceil() + 2.0).clamp(0.0, canvas_h as f64) as u32;
         if x1 <= x0 || y1 <= y0 {
-            return;
+            return false;
         }
         let (sub_w, sub_h) = (x1 - x0, y1 - y0);
+        if max_pixels.is_some_and(|cap| u64::from(sub_w) * u64::from(sub_h) > cap) {
+            return false;
+        }
         let sub_vt = tracedraw_render::ViewTransform {
             zoom: vt.zoom,
             origin_x: vt.origin_x - x0 as f64,
@@ -4908,7 +5113,7 @@ impl App {
         let okey = OverlayKey {
             instance,
             shape,
-            revision: self.engine.revision(),
+            revision,
             page: self.page,
             zoom_bits: vt.zoom.to_bits(),
             origin_bits: (sub_vt.origin_x.to_bits(), sub_vt.origin_y.to_bits()),
@@ -4921,10 +5126,11 @@ impl App {
                 c.bg_revision = bg_revision;
                 let c = &*c;
                 self.paint_overlay_texture(painter, canvas_rect, c);
-                return;
+                return true;
             }
         }
         let opts = tracedraw_render::RenderOptions {
+            on_screen: true,
             width: sub_w,
             height: sub_h,
             view: sub_vt,
@@ -4939,8 +5145,8 @@ impl App {
             smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
             ..Default::default()
         };
-        let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
-            return;
+        let Some(pixmap) = tracedraw_render::render_page(doc, self.page, &opts) else {
+            return false;
         };
         let (pw, ph) = (pixmap.width() as usize, pixmap.height() as usize);
         let pixels: Vec<egui::Color32> = pixmap
@@ -5000,6 +5206,255 @@ impl App {
         }
         if let Some(c) = &ov.cached {
             self.paint_overlay_texture(painter, canvas_rect, c);
+            return true;
+        }
+        false
+    }
+
+    /// Paint the small transparent overlay of the edited text shape over the
+    /// cached page picture, and keep it visible right after editing ends
+    /// until the full-page background render catches up (#3904).
+    /// Also provides immediate region updates when the isolated overlay
+    /// suspends or is ineligible while the full-page worker is still catching up.
+    pub(crate) fn paint_edited_text_overlay(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        doc: &tracedraw_core::Document,
+        target_rev: u64,
+        overlay_allowed: bool,
+    ) {
+        let shown_rev = self.raster.borrow().shown_revision();
+        let mut ov = self.text_edit_overlay.borrow_mut();
+        if !overlay_allowed
+            || self.wireframe
+            || self.simulate_overprints
+            || self.proof_colors
+            || self.view_mode == crate::app::ViewMode::Pixels
+            || self.render_focus().is_some()
+        {
+            ov.cached = None;
+            ov.last_rect = None;
+            return;
+        }
+        if let Some(sess) = ov.session.as_ref() {
+            // The page without the text is not drawn yet (it is started when
+            // the editing starts and takes a while on a full page): the text
+            // still shows at once, drawn with what lies under and over it in
+            // its box over the paper, its old letters covered, so typing never
+            // waits for the whole page (#4156).
+            let interim = !sess.fresh && shown_rev != Some(sess.bg_revision);
+            let Some((_, now)) = sess.checked_rev else {
+                ov.cached = None;
+                return;
+            };
+            let first = if interim {
+                sess.first_region.flatten()
+            } else {
+                None
+            };
+            let region = match (now, first) {
+                (Some(a), Some(b)) => a.union(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => {
+                    ov.cached = None;
+                    return;
+                }
+            };
+            let shape = sess.shape;
+            let bg_revision = sess.bg_revision;
+            self.render_overlay_region(
+                painter,
+                canvas_rect,
+                &mut ov,
+                doc,
+                region,
+                shape,
+                self.engine.revision(),
+                Some(bg_revision),
+                interim,
+                None,
+            );
+            return;
+        }
+        let instance = self.engine.instance();
+        let keep = ov.cached.as_ref().is_some_and(|c| {
+            // Typed on while the overlay stepped aside (the
+            // text's box reached an object above it): the page
+            // shown is still the one without the text, so the
+            // letters drawn last stay over it until the page
+            // with the text is drawn, or the text vanished
+            // meanwhile, a flicker at each step aside on a full
+            // page (#5814).
+            let typed_on = self.text_edit.as_ref().is_some_and(|te| {
+                te.shape == c.key.shape
+                    && self.engine.unchanged_except(c.key.shape, c.key.revision)
+            });
+            c.key.instance == instance
+                && c.key.page == self.page
+                && (c.key.revision == target_rev || typed_on)
+                && c.bg_revision.is_some()
+                && shown_rev == c.bg_revision
+        });
+        if keep {
+            let update = ov.cached.as_ref().and_then(|c| {
+                let te = self.text_edit.as_ref()?;
+                (te.shape == c.key.shape && c.key.revision != target_rev)
+                    .then_some((c.key.shape, c.page_rect, c.bg_revision))
+            });
+            if let Some((shape, prev_rect, bg_rev)) = update {
+                let mut region = prev_rect;
+                if let Some(now) = edit_overlay_region(self, doc, shape, None) {
+                    region = region.union(now);
+                }
+                if let Some((_, _, _, last)) = ov
+                    .last_rect
+                    .filter(|(inst, p, id, _)| *inst == instance && *p == self.page && *id == shape)
+                {
+                    region = region.union(last);
+                }
+                ov.last_rect = Some((instance, self.page, shape, region));
+                if !self.render_overlay_region(
+                    painter,
+                    canvas_rect,
+                    &mut ov,
+                    doc,
+                    region,
+                    shape,
+                    target_rev,
+                    bg_rev,
+                    true,
+                    Some(4 * 1024 * 1024),
+                ) {
+                    if let Some(c) = &ov.cached {
+                        self.paint_overlay_texture(painter, canvas_rect, c);
+                    }
+                }
+            } else if let Some(c) = &ov.cached {
+                self.paint_overlay_texture(painter, canvas_rect, c);
+            }
+            return;
+        }
+        if shown_rev == Some(target_rev) {
+            ov.cached = None;
+            ov.last_rect = None;
+            return;
+        }
+        // Keep a fallback overlay visible right after editing ends until the
+        // full-page background render catches up to `target_rev`.
+        if let Some(c) = ov.cached.as_mut().filter(|c| {
+            c.key.instance == instance
+                && c.key.page == self.page
+                && c.key.revision == target_rev
+                && self.text_edit.is_none()
+                && self.table_edit.is_none()
+        }) {
+            c.bg_revision = shown_rev;
+            let c = &*c;
+            self.paint_overlay_texture(painter, canvas_rect, c);
+            return;
+        }
+        let edit_target = if let Some(te) = self.text_edit.as_ref() {
+            let chain = self.is_linked_frame(te.shape).then(|| self.chain_of(te.shape));
+            Some((te.shape, chain))
+        } else {
+            self.table_edit.as_ref().map(|e| (e.shape, None))
+        };
+        let Some((shape, chain)) = edit_target else {
+            ov.cached = None;
+            ov.last_rect = None;
+            return;
+        };
+        let mut region = edit_overlay_region(self, doc, shape, chain.as_deref());
+        if let Some(prev) = ov
+            .cached
+            .as_ref()
+            .filter(|c| c.key.instance == instance && c.key.page == self.page && c.key.shape == shape)
+            .map(|c| c.page_rect)
+        {
+            region = Some(region.map_or(prev, |r| r.union(prev)));
+        }
+        if let Some(last) = ov
+            .last_rect
+            .filter(|(inst, p, id, _)| *inst == instance && *p == self.page && *id == shape)
+            .map(|(_, _, _, r)| r)
+        {
+            region = Some(region.map_or(last, |r| r.union(last)));
+        }
+        let Some(region) = region else {
+            ov.cached = None;
+            return;
+        };
+        ov.last_rect = Some((instance, self.page, shape, region));
+        self.render_overlay_region(
+            painter,
+            canvas_rect,
+            &mut ov,
+            doc,
+            region,
+            shape,
+            target_rev,
+            shown_rev,
+            true,
+            Some(4 * 1024 * 1024),
+        );
+    }
+}
+
+/// Visual region in page space for an edited shape when the isolated overlay
+/// session cannot be used (covered text, clip frames, effects, warped text,
+/// or table cells).
+fn shape_overlay_region(doc: &tracedraw_core::Document, id: ShapeId) -> Option<Rect> {
+    let s = doc.shape_on_page(id)?;
+    if !s.visible {
+        return None;
+    }
+    let finite = |r: Rect| r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite();
+    let mut region: Option<Rect> = None;
+    let mut merge = |r: Rect| {
+        if finite(r) {
+            region = Some(region.map_or(r, |acc| acc.union(r)));
+        }
+    };
+    if let Some(padded) = text_overlay_bounds(&s) {
+        merge(padded);
+    }
+    let vis = s.visual_bounds_with(&doc.symbols);
+    if finite(vis) {
+        merge(vis.inflate(2.0, 2.0));
+    }
+    if let Some(top) = doc.top_level_of(id).filter(|&t| t != id) {
+        if let Some(top_shape) = doc.find_shape(top) {
+            if !matches!(top_shape.kind, ShapeKind::ClipFrame { .. })
+                && (!top_shape.effects.is_empty() || top_shape.shadow.is_some())
+            {
+                let top_vis = top_shape.visual_bounds_with(&doc.symbols);
+                if finite(top_vis) {
+                    merge(top_vis.inflate(2.0, 2.0));
+                }
+            }
         }
     }
+    region
+}
+
+fn edit_overlay_region(
+    app: &App,
+    doc: &tracedraw_core::Document,
+    shape: ShapeId,
+    chain: Option<&[ShapeId]>,
+) -> Option<Rect> {
+    let ids = chain.unwrap_or(std::slice::from_ref(&shape));
+    let mut region: Option<Rect> = None;
+    for &id in ids {
+        if let Some(r) = shape_overlay_region(doc, id) {
+            let on_this_page = doc
+                .top_level_of(id)
+                .is_some_and(|top| app.page_layers().iter().any(|l| l.shapes.iter().any(|s| s.id == top)));
+            if on_this_page {
+                region = Some(region.map_or(r, |acc| acc.union(r)));
+            }
+        }
+    }
+    region
 }

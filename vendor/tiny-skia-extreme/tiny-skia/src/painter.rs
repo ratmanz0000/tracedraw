@@ -319,18 +319,14 @@ impl PixmapMut<'_> {
                 let single = paint.anti_alias
                     && paint.is_solid_color()
                     && tiler.position_for_contour(path_bounds);
-                let mut path = path.clone(); // TODO: avoid cloning
-                let mut paint = paint.clone();
-
+                let mut scratch = None;
                 for tile in tiler.take(if single { 1 } else { usize::MAX }) {
                     let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
+                    let Some(path) = path.tile_view(&mut scratch, Transform::identity(), ts) else {
+                        log::warn!("path transformation failed");
+                        return;
                     };
+                    let mut paint = paint.clone();
                     paint.shader.transform(ts);
 
                     let clip_rect = tile.size().to_screen_int_rect(0, 0);
@@ -350,17 +346,10 @@ impl PixmapMut<'_> {
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
                     if paint.anti_alias {
-                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path_aa::fill_path(path, fill_rule, &clip_rect, &mut blitter);
                     } else {
-                        scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path::fill_path(path, fill_rule, &clip_rect, &mut blitter);
                     }
-
-                    let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => return, // technically unreachable
-                    };
-                    paint.shader.transform(ts);
                 }
             } else {
                 let clip_rect = self.size().to_screen_int_rect(0, 0);
@@ -464,29 +453,15 @@ impl PixmapMut<'_> {
             }
 
             if let Some(tiler) = DrawTiler::new(self.width(), self.height()) {
-                let mut path = path.clone(); // TODO: avoid cloning
-                let mut paint = paint.clone();
-
-                if !transform.is_identity() {
-                    paint.shader.transform(transform);
-                    path = match path.transform(transform) {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
-                    };
-                }
-
+                let mut scratch = None;
                 for tile in tiler {
                     let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
+                    let Some(path) = path.tile_view(&mut scratch, transform, ts) else {
+                        log::warn!("path transformation failed");
+                        return;
                     };
+                    let mut paint = paint.clone();
+                    paint.shader.transform(transform);
                     paint.shader.transform(ts);
 
                     let mut subpix = match self.subpixmap(tile.to_int_rect()) {
@@ -498,14 +473,7 @@ impl PixmapMut<'_> {
                     // We're ignoring "errors" here, because `stroke_hairline` will return `None`
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
-                    Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, &mut subpix);
-
-                    let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => return,
-                    };
-                    paint.shader.transform(ts);
+                    Self::stroke_hairline(path, &paint, stroke.line_cap, submask, &mut subpix);
                 }
             } else {
                 let subpix = &mut self.as_subpixmap();

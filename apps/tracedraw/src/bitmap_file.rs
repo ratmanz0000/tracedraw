@@ -580,7 +580,7 @@ enum TiffInks {
 /// their alpha (an extra channel the file marks as alpha) and with any
 /// other extra channels (a picture's saved selections) left out.
 pub fn read_tiff_by_chunks(bytes: &[u8], max_pixels: u64) -> Option<ReadPicture> {
-    read_tiff_frame_by_chunks(bytes, max_pixels, 0)
+    read_tiff_frame_by_chunks(bytes, max_pixels, 0, &mut None)
 }
 
 /// The number of pictures (frames, pages) a TIFF holds (#5012): 1 for a
@@ -604,26 +604,43 @@ pub fn tiff_frame_count(bytes: &[u8]) -> usize {
     n
 }
 
+#[test]
+fn large_rgba_tiff_keeps_straight_alpha_and_dpi() {
+    use tiff::encoder::{colortype::RGBA8, Rational, TiffEncoder};
+    let mut file = std::io::Cursor::new(Vec::new());
+    let pixels = [17u8, 80, 201, 127].repeat(1024 * 1024);
+    {
+        let mut enc = TiffEncoder::new(&mut file).unwrap();
+        let mut img = enc.new_image::<RGBA8>(1024, 1024).unwrap();
+        img.resolution(tiff::tags::ResolutionUnit::Inch, Rational { n: 150, d: 1 });
+        img.write_data(&pixels).unwrap();
+    }
+    let (pic, dpi) = read_tiff_frame(file.get_ref(), 0).unwrap();
+    assert_eq!(dpi, Some((150.0, 150.0)));
+    assert!(pic.rgba.as_raw() == &pixels);
+    assert!(read_tiff_frame(&file.get_ref()[..12], 0).is_none());
+}
+
 /// Picture `frame` (0 the first) of a multi-picture TIFF (#5012): its
 /// pixels and colour mode, and the resolution it records (dots per inch
 /// across and down), read one strip or tile at a time.
 pub fn read_tiff_frame(bytes: &[u8], frame: usize) -> Option<(ReadPicture, Option<(f64, f64)>)> {
     let msb_first = lsb_first_tiff(bytes);
     let bytes = msb_first.as_deref().unwrap_or(bytes);
+    let mut dpi = None;
     let pic = read_tiff_frame_by_chunks(
         bytes,
         picture_pixel_budget(crate::files::picture_decode_limit()),
         frame,
+        &mut dpi,
     )?;
-    Some((pic, tiff_frame_dpi(bytes, frame)))
+    Some((pic, dpi))
 }
 
 /// The resolution picture `frame` of a TIFF records, dots per inch.
-fn tiff_frame_dpi(bytes: &[u8], frame: usize) -> Option<(f64, f64)> {
+fn tiff_frame_dpi(dec: &mut tiff::decoder::Decoder<std::io::Cursor<&[u8]>>) -> Option<(f64, f64)> {
     use tiff::decoder::ifd::Value;
     use tiff::tags::Tag;
-    let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)).ok()?;
-    dec.seek_to_image(frame).ok()?;
     let ratio = |v: Value| -> Option<f64> {
         match v {
             Value::Rational(n, d) if d != 0 => Some(n as f64 / d as f64),
@@ -655,7 +672,7 @@ fn tiff_frame_dpi(bytes: &[u8], frame: usize) -> Option<(f64, f64)> {
 }
 
 /// [`read_tiff_by_chunks`] for picture `frame` of the file.
-fn read_tiff_frame_by_chunks(bytes: &[u8], max_pixels: u64, frame: usize) -> Option<ReadPicture> {
+fn read_tiff_frame_by_chunks(bytes: &[u8], max_pixels: u64, frame: usize, dpi: &mut Option<(f64, f64)>) -> Option<ReadPicture> {
     use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
     use tiff::tags::Tag;
     let tiff_magic = [&b"II*\0"[..], b"MM\0*", b"II+\0", b"MM\0+"];
@@ -743,6 +760,33 @@ fn read_tiff_frame_by_chunks(bytes: &[u8], max_pixels: u64, frame: usize) -> Opt
     let (ow, oh) = (w, h);
     let out_len = usize::try_from(u64::from(ow) * u64::from(oh) * 4).ok()?;
     let mut out = vec![0u8; out_len];
+    *dpi = tiff_frame_dpi(&mut dec);
+    // Direct output only for straight RGBA. Other layouts require the
+    // sample conversion below, including associated alpha and CMYK.
+    if !planar && inks == TiffInks::Rgb && bits == 8 && samples == 4 && alpha
+        && !premultiplied && photometric == 2 && out_len >= 4 << 20
+    {
+        let workers = if cfg!(target_arch = "wasm32") { 1 } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        };
+        let decoded = if out_len <= 64 << 20 {
+            dec.read_image_bytes_parallel(&mut out, workers).is_ok()
+        } else {
+            let rows = (4 * 1024 * 1024 / (w as usize * 4)).max(1);
+            let mut reader = dec.window_reader();
+            out.chunks_mut(rows * w as usize * 4).enumerate().all(|(i, dst)| {
+                let y = (i * rows) as u32;
+                reader.read_window(0, y, w, (h - y).min(rows as u32), dst).is_ok()
+            })
+        };
+        if decoded {
+            return Some(ReadPicture {
+                rgba: image::RgbaImage::from_raw(w, h, out)?,
+                planes: None, mode: FileMode::Rgb, from_jpeg: false,
+            });
+        }
+        out.fill(0);
+    }
     let planar_cmyk = planar && inks == TiffInks::Cmyk;
     // Store the four ink planes in the output buffer until they can be
     // converted together. Only an extra alpha plane needs its own storage.

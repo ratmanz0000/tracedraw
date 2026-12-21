@@ -2,7 +2,7 @@
 //! shadows on the graphics card"). The renderer itself only draws on the
 //! CPU; the application may hand it a [`BlurAccelerator`] that blurs on
 //! the graphics card. It is asked only for renders shown on screen
-//! (`RenderOptions::draft`), never for exports, printing or Convert to
+//! (`RenderOptions::on_screen`), never for exports, printing or Convert to
 //! Bitmap, and it must give exactly the pixels the CPU gives, so the
 //! screen and the exported file always match. When it declines (no card,
 //! a layer too large for it, a lost device) the CPU does the work.

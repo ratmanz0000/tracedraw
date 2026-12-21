@@ -34,7 +34,7 @@ pub(super) const BLUR_DIRECT_DRAFT: i32 = 128;
 pub(super) const BLUR_DIRECT_FINE: i32 = 512;
 
 /// Most bytes of 8-bit scratch kept between blurs on one thread. A
-/// wider blur takes a temporary and does not hold the memory.
+/// wider blur uses a shared, memory-limited buffer.
 const QUALITY_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
 
 thread_local! {
@@ -65,67 +65,124 @@ pub(super) fn box_blur_passes_reuse(pm: &mut Pixmap, radius: i32, passes: usize)
     });
 }
 
-/// `f` with `len` zeroed bytes of blur scratch. Small and medium
-/// buffers stay on the thread; anything over [`QUALITY_SCRATCH_BYTES`]
-/// is taken and dropped so a single huge shadow does not pin memory.
-fn with_u8_scratch<T>(len: usize, f: impl FnOnce(&mut [u8]) -> T) -> T {
-    if len == 0 {
-        return f(&mut []);
+// One shared idle budget prevents a 4K shadow from leaving a full-size
+// buffer on every worker. No lock is held while painting or allocating.
+#[derive(Default)]
+struct IdleScratch {
+    bytes: Vec<u8>,
+    pixels: Vec<[u16; 4]>,
+    reduced: Vec<[u16; 4]>,
+    fields: Vec<f32>,
+}
+
+impl IdleScratch {
+    fn retained(&self) -> usize {
+        self.bytes.capacity()
+            .saturating_add(self.pixels.capacity().saturating_mul(8))
+            .saturating_add(self.reduced.capacity().saturating_mul(8))
+            .saturating_add(self.fields.capacity().saturating_mul(4))
     }
-    if len > QUALITY_SCRATCH_BYTES {
-        let mut tmp = Vec::new();
-        if tmp.try_reserve_exact(len).is_ok() {
-            tmp.resize(len, 0);
-            return f(&mut tmp);
+}
+
+static IDLE: std::sync::Mutex<IdleScratch> = std::sync::Mutex::new(IdleScratch {
+    bytes: Vec::new(),
+    pixels: Vec::new(),
+    reduced: Vec::new(),
+    fields: Vec::new(),
+});
+
+fn idle_cap() -> usize {
+    crate::render_memory::recent_headroom().map_or(0, |free| (free / 8).min(64 << 20))
+}
+
+pub(super) fn take_mask(w: u32, h: u32) -> Option<tiny_skia::Mask> {
+    let size = tiny_skia::IntSize::from_wh(w, h)?;
+    let len = (w as usize).checked_mul(h as usize)?;
+    let mut bytes = IDLE.try_lock().ok().map(|mut pool| std::mem::take(&mut pool.bytes)).unwrap_or_default();
+    bytes.clear();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    tiny_skia::Mask::from_vec(bytes, size)
+}
+
+pub(super) fn put_mask(mask: tiny_skia::Mask) {
+    let data = mask.take();
+    let cap = idle_cap();
+    if let Ok(mut pool) = IDLE.try_lock() {
+        if pool.bytes.is_empty() && data.capacity() <= cap.saturating_sub(pool.retained()) {
+            pool.bytes = data;
         }
-        // Last resort rather than skipping the blur.
-        return f(&mut vec![0_u8; len]);
     }
-    BLUR8.with(|cell| {
+}
+
+fn shared_scratch<T: Default + Copy, R>(
+    len: usize,
+    slot: fn(&mut IdleScratch) -> &mut Vec<T>,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    let cap = idle_cap();
+    let mut data = IDLE.try_lock().ok().map(|mut idle| {
+        let data = std::mem::take(slot(&mut idle));
+        if idle.retained() > cap {
+            *idle = IdleScratch::default();
+        }
+        data
+    }).unwrap_or_default();
+    let bytes = len.saturating_mul(std::mem::size_of::<T>());
+    if data.capacity() < len {
+        drop(data);
+        data = vec![T::default(); len];
+    } else {
+        data.resize(len, T::default());
+    }
+    let value = f(&mut data);
+    if bytes <= cap {
+        if let Ok(mut idle) = IDLE.try_lock() {
+            let size = data.capacity().saturating_mul(std::mem::size_of::<T>());
+            if size <= cap.saturating_sub(idle.retained()) {
+                *slot(&mut idle) = data;
+            }
+        }
+    }
+    value
+}
+
+// Both blur passes overwrite the complete scratch before reading it.
+fn blur_scratch<T: Default + Copy + 'static, R>(
+    len: usize,
+    local: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>,
+    slot: fn(&mut IdleScratch) -> &mut Vec<T>,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    let bytes = len.saturating_mul(std::mem::size_of::<T>());
+    let _held = crate::render_memory::track_scratch(bytes);
+    if bytes > QUALITY_SCRATCH_BYTES {
+        return shared_scratch(len, slot, f);
+    }
+    local.with(|cell| {
         let Ok(mut kept) = cell.try_borrow_mut() else {
-            return f(&mut vec![0_u8; len]);
+            return shared_scratch(len, slot, f);
         };
         if kept.len() < len {
             let additional = len - kept.len();
-            if kept.try_reserve_exact(additional).is_err() {
-                return f(&mut vec![0_u8; len]);
-            }
-            kept.resize(len, 0);
+            kept.reserve_exact(additional);
+            kept.resize(len, T::default());
         }
-        let kept = &mut *kept;
         f(&mut kept[..len])
     })
 }
 
-/// `f` with `len` zeroed 16-bit pixels of scratch, on the same terms
-/// as [`with_u8_scratch`] (a pixel is 8 bytes).
+pub(super) fn with_u8_scratch<T>(len: usize, f: impl FnOnce(&mut [u8]) -> T) -> T {
+    blur_scratch(len, &BLUR8, |idle| &mut idle.bytes, f)
+}
+
 fn with_u16_scratch<T>(len: usize, f: impl FnOnce(&mut [[u16; 4]]) -> T) -> T {
-    if len == 0 {
-        return f(&mut []);
-    }
-    let bytes = len.saturating_mul(8);
-    if bytes > QUALITY_SCRATCH_BYTES {
-        let mut tmp: Vec<[u16; 4]> = Vec::new();
-        if tmp.try_reserve_exact(len).is_ok() {
-            tmp.resize(len, [0; 4]);
-            return f(&mut tmp);
-        }
-        return f(&mut vec![[0_u16; 4]; len]);
-    }
-    BLUR16.with(|cell| {
-        let Ok(mut kept) = cell.try_borrow_mut() else {
-            return f(&mut vec![[0_u16; 4]; len]);
-        };
-        if kept.len() < len {
-            let additional = len - kept.len();
-            if kept.try_reserve_exact(additional).is_err() {
-                return f(&mut vec![[0_u16; 4]; len]);
-            }
-            kept.resize(len, [0; 4]);
-        }
-        let kept = &mut *kept;
-        f(&mut kept[..len])
-    })
+    blur_scratch(len, &BLUR16, |idle| &mut idle.pixels, f)
+}
+
+pub(super) fn with_distance_fields<T>(len: usize, f: impl FnOnce(&mut [f32]) -> T) -> T {
+    let _held = crate::render_memory::track_scratch(len.saturating_mul(4));
+    shared_scratch(len, |idle| &mut idle.fields, f)
 }
 
 /// A box blur of `radius` pixels and `passes` passes on `pm`, at the
@@ -168,8 +225,11 @@ pub(super) fn try_box_blur_reduced(
     let ku = k as u32;
     let (sw, sh) = (w.div_ceil(ku) as usize, h.div_ceil(ku) as usize);
     let n = sw * sh;
+    let _small_held = crate::render_memory::track_scratch(n.saturating_mul(8));
     let mut small: Vec<[u16; 4]> = {
-        let mut v: Vec<[u16; 4]> = Vec::new();
+        let mut v = IDLE.try_lock().ok()
+            .map(|mut pool| std::mem::take(&mut pool.reduced)).unwrap_or_default();
+        v.clear();
         if v.try_reserve_exact(n).is_err() {
             // Not enough memory for even the reduced picture: clamp.
             if let Some(source) = source {
@@ -216,6 +276,12 @@ pub(super) fn try_box_blur_reduced(
         }
     });
     upsample_u16(pm, &small, sw, sh, k, draft);
+    let cap = idle_cap();
+    if let Ok(mut pool) = IDLE.try_lock() {
+        if pool.reduced.is_empty() && small.capacity().saturating_mul(8) <= cap.saturating_sub(pool.retained()) {
+            pool.reduced = small;
+        }
+    }
     true
 }
 
@@ -333,7 +399,8 @@ fn upsample_u16(pm: &mut Pixmap, small: &[[u16; 4]], sw: usize, sh: usize, k: i3
     if draft {
         // Bilinear, the same places the old wide blur read, but from
         // 16 bits and dithered on the way down.
-        for y in 0..h {
+        let _ = crate::for_rows(dst, w * 4, None, &|y, dst| {
+            let y = y as usize;
             let fy = (y as f64 + 0.5) / kf - 0.5;
             let iy = fy.floor();
             let ty = fy - iy;
@@ -356,13 +423,14 @@ fn upsample_u16(pm: &mut Pixmap, small: &[[u16; 4]], sw: usize, sh: usize, k: i3
                     let bottom = p(x0, y1, c) * (1.0 - tx) + p(x1, y1, c) * tx;
                     *channel = top * (1.0 - ty) + bottom * ty;
                 }
-                let o = (y * w + x) * 4;
+                let o = x * 4;
                 dst[o..o + 4].copy_from_slice(&dither_to_u8(v, x, y));
             }
-        }
+        });
         return;
     }
-    for y in 0..h {
+    let _ = crate::for_rows(dst, w * 4, None, &|y, dst| {
+        let y = y as usize;
         let fy = (y as f64 + 0.5) / kf - 0.5;
         let (ys, ty) = taps(fy);
         let wy = catmull_rom(ty);
@@ -383,10 +451,10 @@ fn upsample_u16(pm: &mut Pixmap, small: &[[u16; 4]], sw: usize, sh: usize, k: i3
                     v[c] += wy[j] * row[c];
                 }
             }
-            let o = (y * w + x) * 4;
+            let o = x * 4;
             dst[o..o + 4].copy_from_slice(&dither_to_u8(v, x, y));
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -695,22 +763,23 @@ fn de_casteljau(c: [Point; 4]) -> ([Point; 4], [Point; 4]) {
     ([c[0], ab, abc, m], [m, bcd, cd, c[3]])
 }
 
-/// Cut `root` down to the pieces that reach `window`, each small
-/// enough to sample in at most [`MESH_LEAF_MAX_SUBDIVISIONS`] steps a
-/// side (or as deep as it can go). Pieces off the window are dropped
-/// from their box alone, in constant time.
-fn visible_leaves(root: CoonsPatch, window: MeshWindow, chord: f64) -> Vec<CoonsPatch> {
+// Keep global sampling statistics, but only retain parameter rectangles
+// that can contribute pixels. The control nets die with the traversal.
+#[derive(Default)]
+struct GridPlan {
+    visible: Vec<[f64; 4]>,
+    depth: u32,
+    ppu: f64,
+    ppv: f64,
+    area: f64,
+}
+
+fn visible_leaves(root: CoonsPatch, window: MeshWindow, chord: f64) -> GridPlan {
     let limit = MESH_LEAF_MAX_SUBDIVISIONS as f64 * chord;
     let mut stack = vec![root];
-    let mut leaves = Vec::new();
+    let mut plan = GridPlan::default();
     while let Some(p) = stack.pop() {
         if !p.finite() {
-            continue;
-        }
-        let Some((min_x, min_y, max_x, max_y)) = p.bbox() else {
-            continue;
-        };
-        if !window.hits(min_x, min_y, max_x, max_y) {
             continue;
         }
         let (u_span, v_span) = p.spans();
@@ -740,9 +809,17 @@ fn visible_leaves(root: CoonsPatch, window: MeshWindow, chord: f64) -> Vec<Coons
             }
             continue;
         }
-        leaves.push(p);
+        let du = p.u1 - p.u0;
+        let dv = p.v1 - p.v0;
+        plan.depth = plan.depth.max(p.depth);
+        plan.ppu = plan.ppu.max(u_span / du);
+        plan.ppv = plan.ppv.max(v_span / dv);
+        plan.area += du * dv;
+        if p.bbox().is_some_and(|(x, y, r, b)| window.hits(x, y, r, b)) {
+            plan.visible.push([p.u0, p.u1, p.v0, p.v1]);
+        }
     }
-    leaves
+    plan
 }
 
 /// A whole cell that needed no cut: the same even grid the renderer
@@ -831,54 +908,24 @@ pub(super) fn coons_cell_grids(
     // columns are being drawn, so a strip of a pan or an export samples
     // the same grid, and lands on the same points, as the whole picture
     // (#5923). The window only drops pieces when they are emitted.
-    let everywhere = MeshWindow::new(
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-        f64::INFINITY,
-        f64::INFINITY,
-    );
-    let leaves = visible_leaves(root, everywhere, chord);
-    if leaves.is_empty() {
+    let GridPlan { visible, depth, ppu, ppv, area } = visible_leaves(root, window, chord);
+    if visible.is_empty() {
         return;
     }
-    // A cell that stayed whole keeps the old even grid, chord for
-    // chord, with nothing else to work out.
-    if leaves.len() == 1 && leaves[0].depth == 0 {
-        let (u_span, v_span) = leaves[0].spans();
-        emit_uniform_grid(&top, &bottom, &left, &right, u_span, v_span, chord, &mut grid);
+    if depth == 0 {
+        emit_uniform_grid(&top, &bottom, &left, &right, ppu, ppv, chord, &mut grid);
         return;
     }
-    let depth = leaves.iter().map(|l| l.depth).max().unwrap_or(0);
     let tiles = 1_usize << depth;
-    // The most pixels a piece of this cell moves per step of `u` or
-    // `v`, so the shared grid is fine enough for the worst piece.
-    let mut ppu = 0.0_f64;
-    let mut ppv = 0.0_f64;
-    for leaf in &leaves {
-        let (u_span, v_span) = leaf.spans();
-        let du = (leaf.u1 - leaf.u0).abs();
-        let dv = (leaf.v1 - leaf.v0).abs();
-        if du > 1e-12 {
-            ppu = ppu.max(u_span / du);
-        }
-        if dv > 1e-12 {
-            ppv = ppv.max(v_span / dv);
-        }
-    }
     // Every piece boundary is a grid line at a multiple of the deepest
     // dyadic split. Rounding the full step count to a power of two would
     // oversample both axes even though the chord already sets the detail.
     let mut total_ku = finite_steps(ppu / chord).div_ceil(tiles) * tiles;
     let mut total_kv = finite_steps(ppv / chord).div_ceil(tiles) * tiles;
     // Trim a fully visible giant rather than fill memory.
-    let est: u64 = leaves
-        .iter()
-        .map(|l| {
-            let lu = (((l.u1 - l.u0) * total_ku as f64).round() as u64).max(1);
-            let lv = (((l.v1 - l.v0) * total_kv as f64).round() as u64).max(1);
-            lu.saturating_mul(lv)
-        })
-        .sum();
+    // All leaves are dyadic and both step counts are multiples of tiles.
+    // Their integer grid areas therefore sum exactly, including hidden leaves.
+    let est = (area * total_ku as f64 * total_kv as f64) as u64;
     if est > MESH_VERTEX_BUDGET as u64 {
         // Area is ku * kv, so the linear trim is the square root.
         let scale = ((MESH_VERTEX_BUDGET as f64) / (est as f64)).sqrt().clamp(0.0, 1.0);
@@ -886,22 +933,14 @@ pub(super) fn coons_cell_grids(
         total_kv = ((total_kv as f64 * scale) as usize / tiles).max(1) * tiles;
     }
     let mut samples = GridSamples::default();
-    for leaf in &leaves {
-        // A piece off the asked-for window is dropped; its neighbours
-        // still sample on the same shared grid.
-        let Some((min_x, min_y, max_x, max_y)) = leaf.bbox() else {
-            continue;
-        };
-        if !window.hits(min_x, min_y, max_x, max_y) {
-            continue;
-        }
+    for [u0, u1, v0, v1] in visible {
         // Piece boundaries are dyadic fractions with denominator a
         // power of two no deeper than `tiles`, so these products are
         // whole numbers.
-        let i0 = (leaf.u0 * total_ku as f64).round() as usize;
-        let i1 = (leaf.u1 * total_ku as f64).round() as usize;
-        let j0 = (leaf.v0 * total_kv as f64).round() as usize;
-        let j1 = (leaf.v1 * total_kv as f64).round() as usize;
+        let i0 = (u0 * total_ku as f64).round() as usize;
+        let i1 = (u1 * total_ku as f64).round() as usize;
+        let j0 = (v0 * total_kv as f64).round() as usize;
+        let j1 = (v1 * total_kv as f64).round() as usize;
         let ku = i1.saturating_sub(i0).clamp(1, total_ku);
         let kv = j1.saturating_sub(j0).clamp(1, total_kv);
         samples.emit(
@@ -1342,6 +1381,17 @@ mod tests {
     }
 
     #[test]
+    fn clipping_reduces_storage_without_changing_mesh_density() {
+        let (a, b, c, d) = warped_cell();
+        let plan = |w| visible_leaves(CoonsPatch::root(&a, &b, &c, &d), w, 0.01);
+        let all = plan(MeshWindow::new(-1e6, -1e6, 1e6, 1e6));
+        let corner = plan(MeshWindow::new(a.p0.x - 1., a.p0.y - 1., a.p0.x + 1., a.p0.y + 1.));
+        assert!(!corner.visible.is_empty() && corner.visible.len() < all.visible.len());
+        assert_eq!((corner.depth, corner.ppu, corner.ppv, corner.area),
+            (all.depth, all.ppu, all.ppv, all.area));
+    }
+
+    #[test]
     fn a_patch_off_the_window_is_not_sampled() {
         let cell = straight(Point::new(500.0, 500.0), Point::new(600.0, 600.0));
         let window = MeshWindow::new(-1.0, -1.0, 100.0, 100.0);
@@ -1380,7 +1430,6 @@ mod tests {
 
     #[test]
     fn a_zoomed_cell_shares_vertices_and_stays_crack_free() {
-        let (top, bottom, left, right) = warped_cell();
         // A 32,000 pixel cell, a 64 pixel window in the middle: the
         // old flat cap of 256 pieces a side could not keep the curves
         // smooth. The shared grid has to.

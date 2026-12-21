@@ -16,7 +16,7 @@
 //! seeded from the antialiased coverage, so a straight edge ramps
 //! smoothly instead of stepping.
 
-use tiny_skia::{FillRule, Mask, Path as SkPath, Transform};
+use tiny_skia::{FillRule, Path as SkPath, Transform};
 use tracedraw_core::geometry::{Affine, Point, Rect, Size};
 use tracedraw_core::style::{PatternPlacement, PatternTile};
 use tracedraw_core::Color;
@@ -209,7 +209,7 @@ impl Renderer<'_> {
         // Nothing of the path on the canvas: handled, nothing to draw.
         return true;
     };
-    let Some(mut mask) = Mask::new(rw, rh) else {
+    let Some(mut mask) = super::quality_blur_mesh::take_mask(rw, rh) else {
         return false;
     };
     note_scratch(rw, rh);
@@ -286,19 +286,14 @@ impl Renderer<'_> {
             let Some(slot) = out.get_mut(rx as usize + i) else {
                 continue;
             };
-            if !aa && cover == 255 {
-                // A hard mask and a whole pixel: the colour alone.
-                if let Some(np) = tiny_skia::ColorU8::from_rgba(
-                    (r * 255.0).round() as u8,
-                    (g * 255.0).round() as u8,
-                    (b * 255.0).round() as u8,
-                    255,
-                )
-                .premultiply()
-                .into()
-                {
-                    *slot = np;
-                }
+            if cover == 255 {
+                // Preserve the rounding of each sampling mode without reading the destination.
+                let byte = |v: f64| if aa {
+                    (v as f32 * 255.0).round() as u8
+                } else {
+                    (v * 255.0).round() as u8
+                };
+                *slot = tiny_skia::ColorU8::from_rgba(byte(r), byte(g), byte(b), 255).premultiply();
             } else {
                 blend_src_over(
                     slot,
@@ -311,13 +306,15 @@ impl Renderer<'_> {
         }
     };
     let pixels = self.pixmap.pixels_mut();
-    let start = ry as usize * pw as usize + rx as usize;
+    // row_fn indexes the complete scanline at rx + i.
+    let start = ry as usize * pw as usize;
     let end = start + rh as usize * pw as usize;
     let Some(region) = pixels.get_mut(start..end) else {
         return false;
     };
     // The enclosing render discards the target on cancellation.
     let _ = for_rows(region, pw as usize, self.cancel, &row_fn);
+    super::quality_blur_mesh::put_mask(mask);
     true
     }
 }
@@ -491,7 +488,7 @@ impl Renderer<'_> {
                 continue;
             }
             let (mw, mh) = ((x1 - x0) as u32, (y1 - y0) as u32);
-            let Some(mut mask) = Mask::new(mw, mh) else {
+            let Some(mut mask) = super::quality_blur_mesh::take_mask(mw, mh) else {
                 return false;
             };
             note_scratch(mw, mh);
@@ -538,9 +535,9 @@ impl Renderer<'_> {
             let Some(region) = pixels.get_mut(start..end) else {
                 return false;
             };
-            if for_rows(region, pw, self.cancel, &row_fn).is_none() {
-                return true;
-            }
+            let painted = for_rows(region, pw, self.cancel, &row_fn);
+            super::quality_blur_mesh::put_mask(mask);
+            if painted.is_none() { return true; }
         }
         true
     }
@@ -591,22 +588,17 @@ fn alpha_gradient(alpha: &[u8], w: usize, h: usize, x: usize, y: usize) -> (f64,
 /// the shorter of its own offset and a neighbour's offset plus the step
 /// to that neighbour, so offsets travel out from the seeded edge
 /// pixels. `forward` walks with the scan, `false` against it.
-fn sedt_pass(gx: &mut [f32], gy: &mut [f32], w: usize, h: usize, forward: bool) {
+fn sedt_pass(gx: &mut [f32], gy: &mut [f32], w: usize, h: usize, forward: bool, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<()> {
     const STEPS_F: [(isize, isize); 4] = [(-1, 0), (0, -1), (-1, -1), (1, -1)];
     const STEPS_B: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
     let steps = if forward { STEPS_F } else { STEPS_B };
-    let ys: Box<dyn Iterator<Item = usize>> = if forward {
-        Box::new(0..h)
-    } else {
-        Box::new((0..h).rev())
-    };
-    for y in ys {
-        let xs: Box<dyn Iterator<Item = usize>> = if forward {
-            Box::new(0..w)
-        } else {
-            Box::new((0..w).rev())
-        };
-        for x in xs {
+    for row in 0..h {
+        if crate::is_cancelled(cancel) {
+            return None;
+        }
+        let y = if forward { row } else { h - 1 - row };
+        for col in 0..w {
+            let x = if forward { col } else { w - 1 - col };
             let i = y * w + x;
             let (mut bx, mut by) = (gx[i], gy[i]);
             let mut bd = bx * bx + by * by;
@@ -630,6 +622,7 @@ fn sedt_pass(gx: &mut [f32], gy: &mut [f32], w: usize, h: usize, forward: bool) 
             gy[i] = by;
         }
     }
+    Some(())
 }
 
 // Invert the coverage of a unit square cut by a straight edge with
@@ -655,68 +648,89 @@ fn coverage_distance(coverage: f64, nx: f64, ny: f64) -> f64 {
 /// pixel lands on the nearest edge point at subpixel accuracy. The
 /// offsets are `f32` to halve the memory of a 1536 by 1536 grid; the
 /// seeds themselves are worked out in `f64`.
-pub(super) fn edge_distance_seeded(alpha: &[u8], w: usize, h: usize) -> Vec<f32> {
+pub(super) fn with_edge_distance<T>(
+    alpha: &[u8], w: usize, h: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    f: impl FnOnce(&[f32]) -> T,
+) -> Option<T> {
     const INF: f32 = 1e9;
-    let Some(n) = w.checked_mul(h) else {
-        return Vec::new();
-    };
-    if alpha.len() != n || w == 0 || h == 0 {
-        return vec![0.0; alpha.len()];
+    let n = w.checked_mul(h)?;
+    if crate::is_cancelled(cancel) || n != alpha.len() || n == 0 {
+        return None;
     }
-    let mut gx = vec![INF; n];
-    let mut gy = vec![INF; n];
-    let mut out = vec![0.0; n];
-    let mut any = false;
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let a = alpha[i];
-            if a == 0 {
-                continue;
-            }
-            let (ox, oy) = if a == 255 {
-                if x > 0 && alpha[i - 1] == 0 {
-                    (-0.5, 0.0)
-                } else if x + 1 < w && alpha[i + 1] == 0 {
-                    (0.5, 0.0)
-                } else if y > 0 && alpha[i - w] == 0 {
-                    (0.0, -0.5)
-                } else if y + 1 < h && alpha[i + w] == 0 {
-                    (0.0, 0.5)
-                } else {
+    super::quality_blur_mesh::with_distance_fields(n.checked_mul(3)?, |fields| {
+        let (gx, rest) = fields.split_at_mut(n);
+        let (gy, out) = rest.split_at_mut(n);
+        gx.fill(INF);
+        gy.fill(INF);
+        out.fill(0.0);
+        let mut any = false;
+        for y in 0..h {
+            if crate::is_cancelled(cancel) { return None; }
+            for x in 0..w {
+                let i = y * w + x;
+                let a = alpha[i];
+                if a == 0 {
                     continue;
                 }
-            } else {
-                let cov = f64::from(a) / 255.0;
-                let (dx, dy) = alpha_gradient(alpha, w, h, x, y);
-                let len = dx.hypot(dy);
-                if len > 1e-6 {
-                    let (nx, ny) = (dx / len, dy / len);
-                    let d = coverage_distance(cov, nx, ny);
-                    out[i] = d.max(0.0) as f32;
-                    (-nx * d, -ny * d)
+                let (ox, oy) = if a == 255 {
+                    if x > 0 && alpha[i - 1] == 0 {
+                        (-0.5, 0.0)
+                    } else if x + 1 < w && alpha[i + 1] == 0 {
+                        (0.5, 0.0)
+                    } else if y > 0 && alpha[i - w] == 0 {
+                        (0.0, -0.5)
+                    } else if y + 1 < h && alpha[i + w] == 0 {
+                        (0.0, 0.5)
+                    } else {
+                        continue;
+                    }
                 } else {
-                    out[i] = (cov - 0.5).max(0.0) as f32;
-                    (0.0, 0.0)
-                }
-            };
-            gx[i] = ox as f32;
-            gy[i] = oy as f32;
-            any = true;
+                    let cov = f64::from(a) / 255.0;
+                    let (dx, dy) = alpha_gradient(alpha, w, h, x, y);
+                    let len = dx.hypot(dy);
+                    if len > 1e-6 {
+                        let (nx, ny) = (dx / len, dy / len);
+                        let d = coverage_distance(cov, nx, ny);
+                        out[i] = d.max(0.0) as f32;
+                        (-nx * d, -ny * d)
+                    } else {
+                        out[i] = (cov - 0.5).max(0.0) as f32;
+                        (0.0, 0.0)
+                    }
+                };
+                gx[i] = ox as f32;
+                gy[i] = oy as f32;
+                any = true;
+            }
         }
-    }
-    if !any {
-        return out;
-    }
-    sedt_pass(&mut gx, &mut gy, w, h, true);
-    sedt_pass(&mut gx, &mut gy, w, h, false);
-    for (i, &a) in alpha.iter().enumerate() {
-        if a == 255 {
-            let d = (gx[i] * gx[i] + gy[i] * gy[i]).sqrt();
-            out[i] = if d >= INF { 0.0 } else { d };
+        if !any {
+            return Some(f(out));
         }
-    }
-    out
+        sedt_pass(gx, gy, w, h, true, cancel)?;
+        sedt_pass(gx, gy, w, h, false, cancel)?;
+        for (i, &a) in alpha.iter().enumerate() {
+            if a == 255 {
+                let d = (gx[i] * gx[i] + gy[i] * gy[i]).sqrt();
+                out[i] = if d >= INF { 0.0 } else { d };
+            }
+        }
+        Some(f(out))
+    })
+}
+
+#[cfg(test)]
+fn edge_distance_seeded(alpha: &[u8], w: usize, h: usize) -> Vec<f32> {
+    with_edge_distance(alpha, w, h, None, |field| field.to_vec())
+        .unwrap_or_else(|| vec![0.0; alpha.len()])
+}
+
+#[test]
+fn distance_scratch_does_not_leak_previous_coverage() {
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    assert!(with_edge_distance(&[0, 255, 0], 3, 1, Some(&cancel), |_| ()).is_none());
+    assert_eq!(edge_distance_seeded(&[0, 255, 0], 3, 1), vec![0.0, 0.5, 0.0]);
+    assert_eq!(edge_distance_seeded(&[0; 3], 3, 1), vec![0.0; 3]);
 }
 
 #[cfg(test)]
@@ -732,6 +746,24 @@ mod tests {
         pb.line_to(x0, y1);
         pb.close();
         pb.finish().expect("rect path")
+    }
+
+    #[test]
+    fn two_colour_mask_at_bottom_right_offsets_x_once() {
+        let mut pm = Pixmap::new(20, 12).unwrap();
+        let path = rect_path(9., 4., 20., 12.);
+        let mut renderer = Renderer {
+            #[cfg(not(target_arch = "wasm32"))]
+            road_strokes: None,
+            pixmap: &mut pm, screen: Affine::IDENTITY, zoom: 1.,
+            flags: crate::Flags::default(), symbols: &[], preview: None,
+            bounds: None, origin: (0, 0), cancel: None,
+        };
+        assert!(renderer.fill_two_color_direct(PatternTile::Checker, Color::BLACK, Color::BLACK,
+            &PatternPlacement::default(), Size::new(8., 8.), Affine::scale(8.), &path, FillRule::Winding));
+        for (i, px) in pm.pixels().iter().enumerate() {
+            assert_eq!(px.alpha(), if i % 20 >= 9 && i / 20 >= 4 { 255 } else { 0 });
+        }
     }
 
     #[test]

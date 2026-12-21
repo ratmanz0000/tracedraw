@@ -1,4 +1,4 @@
-//! Admission for large CPU pixel surfaces, not a budget for cached pictures.
+//! Admission for active CPU pixel surfaces and transient rendering storage.
 
 use std::sync::Mutex;
 use tiny_skia::{IntSize, Pixmap};
@@ -20,6 +20,17 @@ pub(crate) struct SurfaceReservation<'a> {
 }
 
 impl SurfaceBudget {
+    // Small surfaces skip the memory query only while their aggregate fits.
+    fn small(&self, bytes: usize) -> Option<SurfaceReservation<'_>> {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let total = held.checked_add(bytes)?;
+        if total >= LARGE_SURFACE {
+            return None;
+        }
+        *held = total;
+        Some(SurfaceReservation { budget: self, bytes })
+    }
+
     fn reserve(
         &self,
         bytes: usize,
@@ -34,19 +45,18 @@ impl SurfaceBudget {
         memory: impl FnOnce() -> Option<(usize, usize, usize)>,
         plan: impl FnOnce(Option<usize>) -> Option<(T, usize)>,
     ) -> Option<(T, SurfaceReservation<'_>)> {
-        let mut held = self.0.lock().ok()?;
-        // Query only on large allocations, with admissions serialized. Two
-        // workers must not both spend a snapshot taken before either reserves.
-        let available = memory().map(|(physical, commit, total)| {
+        // A system query may block. Serialize only the accounting, so an
+        // unrelated render can finish and release its reservation meanwhile.
+        let snapshot = memory();
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let available = snapshot.map(|(physical, commit, total)| {
             let headroom = (total / 16).clamp(MIN_HEADROOM, MAX_HEADROOM);
             physical.min(commit).saturating_sub(headroom).saturating_sub(*held)
         });
         let (result, bytes) = plan(available)?;
-        let bytes = match available {
-            Some(available) if bytes > available => return None,
-            Some(_) => bytes,
-            None => 0,
-        };
+        if available.is_some_and(|limit| bytes > limit) {
+            return None;
+        }
         *held = held.checked_add(bytes)?;
         Some((result, SurfaceReservation { budget: self, bytes }))
     }
@@ -55,14 +65,13 @@ impl SurfaceBudget {
 impl Drop for SurfaceReservation<'_> {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            if let Ok(mut held) = self.budget.0.lock() {
-                *held = held.saturating_sub(self.bytes);
-            }
+            let mut held = self.budget.0.lock().unwrap_or_else(|e| e.into_inner());
+            *held = held.saturating_sub(self.bytes);
         }
     }
 }
 
-/// Hold the large surface's reservation for the duration of its render.
+/// Hold the surface's reservation for the duration of its render.
 /// The OS snapshot can already include parts of another active render.
 /// Counting its reservation as well is conservative until that render ends.
 pub(crate) fn surface(
@@ -81,11 +90,11 @@ pub(crate) fn surface_bytes(width: u32, height: u32) -> Option<usize> {
 
 pub(crate) fn reserve(bytes: usize) -> Option<Option<SurfaceReservation<'static>>> {
     if bytes < LARGE_SURFACE {
-        return Some(None);
+        if let Some(guard) = SURFACES.small(bytes) {
+            return Some(Some(guard));
+        }
     }
-    SURFACES
-        .reserve(bytes, crate::image_cache::system_budget)
-        .map(Some)
+    SURFACES.reserve(bytes, crate::image_cache::system_budget_recent).map(Some)
 }
 
 /// Admit the final surface and the worst-case padded buffers for one batch.
@@ -99,14 +108,14 @@ pub(crate) fn reserve_band_batch(
     if largest_band == 0 || max_bands == 0 {
         return None;
     }
-    if largest_band
-        .checked_mul(max_bands)
+    if let Some(guard) = largest_band.checked_mul(max_bands)
         .and_then(|bands| output.checked_add(bands))
-        .is_some_and(|total| total < LARGE_SURFACE)
+        .filter(|&total| total < LARGE_SURFACE)
+        .and_then(|total| SURFACES.small(total))
     {
-        return Some((max_bands, None));
+        return Some((max_bands, Some(guard)));
     }
-    let (count, reservation) = SURFACES.reserve_plan(crate::image_cache::system_budget, |available| {
+    let (count, reservation) = SURFACES.reserve_plan(crate::image_cache::system_budget_recent, |available| {
         band_batch_plan(output, largest_band, max_bands, available)
     })?;
     Some((count, Some(reservation)))
@@ -130,10 +139,23 @@ fn band_batch_plan(
     Some((count, output.checked_add(largest_band.checked_mul(count)?)?))
 }
 
-pub(crate) fn headroom() -> Option<usize> {
-    let held = SURFACES.0.lock().ok()?;
-    let (physical, commit, _) = crate::image_cache::system_budget()?;
+/// Infallible filters already own their scratch. Charge it while in use
+/// without rejecting the effect or charging idle cache capacity twice.
+pub(crate) fn track_scratch(bytes: usize) -> Option<SurfaceReservation<'static>> {
+    SURFACES.reserve(bytes, || None)
+}
+
+fn remaining((physical, commit, _): (usize, usize, usize)) -> Option<usize> {
+    let held = SURFACES.0.lock().unwrap_or_else(|e| e.into_inner());
     Some(physical.min(commit).saturating_sub(*held))
+}
+
+pub(crate) fn recent_headroom() -> Option<usize> {
+    remaining(crate::image_cache::system_budget_recent()?)
+}
+
+pub(crate) fn headroom() -> Option<usize> {
+    remaining(crate::image_cache::system_budget()?)
 }
 
 /// The caller has already accounted for this allocation, either on its
@@ -141,9 +163,6 @@ pub(crate) fn headroom() -> Option<usize> {
 pub(crate) fn allocate(width: u32, height: u32) -> Option<Pixmap> {
     let size = IntSize::from_wh(width, height)?;
     let bytes = surface_bytes(width, height)?;
-    if bytes < LARGE_SURFACE {
-        return Pixmap::new(width, height);
-    }
     let mut data = Vec::new();
     data.try_reserve_exact(bytes).ok()?;
     data.resize(bytes, 0);
@@ -155,6 +174,31 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1 << 20;
+
+    #[test]
+    fn poisoned_accounting_still_releases_reservations() {
+        let budget = SurfaceBudget(Mutex::new(0));
+        let reservation = budget.small(1024).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = budget.0.lock().unwrap();
+            panic!("simulate an interrupted reservation");
+        });
+        drop(reservation);
+        assert_eq!(*budget.0.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(budget.small(1024).is_some());
+    }
+
+    #[test]
+    fn small_surfaces_share_the_threshold_and_release_without_a_snapshot() {
+        let budget = SurfaceBudget(Mutex::new(0));
+        let a = budget.small(20 * MIB).unwrap();
+        assert!(budget.small(12 * MIB).is_none());
+        let b = budget.reserve(12 * MIB, || None).unwrap();
+        assert_eq!(*budget.0.lock().unwrap(), 32 * MIB);
+        assert!(budget.reserve(1, || Some((96 * MIB, 96 * MIB, 1024 * MIB))).is_none());
+        drop((a, b));
+        assert_eq!(*budget.0.lock().unwrap(), 0);
+    }
 
     #[test]
     fn large_surfaces_cannot_spend_the_same_headroom_twice() {

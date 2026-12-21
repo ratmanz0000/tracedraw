@@ -1223,6 +1223,7 @@ fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Optio
     }
     let offset = seed.offset * seed.ppp;
     Some(super::RenderOptions {
+        on_screen: true,
         // The drag overlay and the cached CPU surface can have different
         // backgrounds. Match the surface that will receive the patch.
         width, height, paper: !seed.quality.transparent_base,

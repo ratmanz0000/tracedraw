@@ -543,7 +543,7 @@ impl Worker {
                 ctx.request_repaint();
                 continue;
             }
-            let preserved = anchors.before_write(&mut self.viewport, &self.device, &self.queue, c);
+            let preserved = anchors.before_write(&mut self.viewport, &self.device, c);
             let allow_bands = self.scene.allow_parallel_bands(c.zoom)
                 && crate::raster::allow_spare_scene(ctx);
             let before_render = sent.map(|t| t.elapsed().as_micros());
@@ -593,41 +593,6 @@ impl Worker {
         }
         self.viewport
     }
-}
-
-// Compatibility with the pinned library until it exposes texture handoff.
-// Inherent methods and constants take precedence over this trait.
-#[allow(dead_code)]
-trait LegacyViewport {
-    const DETACH_OUTPUT: bool = false;
-    fn detach_output(&mut self, _: &wgpu::Device, _: &wgpu::Texture) -> bool {
-        false
-    }
-}
-impl LegacyViewport for Viewport {}
-
-// Only older renderers need to copy. Keep the displayed image immutable
-// while a worker rewrites the old viewport slot.
-fn snapshot_output(
-    device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Texture,
-) -> Option<wgpu::Texture> {
-    if !src.usage().contains(wgpu::TextureUsages::COPY_SRC) {
-        return None;
-    }
-    let dst = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Retained map output"),
-        size: src.size(),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: src.format(),
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
-    queue.submit([encoder.finish()]);
-    Some(dst)
 }
 
 // Slots 0 and 1 belong to the viewport. Before a third distinct camera
@@ -686,7 +651,7 @@ impl ReturnAnchors {
     }
 
     fn before_write(
-        &mut self, viewport: &mut Viewport, device: &wgpu::Device, queue: &wgpu::Queue, target: Camera,
+        &mut self, viewport: &mut Viewport, device: &wgpu::Device, target: Camera,
     ) -> Option<(Camera, usize, wgpu::Texture)> {
         let (old, src) = self.live.get(self.next)?.as_ref()?;
         if self.live.iter().flatten().any(|(c, _)| *c == target)
@@ -702,16 +667,13 @@ impl ReturnAnchors {
             return None;
         }
         let (index, entry) = self.saved.iter_mut().enumerate().find(|(_, e)| e.is_none())?;
-        let dst = if Viewport::DETACH_OUTPUT {
-            if !viewport.detach_output(device, src) {
-                return None;
-            }
-            src.clone()
-        } else {
-            snapshot_output(device, queue, src)?
-        };
-        *entry = Some((*old, dst.clone()));
-        Some((*old, index + 2, dst))
+        // Require the pinned viewport's ownership transfer. A stale handle
+        // cannot protect a slot and must never become a saved return image.
+        if !viewport.detach_output(device, src) {
+            return None;
+        }
+        *entry = Some((*old, src.clone()));
+        Some((*old, index + 2, src.clone()))
     }
 }
 
@@ -1195,20 +1157,12 @@ impl Canvas {
         let Some(slot) = s.ids.iter().position(|entry| {
             entry.as_ref().is_some_and(|(id, _)| *id == front)
         }) else { return };
-        let mut protected = None;
-        if slot < 2 {
-            let Some((_, binding)) = s.ids.get_mut(slot).and_then(Option::as_mut) else { return };
-            let src = binding.texture();
-            if Viewport::DETACH_OUTPUT {
-                protected = Some(src.clone());
-            } else {
-                let Some(frozen) = snapshot_output(&s.state.device, &s.state.queue, src) else { return };
-                *binding = frozen.create_view(&Default::default());
-                s.state.renderer.write().update_egui_texture_from_wgpu_texture(
-                    &s.state.device, binding, wgpu::FilterMode::Linear, front,
-                );
-            }
-        }
+        let protected = if slot < 2 {
+            let Some((_, binding)) = s.ids.get(slot).and_then(Option::as_ref) else { return };
+            Some(binding.texture().clone())
+        } else {
+            None
+        };
         let Some(viewport) = s.retired.take() else { return };
         s.requests = mpsc::channel().0;
         self.1 = Some(Transfer {

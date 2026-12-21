@@ -310,14 +310,8 @@ fn halftone_with_tile_size(pic: &mut Pixmap, p: &Params, tile_side: usize, whole
         return;
     }
 
-    // The halo must sample the unchanged source across tile boundaries. A
-    // single snapshot is cheaper than keeping every screen's whole grid.
-    let len = pic.data().len();
-    let mut source = Vec::new();
-    if len > SOURCE_BYTES || source.try_reserve_exact(len).is_err() {
-        return;
-    }
-    source.extend_from_slice(pic.data());
+    // Validate all grids and reserve their peak storage before modifying
+    // any pixels. Only rows needed by the next halo need to survive a write.
     let coordinate = p
         .origin
         .0
@@ -326,14 +320,53 @@ fn halftone_with_tile_size(pic: &mut Pixmap, p: &Params, tile_side: usize, whole
         .max(image.right.max(image.bottom) as f64);
     let halo = (2.0 * cell + 8.0 * f64::EPSILON * coordinate).ceil() as usize;
     let limit = CELL_BYTES / (screens.len() * std::mem::size_of::<Cell>());
+    let tile_at = |left: usize, top: usize| Region {
+        left,
+        top,
+        right: left.saturating_add(tile_side).min(image.right),
+        bottom: top.saturating_add(tile_side).min(image.bottom),
+    };
+    for screen in &mut screens {
+        let mut largest = 0;
+        for top in (0..image.bottom).step_by(tile_side) {
+            for left in (0..image.right).step_by(tile_side) {
+                let Some(grid) = screen.grid.within(tile_at(left, top)) else {
+                    return;
+                };
+                let Some(n) = grid.ni.checked_mul(grid.nj).filter(|&n| n <= limit) else {
+                    return;
+                };
+                largest = largest.max(n);
+            }
+        }
+        screen.cells.clear();
+        if screen.cells.try_reserve_exact(largest).is_err() {
+            return;
+        }
+    }
+    let stride = image.right * 4;
+    let rows = tile_side
+        .saturating_add(halo.saturating_mul(2))
+        .min(image.bottom);
+    let len = rows * stride;
+    let mut source = Vec::new();
+    if len > SOURCE_BYTES || source.try_reserve_exact(len).is_err() {
+        return;
+    }
+    let _held = crate::render_memory::track_scratch(len);
+    let mut start = 0;
+    let mut end = 0;
     for top in (0..image.bottom).step_by(tile_side) {
+        let band = tile_at(0, top).grow(halo, image);
+        if band.top > start {
+            source.copy_within((band.top - start) * stride.., 0);
+            source.truncate((end - band.top) * stride);
+        }
+        source.extend_from_slice(&pic.data()[end * stride..band.bottom * stride]);
+        start = band.top;
+        end = band.bottom;
         for left in (0..image.right).step_by(tile_side) {
-            let tile = Region {
-                left,
-                top,
-                right: (left + tile_side).min(image.right),
-                bottom: (top + tile_side).min(image.bottom),
-            };
+            let tile = tile_at(left, top);
             if prepare_screens(
                 &mut screens,
                 &source,
@@ -345,7 +378,6 @@ fn halftone_with_tile_size(pic: &mut Pixmap, p: &Params, tile_side: usize, whole
             )
             .is_none()
             {
-                pic.data_mut().copy_from_slice(&source);
                 return;
             }
             draw_region(pic, tile, &screens, p, cell, scale);
@@ -390,7 +422,8 @@ fn prepare_screens(
     let source = source.as_chunks::<4>().0;
     for y in input.top..input.bottom {
         let py = y as f64 + 0.5;
-        let row = source.get(y * width + input.left..y * width + input.right)?;
+        let offset = (y - input.top) * width;
+        let row = source.get(offset + input.left..offset + input.right)?;
         for (x, rgba) in (input.left..).zip(row) {
             let px = x as f64 + 0.5;
             let rgba = rgba.map(f64::from);
@@ -500,12 +533,16 @@ fn paint_dots(
     pic: &mut Pixmap,
     region: Region,
     cut: bool,
-    mut rgba_at: impl FnMut(f64, f64) -> [f64; 4],
+    rgba_at: impl Fn(f64, f64) -> [f64; 4] + Sync,
 ) {
     let stride = pic.width() as usize;
     let (pixels, _) = pic.data_mut().as_chunks_mut::<4>();
-    for y in region.top..region.bottom {
-        let Some(row) = pixels.get_mut(y * stride + region.left..y * stride + region.right) else {
+    let Some(rows) = pixels.get_mut(region.top * stride..region.bottom * stride) else {
+        return;
+    };
+    let draw_row = |dy: u32, row: &mut [[u8; 4]]| {
+        let y = region.top + dy as usize;
+        let Some(row) = row.get_mut(region.left..region.right) else {
             return;
         };
         for (x, pixel) in (region.left..).zip(row) {
@@ -527,6 +564,15 @@ fn paint_dots(
                 pixel[c] = (px_rgba[c].clamp(0.0, 1.0) * a * 255.0).round() as u8;
             }
             pixel[3] = (a * 255.0).round() as u8;
+        }
+    };
+    // Repeatedly starting workers for small fallback tiles costs more than
+    // the scan. Whole images can borrow spare slots from the renderer.
+    if (region.right - region.left) * (region.bottom - region.top) > TILE_SIDE * TILE_SIDE {
+        let _ = crate::for_rows(rows, stride, None, &draw_row);
+    } else {
+        for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+            draw_row(dy as u32, row);
         }
     }
 }
@@ -685,6 +731,29 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rolling_source_and_parallel_rows_keep_the_same_phase() {
+        let mut original = flat(267, 291, [17, 36, 68, 123]);
+        for (i, px) in original.data_mut().chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 119) as u8;
+        }
+        for mode in [0, 1] {
+            let p = Params {
+                cell: 3.25,
+                angle: 0.43,
+                ..params(mode)
+            };
+            let mut expected = original.clone();
+            let mut tiled = original.clone();
+            let mut whole = original.clone();
+            reference(&mut expected, &p);
+            halftone_with_tile_size(&mut tiled, &p, 39, 0);
+            halftone(&mut whole, &p);
+            assert!(expected.data() == tiled.data());
+            assert!(expected.data() == whole.data());
         }
     }
 

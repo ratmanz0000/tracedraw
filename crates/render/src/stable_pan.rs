@@ -74,7 +74,7 @@ impl Cache {
         let key = Key {
             x: tile(x, v.origin_x),
             y: tile(y, v.origin_y),
-            zoom: v.zoom.to_bits(),
+            zoom: super::pan_zoom_key(v.zoom),
             margin,
             flags: [opts.wireframe, opts.simulate_overprints, opts.complex_effects, opts.anti_alias, opts.draft, opts.paper],
             quality: opts.effective_draft_quality(),
@@ -179,7 +179,7 @@ impl Cache {
         });
         let protected = |key: &Key| {
             viewport.is_some_and(|[l, t, r, b]| {
-                key.zoom == v.zoom.to_bits()
+                key.zoom == super::pan_zoom_key(v.zoom)
                     && key.margin == margin
                     && key.flags == flags
                     && key.quality == quality
@@ -202,7 +202,7 @@ impl Cache {
         let key_at = |i: usize| Key {
             x: xs + (i as i64 % columns) * SIDE,
             y: ys + (i as i64 / columns) * SIDE,
-            zoom: v.zoom.to_bits(),
+            zoom: super::pan_zoom_key(v.zoom),
             margin,
             flags,
             quality,
@@ -211,7 +211,7 @@ impl Cache {
         let limit = if let Some([l, t, r, b]) = viewport {
             let span = |a: i64, b: i64| (b - 1).div_euclid(SIDE) - a.div_euclid(SIDE) + 1;
             let count = usize::try_from(span(l, r) * span(t, b)).ok()?;
-            let multiple = self.0.lock().ok()?.iter().any(|(k, _)| k.zoom != v.zoom.to_bits());
+            let multiple = self.0.lock().ok()?.iter().any(|(k, _)| k.zoom != super::pan_zoom_key(v.zoom));
             let available = if multiple && count > KEEP / 4 {
                 super::image_cache::system_budget_recent().map(|(ram, commit, _)| ram.min(commit))
             } else {
@@ -304,6 +304,10 @@ impl Cache {
         let (workers, _memory) = super::render_memory::reserve_band_batch(
             super::render_memory::surface_bytes(SIDE as u32, SIDE as u32)?, scratch, workers,
         )?;
+        let start = match start {
+            work_queue::Start::FirstInline if jobs > 1 => work_queue::Start::FirstConcurrent,
+            other => other,
+        };
         work_queue::run(jobs, workers, start, cancel, |i| {
             let key = match &pending {
                 Some(pending) => *pending.get(i)?,

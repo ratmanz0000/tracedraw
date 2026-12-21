@@ -61,7 +61,10 @@ pub(super) fn polygon(kind: &ShapeKind) -> Option<BezPath> {
                 PathEl::MoveTo(p) => path.move_to(map(p)),
                 PathEl::LineTo(p) => path.line_to(map(p)),
                 PathEl::ClosePath => path.close_path(),
-                _ => return None,
+                _ => {
+                    recycle_polygon(path);
+                    return None;
+                }
             }
         }
         Some(path)

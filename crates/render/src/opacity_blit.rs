@@ -29,32 +29,69 @@ pub(super) fn try_draw(dst: &mut Pixmap, src: &Pixmap, x: u32, y: u32, opacity: 
         }
     }
 
-    const BYTE_TO_FLOAT: f32 = 1.0 / 255.0;
+    // A sparse object can have a dense horizontal stroke. For those bands
+    // use the same SIMD sampler as the full-layer path, without a copy.
+    let paint = tiny_skia::PixmapPaint {
+        opacity,
+        ..Default::default()
+    };
     let stride = dst.width() as usize * 4;
-    let x = x as usize * 4;
-    for (src, dst) in src
-        .data()
-        .chunks_exact(w * 4)
-        .zip(dst.data_mut().chunks_exact_mut(stride).skip(y as usize))
-    {
-        for (src, dst) in src
-            .chunks_exact(4)
-            .zip(dst[x..x + w * 4].chunks_exact_mut(4))
+    for (i, band) in src.data().chunks(32 * w * 4).enumerate() {
+        let top = y as usize + i * 32;
+        let rows = band.len() / (4 * w);
+        if band.len() >= 16 * 1024 {
+            let samples = (0..32).filter(|&j| band[((2 * j + 1) * rows * w / 64) * 4 + 3] != 0);
+            if samples.take(12).count() == 12 {
+                if let Some(image) = tiny_skia::PixmapRef::from_bytes(band, w as u32, rows as u32) {
+                    dst.draw_pixmap(
+                        x as i32,
+                        top as i32,
+                        image,
+                        &paint,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                    continue;
+                }
+            }
+        }
+        let left = x as usize * 4;
+        for (src, dst) in band
+            .chunks_exact(w * 4)
+            .zip(dst.data_mut()[top * stride..].chunks_exact_mut(stride))
         {
-            if src[3] == 0 {
-                continue;
+            let dst = &mut dst[left..left + w * 4];
+            let (blocks, tail) = src.as_chunks::<16>();
+            let (out, remaining) = dst.as_chunks_mut::<16>();
+            for (block, target) in blocks.iter().zip(out) {
+                // Four alpha lanes in one unaligned, portable packed load.
+                const ALPHAS: u128 = 0xff00_0000_u128 * 0x00000001_00000001_00000001_00000001;
+                if u128::from_le_bytes(*block) & ALPHAS != 0 {
+                    blend(block, target, opacity);
+                }
             }
-            // Match tiny-skia's floating-point Nearest + SourceOver path,
-            // including its operation order and x86 nearest-even rounding.
-            let inv = 1.0 - (f32::from(src[3]) * BYTE_TO_FLOAT) * opacity;
-            for (dst, src) in dst.iter_mut().zip(src) {
-                let source = (f32::from(*src) * BYTE_TO_FLOAT) * opacity;
-                let backdrop = (f32::from(*dst) * BYTE_TO_FLOAT) * inv;
-                *dst = ((backdrop + source).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-            }
+            blend(tail, remaining, opacity);
         }
     }
     true
+}
+
+#[inline]
+fn blend(src: &[u8], dst: &mut [u8], opacity: f32) {
+    const BYTE_TO_FLOAT: f32 = 1.0 / 255.0;
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        if src[3] == 0 {
+            continue;
+        }
+        // Match tiny-skia's floating-point Nearest + SourceOver path,
+        // including its operation order and x86 nearest-even rounding.
+        let inv = 1.0 - (f32::from(src[3]) * BYTE_TO_FLOAT) * opacity;
+        for (dst, src) in dst.iter_mut().zip(src) {
+            let source = (f32::from(*src) * BYTE_TO_FLOAT) * opacity;
+            let backdrop = (f32::from(*dst) * BYTE_TO_FLOAT) * inv;
+            *dst = ((backdrop + source).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +137,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dense_band_and_sparse_tail_match_the_full_sampler() {
+        let mut src = Pixmap::new(193, 257).unwrap();
+        for (i, rgba) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            if (32..64).contains(&(i / 193)) || i % 101 == 0 {
+                rgba.copy_from_slice(&[17, 87, 138, 199]);
+            }
+        }
+        let mut dst = Pixmap::new(201, 265).unwrap();
+        dst.fill(tiny_skia::Color::WHITE);
+        let mut reference = dst.clone();
+        let paint = PixmapPaint {
+            opacity: 0.31,
+            ..Default::default()
+        };
+        reference.draw_pixmap(3, 5, src.as_ref(), &paint, Transform::identity(), None);
+        assert!(try_draw(&mut dst, &src, 3, 5, paint.opacity));
+        assert!(dst.data() == reference.data());
     }
 
     #[test]

@@ -1353,17 +1353,16 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
 
     // A warped text edited straight (Options > Text, #3010).
     let straight_text = app.straight_text_doc();
-    // Text being typed in place (#3904): the page beneath it stays at its
-    // clean revision while the edited text shape draws as a small overlay.
-    let text_bg = if without_picture.is_none()
+    let overlay_allowed = without_picture.is_none()
         && without_copies.is_none()
         && one_ink.is_none()
         && shadow_preview.is_none()
         && symbol_live.is_none()
-        && straight_text.is_none()
         && preview.is_none()
-        && app.node_drag_revision().is_none()
-    {
+        && app.node_drag_revision().is_none();
+    // Text being typed in place (#3904): the page beneath it stays at its
+    // clean revision while the edited text shape draws as a small overlay.
+    let text_bg = if overlay_allowed && straight_text.is_none() {
         app.prepare_edited_text_bg(painter.ctx(), rect)
     } else {
         app.text_edit_overlay.borrow_mut().suspend();
@@ -2057,7 +2056,7 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
             paint_zoom_page_border(app, doc, revision, painter, shown, paper);
         }
     }
-    app.paint_edited_text_overlay(painter, rect);
+    app.paint_edited_text_overlay(painter, rect, doc, revision, overlay_allowed);
     // A contour or shadow being dragged: the object alone, small, until
     // the page's picture shows the drag's latest state (D#4226).
     let shown_rev = app.raster.borrow().shown_revision();
@@ -7025,6 +7024,26 @@ pub(crate) struct MeshGridCache {
     zoom: f32,
     grids: std::collections::HashMap<tracedraw_core::ShapeId, Vec<MeshGridEdge>>,
     batches: std::collections::HashMap<tracedraw_core::ShapeId, kurbo::CubicBatch>,
+    wide: std::collections::HashMap<tracedraw_core::ShapeId, MeshEdgeIndex>,
+    hits: std::cell::RefCell<Vec<usize>>,
+}
+
+struct MeshEdgeIndex {
+    grid: kurbo::WideGrid<'static>,
+    space: tracedraw_core::geometry::GridSpace,
+    hull: kurbo::Rect,
+}
+
+impl MeshEdgeIndex {
+    fn new(bounds: &[kurbo::Rect]) -> Option<Self> {
+        // Small meshes already use CubicBatch's packed visibility masks.
+        if bounds.len() < 1024 { return None; }
+        let hull = bounds.iter().copied().reduce(|a, b| a.union(b))?;
+        let space = tracedraw_core::geometry::GridSpace::new(hull, bounds.len())?;
+        let grid = kurbo::WideGrid::from_vec(space.width,
+            bounds.iter().map(|&r| space.map(r)).collect())?;
+        Some(Self { grid, space, hull })
+    }
 }
 
 struct MeshGridEdge {
@@ -7049,6 +7068,7 @@ impl MeshGridCache {
                 .any(|s| s.id == *id && matches!(s.fill, tracedraw_core::Fill::Mesh(_)))
         });
         self.batches.retain(|id, _| self.grids.contains_key(id));
+        self.wide.retain(|id, _| self.grids.contains_key(id));
         let view = View {
             zoom: view.zoom,
             origin: Pos2::ZERO,
@@ -7060,6 +7080,7 @@ impl MeshGridCache {
             if mesh.nodes.is_empty() {
                 self.grids.remove(&shape.id);
                 self.batches.remove(&shape.id);
+                self.wide.remove(&shape.id);
                 continue;
             }
             let edges = self.grids.entry(shape.id).or_default();
@@ -7100,10 +7121,15 @@ impl MeshGridCache {
             // path for small grids and invalid imported coordinates.
             if changed {
                 self.batches.remove(&shape.id);
+                self.wide.remove(&shape.id);
                 if edges.len() >= 64 {
                     let curves: Vec<_> = edges.iter().map(|edge| edge.curve).collect();
                     if let Some(batch) = kurbo::CubicBatch::new(&curves) {
-                        self.batches.insert(shape.id, batch);
+                        if let Some(index) = MeshEdgeIndex::new(batch.bounds()) {
+                            self.wide.insert(shape.id, index);
+                        } else {
+                            self.batches.insert(shape.id, batch);
+                        }
                     }
                 }
             }
@@ -7126,7 +7152,9 @@ impl MeshGridCache {
                 painter.add(egui::Shape::line(points, stroke));
             }
         };
-        if let Some(batch) = self.batches.get(&id).filter(|_| self.zoom.is_finite() && self.zoom > 0.0) {
+        if self.zoom.is_finite() && self.zoom > 0.0
+            && (self.wide.contains_key(&id) || self.batches.contains_key(&id))
+        {
             let view = View { zoom: self.zoom, origin };
             let clip = painter.clip_rect();
             // Allow for antialiasing, stroke width and f32 screen rounding.
@@ -7134,9 +7162,20 @@ impl MeshGridCache {
                 + clip.min.x.abs() + clip.min.y.abs() + clip.max.x.abs() + clip.max.y.abs());
             let clip = clip.expand(pad);
             let area = kurbo::Rect::from_points(view.to_page(clip.min), view.to_page(clip.max));
-            for index in batch.visible_indices(area) {
-                if let Some(edge) = edges.get(index) {
-                    draw_edge(edge);
+            if let Some(index) = self.wide.get(&id) {
+                if area.abs().contains_rect(index.hull) {
+                    edges.iter().for_each(draw_edge);
+                } else if let Ok(mut hits) = self.hits.try_borrow_mut() {
+                    index.grid.query(index.space.map(area), &mut hits);
+                    for &i in hits.iter() {
+                        if let Some(edge) = edges.get(i) { draw_edge(edge); }
+                    }
+                } else {
+                    edges.iter().for_each(draw_edge);
+                }
+            } else if let Some(batch) = self.batches.get(&id) {
+                for index in batch.visible_indices(area) {
+                    if let Some(edge) = edges.get(index) { draw_edge(edge); }
                 }
             }
         } else {
@@ -8378,6 +8417,18 @@ mod tests {
         for zoom in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert!(mesh_edge_points(edge, &View { zoom, ..view }).is_empty());
         }
+    }
+
+    #[test]
+    fn wide_mesh_preserves_visible_edge_order_across_negative_coordinates() {
+        let bounds: Vec<_> = (0..2048).map(|i| {
+            let x = f64::from(i) - 1024.;
+            kurbo::Rect::new(x, -1., x + 1., 2.)
+        }).collect();
+        let index = super::MeshEdgeIndex::new(&bounds).unwrap();
+        let mut hits = Vec::new();
+        index.grid.query(index.space.map(kurbo::Rect::new(2.5, 1., -2.5, -1.)), &mut hits);
+        assert_eq!(hits, (1021..=1026).collect::<Vec<_>>());
     }
 
     #[test]

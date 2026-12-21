@@ -22,6 +22,7 @@ mod move_dependencies;
 enum HistoryState {
     Snapshot(Arc<Document>),
     Move(ShapeId, crate::Affine),
+    Moves(Vec<(ShapeId, crate::Affine)>),
     Group(Box<compact_group::Group>),
 }
 
@@ -29,7 +30,7 @@ impl HistoryState {
     fn target(&self) -> Option<ShapeId> {
         match self {
             Self::Move(id, _) => Some(*id),
-            Self::Snapshot(_) | Self::Group(_) => None,
+            Self::Snapshot(_) | Self::Group(_) | Self::Moves(_) => None,
         }
     }
 }
@@ -502,6 +503,77 @@ impl Engine {
         }
     }
 
+    fn moves_bytes(&self, capacity: usize) -> usize {
+        let base = self.compact_bytes();
+        if base == 0 {
+            return 0;
+        }
+        base + capacity * std::mem::size_of::<(ShapeId, crate::Affine)>()
+    }
+
+    // Translations commute with identity lookup. Save each original affine
+    // once, even if the same ID occurs in several commands.
+    fn try_moves(&mut self, label: &'static str, cmds: &[Command]) -> Result<bool> {
+        if cmds.is_empty() || !cmds.iter().all(|cmd| {
+            let Command::TransformShapes { shapes, transform } = cmd else {
+                return false;
+            };
+            let [a, b, c, d, x, y] = transform.as_coeffs();
+            !shapes.is_empty() && [a, b, c, d] == [1., 0., 0., 1.] && x.is_finite() && y.is_finite()
+        }) {
+            return Ok(false);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut moves = Vec::new();
+        {
+            let Ok(mut index) = self.move_dependencies.lock() else {
+                return Ok(false);
+            };
+            index.prepare(&self.doc, self.revision);
+            for cmd in cmds {
+                if let Command::TransformShapes { shapes, .. } = cmd {
+                    for &id in shapes {
+                        if !seen.insert(id) {
+                            continue;
+                        }
+                        let Ok((_, shape)) = self.doc.shape(id) else {
+                            return Ok(false);
+                        };
+                        if !index.allows(shape) {
+                            return Ok(false);
+                        }
+                        moves.push((id, shape.transform));
+                    }
+                }
+            }
+        }
+        let doc = self.doc_mut();
+        for cmd in cmds {
+            if let Err(err) = cmd.apply(doc) {
+                for (id, old) in moves {
+                    if let Ok(shape) = doc.shape_mut(id) {
+                        shape.transform = old;
+                    }
+                }
+                return Err(err);
+            }
+        }
+        self.undone_bytes = None;
+        self.undo.push(HistoryEntry {
+            label,
+            id: self.next_step,
+            bytes: self.moves_bytes(moves.capacity()),
+            other: HistoryState::Moves(moves),
+        });
+        self.next_step += 1;
+        self.finish_step();
+        self.single_shape_run = None;
+        if let Ok(index) = self.move_dependencies.get_mut() {
+            index.advance(self.revision);
+        }
+        Ok(true)
+    }
+
     /// A subsequent amendment or mixed group can change anything. Rebuild
     /// the state before the first compact step from the nearest later snapshot.
     fn expand_compact(&mut self, first: usize) {
@@ -518,6 +590,13 @@ impl Engine {
                 HistoryState::Move(id, transform) => {
                     if let Ok(s) = doc.shape_mut(*id) {
                         s.transform = *transform;
+                    }
+                }
+                HistoryState::Moves(moves) => {
+                    for &(id, old) in moves {
+                        if let Ok(shape) = doc.shape_mut(id) {
+                            shape.transform = old;
+                        }
                     }
                 }
                 HistoryState::Group(g) => g.swap(&mut doc),
@@ -590,6 +669,11 @@ impl Engine {
                 return Ok(());
             }
         }
+        if matches!(cmd, Command::TransformShapes { shapes, .. } if shapes.len() > 1)
+            && self.try_moves(label, std::slice::from_ref(cmd))?
+        {
+            return Ok(());
+        }
         let isolated = isolated_text_shape(&self.doc, cmd);
         let single = isolated.or_else(|| single_shape_paint_or_link(&self.doc, cmd));
         let palette_only = matches!(cmd, Command::SetDocumentPalette { .. });
@@ -658,7 +742,7 @@ impl Engine {
         {
             return Err(Error::SelectionQueryInBatch);
         }
-        if self.try_group(label, cmds) {
+        if self.try_group(label, cmds) || self.try_moves(label, cmds)? {
             return Ok(());
         }
         let before = Arc::clone(&self.doc);
@@ -777,6 +861,12 @@ impl Engine {
             self.record_run_for(single, palette_only, before_rev);
             return Ok(());
         }
+        if self.amend_paint(std::slice::from_ref(cmd))? {
+            self.revision += 1;
+            self.step_revision = self.revision;
+            self.record_run_for(single, palette_only, before_rev);
+            return Ok(());
+        }
         // The step keeps the drawing from before it; the change joins it.
         let mut doc = Document::clone(&self.doc);
         if let Some(ids) = self.ids_ahead.clone() {
@@ -798,6 +888,33 @@ impl Engine {
         self.step_revision = self.revision;
         self.record_run_for(single, palette_only, before_rev);
         Ok(())
+    }
+
+    // These commands only fail on missing targets and never change the
+    // target tree. Validate the whole amendment before the first write.
+    fn amend_paint(&mut self, cmds: &[Command]) -> Result<bool> {
+        for cmd in cmds {
+            match cmd {
+                Command::SetFill { shapes, .. }
+                | Command::SetStroke { shapes, .. }
+                | Command::PatchFill { shapes, .. }
+                | Command::PatchStroke { shapes, .. }
+                | Command::SetOpacity { shapes, .. }
+                | Command::SetLocked { shapes, .. } => {
+                    // A command already validates all its IDs before writing.
+                    if cmds.len() > 1 && shapes.iter().any(|id| self.doc.find_shape(*id).is_none()) {
+                        return Ok(false);
+                    }
+                }
+                Command::SetDocumentPalette { .. } | Command::SetDocumentPaletteNames { .. } => {}
+                _ => return Ok(false),
+            }
+        }
+        let doc = self.doc_mut();
+        for cmd in cmds {
+            cmd.apply(doc)?;
+        }
+        Ok(true)
     }
 
     fn path_for_isolated_amend(&self, cmd: &Command) -> Option<ShapeId> {
@@ -880,21 +997,23 @@ impl Engine {
                 return self.amend_isolated_shape(cmd, id);
             }
         }
-        let mut doc = Document::clone(&self.doc);
-        if let Some(ids) = self.ids_ahead.clone() {
-            doc.set_ids(ids);
+        if !self.amend_paint(cmds)? {
+            let mut doc = Document::clone(&self.doc);
+            if let Some(ids) = self.ids_ahead.clone() {
+                doc.set_ids(ids);
+            }
+            for c in cmds {
+                c.apply(&mut doc)?;
+            }
+            self.ids_ahead = None;
+            if !cmds.iter().all(Command::leaves_text_alone) {
+                doc.sync_linked_text(&self.doc);
+            }
+            if !cmds.iter().all(Command::preserves_shape_uids) {
+                doc.assign_uids(&mut self.uid_state);
+            }
+            self.doc = Arc::new(doc);
         }
-        for c in cmds {
-            c.apply(&mut doc)?;
-        }
-        self.ids_ahead = None;
-        if !cmds.iter().all(Command::leaves_text_alone) {
-            doc.sync_linked_text(&self.doc);
-        }
-        if !cmds.iter().all(Command::preserves_shape_uids) {
-            doc.assign_uids(&mut self.uid_state);
-        }
-        self.doc = Arc::new(doc);
         self.clear_redo();
         self.revision += 1;
         self.step_revision = self.revision;
@@ -973,6 +1092,20 @@ impl Engine {
         self.selection_result = None;
         let slot = match slot {
             HistoryState::Snapshot(doc) => doc,
+            HistoryState::Moves(moves) => {
+                let doc = self.doc_mut();
+                for (id, transform) in moves {
+                    if let Ok(shape) = doc.shape_mut(*id) {
+                        std::mem::swap(&mut shape.transform, transform);
+                    }
+                }
+                self.revision += 1;
+                self.single_shape_run = None;
+                if let Ok(index) = self.move_dependencies.get_mut() {
+                    index.advance(self.revision);
+                }
+                return;
+            }
             HistoryState::Group(g) => {
                 g.swap(self.doc_mut());
                 self.revision += 1;
@@ -1148,6 +1281,7 @@ impl Engine {
             let bytes = match &self.undo[i].other {
                 HistoryState::Snapshot(d) => self.bytes_of(&Arc::clone(d)),
                 HistoryState::Move(_, _) => self.compact_bytes(),
+                HistoryState::Moves(moves) => self.moves_bytes(moves.capacity()),
                 HistoryState::Group(g) => self.group_bytes(g),
             };
             self.undo[i].bytes = bytes;
@@ -1592,6 +1726,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refreshes_for_test(true), 1, "one mover refreshes a batch");
+    }
+
+    #[test]
+    fn compact_batch_moves_and_paint_amendments_are_atomic() {
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let a = e.new_shape_id();
+        let b = e.new_shape_id();
+        let missing = e.new_shape_id();
+        for id in [a, b] {
+            let shape = Shape::new(id, ShapeKind::Group { children: vec![] });
+            e.run(&Command::AddShape { layer, shape }).unwrap();
+        }
+        let ptr = |e: &Engine| e.document().pages[0].layers[0].shapes.as_ptr();
+        let base = ptr(&e);
+        let opacity = |id| Command::SetOpacity { shapes: vec![id], opacity: 0.5 };
+        assert!(e.amend_batch("Paint", &[opacity(a), opacity(missing)]).is_err());
+        assert_eq!(e.document().shape(a).unwrap().1.opacity, 1.);
+        e.amend_batch("Paint", &[opacity(a), opacity(b)]).unwrap();
+        assert_eq!(ptr(&e), base);
+        let delta = crate::Affine::translate((2., 3.));
+        let translate = |shapes| Command::TransformShapes { shapes, transform: delta };
+        e.run_batch("Move", &[translate(vec![a, b]), translate(vec![a])]).unwrap();
+        assert_eq!(ptr(&e), base);
+        assert_eq!(e.document().shape(a).unwrap().1.transform, delta * delta);
+        e.undo().unwrap();
+        for id in [a, b] {
+            let shape = e.document().shape(id).unwrap().1;
+            assert_eq!(shape.transform, crate::Affine::IDENTITY);
+            assert_eq!(shape.opacity, 0.5);
+        }
+        e.redo().unwrap();
+        assert_eq!(ptr(&e), base);
+        assert_eq!(e.document().shape(b).unwrap().1.transform, delta);
+        e.undo().unwrap();
+        e.undo().unwrap();
+        assert_eq!(e.document().shape(a).unwrap().1.opacity, 1.);
+        assert!(e.document().shape(b).is_err());
     }
 
     #[test]

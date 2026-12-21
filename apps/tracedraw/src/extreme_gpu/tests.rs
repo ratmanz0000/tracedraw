@@ -59,7 +59,7 @@ fn fill_stroke_order() {
 
         // A retained bridge must keep the original translucent pixels even
         // when the renderer cycles back to the same output slot.
-        if Viewport::DETACH_OUTPUT {
+        {
             let mut viewport = Viewport::new(&d, 64, 64).unwrap();
             let draw = |v: &mut Viewport, camera| {
                 v.render(&d, &q, (64, 64), camera, |s, w, h, c| scene.draw(s, w, h, c)).unwrap()

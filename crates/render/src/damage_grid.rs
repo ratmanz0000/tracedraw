@@ -1,17 +1,24 @@
 //! Reuse only numeric damage bounds across successive underlay snapshots.
 //! Every query still resolves positions against the current paint layers.
 use super::*;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, RwLock, Weak};
 use tracedraw_core::geometry::{GridSpace, WideGrid};
 
 /// A previous underlay can lend its numeric index without retaining a document.
 #[derive(Clone, Default)]
-pub struct DamageGrid(Arc<Mutex<Option<Entry>>>);
+pub struct DamageGrid(Arc<RwLock<Option<Entry>>>);
+
+#[cfg(test)]
+impl DamageGrid {
+    pub(super) fn can_publish(&self) -> bool {
+        self.0.try_write().is_ok()
+    }
+}
 
 struct Entry {
     document: Weak<Document>,
     page: PageId,
-    index: Option<PanIndex>,
+    index: Arc<Option<PanIndex>>,
 }
 
 impl Entry {
@@ -37,9 +44,12 @@ impl ProgressivePage {
         if let Some(index) = self.pan_index.get() {
             return f(Some(index));
         }
-        let guard = self.damage_grid.get().and_then(|g| g.0.try_lock().ok());
-        let entry = guard.as_deref().and_then(Option::as_ref);
-        f(entry.filter(|e| e.matches(self)).and_then(|e| e.index.as_ref()))
+        let snapshot = self.damage_grid.get().and_then(|grid| {
+            let guard = grid.0.try_read().ok()?;
+            let entry = guard.as_ref().filter(|e| e.matches(self))?;
+            Some(Arc::clone(&entry.index))
+        });
+        f(snapshot.as_deref().and_then(Option::as_ref))
     }
 
     pub(super) fn prepare_damage_grid(
@@ -60,17 +70,20 @@ impl ProgressivePage {
             return;
         }
         let grid = self.damage_grid.get_or_init(DamageGrid::default);
-        let Ok(mut slot) = grid.0.try_lock() else { return };
-        if slot.as_ref().is_some_and(|e| e.matches(self)) {
+        let Ok(mut slot) = grid.0.try_write() else { return };
+        if slot.as_ref().is_some_and(|e| e.index.is_some() && e.matches(self)) {
             return;
         }
-        let previous = slot.take().and_then(|e| e.index);
+        // Retain the old snapshot during validation. A successful sparse
+        // update is the commit point, even if the caller cancels just after it.
+        // Readers hold immutable snapshots. Reuse storage only when exclusive.
+        let previous = slot.as_mut().and_then(|e| Arc::get_mut(&mut e.index));
         let index = refresh(previous, layers, boxes, effects, extent, cancel);
-        if !is_cancelled(cancel) {
+        if index.is_some() || !is_cancelled(cancel) {
             *slot = Some(Entry {
                 document: Arc::downgrade(&self.document),
                 page: self.page,
-                index,
+                index: Arc::new(index),
             });
         }
     }
@@ -80,7 +93,7 @@ impl ProgressivePage {
 // casts, symbols and uncertain bounds on the original band_shapes path.
 // The grid stores no object IDs, pointers, or device-space coordinates.
 pub(super) fn refresh(
-    previous: Option<PanIndex>,
+    previous: Option<&mut Option<PanIndex>>,
     layers: &[PaintLayer<'_>],
     boxes: &PageBounds,
     effects: &[PaintPosition],
@@ -92,16 +105,22 @@ pub(super) fn refresh(
     if !(4096..=262_144).contains(&count) {
         return None;
     }
-    let (old, space, mut positions, mut always) = match previous {
+    let prior = previous.as_deref().and_then(Option::as_ref);
+    let old = match prior {
         Some(PanIndex { root: Some(PanTree::Grid { grid, space, positions }), always, .. }) => {
-            (Some(grid), space, positions, always)
+            Some((grid.bounds(), *space, positions, always))
         }
-        _ => (None, GridSpace::new(extent, count)?, Vec::with_capacity(count), Vec::new()),
+        _ => None,
     };
-    positions.clear();
-    always.clear();
-    let mut bounds = if old.is_none() { Vec::with_capacity(count) } else { Vec::new() };
-    let old_bounds = old.as_deref().map(WideGrid::bounds);
+    let space = match old {
+        Some((_, space, ..)) => space,
+        None => GridSpace::new(extent, count)?,
+    };
+    let mut positions = Vec::with_capacity(if old.is_none() { count } else { 0 });
+    let mut always = Vec::new();
+    let mut bounds = Vec::with_capacity(positions.capacity());
+    let mut indexed = 0;
+    let mut skipped = 0;
     let mut edits = Vec::new();
     let mut effects = effects.iter().copied().peekable();
     let mut seen = std::collections::HashSet::new();
@@ -116,12 +135,22 @@ pub(super) fn refresh(
             }
             let pos = (l, i);
             if effects.next_if_eq(&pos).is_some() || reach.is_none() {
-                always.push(pos);
+                if let Some((_, _, _, previous)) = old {
+                    if previous.get(skipped) != Some(&pos) {
+                        return None;
+                    }
+                } else {
+                    always.push(pos);
+                }
+                skipped += 1;
                 continue;
             }
             let rect = space.map(reach?);
-            if let Some(prior) = old_bounds {
-                let id = positions.len();
+            if let Some((prior, _, previous, _)) = old {
+                let id = indexed;
+                if previous.get(id) != Some(&pos) {
+                    return None;
+                }
                 if *prior.get(id)? != rect {
                     // A translation normally changes just one bound. A
                     // different layout should use the ordinary scan.
@@ -132,21 +161,33 @@ pub(super) fn refresh(
                 }
             } else {
                 bounds.push(rect);
+                positions.push(pos);
             }
-            positions.push(pos);
+            indexed += 1;
         }
     }
-    if always.len() > count / 4 || is_cancelled(cancel) {
+    if skipped > EFFECT_POSITIONS_KEPT || is_cancelled(cancel) {
         return None;
     }
-    let grid = if let Some(mut grid) = old {
-        if grid.bounds().len() != positions.len() || !grid.replace_many(&edits) {
+    if let Some((_, _, positions, always)) = old {
+        if positions.len() != indexed || always.len() != skipped {
             return None;
         }
-        grid
-    } else {
-        Box::new(WideGrid::from_vec(space.width, bounds)?)
-    };
+        let words = paint_order::layer_words(layers.iter().map(|l| l.shapes.len()));
+        let slot = previous?;
+        let prior = slot.as_mut()?;
+        let Some(PanTree::Grid { grid, .. }) = &mut prior.root else { return None };
+        // replace_many validates every edit before changing any cell.
+        if is_cancelled(cancel) || !grid.replace_many(&edits) {
+            return None;
+        }
+        prior.layer_words = words;
+        return slot.take();
+    }
+    let grid = Box::new(WideGrid::from_vec(space.width, bounds)?);
+    if is_cancelled(cancel) {
+        return None;
+    }
     Some(PanIndex {
         layer_words: paint_order::layer_words(layers.iter().map(|l| l.shapes.len())),
         root: Some(PanTree::Grid { grid, space, positions }),

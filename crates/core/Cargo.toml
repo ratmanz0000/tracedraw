@@ -22,3 +22,6 @@ zune-core = { version = "0.5", default-features = false }
 test-profiles = []
 # Scoped counters for the live contour rendering benchmark.
 effect-profile = []
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+i_overlay = { version = "9", features = ["allow_multithreading"] }

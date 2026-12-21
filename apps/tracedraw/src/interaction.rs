@@ -1318,6 +1318,27 @@ fn picking_keeps_order_and_invalidates_cached_rejections_after_edit() {
 }
 
 #[test]
+fn cold_pick_filters_scattered_objects_in_stack_order() {
+    let mut app = App::headless();
+    let mut hits = Vec::new();
+    for i in 0..PICK_BLOCK {
+        let x = match i {
+            0 | 31 => 0.,
+            _ if i % 2 == 0 => 500.,
+            _ => -500.,
+        };
+        let id = app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(x, 0., x + 20., 20.), radius: 0., corners: None,
+        }).unwrap();
+        if x == 0. { hits.push(id); }
+    }
+    hits.reverse();
+    let p = Point::new(0., 10.);
+    assert_eq!(app.pick_candidates(p, 0., false).map(|s| s.id).collect::<Vec<_>>(), hits);
+    assert_eq!(app.hits_at(p, false), hits);
+}
+
+#[test]
 fn pick_blocks_reject_distant_flat_shadows_but_keep_their_offset() {
     let mut app = App::headless();
     let mut ids = Vec::new();
@@ -1421,18 +1442,29 @@ impl App {
             .unwrap_or(UNBOUNDED_PICK)
     }
 
-    fn pick_block_bounds(&self, block: &[tracedraw_core::Shape]) -> (Option<Rect>, Option<Rect>) {
+    fn pick_block_bounds(
+        &self, block: &[tracedraw_core::Shape], area: Rect, shadows: bool, candidates: &mut u32,
+    ) -> (Option<Rect>, Option<Rect>) {
+        const _: () = assert!(PICK_BLOCK <= u32::BITS as usize);
         let mut bounds: Option<Rect> = None;
         let mut combined: Option<Rect> = None;
         let mut unknown_shadow = false;
         let mut unknown_object = false;
-        for s in block.iter().filter(|s| s.visible) {
+        for (slot, s) in block.iter().enumerate().filter(|(_, s)| s.visible) {
             let Some((b, cast)) = self.pick_reach(s) else {
                 // Prime the rest of this block too. A single unknown effect
                 // must not make grid promotion measure all its neighbours.
                 unknown_object = true;
                 continue;
             };
+            // These bounds are already hot on a cold search. Only the block
+            // union may be reused at a different pointer position.
+            let reach = if shadows { cast } else { Some(b) };
+            if reach.is_some_and(|r| r.x0 > area.x1 || r.x1 < area.x0
+                || r.y0 > area.y1 || r.y1 < area.y0)
+            {
+                *candidates &= !(1u32 << slot);
+            }
             bounds = Some(bounds.map_or(b, |prev| prev.union(b)));
             if let Some(c) = cast {
                 combined = Some(combined.map_or(c, |prev| prev.union(c)));
@@ -1544,19 +1576,21 @@ impl App {
                 };
                 let (back, front) = l.shapes.split_at(split);
                 let first = front.chunks(PICK_BLOCK).enumerate().rev()
-                    .filter(move |(i, block)| {
+                    .filter_map(move |(i, block)| {
                         if !enabled || matches!(mode, PickMode::Region | PickMode::Marquee) || block.len() < PICK_BLOCK {
-                            return true;
+                            return Some((block, u32::MAX));
                         }
-                        let Ok(mut cache) = self.pick_blocks.try_borrow_mut() else { return true };
-                        let key = (l.id, split / PICK_BLOCK + *i);
+                        let Ok(mut cache) = self.pick_blocks.try_borrow_mut() else { return Some((block, u32::MAX)) };
+                        let key = (l.id, split / PICK_BLOCK + i);
+                        let mut candidates = u32::MAX;
                         let (body, combined) = cache.bounds.entry(key)
-                            .or_insert_with(|| self.pick_block_bounds(block));
+                            .or_insert_with(|| self.pick_block_bounds(block, area, mode == PickMode::Shadow, &mut candidates));
                         let reach = if mode == PickMode::Shadow { *combined } else { *body };
-                        reach.is_none_or(|b| b.x0 <= area.x1 && b.x1 >= area.x0
-                            && b.y0 <= area.y1 && b.y1 >= area.y0)
+                        (candidates != 0 && reach.is_none_or(|b| b.x0 <= area.x1 && b.x1 >= area.x0
+                            && b.y0 <= area.y1 && b.y1 >= area.y0)).then_some((block, candidates))
                     })
-                    .flat_map(|(_, block)| block.iter().rev());
+                    .flat_map(|(block, mask)| block.iter().enumerate().rev()
+                        .filter_map(move |(i, shape)| (mask & (1u32 << i) != 0).then_some(shape)));
                 let rest = (!back.is_empty()).then_some(back).into_iter().flat_map(move |shapes| {
                     let hits = self.grid_hits(l.id, shapes, area, mode == PickMode::Marquee);
                     let count = hits.as_ref().map_or(shapes.len(), |v| v.len());

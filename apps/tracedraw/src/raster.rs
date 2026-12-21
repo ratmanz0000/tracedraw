@@ -2841,6 +2841,7 @@ impl Raster {
         let right = w.saturating_sub(x0 + rw).min(padding);
         let bottom = h.saturating_sub(y0 + rh).min(padding);
         let opts = RenderOptions {
+            on_screen: true,
             width: rw + left + right,
             height: rh + top + bottom,
             view: ViewTransform { origin_x: sub.origin_x + f64::from(left),
@@ -2996,6 +2997,7 @@ impl Raster {
         let views: Vec<RenderOptions> = parts
             .iter()
             .map(|&(x0, y0, pw, ph)| RenderOptions {
+                on_screen: true,
                 width: pw,
                 height: ph,
                 view: ViewTransform {
@@ -3126,6 +3128,7 @@ impl Raster {
         let views: Vec<RenderOptions> = parts
             .iter()
             .map(|&(x0, y0, pw, ph)| RenderOptions {
+                on_screen: true,
                 width: pw,
                 height: ph,
                 view: ViewTransform {
@@ -3672,9 +3675,9 @@ impl Raster {
         let texture = writable(&mut self.texture, &self.focus_stash)?;
         for (area, image) in updates {
             if area == [0, 0, w, h] {
-                texture.set(image, TextureOptions::LINEAR);
+                texture.set(image, CANVAS_FILTER);
             } else {
-                texture.set_partial([area[0], area[1]], image, TextureOptions::LINEAR);
+                texture.set_partial([area[0], area[1]], image, CANVAS_FILTER);
             }
         }
         self.key = Some(key.clone());
@@ -3704,6 +3707,7 @@ impl Raster {
         };
         let (w, h) = key.size;
         let opts = RenderOptions {
+            on_screen: true,
             width: w,
             height: h,
             view: vt,
@@ -3734,10 +3738,10 @@ impl Raster {
         let started = start_worker("canvas-move-layers", move || {
             drop(stale);
             let cancelled = || gives_up.load(std::sync::atomic::Ordering::Relaxed);
-            let rendered = tracedraw_render::render_move_snapshot_prepared(
+            let rendered = tracedraw_render::render_move_snapshot_cropped(
                 shared, page, &opts, &ids, &gives_up, prepared,
             );
-            let out = rendered.and_then(|planes| {
+            let out = rendered.and_then(|(planes, [x, y])| {
                 let convert = |pixmap: tiny_skia::Pixmap| {
                     if cancelled() { return None; }
                     try_to_image(&pixmap, None)
@@ -3747,6 +3751,7 @@ impl Raster {
                 let reach = painted_reach(&moved);
                 if reach == [0; 4] { return None; }
                 let moved = DragCrop::new(&base, moved, reach)?;
+                let reach = [reach[0] + x, reach[1] + y, reach[2] + x, reach[3] + y];
                 let upper = match planes.upper {
                     // Conservative bounds can leave a completely empty overlay.
                     // Avoid retaining and uploading a viewport of transparent pixels.
@@ -4260,6 +4265,58 @@ impl Raster {
             pixels: None,
         };
         self.key.as_ref() == Some(&want)
+    }
+
+    /// True when `Raster` already holds a plain render of `page` at `revision`
+    /// covering `rect` for `(view, ppp, complex_effects)` with no job in flight,
+    /// including wider desktop sheets (`pan_render_rect` / `fixed_sheet`).
+    pub fn covers_plain_picture(
+        &self,
+        revision: u64,
+        page: PageId,
+        view: &View,
+        rect: Rect,
+        ppp: f32,
+        complex_effects: bool,
+    ) -> bool {
+        if self.has_exact_plain_picture(revision, page, view, rect, ppp, complex_effects) {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.picture_failed || self.job.is_some() {
+                return false;
+            }
+            let draft = !self.strict_sharp
+                && self.shown_fine
+                && self.key.as_ref().is_some_and(|key| key.draft);
+            let want = Key {
+                revision,
+                page,
+                zoom: view.zoom,
+                ppp,
+                offset: view.origin - rect.min,
+                size: (1, 1),
+                draft,
+                quality: ViewQuality::current(draft, false, self.transparent_base),
+                preview: None,
+                wireframe: false,
+                simulate_overprints: false,
+                complex_effects,
+                proof: false,
+                focus: None,
+                pixels: None,
+            };
+            if let (Some(old), Some(area), Some(_)) = (&self.key, self.page_rect, &self.texture) {
+                if sharp_region(old, &want, area, view, ppp, rect).is_some() {
+                    return true;
+                }
+            }
+            if self.strict_sharp && self.ready_exact_pan(&want, view, ppp, rect).is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5015,6 +5072,7 @@ impl Raster {
             key = key.with_draft(false);
         }
         let opts = RenderOptions {
+            on_screen: true,
             width: w,
             height: h,
             view: vt,
@@ -5699,6 +5757,7 @@ impl Raster {
                 }
                 Some(since) if now - since >= BACKDROP_REST => {
                     let opts = RenderOptions {
+                        on_screen: true,
                         width: w,
                         height: h,
                         view: ViewTransform {
@@ -6170,7 +6229,7 @@ impl Raster {
             // These never count as exact coverage or trigger texture uploads.
             let mut append = |old: &Key, area, texture: &TextureHandle| {
                 if usable_scale(old.zoom) && old.same_but_view(key, true) {
-                    let at = view.rect_to_screen(area);
+                    let at = Self::align_piece(old, view.rect_to_screen(area), view, ppp);
                     if at.intersect(wanted).is_positive() && !ordinary.contains(&(texture.id(), at)) {
                         ordinary.push((texture.id(), at));
                     }
@@ -6290,7 +6349,11 @@ impl Raster {
         }
         Some((
             t.id(),
-            self.page_rect.map_or(screen, |r| view.rect_to_screen(r)),
+            match (self.key.as_ref(), self.page_rect) {
+                (Some(cur), Some(r)) => Self::align_piece(cur, view.rect_to_screen(r), view, cur.ppp),
+                (None, Some(r)) => view.rect_to_screen(r),
+                (_, None) => screen,
+            },
         ))
     }
 

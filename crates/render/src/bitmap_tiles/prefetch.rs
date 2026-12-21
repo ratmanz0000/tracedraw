@@ -149,7 +149,12 @@ fn wait_for_idle(
     // A busy viewport is temporary. Dropping its job here would suppress
     // retries for the same bounds until the cursor crosses a tile edge.
     while latest.load(Relaxed) == generation {
-        if readers.load(Relaxed) == 0 {
+        if readers.load(Relaxed) == 1 {
+            pause();
+            if latest.load(Relaxed) == generation && readers.load(Relaxed) <= 1 {
+                return true;
+            }
+        } else if readers.load(Relaxed) == 0 {
             return true;
         }
         pause();
@@ -237,7 +242,7 @@ fn worker() {
             if job.latest.load(Relaxed) != job.generation || EPOCH.load(Relaxed) != job.epoch {
                 break;
             }
-            if READERS.load(Relaxed) != 0 {
+            if READERS.load(Relaxed) > 1 {
                 continue;
             }
             let Some(pixels) = store.load_block(entry, size) else {
@@ -304,6 +309,7 @@ mod tests {
         }));
         assert_eq!(readers.load(Relaxed), 0);
         readers.store(1, Relaxed);
+        assert!(wait_for_idle(7, &latest, &readers, || {}));
         assert!(!wait_for_idle(7, &latest, &readers, || {
             latest.store(8, Relaxed);
             readers.store(0, Relaxed);

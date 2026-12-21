@@ -454,7 +454,7 @@ pub(super) fn resample_upright_fine(
     blend_mode: tiny_skia::BlendMode,
 ) -> bool {
     resample_upright_window(target, img, m, dst_rect, blend_mode,
-        [img.width(), img.height()], [0, 0])
+        [img.width(), img.height()], [0, 0], None)
 }
 
 // Compute the filter on the original grid. Only the final addresses are
@@ -467,6 +467,7 @@ pub(super) fn resample_upright_window(
     blend_mode: tiny_skia::BlendMode,
     source: [u32; 2],
     origin: [usize; 2],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> bool {
     // An upright map only: the other two coefficients are the turn
     // and the slant, and a hair of either is drawn transformed.
@@ -526,35 +527,56 @@ pub(super) fn resample_upright_window(
     let src_w = iw as usize;
     let dst_w = tw as usize;
     let ih_us = ih as usize;
+    let min_sy = rows.iter().map(|row| row.start).min().unwrap_or(0);
+    let max_sy = rows
+        .iter()
+        .map(|row| row.start.saturating_add(row.weights.len()))
+        .max()
+        .unwrap_or(0)
+        .min(ih_us);
+    let mid_h = max_sy.saturating_sub(min_sy);
+    if mid_h == 0 {
+        return true;
+    }
+    let (Some(start_byte), Some(end_byte)) = (
+        min_sy.checked_mul(src_w).and_then(|n| n.checked_mul(4)),
+        max_sy.checked_mul(src_w).and_then(|n| n.checked_mul(4)),
+    ) else {
+        return false;
+    };
+    let Some(src_slice) = src.get(start_byte..end_byte) else {
+        return false;
+    };
     // Two passes through a strip of columns at a time: the whole
     // intermediate picture of a page-sized enlarge would be larger
     // than the page itself, and a strip of 64 columns stays a few
-    // megabytes whatever the picture. The first pass resamples each
-    // source row to the strip's columns, the second walks those
-    // columns down the destination rows and lays them on the target.
-    // Two passes of a short kernel are far cheaper than a square
-    // kernel of the same reach, and the picture is upright so the
-    // axes do not mix.
+    // megabytes whatever the picture. The first pass resamples only
+    // the source rows needed by `rows` (`min_sy..max_sy`), the second
+    // walks those columns down the destination rows and lays them on
+    // the target.
     const STRIP: usize = 64;
+    // Every row is fully overwritten, including the narrower final strip.
+    let Some(mid_len) = STRIP.min(dw as usize).checked_mul(mid_h).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if crate::is_cancelled(cancel) { return false; }
+    let _mid_held = crate::render_memory::track_scratch(mid_len);
+    let mut mid = Vec::new();
+    if mid.try_reserve_exact(mid_len).is_err() {
+        return false;
+    }
+    mid.resize(mid_len, 0);
     let mut ok = true;
     for x0 in (0..dw as usize).step_by(STRIP) {
-        if !ok {
-            break;
+        if !ok || crate::is_cancelled(cancel) {
+            return false;
         }
         let strip = STRIP.min(dw as usize - x0);
-        let Some(mid_len) = strip.checked_mul(ih_us).and_then(|n| n.checked_mul(4)) else {
-            return false;
-        };
         let Some(this_strip) = cols.get(x0..x0 + strip) else {
             return false;
         };
-        let mut mid = Vec::new();
-        if mid.try_reserve_exact(mid_len).is_err() {
-            return false;
-        }
-        mid.resize(mid_len, 0);
         let mid_w = strip;
-        for (sy, row) in src.chunks_exact(src_w * 4).enumerate() {
+        for (sy, row) in src_slice.chunks_exact(src_w * 4).enumerate() {
             let Some(out_at) = sy.checked_mul(mid_w).and_then(|at| at.checked_mul(4)) else {
                 ok = false;
                 break;
@@ -595,7 +617,10 @@ pub(super) fn resample_upright_window(
                     if w == 0.0 {
                         continue;
                     }
-                    let sy = row_taps.start + n;
+                    let Some(sy) = (row_taps.start + n).checked_sub(min_sy) else {
+                        ok = false;
+                        break;
+                    };
                     let at = (sy * mid_w + dx) * 4;
                     let Some(px) = mid.get(at..at + 4) else {
                         ok = false;
@@ -1275,8 +1300,9 @@ mod tests {
         let mid = at(16)[0];
         assert!(mid > 40 && mid < 215, "middle of the step {mid}");
         for x in 0..32 {
-            let v = at(x)[0];
-            assert!(v <= 255, "brighter than white at {x}");
+            let [r, g, b] = at(x);
+            assert_eq!([g, b], [r, r], "unexpected colour at {x}");
+            assert_eq!(target.data()[(row * 32 + x) * 4 + 3], 255, "lost opacity at {x}");
         }
         // The step takes more than one pixel and less than eight.
         let mut change = 0;
@@ -1738,5 +1764,63 @@ mod tests {
             here,
             tiny_skia::BlendMode::SourceOver,
         ));
+    }
+
+    #[test]
+    fn reused_filter_buffer_keeps_a_partial_last_strip() {
+        let mut src = Pixmap::new(131, 5).unwrap();
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = (i % 193) as u8;
+            px.copy_from_slice(&[a, a / 2, 0, a]);
+        }
+        let mut dst = Pixmap::new(131, 5).unwrap();
+        let rect = tiny_skia::Rect::from_xywh(0., 0., 131., 5.).unwrap();
+        assert!(resample_upright_fine(&mut dst, &src, [1., 0., 0., 1., 0., 0.],
+            rect, tiny_skia::BlendMode::SourceOver));
+        let mut reference = Pixmap::new(131, 5).unwrap();
+        for (left, width) in [(0., 64.), (64., 64.), (128., 3.)] {
+            let clip = tiny_skia::Rect::from_xywh(left, 0., width, 5.).unwrap();
+            assert!(resample_upright_fine(&mut reference, &src, identity(),
+                clip, tiny_skia::BlendMode::SourceOver));
+        }
+        assert_eq!(dst.data(), reference.data());
+    }
+
+    #[test]
+    fn cropped_band_upright_resample_matches_full_target() {
+        let mut src = Pixmap::new(32, 32).expect("src");
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = ((i * 37) % 255) as u8;
+            px.copy_from_slice(&[v, 255 - v, (v / 2), 255]);
+        }
+        let mut full = Pixmap::new(24, 24).expect("full");
+        let m = [0.75, 0.0, 0.0, 0.75, 0.0, 0.0];
+        let full_rect = tiny_skia::Rect::from_ltrb(0.0, 0.0, 24.0, 24.0).expect("rect");
+        assert!(resample_upright_fine(
+            &mut full,
+            &src,
+            m,
+            full_rect,
+            tiny_skia::BlendMode::SourceOver,
+        ));
+        let band_y = 8u32;
+        let band_h = 8u32;
+        let mut band = Pixmap::new(24, band_h).expect("band");
+        let band_m = [0.75, 0.0, 0.0, 0.75, 0.0, -f64::from(band_y)];
+        let band_rect = tiny_skia::Rect::from_ltrb(0.0, -(band_y as f32), 24.0, 24.0 - band_y as f32).expect("band rect");
+        assert!(resample_upright_fine(
+            &mut band,
+            &src,
+            band_m,
+            band_rect,
+            tiny_skia::BlendMode::SourceOver,
+        ));
+        let row_bytes = 24usize * 4;
+        let y0 = band_y as usize;
+        let y1 = (band_y + band_h) as usize;
+        assert_eq!(
+            band.data(),
+            &full.data()[y0 * row_bytes..y1 * row_bytes]
+        );
     }
 }

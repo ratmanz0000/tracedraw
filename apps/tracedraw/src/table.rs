@@ -446,6 +446,7 @@ impl App {
         let Some(e) = self.table_edit.clone() else {
             return;
         };
+        self.note_overlay_edit_bounds(e.shape);
         let Some(s) = self.table_shape(e.shape) else {
             return;
         };

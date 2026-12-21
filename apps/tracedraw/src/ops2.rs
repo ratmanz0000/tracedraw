@@ -13,6 +13,21 @@ use tracedraw_core::{
     Color, Command, Fill, LeadingUnit, ShapeId, Stroke, TextSpan,
 };
 
+const REACH_BLOCK: usize = 256;
+
+pub(crate) struct ReachBlocks {
+    instance: u64,
+    revision: u64,
+    page: tracedraw_core::PageId,
+    blocks: Vec<Vec<Option<Rect>>>,
+}
+
+impl ReachBlocks {
+    fn bounds(&self) -> Option<Rect> {
+        self.blocks.iter().flatten().flatten().copied().reduce(|a, b| a.union(b))
+    }
+}
+
 type TextPathHit = (ShapeId, std::rc::Rc<BezPath>);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -301,11 +316,7 @@ impl App {
     pub fn drawing_reach_bounds(&self) -> Option<tracedraw_core::geometry::Rect> {
         let doc = self.doc();
         let page = doc.page(self.page).ok()?;
-        page.layers
-            .iter()
-            .flat_map(|l| l.shapes.iter())
-            .filter(|s| s.visible)
-            .map(|s| {
+        let measure = |shapes: &[Shape]| shapes.iter().filter(|s| s.visible).map(|s| {
                 let mut b = self.visual_bounds(s);
                 let r = effects_reach(s);
                 if r > 0.0 {
@@ -316,7 +327,31 @@ impl App {
                     None => b,
                 }
             })
-            .reduce(|a, b| a.union(b))
+            .reduce(|a, b| a.union(b));
+        let instance = self.engine.instance();
+        let revision = self.engine.revision();
+        let mut cache = self.reach_blocks.borrow_mut();
+        if let Some(old) = cache.as_mut().filter(|c| c.instance == instance && c.page == self.page) {
+            if old.revision == revision { return old.bounds(); }
+            // Only an isolated top-level move preserves all other blocks.
+            if let Some(change) = self.engine.move_change_since(old.revision) {
+                if let Some((li, layer)) = page.layers.iter().enumerate().find(|(_, l)| l.id == change.layer) {
+                    let block = change.index / REACH_BLOCK;
+                    if layer.shapes.get(change.index).is_some_and(|s| s.id == change.target) {
+                        if let Some(slot) = old.blocks.get_mut(li).and_then(|row| row.get_mut(block)) {
+                            *slot = measure(layer.shapes.chunks(REACH_BLOCK).nth(block)?);
+                            old.revision = revision;
+                            return old.bounds();
+                        }
+                    }
+                }
+            }
+        }
+        let blocks = page.layers.iter().map(|l| l.shapes.chunks(REACH_BLOCK).map(measure).collect()).collect();
+        let fresh = ReachBlocks { instance, revision, page: self.page, blocks };
+        let result = fresh.bounds();
+        *cache = Some(fresh);
+        result
     }
 
     /// As [`Self::drawing_bounds`], for the page `page`.
@@ -8214,6 +8249,24 @@ pub(crate) fn traced_shapes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backdrop_after_move_matches_a_fresh_scan() {
+        let mut app = App::headless();
+        let id = app.new_shape(ShapeKind::Ellipse {
+            rect: tracedraw_core::geometry::Rect::new(1., 2., 6., 7.), arc: None,
+        }).unwrap();
+        let initial = app.drawing_reach_bounds().unwrap();
+        for dx in [100., -100.] {
+            app.engine.run(&tracedraw_core::Command::TransformShapes {
+                shapes: vec![id], transform: tracedraw_core::geometry::Affine::translate((dx, 0.)),
+            }).unwrap();
+            let updated = app.drawing_reach_bounds().unwrap();
+            app.reach_blocks.borrow_mut().take();
+            assert_eq!(app.drawing_reach_bounds(), Some(updated));
+        }
+        assert_eq!(app.drawing_reach_bounds(), Some(initial));
+    }
+
     /// The explicit readable mirror command agrees with its button for
     /// both axes. Handle drags separately test flipped letters (#4588).
     #[test]

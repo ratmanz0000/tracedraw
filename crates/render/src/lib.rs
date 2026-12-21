@@ -55,12 +55,24 @@ mod stroke_preview;
 pub use road_strokes::StablePanGeometry;
 #[cfg(not(target_arch = "wasm32"))]
 mod stable_pan;
+
+// Ignore round-trip noise, keeping distinct pixel grids separate.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn pan_zoom_key(zoom: f64) -> u64 {
+    zoom.to_bits().saturating_add(128) >> 8
+}
+
+#[test]
+fn pan_zoom_round_trip_preserves_nearby_scales() {
+    assert_eq!(pan_zoom_key(1.0), pan_zoom_key(1.0 - f64::EPSILON));
+    assert_ne!(pan_zoom_key(1.0), pan_zoom_key(1.000001));
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod move_planes;
 #[cfg(not(target_arch = "wasm32"))]
 pub use move_planes::{
     MovePlanes, render_move_planes, render_move_planes_with_margin, render_move_snapshot,
-    render_move_snapshot_prepared, StationaryUnderlay,
+    render_move_snapshot_prepared, render_move_snapshot_cropped, StationaryUnderlay,
 };
 #[cfg(not(target_arch = "wasm32"))]
 mod work_queue;
@@ -77,7 +89,7 @@ mod quality_fills;
 pub use quality_bitmap_ssaa::{downsample_pixmap_box, Supersample};
 
 /// Available host bytes for additional render work after allowing for active
-/// large CPU pixel allocations. Not a GPU memory estimate. A fresh system
+/// CPU surfaces and scratch buffers. Not a GPU memory estimate. A fresh system
 /// query can block, so sample it away from interactive frame work.
 pub fn render_memory_headroom() -> Option<usize> {
     render_memory::headroom()
@@ -446,7 +458,7 @@ fn prepare_page_boxes(
 ) -> Option<PageBounds> {
     // Keep at most this many keys per prepared page. The font engine still
     // owns and budgets the actual glyph outlines.
-    const TEXT_KEYS_KEPT: usize = 128 * 1024;
+    const TEXT_KEYS_KEPT: usize = 256 * 1024;
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -569,7 +581,7 @@ fn prepare_page_boxes(
             let reach = walk(s, Affine::IDENTITY, &mut map, cancel, visible, symbols, borrowed, pan)?;
             if let Some(list) = &mut effects {
                 if s.visible && has_effect_reach(s) {
-                    if list.len() < (count / 4).min(65_536) {
+                    if list.len() < EFFECT_POSITIONS_KEPT {
                         list.push((layer_at, i));
                     } else {
                         effects = None;
@@ -778,6 +790,33 @@ fn bounds_walk(s: &Shape, parent: Affine, map: &mut PageBounds, symbols: &[trace
 /// its page number and contents fields filled in.
 type PaintLayer<'d> = std::borrow::Cow<'d, tracedraw_core::Layer>;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ResolvedLayers {
+    fields: std::sync::OnceLock<std::sync::Arc<tracedraw_core::document::DocumentFields>>,
+    layers: std::sync::OnceLock<Option<Vec<Option<tracedraw_core::Layer>>>>,
+}
+
+// The immutable document snapshot is the revision boundary. Resolve fields
+// once, retaining only layers with page-specific replacements.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_layers<'a>(doc: &'a std::sync::Arc<Document>, page: PageId, cache: &'a ResolvedLayers)
+    -> Option<Vec<PaintLayer<'a>>>
+{
+    use std::borrow::Cow;
+    let resolved = cache.layers.get_or_init(|| {
+        let fields = cache.fields.get_or_init(|| tracedraw_core::document::DocumentFields::for_snapshot(doc));
+        Some(doc.layers_drawn_for_snapshot(page, fields).ok()?.into_iter()
+            .map(|layer| match layer {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(layer) => Some(layer),
+            }).collect())
+    }).as_ref()?;
+    Some(doc.layers_for_page(page).ok()?.into_iter().filter(|layer| !layer.guides).zip(resolved)
+        .map(|(source, replacement)| Cow::Borrowed(replacement.as_ref().unwrap_or(source)))
+        .collect())
+}
+
 static FINE_EXPORT_RESAMPLING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
@@ -863,6 +902,8 @@ impl DraftQuality {
 
 #[derive(Clone)]
 pub struct RenderOptions {
+    /// Interactive canvas destination, independent of draft quality.
+    pub on_screen: bool,
     pub width: u32,
     pub height: u32,
     pub view: ViewTransform,
@@ -927,6 +968,7 @@ fn paper_pixels(at: Rect) -> Rect {
 impl Default for RenderOptions {
     fn default() -> Self {
         RenderOptions {
+            on_screen: false,
             width: 1,
             height: 1,
             view: ViewTransform {
@@ -950,7 +992,28 @@ impl Default for RenderOptions {
     }
 }
 
+#[test]
+fn canvas_destination_is_independent_of_draft_and_restores_export() {
+    let export = RenderOptions::default();
+    assert!(!export.on_screen);
+    for draft in [false, true] {
+        let canvas = RenderOptions { on_screen: true, draft, ..Default::default() };
+        let _guard = canvas.enter_destination();
+        assert!(accel::drawing_on_screen());
+        {
+            let _inner = export.enter_destination();
+            assert!(!accel::drawing_on_screen());
+        }
+        assert!(accel::drawing_on_screen());
+    }
+    assert!(!accel::drawing_on_screen());
+}
+
 impl RenderOptions {
+    fn enter_destination(&self) -> accel::OnScreen {
+        accel::on_screen(self.on_screen)
+    }
+
     fn effective_draft_quality(&self) -> DraftQuality {
         if self.draft && !self.wireframe {
             self.draft_quality.unwrap_or_else(DraftQuality::current)
@@ -1497,6 +1560,8 @@ pub fn page_has_draft_fills_with(doc: &Document, page: PageId, quality: DraftQua
 /// Reusable geometry for one immutable document snapshot and page.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ProgressivePage {
+    // Drop the weak field identity before releasing the document to compact Undo.
+    paint_layers: ResolvedLayers,
     document: std::sync::Arc<Document>,
     page: PageId,
     reach: std::sync::OnceLock<(bool, f64)>,
@@ -1508,7 +1573,6 @@ pub struct ProgressivePage {
     road_geometry: Option<StablePanGeometry>,
     road_strokes: std::sync::OnceLock<std::sync::Arc<road_strokes::PageStrokes>>,
     stroke_preview: std::sync::Mutex<Option<(u64, Option<std::sync::Arc<stroke_preview::PreviewStrokes>>)>>,
-    paint_layers: std::sync::OnceLock<Option<Vec<Option<tracedraw_core::document::Layer>>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1556,17 +1620,7 @@ impl ProgressivePage {
     }
 
     fn layers(&self) -> Option<Vec<PaintLayer<'_>>> {
-        use std::borrow::Cow;
-        let resolved = self.paint_layers.get_or_init(|| {
-            Some(self.document.layers_drawn_for_page(self.page).ok()?.into_iter()
-                .map(|layer| match layer {
-                    Cow::Borrowed(_) => None,
-                    Cow::Owned(layer) => Some(layer),
-                }).collect())
-        }).as_ref()?;
-        Some(self.document.layers_for_page(self.page).ok()?.into_iter().zip(resolved)
-            .map(|(source, replacement)| Cow::Borrowed(replacement.as_ref().unwrap_or(source)))
-            .collect())
+        snapshot_layers(&self.document, self.page, &self.paint_layers)
     }
 
     pub fn matches(&self, document: &Document, page: PageId) -> bool {
@@ -1838,7 +1892,7 @@ fn whole_zoom_keeps_prepared_layers_and_lens_pixels() {
         ).unwrap();
         let ProgressivePaint::Whole(actual) = result else { panic!("expected whole page") };
         assert_eq!(PAINT_RESOLVES.with(|n| n.get()), 0);
-        assert!(prepared.paint_layers.get().is_some());
+        assert!(prepared.paint_layers.layers.get().is_some());
         if work_queue::limit() >= 2 {
             assert!(prepared.bounds.get().is_some());
         }
@@ -2077,10 +2131,10 @@ pub fn visit_progressive_page(
     };
     let middle = |b: &(u32, u32, u32, u32)| (b.0 + b.1) / 2;
     bands.sort_by_key(|b| middle(b).abs_diff(first));
-    // Each worker can hold the padded band and its cropped result at once.
+    // Cropping reuses the padded band allocation.
     // Do not charge a full assembled image here: the visitor may stream rows.
     let mut workers = cores.min(bands.len() as u32);
-    let largest = bands.iter().map(|&(y0, y1, a, b)| (b - a) + (y1 - y0)).max()?;
+    let largest = bands.iter().map(|&(_, _, a, b)| b - a).max()?;
     let worker_bytes = render_memory::surface_bytes(w, largest)?;
     let _reservation = loop {
         if let Some(reservation) = worker_bytes.checked_mul(workers as usize)
@@ -2144,17 +2198,49 @@ pub fn visit_progressive_page(
         if cancelled() {
             return None;
         }
-        let mut rows = render_memory::allocate(w, y1 - y0)?;
-        let row = w as usize * 4;
-        let from = (y0 - ry0) as usize * row;
-        let len = (y1 - y0) as usize * row;
-        let src = part.data().get(from..from + len)?;
-        rows.data_mut().copy_from_slice(src);
-        drop(part);
+        let rows = crop_progressive_band(part, y0 - ry0, y1 - y0)?;
         band(y0, &rows)
     }, |()| Some(()))?;
     Some(ProgressivePaint::Bands)
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crop_progressive_band(part: Pixmap, top: u32, height: u32) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(part.width(), height)?;
+    if top == 0 && height == part.height() {
+        return Some(part);
+    }
+    if top.checked_add(height)? > part.height() {
+        return None;
+    }
+    let stride = part.width() as usize * 4;
+    let start = top as usize * stride;
+    let len = height as usize * stride;
+    let mut pixels = part.take();
+    if start != 0 {
+        pixels.copy_within(start..start + len, 0);
+    }
+    pixels.truncate(len);
+    Pixmap::from_vec(pixels, size)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn progressive_band_crop_reuses_pixels_and_keeps_row_order() {
+    let mut part = Pixmap::new(3, 6).expect("pixmap");
+    for (i, pixel) in part.data_mut().chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(&[i as u8, 0, 0, 255]);
+    }
+    for (top, height) in [(0, 6), (0, 4), (1, 3), (2, 4)] {
+        let input = part.clone();
+        let allocation = input.data().as_ptr();
+        let output = crop_progressive_band(input, top, height).expect("valid rows");
+        assert_eq!(output.data().as_ptr(), allocation);
+        assert_eq!(output.data(), &part.data()[(top * 12) as usize..((top + height) * 12) as usize]);
+    }
+    assert!(crop_progressive_band(part, 4, 3).is_none());
+}
+
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
@@ -2209,6 +2295,7 @@ thread_local! {
 /// unchanged view. Upper objects are still composited into that destination.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DragBackdrop {
+    resolved: ResolvedLayers,
     doc: std::sync::Arc<Document>,
     page: PageId,
     opts: RenderOptions,
@@ -2223,6 +2310,7 @@ pub struct DragBackdrop {
 impl DragBackdrop {
     pub fn new(doc: std::sync::Arc<Document>, page: PageId, opts: &RenderOptions) -> Self {
         Self {
+            resolved: Default::default(),
             doc,
             page,
             opts: opts.clone(),
@@ -2245,6 +2333,7 @@ impl DragBackdrop {
             && old.simulate_overprints == opts.simulate_overprints
             && old.complex_effects == opts.complex_effects
             && old.anti_alias == opts.anti_alias
+            && old.on_screen == opts.on_screen
             && old.draft == opts.draft
             && old.effective_draft_quality() == opts.effective_draft_quality()
             && old.smooth_bitmaps == opts.smooth_bitmaps
@@ -2282,7 +2371,7 @@ impl DragBackdrop {
             if preview.shapes.is_empty() || preview.shapes.contains(&ShapeId(0)) || self.opts.focus.is_some() {
                 return None;
             }
-            let layers = self.doc.layers_drawn_for_page(self.page).ok()?;
+            let layers = snapshot_layers(&self.doc, self.page, &self.resolved)?;
             let mut count = 0;
             let mut bitmap = false;
             for shape in layers.iter().filter(|l| l.visible).flat_map(|l| &l.shapes) {
@@ -4280,6 +4369,10 @@ fn render_page_in_bands_with_backdrop(
     }
     let layers = match prepared {
         Some(snapshot) => snapshot.layers()?,
+        None if backdrop.is_some() => {
+            let saved = backdrop?;
+            snapshot_layers(&saved.doc, saved.page, &saved.resolved)?
+        }
         None => doc.layers_drawn_for_page(page).ok()?,
     };
     let shared = if backdrop.is_none() && !is_cancelled(cancel) && opts.focus.is_none() {
@@ -4425,8 +4518,13 @@ fn render_page_in_bands_with_backdrop(
     let mut out = render_memory::allocate(output_width, end_row - start_row)?;
     let row = output_width as usize * 4;
     let mut remaining = out.data_mut();
-    let cpu = work_queue::admit(per_batch, cancel)?;
-    let per_batch = cpu.count();
+    // A nested renderer may already own the last slot.
+    #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+    let nested = rayon::current_thread_index().is_some();
+    #[cfg(not(all(feature = "vello-draft", target_os = "windows")))]
+    let nested = false;
+    let cpu = if nested { None } else { Some(work_queue::admit(per_batch, cancel)?) };
+    let per_batch = cpu.as_ref().map_or(1, work_queue::Slots::count);
     // Full-width bitmap prefetch would decode regions skipped by the tiles.
     if backdrop.is_none() && tiles.is_none() {
         if let Some(lists) = shapes.as_deref() {
@@ -4693,6 +4791,7 @@ fn band_shapes<'a>(
     if rest_hidden(opts) {
         return Some(Some(candidates));
     }
+    let entry_limit = band_entry_limit(bands.len(), render_memory::recent_headroom());
     let mut entries = 0usize;
     let mut local_symbols = SymbolDefinitionBounds::default();
     let shapes = indexed.iter().flatten().copied().chain(layers.iter()
@@ -4761,10 +4860,10 @@ fn band_shapes<'a>(
             }
             &limits
         };
-        entries += rows.len();
+        entries = entries.saturating_add(rows.len());
         // A page of very large objects can cover every band. Keep
         // index storage bounded and use ordinary culling in that case.
-        if entries > 1_000_000 {
+        if entries > entry_limit {
             if let Some(stats) = stats {
                 stats.candidate_entries = entries;
                 stats.lists_discarded = true;
@@ -4875,6 +4974,8 @@ fn render_page_whole_seeded(
     if is_cancelled(cancel) {
         return None;
     }
+    // Install on the actual painting thread, including band and tile workers.
+    let _screen = opts.enter_destination();
     // Shadow bounds and silhouettes evaluate the same live contours as paint.
     let _contours = bounds
         .and_then(|bounds| bounds.contours.as_ref())
@@ -5326,6 +5427,26 @@ fn visible_page_rect(opts: &RenderOptions) -> Rect {
 /// nodes of a variable width are counted on their own).
 const OUTLINE_REACH: f64 = 12.0;
 
+#[cfg(not(target_arch = "wasm32"))]
+const EFFECT_POSITIONS_KEPT: usize = 65_536;
+
+// Leave room for Vec growth and the surfaces painted from these lists.
+#[cfg(not(target_arch = "wasm32"))]
+fn band_entry_limit(bands: usize, free: Option<usize>) -> usize {
+    let bytes = free.map_or(16 << 20, |n| (n / 16).min(64 << 20));
+    let slots = bytes / (2 * std::mem::size_of::<&Shape>());
+    bands.saturating_mul(250_000).max(1_000_000).min(slots)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn band_candidates_scale_with_parallel_work_and_headroom() {
+    let room = Some(1024 << 20);
+    assert!(band_entry_limit(12, room) >= 160_000 * 12);
+    assert!(band_entry_limit(12, Some(32 << 20)) < band_entry_limit(12, room));
+    assert_eq!(band_entry_limit(usize::MAX, Some(0)), 0);
+}
+
 /// Reach in millimetres of a plain unscaled outline. Custom outlines
 /// are measured by their existing rendering paths instead.
 fn plain_vector_outline_reach(stroke: Option<&Stroke>) -> Option<f64> {
@@ -5350,7 +5471,7 @@ fn plain_vector_outline_reach(stroke: Option<&Stroke>) -> Option<f64> {
     Some(stroke.width.abs() * stroke.miter_ratio().max(2.0))
 }
 
-/// Paths drawn on this thread, for tests.
+// Paths drawn on this thread, for tests.
 #[cfg(test)]
 thread_local! {
     static PATHS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -5549,7 +5670,7 @@ impl Renderer<'_> {
                 };
                 if fine {
                     return quality_bitmap_ssaa::resample_upright_window(self.pixmap, &image,
-                        [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], [0, 0]);
+                        [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], [0, 0], self.cancel);
                 } else if phased {
                     paint_phased_window(self.pixmap, rect, &image, [sx, sy, dx, dy], [0, 0], blend_mode, nearest);
                 } else {
@@ -5565,10 +5686,15 @@ impl Renderer<'_> {
         }) else {
             return false;
         };
-        let Some(store) = edge_profile::timed(|s| &mut s.tile_us, ||
-            bitmap_tiles::source_store(png, width, height, level, self.cancel)) else {
+        let store = edge_profile::timed(|s| &mut s.tile_us, ||
+            bitmap_tiles::source_store(png, width, height, level, self.cancel));
+        // A missing piece has not touched the destination. Paint only that
+        // piece from a resident level, never over already blended neighbors.
+        let allow_preview = planned.is_some() && !self.flags.stable_pan_tile && accel::drawing_on_screen();
+        let mut preview = None;
+        if store.is_none() && !allow_preview {
             return false;
-        };
+        }
         // A late I/O failure must not blend an already painted piece twice
         // when the caller falls back. Save only the clipped destination.
         let backup = if planned.is_none() && pieces.len() > 1 {
@@ -5586,10 +5712,36 @@ impl Renderer<'_> {
             let origin = if compact { [a, d] } else { [0, 0] };
             let image = (!is_cancelled(self.cancel))
                 .then(|| edge_profile::timed(|s| &mut s.tile_us, || {
-                    store.window_from(bounds, origin, self.cancel)
+                    store.as_ref()?.window_from(bounds, origin, self.cancel)
                 }))
                 .flatten();
             let Some(image) = image else {
+                if allow_preview && !is_cancelled(self.cancel) {
+                    let resident = preview.get_or_insert_with(|| {
+                        // Only transient drafts can substitute a coarser level.
+                        let last = if self.flags.draft { image_cache::MAX_LEVEL } else { level };
+                        (level..=last).find_map(|lod| {
+                            let step = 1u32 << lod;
+                            let (lw, lh) = (width.div_ceil(step), height.div_ceil(step));
+                            image_cache::ready_variant(png, lod, lw, lh, sharpen).or_else(|| {
+                                if sharpen { image_cache::ready_level(png, lod, lw, lh) } else { None }
+                            })
+                        })
+                    });
+                    if let Some(img) = resident.as_ref() {
+                        let scale = [sx * f64::from(w) / f64::from(img.width()),
+                            sy * f64::from(h) / f64::from(img.height()), dx, dy];
+                        if fine {
+                            if !quality_bitmap_ssaa::resample_upright_window(self.pixmap, img,
+                                [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], [0, 0], self.cancel) {
+                                return false;
+                            }
+                        } else {
+                            paint_phased_window(self.pixmap, rect, img, scale, [0, 0], blend_mode, nearest);
+                        }
+                        continue;
+                    }
+                }
                 if let Some((region, before)) = backup {
                     let paint = tiny_skia::PixmapPaint {
                         blend_mode: tiny_skia::BlendMode::Source,
@@ -5605,7 +5757,7 @@ impl Renderer<'_> {
             } else { image };
             if fine {
                 if !quality_bitmap_ssaa::resample_upright_window(self.pixmap, &image,
-                    [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], origin) {
+                    [sx, 0., 0., sy, dx, dy], rect, blend_mode, [w, h], origin, self.cancel) {
                     return false;
                 }
             } else if phased {
@@ -5690,7 +5842,7 @@ impl Renderer<'_> {
             }
             let image = store.window_from([x,y,right,lower],[x,y],cancel)?;
             let image = if sharpen {image_cache::sharpen_window(&image)?} else {image};
-            let mut dst = render_memory::allocate(dw,dh)?;
+            let (mut dst, _dst_reservation) = render_memory::surface(dw, dh)?;
             let stride = self.pixmap.width() as usize*4;
             let line = dw as usize*4;
             for (i,row) in dst.data_mut().chunks_exact_mut(line).enumerate() {
@@ -6854,7 +7006,7 @@ impl Renderer<'_> {
                             &sk_stroke,
                         ),
                         PanStrokes::Preview(geometry) => geometry.find(path)
-                            .and_then(|p| to_sk_path(&(self.screen * (transform * p))))
+                            .and_then(|p| to_sk_path_mapped(p, |q| self.screen * (transform * q), || self.screen * (transform * p)))
                             .map(Some),
                     };
                     if let Some(reduced) = reduced {
@@ -6967,7 +7119,7 @@ impl Renderer<'_> {
                 cross.line_to((rect.x1, rect.y1));
                 cross.move_to((rect.x0, rect.y1));
                 cross.line_to((rect.x1, rect.y0));
-                if let Some(cross) = to_sk_path(&(self.screen * (transform * cross))) {
+                if let Some(cross) = to_sk_path_mapped(&cross, |q| self.screen * (transform * q), || self.screen * (transform * &cross)) {
                     self.hairline(&cross, self.wire_ink());
                 }
             }
@@ -7403,7 +7555,7 @@ impl Renderer<'_> {
             {
                 // Only the closed subpaths of a curve get the fill.
                 let closed = closed_subpaths(page_path);
-                if let Some(sk_fill) = to_sk_path(&(self.screen * closed.clone())) {
+                if let Some(sk_fill) = to_sk_path_in(self.screen, &closed) {
                     self.draw_fill_of(&shape.fill, &closed, &sk_fill, rule, blend, transform);
                 }
             } else {
@@ -7446,7 +7598,7 @@ impl Renderer<'_> {
                 return;
             };
             for mark in marks {
-                let Some(mp) = to_sk_path(&(self.screen * &mark.path)) else {
+                let Some(mp) = to_sk_path_in(self.screen, &mark.path) else {
                     continue;
                 };
                 paint.set_color_rgba8(r, g, b, (mark.alpha * 255.0).round() as u8);
@@ -7490,7 +7642,7 @@ impl Renderer<'_> {
         if let Some(OutlineGeometry::Gradient(pieces)) = geometry.as_deref() {
             // A gradient along the line: each piece in its colour.
             for (piece, color, alpha) in pieces {
-                let Some(pp) = to_sk_path(&(self.screen * piece)) else {
+                let Some(pp) = to_sk_path_in(self.screen, piece) else {
                     continue;
                 };
                 let [r, g, b] = color.to_rgb8();
@@ -7514,7 +7666,7 @@ impl Renderer<'_> {
         {
             // Calligraphic nib or variable width: fill the band instead
             // of stroking, with the outline's own fill when it has one.
-            if let Some(bp) = to_sk_path(&(self.screen * band.as_ref())) {
+            if let Some(bp) = to_sk_path_in(self.screen, band.as_ref()) {
                 match outline_paint(stroke, transform) {
                     Some(fill) => {
                         use tracedraw_core::geometry::Shape as _;
@@ -7533,7 +7685,7 @@ impl Renderer<'_> {
         } else {
             // Only the path cut back under arrowheads needs to be owned
             // here (#2981). Both stroke APIs borrow the regular outline.
-            let cut_path = cut.and_then(|path| to_sk_path(&(self.screen * path)));
+            let cut_path = cut.and_then(|path| to_sk_path_in(self.screen, path));
             #[cfg(test)]
             let cut_path = cut_path.or_else(|| {
                 FORCE_CLONED_OUTLINE_PATH.with(std::cell::Cell::get).then(|| sk.clone())
@@ -7558,7 +7710,7 @@ impl Renderer<'_> {
             }
         }
         for head in heads {
-            if let Some(hp) = to_sk_path(&(self.screen * head)) {
+            if let Some(hp) = to_sk_path_in(self.screen, head) {
                 self.pixmap.fill_path(
                     &hp,
                     &paint,
@@ -8175,11 +8327,9 @@ impl Renderer<'_> {
         let Some((layer_at, mut layer, screen)) = self.shadow_target_over(sh, b, extent) else {
             return;
         };
-        let _screen = accel::on_screen(self.flags.draft);
         #[cfg(not(target_arch = "wasm32"))]
         if self.flags.draft && shape.stroke.is_none() && sh.perspective.is_none()
             && page_path.elements().len() <= 32 && layer.data().len() <= 1024
-            && to_sk_path(page_path).is_some()
         {
             if let Some(path) = to_sk_path_in(screen * sh.silhouette_transform(b), page_path) {
                 shadow_tiles::paint(&mut layer, path, sh, self.zoom, rule, self.flags.anti_alias);
@@ -8249,7 +8399,6 @@ impl Renderer<'_> {
             size,
             &img,
         );
-        let _screen = accel::on_screen(self.flags.draft);
         shade_shadow(&mut layer, sh, b, screen, self.zoom, self.flags.draft);
         self.merge_shadow(sh, &layer, layer_at);
         true
@@ -8302,7 +8451,6 @@ impl Renderer<'_> {
         let Some((layer_at, mut layer, screen)) = self.shadow_target_over(sh, b, extent) else {
             return;
         };
-        let _screen = accel::on_screen(self.flags.draft);
         group_shadow_layer(
             &mut layer,
             sh,
@@ -8402,7 +8550,7 @@ impl Renderer<'_> {
             return;
         };
         let to_out = Affine::translate((-f64::from(x0), -f64::from(y0)));
-        if let Some(sk) = to_sk_path(&(to_out * (self.screen * page_path))) {
+        if let Some(sk) = to_sk_path_mapped(&page_path, |q| to_out * (self.screen * q), || to_out * (self.screen * &page_path)) {
             mask.fill_path(&sk, rule, self.flags.anti_alias, Transform::identity());
         }
         let Some(mut out) = Pixmap::new(ow, oh) else {
@@ -9013,7 +9161,7 @@ impl Renderer<'_> {
         }
         let (x, y, w, h) = self.layer_area(frame, parent);
         let to_layer = Affine::translate((-f64::from(x), -f64::from(y))) * self.screen;
-        let cut = to_sk_path(&(to_layer * (parent * frame.page_path()))).and_then(|sk| {
+        let cut = to_sk_path_mapped(&frame.page_path(), |q| to_layer * (parent * q), || to_layer * (parent * frame.page_path())).and_then(|sk| {
             let mut mask = tiny_skia::Mask::new(w, h)?;
             mask.fill_path(
                 &sk,
@@ -9432,7 +9580,7 @@ impl Renderer<'_> {
         let solid = solid.filter(|_| !RASTER_SOLID_MASK_REFERENCE.with(std::cell::Cell::get));
         let mask_pm = if solid.is_none() {
             let Some(mut mask_pm) = Pixmap::new(w, h) else { return };
-            if let Some(sk) = to_sk_path(&(screen * rect_path.clone())) {
+            if let Some(sk) = to_sk_path_in(screen, &rect_path) {
                 let mut sub = self.sub(&mut mask_pm);
                 sub.screen = screen;
                 sub.origin = origin;
@@ -9440,7 +9588,7 @@ impl Renderer<'_> {
                 match mask_fill {
                     // A shaped mask follows the object, over its whole bounds.
                     Fill::Fountain(f) if f.kind == tracedraw_core::FountainKind::Shaped => {
-                        if let Some(shape_sk) = to_sk_path(&(screen * page_path.clone())) {
+                        if let Some(shape_sk) = to_sk_path_in(screen, &page_path) {
                             let rule = shape_fill_rule(shape, false);
                             sub.fill_shaped(f, &shape_sk, &sk, rule);
                         }
@@ -10032,25 +10180,38 @@ impl Renderer<'_> {
             if is_cancelled(self.cancel) {
                 return None;
             }
-            let mut m = Pixmap::new(gw, gh)?;
+            // A cached fill must not silently disappear under admission pressure.
+            let _grid_memory = render_memory::track_scratch(render_memory::surface_bytes(gw, gh)?);
+            let mut pm = render_memory::allocate(gw, gh)?;
             let mut paint = Paint::default();
             paint.set_color_rgba8(0, 0, 0, 255);
             paint.anti_alias = fine;
-            m.fill_path(mask, &paint, rule, to_grid, None);
+            pm.fill_path(mask, &paint, rule, to_grid, None);
             let base = f.blended_stops();
-            let mut pm = Pixmap::new(gw, gh)?;
+            // After extracting coverage every output pixel replaces its mask pixel.
             if fine {
-                let alpha: Vec<u8> = m.pixels().iter().map(|p| p.alpha()).collect();
-                let dist = quality_fills::edge_distance_seeded(&alpha, gw as usize, gh as usize);
-                let deepest = dist.iter().copied().fold(0.0f32, f32::max).max(1e-6) as f64;
-                for (px, d) in pm.pixels_mut().iter_mut().zip(dist.iter()) {
-                    let s = f.sample_blended(&base, f64::from(*d) / deepest);
-                    let [r, g, bb] = s.color.to_rgb8();
-                    let a = (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    *px = tiny_skia::ColorU8::from_rgba(r, g, bb, a).premultiply();
-                }
+                quality_blur_mesh::with_u8_scratch(pm.pixels().len(), |alpha| {
+                    for (dst, px) in alpha.iter_mut().zip(pm.pixels()) {
+                        *dst = px.alpha();
+                    }
+                    quality_fills::with_edge_distance(alpha, gw as usize, gh as usize, self.cancel, |dist| {
+                        let deepest = dist.iter().copied().fold(0.0f32, f32::max).max(1e-6) as f64;
+                        for (row, values) in pm.pixels_mut().chunks_exact_mut(gw as usize)
+                            .zip(dist.chunks_exact(gw as usize))
+                        {
+                            if is_cancelled(self.cancel) { return None; }
+                            for (px, d) in row.iter_mut().zip(values) {
+                                let s = f.sample_blended(&base, f64::from(*d) / deepest);
+                                let [r, g, bb] = s.color.to_rgb8();
+                                let a = (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                *px = tiny_skia::ColorU8::from_rgba(r, g, bb, a).premultiply();
+                            }
+                        }
+                        Some(())
+                    })?
+                })?;
             } else {
-                let inside: Vec<bool> = m.pixels().iter().map(|p| p.alpha() >= 128).collect();
+                let inside: Vec<bool> = pm.pixels().iter().map(|p| p.alpha() >= 128).collect();
                 let dist = edge_distance(&inside, gw as usize, gh as usize);
                 let deepest = dist.iter().copied().fold(0.0f64, f64::max).max(1e-9);
                 for (px, d) in pm.pixels_mut().iter_mut().zip(&dist) {
@@ -11806,7 +11967,7 @@ fn silhouette(
             } else {
                 frame.page_path()
             };
-            let Some(sk_frame) = to_sk_path(&(inner * frame_path)) else {
+            let Some(sk_frame) = to_sk_path_in(inner, &frame_path) else {
                 return;
             };
             // A filled frame shows whole: its fill casts the shadow, and
@@ -12531,7 +12692,7 @@ mod blur_buffer_tests {
                 let mut after = before.clone();
                 reference_box_blur(&mut before, r, passes);
                 box_blur_passes(&mut after, r, passes);
-                assert_eq!(before.data(), after.data(), "{w}Р вЂњРІР‚вЂќ{h}, {r}, {passes}");
+                assert_eq!(before.data(), after.data(), "{w}x{h}, {r}, {passes}");
             }
         }
     }
@@ -12551,7 +12712,7 @@ mod blur_buffer_tests {
                     let mut after = before.clone();
                     reference_pinned_blur(&mut before, pins, max);
                     blur_by_pins(&mut after, pins, max, false);
-                    assert_eq!(before.data(), after.data(), "{w}Р вЂњРІР‚вЂќ{h}, {max}, {pins:?}");
+                    assert_eq!(before.data(), after.data(), "{w}x{h}, {max}, {pins:?}");
                 }
             }
         }
@@ -12736,11 +12897,11 @@ fn procedural_step(w: u32, h: u32) -> u32 {
 
 /// Fill rows on the caller and any idle render slots. The caller must
 /// discard the destination if cancellation interrupts the row passes.
-fn for_rows(
-    px: &mut [tiny_skia::PremultipliedColorU8],
+fn for_rows<T: Send>(
+    px: &mut [T],
     w: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-    row: &(impl Fn(u32, &mut [tiny_skia::PremultipliedColorU8]) + Sync),
+    row: &(impl Fn(u32, &mut [T]) + Sync),
 ) -> Option<()> {
     if is_cancelled(cancel) {
         return None;
@@ -12748,7 +12909,7 @@ fn for_rows(
     if w == 0 {
         return Some(());
     }
-    let run = |start: usize, pixels: &mut [tiny_skia::PremultipliedColorU8]| {
+    let run = |start: usize, pixels: &mut [T]| {
         for (y, line) in pixels.chunks_mut(w).enumerate() {
             if is_cancelled(cancel) {
                 break;
@@ -12758,6 +12919,11 @@ fn for_rows(
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
+        #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+        if rayon::current_thread_index().is_some() {
+            run(0, px);
+            return (!is_cancelled(cancel)).then_some(());
+        }
         let rows = px.len().div_ceil(w);
         let slots = (rows >= 64)
             .then(|| work_queue::try_admit(work_queue::limit().min(8) - 1))
@@ -12765,6 +12931,16 @@ fn for_rows(
         if let Some(slots) = slots {
             let per = rows.div_ceil(slots.count() + 1);
             let (first, rest) = px.split_at_mut(per * w);
+            #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+            if let Some(pool) = work_queue::pool() {
+                pool.in_place_scope(|scope| {
+                    for (k, chunk) in rest.chunks_mut(per * w).enumerate() {
+                        scope.spawn(move |_| run((k + 1) * per, chunk));
+                    }
+                    run(0, first);
+                });
+                return (!is_cancelled(cancel)).then_some(());
+            }
             std::thread::scope(|scope| {
                 for (k, chunk) in rest.chunks_mut(per * w).enumerate() {
                     tracedraw_core::workers::spawn_scoped(scope, move || run((k + 1) * per, chunk));
@@ -14212,7 +14388,10 @@ fn streamed_screen_path_matches_the_materialized_path() {
 }
 
 fn build_sk_path(elements: impl IntoIterator<Item = PathEl>) -> Option<SkPath> {
-    let mut pb = PathBuilder::new();
+    let elements = elements.into_iter();
+    let (lower, upper) = elements.size_hint();
+    let count = upper.unwrap_or(lower);
+    let mut pb = PathBuilder::with_capacity(count, count.saturating_mul(2));
     for el in elements {
         match el {
             PathEl::MoveTo(p) => pb.move_to(p.x as f32, p.y as f32),
@@ -15179,6 +15358,7 @@ fn page_image_in(
         doc,
         page,
         &RenderOptions {
+            on_screen: false,
             width: w,
             height: h,
             view,
@@ -16304,6 +16484,31 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prepared_layers_keep_drawing_order_after_guides() {
+        let (mut doc, page) = doc_with(Vec::new());
+        let mut guide = doc.pages[0].layers[0].clone();
+        guide.guides = true;
+        doc.pages[0].layers.insert(0, guide);
+        let mut doc = std::sync::Arc::new(doc);
+        let cache = ResolvedLayers::default();
+        for _ in 0..2 {
+            let drawn = snapshot_layers(&doc, page, &cache).unwrap();
+            assert_eq!(drawn.len(), 1);
+            assert!(std::ptr::eq(drawn[0].as_ref(), &doc.pages[0].layers[1]));
+        }
+        let second = ResolvedLayers::default();
+        let _ = snapshot_layers(&doc, page, &second).unwrap();
+        assert!(std::sync::Arc::ptr_eq(cache.fields.get().unwrap(), second.fields.get().unwrap()));
+        let changed = std::sync::Arc::new((*doc).clone());
+        let other = tracedraw_core::document::DocumentFields::for_snapshot(&changed);
+        assert!(!std::sync::Arc::ptr_eq(cache.fields.get().unwrap(), &other));
+        drop(cache);
+        drop(second);
+        assert!(std::sync::Arc::get_mut(&mut doc).is_some());
+    }
+
     fn doc_with(shapes: Vec<Shape>) -> (Document, PageId) {
         let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
         let page = doc.pages[0].id;
@@ -16657,10 +16862,25 @@ mod tests {
         after.reuse_damage_grid(before.damage_grid().unwrap());
         after.with_damage_index(|index| assert!(index.is_none()));
         let stop = AtomicBool::new(true);
+        // Simulate cancellation after acquiring the shared slot, during
+        // the validation pass rather than at render_underlay_tile's entry.
+        {
+            let layers = after.layers().unwrap();
+            let boxes = page_bounds_cache(&layers, None).unwrap();
+            let mut previous = damage_grid::refresh(None, &layers, &boxes,
+                boxes.effect_positions.as_deref().unwrap(), boxes.indexed_extent.unwrap(), None);
+            let retained = previous.as_ref().unwrap().always.as_ptr();
+            assert!(damage_grid::refresh(Some(&mut previous), &layers, &boxes,
+                boxes.effect_positions.as_deref().unwrap(), boxes.indexed_extent.unwrap(),
+                Some(&stop)).is_none());
+            assert_eq!(previous.as_ref().unwrap().always.as_ptr(), retained);
+        }
         assert!(render_underlay_tile(&after.document, page, &opts, &[[4, 20, 36, 48]], &stop, Some(&after)).is_none());
         before.with_damage_index(|held| {
             assert!(held.is_some());
-            before.with_damage_index(|busy| assert!(busy.is_none()));
+            assert!(before.damage_grid().unwrap().can_publish());
+            // A simultaneous reader must see the same snapshot.
+            before.with_damage_index(|shared| assert!(std::ptr::eq(held.unwrap(), shared.unwrap())));
         });
         assert_ne!(old.data(), paint(&after, 4).data());
         assert_ne!(destination.data(), paint(&after, 64).data());
@@ -17787,7 +18007,7 @@ mod tests {
         let mut eng = Engine::new(doc);
         let about =
             |a: Affine| Affine::translate((50.0, 50.0)) * a * Affine::translate((-50.0, -50.0));
-        let mut turn = |eng: &mut Engine, t: Affine| {
+        let turn = |eng: &mut Engine, t: Affine| {
             eng.run(&Command::TransformShapes {
                 shapes: vec![tracedraw_core::ShapeId(1)],
                 transform: about(t),

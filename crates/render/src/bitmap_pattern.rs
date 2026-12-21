@@ -274,9 +274,13 @@ impl<'a> BitmapLattice<'a> {
     }
 
     fn filter(&self, x: &Taps, y: &Taps) -> [u8; 4] {
+        self.filter_weights(x.first, &x.weights[..x.len], y)
+    }
+
+    fn filter_weights(&self, first: i64, weights: &[f64], y: &Taps) -> [u8; 4] {
         let mut rgba = [0.0; 4];
         for (iy, wy) in y.iter().filter(|&(_, w)| w != 0.0) {
-            for (ix, wx) in x.iter().filter(|&(_, w)| w != 0.0) {
+            for (ix, wx) in (first..).zip(weights.iter().copied()).filter(|&(_, w)| w != 0.0) {
                 let weight = wx * wy;
                 for (sum, channel) in rgba.iter_mut().zip(self.texel(ix, iy)) {
                     *sum += weight * f64::from(channel);
@@ -533,7 +537,13 @@ pub(super) fn resample_draft_overlap(
         return resample_bilinear(image, placement, unit_to_screen, origin, mask, cancel);
     }
     let slots = (mask.width() as usize).clamp(16, 4096).next_power_of_two() * 8;
-    let mut cache = vec![(i64::MIN, i64::MIN, [0; 4]); slots];
+    // Reuse capacity only. Pixels from another placement must not survive.
+    type Entry = (i64, i64, [u8; 4]);
+    static IDLE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let mut cache = IDLE.try_lock().ok().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
+    cache.clear();
+    cache.try_reserve_exact(slots).ok()?;
+    cache.resize(slots, (i64::MIN, i64::MIN, [0; 4]));
     let mut texel = |x: i64, y: i64| {
         let slot = (x as usize).wrapping_add((y as usize).wrapping_mul(4051)) & (slots - 1);
         let entry = &mut cache[slot];
@@ -542,9 +552,13 @@ pub(super) fn resample_draft_overlap(
         }
         entry.2
     };
-    sample_visible(&lattice, unit_to_screen, origin, mask, cancel, |x, y| {
+    let result = sample_visible(&lattice, unit_to_screen, origin, mask, cancel, |x, y| {
         Some(quad(x, y, &mut texel))
-    })
+    });
+    if let Ok(mut slot) = IDLE.try_lock() {
+        if slot.capacity() < cache.capacity() { *slot = cache; }
+    }
+    result
 }
 
 fn quad(x: i64, y: i64, mut sample: impl FnMut(i64, i64) -> [u8; 4]) -> [[u8; 4]; 4] {
@@ -792,23 +806,23 @@ fn filtered(
         return None;
     }
     let upright = b == 0.0 && c == 0.0;
-    let (cols, rows) = if upright {
-        let cols = (0..w)
-            .map(|x| {
-                let at = screen_to_texel * Point::new(origin.x + f64::from(x) + 0.5, origin.y);
-                kx.taps(at.x, lattice.period[0])
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let rows = (0..h)
-            .map(|y| {
-                let at = screen_to_texel * Point::new(origin.x, origin.y + f64::from(y) + 0.5);
-                ky.taps(at.y, lattice.period[1])
-            })
-            .collect::<Option<Vec<_>>>()?;
-        (cols, rows)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    // Store only active coefficients per column. Vertical weights live
+    // for one scanline, regardless of the height of the pattern.
+    let mut cols = Vec::new();
+    let mut weights = Vec::new();
+    if upright {
+        cols.try_reserve_exact(w as usize).ok()?;
+        let max_len = (2.0 * kx.radius + 1.0).ceil() as usize;
+        weights.try_reserve_exact((w as usize).checked_mul(max_len)?).ok()?;
+        for x in 0..w {
+            if x % 256 == 0 && super::is_cancelled(cancel) { return None; }
+            let at = screen_to_texel * Point::new(origin.x + f64::from(x) + 0.5, origin.y);
+            let taps = kx.taps(at.x, lattice.period[0])?;
+            let start = weights.len();
+            weights.extend_from_slice(&taps.weights[..taps.len]);
+            cols.push((taps.first, start..weights.len()));
+        }
+    }
     let mut output = Pixmap::new(w, h)?;
     for (y, (row, coverage)) in output
         .data_mut()
@@ -819,12 +833,17 @@ fn filtered(
         if super::is_cancelled(cancel) {
             return None;
         }
+        let row_taps = if upright {
+            let at = screen_to_texel * Point::new(origin.x, origin.y + y as f64 + 0.5);
+            Some(ky.taps(at.y, lattice.period[1])?)
+        } else { None };
         for (x, (pixel, &cover)) in row.chunks_exact_mut(4).zip(coverage).enumerate() {
             if cover == 0 {
                 continue;
             }
-            let rgba = if let (Some(tx), Some(ty)) = (cols.get(x), rows.get(y)) {
-                lattice.filter(tx, ty)
+            let rgba = if let Some(ty) = row_taps.as_ref() {
+                let (first, range) = cols.get(x)?;
+                lattice.filter_weights(*first, weights.get(range.clone())?, ty)
             } else {
                 let at = screen_to_texel
                     * Point::new(origin.x + x as f64 + 0.5, origin.y + y as f64 + 0.5);
@@ -1185,6 +1204,29 @@ mod tests {
                 let reference =
                     resample_bilinear(&image, &placement, camera, origin, &mask, None).unwrap();
                 assert_eq!(shared.data(), reference.data());
+            }
+        }
+    }
+
+    #[test]
+    fn compact_weights_preserve_fractional_repeat_samples() {
+        let image = picture();
+        let placement = PatternPlacement::default();
+        let lattice = BitmapLattice::new(&image, &placement);
+        for lanczos in [true, false] {
+            let k = Kernel::new(1.7, lanczos).unwrap();
+            let y = k.taps(0.125, 3).unwrap();
+            for x in [-0.5, 0.125, 4.875, 5.125] {
+                let tx = k.taps(x, 5).unwrap();
+                let mut rgba = [0.; 4];
+                for (iy, wy) in y.iter() {
+                    for (ix, wx) in tx.iter() {
+                        for (v, byte) in rgba.iter_mut().zip(lattice.texel(ix, iy)) {
+                            *v += (wx * wy) * f64::from(byte);
+                        }
+                    }
+                }
+                assert_eq!(lattice.filter(&tx, &y), round_pm(rgba));
             }
         }
     }

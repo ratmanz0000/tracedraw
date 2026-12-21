@@ -284,22 +284,25 @@ struct Cache {
     failed: HashMap<ImageKey, Entry>,
     bytes: usize,
     tick: u64,
-    /// One picture larger than the whole budget, kept a moment after its
-    /// last use while the machine has the memory for it (#4447): the
+    /// Pictures larger than the whole budget, kept a moment after their
+    /// last use while the machine has the memory for them (#4447): the
     /// bands of a render, and the next render a pan or zoom makes soon
-    /// after, take it instead of decoding all of it again, which on a
-    /// picture of 20,000 pixels square took seconds each time.
+    /// after, take them instead of decoding all of them again.
     #[cfg(not(target_arch = "wasm32"))]
-    oversized: Option<(ImageKey, Slot, std::time::Instant)>,
+    oversized: Vec<(ImageKey, Slot, usize, std::time::Instant)>,
 }
 
 /// Keep recent decode failures so a broken picture is not retried on every draw.
 const MAX_FAILED_DECODES: usize = 256;
 
-/// How long the picture larger than the budget is kept after its last
+/// Maximum number of oversized pictures kept simultaneously within memory headroom.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_OVERSIZED: usize = 4;
+
+/// How long a picture larger than the budget is kept after its last
 /// use ([`Cache::oversized`]).
 #[cfg(not(target_arch = "wasm32"))]
-const OVERSIZED_KEPT: std::time::Duration = std::time::Duration::from_millis(1500);
+const OVERSIZED_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Cache {
     /// Publish an exact sibling without waiting for or replacing its builder.
@@ -316,13 +319,15 @@ impl Cache {
     /// The slot of `key`, a new empty one when it has none.
     fn slot(&mut self, key: ImageKey) -> Slot {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((k, slot, at)) = &mut self.oversized {
+        {
             let now = std::time::Instant::now();
-            if now.duration_since(*at) >= OVERSIZED_KEPT {
-                self.oversized = None;
-            } else if *k == key {
-                *at = now;
-                return slot.clone();
+            self.oversized.retain(|(_, _, _, at)| now.duration_since(*at) < OVERSIZED_KEPT);
+            if let Some(pos) = self.oversized.iter().position(|(k, _, _, _)| *k == key) {
+                let mut entry = self.oversized.remove(pos);
+                entry.3 = now;
+                let slot = entry.1.clone();
+                self.oversized.push(entry);
+                return slot;
             }
         }
         // Keeping the neighbors recently used lets the next step of a zoom
@@ -398,8 +403,16 @@ impl Cache {
             self.map.remove(&key);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some((phys, commit)) = headroom {
-                if size <= phys / 2 && size <= commit / 2 {
-                    self.oversized = Some((key, slot.clone(), std::time::Instant::now()));
+                let cap = phys.min(commit) / 2;
+                if size <= cap {
+                    let now = std::time::Instant::now();
+                    self.oversized.retain(|(k, _, _, at)| *k != key && now.duration_since(*at) < OVERSIZED_KEPT);
+                    self.oversized.push((key, slot.clone(), size, now));
+                    let mut total: usize = self.oversized.iter().fold(0usize, |n, entry| n.saturating_add(entry.2));
+                    while self.oversized.len() > MAX_OVERSIZED || (self.oversized.len() > 1 && total > cap) {
+                        let (_, _, gone, _) = self.oversized.remove(0);
+                        total = total.saturating_sub(gone);
+                    }
                     return true;
                 }
             }
@@ -488,13 +501,12 @@ impl Cache {
         watched: &std::sync::Weak<DecodeSlot>,
         now: std::time::Instant,
     ) -> Option<std::time::Duration> {
-        let (_, slot, last_use) = self.oversized.as_ref()?;
-        if !std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot)) {
-            return None;
-        }
-        let wait = OVERSIZED_KEPT.saturating_sub(now.saturating_duration_since(*last_use));
+        let pos = self.oversized.iter().position(|(_, slot, _, _)| {
+            std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot))
+        })?;
+        let wait = OVERSIZED_KEPT.saturating_sub(now.saturating_duration_since(self.oversized[pos].3));
         if wait.is_zero() {
-            self.oversized = None;
+            self.oversized.remove(pos);
             return None;
         }
         Some(wait)
@@ -562,7 +574,13 @@ pub(crate) fn ready_level(png: &SharedBytes, level: u32, width: u32, height: u32
     if level > MAX_LEVEL {
         return None;
     }
-    let key = (png.buffer_id(), level);
+    ready_variant(png, level, width, height, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ready_variant(png: &SharedBytes, level: u32, width: u32, height: u32, sharpen: bool) -> Option<Arc<Pixmap>> {
+    if level > MAX_LEVEL { return None; }
+    let key = (png.buffer_id(), if sharpen && level > 0 { MAX_LEVEL + level } else { level });
     let mut cache = cache();
     let image = cache.map.get(&key)?.slot.get()?.as_ref()?.clone();
     if (image.width(), image.height()) != (width, height) {
@@ -2159,6 +2177,9 @@ mod tests {
         assert!(ready_level(&png, 1, 256, 129).is_none());
         assert!(Arc::ptr_eq(&image, &ready_level(&png.clone(), 1, 257, 130).unwrap()));
         assert!(ready_level(&png, MAX_LEVEL + 1, 257, 130).is_none());
+        assert!(ready_variant(&png, 1, 257, 130, true).is_none());
+        let sharp = decode_level_sharpened(&png, 1, true, None).unwrap();
+        assert!(Arc::ptr_eq(&sharp, &ready_variant(&png, 1, 257, 130, true).unwrap()));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2256,16 +2277,16 @@ mod tests {
         let watched = Arc::downgrade(&old);
         let replacement = Arc::new(DecodeSlot::default());
         let mut cache = Cache {
-            oversized: Some((key, old, now)),
+            oversized: vec![(key, old, 64, now)],
             ..Cache::default()
         };
         assert_eq!(cache.oversized_wait(&watched, now), Some(OVERSIZED_KEPT));
-        cache.oversized = Some((key, replacement.clone(), now));
+        cache.oversized = vec![(key, replacement.clone(), 64, now)];
         let expired = now + OVERSIZED_KEPT;
         assert_eq!(cache.oversized_wait(&watched, expired), None);
-        assert!(cache.oversized.is_some());
+        assert!(!cache.oversized.is_empty());
         assert_eq!(cache.oversized_wait(&Arc::downgrade(&replacement), expired), None);
-        assert!(cache.oversized.is_none());
+        assert!(cache.oversized.is_empty());
     }
 
     fn rows_png(width: u32, height: u32, color: png::ColorType, animated: bool) -> Vec<u8> {
@@ -2926,5 +2947,24 @@ mod tests {
         let later = decode_in(&a, 16, None).expect("decoded");
         assert_eq!(decodes_of(&a), 2, "let go after a moment unused");
         drop(later);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn multiple_oversized_pictures_coexist_within_headroom() {
+        if system_budget_recent().is_none() {
+            return;
+        }
+        let _kept = CLEARING.read().unwrap_or_else(|e| e.into_inner());
+        let a = png(48, 40, 100);
+        let b = png(48, 40, 200);
+        let first_a = decode_in(&a, 16, None).expect("a");
+        let first_b = decode_in(&b, 16, None).expect("b");
+        let second_a = decode_in(&a, 16, None).expect("a hit");
+        let second_b = decode_in(&b, 16, None).expect("b hit");
+        assert!(Arc::ptr_eq(&first_a, &second_a));
+        assert!(Arc::ptr_eq(&first_b, &second_b));
+        assert_eq!(decodes_of(&a), 1);
+        assert_eq!(decodes_of(&b), 1);
     }
 }

@@ -8954,6 +8954,52 @@ fn shape_on_page_preserves_root_precedence_and_clip_transforms() {
     );
 }
 
+/// Shared only by live render jobs for one immutable revision. A weak
+/// identity cannot retain document contents or match a reused address.
+pub struct DocumentFields {
+    owner: std::sync::Weak<Document>,
+    entries: std::sync::OnceLock<Vec<crate::toc::TocEntry>>,
+    flags: std::sync::Mutex<std::collections::HashMap<usize, (bool, bool)>>,
+}
+
+impl DocumentFields {
+    pub fn for_snapshot(doc: &std::sync::Arc<Document>) -> std::sync::Arc<Self> {
+        use std::sync::{Arc, Mutex, Weak};
+        static LIVE: Mutex<Vec<(usize, Weak<DocumentFields>)>> = Mutex::new(Vec::new());
+        let key = Arc::as_ptr(doc) as usize;
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(_, entry)| entry.strong_count() != 0);
+        if let Some(existing) = live.iter().find(|(id, _)| *id == key)
+            .and_then(|(_, fields)| fields.upgrade())
+        {
+            return existing;
+        }
+        let fields = Arc::new(Self {
+            owner: Arc::downgrade(doc),
+            entries: Default::default(),
+            flags: Default::default(),
+        });
+        live.push((key, Arc::downgrade(&fields)));
+        fields
+    }
+
+    fn flags(&self, layer: &Layer, master: bool) -> (bool, bool) {
+        let key = std::ptr::from_ref(layer) as usize;
+        let lock = || self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&flags) = lock().get(&key) {
+            return flags;
+        }
+        let flags = Self::scan(layer, master);
+        lock().insert(key, flags);
+        flags
+    }
+
+    fn scan(layer: &Layer, master: bool) -> (bool, bool) {
+        let toc = layer.shapes.iter().any(Shape::holds_toc);
+        (toc, !toc && master && layer.shapes.iter().any(Shape::holds_page_number))
+    }
+}
+
 impl Document {
     /// A document with one page and one layer.
     pub fn new(title: impl Into<String>, size: crate::geometry::Size) -> Self {
@@ -9440,6 +9486,18 @@ impl Document {
     /// this page's number (#807), and a layer holding a table of contents
     /// as a copy listing the headings as they stand (#1660).
     pub fn layers_drawn_for_page(&self, page: PageId) -> Result<Vec<std::borrow::Cow<'_, Layer>>> {
+        self.drawn_layers(page, None)
+    }
+
+    pub fn layers_drawn_for_snapshot(
+        self: &std::sync::Arc<Self>,
+        page: PageId,
+        fields: &DocumentFields,
+    ) -> Result<Vec<std::borrow::Cow<'_, Layer>>> {
+        self.drawn_layers(page, (fields.owner.as_ptr() == std::sync::Arc::as_ptr(self)).then_some(fields))
+    }
+
+    fn drawn_layers(&self, page: PageId, fields: Option<&DocumentFields>) -> Result<Vec<std::borrow::Cow<'_, Layer>>> {
         use std::borrow::Cow;
         let idx = self.page_index(page)?;
         let count = self.pages.len();
@@ -9452,8 +9510,15 @@ impl Document {
             .filter(|l| !l.guides)
             .map(|l| {
                 let master = self.master.iter().any(|m| m.id == l.id);
-                if l.shapes.iter().any(Shape::holds_toc) {
-                    let entries = entries.get_or_init(|| crate::toc::entries(self));
+                let (toc, numbers) = fields.map_or_else(
+                    || DocumentFields::scan(l, master),
+                    |fields| fields.flags(l, master),
+                );
+                if toc {
+                    let entries = match fields {
+                        Some(fields) => fields.entries.get_or_init(|| crate::toc::entries(self)),
+                        None => entries.get_or_init(|| crate::toc::entries(self)),
+                    };
                     let mut l = l.clone();
                     if master {
                         l.shapes
@@ -9466,7 +9531,7 @@ impl Document {
                         s.show_toc(entries);
                     }
                     Cow::Owned(l)
-                } else if master && l.shapes.iter().any(Shape::holds_page_number) {
+                } else if numbers {
                     let mut l = l.clone();
                     // A field on a page before the first numbered page
                     // is left out (#2127).

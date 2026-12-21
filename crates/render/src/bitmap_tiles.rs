@@ -640,9 +640,10 @@ impl Store {
     }
 
     fn reserve_focus(&self, [x, y, r, b]: [usize; 4], scale: usize) {
+        let available = crate::render_memory::recent_headroom();
         if let Ok(mut index) = self.index.try_lock() {
             let bounds = [x / scale, y / scale, r.div_ceil(scale), b.div_ceil(scale)];
-            let wanted = raster_cache_extreme::window_budget(bounds, SIDE, None);
+            let wanted = raster_cache_extreme::window_budget(bounds, SIDE, available);
             let [left, top, right, bottom] = bounds;
             if right > left
                 && bottom > top
@@ -1282,7 +1283,7 @@ impl Parent {
 fn nearest(entries: &[Entry], source: &SharedBytes, level: u32) -> Option<(u32, Arc<Store>)> {
     entries
         .iter()
-        .filter(|(old, l, _)| *l <= level && SharedBytes::ptr_eq(old, source))
+        .filter(|(old, l, _)| *l <= level && old.buffer_id() == source.buffer_id())
         .filter(|(_, _, s)| s.index.lock().is_ok_and(|i| i.finished != Some(false)))
         .max_by_key(|(_, l, _)| *l)
         .map(|(_, l, s)| (*l, Arc::clone(s)))
@@ -1384,7 +1385,7 @@ fn reserve_files(cache: &mut Vec<Entry>, limit: u64, reserve: u64, files: usize)
         }
         let redundant = cache.iter().any(|(other, finer, store)| {
             *finer < *level
-                && SharedBytes::ptr_eq(source, other)
+                && source.buffer_id() == other.buffer_id()
                 && store.finer.is_none()
                 && store
                     .index
@@ -1476,7 +1477,7 @@ pub(crate) fn warm_source(source: &SharedBytes, width: u32, height: u32) {
         return;
     };
     for (old, level, store) in entries.iter() {
-        if *level == 0 && SharedBytes::ptr_eq(old, source) {
+        if *level == 0 && old.buffer_id() == source.buffer_id() {
             return;
         }
         let Ok(index) = store.index.try_lock() else {
@@ -1603,7 +1604,7 @@ fn source_store_in(
         let mut entries = timed(|p| &mut p.tile_lock_us, || cache.lock()).ok()?;
         if let Some(index) = entries
             .iter()
-            .position(|(old, old_level, _)| *old_level == level && SharedBytes::ptr_eq(old, source))
+            .position(|(old, old_level, _)| *old_level == level && old.buffer_id() == source.buffer_id())
         {
             // A short write can be transient. Once its readers leave, do
             // not let a failed index poison this level permanently.
@@ -1628,7 +1629,7 @@ fn source_store_in(
         let parent = entries
             .iter()
             .filter(|(old, lod, store)| {
-                if *lod >= level || !SharedBytes::ptr_eq(old, source) {
+                if *lod >= level || old.buffer_id() != source.buffer_id() {
                     return false;
                 }
                 let Some(scale) = 1usize.checked_shl(*lod) else {
@@ -1650,7 +1651,8 @@ fn source_store_in(
             if reserve_virtual(&mut entries).is_none() {
                 // All virtual levels are in use. Serve this reader without
                 // retaining another cache or discarding a detailed source.
-                derived.decoded.lock().ok()?.limit = Some(0);
+                let allowance = (super::image_cache::tile_pool() / 16).min(512 * 1024);
+                derived.decoded.lock().ok()?.limit = Some(allowance);
                 return Some(derived);
             }
             entries.push((source.clone(), level, Arc::clone(&derived)));
@@ -1781,7 +1783,7 @@ fn start_index(
     if admitted > 0 {
         for offset in 1..=admitted as u32 {
             let next = level + offset;
-            if entries.iter().any(|(old, l, _)| *l == next && SharedBytes::ptr_eq(old, source)) {
+            if entries.iter().any(|(old, l, _)| *l == next && old.buffer_id() == source.buffer_id()) {
                 break;
             }
             let Some(mut child) = Store::new(width as usize, height as usize, next) else {

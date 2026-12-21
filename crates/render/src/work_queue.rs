@@ -11,7 +11,7 @@ static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 // Share a bounded worker set across successive frames. Admission remains
 // outside the pool, so a waiting render never occupies a worker slot.
 #[cfg(all(feature = "vello-draft", target_os = "windows"))]
-fn pool() -> Option<&'static rayon::ThreadPool> {
+pub(super) fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         if limit() < 2
@@ -31,6 +31,11 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
 }
 
 pub(super) fn batch<F: FnOnce() -> Option<()> + Send>(tasks: Vec<F>) -> Option<()> {
+    #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+    if rayon::current_thread_index().is_some() {
+        for task in tasks { task()?; }
+        return Some(());
+    }
     #[cfg(all(feature = "vello-draft", target_os = "windows"))]
     if let Some(pool) = pool() {
         let ok = AtomicBool::new(true);
@@ -83,10 +88,9 @@ impl Slots {
 
 impl Drop for Slots {
     fn drop(&mut self) {
-        if let Ok(mut held) = SLOTS.0.lock() {
-            *held -= self.0;
-            SLOTS.1.notify_all();
-        }
+        let mut held = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *held = held.saturating_sub(self.0);
+        SLOTS.1.notify_all();
     }
 }
 
@@ -94,7 +98,7 @@ pub(super) fn admit(wanted: usize, cancel: Option<&AtomicBool>) -> Option<Slots>
     if wanted == 0 {
         return None;
     }
-    let mut held = SLOTS.0.lock().ok()?;
+    let mut held = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if super::is_cancelled(cancel) {
             return None;
@@ -104,7 +108,7 @@ pub(super) fn admit(wanted: usize, cancel: Option<&AtomicBool>) -> Option<Slots>
             *held += count;
             return Some(Slots(count));
         }
-        held = SLOTS.1.wait_timeout(held, Duration::from_millis(5)).ok()?.0;
+        held = SLOTS.1.wait_timeout(held, Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -113,7 +117,11 @@ pub(super) fn try_admit(wanted: usize) -> Option<Slots> {
     if wanted == 0 {
         return None;
     }
-    let mut held = SLOTS.0.try_lock().ok()?;
+    let mut held = match SLOTS.0.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
     let count = wanted.min(limit().saturating_sub(*held));
     if count == 0 {
         return None;
@@ -126,6 +134,8 @@ pub(super) fn try_admit(wanted: usize) -> Option<Slots> {
 pub(super) enum Start {
     Parallel,
     FirstInline,
+    /// Render job zero on the caller while the other slots claim later tiles.
+    FirstConcurrent,
 }
 
 fn run_inline<T>(
@@ -159,15 +169,23 @@ pub(super) fn run<T: Send>(
     if jobs == 0 {
         return Some(());
     }
+    #[cfg(all(feature = "vello-draft", target_os = "windows"))]
+    if rayon::current_thread_index().is_some() {
+        return run_inline(0..jobs, cancel, &paint, &mut ready);
+    }
     let slots = admit(workers.min(jobs), Some(cancel))?;
     let inline_jobs = if slots.count() == 1 {
         jobs
     } else {
-        usize::from(matches!(start, Start::FirstInline))
+        usize::from(!matches!(start, Start::Parallel))
     };
-    run_inline(0..inline_jobs, cancel, &paint, &mut ready)?;
     if inline_jobs == jobs {
-        return Some(());
+        return run_inline(0..jobs, cancel, &paint, &mut ready);
+    }
+    let concurrent = matches!(start, Start::FirstConcurrent);
+    let background = (slots.count() - usize::from(concurrent)).min(jobs - inline_jobs);
+    if !concurrent {
+        run_inline(0..inline_jobs, cancel, &paint, &mut ready)?;
     }
     if super::is_cancelled(Some(cancel)) {
         return None;
@@ -191,6 +209,15 @@ pub(super) fn run<T: Send>(
         }
     };
     let receive = |started: bool| {
+        if concurrent {
+            // Do not publish another tile before the anchor. Disconnect
+            // producers before joining them if the first delivery fails.
+            if run_inline(0..1, cancel, &paint, &mut ready).is_none() {
+                failed.store(true, Ordering::Relaxed);
+                drop(rx);
+                return None;
+            }
+        }
         if !started {
             return run_inline(inline_jobs..jobs, cancel, &paint, &mut ready);
         }
@@ -211,7 +238,7 @@ pub(super) fn run<T: Send>(
     #[cfg(all(feature = "vello-draft", target_os = "windows"))]
     if let Some(pool) = pool() {
         return pool.in_place_scope(|scope| {
-            for _ in 0..slots.count().min(jobs - inline_jobs) {
+            for _ in 0..background {
                 let tx = tx.clone();
                 scope.spawn(move |_| worker(tx));
             }
@@ -221,7 +248,7 @@ pub(super) fn run<T: Send>(
     }
     std::thread::scope(|scope| {
         let mut started = false;
-        for _ in 0..slots.count() {
+        for _ in 0..background {
             let tx = tx.clone();
             started |= std::thread::Builder::new()
                 .spawn_scoped(scope, move || worker(tx))
@@ -362,6 +389,28 @@ mod tests {
         })
         .is_none());
         assert_eq!(delivered, 1);
+    }
+
+    #[test]
+    fn parallel_tiles_publish_anchor_first_and_release_waiting_senders() {
+        let cancel = AtomicBool::new(false);
+        let caller = std::thread::current().id();
+        for stop in [false, true] {
+            let mut seen = Vec::new();
+            let result = run(12, 3, Start::FirstConcurrent, &cancel, |index| {
+                if index == 0 {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                Some(index)
+            }, |index| {
+                seen.push(index);
+                (!stop).then_some(())
+            });
+            assert_eq!(seen.first(), Some(&0));
+            assert_eq!(result.is_none(), stop);
+            seen.sort_unstable();
+            assert_eq!(seen, (0..if stop { 1 } else { 12 }).collect::<Vec<_>>());
+        }
     }
 
     #[test]

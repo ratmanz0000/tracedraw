@@ -2394,7 +2394,7 @@ fn script_fonts(c: char) -> &'static [&'static str] {
 
 /// How many texts' outlines [`FontSystem::cached`] keeps: enough for a
 /// map or a schematic with tens of thousands of labels (#4192).
-const OUTLINES_KEPT: usize = 60_000;
+const OUTLINES_KEPT: usize = 256 * 1024;
 
 /// How many outline points (path elements) [`FontSystem::cached`] keeps in
 /// all, about 170 MB: the texts of a drawing of short labels all fit,

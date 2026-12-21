@@ -4,7 +4,7 @@
 //! lines placed where the layout puts them. Exports, prints and text
 //! of any other kind keep every glyph.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use tracedraw_core::document::{text_layout_shift, text_outline, ParagraphStyle, Shape, ShapeKind};
@@ -46,7 +46,7 @@ pub(crate) const STRIP_BELOW_PX: f64 = 3.0;
 pub(crate) const STRIP_OPACITY: f32 = 0.45;
 
 /// The strips kept, by text: the lines of each laid out once.
-const KEPT: usize = 32_768;
+const KEPT: usize = 256 * 1024;
 
 /// A strip set: the strips in the text's local space and the height of
 /// its tallest line.
@@ -56,7 +56,47 @@ pub(crate) struct Strips {
     pub line: f64,
 }
 
-static CACHE: Mutex<Option<HashMap<u64, Arc<Strips>>>> = Mutex::new(None);
+#[derive(Default)]
+struct StripCache {
+    entries: HashMap<u64, Arc<Strips>>,
+    order: VecDeque<u64>,
+    bytes: usize,
+}
+
+impl StripCache {
+    fn cost(strips: &Strips) -> usize {
+        std::mem::size_of_val(strips.path.elements()).saturating_add(128)
+    }
+
+    fn insert(&mut self, key: u64, value: Arc<Strips>, limit: usize) {
+        const BYTES: usize = 64 << 20;
+        let size = Self::cost(&value);
+        if limit == 0 || size > BYTES || self.entries.contains_key(&key) { return; }
+        while self.entries.len() >= limit || self.bytes > BYTES - size {
+            let Some(old) = self.order.pop_front() else { return };
+            if let Some(item) = self.entries.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(Self::cost(&item));
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, value);
+        self.bytes += size;
+    }
+}
+
+#[test]
+fn strip_pressure_only_removes_the_oldest_entry() {
+    let mut cache = StripCache::default();
+    for key in [1, 2, 2, 3] {
+        cache.insert(key, Arc::new(Strips { path: BezPath::new(), line: 1. }), 2);
+    }
+    assert_eq!(cache.entries.len(), 2);
+    assert!(!cache.entries.contains_key(&1));
+    assert!(cache.entries.contains_key(&2));
+    assert!(cache.entries.contains_key(&3));
+}
+
+static CACHE: Mutex<Option<StripCache>> = Mutex::new(None);
 
 /// Forget every kept text strip (when the last drawing closes, #5513).
 pub(crate) fn clear() {
@@ -145,7 +185,7 @@ pub(crate) fn strips(kind: &ShapeKind) -> Option<Arc<Strips>> {
     if let Some(hit) = CACHE
         .lock()
         .ok()
-        .and_then(|c| c.as_ref().and_then(|m| m.get(&key).cloned()))
+        .and_then(|c| c.as_ref().and_then(|m| m.entries.get(&key).cloned()))
     {
         return Some(hit);
     }
@@ -201,11 +241,7 @@ pub(crate) fn strips(kind: &ShapeKind) -> Option<Arc<Strips>> {
     }
     let made = Arc::new(Strips { path, line: tallest });
     if let Ok(mut c) = CACHE.lock() {
-        let m = c.get_or_insert_with(HashMap::new);
-        if m.len() >= KEPT {
-            m.clear();
-        }
-        m.insert(key, made.clone());
+        c.get_or_insert_with(StripCache::default).insert(key, made.clone(), KEPT);
     }
     Some(made)
 }

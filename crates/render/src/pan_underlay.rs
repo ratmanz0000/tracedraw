@@ -13,8 +13,7 @@ type Mode = (u64, bool, bool, bool, bool);
 
 #[derive(Default)]
 struct Tiles {
-    mode: Option<Mode>,
-    entries: VecDeque<(TileKey, Arc<Pixmap>)>,
+    entries: VecDeque<((Mode, TileKey), Arc<Pixmap>)>,
     bytes: usize,
 }
 
@@ -80,16 +79,10 @@ impl Cache {
     ) -> Option<Arc<Pixmap>> {
         {
             let mut tiles = self.tiles.lock().ok()?;
-            if tiles.mode != Some(mode) {
-                *tiles = Tiles {
-                    mode: Some(mode),
-                    ..Tiles::default()
-                };
-            }
             if let Some(entry) = tiles
                 .entries
                 .iter()
-                .position(|(k, _)| *k == key)
+                .position(|(k, _)| *k == (mode, key))
                 .and_then(|i| tiles.entries.remove(i))
             {
                 let tile = Arc::clone(&entry.1);
@@ -112,13 +105,13 @@ impl Cache {
         )?);
         let mut tiles = self.tiles.lock().ok()?;
         let bytes = tile.data().len();
-        if tiles.mode == Some(mode) && bytes <= BYTE_LIMIT {
+        if bytes <= BYTE_LIMIT {
             while tiles.entries.len() >= TILE_LIMIT || tiles.bytes + bytes > BYTE_LIMIT {
                 let (_, old) = tiles.entries.pop_front()?;
                 tiles.bytes -= old.data().len();
             }
             tiles.bytes += bytes;
-            tiles.entries.push_back((key, Arc::clone(&tile)));
+            tiles.entries.push_back(((mode, key), Arc::clone(&tile)));
         }
         Some(tile)
     }
@@ -188,7 +181,7 @@ impl Cache {
         if !matches!(bg, None | Some(Fill::None | Fill::Solid(_))) {
             return None;
         }
-        let mode = (view.zoom.to_bits(), opts.anti_alias, opts.complex_effects, fixed_bitmap_sampling, opts.paper);
+        let mode = (super::pan_zoom_key(view.zoom), opts.anti_alias, opts.complex_effects, fixed_bitmap_sampling, opts.paper);
         let [x, y] = [-view.origin_x as i64, -view.origin_y as i64];
         // A different clip origin can change bilinear rounding by a byte.
         // Share across different rectangles only for exact dyadic sampling.

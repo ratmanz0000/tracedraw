@@ -52,7 +52,39 @@ pub struct Path {
     pub(crate) bounds: Rect,
 }
 
+#[test]
+fn tile_coordinates_start_from_original_path() {
+    let path = PathBuilder::from_rect(Rect::from_xywh(0.125, 2.5, 9.0, 12.0).unwrap());
+    let id = Transform::identity();
+    let mut scratch = None;
+    assert!(core::ptr::eq(path.tile_view(&mut scratch, id, id).unwrap(), &path));
+    for x in [-8192.0, -16384.0, -8192.0] {
+        let shift = Transform::from_translate(x, 0.0);
+        let expected = path.clone().transform(shift).unwrap();
+        assert!(path.tile_view(&mut scratch, id, shift).unwrap() == &expected);
+    }
+}
+
 impl Path {
+    /// Borrow the original at the origin and reuse storage for translated tiles.
+    /// Always start with source coordinates to avoid accumulating rounding errors.
+    pub fn tile_view<'a>(&'a self, scratch: &'a mut Option<Self>, transform: Transform,
+        offset: Transform) -> Option<&'a Self> {
+        if transform.is_identity() && offset.is_identity() {
+            return Some(self);
+        }
+        let mut local = scratch.take().unwrap_or_else(|| Self {
+            verbs: Vec::new(), points: Vec::new(), bounds: self.bounds,
+        });
+        if local.verbs != self.verbs {
+            local.verbs.clone_from(&self.verbs);
+        }
+        local.points.clone_from(&self.points);
+        local.bounds = self.bounds;
+        *scratch = Some(local.transform(transform)?.transform(offset)?);
+        scratch.as_ref()
+    }
+
     /// Returns the number of segments in the path.
     pub fn len(&self) -> usize {
         self.verbs.len()

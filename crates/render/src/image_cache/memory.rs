@@ -199,9 +199,15 @@ impl Claim {
             .demand
             .share(id, source, limit.min(spare / 2), Instant::now());
         // Reclaim before the decoder requests its output. Under pressure
-        // also release the optional oversized handoff owned by this cache.
+        // also release the oversized pictures owned by this cache.
         if spare < 64 * MIB {
-            c.oversized = None;
+            let mut needed = 64 * MIB - spare;
+            while needed > 0 && !c.oversized.is_empty() {
+                let (_, slot, bytes, _) = c.oversized.remove(0);
+                if std::sync::Arc::strong_count(&slot) == 1 {
+                    needed = needed.saturating_sub(bytes);
+                }
+            }
         }
         let shortage = prior
             .saturating_add(bytes)
