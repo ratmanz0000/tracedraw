@@ -2027,6 +2027,8 @@ fn underlay_repaints_only_exposed_clip_edges_in_both_directions() {
     assert_eq!(underlay_interior(88, 519, 519), Some((90, 519)));
     assert_eq!(underlay_interior(0, 431, 519), Some((0, 429)));
     assert_eq!(underlay_interior(33, 427, 427), Some((35, 427)));
+    assert_eq!(underlay_interior(0, 394, 427), Some((0, 392)));
+    assert_eq!(underlay_interior(1, 519, 519), Some((3, 519)));
     assert_eq!(underlay_interior(0, 427, 427), Some((0, 427)));
     assert_eq!(underlay_interior(5, 12, 20), Some((7, 10)));
     assert_eq!(underlay_interior(5, 9, 20), None);
