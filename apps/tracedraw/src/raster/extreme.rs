@@ -118,10 +118,15 @@ fn append_cached_marks(
     if marks.clone().any(|p| p.at.intersect(p.clip).contains_rect(rect)) {
         return;
     }
+    // A cold scale often has no compatible texture. Avoid constructing the
+    // coverage and gap lists until there is something to composite.
+    let mut levels = levels.peekable();
+    if levels.peek().is_none() {
+        return;
+    }
     let covered: Vec<_> = marks.map(|p| p.at.intersect(p.clip)).filter(|r| r.is_positive()).collect();
     let mut gaps = crate::canvas::outside(rect, &covered);
     let before = pieces.len();
-    let mut levels = levels;
     while !gaps.is_empty() && pieces.len() - before < MAX_MARK_CLIPS {
         let Some(piece) = levels.next() else { break };
         let visible = piece.at.intersect(piece.clip);
@@ -149,16 +154,25 @@ fn append_cached_marks(
 // Keep recency within each group and only visit fallbacks for remaining gaps.
 fn matching_scale_first<T>(
     items: impl Iterator<Item = T> + Clone,
+    exact_only: bool,
     matches: impl Fn(&T) -> bool + Copy,
 ) -> impl Iterator<Item = T> {
-    items.clone().filter(matches).chain(items.filter(move |item| !matches(item)))
+    let fallback = (!exact_only).then(|| items.clone().filter(move |item| !matches(item)));
+    items.filter(matches).chain(fallback.into_iter().flatten())
 }
 
 #[test]
 fn cached_marks_prefer_native_scale_before_newer_reprojections() {
     let cached = [(1, 2, 1), (2, 4, 2), (3, 4, 1), (4, 4, 2), (5, 8, 2)];
-    let ordered = matching_scale_first(cached.into_iter(), |&(_, z, dpi)| z == 4 && dpi == 2);
+    let ordered = matching_scale_first(cached.into_iter(), false, |&(_, z, dpi)| z == 4 && dpi == 2);
     assert!(ordered.map(|(id, _, _)| id).eq([2, 4, 1, 3, 5]));
+    let visits = std::cell::Cell::new(0);
+    let native = matching_scale_first(cached.into_iter(), true, |&(_, z, dpi)| {
+        visits.set(visits.get() + 1);
+        z == 4 && dpi == 2
+    });
+    assert!(native.map(|(id, _, _)| id).eq([2, 4]));
+    assert_eq!(visits.get(), cached.len());
 }
 
 fn fill_cached_marks(
@@ -182,7 +196,7 @@ fn cached_marks(
     }
     let full = Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.));
     let cached = raster.pan_regions.iter().rev().chain(raster.levels.iter().rev());
-    let levels = matching_scale_first(cached, |level| {
+    let levels = matching_scale_first(cached, exact_only, |level| {
         level.key.zoom == view.zoom && level.key.ppp == ppp
     }).filter_map(|level| {
         if level.key.draft || !level.key.same_but_view(key, true)
@@ -966,19 +980,22 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(1109., 617.) / cpu.ppp);
         let mut drag = cpu.clone();
         drag.size = (1241, 749);
-        let camera = stationary_options(&cpu, &drag, viewport).unwrap();
+        let camera = stationary_options(&cpu, &drag, viewport, None).unwrap();
         assert_eq!(camera.view, opts.view);
+        let panned = View { origin: pos2(20. / cpu.ppp, 403. / cpu.ppp), zoom: cpu.zoom };
+        let live = stationary_options(&cpu, &drag, viewport, Some((panned, viewport, 0.))).unwrap();
+        assert_eq!((live.view.origin_x, live.view.origin_y), (20., 403.));
         assert_eq!((camera.width, camera.height), (1109, 617));
         assert!(!camera.paper);
         drag.revision += 1;
-        assert!(stationary_options(&cpu, &drag, viewport).is_none());
+        assert!(stationary_options(&cpu, &drag, viewport, None).is_none());
         cpu.quality.transparent_base = false;
-        assert!(stationary_options(&cpu, &drag, viewport).is_none());
+        assert!(stationary_options(&cpu, &drag, viewport, None).is_none());
         drag.revision = cpu.revision;
         // Fractional UI edges, a 30-pixel CPU margin and a larger drag
         // margin must yield exactly the committed unpadded viewport.
         let fractional = Rect::from_min_max(pos2(0.2, 0.2), pos2(886.88, 493.28));
-        let paper = stationary_options(&cpu, &drag, fractional).unwrap();
+        let paper = stationary_options(&cpu, &drag, fractional, None).unwrap();
         assert_eq!((paper.width, paper.height), (1109, 617));
         assert_ne!((fractional.width() * cpu.ppp).round() as u32, paper.width);
         assert!(paper.paper);
@@ -1002,7 +1019,7 @@ fn close_up_underlay_reuses_only_exact_reverse_moves() {
         assert_eq!(path, "stationary");
         assert!(placed.pixels == on_paper(&new).pixels);
         cpu.draft = true;
-        assert!(stationary_options(&cpu, &drag, viewport).is_none());
+        assert!(stationary_options(&cpu, &drag, viewport, None).is_none());
         let history = first.outgoing.clone();
         let prepared = tracedraw_render::ProgressivePage::new(new.clone(), page);
         // A drag worker sees the transparent lower snapshot. The final
@@ -1173,6 +1190,7 @@ struct IdleMove {
     target: tracedraw_core::ShapeId,
     key: super::Key,
     viewport: Rect,
+    camera: ViewTransform,
     since: Instant,
 }
 
@@ -1204,7 +1222,9 @@ impl Drop for PendingStationary {
 
 // A CPU seed includes its render margin in size but not in offset.
 // Rebuild the unpadded camera without requiring a presented GPU frame.
-fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Option<super::RenderOptions> {
+fn stationary_options(
+    seed: &super::Key, drag: &super::Key, rect: Rect, sample: Option<(View, Rect, f64)>,
+) -> Option<super::RenderOptions> {
     if seed.page != drag.page || seed.revision != drag.revision || seed.draft
         || seed.zoom != drag.zoom || seed.ppp != drag.ppp || seed.complex_effects != drag.complex_effects
         || seed.wireframe || seed.simulate_overprints || seed.proof || seed.pixels.is_some()
@@ -1214,14 +1234,17 @@ fn stationary_options(seed: &super::Key, drag: &super::Key, rect: Rect) -> Optio
     }
     // Match Raster::texture and Direct::frame. Rounding the extent alone
     // loses edge pixels when the logical viewport starts between pixels.
-    let size = whole_device_pixels(rect, seed.ppp).size() * seed.ppp;
+    let viewport = whole_device_pixels(rect, seed.ppp);
+    let size = viewport.size() * seed.ppp;
     let (width, height) = (size.x.round() as u32, size.y.round() as u32);
     if width > seed.size.0 || height > seed.size.1
         || !(1..=1024 * 1024).contains(&(u64::from(width) * u64::from(height)))
     {
         return None;
     }
-    let offset = seed.offset * seed.ppp;
+    // A biased or reused sheet can have a different origin from the live drag.
+    let offset = sample.filter(|(view, area, _)| view.zoom == seed.zoom && *area == viewport)
+        .map_or(seed.offset, |(view, area, _)| view.origin - area.min) * seed.ppp;
     Some(super::RenderOptions {
         on_screen: true,
         // The drag overlay and the cached CPU surface can have different
@@ -1291,7 +1314,7 @@ impl Direct {
             return None;
         }
         let rect = raster.main_viewport.or_else(|| { rejected("viewport"); None })?;
-        let Some(opts) = stationary_options(seed, key, rect) else {
+        let Some(opts) = stationary_options(seed, key, rect, raster.pan_sample) else {
             if trace {
                 log::info!(target: "tracedraw::edge_trace",
                     "stationary skip id={id:?} reason=cpu_camera size={:?} viewport={:?} zoom={}/{} draft={} paper={}",
@@ -1300,8 +1323,12 @@ impl Direct {
             return None;
         };
         let now = Instant::now();
-        if !idle.as_ref().is_some_and(|m| m.target == id && m.key == *seed && m.viewport == rect) {
-            *idle = Some(IdleMove { target: id, key: seed.clone(), viewport: rect, since: now });
+        if !idle.as_ref().is_some_and(|m| m.target == id && m.key == *seed
+            && m.viewport == rect && m.camera == opts.view)
+        {
+            *idle = Some(IdleMove {
+                target: id, key: seed.clone(), viewport: rect, camera: opts.view, since: now,
+            });
             *slot = None;
         }
         if slot.is_some() { return None; }

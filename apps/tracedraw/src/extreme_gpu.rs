@@ -337,6 +337,21 @@ fn idle_guard_allowed(spare: bool, free: Option<u64>) -> bool {
     spare && free.is_none_or(|bytes| bytes >= 768 << 20)
 }
 
+fn retry_idle_guard(spare: bool, free: Option<u64>, retried: bool) -> bool {
+    !retried && spare && free.is_some_and(|bytes| bytes > 384 << 20 && bytes < 768 << 20)
+}
+
+#[test]
+fn temporary_zoom_pressure_allows_one_recheck_without_lowering_the_budget() {
+    let free = Some(541_047_116);
+    assert!(!idle_guard_allowed(true, free));
+    assert!(retry_idle_guard(true, free, false));
+    assert!(!retry_idle_guard(true, free, true));
+    assert!(!retry_idle_guard(false, free, false));
+    assert!(!retry_idle_guard(true, Some(384 << 20), false));
+    assert!(!retry_idle_guard(true, None, false));
+}
+
 #[test]
 fn cold_bands_leave_room_before_idle_preparation() {
     assert!(!idle_guard_allowed(false, None));
@@ -394,6 +409,7 @@ impl Worker {
                 && cold_bands(threads, tracedraw_render::render_memory_headroom()),
         );
         let mut suppressed = false;
+        let mut retry_guard = false;
         let mut anchors = ReturnAnchors::default();
         let mut warm_pending = false;
         let mut warm_done = window.is_none();
@@ -426,7 +442,10 @@ impl Worker {
                 // request instead of waking every 60 ms to speculate.
                 !suppressed
             }) {
-                match requests.recv_timeout(delay) {
+                // A full underlay can briefly consume the spare memory.
+                // Recheck once after it settles, interruptible by input.
+                let timeout = if retry_guard { delay.max(Duration::from_millis(650)) } else { delay };
+                match requests.recv_timeout(timeout) {
                     Ok(view) => view,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -436,7 +455,12 @@ impl Worker {
                         // interval: that would admit speculation after a denial.
                         // Only the idle worker samples here, never the input path.
                         let free = tracedraw_render::render_memory_headroom().map(|bytes| bytes as u64);
-                        if !idle_guard_allowed(spare, free) {
+                        if retry_idle_guard(spare, free, retry_guard) {
+                            retry_guard = true;
+                            continue;
+                        }
+                        let retried = std::mem::take(&mut retry_guard);
+                        if !idle_guard_allowed(spare, free) || (retried && free.is_none()) {
                             suppressed = true;
                             if crate::raster::edge_trace_enabled() {
                                 log::info!(target: "tracedraw::edge_trace",
@@ -479,6 +503,7 @@ impl Worker {
                 lower = Some(current);
             }
             suppressed = false;
+            retry_guard = false;
             let queue_us = sent.map_or(0, |t| t.elapsed().as_micros());
             let c = camera(view);
             let mut bitmap = base
@@ -596,7 +621,7 @@ impl Worker {
 }
 
 // Slots 0 and 1 belong to the viewport. Before a third distinct camera
-// overwrites one, preserve the first origin of up to two zoom levels.
+// overwrites one, preserve the overview and a pan or zoom turnaround.
 // Slots 2 and 3 are immutable until resize or session replacement. This
 // keeps egui registrations valid even when a newer gesture is in flight.
 #[derive(Default)]
@@ -629,6 +654,27 @@ fn anchor_fits(size: (u32, u32), saved: usize, free: Option<usize>) -> bool {
     saved < 2 && bytes <= budget / (saved + 1)
 }
 
+// Do not spend the second immutable slot on a wheel step between the
+// overview and the most recently drawn view. A pan at the same scale or
+// a change of zoom direction identifies a useful return point.
+fn keep_return_scale(overview: Option<f64>, outgoing: f64, newer: f64) -> bool {
+    let Some(start) = overview else { return true };
+    (outgoing > start && outgoing >= newer) || (outgoing < start && outgoing <= newer)
+}
+
+#[test]
+fn return_slots_skip_intermediate_wheel_steps_before_panning() {
+    assert!(keep_return_scale(None, 0.222, 0.255));
+    let overview = Some(0.222);
+    assert!(!keep_return_scale(overview, 0.255, 0.337));
+    assert!(!keep_return_scale(overview, 0.337, 0.446));
+    assert!(keep_return_scale(overview, 0.446, 0.446));
+    assert!(keep_return_scale(overview, 0.446, 0.388));
+    assert!(!keep_return_scale(overview, 0.19, 0.16));
+    assert!(keep_return_scale(overview, 0.16, 0.19));
+    assert!(!keep_return_scale(overview, 0.222, 0.222));
+}
+
 impl ReturnAnchors {
     fn resize(&mut self, size: (u32, u32)) {
         if self.size != size {
@@ -654,19 +700,21 @@ impl ReturnAnchors {
         &mut self, viewport: &mut Viewport, device: &wgpu::Device, target: Camera,
     ) -> Option<(Camera, usize, wgpu::Texture)> {
         let (old, src) = self.live.get(self.next)?.as_ref()?;
-        if self.live.iter().flatten().any(|(c, _)| *c == target)
-            || self.saved.iter().flatten().any(|(c, _)| c.zoom == old.zoom)
-            || self.saved.iter().all(Option::is_some)
+        let (newer, _) = self.live.get(self.next ^ 1)?.as_ref()?;
+        let index = self.saved.iter().position(Option::is_none)?;
+        let overview = self.saved.iter().flatten().next().map(|(c, _)| c.zoom);
+        if !keep_return_scale(overview, old.zoom, newer.zoom)
+            || self.live.iter().flatten().any(|(c, _)| *c == target)
             || src.format() != wgpu::TextureFormat::Rgba8Unorm
             || !anchor_fits(
                 self.size,
-                self.saved.iter().flatten().count(),
+                index,
                 tracedraw_render::render_memory_headroom(),
             )
         {
             return None;
         }
-        let (index, entry) = self.saved.iter_mut().enumerate().find(|(_, e)| e.is_none())?;
+        let entry = self.saved.get_mut(index)?;
         // Require the pinned viewport's ownership transfer. A stale handle
         // cannot protect a slot and must never become a saved return image.
         if !viewport.detach_output(device, src) {

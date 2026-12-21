@@ -4429,6 +4429,32 @@ impl Raster {
         // every side, so a short pan shows sharp pixels instead of the
         // small backdrop at the edge it uncovers (#4291).
         let m = if cold_viewport.is_some() { 0 } else { self.margin_for(window.is_some()) };
+        // Move the existing reserve towards newly exposed pixels. Keep
+        // the key, render transform and displayed rectangle on one grid.
+        #[cfg(not(target_arch = "wasm32"))]
+        let rect = if self.extreme_underlay && self.pan_reuse && !self.fixed_pan_sheet
+            && self.main_viewport.is_some() && m > 0 && zoom_target.is_none()
+            && preview.is_none() && focus.is_none() && pixel_dpi.is_none()
+            && self.key.as_ref().is_some_and(|old| old.page == page && old.revision == revision
+                && old.zoom == view.zoom && old.ppp == ppp && !old.draft)
+        {
+            let lead = self.pan_sample.map_or(egui::Vec2::ZERO, |(last, area, _)| {
+                if last.zoom != view.zoom || area != rect {
+                    return egui::Vec2::ZERO;
+                }
+                let delta = last.origin - view.origin;
+                if delta == egui::Vec2::ZERO { self.pan_lead } else { delta }
+            });
+            self.pan_lead = lead;
+            self.pan_sample = Some((*view, rect, ctx.input(|i| i.time)));
+            rect.translate(underlay_pan_shift(lead, m, ppp))
+        } else {
+            if self.extreme_underlay && !self.fixed_pan_sheet {
+                self.pan_sample = None;
+                self.pan_lead = egui::Vec2::ZERO;
+            }
+            rect
+        };
         let (w, h) = match window {
             Some(win) => (win.w, win.h),
             None => (
@@ -5033,6 +5059,38 @@ impl Raster {
                 let moved = old.same_but_view(&key,
                     self.follows_zoom || (self.light_zoom && old.zoom != key.zoom));
                 zoom_now = moved && self.zooms_at_once(old, &key);
+                // A return through already painted scales used to launch a
+                // full CPU job per notch. Exact hits above stay immediate.
+                // Keep the normal zoom priority if the wheel stops here.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.extreme_underlay && self.underlay_overview
+                    && self.zooms_at_once(old, &key) && old.same_but_view(&key, true)
+                    && !self.picture_failed && self.composite_pan.is_none()
+                    && self.pan_fragments.is_empty() && zoom_target.is_none()
+                    && !key.draft && key.preview.is_none() && key.focus.is_none()
+                    && self.main_viewport.is_some()
+                    && self.levels.iter().any(|level| {
+                        between_underlay_scales(old.zoom, key.zoom, level.key.zoom)
+                            && level.key.same_but_view(&key, true)
+                            && level.other_textures().next().is_none()
+                    })
+                {
+                    let now = ctx.input(|i| i.time);
+                    let due = match &self.settle {
+                        Some((k, due)) if *k == key => *due,
+                        _ => now + SETTLE_SECONDS + ZOOM_SETTLE_MIN,
+                    };
+                    if now < due {
+                        let viewport = self.main_viewport.unwrap_or(screen);
+                        if let Some(frame) = self.shown_meanwhile(view, viewport)
+                            .filter(|(_, at)| at.contains_rect(viewport))
+                        {
+                            self.settle = Some((key, due));
+                            ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+                            return Some(frame);
+                        }
+                    }
+                }
                 // Start refreshing while sharp pixels still cover the canvas.
                 let uncovered_pan = old.zoom == key.zoom
                     && key_view.zoom == view.zoom
@@ -7904,6 +7962,22 @@ fn whole_device_pixels(rect: Rect, ppp: f32) -> Rect {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn between_underlay_scales(front: f32, target: f32, parked: f32) -> bool {
+    (front < target && target < parked) || (parked < target && target < front)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn underlay_pan_shift(delta: egui::Vec2, margin: u32, ppp: f32) -> egui::Vec2 {
+    let major = delta.x.abs().max(delta.y.abs());
+    if !ppp.is_finite() || ppp <= 0.0 || !delta.is_finite() || major * ppp < 1.0 {
+        return egui::Vec2::ZERO;
+    }
+    // Keep a third of the trailing margin for reversals and filter support.
+    let shift = delta / major * (margin as f32 * 2.0 / 3.0);
+    egui::vec2(shift.x.round(), shift.y.round()) / ppp
+}
+
 /// An edge a pan uncovered this large (device pixels) is drawn as a
 /// picture is, in bands on all the cores; a smaller one on the window's
 /// thread with the other parts of the edge (#5460).
@@ -8352,6 +8426,14 @@ mod tests {
         assert!(raster.levels.iter().all(|level| level.pixels.is_none()));
         let count = raster.render_count();
         let shifted = View { origin: b.origin + egui::vec2(4.0, -3.0), ..b };
+        raster.underlay_overview = true;
+        let through = View { zoom: 1.5, ..a };
+        let ((_, area), mut delta) = pass_with_delta(&ctx, &mut raster, &doc, &through, viewport, 2.9);
+        assert!(area.contains_rect(viewport));
+        assert!(raster.job.is_none() && raster.settle.is_some());
+        assert!(delta.set.is_empty());
+        delta.clear();
+        assert_eq!(raster.render_count(), count);
         for (view, id, time) in [(shifted, second, 3.0), (b, second, 4.0), (a, first, 5.0)] {
             let ((shown, at), mut delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, time);
             let no_upload = delta.set.is_empty();
@@ -8371,6 +8453,27 @@ mod tests {
         }
         raster.trim_retained_textures();
         assert_eq!(raster.levels.len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn underlay_pan_reaches_forward_without_allocating_a_larger_surface() {
+        let ppp = 1.25;
+        let step = egui::vec2(8.0, 3.0) / ppp;
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(459.0, 367.0) / ppp);
+        let symmetric = viewport.expand(30.0 / ppp);
+        for direction in [step, -step] {
+            let shift = underlay_pan_shift(direction, 30, ppp);
+            let biased = symmetric.translate(shift);
+            assert!(biased.contains_rect(viewport));
+            assert!(biased.contains_rect(viewport.translate(-direction)));
+            assert!(biased.contains_rect(viewport.translate(direction * 6.0)));
+            assert!(!symmetric.contains_rect(viewport.translate(direction * 6.0)));
+            assert!((biased.size() - symmetric.size()).length() < 0.001);
+            assert_eq!(shift.x * ppp, (shift.x * ppp).round());
+            assert_eq!(shift.y * ppp, (shift.y * ppp).round());
+        }
+        assert_eq!(underlay_pan_shift(egui::Vec2::ZERO, 30, ppp), egui::Vec2::ZERO);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
