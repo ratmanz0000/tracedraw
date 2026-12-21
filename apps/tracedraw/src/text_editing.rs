@@ -4473,7 +4473,8 @@ mod tests {
             shapes: vec![cover],
             opacity: 80.0 / 255.0,
         });
-        let settle = |app: &mut App, target: u64| {
+        let settle = |app: &mut App| {
+            let target = app.engine.revision();
             for _ in 0..200 {
                 overlay_frame(&ctx, app);
                 if app.raster.borrow().shown_revision() == Some(target) {
@@ -4483,7 +4484,7 @@ mod tests {
             }
             panic!("page did not reach revision {target}");
         };
-        settle(&mut app, app.engine.revision());
+        settle(&mut app);
 
         let hold = std::sync::Arc::new(std::sync::Mutex::new(()));
         app.raster.borrow_mut().hold_renders(hold.clone());
@@ -4513,7 +4514,7 @@ mod tests {
             assert_ne!(c.image.pixels, first_pixels);
         }
         drop(held);
-        settle(&mut app, app.engine.revision());
+        settle(&mut app);
         overlay_frame(&ctx, &mut app);
         assert!(app.text_edit_overlay.borrow().cached.is_none());
 
@@ -4525,7 +4526,7 @@ mod tests {
         let tid = app
             .new_shape(ShapeKind::Table(tbl))
             .expect("table");
-        settle(&mut app, app.engine.revision());
+        settle(&mut app);
         let held = hold.lock().expect("hold table");
         app.table_edit = Some(crate::table::TableEdit::new(tid, vec![(0, 0)], 0));
         app.cell_insert("Cell");

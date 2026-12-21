@@ -946,7 +946,7 @@ mod tests {
         app.text_insert("qzxvbnqzxvbnqzxvbnqzxvbnqzxvbn");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
         let marks = app.page_misspelled_marks();
         assert!(marks.len() > 4, "{marks:?}");
@@ -1243,9 +1243,9 @@ mod tests {
         app.text_insert("CENTRE");
         app.finish_text();
         let t = app.selection[0];
-        app.selection = vec![t, e];
+        *app.selection = vec![t, e];
         app.fit_text_to_path();
-        app.selection = vec![t];
+        *app.selection = vec![t];
         let c = Point::new(110.0, 160.0);
         let on = |deg: f64, r: f64| {
             let a = deg.to_radians();
