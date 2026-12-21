@@ -4038,6 +4038,8 @@ mod tests {
         let original = app.edit_spans().unwrap();
         let key = |app: &App| app.text_edit_overlay.borrow().cached.as_ref().unwrap().key.clone();
         let first_key = key(&app);
+        let initial_shape = app.doc().find_shape(first_key.shape).unwrap().clone();
+        let fonts = tracedraw_text::fonts().generation();
         let mut mirror = (*first).clone();
         let [w, h] = mirror.size;
         let mut partial = 0;
@@ -4081,7 +4083,12 @@ mod tests {
         assert_eq!(last.origin_bits, first_key.origin_bits);
         assert_eq!(last.zoom_bits, first_key.zoom_bits);
         assert_eq!(last.interim, first_key.interim);
-        assert_eq!(changed_box(&first, &mirror), None);
+        assert_eq!(last.shape, first_key.shape);
+        assert_eq!(app.doc().find_shape(last.shape).unwrap(), &initial_shape);
+        let ink = |img: &egui::ColorImage| img.pixels.iter().map(|p| u64::from(p.a())).sum::<u64>();
+        assert_eq!(changed_box(&first, &mirror), None,
+            "alpha {} -> {}, font generation {} -> {}, interim {}",
+            ink(&first), ink(&mirror), fonts, tracedraw_text::fonts().generation(), last.interim);
         assert!(mirror.pixels == first.pixels);
     }
 
