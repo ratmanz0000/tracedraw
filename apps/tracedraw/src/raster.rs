@@ -2007,6 +2007,29 @@ enum PanPicture {
 struct PanSchedule {
     visible: Option<[u32; 4]>,
     reserve_direction: egui::Vec2,
+    underlay: bool,
+}
+
+// An ordinary underlay was rasterized right up to its clipping boundary.
+// Once that boundary moves inside the new picture, repaint its antialiased
+// fringe together with the exposed strip. The strip renderer adds its own
+// effect padding. Keep the two destinations disjoint for translucent pixels.
+#[cfg(not(target_arch = "wasm32"))]
+fn underlay_interior(start: i64, end: i64, extent: i64) -> Option<(i64, i64)> {
+    let first = if start > 0 { start + 2 } else { start };
+    let last = if end < extent { end - 2 } else { end };
+    (first < last).then_some((first, last))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn underlay_repaints_only_exposed_clip_edges_in_both_directions() {
+    assert_eq!(underlay_interior(88, 519, 519), Some((90, 519)));
+    assert_eq!(underlay_interior(0, 431, 519), Some((0, 429)));
+    assert_eq!(underlay_interior(33, 427, 427), Some((35, 427)));
+    assert_eq!(underlay_interior(0, 427, 427), Some((0, 427)));
+    assert_eq!(underlay_interior(5, 12, 20), Some((7, 10)));
+    assert_eq!(underlay_interior(5, 9, 20), None);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2046,6 +2069,11 @@ fn pan_picture_phased(
     {
         return None;
     }
+    let ((l, r), (t, b)) = if schedule.underlay {
+        (underlay_interior(l, r, w)?, underlay_interior(t, b, h)?)
+    } else {
+        ((l, r), (t, b))
+    };
     let areas: Vec<_> = [[0, t, l, b], [r, t, w, b], [0, 0, w, t], [0, b, w, h]]
         .into_iter()
         .filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1)
@@ -2270,7 +2298,7 @@ fn fresh_pan_picture(
     }
     let out = transparent_picture([w, h])?;
     paint_pan_areas(doc, page, opts, &[[0, 0, opts.width, opts.height]], None, out,
-        lut, cancel, prepared, PanSchedule { visible: Some(visible), reserve_direction }, ready, viewport_ready)
+        lut, cancel, prepared, PanSchedule { visible: Some(visible), reserve_direction, underlay: false }, ready, viewport_ready)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2288,7 +2316,7 @@ fn pan_picture(
     ready: impl Fn([u32; 2], ColorImage),
 ) -> Option<ColorImage> {
     match pan_picture_phased(doc, page, opts, old, rect, lut, cancel, prepared,
-        PanSchedule { visible, reserve_direction: egui::Vec2::ZERO }, ready, |_, _, _| false)? {
+        PanSchedule { visible, reserve_direction: egui::Vec2::ZERO, underlay: false }, ready, |_, _, _| false)? {
         PanPicture::Whole(image) => Some(image),
         PanPicture::ViewportOnly => None,
     }
@@ -5521,7 +5549,8 @@ impl Raster {
                         }
                     };
                     pan_picture_phased(&doc, page, &opts, &pixels, rect, lut.as_deref(), &gives_up,
-                        prepared.as_deref(), PanSchedule { visible: priority, reserve_direction }, patch, &viewport_ready)
+                        prepared.as_deref(), PanSchedule { visible: priority, reserve_direction, underlay: shared_underlay },
+                        patch, &viewport_ready)
                 }));
                 let moved = move_reuse.and_then(|(base, mut pixels, damage)| {
                     let mut patch_opts = opts.clone();
@@ -7168,6 +7197,14 @@ impl Raster {
         if let (Some(key), Some(texture)) = (self.key.take(), self.texture.take()) {
             let parked = self.parked_texture(key, texture, area);
             self.pan_regions.retain(|entry| entry.page_rect != area);
+            // Keep the immediate predecessor and the other end of a short
+            // pan. FIFO otherwise evicts the turnaround on the way back,
+            // forcing a full redraw of the same pixels after a zoom cycle.
+            if let ([older, newer], Some(target)) = (self.pan_regions.as_slice(), next_area) {
+                if prefer_pan_endpoint(older.page_rect, newer.page_rect, target) {
+                    self.pan_regions.remove(1);
+                }
+            }
             self.pan_regions.push(parked);
             if self.retention_budget == RetentionBudget::Critical {
                 self.trim_retained_textures();
@@ -7963,6 +8000,23 @@ fn whole_device_pixels(rect: Rect, ppp: f32) -> Rect {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn prefer_pan_endpoint(
+    older: tracedraw_core::geometry::Rect,
+    newer: tracedraw_core::geometry::Rect,
+    target: tracedraw_core::geometry::Rect,
+) -> bool {
+    // Once the old area is out of reach, allow it to age out normally.
+    // Compare actual overlap so diagonal pans and unequal margins work too.
+    let overlap = |r: tracedraw_core::geometry::Rect| {
+        let w = r.x1.min(target.x1) - r.x0.max(target.x0);
+        let h = r.y1.min(target.y1) - r.y0.max(target.y0);
+        w.max(0.0) * h.max(0.0)
+    };
+    let old = overlap(older);
+    old > 0.0 && old < overlap(newer)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn between_underlay_scales(front: f32, target: f32, parked: f32) -> bool {
     (front < target && target < parked) || (parked < target && target < front)
 }
@@ -8546,6 +8600,20 @@ mod tests {
             assert_eq!(raster.render_count(), count);
             assert_eq!(raster.pan_regions.len(), 2);
         }
+        // More return steps than slots. The end of the next forward pan
+        // must still be available after visiting the overview.
+        for delta in [egui::vec2(-144., 142.), egui::vec2(-64., 62.), egui::Vec2::ZERO] {
+            render(&mut raster, &View { origin: origin.origin + delta, ..origin });
+            assert!(raster.pan_regions.len() <= 2);
+        }
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let home = raster.texture.as_ref().unwrap().id();
+        for (view, expected) in [(initial, overview), (origin, home), (away, shifted)] {
+            let ((shown, _), delta) = pass_with_delta(&ctx, &mut raster, &doc, &view, viewport, 2.0);
+            assert_eq!(shown, expected);
+            assert!(delta.set.is_empty());
+            assert!(raster.job.is_none());
+        }
         raster.retention_budget = RetentionBudget::Reduced;
         raster.levels[0].bytes = KEPT_TEXTURE_BYTES / 2;
         raster.trim_retained_textures();
@@ -8784,7 +8852,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let patches = std::cell::Cell::new(0);
         let result = pan_picture_phased(&doc, page, &opts, &old, R::new(0.0, 0.0, 64.0, 64.0),
-            None, &cancel, None, PanSchedule { visible: Some(viewport), reserve_direction: egui::vec2(1.0, 0.0) },
+            None, &cancel, None, PanSchedule { visible: Some(viewport), reserve_direction: egui::vec2(1.0, 0.0), underlay: false },
             |[x, y], patch| {
                 patches.set(patches.get() + 1);
                 assert!(x >= 32 && y >= 16);
@@ -10668,6 +10736,45 @@ mod tests {
         }
         let too_large = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2960.0, 2940.0));
         assert!(fixed_pan_sheet_rect(too_large, 1.0, 4096, 24).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn diagonal_underlay_pan_replaces_clipped_edges_without_double_blending() {
+        use tracedraw_core::geometry::Rect as R;
+        let mut doc = Document::new("underlay", Size::new(200., 200.));
+        let page = doc.pages[0].id;
+        let mut shape = tracedraw_core::Shape::new(ShapeId(100), tracedraw_core::ShapeKind::Rect {
+            rect: R::new(0., 0., 200., 200.), radius: 0., corners: None,
+        });
+        shape.stroke = None;
+        shape.fill = tracedraw_core::Fill::Solid(tracedraw_core::Color::rgb8(20, 90, 200));
+        shape.opacity = 0.5;
+        doc.pages[0].layers[0].shapes.push(shape);
+        let mut opts = RenderOptions {
+            width: 128, height: 96, paper: false,
+            view: ViewTransform { zoom: 1., origin_x: -32., origin_y: 144., stretch_y: 1. },
+            ..Default::default()
+        };
+        let mut old = to_image(&render_page(&doc, page, &opts).unwrap(), None);
+        // Exaggerate the old edge error so even a single copied fringe pixel fails.
+        for (i, pixel) in old.pixels.iter_mut().enumerate() {
+            if i % 128 < 2 || i / 128 < 2 {
+                *pixel = egui::Color32::RED;
+            }
+        }
+        opts.view.origin_x += 16.;
+        opts.view.origin_y += 8.;
+        let expected = to_image(&render_page(&doc, page, &opts).unwrap(), None);
+        assert!((1..255).contains(&expected.pixels[0].a()));
+        let schedule = PanSchedule { visible: None, reserve_direction: egui::Vec2::ZERO, underlay: true };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = pan_picture_phased(
+            &doc, page, &opts, &old, R::new(32., 48., 160., 144.), None, &cancel, None,
+            schedule, |_, _| {}, |_, _, _| false,
+        );
+        let Some(PanPicture::Whole(image)) = result else { panic!("expected completed strips") };
+        assert!(image.pixels == expected.pixels);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

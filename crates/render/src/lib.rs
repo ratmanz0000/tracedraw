@@ -1861,6 +1861,49 @@ pub struct BandCandidateStats {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
+fn small_zoom_skips_only_proven_offscreen_casts_before_indexing() {
+    use tracedraw_core::live::Effect;
+    let mut doc = Document::new("casts", tracedraw_core::geometry::Size::new(256., 100.));
+    let page = doc.pages[0].id;
+    for (id, x, dx) in [(10, 128., -70.), (11, 200., -12.)] {
+        let mut s = Shape::new(ShapeId(id), ShapeKind::Rect {
+            rect: Rect::new(x, 30., x + 12., 42.), radius: 0., corners: None,
+        });
+        s.fill = Fill::Solid(Color::BLACK);
+        s.shadow = Some(tracedraw_core::Shadow {
+            offset: tracedraw_core::Vec2::new(dx, 0.), opacity: 0.7, blur: 1.,
+            merge: tracedraw_core::live::MergeMode::Normal, ..Default::default()
+        });
+        if id == 11 {
+            s.effects.push(Effect::GaussianBlur { radius: 0.5, pins: Vec::new() });
+        }
+        doc.pages[0].layers[0].shapes.push(s);
+    }
+    let opts = RenderOptions {
+        width: 100, height: 100, on_screen: true, paper: false,
+        view: ViewTransform { zoom: 1., origin_x: 0., origin_y: 100., stretch_y: 1. },
+        ..Default::default()
+    };
+    let visible = flat_shadow_tile_view(opts.view, 0., visible_page_rect(&opts)).unwrap();
+    for (i, shape) in doc.pages[0].layers[0].shapes.iter().enumerate() {
+        let reach = compute_shadow_reach(shape, None, false, None).unwrap();
+        assert_eq!(disjoint(reach, visible), i == 1);
+    }
+    let doc = std::sync::Arc::new(doc);
+    let expected = render_page_whole(&doc, page, &opts, None).unwrap();
+    assert!(expected.pixels().iter().any(|p| p.alpha() > 0));
+    let prepared = ProgressivePage::new(doc.clone(), page);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = visit_progressive_page(
+        &doc, page, &opts, &cancel, 0, &|_, _| None, Some(&prepared), false, |_| {},
+    ).unwrap();
+    let ProgressivePaint::Whole(actual) = result else { panic!("expected whole page") };
+    assert_eq!(actual.data(), expected.data());
+    assert!(prepared.bounds.get().is_none());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
 fn whole_zoom_keeps_prepared_layers_and_lens_pixels() {
     use tracedraw_core::live::{Effect, Lens};
     let mut document = Document::new("page", tracedraw_core::geometry::Size::new(100.0, 100.0));
@@ -3489,7 +3532,7 @@ fn flat_shadow_from_bounds(sh: &tracedraw_core::Shadow, b: Rect, opts: &RenderOp
 #[cfg(not(target_arch = "wasm32"))]
 fn polygon_shadow_parts<'a>(
     s: &'a Shape,
-    boxes: &PageBounds,
+    boxes: Option<&PageBounds>,
 ) -> Option<(&'a tracedraw_core::Shadow, Rect, f64)> {
     let sh = s.shadow.as_ref()?;
     if !matches!(s.kind, ShapeKind::Polygon { complex: None, .. })
@@ -3503,7 +3546,7 @@ fn polygon_shadow_parts<'a>(
     {
         return None;
     }
-    let base = Renderer::reach_of(s, Affine::IDENTITY, *boxes.get(&s.id)?)?;
+    let base = shadow_body_reach(s, boxes)?;
     let outline = plain_vector_outline_reach(s.stroke.as_ref())?;
     Some((sh, base, outline))
 }
@@ -3515,7 +3558,7 @@ fn polygon_shadow_band_reach(s: &Shape, boxes: &PageBounds, opts: &RenderOptions
     if !opts.view.stretch_y.is_finite() || opts.view.stretch_y <= 0.0 {
         return None;
     }
-    let (sh, base, outline) = polygon_shadow_parts(s, boxes)?;
+    let (sh, base, outline) = polygon_shadow_parts(s, Some(boxes))?;
     let pad_x = outline + 2.0 / opts.view.zoom;
     // The outline width and edge smoothing are in screen pixels, even
     // when the page view compresses its Y axis.
@@ -3535,7 +3578,7 @@ fn simple_shadow_tile_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
     if let Some(result) = boxes.contour_casts.get(&shape_address(s)).and_then(|slot| slot.get()) {
         return *result;
     }
-    compute_shadow_reach(s, boxes, boxes.index_contours, None)
+    compute_shadow_reach(s, Some(boxes), boxes.index_contours, None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3543,12 +3586,24 @@ fn band_shadow_reach(s: &Shape, boxes: &PageBounds) -> Option<Rect> {
     if let Some(slot) = boxes.contour_casts.get(&shape_address(s)) {
         return slot.get().copied().flatten();
     }
-    compute_shadow_reach(s, boxes, false, None)
+    compute_shadow_reach(s, Some(boxes), false, None)
+}
+
+// Whole small views have no page index yet. Measure just this primitive
+// without building a document-sized table. An absent indexed box still
+// means the index could not prove a safe bound.
+#[cfg(not(target_arch = "wasm32"))]
+fn shadow_body_reach(s: &Shape, boxes: Option<&PageBounds>) -> Option<Rect> {
+    let body = match boxes {
+        Some(b) => *b.get(&s.id)?,
+        None => s.bounds(),
+    };
+    Renderer::reach_of(s, Affine::IDENTITY, body)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compute_shadow_reach(
-    s: &Shape, boxes: &PageBounds, contours: bool,
+    s: &Shape, boxes: Option<&PageBounds>, contours: bool,
     painted: Option<&tracedraw_core::live::Evaluated>,
 ) -> Option<Rect> {
     use tracedraw_core::live::Effect;
@@ -3569,11 +3624,11 @@ fn compute_shadow_reach(
         {
             return None;
         }
-        let mut base = Renderer::reach_of(s, Affine::IDENTITY, *boxes.get(&s.id)?)?;
+        let mut base = shadow_body_reach(s, boxes)?;
         let outline = plain_vector_outline_reach(s.stroke.as_ref())?;
         let effect_spread = match s.effects.as_slice() {
             [Effect::Contour { steps: 1..=8, to_center: false, .. }]
-                if contours && boxes.contours.is_some() => {
+                if contours && (painted.is_some() || boxes.is_some_and(|b| b.contours.is_some())) => {
                 // Include the actual fitted paths, including acute corners. The
                 // page scope shares these paths with subsequent tile paints.
                 let fitted;
@@ -5167,6 +5222,14 @@ fn render_page_whole_seeded(
             #[cfg(target_arch = "wasm32")]
             let start = scene_resume.unwrap_or_default();
             let trace_objects = edge_profile::sample().is_some();
+            #[cfg(not(target_arch = "wasm32"))]
+            let cast_view = if prepared_layers.is_some() && opts.on_screen && !opts.wireframe
+                && opts.preview.is_none() && opts.focus.is_none() && backdrop.is_none()
+            {
+                flat_shadow_tile_view(opts.view, 0.0, visible)
+            } else { None };
+            #[cfg(target_arch = "wasm32")]
+            let cast_view = None;
             for (i, layer) in layers.iter().enumerate().skip(start.0).filter(|(_, layer)| layer.visible) {
                 r.flags.wire_color = if opts.wireframe && wire_layer_colors() {
                     doc.layer_color(layer.id)
@@ -5211,12 +5274,28 @@ fn render_page_whole_seeded(
                     {
                         continue;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if shape.visible && shape.shadow.is_some() {
+                        if let Some(view) = cast_view {
+                            let reach = match bounds {
+                                Some(b) => band_shadow_reach(shape, b),
+                                None if matches!(shape.effects.as_slice(), []
+                                    | [tracedraw_core::live::Effect::Grain { .. }]
+                                    | [tracedraw_core::live::Effect::GaussianBlur { .. }]) =>
+                                    compute_shadow_reach(shape, None, false, None),
+                                None => None,
+                            };
+                            if reach.is_some_and(|r| disjoint(r, view)) {
+                                continue;
+                            }
+                        }
+                    }
                     if !r.out_of_sight(shape, &visible) {
                         let extra = r.child_transform(shape, Affine::IDENTITY);
                         if trace_objects {
-                            edge_profile::object(shape, || r.draw_shape(shape, extra));
+                            edge_profile::object(shape, || r.draw_shape_in_view(shape, extra, cast_view));
                         } else {
-                            r.draw_shape(shape, extra);
+                            r.draw_shape_in_view(shape, extra, cast_view);
                         }
                     }
                 }
@@ -6435,6 +6514,10 @@ impl Renderer<'_> {
     }
 
     fn draw_shape(&mut self, shape: &Shape, parent: Affine) {
+        self.draw_shape_in_view(shape, parent, None);
+    }
+
+    fn draw_shape_in_view(&mut self, shape: &Shape, parent: Affine, _cast_view: Option<Rect>) {
         if self
             .cancel
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
@@ -6482,13 +6565,25 @@ impl Renderer<'_> {
                 |s| &mut s.live_us,
                 || tracedraw_core::live::evaluate_with(shape, self.symbols),
             );
+            // On the first small zoom the index is still cold. Reuse the
+            // actual fitted steps, including mitres, before painting a
+            // contour and its shadow. Never estimate reach from step count.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(view) = _cast_view {
+                if self.bounds.is_none() && parent == Affine::IDENTITY && shape.shadow.is_some()
+                    && matches!(shape.effects.as_slice(), [tracedraw_core::live::Effect::Contour { .. }])
+                    && compute_shadow_reach(shape, None, true, Some(&ev)).is_some_and(|r| disjoint(r, view))
+                {
+                    return;
+                }
+            }
             // Learn the exact page-space extent during paint. Never fit a
             // contour just to plan a zoom, or use a partial raster as a bound.
             #[cfg(not(target_arch = "wasm32"))]
             if parent == Affine::IDENTITY && shape.shadow.is_some() {
                 if let Some(boxes) = self.bounds {
                     if let Some(slot) = boxes.contour_casts.get(&shape_address(shape)) {
-                        slot.get_or_init(|| compute_shadow_reach(shape, boxes, true, Some(&ev)));
+                        slot.get_or_init(|| compute_shadow_reach(shape, Some(boxes), true, Some(&ev)));
                     }
                 }
             }
@@ -16071,6 +16166,20 @@ mod tests {
         ]);
         let layers = doc.layers_drawn_for_page(page).expect("layers");
         let bounds = page_bounds_cache(&layers, None).expect("bounds");
+        // Exercise cold whole-view culling without sharing an index with
+        // the reference. Include both a clipped contour and a distant one.
+        for x in [0., -42., -160.] {
+            let opts = RenderOptions {
+                width: 56, height: 88, on_screen: true, paper: false, complex_effects: true,
+                view: ViewTransform { zoom: 1., origin_x: x, origin_y: 88., stretch_y: 1. },
+                ..Default::default()
+            };
+            let reference = render_page_whole(&doc, page, &opts, None).unwrap();
+            let cold = render_page_whole_with_backdrop(
+                &doc, page, &opts, None, None, None, Some(&layers), None,
+            ).unwrap();
+            assert_eq!(cold.data(), reference.data(), "cold contour x={x}");
+        }
         let (mut left_out, mut drawn, mut inked) = (0, 0, 0);
         for zoom in [1.25, 3.3] {
             let (width, height) = (24, 16);
