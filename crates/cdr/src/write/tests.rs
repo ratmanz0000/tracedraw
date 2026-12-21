@@ -12160,6 +12160,7 @@ fn a_dashed_character_outline_stays_dashed() {
             panic!("{v}: {:?}", s.kind);
         };
         let drawn = spans[0].outline.clone().or_else(|| s.stroke.clone()).expect("an outline");
+        assert!(spans[0].outline.is_none(), "{v}: inherited pen became explicit");
         assert_eq!(drawn.dash, pen.dash, "{v}");
         assert!((drawn.width - 2.0).abs() < 0.01, "{v}: {}", drawn.width);
     }
