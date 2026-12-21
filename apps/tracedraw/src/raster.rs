@@ -766,7 +766,7 @@ enum RetentionBudget {
 #[derive(Default)]
 struct RetentionPressure {
     budget: RetentionBudget,
-    recovery: Option<(RetentionBudget, u8)>,
+    pending: Option<(RetentionBudget, u8)>,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, windows, target_os = "linux")))]
@@ -774,13 +774,18 @@ impl RetentionPressure {
     fn sample(&mut self, headroom: Option<u64>, may_expand: bool) -> RetentionBudget {
         const SAFETY_RESERVE: u64 = 768 << 20;
         const CRITICAL_RESERVE: u64 = 384 << 20;
+        const RECOVERY_MARGIN: u64 = 128 << 20;
         let Some(free) = headroom else {
-            self.recovery = None;
+            self.pending = None;
             return self.budget;
         };
         let next = match free {
             ..=CRITICAL_RESERVE => RetentionBudget::Critical,
+            _ if self.budget == RetentionBudget::Critical
+                && free < CRITICAL_RESERVE + RECOVERY_MARGIN => RetentionBudget::Critical,
             ..=SAFETY_RESERVE => RetentionBudget::Reduced,
+            _ if self.budget <= RetentionBudget::Reduced
+                && free < SAFETY_RESERVE + RECOVERY_MARGIN => RetentionBudget::Reduced,
             free if may_expand
                 && (free >= (2 << 30)
                     || (self.budget == RetentionBudget::Shared && free >= (1 << 30))) =>
@@ -789,18 +794,27 @@ impl RetentionPressure {
             }
             _ => RetentionBudget::Separate,
         };
-        if next <= self.budget {
+        // A single upload can depress one sample. Only critical pressure
+        // warrants immediate eviction. Require three samples to grow again.
+        if next == self.budget || next == RetentionBudget::Critical {
             self.budget = next;
-            self.recovery = None;
+            self.pending = None;
+            return self.budget;
+        }
+        let shrinking = next < self.budget;
+        // If samples straddle two thresholds, commit only the change
+        // supported by every sample in the same direction.
+        let (target, count) = match self.pending {
+            Some((prev, n)) if shrinking && prev < self.budget => (prev.max(next), n + 1),
+            Some((prev, n)) if !shrinking && prev > self.budget => (prev.min(next), n + 1),
+            _ => (next, 1),
+        };
+        let required = if shrinking { 2 } else { 3 };
+        if count >= required {
+            self.budget = target;
+            self.pending = None;
         } else {
-            let count = self.recovery.filter(|&(previous, _)| previous == next)
-                .map_or(1, |(_, count)| count + 1);
-            if count >= 3 {
-                self.budget = next;
-                self.recovery = None;
-            } else {
-                self.recovery = Some((next, count));
-            }
+            self.pending = Some((target, count));
         }
         self.budget
     }
@@ -6976,34 +6990,30 @@ impl Raster {
                 RetentionBudget::Critical => {
                     self.zoom_bands = None;
                     self.pan_fragments.clear();
-                    if !self.extreme_underlay {
-                        self.pan_regions.clear();
-                    }
-                    // The immediately previous viewport can be shown using
-                    // its texture handles alone. Pressure can arrive while
-                    // rendering the new zoom, so keep that return available
-                    // even when the rest of the cache must go.
-                    if self.extreme_underlay {
-                        // Plain underlay renders never produce a committed
-                        // mosaic. Keep the last two complete GPU pictures
-                        // for A -> B -> C -> B -> A, within the same cap.
-                        self.levels.retain(|level| !level.key.draft
+                    const LIMIT: u64 = KEPT_TEXTURE_BYTES / 2;
+                    let complete = |level: &Level| {
+                        !level.key.draft && level.key.preview.is_none() && level.key.focus.is_none()
                             && level.other_textures().next().is_none()
-                            && level.texture.size() == [level.key.size.0 as usize, level.key.size.1 as usize]);
-                        for level in &mut self.levels {
-                            level.discard_cpu_pixels();
-                        }
-                        trim_kept_levels(&mut self.levels, 2, KEPT_TEXTURE_BYTES / 2);
-                        self.trim_underlay_pan(KEPT_TEXTURE_BYTES / 2);
-                        return;
-                    }
-                    self.levels.retain(|level| level.committed_viewport);
-                    let older = self.levels.len().saturating_sub(1);
-                    self.levels.drain(..older);
-                    if let Some(level) = self.levels.last_mut() {
+                            && level.texture.size() == [level.key.size.0 as usize, level.key.size.1 as usize]
+                    };
+                    self.levels.retain(|level| level.committed_viewport || complete(level));
+                    self.pan_regions.retain(complete);
+                    for level in self.levels.iter_mut().chain(&mut self.pan_regions) {
                         level.discard_cpu_pixels();
                     }
-                    trim_kept_levels(&mut self.levels, 1, KEPT_TEXTURE_BYTES / 2);
+                    // Reserve one return in each direction before keeping a
+                    // second zoom. Never charge the two stores independently.
+                    self.levels.retain(|level| level.bytes <= LIMIT);
+                    let zoom = self.levels.last().map_or(0, |level| level.bytes);
+                    let pan = self.pan_regions.last().map_or(0, |level| level.bytes);
+                    let reserve = if pan <= LIMIT - zoom { pan } else { 0 };
+                    let count = if self.extreme_underlay { 2 } else { 1 };
+                    trim_kept_levels(&mut self.levels, count, LIMIT - reserve);
+                    if self.extreme_underlay {
+                        self.trim_underlay_pan(LIMIT);
+                    } else {
+                        trim_kept_levels(&mut self.pan_regions, 1, LIMIT - zoom);
+                    }
                     return;
                 }
                 RetentionBudget::Reduced => KEPT_TEXTURE_BYTES / 2,
@@ -7101,7 +7111,11 @@ impl Raster {
             let parked = self.parked_texture(key, texture, area);
             self.pan_regions.retain(|entry| entry.page_rect != area);
             self.pan_regions.push(parked);
-            self.trim_underlay_pan(KEPT_TEXTURE_BYTES);
+            if self.retention_budget == RetentionBudget::Critical {
+                self.trim_retained_textures();
+            } else {
+                self.trim_underlay_pan(KEPT_TEXTURE_BYTES);
+            }
         }
     }
 
@@ -8050,7 +8064,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn texture_retention_reduces_at_once_but_recovers_only_after_stable_headroom() {
+    fn texture_retention_filters_transient_pressure_but_reacts_to_critical_at_once() {
         use RetentionBudget::{Critical, Reduced, Separate, Shared};
         let mut pressure = RetentionPressure::default();
         assert_eq!(pressure.sample(None, true), Separate);
@@ -8060,12 +8074,37 @@ mod tests {
         assert_eq!(pressure.sample(Some(2 << 30), true), Separate);
         assert_eq!(pressure.sample(Some(2 << 30), true), Shared);
         assert_eq!(pressure.sample(Some(1536 << 20), true), Shared);
+        assert_eq!(pressure.sample(Some(700 << 20), true), Shared);
+        assert_eq!(pressure.sample(Some(1536 << 20), true), Shared);
+        assert_eq!(pressure.sample(Some(700 << 20), true), Shared);
         assert_eq!(pressure.sample(Some(700 << 20), true), Reduced);
         assert_eq!(pressure.sample(Some(0), true), Critical);
         assert_eq!(pressure.sample(Some(2 << 30), false), Critical);
         assert_eq!(pressure.sample(Some(2 << 30), false), Critical);
         assert_eq!(pressure.sample(Some(2 << 30), false), Separate);
         assert_eq!(pressure.sample(Some(2 << 30), false), Separate);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retention_needs_consecutive_samples_and_room_to_recover() {
+        use RetentionBudget::{Critical, Reduced, Separate};
+        let mut pressure = RetentionPressure::default();
+        for mib in [768, 769, 750, 820, 760] {
+            assert_eq!(pressure.sample(Some(mib << 20), true), Separate);
+        }
+        assert_eq!(pressure.sample(None, true), Separate);
+        assert_eq!(pressure.sample(Some(768 << 20), true), Separate);
+        assert_eq!(pressure.sample(Some(768 << 20), true), Reduced);
+        for mib in [769, 810, 895, 896, 900] {
+            assert_eq!(pressure.sample(Some(mib << 20), true), Reduced);
+        }
+        assert_eq!(pressure.sample(Some(896 << 20), true), Separate);
+        assert_eq!(pressure.sample(Some(384 << 20), true), Critical);
+        for mib in [385, 480, 511, 512, 900] {
+            assert_eq!(pressure.sample(Some(mib << 20), true), Critical);
+        }
+        assert_eq!(pressure.sample(Some(512 << 20), true), Reduced);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8141,6 +8180,41 @@ mod tests {
             assert!(job.bands.is_some(), "a moved view comes in rows");
         }
         wait(&mut raster, &changed, 2, -64.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn critical_pressure_reserves_a_pan_before_an_older_zoom() {
+        let ctx = Context::default();
+        let doc = Document::new("returns", Size::new(100.0, 50.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        for underlay in [false, true] {
+            let mut raster = Raster::default();
+            pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+            let base = raster.key.clone().unwrap();
+            let area = raster.page_rect.unwrap();
+            raster.extreme_underlay = underlay;
+            raster.retention_budget = RetentionBudget::Critical;
+            for (zoom, mib) in [(0.25, 20), (0.5, 24), (1.0, 12)] {
+                let key = Key { zoom, draft: false, size: (1, 1), ..base.clone() };
+                let texture = ctx.load_texture("return", ColorImage::filled([1, 1], egui::Color32::WHITE), CANVAS_FILTER);
+                let mut entry = raster.parked_texture(key, texture, area);
+                entry.bytes = mib << 20;
+                if zoom == 1.0 {
+                    raster.pan_regions.push(entry);
+                } else {
+                    raster.levels.push(entry);
+                }
+            }
+            raster.trim_retained_textures();
+            assert_eq!(raster.levels.len(), 1);
+            assert_eq!(raster.levels[0].key.zoom, 0.5);
+            assert_eq!(raster.pan_regions.len(), 1);
+            raster.levels[0].bytes = KEPT_TEXTURE_BYTES / 2;
+            raster.trim_retained_textures();
+            assert!(raster.pan_regions.is_empty());
+            assert_eq!(raster.levels.len(), 1);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

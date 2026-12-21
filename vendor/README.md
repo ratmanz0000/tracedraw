@@ -232,6 +232,12 @@ to share decoded tiles and reuse image levels across zoom changes.
 
 ## winit 0.30.13
 
+Cargo pins the [TraceDraw fork](https://github.com/ratmanz0000/winit/tree/9cc45aa4a2221f24fc3e08b302a8ed261488bf76).
+The application also includes platform helpers from `vendor/winit/src`
+directly. Keep this source tree identical to the pinned fork when updating
+the revision and run the Windows regression test with
+`cargo test -p tracedraw --test windows_cursor`.
+
 - Change: Linux touchpad pinches emit the existing `PinchGesture` event for
   each change of scale. X11 negotiates XInput 2.4 before subscribing to
   pinch events. Wayland binds the pointer gestures protocol when
@@ -445,6 +451,14 @@ to share decoded tiles and reuse image levels across zoom changes.
   leave tracking anew. Both decisions are in `src/alt_shortcuts.rs`,
   which depends on nothing in the crate; TraceDraw's tests include and
   run it (`winit_alt_shortcuts::tests`).
+- Change: on Windows, reset the duplicate move filter at client area
+  transitions and before reporting a real `WM_MOUSELEAVE`. This lets
+  egui recover the pointer when it returns to the same pixel before
+  a middle click or wheel event. Repeated moves inside the window are
+  still filtered. If a press or wheel arrives before any move, use its
+  client position to restore the pointer. Wheel coordinates must first
+  hit this window and be converted from screen space. See
+  `apps/tracedraw/tests/windows_cursor.rs`.
 - Change: on Windows a window's minimum and maximum size follow the
   monitor's scaling (#2487). egui-winit gives every size bound in
   physical pixels, worked out with the scaling of the monitor the window

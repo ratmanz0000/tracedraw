@@ -1651,71 +1651,9 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_MOUSEMOVE => {
-            use crate::event::WindowEvent::{CursorEntered, CursorLeft, CursorMoved};
-
             let x = super::get_x_lparam(lparam as u32) as i32;
             let y = super::get_y_lparam(lparam as u32) as i32;
-            let position = PhysicalPosition::new(x as f64, y as f64);
-
-            let cursor_moved;
-            {
-                let mut w = userdata.window_state_lock();
-                let mouse_was_inside_window =
-                    w.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
-
-                match get_pointer_move_kind(window, mouse_was_inside_window, x, y) {
-                    PointerMoveKind::Enter => {
-                        w.mouse
-                            .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, true))
-                            .ok();
-
-                        drop(w);
-                        userdata.send_event(Event::WindowEvent {
-                            window_id: RootWindowId(WindowId(window)),
-                            event: CursorEntered { device_id: DEVICE_ID },
-                        });
-
-                        // Calling TrackMouseEvent in order to receive mouse leave events.
-                        unsafe {
-                            TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                                cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: window,
-                                dwHoverTime: HOVER_DEFAULT,
-                            })
-                        };
-                    },
-                    PointerMoveKind::Leave => {
-                        w.mouse
-                            .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false))
-                            .ok();
-
-                        drop(w);
-                        userdata.send_event(Event::WindowEvent {
-                            window_id: RootWindowId(WindowId(window)),
-                            event: CursorLeft { device_id: DEVICE_ID },
-                        });
-                    },
-                    PointerMoveKind::None => drop(w),
-                }
-
-                // handle spurious WM_MOUSEMOVE messages
-                // see https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343
-                // and http://debugandconquer.blogspot.com/2015/08/the-cause-of-spurious-mouse-move.html
-                let mut w = userdata.window_state_lock();
-                cursor_moved = w.mouse.last_position != Some(position);
-                w.mouse.last_position = Some(position);
-            }
-
-            if cursor_moved {
-                update_modifiers(window, userdata);
-
-                userdata.send_event(Event::WindowEvent {
-                    window_id: RootWindowId(WindowId(window)),
-                    event: CursorMoved { device_id: DEVICE_ID, position },
-                });
-            }
-
+            cursor_move(window, userdata, x, y);
             result = ProcResult::Value(0);
         },
 
@@ -1737,6 +1675,9 @@ unsafe fn public_window_callback_inner(
                 return;
             }
 
+            // TraceDraw: egui forgets the position on CursorLeft. Do not
+            // discard the first move back to the same pixel as a duplicate.
+            userdata.window_state_lock().mouse.last_position = None;
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: CursorLeft { device_id: DEVICE_ID },
@@ -1748,6 +1689,7 @@ unsafe fn public_window_callback_inner(
         WM_MOUSEWHEEL => {
             use crate::event::MouseScrollDelta::LineDelta;
 
+            restore_pointer(window, userdata, msg, lparam);
             let value = (wparam >> 16) as i16;
             let value = value as f32 / WHEEL_DELTA as f32;
 
@@ -1768,6 +1710,7 @@ unsafe fn public_window_callback_inner(
         WM_MOUSEHWHEEL => {
             use crate::event::MouseScrollDelta::LineDelta;
 
+            restore_pointer(window, userdata, msg, lparam);
             let value = (wparam >> 16) as i16;
             let value = -value as f32 / WHEEL_DELTA as f32; // NOTE: inverted! See https://github.com/rust-windowing/winit/pull/2105/
 
@@ -1804,6 +1747,7 @@ unsafe fn public_window_callback_inner(
             use crate::event::MouseButton::Left;
             use crate::event::WindowEvent::MouseInput;
 
+            restore_pointer(window, userdata, msg, lparam);
             unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
 
             update_modifiers(window, userdata);
@@ -1836,6 +1780,7 @@ unsafe fn public_window_callback_inner(
             use crate::event::MouseButton::Right;
             use crate::event::WindowEvent::MouseInput;
 
+            restore_pointer(window, userdata, msg, lparam);
             unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
 
             update_modifiers(window, userdata);
@@ -1868,6 +1813,7 @@ unsafe fn public_window_callback_inner(
             use crate::event::MouseButton::Middle;
             use crate::event::WindowEvent::MouseInput;
 
+            restore_pointer(window, userdata, msg, lparam);
             unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
 
             update_modifiers(window, userdata);
@@ -1901,6 +1847,7 @@ unsafe fn public_window_callback_inner(
             use crate::event::WindowEvent::MouseInput;
             let xbutton = super::get_xbutton_wparam(wparam as u32);
 
+            restore_pointer(window, userdata, msg, lparam);
             unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
 
             update_modifiers(window, userdata);
@@ -2663,6 +2610,102 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
                 event: Key(RawKeyEvent { physical_key, state }),
             });
         }
+    }
+}
+
+// TraceDraw: a button or wheel can arrive before the first move. Use the
+// message coordinates only when the consumer has no position yet.
+fn restore_pointer(window: HWND, userdata: &WindowData, msg: u32, lparam: LPARAM) {
+    if userdata.window_state_lock().mouse.last_position.is_some() {
+        return;
+    }
+    let mut point = POINT {
+        x: super::get_x_lparam(lparam as u32) as i32,
+        y: super::get_y_lparam(lparam as u32) as i32,
+    };
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        // Wheel coordinates are in screen space and may target a focused
+        // window even when the pointer is over another application.
+        if unsafe { WindowFromPoint(point) } != window
+            || unsafe { ScreenToClient(window, &mut point) } == false.into()
+        {
+            return;
+        }
+    }
+    if matches!(get_pointer_move_kind(window, false, point.x, point.y), PointerMoveKind::Enter) {
+        cursor_move(window, userdata, point.x, point.y);
+    }
+}
+
+fn cursor_move(window: HWND, userdata: &WindowData, x: i32, y: i32) {
+    use crate::event::WindowEvent::{CursorEntered, CursorLeft, CursorMoved};
+
+    let position = PhysicalPosition::new(x as f64, y as f64);
+
+    let cursor_moved;
+    {
+        let mut w = userdata.window_state_lock();
+        let mouse_was_inside_window =
+            w.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
+
+        match get_pointer_move_kind(window, mouse_was_inside_window, x, y) {
+            PointerMoveKind::Enter => {
+                // TraceDraw: an outside drag point can become an inside
+                // point after a resize without changing coordinates.
+                w.mouse.last_position = None;
+                w.mouse
+                    .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, true))
+                    .ok();
+
+                drop(w);
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CursorEntered { device_id: DEVICE_ID },
+                });
+
+                // Calling TrackMouseEvent in order to receive mouse leave events.
+                unsafe {
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: HOVER_DEFAULT,
+                    })
+                };
+                w = userdata.window_state_lock();
+            },
+            PointerMoveKind::Leave => {
+                // CursorLeft clears the consumer's position. Deliver
+                // this move too, even during a captured drag.
+                w.mouse.last_position = None;
+                w.mouse
+                    .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false))
+                    .ok();
+
+                drop(w);
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CursorLeft { device_id: DEVICE_ID },
+                });
+                w = userdata.window_state_lock();
+            },
+            PointerMoveKind::None => {},
+        }
+
+        // handle spurious WM_MOUSEMOVE messages
+        // see https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343
+        // and http://debugandconquer.blogspot.com/2015/08/the-cause-of-spurious-mouse-move.html
+        cursor_moved = w.mouse.last_position != Some(position);
+        w.mouse.last_position = Some(position);
+    }
+
+    if cursor_moved {
+        update_modifiers(window, userdata);
+
+        userdata.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: CursorMoved { device_id: DEVICE_ID, position },
+        });
     }
 }
 

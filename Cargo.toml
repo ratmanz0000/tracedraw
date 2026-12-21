@@ -89,7 +89,9 @@ eframe = { path = "vendor/eframe" }
 # egui 0.36.2: a button that shows its frame only under the pointer keeps
 # its size (#6328); see vendor/README.md.
 egui = { path = "vendor/egui" }
-# winit 0.30.13 reporting a graphics tablet's pen pressure on X11 and
-# macOS as a touch with a force (#850); see vendor/README.md. Drop it
-# when a winit release carries pen pressure on those platforms.
-winit = { path = "vendor/winit" }
+# Keep the platform helpers in vendor/winit/src in sync with this revision.
+winit = { git = "https://github.com/ratmanz0000/winit.git", rev = "9cc45aa4a2221f24fc3e08b302a8ed261488bf76" }
+
+# Keep the same published dpi crate used by the packaged winit release.
+[patch."https://github.com/ratmanz0000/winit.git"]
+dpi = "0.1.2"
