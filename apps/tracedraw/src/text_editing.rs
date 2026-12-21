@@ -4035,6 +4035,7 @@ mod tests {
             (c.texture.id(), std::sync::Arc::clone(&c.image))
         };
         let (id, first) = cached(&app);
+        assert!(first.pixels.iter().any(|p| p.a() != 0), "the first overlay must contain ink");
         let original = app.edit_spans().unwrap();
         let key = |app: &App| app.text_edit_overlay.borrow().cached.as_ref().unwrap().key.clone();
         let first_key = key(&app);
@@ -5315,11 +5316,13 @@ impl App {
             };
             let shape = sess.shape;
             let bg_revision = sess.bg_revision;
+            // The canvas document can be the clean sheet with this shape
+            // hidden. The overlay always belongs to the live revision.
             self.render_overlay_region(
                 painter,
                 canvas_rect,
                 &mut ov,
-                doc,
+                self.doc(),
                 region,
                 shape,
                 self.engine.revision(),
