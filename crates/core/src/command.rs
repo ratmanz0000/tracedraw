@@ -2503,8 +2503,15 @@ impl Command {
                     }
                     return Ok(());
                 }
-                doc.shape(*frame)?;
-                let inner = take_inside_contents(doc, contents, None)?;
+                // Convert while extracting so top-level and nested frames use
+                // the same path and large selections need no second pass.
+                let (_, target) = doc.shape(*frame)?;
+                let space = target.transform;
+                let to_frame = (matches!(target.kind, ShapeKind::ClipFrame { .. })
+                    && space != Affine::IDENTITY
+                    && space.determinant().abs() > 1e-12)
+                    .then(|| space.inverse());
+                let inner = take_inside_contents(doc, contents, to_frame)?;
                 let (flid, fi) = doc.locate(*frame)?;
                 let mut frame_shape = doc.layer_mut(flid)?.shapes.remove(fi);
                 // A clip frame already: the objects join its contents,
@@ -2512,13 +2519,6 @@ impl Command {
                 // was moved or sized since it was made (#6755: they landed
                 // as far off as the frame had moved, out of sight).
                 if let ShapeKind::ClipFrame { contents, .. } = &mut frame_shape.kind {
-                    let space = frame_shape.transform;
-                    if space != Affine::IDENTITY && space.determinant().abs() > 1e-12 {
-                        let back = space.inverse();
-                        for s in &mut inner {
-                            s.transform_by(back);
-                        }
-                    }
                     contents.extend(inner);
                     let target = &mut doc.layer_mut(flid)?.shapes;
                     target.insert(fi.min(target.len()), frame_shape);
@@ -6215,6 +6215,10 @@ mod tests {
         );
         let logo_now = d.shape_on_page(lg).unwrap().bounds();
         assert!((logo_now.x0 - logo_shown.x0).abs() < 1e-9, "the first stays: {logo_now:?}");
+        e.undo().unwrap();
+        assert_eq!(e.document().shape(sh).unwrap().1.bounds(), shown);
+        e.redo().unwrap();
+        assert_eq!(e.document().shape_on_page(sh).unwrap().bounds(), now);
     }
 
     #[test]
