@@ -2508,8 +2508,17 @@ impl Command {
                 let (flid, fi) = doc.locate(*frame)?;
                 let mut frame_shape = doc.layer_mut(flid)?.shapes.remove(fi);
                 // A clip frame already: the objects join its contents,
-                // over the ones it holds.
+                // over the ones it holds, brought into its space where it
+                // was moved or sized since it was made (#6755: they landed
+                // as far off as the frame had moved, out of sight).
                 if let ShapeKind::ClipFrame { contents, .. } = &mut frame_shape.kind {
+                    let space = frame_shape.transform;
+                    if space != Affine::IDENTITY && space.determinant().abs() > 1e-12 {
+                        let back = space.inverse();
+                        for s in &mut inner {
+                            s.transform_by(back);
+                        }
+                    }
                     contents.extend(inner);
                     let target = &mut doc.layer_mut(flid)?.shapes;
                     target.insert(fi.min(target.len()), frame_shape);
@@ -6171,6 +6180,41 @@ mod tests {
         Command::PlaceInside { contents: vec![group], frame: ib }.apply(&mut d).unwrap();
         assert!(matches!(d.find_shape(ib).map(|s| &s.kind), Some(ShapeKind::Rect { .. })));
         assert!(d.shape(group).is_ok());
+    }
+
+    /// #6755: an object put into a clip frame that already holds one, the
+    /// frame moved and sized since it was made, stays where it showed; it
+    /// landed as far off as the frame had moved, out of sight.
+    #[test]
+    fn a_second_object_placed_in_a_moved_clip_frame_stays_where_it_was() {
+        let mut doc = Document::default();
+        let layer = doc.pages[0].layers[0].id;
+        let frame = rect(&mut doc, 0.0);
+        let logo = rect(&mut doc, 2.0);
+        let shape = rect(&mut doc, 40.0);
+        let (fr, lg, sh) = (frame.id, logo.id, shape.id);
+        let mut e = crate::Engine::new(doc);
+        for s in [frame, logo, shape] {
+            e.run(&Command::AddShape { layer, shape: s }).unwrap();
+        }
+        e.run(&Command::PlaceInside { contents: vec![lg], frame: fr }).unwrap();
+        e.run(&Command::TransformShapes {
+            shapes: vec![fr],
+            transform: Affine::translate((30.0, 5.0)) * Affine::scale(1.5),
+        })
+        .unwrap();
+        let logo_shown = e.document().shape_on_page(lg).unwrap().bounds();
+        let shown = e.document().shape_on_page(sh).unwrap().bounds();
+        e.run(&Command::PlaceInside { contents: vec![sh], frame: fr }).unwrap();
+        let d = e.document();
+        assert!(d.shape(sh).is_err(), "off the layer");
+        let now = d.shape_on_page(sh).unwrap().bounds();
+        assert!(
+            (now.x0 - shown.x0).abs() < 1e-9 && (now.y0 - shown.y0).abs() < 1e-9 && (now.x1 - shown.x1).abs() < 1e-9,
+            "{now:?} {shown:?}"
+        );
+        let logo_now = d.shape_on_page(lg).unwrap().bounds();
+        assert!((logo_now.x0 - logo_shown.x0).abs() < 1e-9, "the first stays: {logo_now:?}");
     }
 
     #[test]

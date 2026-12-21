@@ -1181,7 +1181,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let scroll = &panel.inner;
         let chrome = panel.response.rect.width() - scroll.inner_rect.width();
         let want = scroll.content_size.x + chrome;
-        if scroll.content_size.x > scroll.inner_rect.width() + 0.5 && want > pv.options_need + 0.5 {
+        // While its edge is dragged the panel goes where the hand puts it,
+        // narrower too: the rows, laid out at the wider width a moment
+        // before, read wider than they need and kept it from shrinking
+        // (#6734).
+        let resizing = ctx.is_being_dragged(egui::Id::new(PREVIEW_OPTIONS).with("__resize"));
+        if resizing {
+            pv.options_need = pv.options_need.min(panel.response.rect.width());
+        } else if scroll.content_size.x > scroll.inner_rect.width() + 0.5 && want > pv.options_need + 0.5 {
             pv.options_need = want;
             if want <= widest {
                 ctx.request_discard("print preview options wider");
@@ -3296,6 +3303,51 @@ mod tests {
         assert!(width() > start + 80.0, "{start} -> {}", width());
         assert!(app.print_preview.is_some());
     }
+
+    /// #6734: the options panel widened by its edge shrinks again when
+    /// the edge is dragged back, down to its narrowest width; it could
+    /// only grow.
+    #[test]
+    fn the_options_panel_widened_can_be_made_narrower_again() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.print_preview(None);
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 { run(&mut app, Vec::new()); }
+        let id = egui::Id::new(PREVIEW_OPTIONS);
+        let rect = || egui::containers::panel::PanelState::load(&ctx, id).map(|s| s.outer_rect).expect("state");
+        let drag = |app: &mut App, dx: f32| {
+            let edge = egui::pos2(rect().right() - 2.0, 450.0);
+            let to = edge + egui::vec2(dx, 0.0);
+            run(app, vec![egui::Event::PointerMoved(edge)]);
+            run(app, vec![egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            for k in 1..=6 { run(app, vec![egui::Event::PointerMoved(edge + (to - edge) * (k as f32 / 6.0))]); }
+            run(app, vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+            for _ in 0..5 { run(app, Vec::new()); }
+        };
+        let start = rect().width();
+        drag(&mut app, 200.0);
+        let wide = rect().width();
+        assert!(wide > start + 150.0, "{start} -> {wide}");
+        drag(&mut app, -150.0);
+        let back = rect().width();
+        assert!(back < wide - 120.0, "{wide} -> {back}");
+        // Not past its narrowest width.
+        drag(&mut app, -400.0);
+        assert!((rect().width() - start).abs() < 1.0, "{start} -> {}", rect().width());
+    }
+
 
     /// The options' edge dragged far to the left stops at the panel's
     /// narrowest width: the panel stays, it did not go away (#6579).

@@ -13106,13 +13106,13 @@ fn place_inside_frame_waits_for_a_click_with_its_arrow() {
 }
 
 /// Place Inside Frame takes an empty frame clicked inside it, with
-/// Treat all objects as filled off as it starts, and the frame under the
+/// Treat all objects as filled off, and the frame under the
 /// contents where they lie over it (#6449): both clicks found no frame,
 /// so the command seemed to do nothing.
 #[test]
 fn place_inside_takes_an_empty_frame_clicked_inside_or_under_the_contents() {
     let (ctx, mut app, rect) = setup();
-    assert!(!app.settings.treat_all_filled);
+    app.settings.treat_all_filled = false;
     let frame_id = app
         .new_shape(ShapeKind::Ellipse {
             rect: Rect::new(80.0, 10.0, 160.0, 90.0),
@@ -17469,6 +17469,47 @@ fn smooth_scrolling_pans_while_notches_zoom() {
         step(&mut app, vec![notch()]);
         assert_ne!(app.view.zoom, z1, "a notch zooms");
     }
+}
+
+/// #5474: where the touchpad marks its scrolls with a start and an end
+/// (macOS), a mouse's fine steps sent outside such a gesture zoom, with
+/// "Wheel notches zoom, smooth scrolling pans" on; the touchpad's own
+/// steps still pan.
+#[test]
+fn a_fine_stepping_mouse_zooms_beside_a_touchpad_that_pans() {
+    let (ctx, mut app, _) = setup();
+    app.settings.smooth_scroll_pans = true;
+    app.settings.smooth_zoom = false;
+    let at = Pos2::new(700.0, 500.0);
+    let mut t = 10.0;
+    let mut step = |app: &mut App, events: Vec<Event>| {
+        t += 1.0 / 60.0;
+        wheel_frame(&ctx, app, t, events);
+    };
+    step(&mut app, vec![Event::PointerMoved(at)]);
+    step(&mut app, vec![Event::PointerMoved(at)]);
+    let scroll = |phase, dy| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase,
+        modifiers: Modifiers::NONE,
+    };
+    // Two fingers on the touchpad: a gesture, it pans.
+    let z0 = app.view.zoom;
+    let o0 = app.view.origin;
+    step(
+        &mut app,
+        vec![
+            scroll(egui::TouchPhase::Start, 0.0),
+            scroll(egui::TouchPhase::Move, 4.0),
+            scroll(egui::TouchPhase::End, 0.0),
+        ],
+    );
+    assert_eq!(app.view.zoom, z0, "the touchpad pans");
+    assert_ne!(app.view.origin, o0, "the drawing moved");
+    // The mouse: fine steps with no gesture round them, it zooms.
+    step(&mut app, vec![scroll(egui::TouchPhase::Move, 4.0)]);
+    assert_ne!(app.view.zoom, z0, "the mouse zooms");
 }
 
 #[test]
@@ -37654,4 +37695,23 @@ fn rename_page_opens_with_the_name_selected() {
         panic!("the dialog stays open: {:?}", app.dialog);
     };
     assert_eq!(name, "Cover");
+}
+
+/// A plain rectangle with no fill is selected with the Pick tool by a
+/// click inside it, as in the usual vector drawing program, not only on
+/// its outline: Treat all objects as filled is on as the program starts.
+#[test]
+fn a_click_inside_an_unfilled_rectangle_selects_it() {
+    let (ctx, mut app, rect) = setup();
+    app.select(vec![rect]);
+    app.apply_fill(tracedraw_core::Fill::None);
+    app.select(vec![]);
+    let screen = app.view.to_screen(Point::new(35.0, 25.0));
+    click_at(&ctx, &mut app, screen, Modifiers::NONE);
+    assert_eq!(app.selection, vec![rect], "a click in the middle picks it");
+    // Turned off in Options, the outline alone picks it.
+    app.select(vec![]);
+    app.settings.treat_all_filled = false;
+    click_at(&ctx, &mut app, screen, Modifiers::NONE);
+    assert!(app.selection.is_empty(), "off: the middle picks nothing");
 }

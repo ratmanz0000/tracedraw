@@ -1484,6 +1484,24 @@ fn merge_with(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
+    // Fields on several pages (an original and its duplicate, each
+    // numbered): every record takes the whole set, in the drawing's page
+    // order (#6710).
+    let set: Vec<tracedraw_core::document::Page> = engine
+        .document()
+        .pages
+        .iter()
+        .filter(|p| {
+            p.layers
+                .iter()
+                .flat_map(|l| l.shapes.iter())
+                .any(|s| holds_field(st, s))
+        })
+        .cloned()
+        .collect();
+    if set.len() > 1 && set.iter().any(|p| p.id == page) {
+        return merge_set(engine, &set, &rows, st);
+    }
     let template = engine
         .document()
         .page(page)
@@ -1526,6 +1544,73 @@ fn merge_with(
         .run_batch("Print Merge", &cmds)
         .map_err(|e| e.to_string())?;
     Ok(new_pages)
+}
+
+/// [`merge_with`] for fields on several pages: each record gets a copy
+/// of every page of `set`, the copies after the drawing's pages in the
+/// records' order (record 1's pages, then record 2's), each filled with
+/// its record; the new pages in that order.
+fn merge_set(
+    engine: &mut tracedraw_core::Engine,
+    set: &[tracedraw_core::document::Page],
+    rows: &[Vec<String>],
+    st: &PrintMergeState,
+) -> Result<Vec<tracedraw_core::PageId>, String> {
+    let before: std::collections::HashSet<tracedraw_core::PageId> =
+        engine.document().pages.iter().map(|p| p.id).collect();
+    let mut copies: Vec<Vec<tracedraw_core::PageId>> = Vec::new();
+    for t in set {
+        let cmds: Vec<Command> = rows.iter().map(|_| Command::duplicate_page(t.id)).collect();
+        engine
+            .run_batch("Print Merge", &cmds)
+            .map_err(|e| e.to_string())?;
+        // The copies of `t` lie right after it.
+        let pages = &engine.document().pages;
+        let at = pages.iter().position(|p| p.id == t.id).unwrap_or(0);
+        copies.push(
+            pages
+                .iter()
+                .skip(at + 1)
+                .take(rows.len())
+                .map(|p| p.id)
+                .filter(|id| !before.contains(id))
+                .collect(),
+        );
+    }
+    let mut order = Vec::new();
+    for k in 0..rows.len() {
+        for c in &copies {
+            order.extend(c.get(k).copied());
+        }
+    }
+    let mut cmds: Vec<Command> = order
+        .iter()
+        .map(|&page| Command::MovePage {
+            page,
+            to: usize::MAX,
+        })
+        .collect();
+    for (k, row) in rows.iter().enumerate() {
+        for (t, c) in set.iter().zip(&copies) {
+            let Some(pid) = c.get(k).copied() else {
+                continue;
+            };
+            let Ok(p) = engine.document().page(pid) else {
+                continue;
+            };
+            let p = p.clone();
+            let mut new_id = || engine.new_shape_id();
+            cmds.extend(fill_page(st, &p, row, false, &mut new_id));
+            cmds.push(Command::RenamePage {
+                page: pid,
+                name: format!("{} {}", t.name, k + 1),
+            });
+        }
+    }
+    engine
+        .run_batch("Print Merge", &cmds)
+        .map_err(|e| e.to_string())?;
+    Ok(order)
 }
 
 /// Duplicate the current page once per record and fill the copies'
@@ -1943,6 +2028,60 @@ mod tests {
         let second = &doc.pages[2];
         let n: usize = second.layers.iter().map(|l| l.shapes.len()).sum();
         assert_eq!(n, 1);
+    }
+
+    /// #6710: fields on two pages (an original and its duplicate): each
+    /// record gets both pages, one after the other, with the same number.
+    #[test]
+    fn fields_on_two_pages_give_each_record_both_pages() {
+        use tracedraw_core::geometry::{Point, Size};
+        let mut doc = tracedraw_core::Document::new("t", Size::new(50.0, 50.0));
+        doc.pages[0].name = "Original".into();
+        let mut engine = tracedraw_core::Engine::new(doc);
+        engine
+            .run(&Command::AddPage {
+                name: Some("Copy".into()),
+                size: Size::new(50.0, 50.0),
+                layer: None,
+            })
+            .unwrap();
+        let pages: Vec<_> = engine.document().pages.iter().map(|p| (p.id, p.layers[0].id)).collect();
+        for (k, (_, layer)) in pages.iter().enumerate() {
+            let id = engine.new_shape_id();
+            let shape = Shape::new(
+                id,
+                ShapeKind::Text {
+                    spans: vec![TextSpan::new(&format!("{k}:<No>"), "Arial", 12.0)],
+                    origin: Point::new(10.0, 10.0),
+                    frame: None,
+                    align: Default::default(),
+                    para: Default::default(),
+                    on_path: None,
+                },
+            );
+            engine.run(&Command::AddShape { layer: *layer, shape }).unwrap();
+        }
+        let st = state();
+        let new = merge_with(&mut engine, pages[0].0, &st).expect("merged");
+        assert_eq!(new.len(), 4);
+        let doc = engine.document();
+        let read: Vec<(String, String)> = doc.pages[2..]
+            .iter()
+            .map(|p| {
+                let t = p.layers.iter().flat_map(|l| &l.shapes).find_map(|s| text_of(s));
+                (p.name.clone(), t.unwrap_or_default())
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("Original 1".to_string(), "0:007".to_string()),
+                ("Copy 1".to_string(), "1:007".to_string()),
+                ("Original 2".to_string(), "0:010".to_string()),
+                ("Copy 2".to_string(), "1:010".to_string()),
+            ]
+        );
+        assert_eq!(new, doc.pages[2..].iter().map(|p| p.id).collect::<Vec<_>>());
     }
 
     /// #4396: a QR code object named `<Link>` keeps its look on every

@@ -427,6 +427,11 @@ struct ListState {
     /// The field was given the keyboard back after a family was clicked
     /// in the list: taking it does not open the list again (#6688).
     refocused: bool,
+    /// The field took the keyboard on a press: the list opens when the
+    /// button comes up, as the click ends. Opened on the press, the click
+    /// ending on the field counted as one outside the list and closed it
+    /// at once (#6720).
+    open_on_click: bool,
     /// The row the arrow keys moved to.
     highlight: Option<usize>,
     /// The family whose styles show under it.
@@ -617,8 +622,21 @@ fn font_list_with(
                 )));
             state.store(&ctx, field_id);
         }
-        egui::Popup::open_id(&ctx, popup_id);
-        st.scroll = true;
+        if ctx.input(|i| i.pointer.any_down()) {
+            st.open_on_click = true;
+        } else {
+            egui::Popup::open_id(&ctx, popup_id);
+            st.scroll = true;
+        }
+    }
+    if std::mem::take(&mut st.open_on_click) {
+        if field.clicked() {
+            egui::Popup::open_id(&ctx, popup_id);
+            st.scroll = true;
+        } else if field.has_focus() && ctx.input(|i| i.pointer.any_down()) {
+            // Still held (or dragged to select): open when it comes up.
+            st.open_on_click = true;
+        }
     }
     if field.changed() {
         st.typed = Some(text.clone());
@@ -2575,6 +2593,67 @@ mod live_tests {
             "{} for {first}",
             picked.family
         );
+    }
+
+    /// #6720: a click on the font name field opens the list and it stays
+    /// open; it showed for a moment and closed, the click that opened it
+    /// counted as a click outside it.
+    #[test]
+    fn a_click_on_the_font_field_keeps_the_list_open() {
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let current = app.text_font.clone();
+        let base = egui::Id::new("font_bar").with(("font_list", "field_click"));
+        let popup = base.with("popup");
+        let t = std::cell::Cell::new(0.0);
+        let run = |app: &mut App, events: Vec<egui::Event>| {
+            let mut events = Some(events);
+            for _ in 0..4 {
+                t.set(t.get() + 0.1);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 700.0),
+                        )),
+                        events: events.take().unwrap_or_default(),
+                        time: Some(t.get()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        crate::ui::keynav::frame(ui.ctx(), false);
+                        egui::Area::new(egui::Id::new("font_bar"))
+                            .fixed_pos(egui::pos2(100.0, 100.0))
+                            .show(ui.ctx(), |ui| {
+                                let _ = font_list_live(app, ui, "field_click", &current, 180.0);
+                            });
+                        crate::ui::keynav::end_frame(ui.ctx());
+                    },
+                );
+                out.textures_delta.clear();
+            }
+        };
+        run(&mut app, Vec::new());
+        let field = ctx
+            .viewport(|v| {
+                v.this_pass
+                    .widgets
+                    .get(base.with("field"))
+                    .map(|w| w.rect.center())
+            })
+            .expect("the field");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: field,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(field), button(true)]);
+        run(&mut app, vec![button(false)]);
+        assert!(egui::Popup::is_id_open(&ctx, popup), "the list stays open");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(base.with("field")));
+        run(&mut app, Vec::new());
+        assert!(egui::Popup::is_id_open(&ctx, popup), "still open a moment later");
     }
 
     /// #6688: a family clicked in the list leaves the keyboard in the

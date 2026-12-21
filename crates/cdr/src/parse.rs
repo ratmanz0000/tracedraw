@@ -939,6 +939,12 @@ struct Ctx<'a> {
     symbols_reading: std::collections::HashSet<u32>,
     /// Colours of spot colour libraries met: (library, number).
     library_inks: std::collections::BTreeSet<(u16, u16)>,
+    /// Named spot inks the fills name (`named_spot`): name
+    /// and process stand-in, ink `i + 1` for entry `i`.
+    named_spots: Vec<(String, [f32; 4])>,
+    /// Seed for the identities given to paths that fitted texts are tied
+    /// to, from the file's bytes, so a file opens the same each time.
+    uid_seed: u64,
     /// The font names of a version 3 `ftbl`, in file order.
     v3_fonts: Vec<String>,
     v3_effect_warned: bool,
@@ -1080,6 +1086,13 @@ impl<'a> Ctx<'a> {
             last_drew_nothing: false,
             outer_transform: Affine::IDENTITY,
             library_inks: Default::default(),
+            named_spots: Vec::new(),
+            uid_seed: main
+                .iter()
+                .take(1 << 16)
+                .fold(0xCBF2_9CE4_8422_2325u64 ^ main.len() as u64, |h, b| {
+                    (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3)
+                }),
             v3_fonts: Vec::new(),
             v3_effect_warned: false,
             envelope_warned: false,
@@ -1712,6 +1725,13 @@ pub(crate) fn parse_document_kept_data(
         }
         give_object_data(&mut doc, &object_data, &ids);
     }
+    for (i, (name, cmyk)) in ctx.named_spots.iter().enumerate() {
+        doc.inks.push(tracedraw_core::document::Ink {
+            id: i as u32 + 1,
+            name: name.clone(),
+            cmyk: *cmyk,
+        });
+    }
     if !ctx.library_inks.is_empty() {
         let n = ctx.library_inks.len();
         for (palette, number) in &ctx.library_inks {
@@ -2314,23 +2334,69 @@ impl<'a> Ctx<'a> {
         let _since = r.u32()?;
         let _len = r.u32()?;
         let mut color = None;
+        // A colour of model 0x15 is a named spot ink (seen in version 27
+        // files, with the document palette's spot colours): its process
+        // stand-in in BGR and its tint, then, after its Lab colour, a
+        // record (0x03) with the ink's name.
+        let mut spot_tint = None;
         for _ in 0..64 {
-            let ptype = r.u8()?;
+            let Some(ptype) = r.u8() else { break };
             if ptype == 0 {
                 break;
             }
-            let plen = r.u32()? as usize;
+            let Some(plen) = r.u32() else { break };
+            let plen = plen as usize;
             let start = r.pos;
-            if ptype == 0x01 && plen == 12 {
+            if ptype == 0x01 && plen == 12 && color.is_none() {
                 let mut cr = self.reader_at(body, start);
                 color = self.read_color(&mut cr);
+                let model = body.get(start..start + 2).map(|m| u16::from_le_bytes([m[0], m[1]]));
+                if model == Some(0x15) {
+                    spot_tint = body.get(start + 11).map(|&t| f32::from(t.min(100)) / 100.0);
+                }
+            } else if ptype == 0x03 && color.is_some() {
+                if let (Some(tint), Some(name)) = (spot_tint, utf16_name(body.get(start..start + plen))) {
+                    color = color.map(|stand_in| self.named_spot(&name, tint, stand_in));
+                }
+                break;
             }
-            r.pos = start.checked_add(plen)?;
-            if color.is_some() {
+            let Some(next) = start.checked_add(plen) else { break };
+            r.pos = next;
+            if color.is_some() && spot_tint.is_none() {
                 break;
             }
         }
         color.map(Fill::Solid)
+    }
+
+    /// The spot ink `name` at `tint`, `stand_in` showing it at full
+    /// strength: an ink of the drawing's own (`named_spots`), the first
+    /// colour met giving its process stand-in.
+    fn named_spot(&mut self, name: &str, tint: f32, stand_in: Color) -> Color {
+        let i = match self
+            .named_spots
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            Some(i) => i,
+            None => {
+                let cmyk = match stand_in.convert_to("CMYK") {
+                    Color::Cmyk { c, m, y, k } => [c, m, y, k],
+                    _ => [0.0, 0.0, 0.0, 1.0],
+                };
+                self.named_spots.push((name.to_string(), cmyk));
+                self.named_spots.len() - 1
+            }
+        };
+        let [c, m, y, k] = self.named_spots[i].1;
+        Color::Spot {
+            ink: i as u32 + 1,
+            tint,
+            c,
+            m,
+            y,
+            k,
+        }
     }
 
     /// Fountain fill body, see `docs/cdr-format.md` for the layout.
@@ -2347,7 +2413,16 @@ impl<'a> Ctx<'a> {
             11
         });
         let edge = if (6..13).contains(&v) {
-            r.i32()?
+            // A 32-bit field whose upper half some writers leave as stray
+            // bytes (00 00 98 00, 17 00 ae 02, #6819 #6820): only the
+            // lower half holds the pad, so the fills lost half their
+            // radius to a solid centre.
+            let raw = r.i32()?;
+            if (-100..=100).contains(&raw) {
+                raw
+            } else {
+                i32::from(raw as i16)
+            }
         } else {
             r.i16()? as i32
         };
@@ -7552,19 +7627,18 @@ impl<'a> Ctx<'a> {
                 .and_then(|id| curves.iter().copied().find(|&ci| {
                     shapes.get(ci).is_some_and(|shape| shape.id == *id)
                 }));
-            let found = explicit.map(|ci| (ci, None, true)).or_else(|| match curves.as_slice() {
-                [only] if group => Some((*only, None, true)),
+            let found = explicit.map(|ci| (ci, None)).or_else(|| match curves.as_slice() {
+                [only] if group => Some((*only, None)),
                 _ => path_for_text(shapes, ti, &curves, &fitted)
-                    .map(|(ci, unique)| (ci, None, unique))
+                    .map(|ci| (ci, None))
                     .or_else(|| {
                         let cap = shapes.get(ti).map(cap_height_mm).unwrap_or(0.0);
                         anchored_path_for_text(shapes, &curves, &fitted, cap)
-                            .map(|(ci, anchor)| (ci, anchor, false))
                     }),
             });
-            let Some((curve, anchor, link)) = found.and_then(|(ci, a, unique)| {
+            let Some((curve, anchor, link)) = found.and_then(|(ci, a)| {
                 // A dangling number must never bind to a lookalike.
-                let live = unique && (requested.is_none() || explicit.is_some());
+                let live = requested.is_none() || explicit.is_some();
                 shapes.get(ci).cloned().map(|c| (c, a, live.then_some(ci)))
             })
             else {
@@ -7584,18 +7658,16 @@ impl<'a> Ctx<'a> {
                     .warn("text fitted to a path that could not be placed on it; drawn straight");
                 continue;
             }
-            // Only bind an explicit group guide or a unique baseline match.
-            // Tie breaks and approximate anchors are for display only.
+            // Follow the same guide that placed the letters, including
+            // legacy anchor matches. Preserve explicit file identities.
             if let Some(index) = link {
                 let Some(guide) = shapes.get_mut(index) else {
                     continue;
                 };
                 let shape = guide.id;
                 let uid = *guide.uid.get_or_insert_with(|| {
-                    use std::hash::BuildHasher;
                     self.spids.get(&shape).copied().unwrap_or_else(|| {
-                        let mut seed =
-                            std::collections::hash_map::RandomState::new().hash_one(shape);
+                        let mut seed = self.uid_seed ^ shape.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                         tracedraw_core::document::Uid::next(&mut seed)
                     })
                 });
@@ -9606,7 +9678,7 @@ fn path_for_text(
     text: usize,
     curves: &[usize],
     fitted: &OnPathText,
-) -> Option<(usize, bool)> {
+) -> Option<usize> {
     // The text's start lies on its path, inside the text's box or just
     // outside it (text set below a path, seen in version 12 files: 0.8 mm
     // out on a 340 mm box), so the box grows by 2 % of its size.
@@ -9635,7 +9707,7 @@ fn path_for_text(
         .min_by(|a, c| a.1.total_cmp(&c.1))
         .map(|(ci, _)| *ci);
     if found.len() < 2 {
-        return nearest.map(|ci| (ci, true));
+        return nearest;
     }
     let mut best: Option<(usize, f64)> = None;
     for (ci, _) in &found {
@@ -9650,7 +9722,7 @@ fn path_for_text(
         let edges = [r.x0, r.y0, r.x1, r.y1];
         if !edges.iter().all(|v| v.is_finite()) || r.width() <= 0.0 || r.height() <= 0.0 {
             // No text engine to measure the letters.
-            return nearest.map(|ci| (ci, false));
+            return nearest;
         }
         let miss = (r.x0 - pb.x0).abs()
             + (r.y0 - pb.y0).abs()
@@ -9661,7 +9733,7 @@ fn path_for_text(
             best = Some((*ci, miss));
         }
     }
-    best.map(|(ci, _)| ci).or(nearest).map(|ci| (ci, false))
+    best.map(|(ci, _)| ci).or(nearest)
 }
 
 /// Where a fitted text lies along its path when the file's settings do
@@ -10281,6 +10353,22 @@ pub(crate) fn classify_arrowhead(path: &BezPath, pts: &[Point], types: &[u8]) ->
         }
         _ => Arrowhead::None,
     }
+}
+
+/// A name record of a version 27 colour: a u32 count of UTF-16 units
+/// (the closing zero among them), then the units.
+fn utf16_name(data: Option<&[u8]>) -> Option<String> {
+    let data = data?;
+    let n = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let units: Vec<u16> = data
+        .get(4..4 + 2 * n.min(256))?
+        .chunks_exact(2)
+        .map(|u| u16::from_le_bytes([u[0], u[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    let name = String::from_utf16(&units).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Point type byte: bits 7..6 are the operation (`00` move to, `01` line
@@ -12419,6 +12507,58 @@ pub(crate) mod tests {
         assert!(ctx.report.warnings.is_empty(), "{:?}", ctx.report.warnings);
     }
 
+    /// A version 27 fill of a named spot ink (model 0x15, then its Lab
+    /// colour and its name) is that ink at its tint, not its stand-in's
+    /// RGB (#6737).
+    #[test]
+    fn a_fill_naming_its_spot_ink_comes_in_as_that_ink() {
+        let tree = crate::riff::parse(&riff(b"CDR9", &[])).unwrap();
+        let main = riff(b"CDR9", &[]);
+        let mut ctx = Ctx::new(&main, &tree, 27);
+        let record = |tag: u8, payload: &[u8]| {
+            let mut v = vec![tag];
+            v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        let colour = |model: u16, value: [u8; 4]| {
+            let mut v = u16s(&[model, 5]);
+            v.extend_from_slice(&[0; 4]);
+            v.extend_from_slice(&value);
+            v
+        };
+        let name = |n: &str| {
+            let units: Vec<u16> = n.encode_utf16().chain([0]).collect();
+            let mut v = (units.len() as u32).to_le_bytes().to_vec();
+            v.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            v
+        };
+        let body = |n: &str, tint: u8| {
+            let mut b = u32s(&[1300, 0]);
+            b.extend(record(0x01, &colour(0x15, [0x15, 0x16, 0xe7, tint])));
+            b.extend(record(0x06, &colour(0x12, [0x7f, 0xc5, 0xb7, 0])));
+            b.extend(record(0x03, &name(n)));
+            b.push(0);
+            b
+        };
+        let (full, half) = (body("PANTONE 485 C", 100), body("PANTONE 485 C", 50));
+        let full = ctx.read_solid_fill(&full);
+        let half = ctx.read_solid_fill(&half);
+        let Some(Fill::Solid(Color::Spot { ink, tint, .. })) = full else {
+            panic!("{full:?}");
+        };
+        assert_eq!((ink, tint), (1, 1.0));
+        assert!(matches!(half, Some(Fill::Solid(Color::Spot { ink: 1, tint, .. })) if tint == 0.5));
+        assert_eq!(ctx.named_spots.len(), 1);
+        assert_eq!(ctx.named_spots[0].0, "PANTONE 485 C");
+        // Without a name it stays the colour it shows.
+        let mut plain = u32s(&[1300, 0]);
+        plain.extend(record(0x01, &colour(0x15, [0x15, 0x16, 0xe7, 100])));
+        plain.push(0);
+        let plain = ctx.read_solid_fill(&plain);
+        assert_eq!(plain, Some(Fill::Solid(Color::rgb8(0xe7, 0x16, 0x15))));
+    }
+
     #[test]
     fn solid_fill_before_version_13_has_two_unknown_bytes_before_the_colour() {
         let mut fild = u32s(&[7]);
@@ -12952,6 +13092,47 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn fountain_edge_pad_ignores_stray_bytes_in_its_upper_half() {
+        // Version 8 files of #6819 and #6820: the edge pad's 32-bit field
+        // holds 0 or 23 in its lower half and stray bytes (98 00, ae 02)
+        // in its upper half. Read whole, every radial balloon and cloud
+        // got the largest pad, a solid centre and a hard ring.
+        let read = |edge: [u8; 4]| {
+            let mut g = vec![0u8; 2];
+            g.push(2); // radial
+            g.extend_from_slice(&[0; 19]);
+            g.extend_from_slice(&edge);
+            g.extend_from_slice(&i32s(&[90_000_000]));
+            g.extend_from_slice(&i32s(&[0, 0]));
+            g.extend_from_slice(&[0; 2]);
+            g.extend_from_slice(&u32s(&[0]));
+            g.push(50);
+            g.push(0);
+            g.extend_from_slice(&u32s(&[2]));
+            for (c, pos) in [((255, 0, 0), 0u32), ((255, 255, 255), 100)] {
+                g.extend_from_slice(&color_bgr(c.0, c.1, c.2));
+                g.extend_from_slice(&u32s(&[pos]));
+            }
+            let mut fild = u32s(&[9]);
+            fild.extend_from_slice(&u16s(&[2]));
+            fild.extend_from_slice(&g);
+            let main = riff(b"CDR8", &chunk(b"fild", &fild));
+            let tree = crate::riff::parse(&main).unwrap();
+            let mut ctx = Ctx::new(&main, &tree, 8);
+            ctx.read_fill(tree.root.find(b"fild").unwrap());
+            match &ctx.fills[&9].fill {
+                Fill::Fountain(f) => f.edge_pad,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(read([0, 0, 0x98, 0]), 0.0);
+        assert!((read([0x17, 0, 0xae, 0x02]) - 0.23).abs() < 1e-9);
+        // A clean value reads as before, negative ones too.
+        assert!((read([0x17, 0, 0, 0]) - 0.23).abs() < 1e-9);
+        assert_eq!(read([0xfb, 0xff, 0xff, 0xff]), 0.0);
     }
 
     #[test]
@@ -16153,6 +16334,9 @@ pub(crate) mod tests {
                 let b = p.path.bounding_box();
                 assert!((b.width() - 50.8).abs() < 1e-6, "{b:?}");
                 assert!(children[1].data.is_empty());
+                let src = p.source.expect("the text is tied to its path");
+                assert_eq!(src.shape, children[0].id);
+                assert_eq!(Some(src.uid), children[0].uid);
             }
             other => panic!("{other:?}"),
         }

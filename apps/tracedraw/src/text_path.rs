@@ -622,11 +622,19 @@ impl App {
         }
         // Distance grows towards the letters' tops: the guide's left, or
         // its right when the letters are flipped.
-        let across = if ft.on_path.flipped() {
+        let mut across = if ft.on_path.flipped() {
             d0 - d1
         } else {
             d1 - d0
         };
+        if self.settings.path_text_centre_snap {
+            // Dragged round the path, a hand that drifts a little in or
+            // out keeps the text on its line: it leaves the path only
+            // when pulled more than 20 pixels across, and then from there
+            // without a jump (#6696).
+            let hold = 20.0 / f64::from(self.view.zoom.max(1e-3));
+            across = across.signum() * (across.abs() - hold).max(0.0);
+        }
         ft.on_path.offset += ds;
         if self.settings.path_text_centre_snap {
             // Held while the pointer stays within 20 pixels of the centre,
@@ -916,6 +924,44 @@ mod tests {
         assert!(lo < 80.0 && hi > 100.0, "{lo} to {hi}");
     }
 
+    /// #6717: the wavy underline of a misspelled word on a circle follows
+    /// the circle, not a straight line from the word's start to its end.
+    #[test]
+    fn a_misspelled_word_round_a_circle_is_underlined_along_it() {
+        tracedraw_text::install();
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.settings.spelling.underline_misspelled = true;
+        app.settings.spelling.underline_every_text = true;
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(40.0, 100.0, 140.0, 200.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.start_text(Point::new(10.0, 20.0), None);
+        app.text_insert("qzxvbnqzxvbnqzxvbnqzxvbnqzxvbn");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.fit_text_to_path();
+        let marks = app.page_misspelled_marks();
+        assert!(marks.len() > 4, "{marks:?}");
+        // Every piece lies near the circle (centre 90,150, radius 50),
+        // its middle as well as its ends.
+        let centre = Point::new(90.0, 150.0);
+        for (a, b, _) in marks.iter() {
+            let mid = a.midpoint(*b);
+            for q in [*a, *b, mid] {
+                let r = (q - centre).hypot();
+                assert!((r - 50.0).abs() < 4.0, "{q:?} {r}");
+            }
+        }
+    }
+
     /// #2423: on a path going up the page the letters lie on their side,
     /// and so does the caret: across the path, not upright.
     #[test]
@@ -1172,6 +1218,53 @@ mod tests {
         let free = app.along_path_settings(p, p).expect("drag").on_path.offset;
         assert!((free - before).abs() < 1e-9);
         assert!(app.along_path_centre_mark(p, p).is_none());
+    }
+
+    /// #6696: with centre snapping on, text dragged round a circle by a
+    /// hand that drifts a little in and out stays on the circle; a clear
+    /// pull still moves it off, from there without a jump. With the
+    /// option off the text follows the pointer across as before.
+    #[test]
+    fn text_dragged_round_a_circle_stays_on_it_when_the_hand_drifts() {
+        tracedraw_text::install();
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let mut app = App::headless();
+        app.view.zoom = 4.0;
+        app.settings.path_text_centre_snap = true;
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: Rect::new(60.0, 110.0, 160.0, 210.0),
+                arc: None,
+            })
+            .expect("circle");
+        app.start_text(Point::new(10.0, 20.0), None);
+        app.text_insert("CENTRE");
+        app.finish_text();
+        let t = app.selection[0];
+        app.selection = vec![t, e];
+        app.fit_text_to_path();
+        app.selection = vec![t];
+        let c = Point::new(110.0, 160.0);
+        let on = |deg: f64, r: f64| {
+            let a = deg.to_radians();
+            Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+        };
+        let start = on(90.0, 52.0);
+        for i in 0..36 {
+            // 2 mm (8 pixels) in or out of the press's line.
+            let r = 52.0 + if i % 2 == 0 { 2.0 } else { -2.0 };
+            let ft = app.along_path_settings(start, on(90.0 - 10.0 * i as f64, r)).unwrap();
+            assert!(ft.on_path.distance.abs() < 1e-9, "{i}: {}", ft.on_path.distance);
+        }
+        // Pulled 10 mm (40 pixels) out: 5 mm off, past the 20 pixels held.
+        let ft = app.along_path_settings(start, on(90.0, 62.0)).unwrap();
+        assert!((ft.on_path.distance - 5.0).abs() < 0.05, "{}", ft.on_path.distance);
+        // The option off: the text follows the pointer across.
+        app.settings.path_text_centre_snap = false;
+        let ft = app.along_path_settings(start, on(90.0, 54.0)).unwrap();
+        assert!((ft.on_path.distance - 2.0).abs() < 0.05, "{}", ft.on_path.distance);
     }
 
     /// Text centred on the bottom of a circle stays centred there when it

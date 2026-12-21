@@ -805,6 +805,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// #6733: Break Apart on a QR code object did nothing; it now leaves
+    /// its plain curves (the background and the dark squares) in its
+    /// place, selected, ready for shaping.
+    #[test]
+    fn break_apart_turns_a_qr_code_into_its_curves() {
+        let mut app = App::headless();
+        let id = app.insert_qr_code().expect("qr");
+        let before = app.doc().find_shape(id).expect("qr").bounds();
+        app.break_apart();
+        assert!(app.doc().find_shape(id).is_none(), "the QR object is gone");
+        assert_eq!(app.selection.len(), 2, "{:?}", app.selection);
+        let mut b = None::<tracedraw_core::geometry::Rect>;
+        for s in app.selection.clone() {
+            let s = app.doc().find_shape(s).expect("piece").clone();
+            assert!(s.qr.is_none());
+            assert!(!matches!(s.kind, ShapeKind::Group { .. }));
+            b = Some(b.map_or(s.bounds(), |r| r.union(s.bounds())));
+        }
+        let b = b.unwrap();
+        assert!((b.x0 - before.x0).abs() < 1e-6 && (b.y1 - before.y1).abs() < 1e-6, "{b:?} {before:?}");
+        // One undo step brings the QR code back.
+        app.undo();
+        assert!(app.doc().find_shape(id).is_some_and(|s| s.qr.is_some()));
+    }
     use tracedraw_core::{Color, QrKind};
 
     /// #4502: a QR code object's dark pixels have the same nodes as the

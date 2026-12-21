@@ -5063,6 +5063,14 @@ impl App {
         }) {
             return None;
         }
+        let page = self.page_rect();
+        let slack = 0.01 * page.width().max(page.height());
+        let covers_page = |b: tracedraw_core::geometry::Rect| {
+            b.x0 <= page.x0 + slack
+                && b.y0 <= page.y0 + slack
+                && b.x1 >= page.x1 - slack
+                && b.y1 >= page.y1 - slack
+        };
         for layer in self.page_layers().iter().rev() {
             if !layer.visible || layer.locked {
                 continue;
@@ -5082,6 +5090,11 @@ impl App {
                     continue;
                 }
                 if !s.bounds().contains(p) {
+                    continue;
+                }
+                // A background covering the whole page is no shape to type
+                // in (#6749): a click on it starts a plain text as before.
+                if covers_page(s.bounds()) {
                     continue;
                 }
                 let path = s.page_path();
@@ -10340,6 +10353,37 @@ mod tests {
             assert!(app.begin_text_edit_at(at) || app.start_text_inside_shape_at(at), "{at:?}");
             assert_eq!(app.text_edit.as_ref().map(|te| te.shape), Some(t), "{at:?}");
         }
+    }
+
+    /// #6749: with the option on, a rectangle covering the whole page (a
+    /// background) took every Text tool click on the page and forced a
+    /// paragraph text the page's size; a click on it starts a plain text,
+    /// and a smaller shape lying on it still takes the text inside.
+    #[test]
+    fn a_background_covering_the_page_takes_no_text_inside() {
+        let mut app = App::headless();
+        let page = app.page_rect();
+        let bg = app
+            .new_shape(ShapeKind::Rect {
+                rect: page.inflate(5.0, 5.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("background");
+        let e = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: tracedraw_core::geometry::Rect::new(40.0, 100.0, 140.0, 160.0),
+                arc: None,
+            })
+            .expect("ellipse");
+        app.selection.clear();
+        app.set_tool(crate::tools::Tool::Text);
+        app.settings.text_click_inside_shape = true;
+        let open = Point::new(page.x0 + 20.0, page.y1 - 20.0);
+        assert_ne!(app.text_tool_inside_at(open), Some(bg));
+        assert_eq!(app.text_tool_inside_at(open), None);
+        assert!(!app.start_text_inside_shape_at(open));
+        assert_eq!(app.text_tool_inside_at(Point::new(90.0, 130.0)), Some(e));
     }
 
     /// #3864: the Text tool over the outline of a path inside a group

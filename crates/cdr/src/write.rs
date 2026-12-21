@@ -424,8 +424,11 @@ const ARG_CLIP_ZERO: u32 = 40200;
 /// container's flags (0x10), as a version 27 file holds them.
 const CLIP_GROUP_FLAGS: [u8; 4] = [0, 8, 0x80, 0x10];
 const CLIP_CONTAINER_FLAG: u8 = 0x10;
-/// The version 22 curves with a fully transparent uniform lens set this bit.
-const CLEAR_CURVE_FLAG: u8 = 0x08;
+/// Byte 2 of an object's flags for an object with a transparency (version
+/// 16 and later): the version 22 curves with a fully transparent uniform
+/// lens and both see-through objects of the version 23 file of #6407 set
+/// it (#6681).
+const TRANSPARENCY_FLAG: u8 = 0x08;
 /// The flags of a drawing's own layer (byte 3: a layer; byte 0 the kind,
 /// byte 2 set on a master layer).
 const PLAIN_LAYER_FLAGS: [u8; 4] = [0, 0, 0, 0x98];
@@ -2140,7 +2143,10 @@ fn dashed_outline_on_object(s: &Shape) -> Option<Shape> {
     };
     let dashed = |o: &Option<Stroke>| o.as_ref().is_some_and(|o| o.width > 0.0 && !o.dash.is_empty());
     let runs_dashed = spans.iter().any(|sp| dashed(&sp.outline));
-    if !runs_dashed && !dashed(&s.stroke) {
+    // A solid outline of the object's own goes on the characters too
+    // (#6701: with their width 0 the program drew none, dashed or not).
+    let object_pen = s.stroke.as_ref().is_some_and(|o| o.width > 0.0);
+    if !runs_dashed && !object_pen {
         return None;
     }
     let mut out = s.clone();
@@ -2154,7 +2160,7 @@ fn dashed_outline_on_object(s: &Shape) -> Option<Shape> {
             out.stroke = Some(first);
         }
     }
-    let pen = out.stroke.clone().filter(|o| o.width > 0.0 && !o.dash.is_empty());
+    let pen = out.stroke.clone().filter(|o| o.width > 0.0);
     let ShapeKind::Text { spans, .. } = &mut out.kind else {
         return None;
     };
@@ -3331,8 +3337,8 @@ fn font_record(
             b.u16(*u);
         }
         if let Some(f) = face {
-            b.pad_to(86).u16(0);
-            for u in "Western".encode_utf16() {
+            b.pad_to(86).u16(u16::from(charset));
+            for u in fonts::charset_script(charset).encode_utf16() {
                 b.u16(u);
             }
             b.pad_to(156).u32(1).u32(2);
@@ -4638,11 +4644,13 @@ fn caps_effect(sp: &TextSpan) -> u8 {
 /// to 27 holds it when no variable font axis is set (#1698; the files
 /// of versions 19 to 21 have none).
 fn font_json(v: Ver, sp: Option<&TextSpan>, charset: u32, tech: &fonts::FaceTech) -> String {
-    let (technology, version) = sp
+    let (technology, version, symbol) = sp
         .and_then(|sp| tech.get(&(sp.font_family.clone(), sp.bold, sp.italic)))
-        .map_or((4, String::new()), |(k, v)| {
-            (*k, v.replace('\\', "\\\\").replace('"', "\\\""))
+        .map_or((4, String::new(), false), |(k, v, symbol)| {
+            (*k, v.replace('\\', "\\\\").replace('"', "\\\""), *symbol)
         });
+    // A symbol font's Latin slot names the symbol character set (#5740).
+    let charset = if charset == 0 && symbol { 2 } else { charset };
     let effect = sp.map_or(0, caps_effect);
     let (family, size, weight, italic, underline, strike, script) = match sp {
         Some(sp) => (
@@ -5638,6 +5646,18 @@ impl<'a> Writer<'a> {
                 if Some(*id) == first_font {
                     style_face = faces[0];
                 }
+                // A symbol font's records name the symbol character set
+                // from version 16, as its font table entry does (#5740).
+                let symbol = v.redirects()
+                    && self
+                        .faces
+                        .iter()
+                        .any(|face| &face.family == f && fonts::face_charset(face) == 2);
+                let charset = if symbol {
+                    2
+                } else {
+                    self.font_charsets.get(id).copied().unwrap_or(0)
+                };
                 for flags in faces {
                     fonts.push(chunk(
                         b"font",
@@ -5646,7 +5666,7 @@ impl<'a> Writer<'a> {
                             *id,
                             f,
                             flags,
-                            self.font_charsets.get(id).copied().unwrap_or(0),
+                            charset,
                             record_of(*id, flags),
                         ),
                     ));
@@ -7067,8 +7087,14 @@ impl<'a> Writer<'a> {
         if container.is_some() {
             flags[2] |= CLIP_CONTAINER_FLAG;
         }
-        if clear_curve {
-            flags[2] |= CLEAR_CURVE_FLAG;
+        // Every object with a transparency record carries the bit, as
+        // both objects of the version 23 file of #6407 (a uniform and a
+        // graded transparency) have it: without it the program that reads
+        // the files opened a version 20 rectangle with a uniform
+        // transparency solid, record and style string notwithstanding
+        // (#6681). Version 22's fully clear curves have it too.
+        if clear_curve || (ttil && v.style_strings()) {
+            flags[2] |= TRANSPARENCY_FLAG;
         }
         if let Some(guide) = s.uid.and_then(|uid| self.path_guides.get(&(s.id, uid))) {
             body.push(chunk(b"spnd", guide.to_le_bytes().to_vec()));
@@ -7545,7 +7571,8 @@ impl<'a> Writer<'a> {
             }
             None => s,
         };
-        // Dashed characters' outlines go out as the object's (#5138).
+        // Dashed characters' outlines go out as the object's (#5138), and
+        // the object's outline on the characters (#5430, #6701).
         let dashed;
         let s = match dashed_outline_on_object(s) {
             Some(d) => {
@@ -7690,8 +7717,17 @@ impl<'a> Writer<'a> {
             if let Some(m) = merge.filter(|_| self.v.tagged()) {
                 fn ids(s: &Shape, out: &mut Vec<tracedraw_core::ShapeId>) {
                     out.push(s.id);
-                    if let ShapeKind::Group { children, .. } = &s.kind {
-                        children.iter().for_each(|c| ids(c, out));
+                    match &s.kind {
+                        ShapeKind::Group { children, .. } => {
+                            children.iter().for_each(|c| ids(c, out));
+                        }
+                        // A clip frame's transparency goes out on its
+                        // frame, as the files hold it: the frame wrote the
+                        // amount with the Normal mode, so a Subtract
+                        // transparency over a picture came back plain in
+                        // the program that made the file (#5620).
+                        ShapeKind::ClipFrame { frame, .. } => out.push(frame.id),
+                        _ => {}
                     }
                 }
                 let mut all_ids = Vec::new();

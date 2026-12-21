@@ -8799,7 +8799,7 @@ impl App {
         let id = self.engine.new_shape_id();
         let mut shape = Shape::new(id, kind);
         // The fill and outline of its kind (Default Properties).
-        self.doc().defaults.apply_to(&mut shape);
+        self.apply_defaults(&mut shape);
         self.take_last_style(&mut shape);
         style(&mut shape);
         self.run(Command::AddShape { layer, shape });
@@ -9323,7 +9323,7 @@ impl App {
         let layer = self.active_layer()?;
         let id = self.engine.new_shape_id();
         let mut shape = Shape::new(id, last.clone());
-        self.doc().defaults.apply_to(&mut shape);
+        self.apply_defaults(&mut shape);
         self.take_last_style(&mut shape);
         let mut kinds = prior.into_iter().map(|path| ShapeKind::Path {
             path,
@@ -18454,9 +18454,8 @@ mod tests {
         app.view.zoom = 1.0;
         let id = rect_shape(&mut app, Rect::new(10.0, 10.0, 60.0, 60.0), false);
         let inside = Point::new(35.0, 35.0);
-        // Treated as filled (off by default): a click inside takes it.
-        assert!(!crate::settings::Settings::default().treat_all_filled);
-        app.settings.treat_all_filled = true;
+        // Treated as filled (on by default): a click inside takes it.
+        assert!(crate::settings::Settings::default().treat_all_filled);
         assert_eq!(app.hit_test(inside), Some(id));
         app.settings.treat_all_filled = false;
         assert_eq!(app.hit_test(inside), None);

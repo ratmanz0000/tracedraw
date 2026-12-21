@@ -3342,6 +3342,36 @@ impl<'a> Importer<'a> {
         shape.fill = Fill::None;
         shape.opacity = gs.fill_alpha;
         masked(&mut shape, &gs.soft_mask, gs.blend);
+        // Painted through text drawn as a clip (text render mode 7, as a
+        // compressor rewrites each coloured title: the letters as a clip,
+        // then a page-sized picture of their colours): the picture inside
+        // the letters only. It covered the whole page, a white or
+        // coloured sheet over everything drawn before (#6808).
+        if let Some(texts) = gs.text_clip.clone() {
+            for t in texts.iter() {
+                let mut frame = t.clone();
+                frame.id = ShapeId(self.ids.shape().0);
+                if let Some(w) = self.line_widths.get(&t.id).copied() {
+                    self.line_widths.insert(frame.id, w);
+                }
+                if let Some(xs) = self.char_xs.get(&t.id).cloned() {
+                    self.char_xs.insert(frame.id, xs);
+                }
+                frame.fill = Fill::None;
+                frame.stroke = None;
+                frame.opacity = 1.0;
+                let mut picture = shape.clone();
+                picture.id = ShapeId(self.ids.shape().0);
+                let mut pc = self.new_shape(ShapeKind::ClipFrame {
+                    frame: Box::new(frame),
+                    contents: vec![picture],
+                });
+                pc.fill = Fill::None;
+                pc.stroke = None;
+                self.push(pc, &gs.clip);
+            }
+            return;
+        }
         self.push(shape, &gs.clip);
     }
 
@@ -8933,6 +8963,37 @@ mod tests {
         assert!(matches!(shapes[2].fill, Fill::Solid(_)));
         assert!(imp.warnings.iter().all(|w| !w.contains("shading")), "{:?}", imp.warnings);
         assert_ne!(shapes[1].id, shapes[2].id);
+    }
+
+    /// A picture painted through text drawn as a clip (render mode 7)
+    /// shows only inside the letters, not as a whole sheet over the page
+    /// (#6808: white boxes over a photo where titles were).
+    #[test]
+    fn a_picture_through_clipping_text_shows_only_in_the_letters() {
+        let res = "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> \
+                   /XObject << /Im1 5 0 R >> >>";
+        let bytes = one_page(
+            "q BT 7 Tr 1 0 0 1 10 40 Tm /F1 20 Tf (TITLE) Tj ET q 100 0 0 100 0 0 cm /Im1 Do Q Q \
+             q 50 0 0 50 0 0 cm /Im1 Do Q",
+            res,
+            &["<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nABC\nendstream".to_string()],
+        );
+        let mut ids = IdSource::default();
+        let imp = parse(&bytes, &mut ids).expect("parse");
+        let shapes = &imp.pages[0].shapes;
+        assert_eq!(shapes.len(), 2, "{shapes:#?}");
+        let ShapeKind::ClipFrame { frame, contents } = &shapes[0].kind else {
+            panic!("{:?}", shapes[0].kind);
+        };
+        let ShapeKind::Text { spans, .. } = &frame.kind else {
+            panic!("{:?}", frame.kind);
+        };
+        assert_eq!(spans[0].text, "TITLE");
+        assert_eq!(contents.len(), 1);
+        assert!(matches!(contents[0].kind, ShapeKind::Bitmap { .. }), "{:?}", contents[0].kind);
+        assert_ne!(frame.id, contents[0].id);
+        // The clip ends with the state: the next picture is plain.
+        assert!(matches!(shapes[1].kind, ShapeKind::Bitmap { .. }), "{:?}", shapes[1].kind);
     }
 
     #[test]

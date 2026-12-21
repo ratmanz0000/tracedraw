@@ -7123,7 +7123,7 @@ impl FontSystem {
                     let kept = l
                         .glyphs
                         .iter()
-                        .rposition(|g| !matches!(g.ch, ' ' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
+                        .rposition(|g| !matches!(g.ch, ' ' | '\t' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
                         .map_or(0, |i| i + 1);
                     let trimmed = &l.glyphs[..kept];
                     l.x0 + line_width(trimmed, ps, l.x0, tab_step) - trimmed.last().map_or(0.0, |g| g.spacing)
@@ -7248,13 +7248,16 @@ impl FontSystem {
             let hyphen_w = line.hyphen.as_ref().map(|h| h.advance).unwrap_or(0.0);
             let total_w = content_w + hyphen_w;
             // A centred or right-set line is placed by its letters: the
-            // spaces it ends with and the character spacing after its last
-            // letter take no room (#2586).
+            // spaces and tabs it ends with and the character spacing after
+            // its last letter take no room (#2586; a version 27 menu's
+            // centred titles "DE POLLO" and "CAMARONES" end with a tab to a
+            // stop 66 mm on, and stayed centred in the program that wrote
+            // them, #6663).
             let total_w = match align {
                 TextAlign::Center | TextAlign::Right if line.hyphen.is_none() => {
                     let kept = glyphs
                         .iter()
-                        .rposition(|g| !matches!(g.ch, ' ' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
+                        .rposition(|g| !matches!(g.ch, ' ' | '\t' | '\u{3000}' | '\n' | '\r' | LINE_BREAK))
                         .map_or(0, |i| i + 1);
                     let trimmed = &glyphs[..kept];
                     let w = line_width(trimmed, ps, x0 - col_start, tab_step);
@@ -10580,6 +10583,37 @@ mod tests {
         assert!((plain.x0 - spaced.x0).abs() < 1e-9, "{plain:?} {spaced:?}");
         // The letters sit evenly about the origin (H's bearings are equal).
         assert!((plain.x0 + plain.x1).abs() < 0.05, "{plain:?}");
+    }
+
+    #[test]
+    fn a_centred_line_ending_in_a_tab_stays_centred() {
+        // A title "DE POLLO" ending with a tab to a stop 66 mm on keeps
+        // the centre of the lines above it (#6663).
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let para = ParagraphStyle {
+            tabs: vec![TabStop {
+                pos: 66.0,
+                kind: TabKind::Decimal,
+                leader: None,
+            }],
+            ..Default::default()
+        };
+        let ink = |text: &str| {
+            let l = f.layout(&TextRequest {
+                spans: &[span(text)],
+                frame: None,
+                align: TextAlign::Center,
+                para: &para,
+                on_path: None,
+            });
+            l.path.bounding_box()
+        };
+        let plain = ink("HHH");
+        let tabbed = ink("HHH\t");
+        assert!((plain.x0 - tabbed.x0).abs() < 1e-9, "{plain:?} {tabbed:?}");
     }
 
     #[test]

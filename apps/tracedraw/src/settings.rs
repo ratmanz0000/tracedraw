@@ -1056,9 +1056,10 @@ pub struct Settings {
     /// tab stops of a paragraph with no stops of its own, mm (#1852).
     #[serde(default = "default_tab_spacing")]
     pub default_tab_mm: f64,
-    /// Options > Tools > Pick: unfilled objects can be picked inside (off
-    /// by default: a click picks an unfilled object on its outline).
-    #[serde(default)]
+    /// Options > Tools > Pick: unfilled objects are picked inside too (on
+    /// by default: a click inside a closed unfilled object selects it;
+    /// off, it is picked only on its outline).
+    #[serde(default = "default_true")]
     pub treat_all_filled: bool,
     /// Options > Tools > Pick: text is picked only on its letters, not
     /// anywhere in its box, so objects seen through the letters' holes
@@ -2111,7 +2112,7 @@ fn default_desktop() -> [u8; 3] {
 }
 
 /// How many one-time upgrades `Settings::upgrade` knows.
-const UPGRADES: u32 = 15;
+const UPGRADES: u32 = 16;
 
 fn default_outline_units() -> String {
     "pt".into()
@@ -3854,7 +3855,7 @@ impl Default for Settings {
             backup: BackupPrefs::default(),
             text_increment_pt: default_text_increment(),
             default_tab_mm: default_tab_spacing(),
-            treat_all_filled: false,
+            treat_all_filled: true,
             text_on_letters: false,
             text_click_inside_shape: false,
             text_frames_grow: false,
@@ -4391,6 +4392,14 @@ impl Settings {
         // program before the box was there, so nothing they knew is gone.
         if self.upgrades < 15 {
             self.options_advanced = true;
+        }
+        // Upgrade 14 turned Treat all objects as filled off with the
+        // rest, so a closed unfilled object (a plain rectangle) could be
+        // selected only on its outline, not with a click inside it, as
+        // users of a vector drawing program expect. On again once;
+        // turned off afterwards it stays off.
+        if self.upgrades < 16 {
+            self.treat_all_filled = true;
         }
         self.upgrades = self.upgrades.max(UPGRADES);
         self.migrate_ai();
@@ -4998,16 +5007,15 @@ mod tests {
             serde_json::from_str(r#"{"treat_all_filled": false}"#).expect("old preferences");
         assert_eq!(old.upgrades, 0);
         let s = old.upgrade();
-        // Upgrade 1 turned it on, upgrade 14 turns it off again: a click
-        // picks an unfilled object on its outline, as usual.
-        assert!(!s.treat_all_filled);
+        // On: a click inside an unfilled object selects it.
+        assert!(s.treat_all_filled);
         assert_eq!(s.upgrades, UPGRADES);
-        // Switched on after the upgrade, it stays on.
+        // Switched off after the upgrade, it stays off.
         let mut s = s;
-        s.treat_all_filled = true;
+        s.treat_all_filled = false;
         let saved = serde_json::to_string(&s).expect("saved");
         let again: Settings = serde_json::from_str(&saved).expect("read back");
-        assert!(again.upgrade().treat_all_filled);
+        assert!(!again.upgrade().treat_all_filled);
         // New preferences start up to date.
         assert_eq!(Settings::default().upgrades, UPGRADES);
     }
@@ -5019,7 +5027,7 @@ mod tests {
         assert!(!fresh.nodes.corner_widgets);
         assert!(!fresh.nodes.corners_follow_edits);
         assert!(!fresh.nodes.show_direction);
-        assert!(!fresh.treat_all_filled);
+        assert!(fresh.treat_all_filled, "a click inside picks, as usual");
         assert!(!fresh.focus_double_click);
         assert!(!fresh.smooth_zoom);
         assert!(!fresh.formats.import_link_pictures);
@@ -5047,7 +5055,9 @@ mod tests {
         let s = read.upgrade();
         assert_eq!(s.upgrades, UPGRADES);
         assert!(!s.nodes.corner_widgets && !s.nodes.corners_follow_edits);
-        assert!(!s.nodes.show_direction && !s.treat_all_filled);
+        assert!(!s.nodes.show_direction);
+        // Off with upgrade 14, on again with upgrade 16.
+        assert!(s.treat_all_filled);
         assert!(!s.focus_double_click && !s.smooth_zoom);
         assert!(!s.formats.import_link_pictures);
         assert!(!s.panels.color_live && !s.undo_selects_changed);

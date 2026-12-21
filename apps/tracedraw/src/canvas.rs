@@ -849,12 +849,20 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
 /// follows the line's height on screen.
 fn draw_misspelled(painter: &Painter, view: &View, marks: &[(Point, Point, f64)]) {
     const RED: Color32 = Color32::from_rgb(220, 30, 30);
+    // How far the zigzag has gone along a run of marks that join end to
+    // start (a word on a path is laid along it in short pieces, #6717),
+    // so the wave goes on without a break.
+    let mut carry = 0.0f32;
+    let mut last_end: Option<egui::Pos2> = None;
     for (from, to, height) in marks {
         let a = view.to_screen(*from);
         let b = view.to_screen(*to);
         let d = b - a;
         let len = d.length();
-        if len < 1.0 {
+        if last_end.is_none_or(|e| (e - a).length() > 0.5) {
+            carry = 0.0;
+        }
+        if len < 1e-3 {
             continue;
         }
         let dir = d / len;
@@ -862,15 +870,29 @@ fn draw_misspelled(painter: &Painter, view: &View, marks: &[(Point, Point, f64)]
         let h = (*height as f32 * view.zoom).max(4.0);
         let amp = (h * 0.04).clamp(1.0, 2.5);
         let step = amp * 2.0;
-        let count = ((len / step).ceil() as usize).clamp(1, 2000);
-        let at = |i: usize| {
-            let t = (i as f32 * step).min(len);
-            let side = if i % 2 == 0 { -amp } else { amp };
-            a + dir * t + n * side
+        // The wave's side at the distance `s` along the run: -amp at even
+        // steps, amp at odd ones, straight between.
+        let side = |s: f32| {
+            let k = (s / step).floor();
+            let f = s / step - k;
+            let even = (k as i64) % 2 == 0;
+            let (p, q) = if even { (-amp, amp) } else { (amp, -amp) };
+            p + (q - p) * f
         };
-        for i in 0..count {
-            painter.line_segment([at(i), at(i + 1)], EStroke::new(1.0, RED));
+        let at = |t: f32| a + dir * t + n * side(carry + t);
+        let mut pts = vec![at(0.0)];
+        let first = (carry / step).floor() as i64 + 1;
+        let mut k = first;
+        while (k as f32) * step - carry < len && pts.len() < 2000 {
+            pts.push(at(k as f32 * step - carry));
+            k += 1;
         }
+        pts.push(at(len));
+        for w in pts.windows(2) {
+            painter.line_segment([w[0], w[1]], EStroke::new(1.0, RED));
+        }
+        carry += len;
+        last_end = Some(b);
     }
 }
 

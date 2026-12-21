@@ -1568,6 +1568,17 @@ impl App {
         let mut order = ids.clone();
         order.sort_by_key(|id| std::cmp::Reverse(self.doc().locate(*id).map_or(0, |(_, i)| i)));
         for id in &order {
+            // A QR code object comes apart into its plain curves, the
+            // background and the dark squares, for shaping (#6733: Break
+            // Apart did nothing on it).
+            if self
+                .doc()
+                .find_shape(*id)
+                .is_some_and(|s| s.qr.is_some() && matches!(s.kind, ShapeKind::Group { .. }))
+            {
+                cmds.push(Command::Ungroup { group: *id });
+                continue;
+            }
             // A dimension frees its lines, arrowheads and label (#644).
             if let Some(mut c) = self.dimension_break_commands(*id) {
                 cmds.append(&mut c);
@@ -1908,7 +1919,7 @@ impl App {
     /// text of more than one line, word or character.
     pub(crate) fn breaks_apart(shape: &Shape) -> bool {
         // A clip frame whose frame is a curve of several parts (#1607).
-        if shape.has_outline_warp() || shape.breaks_into_parts() {
+        if shape.has_outline_warp() || shape.breaks_into_parts() || shape.qr.is_some() {
             return true;
         }
         match &shape.kind {
@@ -2308,7 +2319,7 @@ impl App {
                 corners: None,
             },
         );
-        self.doc().defaults.apply_to(&mut shape);
+        self.apply_defaults(&mut shape);
         let cmds = [
             Command::AddShape { layer, shape },
             Command::Reorder {
