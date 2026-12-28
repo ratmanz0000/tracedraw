@@ -4702,6 +4702,7 @@ status.saved = "Salvo em {p}"
 status.saving = "Salvando {p}…" # mt
 status.saved_selection = "Seleção salva em {p}" # mt
 status.saved_mesh_as_colour = "{n} preenchimento(s) de malha foram para o arquivo .cdr com uma cor cada: os arquivos .cdr salvos pelo TraceDraw ainda não guardam preenchimentos de malha." # mt
+status.saved_fitted_text_as_curves = "{n} texto(s) em um caminho foram para o arquivo .cdr como curvas: os arquivos .cdr salvos pelo TraceDraw ainda não mantêm o texto em caminho editável." # mt
 status.saved_template = "Modelo salvo em {p}"
 status.script_done = "Script concluído"
 status.script_error = "Erro no script: {e}"

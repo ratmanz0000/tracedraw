@@ -18,8 +18,8 @@ use tracedraw_core::{
 pub const MEMBER: &str = "tracedraw/document.json";
 
 /// The most the member may inflate to when read: an object style can
-/// hold a picture fill.
-pub(crate) const MAX_MEMBER: u64 = 16 << 20;
+/// hold a picture fill, as large as a photo (#7083).
+pub(crate) const MAX_MEMBER: u64 = crate::container::MAX_STREAM;
 
 /// The layout of [`MEMBER`]; a reader skips a member of a later one.
 const FORMAT: u32 = 1;

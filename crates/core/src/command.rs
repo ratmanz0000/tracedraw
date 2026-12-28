@@ -2621,6 +2621,37 @@ impl Command {
                 }
             },
             Command::SetGkCalibration { cal } => doc.gk42 = cal.clone(),
+            Command::Ungroup { group } if doc.locate(*group).is_err() => {
+                // A group inside another group (or among a clip frame's
+                // contents) comes apart there, its objects in its place
+                // (#6981): Ungroup did nothing on it.
+                let parent = *doc.ancestors(*group).last().ok_or(Error::ShapeNotFound(*group))?;
+                let holder = doc.find_shape_mut(parent).ok_or(Error::ShapeNotFound(parent))?;
+                let list = match &mut holder.kind {
+                    ShapeKind::Group { children } => children,
+                    ShapeKind::ClipFrame { contents, .. } => contents,
+                    _ => return Ok(()),
+                };
+                let Some(idx) = list.iter().position(|c| c.id == *group) else {
+                    return Ok(());
+                };
+                if !matches!(list[idx].kind, ShapeKind::Group { .. }) {
+                    return Ok(());
+                }
+                let g = list.remove(idx);
+                let group_path = g.local_path();
+                let group_effects = g.effects.clone();
+                let ShapeKind::Group { children } = g.kind else {
+                    unreachable!("checked above");
+                };
+                for (k, mut c) in children.into_iter().enumerate() {
+                    crate::live::take_group_perspectives(&mut c, &group_path, &group_effects);
+                    crate::live::take_group_envelopes(&mut c, &group_path, &group_effects);
+                    c.absorb(g.transform);
+                    c.absorb_opacity(g.opacity);
+                    list.insert(idx + k, c);
+                }
+            }
             Command::Ungroup { group } => {
                 let (layer_id, idx) = doc.locate(*group)?;
                 let g = doc.layer_mut(layer_id)?.shapes.remove(idx);

@@ -6,7 +6,7 @@
 //! (`App::change_color_styles`). See `docs/behavior/color-styles.md`.
 
 use crate::app::App;
-use tracedraw_core::{Color, Fill};
+use tracedraw_core::{Color, Fill, ShapeId};
 use tracedraw_core::{ColorStyle, Command};
 
 /// A change: the styles after it and the colours the objects follow.
@@ -82,11 +82,27 @@ pub fn merge(styles: &[ColorStyle], picked: &[usize]) -> Option<Change> {
     }
     let to = styles[keep].color;
     let pairs = rest.iter().map(|&i| (styles[i].color, to)).collect();
+    // The style kept follows the objects of all of them (#7039).
+    let objects = picked.iter().try_fold(Vec::new(), |mut all, &i| {
+        let own = styles[i].objects.as_ref()?;
+        for &id in own {
+            if !all.contains(&id) {
+                all.push(id);
+            }
+        }
+        Some(all)
+    });
     let st = styles
         .iter()
         .enumerate()
         .filter(|(i, _)| !rest.contains(i))
-        .map(|(_, s)| s.clone())
+        .map(|(i, s)| {
+            let mut s = s.clone();
+            if i == keep {
+                s.objects = objects.clone();
+            }
+            s
+        })
         .collect();
     Some(Change { styles: st, pairs })
 }
@@ -222,6 +238,7 @@ pub fn new_harmony(styles: &[ColorStyle], name: &str, colors: Vec<Color>) -> Cha
             name: format!("{name} {}", k + 1),
             color: c,
             harmony: Some(name.clone()),
+            objects: None,
         });
     }
     Change { styles: st, pairs: Vec::new() }
@@ -359,6 +376,7 @@ pub fn set_rule(styles: &[ColorStyle], harmony: &str, rule: crate::palette::Harm
                     name,
                     color: c,
                     harmony: Some(harmony.to_string()),
+                    objects: None,
                 });
             }
         }
@@ -510,13 +528,41 @@ impl App {
         if change.styles == self.doc().color_styles && change.pairs.is_empty() {
             return;
         }
+        // The objects of each pair: those of the style that had its first
+        // colour, when the style keeps a list of its own (made from the
+        // selection), else the whole drawing; one command for each list,
+        // so a swap within it still goes at once (#7039).
+        let mut by_objects: Vec<(Option<Vec<ShapeId>>, Vec<(Color, Color)>)> = Vec::new();
+        for pair in change.pairs {
+            let objects = self
+                .doc()
+                .color_styles
+                .iter()
+                .find(|s| s.color == pair.0)
+                .and_then(|s| s.objects.clone())
+                .map(|ids| {
+                    ids.into_iter()
+                        .filter(|&id| self.doc().find_shape(id).is_some())
+                        .collect::<Vec<_>>()
+                });
+            match by_objects.iter_mut().find(|(o, _)| *o == objects) {
+                Some((_, pairs)) => pairs.push(pair),
+                None => by_objects.push((objects, vec![pair])),
+            }
+        }
         let mut cmds = vec![Command::SetColorStyles {
             styles: change.styles,
         }];
-        if !change.pairs.is_empty() {
+        for (objects, pairs) in by_objects {
+            let shapes = match objects {
+                // Its objects all gone: nothing follows it.
+                Some(ids) if ids.is_empty() => continue,
+                Some(ids) => ids,
+                None => Vec::new(),
+            };
             cmds.push(Command::ReplaceColors {
-                pairs: change.pairs,
-                shapes: Vec::new(),
+                pairs,
+                shapes,
                 parts: Default::default(),
             });
         }
@@ -563,7 +609,10 @@ impl App {
     pub fn color_styles_from_selection(&mut self) -> usize {
         let shapes = self.selected_shapes();
         let colors = shapes_colors(shapes.iter());
-        self.add_color_styles(&colors, false)
+        // The styles follow these objects only, not every object of the
+        // drawing that has the same colour (#7039).
+        let ids = shapes.iter().map(|s| s.id).collect();
+        self.add_color_styles_of(&colors, false, Some(ids))
     }
 
     /// A gradient harmony from a style's colour; returns its name.
@@ -578,6 +627,7 @@ impl App {
                 name,
                 color: c,
                 harmony: Some(harmony.clone()),
+                objects: None,
             });
         }
         self.change_color_styles(Change {
@@ -592,11 +642,27 @@ impl App {
         let Some(c) = self.doc().color_styles.get(i).map(|s| s.color) else {
             return;
         };
+        // A style with objects of its own takes the ones it is given
+        // to, in the same undo step (#7039).
+        let mark = self.engine.begin_group();
         if outline {
             self.apply_outline_color(Some(c));
         } else {
             self.apply_fill(Fill::Solid(c));
         }
+        let mut st = self.doc().color_styles.clone();
+        if let Some(own) = st.get_mut(i).and_then(|s| s.objects.as_mut()) {
+            let before = own.len();
+            for id in self.selection.clone() {
+                if !own.contains(&id) {
+                    own.push(id);
+                }
+            }
+            if own.len() != before {
+                self.run(Command::SetColorStyles { styles: st });
+            }
+        }
+        self.engine.end_group(mark, "Color Style");
     }
 }
 
@@ -610,6 +676,7 @@ mod tests {
             name: name.into(),
             color: c,
             harmony: h.map(|s| s.to_string()),
+            objects: None,
         }
     }
 
@@ -900,5 +967,82 @@ mod tests {
         assert_eq!(n, got.len());
         // Again: nothing new.
         assert_eq!(app.color_styles_from_selection(), 0);
+    }
+
+    /// #7039: a style made with New from Selection changes the objects it
+    /// was made from, not every object of the drawing in that colour; a
+    /// style made from the drawing still changes them all.
+    #[test]
+    fn a_style_from_the_selection_changes_only_its_objects() {
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            let id = app
+                .new_shape(tracedraw_core::ShapeKind::Rect {
+                    rect: tracedraw_core::geometry::Rect::new(x, 0.0, x + 10.0, 10.0),
+                    radius: 0.0,
+                    corners: None,
+                })
+                .expect("rect");
+            app.select(vec![id]);
+            app.apply_fill(Fill::Solid(red()));
+            id
+        };
+        let fill = |app: &App, id| app.doc().find_shape(id).expect("rect").fill.clone();
+        let a = rect(&mut app, 0.0);
+        let b = rect(&mut app, 20.0);
+        let c = rect(&mut app, 40.0);
+        app.select(vec![a]);
+        assert!(app.color_styles_from_selection() >= 1);
+        let k = app
+            .doc()
+            .color_styles
+            .iter()
+            .position(|s| s.color == red())
+            .expect("a red style");
+        let recolor = |app: &mut App, to: Color| {
+            let mut st = app.doc().color_styles.clone();
+            let from = st[k].color;
+            st[k].color = to;
+            app.change_color_styles(Change {
+                styles: st,
+                pairs: vec![(from, to)],
+            });
+        };
+        recolor(&mut app, blue());
+        assert_eq!(fill(&app, a), Fill::Solid(blue()));
+        assert_eq!(fill(&app, b), Fill::Solid(red()), "not selected");
+        assert_eq!(fill(&app, c), Fill::Solid(red()), "not selected");
+        // Given to another object, the style takes it too: one undo step.
+        app.select(vec![b]);
+        app.apply_color_style(k, false);
+        assert_eq!(fill(&app, b), Fill::Solid(blue()));
+        recolor(&mut app, green());
+        assert_eq!(fill(&app, a), Fill::Solid(green()));
+        assert_eq!(fill(&app, b), Fill::Solid(green()));
+        assert_eq!(fill(&app, c), Fill::Solid(red()));
+        app.undo();
+        app.undo();
+        assert_eq!(fill(&app, b), Fill::Solid(red()), "the style given back in one step");
+        assert_eq!(app.doc().color_styles[k].objects, Some(vec![a]));
+        // A style of the whole drawing still changes every red object.
+        app.change_color_styles(Change {
+            styles: Vec::new(),
+            pairs: Vec::new(),
+        });
+        assert!(app.color_styles_from_document() >= 1);
+        let i = app
+            .doc()
+            .color_styles
+            .iter()
+            .position(|s| s.color == red())
+            .expect("red");
+        let mut st = app.doc().color_styles.clone();
+        st[i].color = green();
+        app.change_color_styles(Change {
+            styles: st,
+            pairs: vec![(red(), green())],
+        });
+        assert_eq!(fill(&app, b), Fill::Solid(green()));
+        assert_eq!(fill(&app, c), Fill::Solid(green()));
     }
 }

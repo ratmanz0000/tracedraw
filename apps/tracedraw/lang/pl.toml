@@ -4702,6 +4702,7 @@ status.saved = "Zapisano {p}"
 status.saving = "Zapisywanie {p}…" # mt
 status.saved_selection = "Zapisano zaznaczenie w {p}" # mt
 status.saved_mesh_as_colour = "{n} wypełnień siatką trafiło do pliku .cdr jako jeden kolor każde: pliki .cdr zapisywane przez TraceDraw nie zawierają jeszcze wypełnień siatką." # mt
+status.saved_fitted_text_as_curves = "{n} tekstów na ścieżce trafiło do pliku .cdr jako krzywe: pliki .cdr zapisywane przez TraceDraw nie zachowują jeszcze edytowalnego tekstu na ścieżce." # mt
 status.saved_template = "Zapisano szablon {p}"
 status.script_done = "Skrypt zakończony"
 status.script_error = "Błąd skryptu: {e}"

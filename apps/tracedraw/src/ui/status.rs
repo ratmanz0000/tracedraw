@@ -107,24 +107,44 @@ pub fn object_info(app: &App) -> String {
     }
 }
 
+/// The area text kept for a selection: the selection's own list (held
+/// weakly, so its place cannot be taken by another list meanwhile), the
+/// drawing, its revision and the units the text is written in.
+type AreaText = (std::rc::Weak<Vec<tracedraw_core::document::Shape>>, u64, u64, crate::app::Units, String);
+
 thread_local! {
-    /// The area text of the selection last asked for, by drawing,
-    /// revision and selection: worked out once, not every frame.
-    static AREA_TEXT: std::cell::RefCell<Option<((u64, u64, Vec<ShapeId>), String)>> =
-        const { std::cell::RefCell::new(None) };
+    /// The area text of the selection last asked for: worked out once,
+    /// not every frame. The key held a copy of the selection's list of
+    /// IDs, made again on each frame, and left the units out, so the
+    /// text stayed in the old units after they changed (#6815).
+    static AREA_TEXT: std::cell::RefCell<Option<AreaText>> = const { std::cell::RefCell::new(None) };
+    /// How many times the areas were added up for it (tests).
+    #[cfg(test)]
+    static AREA_SUMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// "Area 0.2919 m² · Box area 0.3716 m²": what the selected objects
 /// cover and the area of their boxes, added up, in the drawing's units
 /// through the drawing scale (#5508).
 fn selection_area_text(app: &App) -> String {
-    let key = (app.engine.instance(), app.engine.revision(), app.selection.clone());
-    if let Some(t) = AREA_TEXT.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
-        return t;
+    let shapes = app.selected_rc();
+    let (instance, revision, units) = (app.engine.instance(), app.engine.revision(), app.units);
+    let known = AREA_TEXT.with(|c| {
+        c.borrow().as_ref().and_then(|(list, i, r, u, text)| {
+            (*i == instance && *r == revision && *u == units && std::ptr::eq(list.as_ptr(), std::rc::Rc::as_ptr(&shapes)))
+                .then(|| text.clone())
+        })
+    });
+    if let Some(text) = known {
+        return text;
     }
-    let sizes = crate::sizes::object_sizes(&app.selected_rc());
-    let text = area_line(app.units, &sizes);
-    AREA_TEXT.with(|c| *c.borrow_mut() = Some((key, text.clone())));
+    #[cfg(test)]
+    AREA_SUMS.with(|n| n.set(n.get() + 1));
+    let sizes = crate::sizes::object_sizes(&shapes);
+    let text = area_line(units, &sizes);
+    AREA_TEXT.with(|c| {
+        *c.borrow_mut() = Some((std::rc::Rc::downgrade(&shapes), instance, revision, units, text.clone()));
+    });
     text
 }
 
@@ -143,6 +163,63 @@ pub(crate) fn area_line(units: crate::app::Units, sizes: &crate::sizes::ObjectSi
     } else {
         trf("status.box_area", &[("box", &boxes)])
     }
+}
+
+/// What the status bar says of several selected objects' layers: the
+/// first one's layer, and whether all are on it.
+type SharedLayer = (std::rc::Weak<Vec<tracedraw_core::document::Shape>>, u64, u64, String, bool);
+
+thread_local! {
+    /// The layers of the selection last asked for, by the selection's
+    /// own list, drawing and revision: every layer of the drawing was
+    /// walked for it on each frame, whatever was selected (#6815).
+    static SHARED_LAYER: std::cell::RefCell<Option<SharedLayer>> = const { std::cell::RefCell::new(None) };
+    /// How many times the layers were walked for it (tests).
+    #[cfg(test)]
+    static LAYER_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The layer of the first of `shapes` and whether all of them are on it.
+/// Worked out once for a selection and a state of the drawing: the list
+/// is held weakly, so its place cannot be taken by another list while it
+/// is remembered here.
+fn layer_shared(app: &App, shapes: &std::rc::Rc<Vec<tracedraw_core::document::Shape>>) -> (String, bool) {
+    let (instance, revision) = (app.engine.instance(), app.engine.revision());
+    let known = SHARED_LAYER.with(|c| {
+        c.borrow().as_ref().and_then(|(list, i, r, first, same)| {
+            (*i == instance && *r == revision && std::ptr::eq(list.as_ptr(), std::rc::Rc::as_ptr(shapes)))
+                .then(|| (first.clone(), *same))
+        })
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    #[cfg(test)]
+    LAYER_WALKS.with(|n| n.set(n.get() + 1));
+    let doc = app.doc();
+    // The layer of each object on a layer, from one pass (a search
+    // of the drawing for each made Select All slow, #367).
+    let mut on_layer: std::collections::HashMap<ShapeId, &str> = std::collections::HashMap::new();
+    for l in doc.all_layers() {
+        for s in &l.shapes {
+            on_layer.entry(s.id).or_insert(l.name.as_str());
+        }
+    }
+    // An object inside a group is on its group's layer.
+    let layer_of = |id| match on_layer.get(&id) {
+        Some(name) => name.to_string(),
+        None => doc
+            .top_level_of(id)
+            .and_then(|top| doc.shape(top).ok())
+            .map(|(l, _)| l.name.clone())
+            .unwrap_or_default(),
+    };
+    let first = shapes.first().map(|s| layer_of(s.id)).unwrap_or_default();
+    let same = shapes.iter().all(|s| layer_of(s.id) == first);
+    SHARED_LAYER.with(|c| {
+        *c.borrow_mut() = Some((std::rc::Rc::downgrade(shapes), instance, revision, first.clone(), same));
+    });
+    (first, same)
 }
 
 fn object_info_plain(app: &App) -> String {
@@ -216,11 +293,10 @@ fn object_info_plain(app: &App) -> String {
                 kind = format!("{kind}, {} dpi", dpi.round());
             }
             // A curve says its length in the drawing units (D#4312).
-            if let ShapeKind::Path { path, .. } = &s.kind {
-                kind = trf(
-                    "status.curve_length",
-                    &[("k", &kind), ("v", &length_text(app, s.transform * path.clone()))],
-                );
+            if matches!(s.kind, ShapeKind::Path { .. }) {
+                if let Some((mm, _)) = crate::ui::dockers::selection_length_mm(s) {
+                    kind = trf("status.curve_length", &[("k", &kind), ("v", &length_text(app, mm))]);
+                }
             }
             if app.is_effect_clone(s.id) {
                 kind = format!("{kind} ({})", tr("status.effect_clone"));
@@ -257,21 +333,7 @@ fn object_info_plain(app: &App) -> String {
             )
         }
         many => {
-            // The layer of each object on a layer, from one pass (a search
-            // of the drawing for each made Select All slow, #367).
-            let mut on_layer: std::collections::HashMap<tracedraw_core::ShapeId, &str> =
-                std::collections::HashMap::new();
-            for l in app.doc().all_layers() {
-                for s in &l.shapes {
-                    on_layer.entry(s.id).or_insert(l.name.as_str());
-                }
-            }
-            let layer_of = |id| match on_layer.get(&id) {
-                Some(name) => name.to_string(),
-                None => layer_of(id),
-            };
-            let first = layer_of(many[0].id);
-            let same = many.iter().all(|s| layer_of(s.id) == first);
+            let (first, same) = layer_shared(app, &shapes);
             let n = many.len().to_string();
             if same {
                 trf("status.n_selected_on_layer", &[("n", &n), ("l", &first)])
@@ -283,9 +345,10 @@ fn object_info_plain(app: &App) -> String {
 }
 
 /// A curve's length on the page in the drawing units, with the units'
-/// name ("123.45 mm").
-fn length_text(app: &App, path: tracedraw_core::geometry::BezPath) -> String {
-    let mm = tracedraw_core::shaping::path_length(&path);
+/// name ("123.45 mm"). The length is the one the Properties panel shows:
+/// measured along the curves, not along straight pieces laid over them,
+/// which came out a little short (#7111).
+fn length_text(app: &App, mm: f64) -> String {
     let u = app.units;
     let d = app.settings.precision.min(10) as usize;
     format!("{:.*} {}", d, u.world_from_mm(mm), u.label())
@@ -1365,6 +1428,101 @@ mod tests {
         }
         assert!(tool_hint_for(Tool::Pick, true).contains(" · "));
         assert!(tool_hint_for(Tool::Pick, false).contains("again"));
+    }
+
+    #[test]
+    fn the_layers_of_several_selected_objects_are_looked_up_once() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: PRect::new(x, 0.0, x + 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("layer")
+        };
+        let (a, b) = (rect(&mut app, 0.0), rect(&mut app, 20.0));
+        let first = app.active_layer().expect("layer");
+        app.select(vec![a, b]);
+        let walks = || LAYER_WALKS.with(std::cell::Cell::get);
+        let before = walks();
+        // Frame after frame with nothing changed: the drawing's layers
+        // are walked for the first one only (#6815).
+        for _ in 0..5 {
+            assert_eq!(object_info(&app), "2 Objects Selected on Layer 1");
+        }
+        assert_eq!(walks() - before, 1);
+        // A change to the drawing is seen at once: the layer's new name.
+        app.run(tracedraw_core::command::Command::RenameLayer {
+            layer: first,
+            name: "Base".into(),
+        });
+        assert_eq!(object_info(&app), "2 Objects Selected on Base");
+        // An object on another layer joins the selection.
+        app.run(tracedraw_core::command::Command::AddLayer {
+            page: app.page,
+            name: "Second".into(),
+        });
+        let c = rect(&mut app, 40.0);
+        app.select(vec![a, c]);
+        assert_eq!(object_info(&app), "2 Objects Selected on Multiple Layers");
+        app.select(vec![a, b]);
+        assert_eq!(object_info(&app), "2 Objects Selected on Base");
+    }
+
+    /// A curve's length in the status bar is the length the Properties
+    /// panel shows as its perimeter (#7111).
+    #[test]
+    fn a_curve_says_the_same_length_as_the_properties_panel() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        app.units = crate::app::Units::Millimeters;
+        app.settings.precision = 3;
+        let circle = app
+            .new_shape(ShapeKind::Ellipse {
+                rect: PRect::new(0.0, 0.0, 100.0, 100.0),
+                arc: None,
+            })
+            .expect("layer");
+        app.select(vec![circle]);
+        app.convert_to_curves();
+        let shapes = app.selected_rc();
+        let (mm, _) = crate::ui::dockers::selection_length_mm(&shapes[0]).expect("a curve");
+        let said = object_info(&app);
+        assert!(said.contains(&format!("length {mm:.3} ")), "{said} / {mm}");
+    }
+
+    /// The area after the object information follows the drawing units
+    /// at once, and is worked out once for a selection (#6815).
+    #[test]
+    fn the_selection_area_follows_the_units_and_is_worked_out_once() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        app.settings.status_area = true;
+        app.units = crate::app::Units::Millimeters;
+        let rect = |app: &mut App, x: f64| {
+            app.new_shape(ShapeKind::Rect {
+                rect: PRect::new(x, 0.0, x + 100.0, 100.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("layer")
+        };
+        let (a, b) = (rect(&mut app, 0.0), rect(&mut app, 200.0));
+        app.select(vec![a, b]);
+        let before = AREA_SUMS.with(std::cell::Cell::get);
+        let metric = object_info(&app);
+        for _ in 0..4 {
+            assert_eq!(object_info(&app), metric);
+        }
+        assert!(metric.contains("0.0200 m\u{b2}") && !metric.contains("ft"), "{metric}");
+        assert_eq!(AREA_SUMS.with(std::cell::Cell::get) - before, 1);
+        app.units = crate::app::Units::Inches;
+        let imperial = object_info(&app);
+        assert!(imperial.contains("ft\u{b2}"), "{imperial}");
+        app.select(vec![a]);
+        assert!(object_info(&app).contains("0.0100 m\u{b2}"));
     }
 
     #[test]

@@ -455,6 +455,41 @@ pub(crate) fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -
     .inner
 }
 
+/// A list of `options`, each named by its i18n key.
+pub(crate) fn choice<T: PartialEq + Copy>(ui: &mut Ui, id: &str, v: &mut T, options: &[(T, &str)], tip: &str) {
+    let shown = options
+        .iter()
+        .find(|(o, _)| o == v)
+        .map(|(_, k)| tr(k))
+        .unwrap_or_default();
+    crate::ui::keynav::ComboBox::from_id_salt(("tracecut", id))
+        .selected_text(shown)
+        .width(200.0)
+        .show_ui(ui, |ui| {
+            for (o, k) in options {
+                ui.selectable_value(v, *o, tr(k));
+            }
+        })
+        .response
+        .rich_tip(crate::ui::tips::keyed(tip));
+}
+
+/// A plain number field.
+pub(crate) fn number(ui: &mut Ui, v: &mut f64, range: (f64, f64), decimals: usize, tip: &str) {
+    let mut x = *v;
+    let r = ui
+        .add_sized(
+            [110.0, 22.0],
+            crate::ui::field::NumField::new(&mut x)
+                .range(range.0..=range.1)
+                .max_decimals(decimals),
+        )
+        .rich_tip(crate::ui::tips::keyed(tip));
+    if r.changed() && x.is_finite() {
+        *v = x.clamp(range.0, range.1);
+    }
+}
+
 /// A length field in the document's units holding millimetres.
 pub(crate) fn length(ui: &mut Ui, u: Units, mm: &mut f64, range: (f64, f64), tip: &str) {
     let mut v = u.world_from_mm(*mm);

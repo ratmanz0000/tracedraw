@@ -1800,7 +1800,9 @@ fn smooth_run(
     let near_base: Vec<(kurbo::Rect, kurbo::PathSeg)> = base
         .map(|b| {
             use crate::geometry::Shape as _;
-            let reach = radius * (1.0 + REACH_MARGIN) + tolerance * 4.0;
+            // Wide enough to hold, whole and with the run to either
+            // side of it, any defect the stretch under the nib can have.
+            let reach = radius * (3.0 + REACH_MARGIN) + tolerance * 4.0 + DEFECT_LEAD;
             let area = kurbo::Rect::from_points(at, at).inflate(reach, reach);
             b.segments()
                 .map(|seg| (seg.bounding_box(), seg))
@@ -1808,6 +1810,45 @@ fn smooth_run(
                 .collect()
         })
         .unwrap_or_default();
+    // The short defects of that stretch (a spike, a step), each as the
+    // area between it and the run of the curve under it: there the
+    // stroke may take the curve all the way to the run (#7056).
+    let zones: Vec<DefectZone> = {
+        let mut chains: Vec<BezPath> = Vec::new();
+        let mut end: Option<Point> = None;
+        for (_, seg) in &near_base {
+            use kurbo::ParamCurve as _;
+            match (end, chains.last_mut()) {
+                (Some(e), Some(chain)) if (seg.start() - e).hypot() < 1e-9 => chain.push(seg.as_path_el()),
+                _ => {
+                    let mut chain = BezPath::new();
+                    chain.move_to(seg.start());
+                    chain.push(seg.as_path_el());
+                    chains.push(chain);
+                }
+            }
+            end = Some(seg.end());
+        }
+        chains
+            .iter()
+            .flat_map(|chain| {
+                let pts = densify(chain, SMOOTH_STEP);
+                defects(&pts, radius)
+                    .into_iter()
+                    .map(|(a, b)| {
+                        let bridge = bridge(&pts, a, b);
+                        let mut area = pts[a..=b].to_vec();
+                        area.extend(bridge.iter().rev().copied());
+                        let bounds = area
+                            .iter()
+                            .fold(kurbo::Rect::from_points(area[0], area[0]), |r, p| r.union_pt(*p))
+                            .inflate(tolerance, tolerance);
+                        DefectZone { bounds, area, bridge }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
     let held = |p: Point| -> Point {
         use kurbo::{ParamCurve as _, ParamCurveNearest as _};
         if base.is_none() {
@@ -1829,7 +1870,24 @@ fn smooth_run(
         }
         match best {
             Some((d2, on)) if d2.is_finite() && d2 > tolerance * tolerance => {
-                on + (p - on) * (tolerance / d2.sqrt())
+                // Past the setting's reach of the outline: free within a
+                // defect's area and along the run under it, else back to
+                // whichever of the two is nearer.
+                let kept = on + (p - on) * (tolerance / d2.sqrt());
+                let mut best = (kept, (p - kept).hypot());
+                for zone in zones.iter().filter(|z| z.bounds.contains(p)) {
+                    if inside(&zone.area, p) {
+                        return p;
+                    }
+                    let (q, d) = nearest_on(&zone.bridge, p);
+                    if d <= tolerance {
+                        return p;
+                    }
+                    if d - tolerance < best.1 {
+                        best = (q + (p - q) * (tolerance / d), d - tolerance);
+                    }
+                }
+                best.0
             }
             _ => p,
         }
@@ -1842,6 +1900,19 @@ fn smooth_run(
         }
         let weight = |p: Point| (1.0 - (p - at).hypot() / radius).clamp(0.0, 1.0);
         let w: Vec<f64> = pts.iter().map(|p| weight(*p)).collect();
+        // A short spike or step first, towards the run of the curve
+        // under it, by the nib's weight. Left to the easing below it
+        // melted into a low bump that took the good run beside it along,
+        // and a step into a wave (#7056).
+        if !closed {
+            for (a, b) in defects(&pts, radius) {
+                let to = bridge(&pts, a, b);
+                for k in a + 1..b {
+                    let was = pts[k];
+                    pts[k] = was + (to[k - a] - was) * (DEFECT_EASE * w[k]);
+                }
+            }
+        }
         // Small wobbles go and the run of the curve stays: each pass
         // eases every point towards the middle of its neighbours and then
         // pushes it a little further back, by the nib's weight at the
@@ -1888,6 +1959,131 @@ fn smooth_run(
         }
     })
 }
+
+/// A defect of the outline a Smooth stroke began on: the area between
+/// it and the run of the curve under it, and that run.
+struct DefectZone {
+    bounds: kurbo::Rect,
+    area: Vec<Point>,
+    bridge: Vec<Point>,
+}
+
+/// The short defects along `pts` (points [`SMOOTH_STEP`] apart on a
+/// curve), as index ranges: a stretch of up to one and a half times `nib` mm where
+/// the curve turns sharply (a spike, a step, a notch) and after which it
+/// runs on the way it came. A corner is not one: the curve leaves it
+/// another way, and it stays.
+fn defects(pts: &[Point], nib: f64) -> Vec<(usize, usize)> {
+    let n = pts.len();
+    let lead = (DEFECT_LEAD / SMOOTH_STEP).round() as usize;
+    if n < 2 * lead + 4 {
+        return Vec::new();
+    }
+    let angle = |u: Vec2, v: Vec2| u.cross(v).atan2(u.dot(v)).abs();
+    let sharp: Vec<usize> = (1..n - 1)
+        .filter(|&j| {
+            let (u, v) = (pts[j] - pts[j - 1], pts[j + 1] - pts[j]);
+            u.hypot2() > 1e-18 && v.hypot2() > 1e-18 && angle(u, v) > DEFECT_TURN
+        })
+        .collect();
+    let gap = (DEFECT_GAP / SMOOTH_STEP).round() as usize;
+    let most = (1.5 * nib / SMOOTH_STEP).round() as usize;
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < sharp.len() {
+        let first = sharp[k];
+        let mut last = first;
+        while k + 1 < sharp.len() && sharp[k + 1] - last <= gap {
+            k += 1;
+            last = sharp[k];
+        }
+        k += 1;
+        let (Some(mut a), mut b) = (first.checked_sub(2), last + 2) else {
+            continue;
+        };
+        if a < lead || b + lead >= n || b - a > most {
+            continue;
+        }
+        let ways = |a: usize, b: usize| (pts[a] - pts[a - lead], pts[b + lead] - pts[b]);
+        let (way_in, way_out) = ways(a, b);
+        if way_in.hypot2() < 1e-18 || way_out.hypot2() < 1e-18 || angle(way_in, way_out) > DEFECT_AGREE {
+            continue;
+        }
+        // A step: wide enough for an easy rise from one level to the
+        // other.
+        let along = (way_in.normalize() + way_out.normalize()).normalize();
+        while a > lead && b + lead + 1 < n && b - a + 2 <= most + most / 3 {
+            let chord = pts[b] - pts[a];
+            if chord.cross(along).abs() <= 0.2 * chord.dot(along).abs() {
+                break;
+            }
+            a -= 1;
+            b += 1;
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+/// The run of the curve under the defect from `pts[a]` to `pts[b]`: a
+/// point for each of them, on a curve that leaves the first the way the
+/// outline reaches it and comes to the last the way the outline goes on.
+fn bridge(pts: &[Point], a: usize, b: usize) -> Vec<Point> {
+    use kurbo::ParamCurve as _;
+    let lead = ((DEFECT_LEAD / SMOOTH_STEP).round() as usize).min(a).min(pts.len() - 1 - b);
+    let unit = |v: Vec2| if v.hypot2() > 1e-18 { v.normalize() } else { Vec2::ZERO };
+    let reach = (pts[b] - pts[a]).hypot() / 3.0;
+    let curve = kurbo::CubicBez::new(
+        pts[a],
+        pts[a] + unit(pts[a] - pts[a - lead]) * reach,
+        pts[b] - unit(pts[b + lead] - pts[b]) * reach,
+        pts[b],
+    );
+    (a..=b).map(|k| curve.eval((k - a) as f64 / (b - a).max(1) as f64)).collect()
+}
+
+/// Whether `p` lies in the area the closed line through `ring` bounds.
+fn inside(ring: &[Point], p: Point) -> bool {
+    let mut odd = false;
+    for (k, a) in ring.iter().enumerate() {
+        let b = ring[(k + 1) % ring.len()];
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+/// The point of the line through `line` nearest to `p`, and how far.
+fn nearest_on(line: &[Point], p: Point) -> (Point, f64) {
+    let mut best = (line.first().copied().unwrap_or(p), f64::INFINITY);
+    for w in line.windows(2) {
+        let v = w[1] - w[0];
+        let t = if v.hypot2() > 1e-18 { ((p - w[0]).dot(v) / v.hypot2()).clamp(0.0, 1.0) } else { 0.0 };
+        let q = w[0] + v * t;
+        let d = (p - q).hypot();
+        if d < best.1 {
+            best = (q, d);
+        }
+    }
+    best
+}
+
+/// The turn from one of Smooth's points to the next, radians, past
+/// which the curve is taken to turn sharply: a clean curve turns so only
+/// where it bends tighter than about two millimetres.
+const DEFECT_TURN: f64 = 0.26;
+/// Sharp turns no further apart than this, mm, are one defect.
+const DEFECT_GAP: f64 = 2.0;
+/// The stretch to either side of a defect, mm, that tells which way the
+/// curve runs there.
+const DEFECT_LEAD: f64 = 1.5;
+/// How far apart, radians, the ways into and out of a defect may be: a
+/// corner's are further.
+const DEFECT_AGREE: f64 = 0.45;
+/// The share of the way to the run under it a defect goes at each step
+/// of a stroke, at the middle of the nib.
+const DEFECT_EASE: f64 = 0.5;
 
 /// How close the points Smooth works on are, mm.
 const SMOOTH_STEP: f64 = 0.5;
@@ -3143,6 +3339,81 @@ mod tests {
             }
         }
         assert!(worst < 0.12, "wobbles of 0.15 mm left at {worst} mm");
+    }
+
+    /// A straight run with a short spike on it and a small step further
+    /// along, as a contour broken apart can have.
+    fn run_with_a_spike_and_a_step() -> BezPath {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for p in [(29.5, 0.0), (30.0, 1.5), (30.5, 0.0), (54.8, 0.0), (55.2, 0.6), (80.0, 0.6)] {
+            path.line_to(p);
+        }
+        path
+    }
+
+    /// The highest and lowest the outline goes between `x0` and `x1`.
+    fn span_y(path: &BezPath, x0: f64, x1: f64) -> (f64, f64) {
+        use kurbo::ParamCurve as _;
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for seg in path.segments() {
+            for k in 0..=32 {
+                let q = seg.eval(k as f64 / 32.0);
+                if q.x >= x0 && q.x <= x1 {
+                    lo = lo.min(q.y);
+                    hi = hi.max(q.y);
+                }
+            }
+        }
+        (lo, hi)
+    }
+
+    /// #7056: a few passes of Smooth at the lightest rate take a short
+    /// spike off the curve and ease a small step, and leave the good
+    /// run beside them where it was. The spike used to lose only the
+    /// rate's reach with each pass, as the good run beside it did, so it
+    /// stayed and the run bent towards it.
+    #[test]
+    fn smooth_takes_a_spike_off_and_leaves_the_run_beside_it() {
+        let mut out = run_with_a_spike_and_a_step();
+        for _ in 0..3 {
+            let base = out.clone();
+            let mut raw = out.clone();
+            for k in 0..=45 {
+                raw = smooth_within(&raw, &base, Point::new(20.0 + k as f64, 0.3), 5.2, 0.05);
+            }
+            out = tidy_stroke(&base, &raw, 0.05);
+        }
+        let (_, spike) = span_y(&out, 28.0, 32.0);
+        assert!(spike < 0.2, "the spike still stands {spike:.2} mm out");
+        for (x0, x1) in [(2.0, 27.0), (33.0, 50.0)] {
+            let (lo, hi) = span_y(&out, x0, x1);
+            assert!(lo > -0.08 && hi < 0.08, "the good run moved: {lo:.2} to {hi:.2}");
+        }
+        // The step: one even rise, no wave before or after it.
+        let (lo, _) = span_y(&out, 40.0, 55.0);
+        let (_, hi) = span_y(&out, 55.0, 70.0);
+        assert!(lo > -0.08 && hi < 0.68, "a wave at the step: {lo:.2} to {hi:.2}");
+        let (lo, hi) = span_y(&out, 70.0, 78.0);
+        assert!(lo > 0.52 && hi < 0.68, "the run after the step moved: {lo:.2} to {hi:.2}");
+        // A corner is no defect: the curve leaves it another way, and
+        // at this rate it keeps its place.
+        let mut corner = BezPath::new();
+        corner.move_to((0.0, 0.0));
+        corner.line_to((20.0, 0.0));
+        corner.line_to((20.0, 20.0));
+        let mut raw = corner.clone();
+        for k in 0..=20 {
+            let at = if k <= 10 { Point::new(10.0 + k as f64, 0.0) } else { Point::new(20.0, (k - 10) as f64) };
+            raw = smooth_within(&raw, &corner, at, 5.2, 0.05);
+        }
+        let out = tidy_stroke(&corner, &raw, 0.05);
+        let tip = out
+            .segments()
+            .map(|s| kurbo::ParamCurveNearest::nearest(&s, Point::new(20.0, 0.0), 1e-9).distance_sq)
+            .fold(f64::MAX, f64::min)
+            .sqrt();
+        assert!(tip < 0.08, "the corner was cut by {tip:.2} mm");
     }
 
     /// #6155: a Smudge stroke into a straight side of a rectangle leaves

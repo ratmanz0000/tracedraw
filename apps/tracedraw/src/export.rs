@@ -164,8 +164,19 @@ fn selection_shape_bounds(app: &App, shape: &Shape) -> Rect {
 
 /// How far the outline of `s`, or of any object inside it (a group's),
 /// reaches past its path on the page ([`crate::interaction::outline_reach`]).
+/// An outline drawn inside a closed path reaches nowhere past it: the
+/// object keeps its size, so a rectangle of 3120 by 1200 px with an 8 px
+/// outline inside exports at 3120 by 1200 px, not with 8 px more on every
+/// side (#6962).
 fn outline_reach_within(s: &tracedraw_core::Shape, to_page: Affine) -> f64 {
-    let own = crate::interaction::outline_reach(s, to_page);
+    let inside = s.stroke.as_ref().is_some_and(|st| {
+        matches!(st.position, tracedraw_core::OutlinePosition::Inside) && st.widths.is_empty()
+    }) && !matches!(s.kind, ShapeKind::Path { closed: false, .. });
+    let own = if inside {
+        0.0
+    } else {
+        crate::interaction::outline_reach(s, to_page)
+    };
     match &s.kind {
         ShapeKind::Group { children } => children
             .iter()
@@ -2899,7 +2910,11 @@ fn print_on(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(shared_file_name(name));
     crate::files::write(&path, pdf).map_err(|e| e.to_string())?;
-    crate::printers::print_pdf(printer, &path, copies, collate, title)?;
+    let media = doc
+        .pages
+        .first()
+        .and_then(|p| crate::printers::lp_media(p.size.width, p.size.height));
+    crate::printers::print_pdf(printer, &path, copies, collate, title, media)?;
     Ok(trf("status.print_sent_printer", &[("name", printer)]))
 }
 
@@ -2947,8 +2962,10 @@ fn print_on(
 /// drawn, so only the sheets being drawn are in memory however many
 /// there are (a print merge of 2000 sheets held them all), and several
 /// sheets are drawn at a time, sharing the `max_pixels` drawn at once.
-/// `progress` is told of each sheet drawn. On an error the files written
-/// are removed.
+/// Rows a sheet has in common with an earlier one ([`shared_rows`], the
+/// sheets of a print merge) are drawn once and their files used again
+/// (#6949). `progress` is told of each sheet drawn. On an error the
+/// files written are removed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn draw_sheets_to(
     dir: &std::path::Path,
@@ -2957,8 +2974,37 @@ fn draw_sheets_to(
     max_pixels: u64,
     progress: &crate::printers::PrintProgress,
 ) -> Result<Vec<(f64, f64, Vec<crate::printers::TileFile>)>, String> {
+    let shared = shared_rows(doc, dpi);
+    if shared.iter().any(Option::is_some) {
+        // A piece drawn to check the shared rows that came out
+        // otherwise: every sheet is drawn whole, as before.
+        if let Some(sheets) = draw_sheets_with(dir, doc, dpi, max_pixels, progress, &shared)? {
+            return Ok(sheets);
+        }
+        log::warn!("print: sheets that seemed to share rows did not; drawing each whole");
+    }
+    let none: Vec<Option<SharedRows>> = doc.pages.iter().map(|_| None).collect();
+    draw_sheets_with(dir, doc, dpi, max_pixels, progress, &none)
+        .map(|sheets| sheets.unwrap_or_default())
+}
+
+/// [`draw_sheets_to`] with the rows each sheet shares with an earlier
+/// one given. `Ok(None)` when a shared piece drawn to check came out
+/// different from the one it was to stand for (the files written are
+/// removed).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn draw_sheets_with(
+    dir: &std::path::Path,
+    doc: &Document,
+    dpi: f64,
+    max_pixels: u64,
+    progress: &crate::printers::PrintProgress,
+    shared: &[Option<SharedRows>],
+) -> Result<Option<Vec<(f64, f64, Vec<crate::printers::TileFile>)>>, String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    type Drawn = Option<(f64, f64, Vec<crate::printers::TileFile>)>;
+    /// A sheet as drawn: its size, its files and, for a sheet others
+    /// share rows with, its pieces.
+    type Drawn = (f64, f64, Vec<crate::printers::TileFile>, Vec<SheetPiece>);
     let n = doc.pages.len();
     progress.start(crate::printers::PrintProgress::DRAWING, n);
     let workers = std::thread::available_parallelism()
@@ -2967,65 +3013,514 @@ fn draw_sheets_to(
         .clamp(1, 4)
         .min(n.max(1));
     let each = (max_pixels / workers as u64).max(1);
-    let next = AtomicUsize::new(0);
+    // The sheets others share rows with are drawn first, in pieces.
+    let mut lent = vec![false; n];
+    for s in shared.iter().flatten() {
+        if let Some(l) = lent.get_mut(s.with) {
+            *l = true;
+        }
+    }
+    let first: Vec<usize> = (0..n).filter(|k| shared[*k].is_none()).collect();
+    let second: Vec<usize> = (0..n).filter(|k| shared[*k].is_some()).collect();
     let failed = AtomicBool::new(false);
-    let drawn: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
+    let differs = AtomicBool::new(false);
+    let drawn: std::sync::Mutex<Vec<Option<Drawn>>> =
+        std::sync::Mutex::new((0..n).map(|_| None).collect());
     let error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let work = || {
-        while !failed.load(Ordering::Relaxed) {
-            let k = next.fetch_add(1, Ordering::Relaxed);
-            let Some(page) = doc.pages.get(k) else {
-                break;
-            };
-            let mut files = Vec::new();
-            let mut wrote = Ok(());
-            for (t, tile) in sheet_tiles(doc, page.id, dpi, each)
-                .unwrap_or_default()
-                .into_iter()
-                .enumerate()
-            {
-                let path = dir.join(format!("sheet-{}-{}.png", k + 1, t + 1));
-                wrote = std::fs::write(&path, &tile.png);
-                files.push(crate::printers::TileFile {
-                    path,
-                    x: tile.x,
-                    y: tile.y,
-                    width: tile.width,
-                    height: tile.height,
-                });
-                if wrote.is_err() {
+    let write = |k: usize, t: usize, tile: crate::printers::Tile| {
+        let path = dir.join(format!("sheet-{}-{}.png", k + 1, t + 1));
+        let wrote = std::fs::write(&path, &tile.png);
+        (
+            crate::printers::TileFile {
+                path,
+                x: tile.x,
+                y: tile.y,
+                width: tile.width,
+                height: tile.height,
+            },
+            wrote,
+        )
+    };
+    let run = |list: &[usize], pieces: &[Vec<SheetPiece>]| {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while !failed.load(Ordering::Relaxed) && !differs.load(Ordering::Relaxed) {
+                let Some(&k) = list.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let Some(page) = doc.pages.get(k) else {
+                    break;
+                };
+                let mut files = Vec::new();
+                let mut own = Vec::new();
+                let mut wrote = Ok(());
+                if let Some(sh) = &shared[k] {
+                    // Rows of an earlier sheet stand for the same rows
+                    // of this one. Some are drawn all the same and must
+                    // come out as the earlier sheet's: one in turn on
+                    // every sheet, and on the first sheets those beside
+                    // rows that differ, where an object reaching further
+                    // than its box says would show.
+                    let theirs = pieces.get(sh.with).map(Vec::as_slice).unwrap_or(&[]);
+                    let lent = |u: usize| theirs.get(u).filter(|_| sh.same.get(u) == Some(&true));
+                    let same: Vec<usize> = (0..sh.same.len()).filter(|u| lent(*u).is_some()).collect();
+                    let turn = same.get(k % same.len().max(1)).copied();
+                    let checked = |u: usize| {
+                        turn == Some(u)
+                            || (sh.early
+                                && ((u > 0 && lent(u - 1).is_none())
+                                    || (u + 1 < sh.same.len() && lent(u + 1).is_none())))
+                    };
+                    let (opts, w, h, zoom) = sheet_view(page, dpi);
+                    let Some(renderer) = tracedraw_render::PageRowRenderer::new(doc, page.id, &opts) else {
+                        differs.store(true, Ordering::Relaxed);
+                        break;
+                    };
+                    let most = ((each / w as u64) as u32 / PRINT_SHARED_ROWS).max(1);
+                    let mut u = 0usize;
+                    while u < sh.same.len() && wrote.is_ok() {
+                        if let Some(piece) = lent(u) {
+                            if checked(u) {
+                                let drawn = sheet_piece(&renderer, h, zoom, u as u32);
+                                if drawn.is_none_or(|(mark, _)| mark != piece.mark) {
+                                    differs.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            files.extend(piece.file());
+                            u += 1;
+                            continue;
+                        }
+                        // The rows that differ, as far as they go on.
+                        let start = u;
+                        while u < sh.same.len() && lent(u).is_none() && ((u - start) as u32) < most {
+                            u += 1;
+                        }
+                        let y0 = start as u32 * PRINT_SHARED_ROWS;
+                        let y1 = (u as u32).saturating_mul(PRINT_SHARED_ROWS).min(h);
+                        if y0 >= y1 {
+                            continue;
+                        }
+                        let Some(tile) = sheet_strip(&renderer, y0, y1)
+                            .and_then(|strip| strip_tile(&strip, y0, zoom))
+                        else {
+                            differs.store(true, Ordering::Relaxed);
+                            break;
+                        };
+                        if let Some(tile) = tile {
+                            let (file, w) = write(k, start, tile);
+                            files.push(file);
+                            wrote = w;
+                        }
+                    }
+                } else if lent[k] {
+                    let (opts, _, h, zoom) = sheet_view(page, dpi);
+                    let Some(renderer) = tracedraw_render::PageRowRenderer::new(doc, page.id, &opts) else {
+                        differs.store(true, Ordering::Relaxed);
+                        break;
+                    };
+                    let mut u = 0u32;
+                    while u < h.div_ceil(PRINT_SHARED_ROWS) {
+                        let Some((mark, tile)) = sheet_piece(&renderer, h, zoom, u) else {
+                            differs.store(true, Ordering::Relaxed);
+                            break;
+                        };
+                        let mut piece = SheetPiece { mark, tile: None };
+                        if let Some(tile) = tile {
+                            let (file, w) = write(k, u as usize, tile);
+                            piece.tile = Some((file.path.clone(), file.x, file.y, file.width, file.height));
+                            files.push(file);
+                            wrote = w;
+                        }
+                        own.push(piece);
+                        if wrote.is_err() {
+                            break;
+                        }
+                        u += 1;
+                    }
+                } else {
+                    let Some(tiles) = sheet_tiles(doc, page.id, dpi, each) else {
+                        failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut slot) = error.lock() {
+                            slot.get_or_insert_with(|| format!("Could not render sheet {}", k + 1));
+                        }
+                        break;
+                    };
+                    for (t, tile) in tiles.into_iter().enumerate() {
+                        let (file, w) = write(k, t, tile);
+                        files.push(file);
+                        wrote = w;
+                        if wrote.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if let Ok(mut d) = drawn.lock() {
+                    d[k] = Some((page.size.width, page.size.height, files, own));
+                }
+                if let Err(e) = wrote {
+                    failed.store(true, Ordering::Relaxed);
+                    if let Ok(mut slot) = error.lock() {
+                        slot.get_or_insert(e.to_string());
+                    }
                     break;
                 }
+                progress.one_more();
             }
-            if let Ok(mut d) = drawn.lock() {
-                d[k] = Some((page.size.width, page.size.height, files));
+        };
+        std::thread::scope(|s| {
+            for _ in 1..workers.min(list.len().max(1)) {
+                s.spawn(work);
             }
-            if let Err(e) = wrote {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut slot) = error.lock() {
-                    slot.get_or_insert(e.to_string());
-                }
-                break;
-            }
-            progress.one_more();
-        }
+            work();
+        });
     };
-    std::thread::scope(|s| {
-        for _ in 1..workers {
-            s.spawn(work);
-        }
-        work();
-    });
+    run(&first, &[]);
+    if !second.is_empty() {
+        let pieces: Vec<Vec<SheetPiece>> = match drawn.lock() {
+            Ok(mut d) => d
+                .iter_mut()
+                .map(|s| s.as_mut().map(|s| std::mem::take(&mut s.3)).unwrap_or_default())
+                .collect(),
+            Err(e) => return Err(e.to_string()),
+        };
+        run(&second, &pieces);
+    }
     let drawn = drawn.into_inner().map_err(|e| e.to_string())?;
-    if let Some(e) = error.into_inner().ok().flatten() {
-        for (_, _, files) in drawn.iter().flatten() {
+    let error = error.into_inner().ok().flatten();
+    let differs = differs.load(Ordering::Relaxed);
+    if error.is_some() || differs {
+        for (_, _, files, _) in drawn.iter().flatten() {
             for f in files {
                 let _ = std::fs::remove_file(&f.path);
             }
         }
-        return Err(e);
+        return match error {
+            Some(e) => Err(e),
+            None => Ok(None),
+        };
     }
-    Ok(drawn.into_iter().flatten().collect())
+    Ok(Some(
+        drawn
+            .into_iter()
+            .flatten()
+            .map(|(w, h, files, _)| (w, h, files))
+            .collect(),
+    ))
+}
+
+/// The rows of a piece of a sheet that shares rows with another: short,
+/// so a line of text that changes from sheet to sheet takes few rows
+/// with it, and a multiple of 16, as the coarse grid of procedural fills.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const PRINT_SHARED_ROWS: u32 = 64;
+
+/// What a sheet shares with an earlier one: that sheet's place among
+/// the pages and, for each piece of [`PRINT_SHARED_ROWS`] rows from the
+/// top, whether the two sheets are the same there.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct SharedRows {
+    with: usize,
+    same: Vec<bool>,
+    /// One of the first sheets to share that sheet's rows: more of its
+    /// shared rows are drawn to check them.
+    early: bool,
+}
+
+/// A piece of a drawn sheet: a mark of its pixels and the file of its
+/// inked part with where that goes (`None` for a blank piece).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct SheetPiece {
+    mark: (u64, u64),
+    tile: Option<(std::path::PathBuf, f64, f64, f64, f64)>,
+}
+
+impl SheetPiece {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn file(&self) -> Option<crate::printers::TileFile> {
+        self.tile
+            .as_ref()
+            .map(|(path, x, y, width, height)| crate::printers::TileFile {
+                path: path.clone(),
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+            })
+    }
+}
+
+/// For each sheet of `doc` printed at `dpi`, the rows it has in common
+/// with an earlier sheet (#6949): the sheets of a print merge are the
+/// same page but for the fields, and drawing each whole took minutes for
+/// a thousand of them. Two sheets are compared object by object, in
+/// order; where objects differ, the rows they reach (with room for
+/// outlines and smoothing) differ, and so do the rows of any object with
+/// effects that lies over such rows, as an effect may show what is
+/// beneath it elsewhere. `None` for a sheet like no earlier one, or one
+/// with too little in common to be worth it: fewer than a quarter of its
+/// rows the same and reached by an object both sheets have.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn shared_rows(doc: &Document, dpi: f64) -> Vec<Option<SharedRows>> {
+    /// Sheets the later ones are compared with, at most.
+    const MODELS: usize = 4;
+    /// Sheets sharing a model's rows that are checked more closely.
+    const EARLY: usize = 3;
+    let mut models: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::with_capacity(doc.pages.len());
+    for k in 0..doc.pages.len() {
+        let found = models.iter_mut().find_map(|(m, taken)| {
+            let same = same_rows(doc, *m, k, dpi)?;
+            *taken += 1;
+            Some(SharedRows {
+                with: *m,
+                same,
+                early: *taken <= EARLY,
+            })
+        });
+        if found.is_none() && models.len() < MODELS {
+            models.push((k, 0));
+        }
+        out.push(found);
+    }
+    out
+}
+
+/// The pieces of [`PRINT_SHARED_ROWS`] rows in which sheets `a` and `b`
+/// of `doc` are the same when drawn at `dpi` ([`shared_rows`]); `None`
+/// when the two cannot be compared piece by piece or have too little in
+/// common.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn same_rows(doc: &Document, a: usize, b: usize, dpi: f64) -> Option<Vec<bool>> {
+    use tracedraw_core::geometry::Affine;
+    use tracedraw_core::Shape;
+    fn touchy(s: &Shape) -> bool {
+        !s.effects.is_empty()
+            || s.raster_fx.is_some()
+            || match &s.kind {
+                ShapeKind::Group { children } => children.iter().any(touchy),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    touchy(frame) || contents.iter().any(touchy)
+                }
+                _ => false,
+            }
+    }
+    fn widest_outline(s: &Shape) -> f64 {
+        let own = s.stroke.as_ref().map_or(0.0, |st| st.width);
+        let inside = match &s.kind {
+            ShapeKind::Group { children } => {
+                children.iter().map(widest_outline).fold(0.0, f64::max)
+            }
+            ShapeKind::ClipFrame { frame, contents } => contents
+                .iter()
+                .map(widest_outline)
+                .fold(widest_outline(frame), f64::max),
+            _ => 0.0,
+        };
+        if own.is_finite() {
+            own.max(inside)
+        } else {
+            f64::INFINITY
+        }
+    }
+    fn alike(a: &Shape, b: &Shape) -> bool {
+        let id = a.id;
+        a.with_fresh_ids(&mut || id) == b.with_fresh_ids(&mut || id)
+    }
+    /// The rows `s` (inside `parent`) reaches on the sheet.
+    fn rows(
+        s: &Shape,
+        parent: Affine,
+        view: Affine,
+        symbols: &[tracedraw_core::Symbol],
+    ) -> Option<(f64, f64)> {
+        let mut c = s.clone();
+        c.absorb(parent);
+        let b = c.visual_bounds_with(symbols);
+        let room = 1.5 + 0.25 * b.height() + 3.0 * widest_outline(s);
+        let top = view * kurbo::Point::new(b.x0, b.y0 - room);
+        let bottom = view * kurbo::Point::new(b.x0, b.y1 + room);
+        let (y0, y1) = (top.y.min(bottom.y), top.y.max(bottom.y));
+        (y0.is_finite() && y1.is_finite()).then_some((y0, y1))
+    }
+    fn differ(
+        a: &Shape,
+        b: &Shape,
+        parent: Affine,
+        view: Affine,
+        symbols: &[tracedraw_core::Symbol],
+        out: &mut Vec<(f64, f64)>,
+        kept: &mut Vec<(f64, f64)>,
+    ) -> Option<()> {
+        if alike(a, b) {
+            kept.extend(rows(b, parent, view, symbols));
+            return Some(());
+        }
+        if let (ShapeKind::Group { children: ca }, ShapeKind::Group { children: cb }) =
+            (&a.kind, &b.kind)
+        {
+            let plain = |s: &Shape| s.effects.is_empty() && s.raster_fx.is_none();
+            let shell = |s: &Shape| {
+                let mut c = s.clone();
+                if let ShapeKind::Group { children } = &mut c.kind {
+                    children.clear();
+                }
+                c
+            };
+            if plain(a) && plain(b) && ca.len() == cb.len() && alike(&shell(a), &shell(b)) {
+                for (x, y) in ca.iter().zip(cb) {
+                    differ(x, y, parent * a.transform, view, symbols, out, kept)?;
+                }
+                return Some(());
+            }
+        }
+        if touchy(a) || touchy(b) {
+            return None;
+        }
+        out.push(rows(a, parent, view, symbols)?);
+        out.push(rows(b, parent, view, symbols)?);
+        Some(())
+    }
+    let (pa, pb) = (doc.pages.get(a)?, doc.pages.get(b)?);
+    if pa.size != pb.size || pa.background != pb.background {
+        return None;
+    }
+    let (la, lb) = (
+        doc.layers_drawn_for_page(pa.id).ok()?,
+        doc.layers_drawn_for_page(pb.id).ok()?,
+    );
+    let (opts, _, h, _) = sheet_view(pb, dpi);
+    let view = opts.view.affine();
+    if la.len() != lb.len() {
+        return None;
+    }
+    let mut differing = Vec::new();
+    let mut kept = Vec::new();
+    let mut effects = Vec::new();
+    for (x, y) in la.iter().zip(lb.iter()) {
+        let flags = |l: &tracedraw_core::Layer| (l.visible, l.printable, l.in_front, l.desktop);
+        if flags(x) != flags(y) || x.shapes.len() != y.shapes.len() {
+            return None;
+        }
+        for (s, t) in x.shapes.iter().zip(&y.shapes) {
+            differ(s, t, Affine::IDENTITY, view, &doc.symbols, &mut differing, &mut kept)?;
+            if touchy(t) {
+                effects.push(rows(t, Affine::IDENTITY, view, &doc.symbols)?);
+            }
+        }
+    }
+    // An effect over rows that differ may show them anywhere within
+    // itself (a lens), and so on for an effect over that one.
+    let meet = |p: (f64, f64), q: (f64, f64)| p.0 <= q.1 && q.0 <= p.1;
+    loop {
+        let before = effects.len();
+        effects.retain(|e| {
+            let hit = differing.iter().any(|d| meet(*d, *e));
+            if hit {
+                differing.push(*e);
+            }
+            !hit
+        });
+        if effects.len() == before {
+            break;
+        }
+    }
+    // Rows no object the two sheets have in common reaches (blank
+    // paper, mostly) are not worth sharing: without any, the sheets are
+    // drawn as they always were.
+    let pieces = h.div_ceil(PRINT_SHARED_ROWS) as usize;
+    let piece = |u: usize| {
+        let y0 = (u as u32 * PRINT_SHARED_ROWS) as f64;
+        (y0, y0 + PRINT_SHARED_ROWS as f64)
+    };
+    let same: Vec<bool> = (0..pieces)
+        .map(|u| !differing.iter().any(|d| meet(*d, piece(u))))
+        .collect();
+    let worth = (0..pieces)
+        .filter(|u| same[*u] && kept.iter().any(|r| meet(*r, piece(*u))))
+        .count();
+    (worth * 4 >= pieces).then_some(same)
+}
+
+/// How the sheet of `page` is drawn at `dpi`: the picture's options, its
+/// width and height in pixels and the pixels per mm.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sheet_view(page: &tracedraw_core::Page, dpi: f64) -> (tracedraw_render::RenderOptions, u32, u32, f64) {
+    let zoom = dpi / 25.4;
+    let w = ((page.size.width * zoom).ceil() as u32).max(1);
+    let h = ((page.size.height * zoom).ceil() as u32).max(1);
+    let opts = tracedraw_render::RenderOptions {
+        width: w,
+        height: h,
+        view: tracedraw_render::ViewTransform {
+            zoom,
+            origin_x: 0.0,
+            origin_y: h as f64,
+            stretch_y: 1.0,
+        },
+        ..Default::default()
+    };
+    (opts, w, h, zoom)
+}
+
+/// Rows `y0..y1` of a sheet drawn on white.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sheet_strip(
+    renderer: &tracedraw_render::PageRowRenderer<'_>,
+    y0: u32,
+    y1: u32,
+) -> Option<tiny_skia::Pixmap> {
+    let objects = renderer.rows(y0, y1)?;
+    let mut strip = tiny_skia::Pixmap::new(objects.width(), y1 - y0)?;
+    strip.fill(tiny_skia::Color::WHITE);
+    strip.draw_pixmap(
+        0,
+        0,
+        objects.as_ref(),
+        &Default::default(),
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    Some(strip)
+}
+
+/// The inked part of `strip`, whose first row is row `y0` of a sheet
+/// drawn at `zoom` pixels per mm, as a tile; `Some(None)` for a blank
+/// strip.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn strip_tile(strip: &tiny_skia::Pixmap, y0: u32, zoom: f64) -> Option<Option<crate::printers::Tile>> {
+    let Some((x, y, cw, ch)) = inked_area(strip) else {
+        return Some(None);
+    };
+    let part = strip.clone_rect(tiny_skia::IntRect::from_xywh(x as i32, y as i32, cw, ch)?)?;
+    Some(Some(crate::printers::Tile {
+        png: print_tile_png(&part)?,
+        x: x as f64 / zoom,
+        y: (y0 + y) as f64 / zoom,
+        width: cw as f64 / zoom,
+        height: ch as f64 / zoom,
+    }))
+}
+
+/// Piece `u` of [`PRINT_SHARED_ROWS`] rows of a sheet drawn at `zoom`: a
+/// mark of its pixels and its tile (`None` for a blank piece). `None`
+/// past the sheet's last piece.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sheet_piece(
+    renderer: &tracedraw_render::PageRowRenderer<'_>,
+    h: u32,
+    zoom: f64,
+    u: u32,
+) -> Option<((u64, u64), Option<crate::printers::Tile>)> {
+    use std::hash::{Hash, Hasher};
+    let y0 = u.checked_mul(PRINT_SHARED_ROWS).filter(|y| *y < h)?;
+    let strip = sheet_strip(renderer, y0, y0.saturating_add(PRINT_SHARED_ROWS).min(h))?;
+    let mut one = std::collections::hash_map::DefaultHasher::new();
+    strip.data().hash(&mut one);
+    let mut two = std::collections::hash_map::DefaultHasher::new();
+    0x6949u32.hash(&mut two);
+    strip.data().hash(&mut two);
+    Some(((one.finish(), two.finish()), strip_tile(&strip, y0, zoom)?))
 }
 
 /// The resolution sheets are drawn at for a Windows printer that says
@@ -3078,50 +3573,16 @@ fn sheet_tiles(
     dpi: f64,
     max_pixels: u64,
 ) -> Option<Vec<crate::printers::Tile>> {
-    let page = doc.page(id).ok()?;
-    let zoom = dpi / 25.4;
-    let w = ((page.size.width * zoom).ceil() as u32).max(1);
-    let h = ((page.size.height * zoom).ceil() as u32).max(1);
+    let (opts, w, h, zoom) = sheet_view(doc.page(id).ok()?, dpi);
     // Whole multiples of 16 rows, as the coarse grid of procedural fills.
     let rows = ((max_pixels / w as u64) / 16 * 16).clamp(16, (h as u64).div_ceil(16) * 16) as u32;
-    let opts = tracedraw_render::RenderOptions {
-        width: w,
-        height: h,
-        view: tracedraw_render::ViewTransform {
-            zoom,
-            origin_x: 0.0,
-            origin_y: h as f64,
-            stretch_y: 1.0,
-        },
-        ..Default::default()
-    };
     let renderer = tracedraw_render::PageRowRenderer::new(doc, id, &opts)?;
     let mut tiles = Vec::new();
     let mut y0 = 0u32;
     while y0 < h {
         let band = rows.min(h - y0);
-        let objects = renderer.rows(y0, y0 + band)?;
-        let mut strip = tiny_skia::Pixmap::new(w, band)?;
-        strip.fill(tiny_skia::Color::WHITE);
-        strip.draw_pixmap(
-            0,
-            0,
-            objects.as_ref(),
-            &Default::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
-        if let Some((x, y, cw, ch)) = inked_area(&strip) {
-            let part =
-                strip.clone_rect(tiny_skia::IntRect::from_xywh(x as i32, y as i32, cw, ch)?)?;
-            tiles.push(crate::printers::Tile {
-                png: print_tile_png(&part)?,
-                x: x as f64 / zoom,
-                y: (y0 + y) as f64 / zoom,
-                width: cw as f64 / zoom,
-                height: ch as f64 / zoom,
-            });
-        }
+        let strip = sheet_strip(&renderer, y0, y0 + band)?;
+        tiles.extend(strip_tile(&strip, y0, zoom)?);
         y0 += band;
     }
     Some(tiles)
@@ -6116,6 +6577,248 @@ mod tests {
         let blank = Document::new("b", tracedraw_core::Size::new(50.0, 40.0));
         let tiles = sheet_tiles(&blank, blank.pages[0].id, 300.0, 1 << 24).expect("blank");
         assert!(tiles.is_empty());
+    }
+
+    /// Six sheets as a print merge makes them: the same picture and
+    /// frame on each, and a number in a group that differs.
+    fn merged_sheets() -> Document {
+        use tracedraw_core::Fill;
+        let size = tracedraw_core::Size::new(100.0, 200.0);
+        let mut doc = Document::new("merge", size);
+        for _ in 1..6 {
+            let _ = tracedraw_core::Command::AddPage {
+                name: None,
+                size,
+                layer: None,
+            }
+            .apply(&mut doc);
+        }
+        for k in 0..6 {
+            let layer = doc.pages[k].layers[0].id;
+            let shape = |doc: &mut Document, kind: ShapeKind, colour: (u8, u8, u8)| {
+                let id = doc.ids_mut().shape();
+                let mut s = tracedraw_core::Shape::new(id, kind);
+                s.fill = Fill::Solid(tracedraw_core::Color::rgb8(colour.0, colour.1, colour.2));
+                s
+            };
+            let rect = |x0: f64, y0: f64, x1: f64, y1: f64| ShapeKind::Rect {
+                rect: tracedraw_core::Rect::new(x0, y0, x1, y1),
+                radius: 0.0,
+                corners: None,
+            };
+            let picture = shape(
+                &mut doc,
+                ShapeKind::Ellipse {
+                    rect: tracedraw_core::Rect::new(10.0, 10.0, 90.0, 110.0),
+                    arc: None,
+                },
+                (200, 60, 0),
+            );
+            let frame = shape(&mut doc, rect(10.0, 150.0, 90.0, 152.0), (0, 90, 200));
+            let number = shape(&mut doc, rect(20.0, 160.0, 30.0 + 8.0 * k as f64, 170.0), (0, 0, 0));
+            let mut group = shape(
+                &mut doc,
+                ShapeKind::Group {
+                    children: vec![frame, number],
+                },
+                (0, 0, 0),
+            );
+            group.fill = Fill::None;
+            let shapes = &mut doc.layer_mut(layer).expect("layer").shapes;
+            shapes.push(picture);
+            shapes.push(group);
+        }
+        doc
+    }
+
+    /// A sheet put back together from its files, drawn at `dpi`.
+    fn sheet_from_files(
+        files: &[crate::printers::TileFile],
+        w: u32,
+        h: u32,
+        dpi: f64,
+    ) -> tiny_skia::Pixmap {
+        let mut joined = tiny_skia::Pixmap::new(w, h).expect("joined");
+        joined.fill(tiny_skia::Color::WHITE);
+        let zoom = dpi / 25.4;
+        for t in files {
+            let png = std::fs::read(&t.path).expect("file");
+            let pm = tiny_skia::Pixmap::decode_png(&png).expect("png");
+            joined.draw_pixmap(
+                (t.x * zoom).round() as i32,
+                (t.y * zoom).round() as i32,
+                pm.as_ref(),
+                &Default::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+        joined
+    }
+
+    /// The sheets of a print merge are the same page but for the fields:
+    /// the rows a sheet has in common with the first are drawn once and
+    /// their files go to every sheet, and each sheet still comes out as
+    /// drawn whole. Every sheet was drawn and written whole, minutes of
+    /// work for a thousand of them (#6949).
+    #[test]
+    fn sheets_of_a_merge_draw_the_rows_they_share_once() {
+        let doc = merged_sheets();
+        let dpi = 100.0;
+        let dir =
+            std::env::temp_dir().join(format!("tracedraw-print-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let progress = crate::printers::PrintProgress::default();
+        let sheets = draw_sheets_to(&dir, &doc, dpi, 1 << 20, &progress).expect("drawn");
+        assert_eq!(sheets.len(), 6);
+        assert_eq!(
+            progress.get(),
+            Some((crate::printers::PrintProgress::DRAWING, 6, 6))
+        );
+        let first: Vec<&std::path::Path> = sheets[0].2.iter().map(|f| f.path.as_path()).collect();
+        let mut pictures = Vec::new();
+        for (k, (_, _, files)) in sheets.iter().enumerate() {
+            let page = doc.pages[k].id;
+            let whole = tracedraw_render::render_page_image(&doc, page, dpi).expect("whole");
+            let joined = sheet_from_files(files, whole.width(), whole.height(), dpi);
+            // As [`printed_sheet_strips_put_together_are_the_whole_sheet`]:
+            // the same pixels but for a step of smoothing now and then.
+            let differ: Vec<u8> = whole
+                .data()
+                .iter()
+                .zip(joined.data())
+                .map(|(a, b)| a.abs_diff(*b))
+                .filter(|d| *d > 0)
+                .collect();
+            let worst = differ.iter().copied().max().unwrap_or(0);
+            assert!(worst <= 40, "sheet {k}: {worst}");
+            assert!(differ.len() < whole.data().len() / 200, "sheet {k}: {}", differ.len());
+            pictures.push(joined);
+            if k == 0 {
+                continue;
+            }
+            let shared = files.iter().filter(|f| first.contains(&f.path.as_path())).count();
+            let own = files.len() - shared;
+            assert!(shared >= 2, "sheet {k} takes the first sheet's rows: {shared}");
+            assert_eq!(own, 1, "sheet {k} draws the rows of its number only");
+        }
+        // Each sheet shows its own number.
+        for k in 1..6 {
+            assert!(pictures[k].data() != pictures[k - 1].data(), "sheet {k}");
+        }
+        // The shared files are there once, for every sheet.
+        let written = std::fs::read_dir(&dir).expect("dir").count();
+        assert_eq!(written, sheets[0].2.len() + 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pages Print Merge makes share their rows: the object every
+    /// record has and a number that changes with the record.
+    #[test]
+    fn pages_of_a_print_merge_share_their_rows() {
+        let mut app = crate::app::App::headless();
+        app.new_shape(ShapeKind::Ellipse {
+            rect: tracedraw_core::Rect::new(20.0, 100.0, 180.0, 280.0),
+            arc: None,
+        })
+        .expect("picture");
+        app.new_shape(ShapeKind::Text {
+            spans: vec![tracedraw_core::TextSpan::new("No <No>", "Arial", 12.0)],
+            origin: tracedraw_core::geometry::Point::new(20.0, 30.0),
+            frame: None,
+            align: Default::default(),
+            para: Default::default(),
+            on_path: None,
+        })
+        .expect("number");
+        let st = crate::ui::dialogs::PrintMergeState {
+            headers: vec!["No".into()],
+            rows: vec![vec![String::new()]; 5],
+            kinds: vec![crate::print_merge::FieldKind::Number {
+                start: 1,
+                step: 1,
+                digits: 4,
+                format: crate::print_merge::NumberFormat::Digits,
+            }],
+            ..Default::default()
+        };
+        let doc = crate::print_merge::merged_document(&app, &st).expect("merged");
+        assert_eq!(doc.pages.len(), 5);
+        let shared = shared_rows(&doc, 100.0);
+        assert!(shared[0].is_none());
+        for (k, s) in shared.iter().enumerate().skip(1) {
+            let s = s.as_ref().expect("shared");
+            assert_eq!(s.with, 0, "page {k}");
+            let same = s.same.iter().filter(|x| **x).count();
+            assert!(same * 2 > s.same.len(), "page {k}: {:?}", s.same);
+            assert!(same < s.same.len(), "page {k}: the number's rows are its own");
+        }
+    }
+
+    /// Rows are shared only where nothing can tell the sheets apart: not
+    /// when the objects that differ have effects, not the rows of an
+    /// effect lying over them, and a shared piece that comes out
+    /// different when drawn to check sends every sheet drawn whole.
+    #[test]
+    fn sheets_share_rows_only_where_they_are_the_same() {
+        let doc = merged_sheets();
+        let dpi = 100.0;
+        let shared = shared_rows(&doc, dpi);
+        assert!(shared[0].is_none());
+        // Thirteen pieces of rows; the numbers lie in the second and third.
+        let base: Vec<bool> = (0..13).map(|u| u != 1 && u != 2).collect();
+        for (k, s) in shared.iter().enumerate().skip(1) {
+            let s = s.as_ref().expect("shared");
+            assert_eq!(s.with, 0, "sheet {k}");
+            assert_eq!(s.same, base, "sheet {k}");
+        }
+        // The numbers given an effect: nothing is shared.
+        let mut fx = doc.clone();
+        for page in &mut fx.pages {
+            if let ShapeKind::Group { children } = &mut page.layers[0].shapes[1].kind {
+                children[1].effects = vec![tracedraw_core::live::Effect::Lens(
+                    tracedraw_core::live::Lens::Brighten { rate: 0.5 },
+                )];
+            }
+        }
+        assert!(shared_rows(&fx, dpi).iter().all(Option::is_none));
+        // An effect on the picture, which lies clear of the numbers,
+        // leaves its rows shared; reaching over them, it takes its rows
+        // with it, and too few are left to share.
+        let mut over = doc.clone();
+        for page in &mut over.pages {
+            page.layers[0].shapes[0].effects = vec![tracedraw_core::live::Effect::Lens(
+                tracedraw_core::live::Lens::Brighten { rate: 0.5 },
+            )];
+        }
+        let clear = shared_rows(&over, dpi);
+        assert_eq!(clear[1].as_ref().expect("shared").same, base);
+        for page in &mut over.pages {
+            if let ShapeKind::Ellipse { rect, .. } = &mut page.layers[0].shapes[0].kind {
+                *rect = tracedraw_core::Rect::new(10.0, 60.0, 90.0, 165.0);
+            }
+        }
+        let reached = shared_rows(&over, dpi);
+        assert!(reached[1].is_none(), "too little left in common");
+        // Sheets wrongly said to be the same throughout: the piece drawn
+        // to check tells, nothing is kept, and the sheets are drawn whole.
+        let dir =
+            std::env::temp_dir().join(format!("tracedraw-print-differs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let progress = crate::printers::PrintProgress::default();
+        let wrong: Vec<Option<SharedRows>> = (0..6)
+            .map(|k| {
+                (k > 0).then(|| SharedRows {
+                    with: 0,
+                    same: vec![true; 13],
+                    early: k < 4,
+                })
+            })
+            .collect();
+        let drawn = draw_sheets_with(&dir, &doc, dpi, 1 << 20, &progress, &wrong).expect("drawn");
+        assert!(drawn.is_none());
+        assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A print of many sheets: each sheet's pictures are written to files
@@ -9291,6 +9994,52 @@ mod tests {
             near(grouped.x0, 9.0) && near(grouped.x1, 41.0),
             "{grouped:?}"
         );
+    }
+
+    /// A rectangle with its outline drawn inside exported alone: the
+    /// export is the rectangle's size, the outline lying within it; it was
+    /// taken as reaching the whole outline width past the path, so a
+    /// rectangle of 3120 by 1200 px with an 8 px outline inside came out
+    /// 3136 by 1216 px (#6962). Outside, the whole width still counts.
+    #[test]
+    fn an_outline_inside_adds_nothing_to_a_selection_exported_alone() {
+        use tracedraw_core::{Color, OutlinePosition, Stroke};
+        for (pos, reach) in [
+            (OutlinePosition::Inside, 0.0),
+            (OutlinePosition::Center, 1.0),
+            (OutlinePosition::Outside, 2.0),
+        ] {
+            let mut app = App::headless();
+            let layer = app.active_layer().expect("layer");
+            let id = app.engine.new_shape_id();
+            let mut s = tracedraw_core::Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: tracedraw_core::Rect::new(10.0, 10.0, 40.0, 30.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            );
+            let mut st = Stroke::new(Color::rgb8(0, 0, 255), 2.0);
+            st.position = pos;
+            s.stroke = Some(st);
+            app.run(Command::AddShape { layer, shape: s });
+            app.selection = vec![id];
+            let st = ExportState {
+                selection_only: true,
+                ..ExportState::default()
+            };
+            let (_, bounds) = export_document(&app, &st);
+            let want = tracedraw_core::Rect::new(10.0, 10.0, 40.0, 30.0).inflate(reach, reach);
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            assert!(
+                near(bounds.x0, want.x0)
+                    && near(bounds.y0, want.y0)
+                    && near(bounds.x1, want.x1)
+                    && near(bounds.y1, want.y1),
+                "{pos:?}: {bounds:?}"
+            );
+        }
     }
 
     /// Selected objects exported alone keep their spot inks: a PDF of the

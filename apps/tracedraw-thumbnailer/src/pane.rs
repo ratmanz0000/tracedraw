@@ -79,6 +79,10 @@ pub(crate) struct Previewer {
 impl Previewer {
     pub(crate) fn new() -> Self {
         LIVE.fetch_add(1, Ordering::SeqCst);
+        // As for a thumbnail: the installed fonts are read off this
+        // thread from the moment the pane asks, so a drawing with text
+        // does not wait on the whole font scan when it is drawn (#7015).
+        tracedraw_text::load_in_background();
         Previewer {
             data: RefCell::new(None),
             parent: Cell::new(HWND::default()),

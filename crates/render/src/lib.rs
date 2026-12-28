@@ -5607,6 +5607,7 @@ impl Renderer<'_> {
                 if path.elements().len() >= road_strokes::MIN_ELEMENTS
                     && (!*closed || matches!(path.elements().last(), Some(PathEl::ClosePath)))
                     && road_strokes::eligible(shape, stroke)
+                    && !(stroke.scale_with_object && stretches(transform))
                 {
                     let (paint, sk_stroke) = self.stroke_paint(stroke, transform);
                     let reduced = match source {
@@ -6238,13 +6239,30 @@ impl Renderer<'_> {
                     self.draw_fill(&fill, &b.to_path(0.01), &band, FillRule::Winding);
                 }
             } else {
-                let culled = if cut_path.is_none() && sk_stroke.dash.is_none() {
-                    self.culled_stroke(page_path, &sk_stroke)
+                // Under an uneven scale, stroke the local path then transform the
+                // result. The screen-space culler assumes a single, uniform width.
+                let stretched = (stroke.scale_with_object
+                    && cut.is_none()
+                    && sk_stroke.width > 0.0
+                    && !self.flags.wireframe)
+                    .then(|| self.stretched_outline(page_path, stroke, transform, &sk_stroke))
+                    .flatten();
+                if let Some((local, own, t)) = stretched {
+                    self.pixmap.stroke_path(&local, &paint, &own, t, None);
                 } else {
-                    None
-                };
-                self.pixmap
-                    .stroke_path(culled.as_ref().unwrap_or(sk), &paint, &sk_stroke, Transform::identity(), None);
+                    let culled = if cut_path.is_none() && sk_stroke.dash.is_none() {
+                        self.culled_stroke(page_path, &sk_stroke)
+                    } else {
+                        None
+                    };
+                    self.pixmap.stroke_path(
+                        culled.as_ref().unwrap_or(sk),
+                        &paint,
+                        &sk_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
             }
         }
         for head in heads {
@@ -8301,15 +8319,13 @@ impl Renderer<'_> {
                             | tracedraw_core::FountainKind::Diamond
                     ) {
                         let f2 = f;
-                        // The blends once; per pixel only the parameter,
-                        // its band and a bisection in the stops.
-                        let base = std::sync::OnceLock::new();
+                        // Build the ramp only on a procedural cache miss.
+                        let ramp = std::sync::OnceLock::new();
                         let key = SampledFillKey::gradient(f, true);
                         self.fill_procedural(page_path, sk, rule, key, move |u, v| {
                             let p = Point::new(b.x0 + u * b.width(), b.y0 + v * b.height());
                             let t = f2.param_at(b, p).unwrap_or(0.0);
-                            let s = f2.sample_blended(base.get_or_init(|| f2.blended_stops()), t);
-                            (s.color, s.opacity)
+                            ramp_at(ramp.get_or_init(|| fountain_ramp(f2)), t)
                         });
                     }
                     return;
@@ -8370,7 +8386,7 @@ impl Renderer<'_> {
                     | tracedraw_core::FountainKind::Square
                     | tracedraw_core::FountainKind::Diamond => {
                         let f2 = f;
-                        let base = std::sync::OnceLock::new();
+                        let ramp = std::sync::OnceLock::new();
                         let key = SampledFillKey::gradient(f, false);
                         self.fill_procedural(page_path, sk, rule, key, move |u, v| {
                             let dx = u - 0.5 - f2.offset.x / 2.0;
@@ -8391,8 +8407,7 @@ impl Renderer<'_> {
                                 }
                                 _ => (dx.abs().max(dy.abs()) * 2.0).min(1.0),
                             };
-                            let s = f2.sample_blended(base.get_or_init(|| f2.blended_stops()), t);
-                            (s.color, s.opacity)
+                            ramp_at(ramp.get_or_init(|| fountain_ramp(f2)), t)
                         });
                     }
                 }
@@ -9766,6 +9781,47 @@ impl Renderer<'_> {
         let elements = page_path.elements().iter().map(|&el| self.screen * el);
         let culled = cull_elements(elements, view)?;
         to_sk_path(&culled)
+    }
+
+    /// For an outline that scales with its object under a transform
+    /// that stretches more one way than the other: the object's own path,
+    /// the outline at its own width with its dashes, and the transform
+    /// that takes them to the picture, so the stroke stretches with the
+    /// object (#6975). `None` for a transform that keeps shapes (a move,
+    /// turn, mirror or even scale), drawn as before.
+    fn stretched_outline(
+        &self,
+        page_path: &BezPath,
+        stroke: &Stroke,
+        transform: Affine,
+        sk_stroke: &SkStroke,
+    ) -> Option<(SkPath, SkStroke, Transform)> {
+        if !stretches(transform) {
+            return None;
+        }
+        let local = transform.inverse() * page_path;
+        let t = self.screen * transform;
+        let m = t.as_coeffs();
+        let sk_t = Transform::from_row(
+            m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32,
+        );
+        let path = to_sk_path_in(Affine::IDENTITY, &local)?;
+        let width = stroke.width as f32;
+        let own = SkStroke {
+            width,
+            // In the object's own units; drawn solid when the picture's
+            // pattern is (too fine to show).
+            dash: sk_stroke.dash.as_ref().and_then(|_| {
+                let mut arr: Vec<f32> =
+                    stroke.dash.iter().map(|d| (*d as f32 * width).max(1e-4)).collect();
+                if arr.len() % 2 == 1 {
+                    arr = [arr.clone(), arr].concat();
+                }
+                StrokeDash::new(arr, 0.0)
+            }),
+            ..sk_stroke.clone()
+        };
+        Some((path, own, sk_t))
     }
 
     fn stroke_paint(&self, stroke: &Stroke, transform: Affine) -> (Paint<'static>, SkStroke) {
@@ -11186,6 +11242,34 @@ fn distance_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     }
 }
 
+/// The colours of fountain fill `f` along its parameter, 0 to 1, as
+/// screen colours: worked out once for a fill drawn pixel by pixel, which
+/// then only looks them up (#6877: conical, square and diamond fills
+/// blended and converted the colours of their stops again for every
+/// pixel, and a drawing with them redrew slowly). Fine enough that the
+/// steps between entries stay below what a byte of colour shows, also
+/// with many repeats.
+fn fountain_ramp(f: &tracedraw_core::Fountain) -> Vec<(Color, f32)> {
+    let base = f.blended_stops();
+    let n = (f.cycles() as usize * 512).clamp(4096, 65536);
+    (0..=n)
+        .map(|i| {
+            let s = f.sample_blended(&base, i as f64 / n as f64);
+            let [r, g, b] = s.color.to_rgb8();
+            (Color::rgb8(r, g, b), s.opacity)
+        })
+        .collect()
+}
+
+/// The colour of `ramp` ([`fountain_ramp`]) at `t`, the nearest entry.
+fn ramp_at(ramp: &[(Color, f32)], t: f64) -> (Color, f32) {
+    let last = ramp.len().saturating_sub(1);
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    ramp.get((t * last as f64).round() as usize)
+        .copied()
+        .unwrap_or((Color::BLACK, 1.0))
+}
+
 /// Cheap value noise in 0..1 for texture fills.
 /// The grid of a procedural fill over `w` by `h` pixels: every pixel up
 /// to about a third of a megapixel, then every second or third.
@@ -12494,6 +12578,16 @@ fn outline_geometry(
         });
     }
     geometry
+}
+
+/// Whether `t` stretches shapes more one way than the other (its two
+/// axes come out of unlike lengths or no longer square), as a scale of one
+/// side does; a move, turn, mirror or even scale keeps shapes.
+fn stretches(t: Affine) -> bool {
+    let [a, b, c, d, _, _] = t.as_coeffs();
+    let (x, y, xy) = (a * a + b * b, c * c + d * d, a * c + b * d);
+    let size = x.max(y);
+    size > 1e-18 && ((x - y).abs() > 1e-3 * size || xy.abs() > 1e-3 * size) && (a * d - b * c).abs() > 1e-12
 }
 
 /// An open line with arrowheads cut back under them (page space), on
@@ -20481,6 +20575,57 @@ mod tests {
         assert!(red_at(&img, 1) < 30, "{}", red_at(&img, 1));
     }
 
+    /// #6877: the fills drawn pixel by pixel take their colours from a
+    /// table worked out once, the same to a level of a byte as the
+    /// colours worked out at each point, with CMYK stops, steps, repeats
+    /// and a hue path.
+    #[test]
+    fn a_fountain_ramp_gives_the_fill_its_own_colours() {
+        let cmyk = |c, m, y, k| Color::Cmyk { c, m, y, k };
+        let mut fills = vec![Fountain::two(
+            FountainKind::Conical,
+            cmyk(0.0, 1.0, 1.0, 0.0),
+            cmyk(1.0, 0.0, 0.2, 0.1),
+            0.0,
+        )];
+        let mut stepped = fills[0].clone();
+        stepped.kind = FountainKind::Square;
+        stepped.steps = 7;
+        fills.push(stepped);
+        let mut repeated = fills[0].clone();
+        repeated.kind = FountainKind::Diamond;
+        repeated.repeat = tracedraw_core::FountainRepeat::Mirror;
+        repeated.repeats = 6;
+        repeated.blend_direction = tracedraw_core::ColorBlend::Clockwise;
+        fills.push(repeated);
+        for (n, f) in fills.into_iter().enumerate() {
+            let banded = n == 1;
+            let ramp = fountain_ramp(&f);
+            let base = f.blended_stops();
+            let mut worst = 0i32;
+            for i in 0..=1000 {
+                let t = i as f64 / 1000.0;
+                let want = f.sample_blended(&base, t).color.to_rgb8();
+                let got = ramp_at(&ramp, t).0.to_rgb8();
+                for k in 0..3 {
+                    worst = worst.max((want[k] as i32 - got[k] as i32).abs());
+                }
+            }
+            // A stepped fill's band edges may fall a hair either side.
+            let allowed = if banded { 255 } else { 2 };
+            assert!(worst <= allowed, "{:?}: {worst}", f.kind);
+            if banded {
+                let mut levels: Vec<[u8; 3]> = ramp.iter().map(|(c, _)| c.to_rgb8()).collect();
+                levels.dedup();
+                assert_eq!(levels.len(), f.steps as usize);
+            }
+        }
+        assert_eq!(ramp_at(&[], 0.5).1, 1.0);
+        let ramp = fountain_ramp(&Fountain::two(FountainKind::Square, Color::BLACK, Color::WHITE, 0.0));
+        assert_eq!(ramp_at(&ramp, f64::NAN).0.to_rgb8(), [0, 0, 0]);
+        assert_eq!(ramp_at(&ramp, 7.0).0.to_rgb8(), [255, 255, 255]);
+    }
+
     /// A stepped fill is drawn as exactly `steps` colours, by the gradient
     /// shader (linear) and pixel by pixel (square); a hue path and the
     /// smooth transition show in the pixels too (#1208).
@@ -22113,6 +22258,40 @@ mod tests {
         assert!(img.pixel(7, 20).unwrap().red() < 60);
         assert!(img.pixel(11, 20).unwrap().blue() > 200);
         assert_eq!(img.pixel(5, 20).unwrap().red(), 255);
+    }
+
+    /// #6975: a box whose outline scales with it, stretched to twice
+    /// its width: its left and right sides grow twice as thick, its top
+    /// and bottom keep their width. One width from the mean scale (1.41)
+    /// thickened the top and bottom too.
+    #[test]
+    fn an_outline_scaling_with_its_object_stretches_one_way_only() {
+        let mut doc = Document::new("t", tracedraw_core::geometry::Size::new(100.0, 100.0));
+        let layer = doc.pages[0].layers[0].id;
+        let id = doc.ids_mut().shape();
+        let mut s = Shape::new(
+            id,
+            ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        let mut st = Stroke::new(Color::BLACK, 4.0);
+        st.scale_with_object = true;
+        s.stroke = Some(st);
+        s.transform = Affine::translate((20.0, 30.0)) * Affine::scale_non_uniform(2.0, 1.0);
+        doc.layer_mut(layer).unwrap().shapes.push(s);
+        let page = doc.pages[0].id;
+        // One pixel a millimetre.
+        let img = render_page_image(&doc, page, 25.4).unwrap();
+        let dark = |x: u32, y: u32| img.pixel(x, y).unwrap().red() < 128;
+        // Across the left side, at mid height (y 50): x 20 +- 4.
+        let left = (0..40).filter(|x| dark(*x, 50)).count();
+        // Across the top, at mid width (x 40): y 30 +- 2.
+        let top = (0..60).filter(|y| dark(40, *y)).count();
+        assert!((7..=9).contains(&left), "left side {left} px");
+        assert!((3..=5).contains(&top), "top {top} px");
     }
 
     /// A dashed hairline is drawn dashed (#2463): along a hairline with

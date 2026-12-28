@@ -876,30 +876,31 @@ pub(crate) fn paint_message_icon(ui: &Ui, rect: Rect, icon: MessageIcon) {
 }
 
 /// A button label with its access key (the first letter) underlined.
-fn access_label(text: &str) -> egui::WidgetText {
+fn access_label(text: &str, at: usize) -> egui::WidgetText {
     let mut job = egui::text::LayoutJob::default();
     let font = FontId::proportional(13.0);
-    let mut chars = text.chars();
-    if let Some(first) = chars.next() {
-        job.append(
-            &first.to_string(),
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: Tokens::text(),
-                underline: Stroke::new(1.0, Tokens::text()),
-                ..Default::default()
-            },
-        );
-        job.append(
-            chars.as_str(),
-            0.0,
-            egui::TextFormat {
-                font_id: font,
-                color: Tokens::text(),
-                ..Default::default()
-            },
-        );
+    let format = |underline: bool| egui::TextFormat {
+        font_id: font.clone(),
+        color: Tokens::text(),
+        underline: if underline {
+            Stroke::new(1.0, Tokens::text())
+        } else {
+            Stroke::NONE
+        },
+        ..Default::default()
+    };
+    let chars: Vec<char> = text.chars().collect();
+    for (i, part) in [
+        chars.iter().take(at).collect::<String>(),
+        chars.iter().skip(at).take(1).collect::<String>(),
+        chars.iter().skip(at + 1).collect::<String>(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if !part.is_empty() {
+            job.append(part, 0.0, format(i == 1));
+        }
     }
     job.into()
 }
@@ -937,7 +938,8 @@ pub fn button_row_after(
         ui.add_space(left);
         for (i, label) in labels.iter().enumerate() {
             let text: egui::WidgetText = if access_keys {
-                access_label(label)
+                let (shown, at, _) = crate::ui::menus::access::button_key(label);
+                access_label(&shown, at)
             } else {
                 (*label).into()
             };
@@ -970,11 +972,12 @@ pub fn button_row_after(
             for ev in &inp.events {
                 if let egui::Event::Text(t) = ev {
                     let typed = t.to_lowercase();
+                    // A Chinese, Japanese or Korean button answers the
+                    // letter in brackets after it: 是(Y) (#7034).
                     if let Some(i) = labels.iter().position(|l| {
-                        l.chars()
-                            .next()
-                            .map(|c| c.to_lowercase().to_string() == typed)
-                            .unwrap_or(false)
+                        crate::ui::menus::access::button_key(l)
+                            .2
+                            .is_some_and(|c| c.to_string() == typed)
                     }) {
                         picked = Some(i);
                     }

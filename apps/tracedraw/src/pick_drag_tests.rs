@@ -1246,6 +1246,39 @@ fn rotate_mode_skews_with_the_sides_and_turns_about_the_moved_centre() {
     assert!(close(b.width(), 30.0) && close(b.height(), 50.0), "{b:?}");
 }
 
+/// A corner of a low box (a line of text) dragged inward, the pointer
+/// slipping just below the bottom side while it is still well inside
+/// the width, makes the box smaller and keeps it upright: it is not
+/// mirrored on one axis (#6847). Past the anchor along the diagonal it
+/// is mirrored both ways.
+#[test]
+fn a_corner_slipping_past_one_side_does_not_mirror_one_axis() {
+    let app = App::headless();
+    let b = Rect::new(0.0, 0.0, 100.0, 10.0);
+    let scale = |current: Point| {
+        app.preview_transform_of(&Drag::Scale {
+            handle: Handle::NE,
+            anchor: Point::new(0.0, 0.0),
+            start_bounds: b,
+            current,
+            grab: tracedraw_core::geometry::Vec2::ZERO,
+            mods: HandleMods::default(),
+            snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
+            frame: None,
+        })
+        .expect("transform")
+    };
+    let t = scale(Point::new(60.0, -2.0));
+    let [a, _, _, d, _, _] = t.as_coeffs();
+    assert!(a > 0.0 && d > 0.0, "upright: {t:?}");
+    assert!(close(a, d) && a < 1.0, "smaller, in proportion: {t:?}");
+    let t = scale(Point::new(-50.0, -5.0));
+    let [a, _, _, d, _, _] = t.as_coeffs();
+    assert!(a < 0.0 && d < 0.0 && close(a, d), "mirrored both ways: {t:?}");
+}
+
 #[test]
 fn handle_modifiers_shape_the_scale() {
     let app = App::headless();
@@ -3983,6 +4016,16 @@ fn delete_removes_a_clicked_segment_and_keeps_its_nodes() {
     // One undo step puts the side back.
     app.undo();
     assert_eq!(path_of(&app), before);
+    // Edit > Delete, which a key of the user's own for Delete runs, takes
+    // the segment too, not its end node (#6829).
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    assert!(app.chosen_segment().is_some());
+    assert!(crate::ui::menus::run_command(&mut app, &ctx, "menu.edit.delete"));
+    let after = path_of(&app);
+    assert!(!has_close(&after), "{after:?}");
+    let mut a = corners(&after);
+    a.sort_by_key(key_of);
+    assert_eq!(a, b, "every corner stays");
 }
 
 #[test]
@@ -6877,6 +6920,22 @@ fn a_three_point_curve_continues_and_closes_the_selected_curve() {
     );
     click_page(&ctx, &mut app, Point::new(220.0, 220.0));
     assert_eq!(shape_count(&app), before + 2);
+}
+
+/// #7032: a 3-point curve of its own takes the fill of new objects, as
+/// the curves of the other curve tools do; it was always left unfilled.
+#[test]
+fn a_three_point_curve_takes_the_default_fill() {
+    let (ctx, mut app, first) = setup();
+    app.select(vec![first]);
+    app.delete_selection();
+    let blue = tracedraw_core::Fill::Solid(tracedraw_core::Color::rgb8(0, 0, 255));
+    app.change_defaults(&crate::defaults::DefaultChange::Fill(blue.clone()), [true, false, false]);
+    app.set_tool(Tool::ThreePointCurve);
+    pull(&ctx, &mut app, Point::new(100.0, 150.0), Point::new(160.0, 150.0));
+    click_page(&ctx, &mut app, Point::new(130.0, 170.0));
+    let id = app.selection[0];
+    assert_eq!(app.doc().find_shape(id).expect("curve").fill, blue);
 }
 
 /// Options > Tools > Curves > Join at either end of the chord (#5342):
@@ -11065,6 +11124,46 @@ fn converting_text_keeps_its_letters_in_place() {
     assert!(!kind(&app), "artistic again");
     let back = first_letter(&app);
     assert!((back - before).hypot() < 0.01, "{back:?} for {before:?}");
+}
+
+/// Paragraph text whose frame wraps it over several lines, converted to
+/// artistic text, keeps those lines, each line's first letter where it
+/// was (#6901: the text ran on in one long line).
+#[test]
+fn paragraph_text_made_artistic_keeps_its_lines() {
+    tracedraw_text::install();
+    let (_ctx, mut app, _rect) = setup();
+    app.select(Vec::new());
+    app.text_size_pt = 12.0;
+    app.start_text(Point::new(80.0, 80.0), Some(tracedraw_core::geometry::Size::new(40.0, 60.0)));
+    app.text_insert("one two three four five six seven eight nine ten eleven twelve");
+    app.finish_text();
+    let id = app.selection[0];
+    let lines = |app: &App| {
+        let s = app.doc().find_shape(id).expect("text").clone();
+        let l = tracedraw_core::document::text_glyph_layout(&s.kind).expect("a text engine");
+        let mut ys: Vec<f64> = Vec::new();
+        for g in &l.glyphs {
+            let y = (s.transform * (g.transform * Point::ZERO)).y;
+            if !ys.iter().any(|v| (v - y).abs() < 0.01) {
+                ys.push(y);
+            }
+        }
+        ys
+    };
+    let before = lines(&app);
+    assert!(before.len() > 2, "wrapped: {before:?}");
+    app.toggle_text_kind();
+    let s = app.doc().find_shape(id).expect("text").clone();
+    let ShapeKind::Text { frame: None, spans, .. } = &s.kind else {
+        panic!("artistic: {:?}", s.kind);
+    };
+    let text: String = spans.iter().map(|sp| sp.text.as_str()).collect();
+    assert_eq!(text.split('\u{2028}').count(), before.len(), "{text:?}");
+    assert!(!text.contains(" \u{2028}"), "the wrap's space is the break: {text:?}");
+    let after = lines(&app);
+    assert_eq!(after.len(), before.len(), "{after:?} for {before:?}");
+    assert!((after[0] - before[0]).abs() < 0.01, "{after:?} {before:?}");
 }
 
 /// Artistic text converted to paragraph text gets a frame as tall as its
@@ -35912,4 +36011,38 @@ fn the_navigator_shows_every_page_of_the_multipage_view() {
     frame(&ctx, &mut app, Vec::new(), none);
     let after = app.view.to_page(app.canvas_rect.center());
     assert!((after.x - c.x).abs() < 10.0, "it stays there: {after:?}");
+}
+
+/// The Shape tool in Wireframe too: a curve's segment is found only near
+/// its thin line, not out to the width its outline has when shown
+/// normally (#6818).
+#[test]
+fn in_wireframe_the_shape_tool_finds_a_segment_only_on_its_line() {
+    let (ctx, mut app, _) = setup();
+    app.apply_outline_width(10.0);
+    app.convert_to_curves();
+    app.set_tool(Tool::Shape);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    // 4 mm below the bottom side at y = 10: inside the 10 mm outline.
+    let near = Point::new(35.0, 6.0);
+    assert!(app.segment_at(near).is_some(), "the outline shows there");
+    app.wireframe = true;
+    assert!(app.segment_at(near).is_none(), "in Wireframe nothing shows there");
+    assert!(app.segment_at(Point::new(35.0, 10.0)).is_some());
+}
+
+/// Extract Contents selects the extracted objects. Previously,
+/// an arrow key moved the frame and left the contents behind (#6944).
+#[test]
+fn extracted_contents_come_out_selected() {
+    let (_ctx, mut app, first) = setup();
+    app.select(vec![first]);
+    app.delete_selection();
+    let (rect, text) = text_and_frame(&mut app, true, false);
+    app.place_inside(vec![text], rect);
+    let clip = app.doc().top_level_of(text).expect("clip frame");
+    app.select(vec![clip]);
+    app.extract_clip_contents();
+    assert_eq!(app.selection, vec![text], "the contents are picked");
+    assert!(app.clip_frame_is_empty(clip));
 }

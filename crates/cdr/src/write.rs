@@ -110,6 +110,10 @@ pub struct Previews {
     /// line, as before 0.33, until a layout of the frame records is
     /// confirmed in that program.
     pub paragraph_frames: bool,
+    /// The drawing's units are inches: the configuration record names
+    /// them for the rulers of a reader that opens the file (#6868);
+    /// millimetres otherwise.
+    pub inches: bool,
 }
 
 /// The caller's inner shadow renderer. The arguments give the shape,
@@ -166,6 +170,7 @@ pub fn document_to_cdr_version_with(doc: &Document, version: u16, previews: &Pre
     w.tech = fonts::face_tech(&previews.fonts, previews.embed_fonts);
     w.embed_fonts = previews.embed_fonts;
     w.paragraph_frames = previews.paragraph_frames;
+    w.inches = previews.inches;
     let mut tree = w.document(doc);
     let font_ids = w.fonts.clone();
     if !v.zip() {
@@ -1873,6 +1878,40 @@ fn fill_colour(fill: &Fill) -> Option<Color> {
     }
 }
 
+/// How many texts of `doc` (inside groups and clip frames and in symbols
+/// too) are fitted to a path, which these files get as the outlines of
+/// their letters: the records that tie a text to its path are only known
+/// as far as reading them needs, not well enough to write one, so the
+/// text is no longer editable there (#6812). The app tells the user
+/// after saving.
+pub fn fitted_texts_saved_as_curves(doc: &Document) -> usize {
+    fn count(shapes: &[Shape]) -> usize {
+        shapes
+            .iter()
+            .map(|s| match &s.kind {
+                ShapeKind::Text {
+                    on_path: Some(_), ..
+                } => 1,
+                ShapeKind::Group { children } => count(children),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    count(std::slice::from_ref(&**frame)) + count(contents)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+    doc.pages
+        .iter()
+        .flat_map(|p| &p.layers)
+        .map(|l| count(&l.shapes))
+        .sum::<usize>()
+        + doc
+            .symbols
+            .iter()
+            .map(|s| count(std::slice::from_ref(&s.shape)))
+            .sum::<usize>()
+}
+
 /// How many objects of `doc` (inside groups and clip frames and in
 /// symbols too) have a mesh fill, which these files get as one colour,
 /// the mesh's mean colour: the records of mesh fill objects are only
@@ -2655,6 +2694,59 @@ fn mcfg(v: Ver, w_mm: f64, h_mm: f64) -> Vec<u8> {
     mcfg_9_11(v, w_mm, h_mm)
 }
 
+/// [`mcfg`] for a drawing whose units are inches when `inches` holds
+/// (#6868): the horizontal and vertical ruler units take the inch code
+/// (1; 2 is millimetres, the public notes' codes) where each version's
+/// record holds them, and the version 13 to 20 record's two scales at
+/// 869 the 2540 files of an inch drawing hold there (1000 metric). The
+/// grid, nudge and duplicate distances keep their values. Other units
+/// are written as millimetres, as before.
+fn mcfg_with_units(v: Ver, w_mm: f64, h_mm: f64, inches: bool) -> Vec<u8> {
+    if !inches {
+        return mcfg(v, w_mm, h_mm);
+    }
+    const INCH: u16 = 1;
+    let inch_21 = |r: &mut Vec<u8>| {
+        put(r, 704, &INCH.to_le_bytes());
+        put(r, 706, &INCH.to_le_bytes());
+    };
+    let inch_13 = |r: &mut Vec<u8>| {
+        inch_21(r);
+        put(r, 869, &2540u32.to_le_bytes());
+        put(r, 873, &2540u32.to_le_bytes());
+    };
+    if v.0 >= 21 {
+        let mut r = mcfg_21(w_mm, h_mm);
+        inch_21(&mut r);
+        return r;
+    }
+    if v.tagged() {
+        let mut r = mcfg_13(w_mm, h_mm);
+        inch_13(&mut r);
+        return r;
+    }
+    if v.0 == 12 {
+        let mut r13 = mcfg_13(w_mm, h_mm);
+        inch_13(&mut r13);
+        return mcfg_12_of(&r13);
+    }
+    let mut r = if v.0 <= 8 {
+        mcfg_7_8(v, w_mm, h_mm)
+    } else {
+        mcfg_9_11(v, w_mm, h_mm)
+    };
+    // Version 8 at 48 and 50; version 7 holds 16 bytes more before them;
+    // versions 9 to 11 at 416 and 418.
+    let at = match v.0 {
+        7 => 64,
+        8 => 48,
+        _ => 416,
+    };
+    put(&mut r, at, &INCH.to_le_bytes());
+    put(&mut r, at + 2, &INCH.to_le_bytes());
+    r
+}
+
 /// The configuration record of versions 13 to 20 (8323 bytes, tag 1300):
 /// files of those versions store the version 21 record with two more
 /// blocks, 8 bytes at 869 (a scale of 1000 twice for a metric drawing,
@@ -2721,6 +2813,11 @@ fn mcfg_13(w_mm: f64, h_mm: f64) -> Vec<u8> {
 /// flags) and with a few more zero fields. The steps go through the
 /// version 13 record: keep, skip or add zeros.
 fn mcfg_12(w_mm: f64, h_mm: f64) -> Vec<u8> {
+    mcfg_12_of(&mcfg_13(w_mm, h_mm))
+}
+
+/// [`mcfg_12`] from a version 13 record `r13`.
+fn mcfg_12_of(r13: &[u8]) -> Vec<u8> {
     enum Step {
         Keep(usize),
         Skip(usize),
@@ -2771,7 +2868,6 @@ fn mcfg_12(w_mm: f64, h_mm: f64) -> Vec<u8> {
         Keep(560),
         Skip(4),
     ];
-    let r13 = mcfg_13(w_mm, h_mm);
     let mut out = Vec::with_capacity(8152);
     let mut at = 0usize;
     for step in STEPS {
@@ -3891,7 +3987,7 @@ pub(crate) fn mark_node_types(types: &mut [u8]) {
 /// paragraph text that goes out as one artistic text a line, the box of
 /// those lines (the frame's box is not in the file); else its own.
 fn drawn_bounds(s: &Shape) -> Rect {
-    tracedraw_core::document::paragraph_lines(&s.kind)
+    tracedraw_core::document::paragraph_lines_preserving_align(&s.kind)
         .and_then(|kinds| {
             kinds
                 .into_iter()
@@ -4278,14 +4374,61 @@ fn run_style_json(
         None => String::new(),
     };
     format!(
-        r#"{{"character":{{{}{}"angle":"0","outline":{},"RTL":{},"latin":{},"h_shift":"0","v_shift":"0","farEast":{}}}}}"#,
+        r#"{{"character":{{{}{}"angle":"{}","outline":{},"RTL":{},"latin":{},"h_shift":"{}","v_shift":"{}","farEast":{}}}}}"#,
         fill,
         caps_features_json(sp),
+        char_angle_code(Some(sp)),
         text_outline_json(v, Some(sp), stroke),
         font_json(v, Some(sp), 178, tech),
         font_json(v, Some(sp), 0, tech),
+        char_shift_codes(Some(sp)).0,
+        char_shift_codes(Some(sp)).1,
         font_json(v, Some(sp), 128, tech)
     )
+}
+
+/// A character or word spacing percentage as a style string's
+/// paragraph holds it: millionths of the space's width.
+fn spacing_code(pct: f64, lo: f64, hi: f64) -> i64 {
+    if pct.is_finite() {
+        (pct.clamp(lo, hi) * 10_000.0).round() as i64
+    } else {
+        0
+    }
+}
+
+/// A run's character angle as a style string holds it: millionths of a
+/// degree, counter-clockwise, as the reader takes it (#6942: every
+/// letter's angle went out as 0).
+fn char_angle_code(sp: Option<&TextSpan>) -> i64 {
+    let a = sp.map_or(0.0, |s| s.angle_deg);
+    if !a.is_finite() {
+        return 0;
+    }
+    (a.rem_euclid(360.0) * 1_000_000.0).round() as i64 % 360_000_000
+}
+
+/// A run's horizontal and vertical character shifts as a style string
+/// holds them: hundredths of the font size, the vertical one up, as the
+/// reader takes them (#6940: superscripts and subscripts set by a
+/// baseline shift went out on the baseline).
+fn char_shift_codes(sp: Option<&TextSpan>) -> (i64, i64) {
+    let Some(sp) = sp else {
+        return (0, 0);
+    };
+    let code = |x: f64| {
+        if x.is_finite() {
+            x.round().clamp(-10_000.0, 10_000.0) as i64
+        } else {
+            0
+        }
+    };
+    let up = if sp.size_pt > 0.0 {
+        sp.baseline_shift_pt / sp.size_pt * 100.0
+    } else {
+        0.0
+    };
+    (code(sp.offset_x_pct), code(up))
 }
 
 /// CMYK black, the colour of text and outlines that set none.
@@ -4580,6 +4723,7 @@ fn full_text_style(
     tabs: &[tracedraw_core::TabStop],
     tech: &fonts::FaceTech,
     frame_text: bool,
+    spacing: (f64, f64),
 ) -> String {
     // Paragraph text holds one `tabs` member, among the members of
     // [`FRAME_TEXT_PARAGRAPH`]: the paragraph's own stops when it has
@@ -4612,11 +4756,20 @@ fn full_text_style(
     format!(
         concat!(
             r#"{{"character":{{{fill},"#,
-            r#""angle":"0","outline":{outline},"#,
-            r#""RTL":{rtl},"latin":{latin},"h_shift":"0","v_shift":"0","farEast":{far}}},"frame":{{}},"#,
-            r#""paragraph":{{{frame_members}"interCharSpacing":"0","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"1","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"1000000","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{leading}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
+            r#""angle":"{angle}","outline":{outline},"#,
+            r#""RTL":{rtl},"latin":{latin},"h_shift":"{h_shift}","v_shift":"{v_shift}","farEast":{far}}},"frame":{{}},"#,
+            r#""paragraph":{{{frame_members}"interCharSpacing":"{char_spacing}","thickOverlineAbsolute":"0","thickAbsolute":"0","dblStrikeout2Thickness":"45455","dblStrikeout2Distance":"287878","dblOverline1Absolute":"0","maxInterCharSpacing":"2000000","dblUnderline1Distance":"-90909","dblOverline2Absolute":"0","dblStrikeout1Distance":"378788","dblStrikeout1Absolute":"0","thickThickness":"90909","dblUnderline2Distance":"-181819","dblUnderline2Thickness":"45455","interLineSpacing":"{leading}","dblOverline1Thickness":"45455","afterParaSpacing":"0","thickOverlineThickness":"90909","spacingMethod":"1","dblStrikeout2Absolute":"0","thickStrikeoutAbsolute":"0","thinThickness":"45455","interLangSpacing":"0","interWordSpacing":"{word_spacing}","maxInterWordSpacing":"3000000","thinAbsolute":"0","dblUnderline1Absolute":"0","dblUnderline2Absolute":"0","dblUnderline1Thickness":"45455","thinOverlineAbsolute":"0","thinOverlineThickness":"45455","thinDistance":"-90909","beforeParaSpacing":"{leading}","dblOverline2Distance":"890910","thinOverlineDistance":"845455","dblOverline2Thickness":"45455","thinStrikeoutAbsolute":"0","dblOverline1Distance":"800000","thinStrikeoutDistance":"333333","minInterWordSpacing":"600000","thinStrikeoutThickness":"45455","thickDistance":"-90909","thickOverlineDistance":"868182","thickStrikeoutDistance":"356060","thickStrikeoutThickness":"90909","dblStrikeout1Thickness":"45455",{tabs}"justify":"{justify}"}}}}"#
         ),
         tabs = tabs,
+        // Character and word spacing in millionths of the space's width
+        // (1000000, the space as the font has it, is the files' default
+        // word spacing): they went out as the defaults and came back so
+        // (#6938).
+        char_spacing = spacing_code(spacing.0, -100.0, 2000.0),
+        word_spacing = spacing_code(spacing.1, 0.0, 2000.0),
+        angle = char_angle_code(sp),
+        h_shift = char_shift_codes(sp).0,
+        v_shift = char_shift_codes(sp).1,
         fill = fill_json(&colour),
         outline = text_outline_json(v, sp, stroke),
         rtl = font_json(v, sp, 178, tech),
@@ -4871,6 +5024,9 @@ struct Writer<'a> {
     /// The envelope the next text [`Self::place`] writes holds as the
     /// files' own (#2432), and how many such envelopes were written.
     native_envelope: Option<NativeEnvelope>,
+    /// Guard the single recursive write of a rectangle stored as a curve
+    /// with its editable shape in the package's own member (#7117).
+    keeping_rect: bool,
     envelopes: u32,
     shadow_pictures: HashMap<tracedraw_core::ShapeId, &'a ShadowPicture>,
     inner_shadow_picture: Option<InnerShadowPicture>,
@@ -4907,6 +5063,8 @@ struct Writer<'a> {
     /// Write paragraph text as paragraph text (see
     /// [`Previews::paragraph_frames`]).
     paragraph_frames: bool,
+    /// See [`Previews::inches`].
+    inches: bool,
     split_families: HashMap<(String, bool), Option<(String, u16)>>,
     /// What [`fonts::drawn_style`] said for each face the runs name.
     drawn_styles: HashMap<(String, bool, bool), Option<(u16, bool)>>,
@@ -5094,10 +5252,12 @@ impl<'a> Writer<'a> {
             faces: &[],
             embed_fonts: false,
             paragraph_frames: false,
+            inches: false,
             split_families: HashMap::new(),
             drawn_styles: HashMap::new(),
             drawing_effects: 0,
             native_envelope: None,
+            keeping_rect: false,
             envelopes: 0,
             tech: fonts::FaceTech::new(),
             run_faces: Vec::new(),
@@ -5375,7 +5535,10 @@ impl<'a> Writer<'a> {
         if !v.redirects() {
             docl.push(chunk(b"pfrd", vec![0; if v.tagged() { 2 } else { 1 }]));
         }
-        docl.push(chunk(b"mcfg", mcfg(v, first.width, first.height)));
+        docl.push(chunk(
+            b"mcfg",
+            mcfg_with_units(v, first.width, first.height, self.inches),
+        ));
         if v.redirects() {
             docl.push(chunk(b"pref", pref()));
         }
@@ -6070,6 +6233,7 @@ impl<'a> Writer<'a> {
                 main: 0,
                 bounds: s.bounds(),
                 source: s.clone(),
+                shape_only: false,
             });
         }
         placed
@@ -7086,6 +7250,7 @@ impl<'a> Writer<'a> {
                     main: main_at,
                     bounds,
                     source: s.clone(),
+                    shape_only: false,
                 });
             }
         }
@@ -7104,6 +7269,7 @@ impl<'a> Writer<'a> {
                 main: 0,
                 bounds,
                 source: s.clone(),
+                shape_only: false,
             });
         }
     }
@@ -7138,6 +7304,7 @@ impl<'a> Writer<'a> {
             main: 0,
             bounds: drawn_bounds(s),
             source: s.clone(),
+            shape_only: false,
         });
     }
 
@@ -7309,6 +7476,7 @@ impl<'a> Writer<'a> {
                     main: 0,
                     bounds: s.bounds(),
                     source: s.clone(),
+                    shape_only: false,
                 });
             }
             return placed;
@@ -7435,7 +7603,7 @@ impl<'a> Writer<'a> {
         let lines = if self.writes_frame(s) {
             None
         } else {
-            tracedraw_core::document::paragraph_lines(&s.kind)
+            tracedraw_core::document::paragraph_lines_preserving_align(&s.kind)
         };
         if let Some(kinds) = lines {
             let children: Vec<Shape> = kinds
@@ -7555,6 +7723,34 @@ impl<'a> Writer<'a> {
             }
             ShapeKind::Bitmap { .. } => return self.bitmap_object(s, centre, None),
             _ => {}
+        }
+        // A rectangle these files get as the curve it draws (versions 15
+        // to 20, and corners one radius cannot hold before them) is named
+        // in the package's own member, so it opens here as a rectangle
+        // whose corners can still be rounded (#7117).
+        if matches!(s.kind, ShapeKind::Rect { .. })
+            && v.zip()
+            && !self.keeping_rect
+            && self.drawing_effects == 0
+            && self.clip_depth == 0
+            && self.clip_container.is_none()
+            && !(v.corner_rects() && rect_v15(s).is_some())
+            && !(v.native_rects() && s.plain_rect().is_some())
+        {
+            let usdn_before = self.next_usdn;
+            self.keeping_rect = true;
+            let placed = self.object(s, centre, depth);
+            self.keeping_rect = false;
+            if self.next_usdn == usdn_before + 1 {
+                self.effects.push(crate::kept_effects::Written {
+                    objects: vec![usdn_before],
+                    main: 0,
+                    bounds: drawn_bounds(s),
+                    source: s.clone(),
+                    shape_only: true,
+                });
+            }
+            return placed;
         }
         let page_box = s.bounds();
         // From version 21 a rectangle keeps its corners, each with its
@@ -8386,6 +8582,9 @@ impl<'a> Writer<'a> {
                 tabs,
                 &self.tech,
                 frame.is_some(),
+                format.map_or((para.char_spacing_pct, para.word_spacing_pct), |f| {
+                    (f.char_spacing_pct, f.word_spacing_pct)
+                }),
             );
             t.u32(style_for(align)).zeros(1);
             if frame.is_none() {

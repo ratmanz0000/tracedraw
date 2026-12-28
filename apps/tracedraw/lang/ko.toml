@@ -4721,6 +4721,7 @@ status.saved = "{p}을(를) 저장했습니다"
 status.saving = "{p} 저장 중..."
 status.saved_selection = "선택 영역을 {p}에 저장했습니다"
 status.saved_mesh_as_colour = "메시 채우기 {n}개가 각각 단일 색상으로 .cdr 파일에 저장되었습니다. TraceDraw에서 저장한 .cdr 파일은 아직 메시 채우기를 지원하지 않습니다."
+status.saved_fitted_text_as_curves = "경로 위의 텍스트 {n}개가 곡선으로 .cdr 파일에 저장되었습니다. TraceDraw에서 저장한 .cdr 파일은 아직 경로 위의 텍스트를 편집 가능한 상태로 유지하지 않습니다." # mt
 status.saved_template = "템플릿 {p}을(를) 저장했습니다"
 status.script_done = "스크립트 완료"
 status.script_error = "스크립트 오류: {e}"

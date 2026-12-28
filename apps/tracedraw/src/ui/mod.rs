@@ -437,6 +437,13 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     app.advance_drop_queue();
     keynav::end_frame(ui.ctx());
     tab_focus::end(ui.ctx());
+    // A font or size previewed by a list that was not drawn this frame
+    // (the bar showing it went away) goes back; it stayed on the text
+    // and the next steps went into the preview (#7035).
+    if app.live_font.is_some() && !std::mem::take(&mut app.live_font_seen) {
+        app.end_font_preview();
+    }
+    app.live_font_seen = false;
     // The steps a number field made one after another are one undo step.
     let time = ui.ctx().input(|i| i.time);
     app.step_merge_end(steps, time);
@@ -612,6 +619,12 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             app.request_exit();
         }
         if app.quit_now {
+            // On Android the window does not close: the activity
+            // finishes instead, once (#7031).
+            #[cfg(target_os = "android")]
+            if !std::mem::replace(&mut app.quit_sent, true) {
+                crate::android::ending::finish();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

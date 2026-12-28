@@ -350,7 +350,18 @@ fn inflate_cmpr(
         log::warn!("cmpr block at {first} skipped: the file has inflated past {cap} bytes");
         return Vec::new();
     }
-    let Some(chunks) = inflate_cpng(buf, first, second.min(end)) else {
+    // The block may inflate as far as its header declares, as a large
+    // data member may (#6964): a drawing of big pictures holds them all in
+    // this one block, and cut off at the usual ceiling it lost them.
+    let declared = u32le(buf, pos + 4).unwrap_or(0) as u64;
+    let max = cmpr_limit(declared, cap.saturating_sub(ctx.inflated.get()));
+    if max < declared {
+        log::warn!(
+            "cmpr block at {first} declares {declared} bytes; read only up to {max} \
+             (what free memory allows): objects past that are left out"
+        );
+    }
+    let Some(chunks) = inflate_cpng_max(buf, first, second.min(end), max) else {
         log::warn!("cmpr block at {first} could not be inflated");
         return Vec::new();
     };
@@ -359,11 +370,15 @@ fn inflate_cmpr(
     if chunks.is_empty() {
         return Vec::new();
     }
-    let sizes: Vec<u32> = inflate_cpng(buf, second, second.saturating_add(c1 as usize).min(end))
-        .unwrap_or_default()
+    let pool_limit = cap.saturating_sub(ctx.inflated.get()).min(crate::container::MAX_STREAM);
+    let pool = inflate_cpng_max(buf, second, second.saturating_add(c1 as usize).min(end), pool_limit)
+        .unwrap_or_default();
+    ctx.inflated.set(ctx.inflated.get() + pool.len() as u64);
+    let sizes: Vec<u32> = pool
         .chunks_exact(4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .collect();
+    drop(pool);
     if sizes.is_empty() {
         log::warn!("cmpr sizes pool at {second} missing; chunk stream skipped");
         return Vec::new();
@@ -392,12 +407,25 @@ fn inflate_cmpr(
     }]
 }
 
+/// How far a `cmpr` chunk stream declared `declared` bytes long may
+/// inflate: as far as it declares (at least the usual ceiling), and never
+/// past `cap`, the file's remaining budget. Its size field is 32
+/// bits, so it never asks for more than 4 GiB; the ceiling of a data
+/// member (3 GiB) cut a 3.96 GiB block of pictures short (#6964).
+fn cmpr_limit(declared: u64, cap: u64) -> u64 {
+    declared
+        .min(u64::from(u32::MAX))
+        .max(crate::container::MAX_STREAM)
+        .min(cap)
+}
+
 /// Inflate one `CPng` block in `buf[start..end]`.
+#[cfg(test)]
 fn inflate_cpng(buf: &[u8], start: usize, end: usize) -> Option<Vec<u8>> {
     inflate_cpng_max(buf, start, end, crate::container::MAX_STREAM)
 }
 
-/// [`inflate_cpng`] cut off at `max` bytes.
+/// Inflate one CPng block, stopping at `max` bytes.
 fn inflate_cpng_max(buf: &[u8], start: usize, end: usize, max: u64) -> Option<Vec<u8>> {
     let block = buf.get(start..end)?;
     if block.len() < 9 || &block[0..4] != b"CPng" {
@@ -447,6 +475,25 @@ mod tests {
             inflate_cpng_max(&block, 0, block.len(), 1000).map(|v| v.len()),
             Some(1000)
         );
+    }
+
+    /// #6964: a chunk stream declaring more than the usual ceiling
+    /// inflates as far as it declares, up to the file's whole cap; a
+    /// small one keeps the usual ceiling.
+    #[test]
+    fn a_large_chunk_stream_inflates_as_far_as_it_declares() {
+        use crate::container::MAX_STREAM;
+        let big = 900 << 20;
+        assert_eq!(cmpr_limit(big, 8 << 30), big);
+        assert_eq!(cmpr_limit(big, 1 << 30), big);
+        assert_eq!(cmpr_limit(big, 600 << 20), 600 << 20);
+        assert_eq!(cmpr_limit(1000, 8 << 30), MAX_STREAM);
+        // Past the 3 GiB of a data member: a 3.96 GiB block reads whole.
+        assert_eq!(cmpr_limit(4_247_471_950, 8 << 30), 4_247_471_950);
+        assert_eq!(cmpr_limit(u32::MAX as u64, 8 << 30), u32::MAX as u64);
+        assert_eq!(cmpr_limit(4_247_471_950, 2 << 30), 2 << 30);
+        assert_eq!(cmpr_limit(u64::MAX, 7), 7);
+        assert_eq!(cmpr_limit(1000, 0), 0);
     }
 
     #[test]

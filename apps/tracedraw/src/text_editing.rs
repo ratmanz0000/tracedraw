@@ -4300,6 +4300,8 @@ const TEXT_EDIT_BG_TAG: u64 = 1u64 << 59;
 pub struct TextEditOverlay {
     session: Option<OverlaySession>,
     cached: Option<CachedOverlay>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_canvas: Option<(u64, tracedraw_core::PageId, u64, bool)>,
     #[cfg(test)]
     overlay_renders: u64,
 }
@@ -4379,6 +4381,26 @@ struct CachedOverlay {
 }
 
 impl TextEditOverlay {
+    /// The page behind a text overlay can have its own revision. Keep a
+    /// complete mosaic across transitions into and out of that background,
+    /// and across edits which cannot use the overlay (e.g. linked frames).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn text_handoff(
+        &mut self,
+        instance: u64,
+        page: tracedraw_core::PageId,
+        revision: u64,
+        editing: bool,
+        eligible: bool,
+    ) -> Option<u64> {
+        let last = self.last_canvas;
+        self.last_canvas = eligible.then_some((instance, page, revision, editing));
+        let (drawing, previous_page, before, was_editing) = last?;
+        (eligible && drawing == instance && previous_page == page
+            && (editing || was_editing) && before != revision)
+            .then_some(before)
+    }
+
     /// Drop the active typing session, keeping `cached` so the finished text
     /// stays visible over `bg_revision` until the final background render of
     /// the page catches up.

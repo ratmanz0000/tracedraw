@@ -274,9 +274,7 @@ fn cut_by_open(area: BezPath, open: &[BezPath], p: Point) -> Option<BezPath> {
     if runs.is_empty() {
         return Some(piece);
     }
-    tracedraw_core::shaping::slice_open(&piece, &runs)
-        .into_iter()
-        .find(|q| inside(q, p))
+    tracedraw_core::shaping::slice_open_at(&piece, &runs, p)
 }
 
 /// The runs of the open curves `open`, those that meet end to end joined

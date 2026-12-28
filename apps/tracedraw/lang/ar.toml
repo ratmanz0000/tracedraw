@@ -4702,6 +4702,7 @@ status.saved = "تم الحفظ {p}"
 status.saving = "جارٍ حفظ {p}…" # mt
 status.saved_selection = "تم حفظ التحديد في {p}" # mt
 status.saved_mesh_as_colour = "حُفظت {n} من تعبئات الشبكة في ملف .cdr بلون واحد لكل منها: ملفات .cdr التي يحفظها TraceDraw لا تحمل تعبئات الشبكة بعد." # mt
+status.saved_fitted_text_as_curves = "حُفظ {n} من النصوص على مسار في ملف .cdr كمنحنيات: ملفات .cdr التي يحفظها TraceDraw لا تُبقي النص على مسار قابلًا للتحرير بعد." # mt
 status.saved_template = "تم حفظ القالب {p}"
 status.script_done = "انتهى البرنامج النصي"
 status.script_error = "خطأ في النص البرمجي: {e}"

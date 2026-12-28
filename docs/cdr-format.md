@@ -755,3 +755,15 @@ within 2 mm of the text's `bbox`.
 contents a text and an ellipse): the contents are cut to the frame as
 the envelope bends it, and the frame casts its shadow and the extrusion
 as bent.
+
+## Additional import checks (2026-12-28)
+
+- Version 15 linear fill endpoints follow the composed transform before the object is recentered (#5587).
+- A bitmap crop with unchanged bounds still clips the picture if the closed outline does not cover the rectangle (#6960).
+- Wrap codes 0–2 follow the contour on the left, right or both sides. Codes 3–5 use the box in the same order. Code 6 leaves text above and below. An offset alone implies code 0 (#7132).
+
+## Brush borders and paragraph spacing
+
+A version 27 painterly stroke is a linked group of type 39. Argument 201 carries the style string. The painter size is in units of 0.0001 mm. Use the object number from the link table first. A missing target of an explicit link must not move the stroke onto another object. Argument 10 is a fallback when there is no link (#6562, #6946).
+
+Imported paragraph spacing expressed as a percentage of character height uses Windows ascent plus absolute descent when the font supplies plausible values. Otherwise use ascent and descent without the line gap. Existing native paragraphs keep their original spacing unless the imported style flag is present (#6689, #6845).

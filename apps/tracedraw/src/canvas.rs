@@ -443,6 +443,7 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     crate::table_tool::draw_table_drag(app, painter);
     crate::table_parts::draw_table_links(app, painter);
     crate::page_batch::draw_page_picks(app, painter);
+    draw_shown_export_area(app, painter);
     crate::variable_outline::draw_width_nodes(app, painter);
     crate::join_tool::draw_join_ends(app, painter);
     crate::shape_builder::draw(app, painter);
@@ -491,6 +492,15 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
             for q in &screen {
                 painter.circle_filled(*q, 3.0, Tokens::SELECTION);
             }
+        }
+    }
+    // The Pen over the open end of a curve it would go on from: the end
+    // node shows, on a curve that is not selected too (#7059).
+    if matches!(app.drag, Drag::None) {
+        if let Some(end) = app.pointer_page.and_then(|p| app.open_end_taken_up_at(p)) {
+            let r = ERect::from_center_size(view.to_screen(end), egui::vec2(7.0, 7.0));
+            painter.rect_filled(r.expand(1.0), 0.0, Color32::WHITE);
+            painter.rect_filled(r, 0.0, Tokens::SELECTION);
         }
     }
     // Fit Text to Path waiting for its path: the text on the one near.
@@ -1575,6 +1585,17 @@ fn draw_page(app: &App, painter: &Painter, rect: ERect, preview: Option<Affine>)
     let direct_active = direct.is_some();
     #[cfg(not(all(feature = "vello-draft", feature = "gpu", target_os = "windows")))]
     let direct_active = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(before) = app.text_edit_overlay.borrow_mut().text_handoff(
+        app.engine.instance(),
+        app.page,
+        revision,
+        app.text_edit.is_some(),
+        strict_sharp && !direct_active && preview_ids.is_none()
+            && (text_bg.is_some() || revision == app.engine.revision()),
+    ) {
+        app.raster.borrow_mut().retain_across_history(before, revision);
+    }
     let retained = app.node_drag_revision().and_then(|revision| {
         app.raster.borrow().node_drag_picture(app.page, revision, view)
     });
@@ -2097,12 +2118,47 @@ fn mask_outside_pages(app: &App, painter: &Painter, rect: ERect, paper: ERect) {
     let view = &app.view;
     let seen = rect.expand(2.0);
     for line in app.selected_outlines().iter() {
-        let pts: Vec<Pos2> = line.iter().map(|p| view.to_screen(*p)).collect();
-        for w in pts.windows(2) {
-            if seen.contains(w[0]) || seen.contains(w[1]) {
-                painter.line_segment([w[0], w[1]], stroke);
+        // Point by point, with no list of the line's points on screen
+        // made for each frame (#6815).
+        let mut before: Option<Pos2> = None;
+        for p in line.iter() {
+            let at = view.to_screen(*p);
+            if let Some(from) = before {
+                if segment_may_show(seen, from, at) {
+                    painter.line_segment([from, at], stroke);
+                }
             }
+            before = Some(at);
         }
+    }
+}
+
+/// Whether the segment from `a` to `b` can show in `seen`: its box
+/// meets it. Asking only whether an end is inside left out a long
+/// segment that crosses the window with both ends outside it, so the
+/// outline of a selected line vanished over the mask once the view was
+/// zoomed in on its middle (#6815).
+fn segment_may_show(seen: ERect, a: Pos2, b: Pos2) -> bool {
+    a.x.min(b.x) <= seen.max.x && a.x.max(b.x) >= seen.min.x && a.y.min(b.y) <= seen.max.y && a.y.max(b.y) >= seen.min.y
+}
+
+#[cfg(test)]
+mod mask_outline_tests {
+    use super::*;
+
+    #[test]
+    fn an_outline_segment_crossing_the_window_is_drawn() {
+        let seen = ERect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 600.0));
+        // Both ends outside, the middle across the window.
+        assert!(segment_may_show(seen, Pos2::new(-500.0, 300.0), Pos2::new(1500.0, 300.0)));
+        assert!(segment_may_show(seen, Pos2::new(400.0, -900.0), Pos2::new(400.0, 900.0)));
+        assert!(segment_may_show(seen, Pos2::new(-100.0, -100.0), Pos2::new(900.0, 700.0)));
+        // An end inside, as before.
+        assert!(segment_may_show(seen, Pos2::new(10.0, 10.0), Pos2::new(-50.0, -50.0)));
+        // Wholly to one side: left out.
+        assert!(!segment_may_show(seen, Pos2::new(-500.0, 300.0), Pos2::new(-10.0, 900.0)));
+        assert!(!segment_may_show(seen, Pos2::new(100.0, 700.0), Pos2::new(700.0, 650.0)));
+        assert!(!segment_may_show(seen, Pos2::new(900.0, -50.0), Pos2::new(1900.0, 650.0)));
     }
 }
 
@@ -4366,7 +4422,7 @@ const OVERFLOW_RED: Color32 = Color32::from_rgb(220, 30, 30);
 
 /// The colour of a paragraph frame's dashed line: red when its text does
 /// not fit, black while it is being edited, blue while selected, else
-/// grey (Text > Show Text Frames).
+/// grey (Options > Text > Show Text Frames).
 pub(crate) fn text_frame_color(f: &crate::text_frames::ShownFrame, overflow: bool) -> Color32 {
     if overflow {
         OVERFLOW_RED
@@ -5563,6 +5619,34 @@ fn kind_outline(app: &App, s: &tracedraw_core::Shape) -> Vec<Vec<Pos2>> {
         })
         .filter(|pts| pts.len() >= 2)
         .collect()
+}
+
+/// The area an Export docker asset's "Show it in the drawing" link
+/// marks (#6860): shaded in the selection's colour for a moment, fading
+/// out, on its page.
+fn draw_shown_export_area(app: &App, painter: &Painter) {
+    let Some((page, rect, at)) = app.export_assets.shown else {
+        return;
+    };
+    if page != app.page {
+        return;
+    }
+    let now = painter.ctx().input(|i| i.time);
+    let left = crate::export_assets::SHOWN_AREA_SECS - (now - at);
+    if !(0.0..=crate::export_assets::SHOWN_AREA_SECS).contains(&left) {
+        return;
+    }
+    let fade = (left / 0.6).min(1.0) as f32;
+    let color = crate::theme::Tokens::SELECTION;
+    let s = app.view.rect_to_screen(rect);
+    painter.rect_filled(s, 0.0, color.gamma_multiply(0.25 * fade));
+    painter.rect_stroke(
+        s,
+        0.0,
+        egui::Stroke::new(2.0, color.gamma_multiply(fade)),
+        egui::StrokeKind::Inside,
+    );
+    painter.ctx().request_repaint();
 }
 
 /// The node marquees, rectangular or freehand, of the Shape tool and of

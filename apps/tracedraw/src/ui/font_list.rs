@@ -853,6 +853,14 @@ fn font_list_with(
     if hovered_now.is_some() {
         st.hovered = hovered_now;
         st.keyed = false;
+    } else if shown
+        .as_ref()
+        .is_some_and(|r| !r.response.contains_pointer())
+    {
+        // The pointer gone from the list: the text shows its own font
+        // again, not the last family it passed over (#7035). Between
+        // two rows it still shows that one, without a flicker.
+        st.hovered = None;
     }
     let live = if shown.is_none() {
         None
@@ -906,6 +914,9 @@ pub fn text_font_list(app: &mut App, ui: &mut Ui, id_salt: &str, width: f32) -> 
         app.preview_text(&owner, live.map(LiveText::Font));
     } else if app.live_font.as_ref().is_some_and(|l| l.owner == owner) {
         app.end_font_preview();
+    }
+    if app.live_font.as_ref().is_some_and(|l| l.owner == owner) {
+        app.live_font_seen = true;
     }
     match pick {
         Some(p) => {
@@ -2982,5 +2993,128 @@ mod live_tests {
         // The property bar's own list, closed, ends it.
         frame(&mut app, &both[..1], &mut ignored);
         assert!(app.live_font.is_none());
+    }
+}
+
+#[cfg(test)]
+mod preview_end_tests {
+    use crate::app::App;
+    use crate::tools::Tool;
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+    use tracedraw_core::geometry::Point;
+
+    fn text_font(app: &App, id: tracedraw_core::ShapeId) -> String {
+        match app.doc().find_shape(id).map(|s| s.kind.clone()) {
+            Some(tracedraw_core::ShapeKind::Text { spans, .. }) => spans[0].font_family.clone(),
+            _ => panic!("text"),
+        }
+    }
+
+    struct Run {
+        ctx: egui::Context,
+        t: f64,
+    }
+
+    impl Run {
+        /// One frame of the whole window; the rectangle of the field
+        /// whose value is `value`, when there is one.
+        fn frame(&mut self, app: &mut App, events: Vec<Event>, value: &str) -> Option<egui::Rect> {
+            self.t += 0.05;
+            let mut out = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(1600.0, 1000.0),
+                    )),
+                    events,
+                    time: Some(self.t),
+                    ..Default::default()
+                },
+                |ui| crate::ui::root(app, ui),
+            );
+            out.textures_delta.clear();
+            let u = out.platform_output.accesskit_update?;
+            u.nodes.iter().find_map(|(_, n)| {
+                let b = n.bounds()?;
+                (n.value() == Some(value) && n.role() == egui::accesskit::Role::TextInput).then(|| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+            })
+        }
+    }
+
+    fn click(p: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// #7035: the selected text shows the family under the pointer while
+    /// the property bar's font list is open; when the pointer leaves the
+    /// list it shows its own font again, and a click on the drawing that
+    /// closes the list (and takes the selection away, and the bar with
+    /// it) leaves no family on the text.
+    #[test]
+    fn the_font_preview_ends_when_the_pointer_leaves_and_the_list_goes() {
+        let ctx = crate::theme::ui_context();
+        ctx.enable_accesskit();
+        let mut app = App::headless();
+        app.show_welcome = false;
+        app.start_text(Point::new(20.0, 50.0), None);
+        app.text_insert("Preview");
+        app.finish_text();
+        let id = *app.selection.first().expect("text");
+        app.set_tool(Tool::Pick);
+        app.select(vec![id]);
+        let font = text_font(&app, id);
+        let mut r = Run { ctx, t: 0.0 };
+        let mut field = None;
+        for _ in 0..4 {
+            field = r.frame(&mut app, vec![], &font);
+        }
+        let Some(field) = field else {
+            panic!("the font field of the property bar");
+        };
+        let history = app.engine.history_labels();
+        let open = |r: &mut Run, app: &mut App| {
+            let p = field.center();
+            r.frame(app, vec![Event::PointerMoved(p)], "");
+            r.frame(app, vec![click(p, true)], "");
+            r.frame(app, vec![click(p, false)], "");
+            r.frame(app, vec![], "");
+            assert!(egui::Popup::is_any_open(&r.ctx), "the list opens");
+        };
+        // A row of the list, below the field.
+        let row = egui::pos2(field.min.x + 60.0, field.max.y + 140.0);
+        // Out of the list, over the drawing.
+        let away = egui::pos2(500.0, 750.0);
+        open(&mut r, &mut app);
+        r.frame(&mut app, vec![Event::PointerMoved(row)], "");
+        r.frame(&mut app, vec![], "");
+        let shown = text_font(&app, id);
+        assert_ne!(shown, font, "the family under the pointer shows");
+        r.frame(&mut app, vec![Event::PointerMoved(away)], "");
+        r.frame(&mut app, vec![], "");
+        assert!(egui::Popup::is_any_open(&r.ctx), "still open");
+        assert_eq!(text_font(&app, id), font, "the pointer left the list");
+        // Back on the row, then a click on the drawing with the preview
+        // still on (the keys moved it there).
+        r.frame(&mut app, vec![Event::PointerMoved(row)], "");
+        r.frame(&mut app, vec![], "");
+        assert_eq!(text_font(&app, id), shown);
+        r.frame(&mut app, vec![click(away, true)], "");
+        r.frame(&mut app, vec![click(away, false)], "");
+        r.frame(&mut app, vec![], "");
+        r.frame(&mut app, vec![], "");
+        assert!(!egui::Popup::is_any_open(&r.ctx));
+        assert!(app.live_font.is_none());
+        assert_eq!(text_font(&app, id), font, "the list closed");
+        assert_eq!(app.engine.history_labels(), history, "nothing recorded");
     }
 }

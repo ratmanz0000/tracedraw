@@ -245,6 +245,11 @@ fn menu_row_at(
     mark: Mark,
     label_x: f32,
 ) -> (egui::Response, egui::layers::ShapeIdx) {
+    // The access key: underlined; pressed while this is the innermost
+    // open menu, it works as a click on the row. A Chinese, Japanese or
+    // Korean label shows it after the label: 置于其中(I) (#7034).
+    let (keyed, access) = access::pick_shown(label);
+    let label = keyed.as_str();
     // Fixed width like a native menu; longer translations widen their row.
     // Arabic labels: their words from right to left (#5151).
     let seen = tracedraw_text::seen_word_order(label);
@@ -282,9 +287,6 @@ fn menu_row_at(
         },
     );
     let mut resp = resp;
-    // The access key: underlined; pressed while this is the innermost
-    // open menu, it works as a click on the row.
-    let access = access::pick(label);
     if let Some((_, c)) = access {
         if enabled && access::pressed(ui, c) {
             resp.flags
@@ -1508,6 +1510,63 @@ pub(crate) mod access {
             .map(|i| (i, lower(chars[i])))
     }
 
+    /// Chinese, Japanese and Korean letters, which no key press gives
+    /// with a Latin keyboard.
+    fn is_cjk(c: char) -> bool {
+        matches!(c as u32,
+            0x1100..=0x11FF | 0x3040..=0x30FF | 0x3130..=0x318F | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
+    }
+
+    /// For a label written in Chinese, Japanese or Korean with no Latin
+    /// letter, the English text it translates, whose letters give the
+    /// key (#7034).
+    fn english_for(label: &str) -> Option<String> {
+        if label.chars().any(|c| c.is_ascii_alphanumeric()) || !label.chars().any(is_cjk) {
+            return None;
+        }
+        crate::i18n::english_of(label)
+    }
+
+    /// `label` with the key `c` after it in brackets, before a closing
+    /// "...": 文件(F), 另存为(A)... Returns it with the key's char index.
+    pub fn bracketed(label: &str, c: char) -> (String, usize) {
+        let base = label.trim_end_matches("...").trim_end_matches('\u{2026}');
+        let tail = &label[base.len()..];
+        let at = base.chars().count() + 1;
+        (format!("{base}({}){tail}", c.to_ascii_uppercase()), at)
+    }
+
+    /// [`choose`], and for a label with no Latin letter (Chinese,
+    /// Japanese, Korean) the key its English text would take, shown after
+    /// it in brackets: the label to show and its key (#7034).
+    pub fn choose_shown(label: &str, taken: &[char]) -> (String, Option<(usize, char)>) {
+        if let Some(picked) = choose(label, taken) {
+            return (label.to_string(), Some(picked));
+        }
+        let Some((_, c)) = english_for(label).and_then(|e| choose(&e, taken)) else {
+            return (label.to_string(), None);
+        };
+        let (shown, at) = bracketed(label, c);
+        (shown, Some((at, c)))
+    }
+
+    /// The key of a dialog button: its first letter, or for a label with
+    /// no Latin letter (Chinese, Japanese, Korean) its English text's
+    /// first letter shown after it in brackets: 是(Y), 否(N) (#7034).
+    /// Returns the label to show, the index of the underlined char and
+    /// the key in lower case.
+    pub fn button_key(label: &str) -> (String, usize, Option<char>) {
+        let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+        if let Some(c) = english_for(label)
+            .and_then(|e| e.chars().find(|c| c.is_ascii_alphanumeric()))
+        {
+            let (shown, at) = bracketed(label, c);
+            return (shown, at, Some(c.to_ascii_lowercase()));
+        }
+        (label.to_string(), 0, label.chars().next().map(lower))
+    }
+
     /// Keep `letters` out of the rows of the menu body being drawn (the
     /// menu bar's titles, for the menus under More).
     pub fn reserve(letters: &[char]) {
@@ -1544,22 +1603,33 @@ pub(crate) mod access {
     }
 
     /// The access key of a row of the menu body being drawn (none outside
-    /// a body).
-    pub fn pick(label: &str) -> Option<(usize, char)> {
+    /// a body), and for a label with no Latin letter (Chinese, Japanese,
+    /// Korean) the key its English text takes, shown after it in brackets
+    /// (#7034): the label to show and its key.
+    pub fn pick_shown(label: &str) -> (String, Option<(usize, char)>) {
         let wanted = NEXT.with(|n| n.take());
-        TAKEN.with(|t| {
+        let english = english_for(label);
+        let picked = TAKEN.with(|t| {
             let mut t = t.borrow_mut();
             let taken = t.last_mut()?;
+            let text = english.as_deref().unwrap_or(label);
             if let Some(c) = wanted {
-                if let Some(i) = index_of(label, c) {
+                if let Some(i) = index_of(text, c) {
                     taken.push(c);
                     return Some((i, c));
                 }
             }
-            let picked = choose(label, taken)?;
+            let picked = choose(text, taken)?;
             taken.push(picked.1);
             Some(picked)
-        })
+        });
+        match (english, picked) {
+            (Some(_), Some((_, c))) => {
+                let (shown, at) = bracketed(label, c);
+                (shown, Some((at, c)))
+            }
+            (_, picked) => (label.to_string(), picked),
+        }
     }
 
     /// The key of an ASCII letter or digit.
@@ -1663,12 +1733,12 @@ pub(crate) mod access {
             assert_eq!(choose("...", &[]), None);
             // Rows nest: each body keeps its own letters.
             let _outer = Scope::new();
-            assert_eq!(pick("File"), Some((0, 'f')));
+            assert_eq!(pick_shown("File").1, Some((0, 'f')));
             {
                 let _inner = Scope::new();
-                assert_eq!(pick("Find"), Some((0, 'f')));
+                assert_eq!(pick_shown("Find").1, Some((0, 'f')));
             }
-            assert_eq!(pick("Find"), Some((1, 'i')));
+            assert_eq!(pick_shown("Find").1, Some((1, 'i')));
         }
     }
 }
@@ -3402,7 +3472,7 @@ mod tests {
         let mut taken = Vec::new();
         let mut letter = ' ';
         for key in ["menu.file", "menu.edit", "menu.view", "menu.object"] {
-            let c = access::choose(&tr(key), &taken).map(|a| a.1).unwrap_or(' ');
+            let c = access::choose_shown(&tr(key), &taken).1.map(|a| a.1).unwrap_or(' ');
             taken.push(c);
             letter = c;
         }
@@ -3413,6 +3483,53 @@ mod tests {
             bar_frame(&ctx, &mut app, height, Vec::new());
         }
         popup_rects(&ctx)
+    }
+
+    /// #7034: a Chinese label with no Latin letter takes the key its
+    /// English text takes and shows it in brackets (文件(F), 是(Y)); Alt
+    /// and that letter open the menu.
+    #[test]
+    fn chinese_labels_take_the_english_access_keys() {
+        let english_rows: Vec<char> = {
+            let _scope = access::Scope::new();
+            ["drop.move_here", "drop.copy_here", "drop.place_inside"]
+                .iter()
+                .filter_map(|k| access::pick_shown(&tr(k)).1.map(|a| a.1))
+                .collect()
+        };
+        crate::i18n::with_thread_language("zh-CN", || {
+            assert_eq!(
+                access::choose_shown("文件", &[]),
+                ("文件(F)".to_string(), Some((3, 'f')))
+            );
+            assert_eq!(access::choose_shown("编辑", &['f']).0, "编辑(E)");
+            assert_eq!(access::bracketed("另存为...", 'a').0, "另存为(A)...");
+            assert_eq!(access::button_key("是"), ("是(Y)".to_string(), 2, Some('y')));
+            assert_eq!(access::button_key("否").2, Some('n'));
+            // Latin labels keep their own first letter.
+            assert_eq!(access::button_key("PDF").2, Some('p'));
+            let chinese_rows: Vec<char> = {
+                let _scope = access::Scope::new();
+                ["drop.move_here", "drop.copy_here", "drop.place_inside"]
+                    .iter()
+                    .filter_map(|k| access::pick_shown(&tr(k)).1.map(|a| a.1))
+                    .collect()
+            };
+            assert_eq!(chinese_rows, english_rows);
+            let ctx = crate::theme::ui_context();
+            let mut app = mixed_app();
+            bar_frame(&ctx, &mut app, 900.0, Vec::new());
+            bar_frame(
+                &ctx,
+                &mut app,
+                900.0,
+                vec![key(egui::Key::E, egui::Modifiers::ALT)],
+            );
+            for _ in 0..4 {
+                bar_frame(&ctx, &mut app, 900.0, Vec::new());
+            }
+            assert_eq!(popup_rects(&ctx).len(), 1, "Alt+E opened no menu");
+        });
     }
 
     /// A long menu in a short window stays inside the window, under its
@@ -3669,8 +3786,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
             // Each title's access key, for Alt and the letter.
             let mut keys: Vec<char> = Vec::new();
             let mut menu = |ui: &mut Ui, key: &str, f: &mut dyn FnMut(&mut Ui)| -> egui::Response {
-                let label = tr(key);
-                let access = access::choose(&label, &keys);
+                let (label, access) = access::choose_shown(&tr(key), &keys);
                 let lit = bar_focus == Some(keys.len()) || open_title == Some(keys.len());
                 keys.push(access.map(|a| a.1).unwrap_or(' '));
                 let title_bottom_id = ui.id().with(key).with("title_bottom");
@@ -3756,7 +3872,7 @@ pub fn menu_bar(app: &mut App, ui: &mut Ui) {
             for (key, _) in &more {
                 let mut taken = bar_keys.clone();
                 taken.extend(&more_keys);
-                more_keys.push(access::choose(&tr(key), &taken).map_or(' ', |a| a.1));
+                more_keys.push(access::choose_shown(&tr(key), &taken).1.map_or(' ', |a| a.1));
             }
             let mut more_title = None;
             if !more.is_empty() {
@@ -5010,7 +5126,7 @@ fn object_menu(app: &mut App, ui: &mut Ui) {
         // A clip frame among the contents being edited is edited inside
         // the one round it (#4110).
         let edited = app.clip_frame_edit.as_ref().map(|(f, _)| *f);
-        let inner = clip_editing
+        let inner = (clip_editing || app.symbol_edit.is_some())
             && app.selected_shapes().iter().any(|s| {
                 matches!(s.kind, ShapeKind::ClipFrame { .. }) && Some(s.id) != edited
             });

@@ -4702,6 +4702,7 @@ status.saved = "Kaydedildi: {p}"
 status.saving = "{p} kaydediliyor…" # mt
 status.saved_selection = "Seçim {p} konumuna kaydedildi" # mt
 status.saved_mesh_as_colour = "{n} ağ dolgusu .cdr dosyasına her biri tek renk olarak gitti: TraceDraw'un kaydettiği .cdr dosyaları henüz ağ dolgusu içermiyor." # mt
+status.saved_fitted_text_as_curves = "Yol üzerindeki {n} metin .cdr dosyasına eğri olarak gitti: TraceDraw'un kaydettiği .cdr dosyaları yol üzerindeki metni henüz düzenlenebilir tutmuyor." # mt
 status.saved_template = "Şablon kaydedildi: {p}"
 status.script_done = "Betik tamamlandı"
 status.script_error = "Betik hatası: {e}"

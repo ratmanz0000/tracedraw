@@ -61,6 +61,12 @@ pub struct PrintPreview {
     options_need: f32,
     built: Option<(String, Document)>,
     texture: Option<(String, egui::TextureHandle)>,
+    /// How far the artwork has been dragged since the button went down,
+    /// millimetres (y up), not yet in the settings: the sheet's picture
+    /// is shown moved by it, and the sheets are made again once, when
+    /// the button is let go. Made again at every step of the drag, a
+    /// sheet with large photos followed the pointer in jumps (#7082).
+    art_drag: (f64, f64),
     /// What a drag on the sheet does: the Pick tool's moves, zooming or
     /// panning.
     pub tool: PreviewTool,
@@ -153,6 +159,7 @@ impl PrintPreview {
             fit_k: 1.0,
             detail: None,
             view_moved: 0.0,
+            art_drag: (0.0, 0.0),
             thumbs: (String::new(), Vec::new()),
             pointer_mm: None,
             tab: 0,
@@ -275,6 +282,36 @@ fn bleed_limit_tip() -> String {
         tr("print.bleed_limit").trim_end_matches([':', '\u{ff1a}', ' ', '\u{a0}']),
         tr("print.bleed_limit_desc")
     )
+}
+
+impl PrintPreview {
+    /// The artwork dragged a step further, millimetres (y up). The
+    /// settings, and so the sheets, stay as they are until
+    /// [`Self::drop_art`].
+    pub fn drag_art(&mut self, dx: f64, dy: f64) {
+        if dx.is_finite() && dy.is_finite() {
+            self.art_drag.0 += dx;
+            self.art_drag.1 += dy;
+        }
+    }
+
+    /// The drag ended: the artwork's place in the settings takes what
+    /// was dragged. Whether anything was.
+    pub fn drop_art(&mut self) -> bool {
+        let (dx, dy) = std::mem::take(&mut self.art_drag);
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        self.st.art_offset.0 += dx;
+        self.st.art_offset.1 += dy;
+        true
+    }
+
+    /// How far the sheet's picture is shown moved while the artwork is
+    /// dragged, screen points at `k` points a millimetre.
+    fn art_carried(&self, k: f64) -> egui::Vec2 {
+        egui::vec2((self.art_drag.0 * k) as f32, (-self.art_drag.1 * k) as f32)
+    }
 }
 
 /// What the sheets depend on: every print setting but the preflight list.
@@ -1645,15 +1682,29 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 egui::Color32::from_black_alpha(90),
             );
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            // While the artwork is dragged the sheet's picture is shown
+            // moved along, on the paper (#7082).
+            let carried = pv.art_carried(k);
+            let on_paper = if carried == egui::Vec2::ZERO {
+                p.clone()
+            } else {
+                p.rect_filled(sheet_rect, 0.0, egui::Color32::WHITE);
+                p.with_clip_rect(sheet_rect.intersect(full))
+            };
             if let Some((_, tex)) = &pv.texture {
-                p.image(tex.id(), sheet_rect, uv, egui::Color32::WHITE);
+                on_paper.image(
+                    tex.id(),
+                    sheet_rect.translate(carried),
+                    uv,
+                    egui::Color32::WHITE,
+                );
             }
             if let Some((_, tex, part)) = &pv.detail {
                 let r = egui::Rect::from_two_pos(
                     to_screen_now(part.x0, part.y1),
                     to_screen_now(part.x1, part.y0),
                 );
-                p.image(tex.id(), r, uv, egui::Color32::WHITE);
+                on_paper.image(tex.id(), r.translate(carried), uv, egui::Color32::WHITE);
             }
             pv.shown_cells = cells
                 .iter()
@@ -1812,13 +1863,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 // Screen points over the sheet are `zoom` per millimetre;
                 // the sheet's y runs up.
                 let k = zoom.max(1e-6);
-                let target = if info {
-                    &mut pv.st.info_offset
+                let (dx, dy) = (f64::from(d.x) / k, -f64::from(d.y) / k);
+                if info {
+                    pv.st.info_offset.0 += dx;
+                    pv.st.info_offset.1 += dy;
                 } else {
-                    &mut pv.st.art_offset
-                };
-                target.0 += f64::from(d.x) / k;
-                target.1 -= f64::from(d.y) / k;
+                    pv.drag_art(dx, dy);
+                }
+            } else if !resp.dragged() && pv.drop_art() {
+                // The sheets are made again with the artwork where it
+                // was let go.
+                ctx.request_repaint();
             }
         });
 
@@ -2418,6 +2473,48 @@ fn render_part(
 mod tests {
     use super::*;
     use tracedraw_core::{Color, Fill, Shape, ShapeKind};
+
+    /// #7082: dragging the artwork over the sheet does not make the
+    /// sheets again at every step (with large photos each step took long
+    /// enough for the picture to follow the pointer in jumps): the
+    /// picture is carried along, and the sheets are made once, with the
+    /// artwork where it was let go.
+    #[test]
+    fn dragging_the_artwork_makes_the_sheets_once() {
+        let mut app = App::headless();
+        app.new_shape(ShapeKind::Rect {
+            rect: tracedraw_core::geometry::Rect::new(10.0, 10.0, 60.0, 40.0),
+            radius: 0.0,
+            corners: None,
+        })
+        .expect("a layer");
+        let st = PrintState {
+            fit_to_page: false,
+            ..PrintState::default()
+        };
+        let mut pv = PrintPreview::new(st);
+        let place = |app: &App, pv: &mut PrintPreview| sheet_cells(&sheets(app, pv).pages[0])[0].1;
+        let before = place(&app, &mut pv);
+        let made = pv.built.as_ref().map(|(k, _)| k.clone());
+        for _ in 0..20 {
+            pv.drag_art(1.5, -0.5);
+            // Each frame of the drag asks for the sheets.
+            let during = place(&app, &mut pv);
+            assert_eq!(during, before, "the sheets stay while the drag goes on");
+        }
+        assert_eq!(pv.built.as_ref().map(|(k, _)| k.clone()), made, "not made again");
+        assert_eq!(pv.st.art_offset, (0.0, 0.0));
+        // The picture is shown moved by the drag: 30 mm right, 10 mm down
+        // the page (up on screen is negative).
+        let shown = pv.art_carried(2.0);
+        assert!((shown.x - 60.0).abs() < 1e-4 && (shown.y - 20.0).abs() < 1e-4, "{shown:?}");
+        assert!(pv.drop_art());
+        assert_eq!(pv.art_carried(2.0), egui::Vec2::ZERO);
+        let after = place(&app, &mut pv);
+        assert!((after.x0 - before.x0 - 30.0).abs() < 1e-6, "{before:?} -> {after:?}");
+        assert!((after.y0 - before.y0 + 10.0).abs() < 1e-6, "{before:?} -> {after:?}");
+        assert!(!pv.drop_art(), "nothing more to drop");
+    }
 
     /// With Print separations on, the preview pages through each plate of
     /// a sheet after the sheet, as File > Print sends one page per plate:

@@ -30,6 +30,19 @@ they shared one file, so only one was recovered,
   the marker. A marker without backups is forgotten silently.
 - Two TraceDraw windows running at once each keep their own marker; one
   never offers the other's drawings while it still checks in.
+- A Combine Shapes command (Weld, Trim, Intersect, Simplify, the Minus
+  commands, Create Boundary) on ten selected objects or more starts an
+  auto-backup first, whatever the minutes set, on the same thread, so the
+  command does not wait for it. The session's marker names a backup when
+  its writing starts, so a copy written while the program was busy is
+  still found at the next start (#7060,
+  `app::tests::a_heavy_shaping_command_backs_the_drawing_up_first`).
+- The auto-backup also runs once the active drawing has had 100 changes
+  since its last one, a minute or more after the last, so a long interval
+  does not leave a long stretch of work with no copy
+  (`app::tests::many_changes_bring_the_auto_backup_forward`).
+- The recovery question names each drawing with the local date and time
+  its copy was written, "poster (2026-12-26 22:10)".
 - Auto-backups are written on a thread of their own from a copy of each
   drawing (pictures shared, not copied), straight to the file as the JSON
   is made, so the window keeps working while a large drawing is backed

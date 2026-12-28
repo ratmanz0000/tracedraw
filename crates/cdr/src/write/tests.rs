@@ -117,10 +117,13 @@ fn shapes_round_trip(doc: &Document, v: u16) {
         let page = shapes[0].page_corners().expect("corners");
         assert!(page.radii.iter().all(|r| (r - 2.0).abs() < 0.01), "{v}: {page:?}");
     } else {
-        // Versions 15 to 20 write rectangles as the curve they draw.
+        // Versions 15 to 20 write rectangles as the curve they draw; the
+        // package's own member names it as the rectangle it was (#7117).
+        // Its corners can be rounded again: it knows their radius.
         assert!(
-            matches!(shapes[0].kind, ShapeKind::Path { closed: true, .. }),
-            "{v}"
+            matches!(shapes[0].kind, ShapeKind::Rect { radius, .. } if (radius - 2.0).abs() < 0.01),
+            "{v}: {:?}",
+            shapes[0].kind
         );
         let area = shapes[0].page_path().area().abs();
         let rounded = 50.0 * 30.0 - (4.0 - std::f64::consts::PI) * 4.0;
@@ -714,6 +717,11 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
             let page = read[1].page_corners().expect("corners");
             assert!((page.radii[Corners::TOP_LEFT] - 8.0).abs() < 0.01, "{v}: {page:?}");
             assert!((page.radii[Corners::BOTTOM_RIGHT] - 2.0).abs() < 0.01, "{v}: {page:?}");
+        } else if v >= 14 {
+            // The package's own member names the curves as the
+            // rectangles they were (#7117).
+            assert!(matches!(read[0].kind, ShapeKind::Rect { .. }), "{v}");
+            assert!(matches!(read[1].kind, ShapeKind::Rect { .. }), "{v}");
         } else {
             assert!(matches!(read[0].kind, ShapeKind::Path { closed: true, .. }));
             assert!(matches!(read[1].kind, ShapeKind::Path { closed: true, .. }));
@@ -739,7 +747,9 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
             let page = read[3].page_corners().expect("corners");
             assert!(page.radii.iter().all(|r| (r - 3.0).abs() < 0.01), "{v}");
         } else {
-            assert!(matches!(read[2].kind, ShapeKind::Path { closed: true, .. }));
+            // A curve in the file; the package's own member names it as
+            // the rectangle it was (#7117).
+            assert!(matches!(read[2].kind, ShapeKind::Rect { .. }), "{v}");
             if v >= 21 {
                 // Fixed corners on an evenly scaled rectangle: 3 mm on the page.
                 let page = read[3].page_corners().expect("corners");
@@ -1047,6 +1057,48 @@ fn a_line_break_inside_a_paragraph_round_trips() {
     }
 }
 
+/// A run's baseline shift, horizontal shift and angle, and the text's
+/// character and word spacing, survive saving from version 16: they went
+/// out as 0 and as the defaults (#6940, #6942, #6938).
+#[test]
+fn character_shifts_angles_and_spacings_round_trip_from_version_16() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut raised = TextSpan::new(".99", "Arial", 12.0);
+    raised.baseline_shift_pt = 4.5;
+    let mut turned = TextSpan::new("x", "Arial", 12.0);
+    turned.angle_deg = 10.0;
+    turned.offset_x_pct = 20.0;
+    let mut t = text_shape(
+        &mut ids,
+        vec![TextSpan::new("Price $18", "Arial", 12.0), raised, turned],
+        TextAlign::Left,
+    );
+    if let ShapeKind::Text { para, .. } = &mut t.kind {
+        para.char_spacing_pct = 12.0;
+        para.word_spacing_pct = 130.0;
+    }
+    doc.pages[0].layers[0].shapes = vec![t];
+    doc.set_ids(ids);
+    for v in versions().filter(|v| *v >= 16) {
+        let (back, rep) =
+            crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+        let ShapeKind::Text { spans, para, .. } = &back.pages[0].layers[0].shapes[0].kind else {
+            panic!("{v}: {:?}", rep.warnings);
+        };
+        let of = |text: &str| spans.iter().find(|s| s.text == text).cloned();
+        let raised = of(".99").unwrap_or_else(|| panic!("{v}: {spans:?}"));
+        assert!((raised.baseline_shift_pt - 4.5).abs() < 0.1, "{v}: {raised:?}");
+        let turned = of("x").unwrap_or_else(|| panic!("{v}: {spans:?}"));
+        assert!((turned.angle_deg - 10.0).abs() < 1e-3, "{v}: {turned:?}");
+        assert!((turned.offset_x_pct - 20.0).abs() < 1e-6, "{v}: {turned:?}");
+        let plain = of("Price $18").unwrap_or_else(|| panic!("{v}: {spans:?}"));
+        assert!(plain.baseline_shift_pt.abs() < 1e-9 && plain.angle_deg.abs() < 1e-9);
+        assert!((para.char_spacing_pct - 12.0).abs() < 1e-6, "{v}: {para:?}");
+        assert!((para.word_spacing_pct - 130.0).abs() < 1e-6, "{v}: {para:?}");
+    }
+}
+
 /// Paragraphs of one text with alignments of their own keep them in
 /// every version.
 #[test]
@@ -1306,14 +1358,21 @@ fn files_are_laid_out_as_the_versions_have_them() {
             if v < 16 {
                 // The RIFF stream first and stored; without pictures the
                 // summary, names and link list follow.
+                // Version 15 names its rectangle, written as a curve, in
+                // the member of its own (#7117).
+                let own: &[&str] = if v == 15 { &[crate::kept_effects::MEMBER] } else { &[] };
                 assert_eq!(
                     names,
                     [
-                        "content/riffData.cdr",
-                        "metadata/metadata.xml",
-                        "metadata/textinfo.xml",
-                        "links.xml"
-                    ],
+                        &[
+                            "content/riffData.cdr",
+                            "metadata/metadata.xml",
+                            "metadata/textinfo.xml",
+                            "links.xml"
+                        ][..],
+                        own
+                    ]
+                    .concat(),
                     "{v}"
                 );
             } else {
@@ -2985,6 +3044,38 @@ fn records_of_versions_13_to_20_are_the_version_21_one_with_two_blocks() {
         assert_eq!(&r[877..890], &r21[869..882], "{v}");
         assert_eq!(&r[1261..], &r21[882..], "{v}");
     }
+}
+
+/// #6868: a drawing in inches names inches as its ruler units in the
+/// configuration record of every version, where the record of a metric
+/// drawing names millimetres, and changes nothing else but the version
+/// 13 to 20 scales of an inch drawing.
+#[test]
+fn a_drawing_in_inches_names_inches_as_its_ruler_units() {
+    let u16_at = |r: &[u8], at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
+    for v in 7u16..=NEWEST_VERSION {
+        let mm = mcfg_with_units(Ver(v), 215.9, 279.4, false);
+        let inch = mcfg_with_units(Ver(v), 215.9, 279.4, true);
+        assert_eq!(mm, mcfg(Ver(v), 215.9, 279.4), "{v}");
+        assert_eq!(mm.len(), inch.len(), "{v}");
+        let at = match v {
+            7 => 64,
+            8 => 48,
+            9..=11 => 416,
+            _ => 704,
+        };
+        assert_eq!((u16_at(&mm, at), u16_at(&mm, at + 2)), (2, 2), "{v}: millimetres");
+        assert_eq!((u16_at(&inch, at), u16_at(&inch, at + 2)), (1, 1), "{v}: inches");
+        let changed: Vec<usize> = (0..mm.len()).filter(|&i| mm[i] != inch[i]).collect();
+        let scales = changed.iter().filter(|&&i| i != at && i != at + 2).count();
+        match v {
+            // The two scales: 1000 (e8 03) becomes 2540 (ec 09).
+            13..=20 => assert_eq!(scales, 4, "{v}: {changed:?}"),
+            _ => assert_eq!(scales, 0, "{v}: {changed:?}"),
+        }
+    }
+    let r13 = mcfg_with_units(Ver(13), 215.9, 279.4, true);
+    assert_eq!(&r13[869..877], &[0xec, 9, 0, 0, 0xec, 9, 0, 0]);
 }
 
 #[test]
@@ -11417,6 +11508,7 @@ fn palette_inks_and_styles_open_again() {
         name: "Brand red".into(),
         color: Color::rgb8(200, 30, 30),
         harmony: None,
+        objects: None,
     }];
     doc.object_styles = vec![ObjectStyle {
         name: "Card".into(),
@@ -12313,6 +12405,73 @@ fn a_uniform_transparency_names_a_black_fill_from_16() {
     }
 }
 
+/// #6409: a combined curve with a uniform transparency inside a clip
+/// frame, sent to the back of its contents, carries the transparency
+/// flag as an object on the page does (#6681).
+#[test]
+fn a_transparent_curve_inside_a_clip_frame_sets_the_transparency_flag() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut path = BezPath::new();
+    for x in [30.0, 50.0] {
+        path.move_to((x, 30.0));
+        path.line_to((x + 10.0, 30.0));
+        path.line_to((x + 10.0, 40.0));
+        path.close_path();
+    }
+    let mut curve = Shape::new(ids.shape(), ShapeKind::Path { path, closed: true });
+    curve.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+    curve.opacity = 0.49;
+    let mut other = Shape::new(
+        ids.shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(25.0, 25.0, 70.0, 50.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    other.fill = Fill::Solid(Color::WHITE);
+    let mut frame = Shape::new(
+        ids.shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(20.0, 20.0, 80.0, 60.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    frame.fill = Fill::None;
+    let pc = Shape::new(
+        ids.shape(),
+        ShapeKind::ClipFrame {
+            frame: Box::new(frame),
+            contents: vec![curve, other],
+        },
+    );
+    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.set_ids(ids);
+    for v in [16u16, 20, 23, 27] {
+        let bytes = without_own_members(&document_to_cdr_version(&doc, v));
+        let (_, tree, riff) = chunk_ids(&bytes);
+        let mut flags = Vec::new();
+        tree.root.walk(&mut |c, _| {
+            if c.is(b"obj ") {
+                if let Some(f) = c.find(b"flgs") {
+                    flags.push(tree.data(&riff, f).to_vec());
+                }
+            }
+        });
+        assert!(flags.iter().any(|f| f.len() == 4 && f[2] & 8 != 0), "{v}: {flags:?}");
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let mut all = Vec::new();
+        shapes_on_page(&back.pages[0].layers[0].shapes, Affine::IDENTITY, &mut all);
+        assert!(
+            all.iter().any(|(_, s)| (s.opacity - 0.49).abs() < 1e-2),
+            "{v}: {:?}",
+            all.iter().map(|(_, s)| s.opacity).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// #6055: from version 16 a fountain's angle is in its object's own
 /// space, mirror and all: on an object flipped upside down a fill
 /// running down the page is written running up (90 degrees), as the
@@ -12713,4 +12872,62 @@ fn a_fountain_with_clear_colours_holds_their_alphas_in_its_record() {
         f.stops[1].opacity = 1.0;
     }
     assert!(block(&document_to_cdr_version(&doc, 23)).is_none());
+}
+
+/// #7083, #7085: a drawing whose kept objects hold large pictures (a
+/// pattern made of a photo, on many objects) opens again as it was
+/// saved. The package's member with the objects was left out when it
+/// came to more than 64 MiB, without a word: every pattern fill opened
+/// as one grey, every effect as the loose objects it was drawn as.
+#[test]
+fn kept_objects_with_large_pictures_open_again_as_saved() {
+    use tracedraw_core::style::{Pattern, PatternPlacement};
+    // A picture that does not compress: about 1.2 MB as PNG.
+    let mut pm = tiny_skia::Pixmap::new(600, 600).unwrap();
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    for p in pm.data_mut().chunks_exact_mut(4) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        p.copy_from_slice(&[x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
+    }
+    let png: tracedraw_core::SharedBytes = pm.encode_png().unwrap().into();
+    assert!(png.len() > 1_000_000, "{}", png.len());
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let tile = Shape::new(
+        ids.shape(),
+        ShapeKind::Bitmap {
+            rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+            width_px: 600,
+            height_px: 600,
+            png: png.clone(),
+            fx: None,
+        },
+    );
+    let fill = Fill::Pattern(Pattern::Vector {
+        shapes: vec![tile],
+        tile: Size::new(50.0, 50.0),
+        placement: PatternPlacement::default(),
+    });
+    let n = 60;
+    for i in 0..n {
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(i as f64, 10.0, i as f64 + 30.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = fill.clone();
+        doc.pages[0].layers[0].shapes.push(r);
+    }
+    doc.set_ids(ids);
+    let bytes = document_to_cdr_version(&doc, 20);
+    let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+    assert_eq!(rep.skipped_objects, 0, "{:?}", rep.warnings);
+    let read = &back.pages[0].layers[0].shapes;
+    assert_eq!(read.len(), n);
+    assert!(read.iter().all(|s| s.fill == fill), "the pattern fills are back");
 }

@@ -261,6 +261,7 @@ struct Cache {
     failed: HashMap<ImageKey, Entry>,
     bytes: usize,
     tick: u64,
+    diagnostics: DecodeStats,
     /// One picture larger than the whole budget, kept a moment after its
     /// last use while the machine has the memory for it (#4447): the
     /// bands of a render, and the next render a pan or zoom makes soon
@@ -270,6 +271,20 @@ struct Cache {
     oversized: Option<(ImageKey, Slot, std::time::Instant)>,
 }
 
+/// Count lookups under the existing cache lock. Internal publication of
+/// pyramid siblings is not a request from a renderer.
+#[derive(Clone, Copy, Debug, Default)]
+struct DecodeStats {
+    ready: u64,
+    misses: u64,
+    joined: u64,
+    evicted: u64,
+    over_budget: u64,
+    expired: u64,
+    pressure: u64,
+    handoff_hits: u64,
+}
+
 /// Keep recent decode failures so a broken picture is not retried on every draw.
 const MAX_FAILED_DECODES: usize = 256;
 
@@ -277,6 +292,21 @@ const MAX_FAILED_DECODES: usize = 256;
 /// use ([`Cache::oversized`]).
 #[cfg(not(target_arch = "wasm32"))]
 const OVERSIZED_KEPT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+// Keep one expensive original across a pause to inspect the drawing.
+// The watcher checks pressure every second even when no frames are drawn.
+#[cfg(not(target_arch = "wasm32"))]
+const LARGE_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn idle_limit(bytes: usize) -> std::time::Duration {
+    if bytes > MIN_BUDGET { LARGE_IDLE } else { OVERSIZED_KEPT }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn slot_bytes(slot: &Slot) -> usize {
+    slot.get().and_then(Option::as_ref).map_or(0, |p| p.data().len())
+}
 
 impl Cache {
     /// Publish an exact sibling without waiting for or replacing its builder.
@@ -295,8 +325,9 @@ impl Cache {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((k, slot, at)) = &mut self.oversized {
             let now = std::time::Instant::now();
-            if now.duration_since(*at) >= OVERSIZED_KEPT {
+            if now.duration_since(*at) >= idle_limit(slot_bytes(slot)) {
                 self.oversized = None;
+                self.diagnostics.expired += 1;
             } else if *k == key {
                 *at = now;
                 return slot.clone();
@@ -327,6 +358,18 @@ impl Cache {
         };
         e.last_use = tick;
         e.slot.clone()
+    }
+
+    fn lookup(&mut self, key: ImageKey) -> Slot {
+        let slot = self.slot(key);
+        if slot.get().is_some() {
+            self.diagnostics.ready += 1;
+        } else if Arc::strong_count(&slot) > 2 {
+            self.diagnostics.joined += 1;
+        } else {
+            self.diagnostics.misses += 1;
+        }
+        slot
     }
 
     /// Count the decoded picture of `slot` under `key`, dropping the least
@@ -372,6 +415,7 @@ impl Cache {
             None => return false,
         };
         if size > budget {
+            self.diagnostics.over_budget += 1;
             self.map.remove(&key);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some((phys, commit)) = headroom {
@@ -402,6 +446,7 @@ impl Cache {
                 break;
             };
             self.bytes -= gone.size;
+            self.diagnostics.evicted += 1;
         }
         false
     }
@@ -445,9 +490,10 @@ impl Cache {
         if !std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot)) {
             return None;
         }
-        let wait = OVERSIZED_KEPT.saturating_sub(now.saturating_duration_since(*last_use));
+        let wait = idle_limit(slot_bytes(slot)).saturating_sub(now.saturating_duration_since(*last_use));
         if wait.is_zero() {
             self.oversized = None;
+            self.diagnostics.expired += 1;
             return None;
         }
         Some(wait)
@@ -455,7 +501,7 @@ impl Cache {
 }
 
 /// Lets go of [`Cache::oversized`] once it has gone unused for
-/// [`OVERSIZED_KEPT`], also when nothing asks the cache for a picture
+/// its idle limit, also when nothing asks the cache for a picture
 /// meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
@@ -465,9 +511,26 @@ fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
         .spawn(move || loop {
             // A weak slot identifies this generation even when the same
             // image replaces it, without retaining the decoded pixels.
-            let wait = cache().oversized_wait(&watched, std::time::Instant::now());
+            let available = system_budget_recent();
+            let wait = {
+                let mut c = cache();
+                if let Some((_, slot, _)) = &c.oversized {
+                    if !std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot)) {
+                        return;
+                    }
+                    let bytes = slot_bytes(slot);
+                    if bytes > MIN_BUDGET && !available.is_some_and(|(free, commit, _)| {
+                        free.min(commit) >= (768 << 20).max(bytes / 2)
+                    }) {
+                        c.diagnostics.pressure += 1;
+                        c.oversized = None;
+                        return;
+                    }
+                }
+                c.oversized_wait(&watched, std::time::Instant::now())
+            };
             let Some(wait) = wait else { return };
-            std::thread::sleep(wait);
+            std::thread::sleep(wait.min(std::time::Duration::from_secs(1)));
         })
         .is_err()
     {
@@ -1009,7 +1072,7 @@ fn made_once(
     if crate::is_cancelled(cancel) {
         return None;
     }
-    let slot = cache().slot(key);
+    let slot = cache().lookup(key);
     if let Some(done) = slot.get() {
         crate::edge_profile::hit();
         return done.clone();
@@ -1032,9 +1095,6 @@ fn made_once(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const HANDOFF_IDLE: std::time::Duration = std::time::Duration::from_millis(1500);
-
-#[cfg(not(target_arch = "wasm32"))]
 struct ImageHandoff {
     key: ImageKey,
     image: Arc<Pixmap>,
@@ -1050,22 +1110,49 @@ fn can_handoff(bytes: usize, free: usize, commit: usize, total: usize) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl ImageHandoff {
+    fn safe(&self, available: Option<(usize, usize, usize)>) -> bool {
+        available.is_some_and(|(f, c, t)| can_handoff(self.image.data().len(), f, c, t))
+    }
+
+    fn reuse(&mut self, key: ImageKey, now: std::time::Instant) -> Option<Arc<Pixmap>> {
+        if self.key != key || self.expires <= now {
+            return None;
+        }
+        self.expires = now + idle_limit(self.image.data().len());
+        Some(Arc::clone(&self.image))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn take_recent_image(key: ImageKey, available: Option<(usize, usize, usize)>) -> Option<Arc<Pixmap>> {
     let now = std::time::Instant::now();
     let mut handoff = HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
-    let allowed = handoff.as_ref().is_some_and(|entry| {
-        entry.key == key
-            && entry.expires > now
-            && available.is_some_and(|(f, c, t)| can_handoff(entry.image.data().len(), f, c, t))
-    });
-    if allowed {
-        if let Some(entry) = handoff.as_mut() {
-            entry.expires = now + HANDOFF_IDLE;
-            return Some(Arc::clone(&entry.image));
-        }
+    let entry = handoff.as_mut()?;
+    let expired = entry.expires <= now;
+    if expired || !entry.safe(available) {
+        let stale = handoff.take();
+        drop(handoff);
+        drop(stale);
+        note_release(expired);
+        return None;
     }
-    *handoff = None;
-    None
+    // Looking at a neighbouring picture must not evict the background.
+    let image = entry.reuse(key, now)?;
+    drop(handoff);
+    cache().diagnostics.handoff_hits += 1;
+    crate::edge_profile::hit();
+    Some(image)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_release(expired: bool) {
+    let mut c = cache();
+    if expired {
+        c.diagnostics.expired += 1;
+    } else {
+        c.diagnostics.pressure += 1;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1080,7 +1167,7 @@ fn offer_recent_image(key: ImageKey, image: &Arc<Pixmap>) {
     if slot.is_some() {
         return;
     }
-    let expires = std::time::Instant::now() + HANDOFF_IDLE;
+    let expires = std::time::Instant::now() + idle_limit(image.data().len());
     *slot = Some(ImageHandoff {
         key,
         image: Arc::clone(image),
@@ -1092,6 +1179,7 @@ fn offer_recent_image(key: ImageKey, image: &Arc<Pixmap>) {
     if std::thread::Builder::new()
         .name("bitmap-handoff".into())
         .spawn(move || loop {
+            let available = system_budget_recent();
             let wait = {
                 let mut slot = HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = slot
@@ -1103,13 +1191,16 @@ fn offer_recent_image(key: ImageKey, image: &Arc<Pixmap>) {
                 let wait = entry
                     .expires
                     .saturating_duration_since(std::time::Instant::now());
-                if wait.is_zero() {
-                    *slot = None;
+                if wait.is_zero() || !entry.safe(available) {
+                    let stale = slot.take();
+                    drop(slot);
+                    drop(stale);
+                    note_release(wait.is_zero());
                     return;
                 }
                 wait
             };
-            std::thread::sleep(wait);
+            std::thread::sleep(wait.min(std::time::Duration::from_secs(1)));
         })
         .is_err()
     {
@@ -1144,7 +1235,6 @@ impl FrameImageLease {
             Some(slot) => slot
                 .load(cancel, || {
                     if let Some(retained) = take_recent_image(key, system_budget_recent()) {
-                        crate::edge_profile::hit();
                         return Some(retained);
                     }
                     let img = decode_in_with_handoff(png, budget, cancel, false)?;
@@ -1153,7 +1243,15 @@ impl FrameImageLease {
                     }
                     Some(img)
                 }),
-            None => decode_in_with_handoff(png, budget, cancel, false),
+            None => {
+                if crate::is_cancelled(cancel) {
+                    return None;
+                }
+                // A background retained on a tight frame can fit the
+                // floating budget again before the next zoom arrives.
+                take_recent_image(key, system_budget_recent())
+                    .or_else(|| decode_in_with_handoff(png, budget, cancel, false))
+            }
         }
     }
 }
@@ -1192,9 +1290,13 @@ pub(crate) fn decode_page_bitmap(
     );
     if let (Some(before), Some(after)) = (before, crate::edge_profile::sample()) {
         let total = after.bitmap_us - before.bitmap_us;
-        if total >= 1_000 {
+        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if total >= 1_000
+            || SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 128 == 0
+        {
+            let stats = cache().diagnostics;
             log::info!(target: "tracedraw::edge_trace",
-                "bitmap source={} size={width}x{height} level={level} ready={} total_us={total} decode_us={} mip_us={} cache_wait_us={} cache_hits={}",
+                "bitmap source={} size={width}x{height} level={level} ready={} total_us={total} decode_us={} mip_us={} cache_wait_us={} cache_hits={} cache_totals={stats:?}",
                 png.buffer_id(), result.is_some(), after.decode_us - before.decode_us,
                 after.mip_us - before.mip_us, after.wait_us - before.wait_us, after.hits - before.hits);
         }
@@ -1217,7 +1319,9 @@ fn decode_page_bitmap_inner(
             let lease = slot.borrow().clone();
             match lease {
                 Some(lease) => lease.decode(png, budget, oversized, cancel),
-                None => decode_in(png, budget, cancel),
+            None if crate::is_cancelled(cancel) => None,
+            None => take_recent_image((png.buffer_id(), 0), system_budget_recent())
+                .or_else(|| decode_in(png, budget, cancel)),
             }
         });
     }
@@ -1269,11 +1373,26 @@ fn decode_level_in(png: &SharedBytes, level: u32, budget: usize, cancel: Cancel<
                 let mut cache = cache();
                 (0..level).rev().find_map(|finer| {
                     let key = (png.buffer_id(), finer);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((source, slot, at)) = &mut cache.oversized {
+                        if *source == key && at.elapsed() < idle_limit(slot_bytes(slot)) {
+                            let image = slot.get()?.as_ref()?.clone();
+                            *at = std::time::Instant::now();
+                            return Some((finer, image));
+                        }
+                    }
                     let image = cache.map.get(&key)?.slot.get()?.as_ref()?.clone();
                     cache.slot(key);
                     Some((finer, image))
                 })
             };
+            // A new zoom level can be the first request after a full
+            // resolution frame. The frame handoff lives outside the LRU.
+            #[cfg(not(target_arch = "wasm32"))]
+            let cached = cached.or_else(|| {
+                take_recent_image((png.buffer_id(), 0), system_budget_recent())
+                    .map(|image| (0, image))
+            });
             if let Some((finer, image)) = cached {
                 if image.width() == 1 && image.height() == 1 { return Some(image); }
                 return crate::edge_profile::timed(|s| &mut s.mip_us, || {
@@ -1952,6 +2071,46 @@ mod tests {
                 assert!(decode_png_at_level(&bytes[..bytes.len() / 2], &cancel, 2).is_none());
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_large_handoff_survives_a_pause_and_an_unrelated_lookup() {
+        let now = std::time::Instant::now();
+        let image = Arc::new(Pixmap::new(4, 4).unwrap());
+        let key = (12, 0);
+        let mut entry = ImageHandoff {
+            key,
+            image: image.clone(),
+            expires: now + idle_limit(549 << 20),
+        };
+        let later = now + std::time::Duration::from_secs(5);
+        let expiry = entry.expires;
+        assert!(entry.reuse((13, 0), later).is_none());
+        assert_eq!(expiry, entry.expires);
+        assert!(Arc::ptr_eq(&entry.reuse(key, later).unwrap(), &image));
+        assert!(entry.reuse(key, entry.expires).is_none());
+        assert!(!entry.safe(Some((100 << 20, 800 << 20, 2048 << 20))));
+        assert!(!entry.safe(None));
+        assert!(entry.safe(Some((1024 << 20, 1024 << 20, 2048 << 20))));
+    }
+
+    #[test]
+    fn decode_stats_separate_waiters_hits_and_evictions() {
+        let mut c = Cache::default();
+        let key = (1, 0);
+        let slot = c.lookup(key);
+        assert!(Arc::ptr_eq(&slot, &c.lookup(key)));
+        assert!(slot.ready.set(Some(Arc::new(Pixmap::new(8, 8).unwrap()))).is_ok());
+        c.decoded(key, &slot, 256);
+        assert!(Arc::ptr_eq(&slot, &c.lookup(key)));
+        let other = c.lookup((2, 0));
+        assert!(other.ready.set(Some(Arc::new(Pixmap::new(8, 8).unwrap()))).is_ok());
+        c.decoded((2, 0), &other, 256);
+        assert_eq!(c.diagnostics.ready, 1);
+        assert_eq!(c.diagnostics.joined, 1);
+        assert_eq!(c.diagnostics.misses, 2);
+        assert_eq!(c.diagnostics.evicted, 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

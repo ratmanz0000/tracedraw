@@ -111,6 +111,63 @@ fn finish_cold_mosaic(
 }
 
 #[test]
+fn deleting_one_or_several_layers_keeps_the_complete_mosaic_until_ready() {
+    static TURNS: Turns = Turns::new();
+    for count in [1, 2] {
+        let mut app = crate::app::App::headless();
+        for i in 0..count {
+            app.run(tracedraw_core::Command::AddLayer {
+                page: app.page,
+                name: format!("Temporary {i}"),
+            });
+        }
+        app.selected_layers = app.doc().pages[0].layers.iter().skip(1).map(|l| l.id).collect();
+        assert_eq!(app.selected_layers.len(), count);
+        let (ctx, mut raster, _, screen, view) = scene();
+        let doc = app.engine.shared_document();
+        raster.snapshot = Some(doc.clone());
+        raster.turns = Some(&TURNS);
+        finish_cold_mosaic(&ctx, &mut raster, &doc, screen, &view);
+        let before = app.engine.revision();
+        raster.sharp_frame.as_mut().unwrap().key.revision = before;
+        *app.raster.borrow_mut() = raster;
+        crate::ui::objects_docker::delete_current(&mut app);
+        assert_eq!(app.doc().pages[0].layers.len(), 1);
+        assert_ne!(before, app.engine.revision());
+        let mut raster = app.raster.borrow_mut();
+        raster.requested_picture.as_mut().unwrap().revision = app.engine.revision();
+        let (exact, fallback) = raster.strict_frame(&view, 1.25, screen);
+        assert!(exact.is_empty());
+        assert!(regions_cover(screen, &fallback));
+    }
+}
+
+#[test]
+fn text_background_handoff_survives_fast_edits_and_exit_without_crossing_documents() {
+    static TURNS: Turns = Turns::new();
+    let (ctx, mut raster, doc, screen, view) = scene();
+    raster.turns = Some(&TURNS);
+    finish_cold_mosaic(&ctx, &mut raster, &doc, screen, &view);
+    let mut overlay = crate::text_editing::TextEditOverlay::default();
+    let page = doc.pages[0].id;
+    assert_eq!(overlay.text_handoff(1, page, 1, false, true), None);
+    let background = 1 ^ (1u64 << 59);
+    for (revision, editing) in [(background, true), (2, true), (3, true), (4, false)] {
+        let before = overlay.text_handoff(1, page, revision, editing, true).unwrap();
+        raster.retain_across_history(before, revision);
+        raster.requested_picture.as_mut().unwrap().revision = revision;
+        let (exact, fallback) = raster.strict_frame(&view, 1.25, screen);
+        assert!(exact.is_empty());
+        assert!(regions_cover(screen, &fallback));
+        assert_eq!(overlay.text_handoff(1, page, revision, editing, true), None);
+    }
+    assert_eq!(overlay.text_handoff(1, page, 5, false, true), None);
+    assert_eq!(overlay.text_handoff(2, page, 6, true, true), None);
+    assert_eq!(overlay.text_handoff(2, page, 7, true, false), None);
+    assert_eq!(overlay.text_handoff(2, page, 8, true, true), None);
+}
+
+#[test]
 fn node_autoscroll_and_object_drag_keep_the_cold_mosaic() {
     static TURNS: Turns = Turns::new();
     let (ctx, mut raster, doc, screen, view) = scene();

@@ -2711,6 +2711,20 @@ fn apply_paragraph_members(
             }
             continue;
         }
+        // Character and word spacing, millionths of the space's width
+        // (#6938: they were skipped, and a file's spacing came back as
+        // the defaults).
+        if lk == "intercharspacing" || lk == "interwordspacing" {
+            if let Some(n) = v.num() {
+                let f = n / 1_000_000.0;
+                if lk == "intercharspacing" && f.is_finite() && f.abs() <= 20.0 {
+                    s.char_spacing = Some(f);
+                } else if lk == "interwordspacing" && f.is_finite() && (0.0..=20.0).contains(&f) {
+                    s.word_spacing = Some(f);
+                }
+            }
+            continue;
+        }
         if lk.contains("underline")
             || lk.contains("overline")
             || lk.contains("strikeout")
@@ -3235,6 +3249,79 @@ fn inline_outline(outline: &Json) -> Option<Option<tracedraw_core::Stroke>> {
         st.dash = dash_dot_spec(spec);
     }
     Some(Some(st))
+}
+
+/// A painterly brush stroke's settings in the style string of its linked
+/// group (object type 39, version 27, #6562): `painter` holds the brush
+/// (`category` and `variant`), its `size` in 1/254000 inch, its
+/// `transparency` (0 to 100) and `seed`; `outline.color` its colour.
+/// The brush is taken as the nearest of ours by its names.
+pub(crate) fn painter_outline(
+    style: &str,
+) -> Option<(tracedraw_core::Color, f64, tracedraw_core::painterly::Painterly)> {
+    use tracedraw_core::painterly::{Painterly, PainterlyBrush as B};
+    let t = style.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let json = parse_json(t)?;
+    let Json::Obj(items) = &*json else {
+        return None;
+    };
+    let Json::Obj(painter) = &items.iter().find(|(k, _)| k == "painter")?.1 else {
+        return None;
+    };
+    let get = |key: &str| painter.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let size = get("size").and_then(Json::num)? / 10_000.0;
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let text = |key: &str| match get(key) {
+        Some(Json::Str(s)) => s.to_lowercase(),
+        _ => String::new(),
+    };
+    let names = format!("{} {}", text("variant"), text("category"));
+    let brush = [
+        ("chalk", B::Chalk),
+        ("charcoal", B::Charcoal),
+        ("pastel", B::Pastel),
+        ("crayon", B::Pastel),
+        ("ink", B::InkWash),
+        ("wisp", B::InkWash),
+        ("water", B::Watercolor),
+        ("fluid", B::Watercolor),
+        ("dry", B::DryBrush),
+        ("fur", B::Fur),
+        ("hair", B::Fur),
+        ("spray", B::Spray),
+        ("air", B::Spray),
+        ("speck", B::Speckle),
+        ("splat", B::Speckle),
+        ("cloud", B::Cloud),
+        ("smoke", B::Cloud),
+        ("ribbon", B::Ribbon),
+    ]
+    .iter()
+    .find(|(word, _)| names.contains(word))
+    .map_or(B::Bristle, |(_, b)| *b);
+    let mut p = Painterly::new(brush);
+    p.transparency = get("transparency")
+        .and_then(Json::num)
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0));
+    if let Some(seed) = get("seed").and_then(Json::num).filter(|v| v.is_finite() && *v >= 0.0) {
+        p.seed = seed.min(f64::from(u32::MAX)) as u32;
+    }
+    let color = items
+        .iter()
+        .find(|(k, _)| k == "outline")
+        .and_then(|(_, o)| match o {
+            Json::Obj(o) => o.iter().find(|(k, _)| k == "color").map(|(_, v)| v),
+            _ => None,
+        })
+        .and_then(|v| match v {
+            Json::Str(spec) => parse_color_spec(spec),
+            _ => None,
+        })
+        .unwrap_or(tracedraw_core::Color::BLACK);
+    Some((color, size, p))
 }
 
 /// The dash pattern of a style string outline's `dashDotSpec` (#5608):

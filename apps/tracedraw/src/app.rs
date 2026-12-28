@@ -1119,6 +1119,10 @@ impl App {
     }
 }
 
+/// The auto-backup also runs once a drawing has had this many changes
+/// since its last one, without waiting for its minutes (#7060).
+const BACKUP_AFTER_CHANGES: u64 = 100;
+
 /// Auto-backups being written on a thread: the folder, and each file's
 /// name and the drawing's state it holds with how its write went.
 struct AutoBackupJob {
@@ -1770,9 +1774,11 @@ pub struct App {
     /// The selection's outlines flattened for Mask Outside Page, with the
     /// gathered selection and the zoom bin they were made for (see
     /// [`App::selected_outlines`]).
+    /// Only outlines truncated by the point limit depend on the window.
     #[allow(clippy::type_complexity)]
-    pub outline_cache:
-        std::cell::RefCell<Option<(std::rc::Rc<Vec<Shape>>, i32, u64, std::rc::Rc<Vec<Vec<Point>>>)>>,
+    pub outline_cache: std::cell::RefCell<
+        Option<(std::rc::Rc<Vec<Shape>>, i32, u64, std::rc::Rc<Vec<Vec<Point>>>, Option<Rect>)>,
+    >,
     /// Where the canvas began on screen when it was last drawn, so the
     /// drawing stays put in its window when the window moves (see
     /// `App::anchor_view`).
@@ -2587,6 +2593,9 @@ pub struct App {
         std::collections::HashSet<ShapeId>,
         Option<tracedraw_core::Shape>,
     )>,
+    /// The symbol being edited while a clip frame among its objects is
+    /// edited (#6916); its editing comes back when that one finishes.
+    pub symbol_edit_outer: Option<crate::ops2::SymbolEdit>,
     /// The Table tool's drag and bar choices.
     pub table_ui: crate::table_tool::TableUi,
     /// Pages chosen together in the Multipage View and the Pages panel
@@ -2834,6 +2843,10 @@ pub struct App {
     pub fill_node: Option<usize>,
     /// A font shown in the drawing while a font list points at it.
     pub live_font: Option<crate::ui::font_list::LiveFont>,
+    /// The list that shows [`Self::live_font`] was drawn this frame: a
+    /// preview whose list went away with it (the bar changed when a
+    /// click on the drawing took the selection away) ends (#7035).
+    pub live_font_seen: bool,
     /// A transparency merge mode shown on the selection while the list
     /// points at it, and the one in use before (#4469).
     pub live_merge: Option<(tracedraw_core::live::MergeMode, tracedraw_core::live::MergeMode, egui::Id)>,
@@ -2978,6 +2991,8 @@ pub struct App {
     pub quit_after_closing: bool,
     /// Close the window on the next frame.
     pub quit_now: bool,
+    #[cfg(target_os = "android")]
+    pub quit_sent: bool,
     /// Share of the drawing window's bottom row given to the page tabs
     /// (the rest is the horizontal scrollbar); set with the splitter.
     pub page_tabs_fraction: f32,
@@ -4474,6 +4489,7 @@ impl App {
             table_edit: None,
             clip_edit_shell: None,
             clip_edit_outer: Vec::new(),
+            symbol_edit_outer: None,
             table_ui: Default::default(),
             page_batch: Default::default(),
             missing_fonts: Vec::new(),
@@ -4553,6 +4569,7 @@ impl App {
             blend_rotation: 0.0,
             fill_node: None,
             live_font: None,
+            live_font_seen: false,
             live_merge: None,
             live_merge_was: None,
             live_arrow: None,
@@ -4614,6 +4631,8 @@ impl App {
             closing_all: false,
             quit_after_closing: false,
             quit_now: false,
+            #[cfg(target_os = "android")]
+            quit_sent: false,
             page_tabs_fraction: 0.45,
             page_tabs_first: 0,
             picked_pages: Vec::new(),
@@ -7510,9 +7529,20 @@ impl App {
     pub fn selected_outlines(&self) -> std::rc::Rc<Vec<Vec<Point>>> {
         let shapes = self.selected_rc();
         let bucket = crate::canvas::outline_zoom_bucket(f64::from(self.view.zoom.max(1e-6)));
+        // The part of the page in the window, when the canvas has been
+        // drawn.
+        let seen = self
+            .canvas_rect
+            .is_positive()
+            .then(|| self.view.visible_page_rect(self.canvas_rect));
         if let Ok(cache) = self.outline_cache.try_borrow() {
-            if let Some((s, z, font, lines)) = cache.as_ref() {
-                if Some(*z) == bucket && *font == self.font_generation && std::rc::Rc::ptr_eq(s, &shapes) {
+            if let Some((s, z, font, lines, good_for)) = cache.as_ref() {
+                let holds = match (good_for, seen) {
+                    (None, _) => true,
+                    (Some(g), Some(v)) => g.x0 <= v.x0 && g.y0 <= v.y0 && g.x1 >= v.x1 && g.y1 >= v.y1,
+                    (Some(_), None) => false,
+                };
+                if Some(*z) == bucket && *font == self.font_generation && std::rc::Rc::ptr_eq(s, &shapes) && holds {
                     return lines.clone();
                 }
             }
@@ -7521,7 +7551,25 @@ impl App {
         let tolerance = bucket.map_or(0.25, crate::canvas::outline_tolerance);
         let mut lines: Vec<Vec<Point>> = Vec::new();
         let mut count = 0usize;
-        'shapes: for s in shapes.iter() {
+        // The objects in or near the window first, the others after
+        // them: in selection order alone, objects far off the window
+        // used up the point limit and those in view got no outline
+        // (#6815). "Near" is half a window more on each side, so a short
+        // pan needs nothing new.
+        let near = seen.map(|v| v.inflate(v.width() * 0.5, v.height() * 0.5));
+        let in_view = |s: &Shape| match near {
+            None => true,
+            Some(n) => {
+                // A symbol instance's box is a placeholder: always in.
+                let b = s.bounds();
+                Self::holds_symbol_instance(s)
+                    || !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite())
+                    || (b.x0 <= n.x1 && b.x1 >= n.x0 && b.y0 <= n.y1 && b.y1 >= n.y0)
+            }
+        };
+        let (first, after): (Vec<&Shape>, Vec<&Shape>) = shapes.iter().partition(|s| in_view(s));
+        let mut all_in = true;
+        'shapes: for s in first.into_iter().chain(after) {
             let mut line: Vec<Point> = Vec::new();
             let mut start = None;
             let mut done = Vec::new();
@@ -7558,13 +7606,17 @@ impl App {
                 count += l.len();
                 lines.push(l);
                 if count >= SELECTED_OUTLINE_POINTS {
+                    all_in = false;
                     break 'shapes;
                 }
             }
         }
         let lines = std::rc::Rc::new(lines);
+        // With objects left out, the lines hold good while the window
+        // stays in the part looked at first.
+        let good_for = if all_in { None } else { near };
         if let (Some(bucket), Ok(mut cache)) = (bucket, self.outline_cache.try_borrow_mut()) {
-            *cache = Some((shapes, bucket, self.font_generation, lines.clone()));
+            *cache = Some((shapes, bucket, self.font_generation, lines.clone(), good_for));
         }
         lines
     }
@@ -7732,16 +7784,12 @@ impl App {
         let keep = self.edited_lines_kept(std::slice::from_ref(&cmd));
         let live_groups = self.live_groups_moved_in(&cmd);
         #[cfg(not(target_arch = "wasm32"))]
-        let visibility_revision = matches!(&cmd, Command::SetLayerVisible { .. })
+        let layer_revision = matches!(&cmd, Command::SetLayerVisible { .. } | Command::DeleteLayer { .. })
             .then(|| self.engine.revision());
         if let Err(e) = self.engine.run(&cmd) {
             self.status = format!("{}: {e}", cmd.label());
             self.repeat_refs.clear();
             return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(before) = visibility_revision.filter(|&r| r != self.engine.revision()) {
-            self.raster.borrow_mut().retain_across_history(before, self.engine.revision());
         }
         if let Some(k) = keep {
             if let Err(e) = self.engine.amend(&k) {
@@ -7795,6 +7843,10 @@ impl App {
             self.note_repeatable(Repeatable::Command(Box::new(cmd.clone())));
         }
         self.repeat_refs.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(before) = layer_revision.filter(|&r| r != self.engine.revision()) {
+            self.raster.borrow_mut().retain_across_history(before, self.engine.revision());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((old, revision, id, transform)) = move_before {
             let now = self.engine.revision();
@@ -8596,13 +8648,11 @@ impl App {
                     self.select(Vec::new());
                 }
                 let joined = self.join_candidate().map(|c| c.id);
+                // A curve of its own takes the fill and outline of new
+                // curves, as the other curve tools' do; it was always
+                // left without a fill, so a default fill never came
+                // (#7032).
                 if let Some(id) = self.add_drawn_line(path) {
-                    if joined != Some(id) {
-                        self.run(Command::SetFill {
-                            shapes: vec![id],
-                            fill: Fill::None,
-                        });
-                    }
                     self.select(vec![id]);
                     if joined != Some(id) {
                         self.add_parallel_lines(id);
@@ -9076,6 +9126,23 @@ impl App {
         self.text_align = align_val;
     }
 
+    /// Leave the text editing before an Undo. A text emptied by a Cut,
+    /// its last step, keeps its place, as the Undo gives its characters
+    /// back: finishing it took a new text away with every step it had,
+    /// the Cut among them, and the Undo then found nothing to undo or
+    /// undid an older edit (#6943).
+    pub(crate) fn leave_text_for_undo(&mut self) {
+        let cut_emptied = self.text_edit.is_some()
+            && self.engine.undo_label() == Some("Cut")
+            && self.edit_text().is_empty();
+        if cut_emptied {
+            self.ime_preedit.clear();
+            self.text_edit = None;
+        } else {
+            self.finish_text();
+        }
+    }
+
     pub fn finish_text(&mut self) {
         self.ime_preedit.clear();
         // A paragraph text frame stays when it is left empty: it is a
@@ -9257,6 +9324,10 @@ impl App {
             if self.text_selection_active() {
                 self.text_delete_forward();
             }
+        } else if self.tool == Tool::Shape && self.delete_chosen_segment() {
+            // A segment clicked on goes, as the Delete key takes it: the
+            // menu row and a key of the user's own for Delete took its end
+            // node instead (#6829).
         } else if self.nodes_chosen() {
             self.delete_selected_nodes();
         } else if !self.selected_guides.is_empty() && self.selection.is_empty() {
@@ -9272,6 +9343,12 @@ impl App {
         // With facing pages the whole spread shown is taken (#3744).
         if self.focus_shape_on_page().is_none() {
             self.adopt_whole_spread();
+        }
+        // With a group in focus, its own members, as a selection box drawn
+        // there takes them (#4600); the whole page was taken (#6985).
+        if let Some(members) = self.focus_group_members_on_page() {
+            self.select(members.iter().map(|s| s.id).collect());
+            return;
         }
         let ids = self.selectable_ids();
         self.select(ids);
@@ -9638,7 +9715,46 @@ impl App {
             let c = self.doc().find_shape(id)?;
             (o.transform.determinant().abs() > 1e-12).then(|| c.transform * o.transform.inverse())
         };
-        let steps: Vec<Option<Affine>> = shapes.iter().map(|s| step_of(s.id)).collect();
+        // A copy moved and turned about its own centre (or turned, then
+        // moved) repeats both: the next copy turns about its own centre
+        // and moves on as far again. Taken as one turn about a point of
+        // the page, the step brought every other copy back onto the
+        // original: moved left and turned half round, Duplicate went
+        // left and right in turn (#6966). With a centre of rotation of
+        // its own, the step stays a turn about that point (#2375).
+        let own_pivot = {
+            let mut copies: Vec<ShapeId> = self.last_duplicate.iter().map(|(_, c)| *c).collect();
+            copies.sort();
+            self.pivots.several.contains_key(&copies)
+        };
+        let centred = |id: ShapeId, step: Affine| -> Affine {
+            if own_pivot || self.pivots.single.contains_key(&id) {
+                return step;
+            }
+            // Only a turn (with or without a move): a scaled or skewed
+            // copy repeats as before, about the same side (#3349).
+            let [a, b, c, d, _, _] = step.as_coeffs();
+            let turn = (a - d).abs() < 1e-9 && (b + c).abs() < 1e-9 && (a * d - b * c - 1.0).abs() < 1e-9;
+            if !turn || b.abs() < 1e-12 && a > 0.0 {
+                return step;
+            }
+            let Some(c) = self.doc().find_shape(id) else {
+                return step;
+            };
+            let Some((orig, _)) = self.last_duplicate.iter().find(|(_, k)| *k == id) else {
+                return step;
+            };
+            let Some(o) = self.doc().find_shape(*orig) else {
+                return step;
+            };
+            let mid = c.local_bounds().center();
+            let moved = (c.transform * mid) - (o.transform * mid);
+            Affine::translate(moved) * step * Affine::translate(-moved)
+        };
+        let steps: Vec<Option<Affine>> = shapes
+            .iter()
+            .map(|s| step_of(s.id).map(|m| centred(s.id, m)))
+            .collect();
         // Copies made in place and not changed since: the offset (#3520).
         let untouched = |m: &Option<Affine>| {
             m.is_some_and(|m| {
@@ -10739,7 +10855,7 @@ impl App {
             return;
         }
         self.curve_steps.clear();
-        self.finish_text();
+        self.leave_text_for_undo();
         if self.undo_duplicate_deselect() {
             return;
         }
@@ -11948,6 +12064,12 @@ impl App {
         } else {
             0
         };
+        // Texts on a path go out as curves; the status says so (#6812).
+        let fitted = if cdr {
+            tracedraw_cdr::write::fitted_texts_saved_as_curves(self.engine.document())
+        } else {
+            0
+        };
         let bytes = if cdr {
             let doc = self.engine.document();
             let changed;
@@ -11973,6 +12095,9 @@ impl App {
             };
             let mut previews = cdr_previews(doc);
             previews.embed_fonts = self.cdr_embed_fonts;
+            // The rulers of a reader that opens the file show the
+            // drawing's units (#6868).
+            previews.inches = self.units == Units::Inches;
             Ok(tracedraw_cdr::write::document_to_cdr_version_with(
                 doc,
                 self.cdr_save_version(),
@@ -12033,6 +12158,13 @@ impl App {
                 "{} {}",
                 self.status,
                 crate::i18n::trf("status.saved_mesh_as_colour", &[("n", &meshes.to_string())])
+            );
+        }
+        if saved && fitted > 0 {
+            self.status = format!(
+                "{} {}",
+                self.status,
+                crate::i18n::trf("status.saved_fitted_text_as_curves", &[("n", &fitted.to_string())])
             );
         }
     }
@@ -12198,7 +12330,13 @@ impl App {
         }
         let due = std::time::Duration::from_secs(u64::from(b.minutes.max(1)) * 60);
         let last = *self.last_auto_backup.get_or_insert(now);
-        if now.duration_since(last) < due {
+        let since = now.duration_since(last);
+        // Not by the clock alone: after many changes too, so a long
+        // interval does not leave an hour's drawing with no copy (#7060).
+        // Never more often than once a minute.
+        let many_changes = since >= std::time::Duration::from_secs(60)
+            && self.changes_since_backup() >= BACKUP_AFTER_CHANGES;
+        if since < due && !many_changes {
             return false;
         }
         self.last_auto_backup = Some(now);
@@ -12209,6 +12347,47 @@ impl App {
         if crate::files::WEB {
             return self.write_backups_now(&dir);
         }
+        self.start_backup_job(dir);
+        false
+    }
+
+    /// How many changes the active drawing has had since its last
+    /// auto-backup (since it was opened, with none yet); 0 when it has
+    /// no unsaved changes.
+    fn changes_since_backup(&self) -> u64 {
+        if !self.has_document() || !self.engine.is_dirty() {
+            return 0;
+        }
+        let (instance, revision) = (self.engine.instance(), self.engine.revision());
+        match self.backed_up.get(&self.backup_file(None)) {
+            Some((i, r)) if *i == instance => revision.saturating_sub(*r),
+            _ => revision,
+        }
+    }
+
+    /// A command that may take long on a large selection is about to
+    /// run (Weld, Create Boundary and the other Combine Shapes commands
+    /// on ten objects or more): the drawings with unsaved changes are
+    /// backed up now, whatever the clock says, on the auto-backup's
+    /// thread, so the command does not wait for it. Should the program
+    /// stop in the command, what comes back is the drawing as it was
+    /// just before it, not as it was minutes ago (#7060).
+    pub fn backup_before_heavy(&mut self) {
+        // A browser writes on the spot, which would hold the command up.
+        if !self.settings.backup.auto || crate::files::WEB || self.auto_backup_job.is_some() {
+            return;
+        }
+        let Some(dir) = self.auto_backup_dir() else {
+            return;
+        };
+        if self.start_backup_job(dir) {
+            self.last_auto_backup = Some(web_time::Instant::now());
+        }
+    }
+
+    /// Start writing the due auto-backups into `dir` on a thread. True
+    /// when there was one to write and the thread started.
+    fn start_backup_job(&mut self, dir: PathBuf) -> bool {
         // Copies of the drawings (pictures are shared, not copied) go to
         // a thread that writes them as they are made, so the window does
         // not stop while a large drawing is written.
@@ -12219,6 +12398,14 @@ impl App {
             .collect();
         if jobs.is_empty() {
             return false;
+        }
+        // The session's record names the files before they are written:
+        // if the program stops before this thread is heard from again,
+        // the copies it wrote are still found at the next start.
+        if let Some(s) = self.session.as_mut().filter(|s| s.dir() == dir) {
+            for (name, _, _) in &jobs {
+                s.wrote(name, crate::recovery::now_secs());
+            }
         }
         let to = dir.clone();
         let thread = std::thread::Builder::new()
@@ -12232,10 +12419,15 @@ impl App {
                     .collect()
             });
         match thread {
-            Ok(thread) => self.auto_backup_job = Some(AutoBackupJob { dir, thread }),
-            Err(e) => log::warn!("auto-backup not started: {e}"),
+            Ok(thread) => {
+                self.auto_backup_job = Some(AutoBackupJob { dir, thread });
+                true
+            }
+            Err(e) => {
+                log::warn!("auto-backup not started: {e}");
+                false
+            }
         }
-        false
     }
 
     /// The auto-backup folder: Options > Save's or the default one; in a
@@ -14337,6 +14529,26 @@ impl App {
             contents,
         });
         let new = self.doc().pages.iter().position(|p| !old.contains(&p.id));
+        // A copy of a page with the name every page gets by its place
+        // ("Page 1") is named by its own place too, and the pages after
+        // it follow (#6867: it was "Page 1 (copy)").
+        if let Some(i) = new {
+            let copy = &self.doc().pages[i];
+            let automatic = copy
+                .name
+                .strip_suffix(" (copy)")
+                .and_then(crate::page_names::default_name_pattern);
+            if let Some(pattern) = automatic {
+                let cmd = Command::RenamePage {
+                    page: copy.id,
+                    name: pattern.replace("{n}", &(i + 1).to_string()),
+                };
+                if let Err(e) = self.engine.amend_batch("Duplicate Page", &[cmd]) {
+                    self.status = e.to_string();
+                }
+                self.renumber_default_pages();
+            }
+        }
         if let Some(i) = new.filter(|_| contents && self.engine.revision() != revision) {
             let id = self.doc().pages[i].id;
             let cmds = self.relink_page_copies(&originals, &self.page_shapes(id));
@@ -15030,6 +15242,8 @@ pub(crate) fn cdr_previews(doc: &tracedraw_core::Document) -> tracedraw_cdr::wri
         // Paragraph text goes out as lines: the other program hung on
         // TraceDraw's paragraph frames (#1698).
         paragraph_frames: false,
+        // The caller sets the drawing's units (#6868).
+        inches: false,
     }
 }
 
@@ -15431,6 +15645,39 @@ mod tests {
         assert_eq!(app.doc().pages[0].size, Size::new(123.0, 456.0));
     }
 
+    /// #6867: a copy of a page with its number name is numbered by its
+    /// place, and the pages after it with number names follow; a page
+    /// named otherwise keeps its name; one undo step.
+    #[test]
+    fn a_duplicated_page_is_numbered_by_its_place() {
+        crate::i18n::set_language("en");
+        let mut app = App::headless();
+        let size = app.page_size();
+        for _ in 0..2 {
+            let cmd = app.localized_page(size);
+            app.run(cmd);
+        }
+        let named = |app: &App| -> Vec<String> { app.doc().pages.iter().map(|p| p.name.clone()).collect() };
+        let third = app.doc().pages[2].id;
+        app.run(Command::RenamePage { page: third, name: "Cover".into() });
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Cover"]);
+        app.goto_page(0);
+        let steps = app.engine.history_labels().0.len();
+        app.duplicate_page(false, true);
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Page 3", "Cover"]);
+        assert_eq!(app.page_index(), 1);
+        app.goto_page(0);
+        app.duplicate_page(true, false);
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Page 3", "Page 4", "Cover"]);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 2);
+        app.engine.undo().unwrap();
+        assert_eq!(named(&app), ["Page 1", "Page 2", "Page 3", "Cover"]);
+        // A page of another name: the copy keeps the copy name.
+        app.goto_page(3);
+        app.duplicate_page(false, false);
+        assert_eq!(app.doc().pages[4].name, "Cover (copy)");
+    }
+
     /// #5612: a copy of an object picked inside a clip frame (Duplicate,
     /// or a drag dropped as a copy) stays among the frame's contents,
     /// where the copy shows moved by the offset; a copy of the frame
@@ -15763,7 +16010,9 @@ mod tests {
         app.select(vec![a]);
         app.duplicate_in_place();
         let b = app.selection[0];
+        // Turned about a centre of rotation moved out of the copy.
         let pivot = Point::new(30.0, 5.0);
+        app.set_pivot(pivot);
         let turn = Affine::translate(pivot.to_vec2())
             * Affine::rotate(30f64.to_radians())
             * Affine::translate(-pivot.to_vec2());
@@ -15782,6 +16031,36 @@ mod tests {
         let d = app.selection[0];
         let off = t(&app, d) * t(&app, a).inverse();
         assert!((off.translation() - Vec2::new(5.0, 5.0)).hypot() < 1e-9, "{off:?}");
+    }
+
+    /// The reporter's steps (#6966): a copy made in place (+), moved left
+    /// and turned half round. Each Duplicate after it goes on left, turned
+    /// half round again; taken as one turn about a point between the two,
+    /// every other copy came back onto the original.
+    #[test]
+    fn a_copy_moved_and_turned_half_round_repeats_along_a_line() {
+        let mut app = App::headless();
+        let a = app
+            .new_shape(ShapeKind::Rect {
+                rect: Rect::new(100.0, 0.0, 110.0, 20.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        app.select(vec![a]);
+        app.duplicate_in_place();
+        app.transform_selection(Affine::translate((-30.0, 0.0)));
+        let c = app.doc().find_shape(app.selection[0]).expect("copy").bounds().center();
+        app.transform_selection(
+            Affine::translate(c.to_vec2()) * Affine::rotate(std::f64::consts::PI) * Affine::translate(-c.to_vec2()),
+        );
+        let mid = |app: &App| app.doc().find_shape(app.selection[0]).expect("copy").bounds().center();
+        for k in 2..5 {
+            app.duplicate();
+            let m = mid(&app);
+            assert!((m.x - (105.0 - 30.0 * f64::from(k))).abs() < 1e-6, "copy {k} at {m:?}");
+            assert!((m.y - 10.0).abs() < 1e-6, "{m:?}");
+        }
     }
 
     /// The reporter's steps (#1494): Duplicate leaves the copy on the
@@ -17912,6 +18191,81 @@ mod tests {
             backups: vec![path],
         }]);
         assert_eq!(back.doc().title, "שָׁלוֹם");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #7060: a Combine Shapes command on many objects is given a
+    /// recovery copy of the drawing first, whatever the auto-backup's
+    /// minutes, and the session's record names it at once, so it is found
+    /// even if the program never gets back from the command.
+    #[test]
+    fn a_heavy_shaping_command_backs_the_drawing_up_first() {
+        let dir =
+            std::env::temp_dir().join(format!("tracedraw-heavy-{}", crate::recovery::new_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::headless();
+        app.settings.backup.auto_dir = Some(dir.clone());
+        app.settings.backup.minutes = 20;
+        app.session_tick(crate::recovery::now_secs());
+        assert!(!app.auto_backup_tick(web_time::Instant::now()));
+        let ids: Vec<ShapeId> = (0..12)
+            .map(|i| {
+                let x = 6.0 * f64::from(i);
+                rect_shape(&mut app, Rect::new(x, 0.0, x + 10.0, 10.0), true)
+            })
+            .collect();
+        // A few objects: no copy.
+        app.select(ids[..3].to_vec());
+        app.shaping(crate::ops::Shaping::Intersect);
+        assert!(app.auto_backup_job.is_none());
+        app.undo();
+        app.select(ids);
+        app.shaping(crate::ops::Shaping::Weld);
+        let marker = app.session.as_ref().expect("a session").marker();
+        let record = std::fs::read_to_string(&marker).expect("the session's record");
+        assert!(record.contains("AutoBackup_of_"), "{record}");
+        assert!(app.finish_auto_backup(true), "a copy was written");
+        let copy = app
+            .session
+            .as_ref()
+            .and_then(|s| s.backups().first().cloned())
+            .expect("a backup");
+        let back = std::fs::read(dir.join(copy)).expect("the copy");
+        let doc = tracedraw_core::Document::from_tdraw_bytes(&back).expect("a drawing");
+        // The drawing as it was before the weld: its twelve rectangles.
+        assert_eq!(doc.pages[0].layers.iter().map(|l| l.shapes.len()).sum::<usize>(), 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #7060: with a long interval set, the auto-backup also runs once
+    /// the drawing has had many changes, a minute or more after the last.
+    #[test]
+    fn many_changes_bring_the_auto_backup_forward() {
+        let dir =
+            std::env::temp_dir().join(format!("tracedraw-changes-{}", crate::recovery::new_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::headless();
+        app.settings.backup.auto_dir = Some(dir.clone());
+        app.settings.backup.minutes = 20;
+        let t0 = web_time::Instant::now();
+        let at = |secs: u64| t0 + std::time::Duration::from_secs(secs);
+        assert!(!app.auto_backup_tick(t0));
+        for i in 0..5 {
+            rect_shape(&mut app, Rect::new(0.0, 0.0, 10.0 + f64::from(i), 10.0), true);
+        }
+        // A few changes: only the clock counts.
+        app.auto_backup_tick(at(61));
+        assert!(app.auto_backup_job.is_none());
+        while app.changes_since_backup() < BACKUP_AFTER_CHANGES {
+            rect_shape(&mut app, Rect::new(0.0, 0.0, 10.0, 10.0), true);
+        }
+        // Not within a minute of the last look at the clock.
+        app.auto_backup_tick(at(30));
+        assert!(app.auto_backup_job.is_none());
+        app.auto_backup_tick(at(61));
+        assert!(app.auto_backup_job.is_some(), "started by the changes");
+        assert!(app.finish_auto_backup(true));
+        assert_eq!(app.changes_since_backup(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

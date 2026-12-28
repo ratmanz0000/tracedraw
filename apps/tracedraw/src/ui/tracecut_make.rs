@@ -6,7 +6,7 @@ use crate::app::Units;
 use crate::i18n::tr;
 use crate::tracecut::{ToolId, TraceCutState};
 use crate::ui::tips::RichTip;
-use crate::ui::tracecut::{length, row};
+use crate::ui::tracecut::{choice, length, row};
 use egui::Ui;
 use tracedraw_tracecut::boxes::{self, Sizes};
 use tracedraw_tracecut::eyelets::{self, Along};
@@ -26,25 +26,6 @@ fn whole(ui: &mut Ui, v: &mut u32, range: (u32, u32), tip: &str) {
     if r.changed() && x.is_finite() {
         *v = x.round().clamp(f64::from(range.0), f64::from(range.1)) as u32;
     }
-}
-
-/// A list of `options`, each named by its i18n key.
-fn choice<T: PartialEq + Copy>(ui: &mut Ui, id: &str, v: &mut T, options: &[(T, &str)], tip: &str) {
-    let shown = options
-        .iter()
-        .find(|(o, _)| o == v)
-        .map(|(_, k)| tr(k))
-        .unwrap_or_default();
-    crate::ui::keynav::ComboBox::from_id_salt(("tracecut", id))
-        .selected_text(shown)
-        .width(200.0)
-        .show_ui(ui, |ui| {
-            for (o, k) in options {
-                ui.selectable_value(v, *o, tr(k));
-            }
-        })
-        .response
-        .rich_tip(crate::ui::tips::keyed(tip));
 }
 
 /// Box Maker: the sizes, the material, the fingers and the layout.

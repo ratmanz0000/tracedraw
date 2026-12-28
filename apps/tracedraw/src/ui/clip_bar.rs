@@ -108,8 +108,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                             app.select_clip_contents(clip);
                         }
                         if button(ui, "clip.extract") {
-                            app.extract_keeping_frame(clip);
-                            app.select(vec![clip]);
+                            extract(app, clip);
                         }
                         let locked = app.clip_frame_locked(clip);
                         if ui
@@ -183,6 +182,41 @@ fn finish_button(app: &mut App, ui: &mut egui::Ui) {
     if finish.clicked() {
         app.finish_clip_frame_edit();
     }
+}
+
+/// Extract through the menu command so the freed contents stay selected.
+fn extract(app: &mut App, clip: tracedraw_core::ShapeId) {
+    app.select(vec![clip]);
+    app.extract_clip_contents();
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::*;
+    use tracedraw_core::geometry::Rect;
+    use tracedraw_core::{Command, Shape};
+
+    /// #7050: Extract Contents on the bar leaves the contents selected,
+    /// as the menu and the right-click menu do; it selected the frame.
+    #[test]
+    fn the_bars_extract_leaves_the_contents_selected() {
+        let mut app = App::headless();
+        let layer = app.active_layer().unwrap();
+        let add = |app: &mut App, r: Rect| {
+            let id = app.engine.new_shape_id();
+            let s = Shape::new(id, ShapeKind::Rect { rect: r, radius: 0.0, corners: None });
+            app.run(Command::AddShape { layer, shape: s });
+            id
+        };
+        let frame = add(&mut app, Rect::new(0.0, 0.0, 40.0, 40.0));
+        let inside = add(&mut app, Rect::new(5.0, 5.0, 20.0, 20.0));
+        app.place_inside(vec![inside], frame);
+        let clip = app.doc().top_level_of(inside).expect("a clip frame");
+        extract(&mut app, clip);
+        assert_eq!(app.selection, vec![inside]);
+        assert!(app.clip_frame_is_empty(clip));
+    }
+
 }
 
 /// Cancel beside Finish on the bar while a symbol is edited on its

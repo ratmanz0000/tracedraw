@@ -1928,6 +1928,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayro-ccitt"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+
+[[package]]
+name = "hayro-jbig2"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+dependencies = [
+ "hayro-ccitt",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4926,7 +4941,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "tracedraw"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -4999,7 +5014,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cdr"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -5016,7 +5031,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cdr-format"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "flate2",
  "log",
@@ -5027,7 +5042,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-cli"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "env_logger",
  "flate2",
@@ -5044,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-core"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -5060,7 +5075,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-io"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -5071,6 +5086,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
+ "hayro-jbig2",
  "image",
  "kurbo",
  "lopdf",
@@ -5095,7 +5111,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-render"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "flate2",
  "log",
@@ -5109,7 +5125,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-text"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "encoding_rs",
  "fontconfig-parser",
@@ -5126,7 +5142,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-thumbnailer"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "tiny-skia",
  "tracedraw-cdr",
@@ -5139,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-tracecut"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "serde",
  "tracedraw-core",
@@ -5147,14 +5163,14 @@ dependencies = [
 
 [[package]]
 name = "tracedraw-vba"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "boa_engine",
 ]
 
 [[package]]
 name = "tracedraw-vba-project"
-version = "0.60.2"
+version = "0.64.0+extreme"
 dependencies = [
  "cfb",
  "chardetng",

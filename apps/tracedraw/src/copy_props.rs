@@ -261,6 +261,19 @@ pub fn with_character_format(span: &TextSpan, from: &TextSpan) -> TextSpan {
     }
 }
 
+/// [`with_character_format`] with the size the text shows: `ratio` is
+/// how much larger the source text shows than the target (their
+/// transformations' scales). A text scaled with the Pick tool keeps its
+/// font size and shows larger, so the bare font size gave the target the
+/// size the source had before it was scaled (#7036).
+pub fn with_shown_character_format(span: &TextSpan, from: &TextSpan, ratio: f64) -> TextSpan {
+    let mut out = with_character_format(span, from);
+    if ratio.is_finite() && ratio > 1e-9 && (ratio - 1.0).abs() > 1e-9 {
+        out.size_pt = (from.size_pt * ratio * 1000.0).round() / 1000.0;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

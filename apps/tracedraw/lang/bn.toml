@@ -4702,6 +4702,7 @@ status.saved = "সংরক্ষিত {p}"
 status.saving = "{p} সংরক্ষণ করা হচ্ছে…" # mt
 status.saved_selection = "নির্বাচন {p}-এ সংরক্ষিত হয়েছে" # mt
 status.saved_mesh_as_colour = "{n}টি মেশ ফিল .cdr ফাইলে প্রতিটি একটি রঙ হিসেবে গেছে: TraceDraw-এর সংরক্ষিত .cdr ফাইলে এখনও মেশ ফিল থাকে না।" # mt
+status.saved_fitted_text_as_curves = "পথের উপর {n}টি টেক্সট .cdr ফাইলে বক্ররেখা হিসেবে গেছে: TraceDraw-এর সংরক্ষিত .cdr ফাইলে পথের উপর টেক্সট এখনও সম্পাদনযোগ্য থাকে না।" # mt
 status.saved_template = "টেমপ্লেট সংরক্ষিত {p}"
 status.script_done = "স্ক্রিপ্ট সম্পন্ন"
 status.script_error = "স্ক্রিপ্ট ত্রুটি: {e}"

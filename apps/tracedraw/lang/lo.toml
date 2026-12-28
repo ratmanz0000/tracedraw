@@ -4712,6 +4712,7 @@ status.saved = "ບັນທຶກແລ້ວ {p}"
 status.saving = "ກຳລັງບັນທຶກ {p}…" # mt
 status.saved_selection = "ບັນທຶກສິ່ງທີ່ເລືອກໄປທີ່ {p} ແລ້ວ" # mt
 status.saved_mesh_as_colour = "ການຕື່ມສີແບບຕາໜ່າງ {n} ອັນຖືກບັນທຶກລົງໃນໄຟລ໌ .cdr ເປັນສີດຽວແຕ່ລະອັນ: ໄຟລ໌ .cdr ທີ່ບັນທຶກໂດຍ TraceDraw ຍັງບໍ່ຮອງຮັບການຕື່ມສີແບບຕາໜ່າງ." # mt
+status.saved_fitted_text_as_curves = "ຂໍ້ຄວາມເທິງເສັ້ນທາງ {n} ອັນຖືກບັນທຶກລົງໃນໄຟລ໌ .cdr ເປັນເສັ້ນໂຄ້ງ: ໄຟລ໌ .cdr ທີ່ບັນທຶກໂດຍ TraceDraw ຍັງບໍ່ຮັກສາຂໍ້ຄວາມເທິງເສັ້ນທາງໃຫ້ແກ້ໄຂໄດ້." # mt
 status.saved_template = "ບັນທຶກແມ່ແບບແລ້ວ {p}"
 status.script_done = "ສະຄຣິບເຮັດວຽກສໍາເລັດແລ້ວ"
 status.script_error = "ຂໍ້ຜິດພາດຂອງສະຄຣິບ: {e}"

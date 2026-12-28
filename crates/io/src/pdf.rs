@@ -552,6 +552,14 @@ fn color_op_in(c: Color, fill: bool, cmyk_only: bool) -> String {
     }
 }
 
+/// How much a colour of a transparency mask lets through, 0..1: the
+/// luminance of its screen colour, weighed as the drawing window weighs
+/// it.
+fn mask_value(c: Color) -> f64 {
+    let [r, g, b] = c.to_rgb8();
+    ((0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0).clamp(0.0, 1.0)
+}
+
 fn color_array(c: Color, cmyk_only: bool) -> String {
     if cmyk_only {
         if let Color::Cmyk { c, m, y, k } = c.convert_to("CMYK") {
@@ -575,6 +583,11 @@ fn color_array(c: Color, cmyk_only: bool) -> String {
 
 struct PageWriter<'a> {
     content: String,
+    /// A soft mask is being painted: its colours go out as the luminance
+    /// the drawing window masks by, in DeviceGray. Converted to inks as
+    /// colours are, a dark grey of a mask became 100% black, that is
+    /// fully clear (#7028).
+    mask: bool,
     pdf: &'a mut Pdf,
     shadings: Vec<(String, usize)>,
     /// The tiling patterns this page uses (resource name, object).
@@ -784,7 +797,11 @@ impl PageWriter<'_> {
         match fill {
             Fill::None => {}
             Fill::Solid(c) => {
-                let op = self.color_op(*c, true);
+                let op = if self.mask {
+                    format!("{} g", f(mask_value(*c)))
+                } else {
+                    self.color_op(*c, true)
+                };
                 let _ = writeln!(self.content, "{op}");
                 self.path_ops(path);
                 let _ = writeln!(self.content, "{fill_op}");
@@ -793,10 +810,14 @@ impl PageWriter<'_> {
                 let cmyk = self.pdf.cmyk_only || print_colours_only(ft);
                 let mut space = if cmyk { "/DeviceCMYK" } else { "/DeviceRGB" }.to_string();
                 let mut func = String::new();
+                if self.mask {
+                    space = "/DeviceGray".into();
+                    func = stitching_function_with(ft, &|c| format!("[{}]", f(mask_value(c))));
+                }
                 // Tints of one spot ink (to white or another tint): a
                 // shading on the ink's own separation, so it prints on
                 // the ink's plate; it went in as its process stand-in.
-                if let Some(ink) = one_spot_ink(ft) {
+                if let Some(ink) = one_spot_ink(ft).filter(|_| !self.mask) {
                     if let Some(id) = self.spot_space(ink) {
                         space = format!("{id} 0 R");
                         func = stitching_function_with(ft, &|c| format!("[{}]", f(spot_tint(c))));
@@ -1648,7 +1669,9 @@ impl PageWriter<'_> {
         } else {
             tracedraw_core::geometry::rect_path(area, 0.0)
         };
+        let was = std::mem::replace(&mut self.mask, true);
         self.paint_area(mask, &path, bounds, true, transform);
+        self.mask = was;
         let body = std::mem::replace(&mut self.content, saved);
         let res = resource_dict(
             &self.shadings,
@@ -1659,12 +1682,11 @@ impl PageWriter<'_> {
             &self.images,
         );
         let dict = format!(
-            "/Type /XObject /Subtype /Form /BBox [{} {} {} {}] /Group << /S /Transparency /CS {} >> /Resources {res}",
+            "/Type /XObject /Subtype /Form /BBox [{} {} {} {}] /Group << /S /Transparency /CS /DeviceGray >> /Resources {res}",
             f(area.x0 * MM_PT),
             f(area.y0 * MM_PT),
             f(area.x1 * MM_PT),
             f(area.y1 * MM_PT),
-            self.pdf.color_space()
         );
         let form = if self.pdf.images.compress_content {
             let data = flate(body.as_bytes());
@@ -3121,6 +3143,7 @@ pub fn document_to_pdf_report(doc: &Document, opts: &PdfOptions) -> (Vec<u8>, Pd
         };
         let mut w = PageWriter {
             content: String::new(),
+            mask: false,
             pdf: &mut pdf,
             shadings: Vec::new(),
             patterns: Vec::new(),
@@ -4464,6 +4487,44 @@ mod tests {
         let flat = crate::svg::tests::doc_with_targeted_transparency(2);
         let text = String::from_utf8_lossy(&document_to_pdf(&flat)).into_owned();
         assert!(!text.contains("/SMask << /S /Luminosity"), "{text}");
+    }
+
+    /// #7028: a fountain transparency of dark greys (a faint object) went
+    /// into the mask as inks, and a grey of 12% came out as 100% black,
+    /// which clears the object completely: the PDF lost it. The mask
+    /// paints each grey's value in DeviceGray, as the drawing window
+    /// masks by it, in plain and CMYK files alike.
+    #[test]
+    fn a_soft_mask_of_dark_greys_keeps_their_values() {
+        let mut doc = crate::svg::tests::doc_with_targeted_transparency(2);
+        let layer = doc.pages[0].layers[0].id;
+        let s = &mut doc.layer_mut(layer).unwrap().shapes[0];
+        s.effects = vec![tracedraw_core::live::Effect::Transparency {
+            mask: Fill::Fountain(tracedraw_core::Fountain::two(
+                FountainKind::Linear,
+                Color::Gray { v: 0.12 },
+                Color::Gray { v: 0.6 },
+                0.0,
+            )),
+            merge: tracedraw_core::live::MergeMode::Normal,
+            target: 2,
+        }];
+        for standard in [PdfStandard::None, PdfStandard::X4] {
+            let opts = PdfOptions {
+                standard,
+                ..Default::default()
+            };
+            let text = String::from_utf8_lossy(&document_to_pdf_with(&doc, &opts)).into_owned();
+            assert!(
+                text.contains("/ShadingType 2 /ColorSpace /DeviceGray"),
+                "{standard:?}: {text}"
+            );
+            assert!(text.contains("/C0 [0.1216] /C1 [0.6]") || text.contains("/C0 [0.12] /C1 [0.6]"), "{standard:?}: {text}");
+            assert!(
+                text.contains("/Group << /S /Transparency /CS /DeviceGray >>"),
+                "{standard:?}: {text}"
+            );
+        }
     }
 
     /// d#2596: a see-through object with a drop shadow fades as one
@@ -6483,6 +6544,7 @@ pub(crate) mod text_tests {
         };
         let mut w = PageWriter {
             content: String::new(),
+            mask: false,
             pdf: &mut pdf,
             shadings: Vec::new(),
             patterns: Vec::new(),

@@ -325,6 +325,8 @@ mod shadow_split_tests;
 mod shape_builder;
 mod shape_tool;
 #[cfg(test)]
+mod crossing_curves_tests;
+#[cfg(test)]
 mod shaping_tests;
 mod shelf;
 mod shortcuts;
@@ -1520,3 +1522,6 @@ impl eframe::App for Shell {
         }
     }
 }
+
+/// Fork label shared by the native and egui splash screens and About.
+pub(crate) const EXTREME_VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " Экстрим");

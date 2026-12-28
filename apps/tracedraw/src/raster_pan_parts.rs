@@ -364,7 +364,16 @@ impl Raster {
                 self.pan_fragments.push(p);
             }
         }
-        // Keep only the most recent interrupted areas outside the active view.
+        self.trim_pan_fragments();
+    }
+
+    pub(super) fn trim_pan_fragments(&mut self) {
+        let limit = match self.retention_budget {
+            RetentionBudget::Critical => 0,
+            RetentionBudget::Reduced => 8 << 20,
+            RetentionBudget::Spacious => 64 << 20,
+            _ => (KEPT_TEXTURE_BYTES / 3) as usize,
+        };
         let mut bytes = 0usize;
         let count = self
             .pan_fragments
@@ -373,10 +382,15 @@ impl Raster {
             .take(ZOOM_BAND_LIMIT)
             .take_while(|p| {
                 bytes = bytes.saturating_add(p.pixels.pixels.len().saturating_mul(8));
-                bytes <= (KEPT_TEXTURE_BYTES / 3) as usize
+                bytes <= limit
             })
             .count();
-        self.pan_fragments.drain(..self.pan_fragments.len() - count);
+        let removed = self.pan_fragments.len() - count;
+        if removed > 0 && edge_trace_enabled() {
+            self.edge_trace.fragment_evictions += removed as u64;
+            log::info!(target: "tracedraw::edge_trace", "fragment evictions={removed} limit={limit}");
+        }
+        self.pan_fragments.drain(..removed);
     }
 
     pub(super) fn commit_pan_parts(

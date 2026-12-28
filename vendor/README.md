@@ -536,6 +536,16 @@ change marked `TraceDraw:` in a comment.
   (#5889). The character comes as a key event with an unknown key and
   only its text, so it types and never runs a shortcut; surrogate pairs
   are joined and control characters left out.
+- Change: Windows, a `WM_CHAR` of a backspace (0x08) that no key press
+  came before is a press and release of Backspace
+  (`platform_impl/windows/keyboard.rs`, `orphan_backspace`), as a system
+  edit box takes it. The typing programs of #5889 take a letter back so
+  to put a vowel sign or half letter in its place; it was left out as a
+  control character and the letters stayed in keyed order (#6427).
+- Change: Windows, such a backspace character that comes within 50 ms
+  of a press of Backspace is that press's own translation, come in after
+  one the typing program posted for it: it is left out, so the press
+  takes back one letter, not two (`back_down` in `keyboard.rs`, #6894).
 
 ## Kurbo Extreme 0.13.1
 

@@ -4702,6 +4702,7 @@ status.saved = "Disimpan {p}"
 status.saving = "Menyimpan {p}…" # mt
 status.saved_selection = "Pilihan disimpan ke {p}" # mt
 status.saved_mesh_as_colour = "{n} isian jaring masuk ke berkas .cdr sebagai satu warna masing-masing: berkas .cdr yang disimpan TraceDraw belum memuat isian jaring." # mt
+status.saved_fitted_text_as_curves = "{n} teks pada jalur masuk ke berkas .cdr sebagai kurva: berkas .cdr yang disimpan TraceDraw belum menjaga teks pada jalur tetap dapat diedit." # mt
 status.saved_template = "Templat disimpan {p}"
 status.script_done = "Skrip selesai"
 status.script_error = "Kesalahan skrip: {e}"

@@ -231,7 +231,10 @@ enum Look {
 /// The label an object shows: its name, else what it is.
 pub fn object_label(s: &Shape) -> String {
     match s.name.as_deref().map(str::trim) {
-        Some(n) if !n.is_empty() => n.to_string(),
+        Some(n) if !n.is_empty() => match automatic_name_key(n) {
+            Some(key) => tr(key),
+            None => n.to_string(),
+        },
         _ => {
             let kind = match &s.kind {
                 // A bitmap shows its colour mode too, as in the status
@@ -247,6 +250,17 @@ pub fn object_label(s: &Shape) -> String {
             };
             crate::ui::dockers::tagged_kind(s, kind)
         }
+    }
+}
+
+/// The text key of a name the program gave by itself. Such a name is
+/// stored in English so that the file reads the same everywhere; the
+/// row shows it in the language of the interface (#7062).
+fn automatic_name_key(name: &str) -> Option<&'static str> {
+    match name {
+        "Area Fill" => Some("tool.area_fill"),
+        "Outline" => Some("docker.outline"),
+        _ => None,
     }
 }
 
@@ -2253,6 +2267,11 @@ pub(crate) fn open_row_menu(app: &mut App, id: ShapeId, pos: Pos2) {
             app.context_docker = None;
             return;
         }
+    }
+    if on_closed_layer(app, id) {
+        app.context_menu = None;
+        app.context_docker = None;
+        return;
     }
     let Some(s) = app.doc().find_shape(id) else {
         return;
@@ -4658,7 +4677,14 @@ fn delete_layer(app: &mut App, layer: LayerId) {
         }
     }
     if app.engine.revision() != revision {
+        #[cfg(not(target_arch = "wasm32"))]
+        let before_flow = app.engine.revision();
         app.amend_flow("Delete Layer", flow);
+        // A batch bypasses App::run, and reflow can advance the revision again.
+        #[cfg(not(target_arch = "wasm32"))]
+        if aimed.len() > 1 || before_flow != app.engine.revision() {
+            app.raster.borrow_mut().retain_across_history(revision, app.engine.revision());
+        }
     }
     let keep: Vec<LayerId> = app
         .selected_layers
@@ -4673,6 +4699,15 @@ fn delete_layer(app: &mut App, layer: LayerId) {
     {
         app.picked_layer = app.selected_layers.last().copied();
     }
+}
+
+/// Whether the object `id` is on a hidden or locked layer: out of reach
+/// from its row as on the drawing (#6931), as the layer's own commands
+/// leave it (#6226).
+fn on_closed_layer(app: &App, id: ShapeId) -> bool {
+    layer_holding(app, id)
+        .and_then(|l| app.doc().layer(l).ok())
+        .is_some_and(|l| !l.visible || l.locked)
 }
 
 /// The layer holding `id` (inside groups too).
@@ -5132,7 +5167,17 @@ fn frees_clip_contents(app: &App, ids: &[ShapeId], drop: RowDrop) -> bool {
         return false;
     };
     let contents = app.clip_edit_contents();
-    if ids.is_empty() || !ids.iter().all(|id| contents.contains(id)) {
+    // An object of the contents, or one in a group among them (dragged
+    // out of the group and the clip frame at once).
+    let inside = |id: &ShapeId| {
+        contents.contains(id)
+            || app
+                .doc()
+                .ancestors(*id)
+                .iter()
+                .any(|a| contents.contains(a))
+    };
+    if ids.is_empty() || !ids.iter().all(inside) {
         return false;
     }
     let out = |id: ShapeId| id == *frame || outside.contains(&id);
@@ -5205,6 +5250,7 @@ fn clip_rows(app: &mut App, ids: &[ShapeId], frame: ShapeId) {
 /// the object can be moved, edited and put in another order among the
 /// contents, and the object is selected. False when `id` is in no
 /// PowerClip.
+#[cfg(test)]
 fn select_clip_content(app: &mut App, id: ShapeId) -> bool {
     if !enter_clip_content(app, id) {
         return false;
@@ -5216,6 +5262,10 @@ fn select_clip_content(app: &mut App, id: ShapeId) -> bool {
 }
 
 fn enter_clip_content(app: &mut App, id: ShapeId) -> bool {
+    enter_clip_content_for_drag(app, id, false)
+}
+
+fn enter_clip_content_for_drag(app: &mut App, id: ShapeId, dragged: bool) -> bool {
     // Into each clip frame on the way to the object, outermost first: a
     // content of a clip frame inside another is reached through both
     // (#4110: only the innermost one was looked at, and editing it while
@@ -5235,7 +5285,7 @@ fn enter_clip_content(app: &mut App, id: ShapeId) -> bool {
         let next_is_clip = doc
             .find_shape(next)
             .is_some_and(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }));
-        if !in_contents || doc.shape(top).is_err() || (next != id && !next_is_clip) {
+        if !in_contents || doc.shape(top).is_err() || (next != id && !next_is_clip && !dragged) {
             break;
         }
         app.select(vec![top]);
@@ -5417,7 +5467,12 @@ fn drag_rows(
         // chosen, as a click on its row does, and then it is dropped, so
         // one drag frees it with no click first (#4061).
         if app.clip_frame_edit.is_none() && !app.doc().ancestors(dragged).is_empty() {
-            select_clip_content(app, dragged);
+            enter_clip_content_for_drag(app, dragged, true);
+            // Not an object of the contents itself but one in a group
+            // among them: the row dragged is its own, still chosen.
+            if app.clip_frame_edit.is_some() && !app.selection.contains(&dragged) {
+                app.select(vec![dragged]);
+            }
         }
         let ids = dragged_objects(app, dragged);
         drop_rows(app, &ids, drop);
@@ -6007,7 +6062,8 @@ pub(crate) fn select_layer_row(
 /// bottom), as in a file list (#2483): alone it selects that object;
 /// Shift selects every row from the row last clicked (`anchor`) to this
 /// one, Ctrl+Shift adds that range; Ctrl adds the object or takes it out.
-/// A locked object stays out of the selection (#2347). Gives the row a
+/// A locked object stays out of the selection (#2347), and so do the
+/// objects of a hidden or locked layer (#6931). Gives the row a
 /// next Shift+click counts from.
 fn select_row(
     app: &mut App,
@@ -6036,9 +6092,17 @@ fn select_row(
     }
 
     // App::select checks locks (including nested objects) in one document
-    // walk. Here we only exclude master rows outside the destination page.
+    // walk. Also exclude inaccessible layers and out-of-range master rows.
     let mut unavailable = std::collections::HashSet::new();
     let index = app.page_index();
+    // Nor do the objects of a hidden or locked layer (#6931).
+    for layer in app.doc().all_layers() {
+        if !layer.visible || layer.locked {
+            for shape in &layer.shapes {
+                exclude(shape, &mut unavailable);
+            }
+        }
+    }
     for layer in &app.doc().master {
         if app.doc().layer_hidden_on(layer, index) {
             for shape in &layer.shapes {
@@ -6089,6 +6153,32 @@ fn select_row(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// #6931: the rows of objects on a locked or hidden layer select
+    /// nothing and open no menu (so nothing there is deleted from the
+    /// list), as on the drawing; unlocked and shown again, they do.
+    #[test]
+    fn rows_on_a_locked_or_hidden_layer_select_nothing() {
+        let mut app = App::headless();
+        let id = app.new_shape(rect_kind()).expect("shape");
+        let layer = layer_holding(&app, id).expect("layer");
+        let rows = vec![id];
+        for (lock, show) in [(true, true), (false, false)] {
+            app.run(Command::SetLayerLocked { layer, locked: lock });
+            app.run(Command::SetLayerVisible { layer, visible: show });
+            app.select(Vec::new());
+            select_row(&mut app, id, &rows, None, false, false);
+            assert!(app.selection.is_empty(), "lock {lock} show {show}");
+            select_row(&mut app, id, &rows, None, false, true);
+            assert!(app.selection.is_empty(), "ctrl, lock {lock} show {show}");
+            open_row_menu(&mut app, id, Pos2::ZERO);
+            assert!(app.selection.is_empty() && app.context_menu.is_none());
+        }
+        app.run(Command::SetLayerVisible { layer, visible: true });
+        select_row(&mut app, id, &rows, None, false, false);
+        assert_eq!(app.selection, vec![id]);
+    }
+
 
     #[test]
     #[ignore = "requires TRACEDRAW_BENCH_DOCUMENT pointing at the 160k workload"]
@@ -6619,6 +6709,28 @@ pub(crate) mod tests {
         assert_eq!(object_label(&s), "Water");
         s.name = Some("   ".into());
         assert_eq!(object_label(&s), "Rectangle");
+    }
+
+    /// The names the program gives by itself (an area fill, an outline
+    /// made into an object) show in the language of the interface; a
+    /// name the person typed stays as typed (#7062).
+    #[test]
+    fn automatic_names_show_in_the_language_of_the_interface() {
+        let mut s = Shape::new(ShapeId(1), rect_kind());
+        crate::i18n::with_thread_language("pt-BR", || {
+            for (stored, key) in [("Area Fill", "tool.area_fill"), ("Outline", "docker.outline")] {
+                s.name = Some(stored.into());
+                let shown = object_label(&s);
+                assert_eq!(shown, crate::i18n::tr_in("pt-BR", key));
+                assert_ne!(shown, stored, "{stored} stayed in English");
+            }
+            s.name = Some("Outline of the logo".into());
+            assert_eq!(object_label(&s), "Outline of the logo");
+        });
+        crate::i18n::with_thread_language("en", || {
+            s.name = Some("Area Fill".into());
+            assert_eq!(object_label(&s), "Area Fill");
+        });
     }
 
     /// A bitmap's row names its colour mode, as the status bar does
@@ -10030,6 +10142,73 @@ mod drag_tests {
         };
         assert_eq!(contents, [b]);
         assert!(app.doc().shape(c).is_ok(), "c on the layer, free");
+    }
+
+    /// An object in a group among a clip frame's contents, dragged out of
+    /// it in the list: it comes out onto the layer, and the rest of the
+    /// group stays inside.
+    #[test]
+    fn an_object_in_a_group_inside_a_clip_frame_drags_out() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("a");
+        let b = app.new_shape(rect_kind()).expect("b");
+        let c = app.new_shape(rect_kind()).expect("c");
+        app.select(vec![b, c]);
+        app.group_selection();
+        let g = app.selection[0];
+        clip_rows(&mut app, &[g], a);
+        app.objects_open_groups.insert(g);
+        app.select(vec![a]);
+        frame(&ctx, &mut app, Vec::new());
+        let rb = object_row(&ctx, b);
+        let layer = app.active_layer().expect("layer");
+        let rl = layer_row(&ctx, layer);
+        drag(&ctx, &mut app, rb.center(), rl.center());
+        if app.clip_frame_edit.is_some() {
+            app.finish_clip_frame_edit();
+        }
+        assert!(app.doc().shape(b).is_ok(), "b on the layer, free");
+        assert!(!app.doc().ancestors(b).contains(&a), "b out of the frame");
+        assert!(app.doc().ancestors(c).contains(&a), "c stays inside");
+    }
+
+    /// An object in a group inside a clip frame dropped beside another of
+    /// the same group changes place there (it stayed where it was), with
+    /// the contents taken out for editing as for any other content.
+    #[test]
+    fn an_object_in_a_group_inside_a_clip_frame_changes_place() {
+        let ctx = crate::theme::ui_context();
+        let mut app = App::headless();
+        let a = app.new_shape(rect_kind()).expect("a");
+        let b = app.new_shape(rect_kind()).expect("b");
+        let c = app.new_shape(rect_kind()).expect("c");
+        app.select(vec![b, c]);
+        app.group_selection();
+        let g = app.selection[0];
+        clip_rows(&mut app, &[g], a);
+        app.objects_open_groups.insert(g);
+        app.select(vec![a]);
+        frame(&ctx, &mut app, Vec::new());
+        let order = |app: &App| match &app.doc().find_shape(g).expect("g").kind {
+            ShapeKind::Group { children, .. } => children.iter().map(|s| s.id).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(order(&app), [b, c]);
+        let (rb, rc) = (object_row(&ctx, b), object_row(&ctx, c));
+        drag(
+            &ctx,
+            &mut app,
+            rb.center(),
+            rc.center() - Vec2::new(0.0, rc.height() * 0.4),
+        );
+        assert!(app.clip_frame_edit.is_some());
+        app.finish_clip_frame_edit();
+        assert_eq!(order(&app), [c, b]);
+        assert!(
+            app.doc().ancestors(g).contains(&a),
+            "the group stays inside"
+        );
     }
 
     /// A clip frame inside another (#4110): a click on a content of the

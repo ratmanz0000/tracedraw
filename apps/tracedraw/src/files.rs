@@ -769,6 +769,20 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
     (ANDROID && is_document_path(path)) || path.is_file()
 }
 
+/// When a file on disk was last written, in seconds since 1970; `None`
+/// where that is not known (a browser's storage, a missing file).
+pub fn modified_secs(path: impl AsRef<Path>) -> Option<u64> {
+    if WEB {
+        return None;
+    }
+    std::fs::metadata(path.as_ref())
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 /// Write a file, creating its folder first (auto-backups). In a browser
 /// only the auto-backup folder ([`WEB_BACKUP_DIR`]) is written.
 pub fn write_creating(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -1252,11 +1266,145 @@ pub struct DirEntry {
     pub size: u64,
     /// Seconds since 1970, when known.
     pub modified: Option<i64>,
+    /// The folder a Windows shortcut (`.lnk`) leads to: the entry lists
+    /// as that folder under the shortcut's name (#7095).
+    pub leads_to: Option<PathBuf>,
+}
+
+impl DirEntry {
+    /// The folder shown when the entry is opened: the entry itself, or
+    /// the folder its shortcut leads to.
+    pub fn opens(&self) -> &Path {
+        self.leads_to.as_deref().unwrap_or(&self.path)
+    }
+}
+
+/// The folders a Windows shortcut file (`.lnk`) may lead to, the likeliest
+/// first: the local path it keeps (as it is in ASCII or in the file's own
+/// Unicode copy, else read as Western European), then the path it keeps
+/// relative to its own folder `dir`. Empty for any other file. The caller
+/// checks which of them is a folder.
+pub fn shortcut_targets(bytes: &[u8], dir: &Path) -> Vec<PathBuf> {
+    const CLSID: [u8; 16] = [1, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    let u16_at = |at: usize| -> Option<usize> {
+        let b = bytes.get(at..at.checked_add(2)?)?;
+        Some(u16::from_le_bytes([b[0], b[1]]) as usize)
+    };
+    let u32_at = |at: usize| -> Option<usize> {
+        let b = bytes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let mut out = Vec::new();
+    if u32_at(0) != Some(0x4C) || bytes.get(4..20) != Some(&CLSID[..]) {
+        return out;
+    }
+    let Some(flags) = u32_at(20) else {
+        return out;
+    };
+    let mut pos = 76usize;
+    if flags & 1 != 0 {
+        let Some(n) = u16_at(pos) else {
+            return out;
+        };
+        pos += 2 + n;
+    }
+    if flags & 2 != 0 {
+        let (Some(size), Some(header), Some(kind)) = (u32_at(pos), u32_at(pos + 4), u32_at(pos + 8))
+        else {
+            return out;
+        };
+        let info = bytes.get(pos..pos.saturating_add(size)).unwrap_or(&[]);
+        let narrow = |at: Option<usize>| -> Option<&[u8]> {
+            let rest = info.get(at.filter(|a| *a > 0)?..)?;
+            Some(&rest[..rest.iter().position(|b| *b == 0)?])
+        };
+        let wide = |at: Option<usize>| -> Option<String> {
+            let rest = info.get(at.filter(|a| *a > 0)?..)?;
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|u| *u != 0)
+                .collect();
+            String::from_utf16(&units).ok()
+        };
+        let western = |b: &[u8]| -> String { b.iter().map(|c| *c as char).collect() };
+        if kind & 1 != 0 && size >= 28 {
+            let unicode = (header >= 0x24)
+                .then(|| {
+                    let base = wide(u32_at(pos + 28))?;
+                    Some(base + &wide(u32_at(pos + 32)).unwrap_or_default())
+                })
+                .flatten();
+            let plain = narrow(u32_at(pos + 16)).map(|base| {
+                let mut all = base.to_vec();
+                all.extend_from_slice(narrow(u32_at(pos + 24)).unwrap_or(&[]));
+                all
+            });
+            match (unicode, plain) {
+                (Some(path), _) if !path.is_empty() => out.push(PathBuf::from(path)),
+                (_, Some(path)) if !path.is_empty() => out.push(PathBuf::from(western(&path))),
+                _ => {}
+            }
+        }
+        pos = pos.saturating_add(size);
+    }
+    // The strings after: a name, then the path from the shortcut's folder.
+    let unicode = flags & 0x80 != 0;
+    let mut text = |has: bool| -> Option<String> {
+        if !has {
+            return None;
+        }
+        let n = u16_at(pos)?;
+        let len = if unicode { n * 2 } else { n };
+        let raw = bytes.get(pos + 2..(pos + 2).checked_add(len)?)?;
+        pos += 2 + len;
+        Some(if unicode {
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            raw.iter().map(|c| *c as char).collect()
+        })
+    };
+    let _name = text(flags & 4 != 0);
+    if let Some(relative) = text(flags & 8 != 0) {
+        let mut path = dir.to_path_buf();
+        for part in relative.split(['\\', '/']).filter(|p| !p.is_empty() && *p != ".") {
+            if part == ".." {
+                path.pop();
+            } else {
+                path.push(part);
+            }
+        }
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The folder the Windows shortcut at `path` leads to, when it leads to
+/// one that is there.
+fn shortcut_folder(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let named = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    // Shortcuts are small; anything bigger is not read.
+    if !named || std::fs::metadata(path).ok()?.len() > 1 << 20 {
+        return None;
+    }
+    shortcut_targets(&std::fs::read(path).ok()?, dir)
+        .into_iter()
+        .find(|t| t.is_dir())
 }
 
 /// The folders and files directly inside `dir`: folders first, then by
-/// name ignoring case; hidden ones (a leading dot) left out. Empty in a
-/// browser or when the folder cannot be read.
+/// name ignoring case; hidden ones (a leading dot) left out. On Windows
+/// a shortcut to a folder lists as a folder, under its name without
+/// `.lnk` (#7095). Empty in a browser or when the folder cannot be read.
 pub fn list_entries(dir: impl AsRef<Path>) -> Vec<DirEntry> {
     if WEB {
         return Vec::new();
@@ -1274,7 +1422,14 @@ pub fn list_entries(dir: impl AsRef<Path>) -> Vec<DirEntry> {
             let path = e.path();
             // Follow links: a link to a folder lists as a folder.
             let meta = std::fs::metadata(&path).ok();
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            let leads_to = (cfg!(any(windows, test)) && meta.as_ref().is_some_and(|m| m.is_file()))
+                .then(|| shortcut_folder(&path))
+                .flatten();
+            let name = match &leads_to {
+                Some(_) => name[..name.len() - ".lnk".len()].to_string(),
+                None => name,
+            };
+            let is_dir = leads_to.is_some() || meta.as_ref().is_some_and(|m| m.is_dir());
             let size = meta.as_ref().map_or(0, |m| m.len());
             let modified = meta
                 .and_then(|m| m.modified().ok())
@@ -1286,6 +1441,7 @@ pub fn list_entries(dir: impl AsRef<Path>) -> Vec<DirEntry> {
                 is_dir,
                 size,
                 modified,
+                leads_to,
             })
         })
         .collect();

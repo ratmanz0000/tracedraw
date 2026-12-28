@@ -4702,6 +4702,7 @@ status.saved = "{p} opgeslagen"
 status.saving = "{p} wordt opgeslagen…" # mt
 status.saved_selection = "Selectie opgeslagen in {p}" # mt
 status.saved_mesh_as_colour = "{n} meshvulling(en) zijn elk als één kleur in het .cdr-bestand gezet: .cdr-bestanden die TraceDraw opslaat bevatten nog geen meshvullingen." # mt
+status.saved_fitted_text_as_curves = "{n} tekst(en) op een pad zijn als curven in het .cdr-bestand gezet: .cdr-bestanden die TraceDraw opslaat houden tekst op een pad nog niet bewerkbaar." # mt
 status.saved_template = "Sjabloon {p} opgeslagen"
 status.script_done = "Script voltooid"
 status.script_error = "Scriptfout: {e}"

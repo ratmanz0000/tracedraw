@@ -1912,6 +1912,40 @@ mod tests {
         assert_eq!(closed, 12);
     }
 
+    /// #7009: drawn, the lines of a table with square corners end
+    /// square, so the outer corners are whole and not notched where the
+    /// top and the side line meet; dashed lines and rounded corners keep
+    /// their ends.
+    #[test]
+    fn table_lines_end_square_so_the_corners_are_whole() {
+        use crate::style::LineCap;
+        let caps = |t: &Table| -> Vec<LineCap> {
+            crate::Shape::new(crate::ShapeId(1), crate::ShapeKind::Table(t.clone()))
+                .expand(&[])
+                .iter()
+                .filter_map(|s| s.stroke.as_ref().map(|st| st.cap))
+                .collect()
+        };
+        let mut t = grid(3, 4);
+        let mut thick = Stroke::hairline(Color::BLACK);
+        thick.width = 2.0;
+        thick.cap = LineCap::Butt;
+        t.border = Some(thick.clone());
+        assert_eq!(caps(&t), vec![LineCap::Square]);
+        // The table keeps its own setting.
+        assert_eq!(t.border.as_ref().map(|s| s.cap), Some(LineCap::Butt));
+        let mut dashed = thick.clone();
+        dashed.dash = vec![4.0, 2.0];
+        t.border = Some(dashed);
+        assert_eq!(caps(&t), vec![LineCap::Butt]);
+        t.border = Some(thick);
+        t.rounding = Some(TableRounding {
+            radius: 3.0,
+            corners: RoundCorners::Outer,
+        });
+        assert!(caps(&t).iter().all(|c| *c == LineCap::Butt));
+    }
+
     #[test]
     fn margins_per_side_place_the_text() {
         let mut t = grid(1, 1);

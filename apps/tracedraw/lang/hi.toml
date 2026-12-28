@@ -4702,6 +4702,7 @@ status.saved = "सहेजा गया {p}"
 status.saving = "{p} सहेजा जा रहा है…" # mt
 status.saved_selection = "चयन {p} में सहेजा गया" # mt
 status.saved_mesh_as_colour = "{n} मेश फ़िल .cdr फ़ाइल में एक-एक रंग के रूप में गए: TraceDraw द्वारा सहेजी गई .cdr फ़ाइलों में अभी मेश फ़िल नहीं होते।" # mt
+status.saved_fitted_text_as_curves = "पथ पर {n} टेक्स्ट .cdr फ़ाइल में कर्व के रूप में गए: TraceDraw द्वारा सहेजी गई .cdr फ़ाइलों में पथ पर टेक्स्ट अभी संपादन योग्य नहीं रहता।" # mt
 status.saved_template = "टेम्पलेट सहेजा गया {p}"
 status.script_done = "स्क्रिप्ट पूर्ण"
 status.script_error = "स्क्रिप्ट त्रुटि: {e}"

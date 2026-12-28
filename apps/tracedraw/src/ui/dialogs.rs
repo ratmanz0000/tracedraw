@@ -1092,6 +1092,25 @@ impl PrintState {
         }
     }
 
+    /// Whether the sheet prints turned: the General tab's Orientation when
+    /// it is Portrait or Landscape, else the Layout tab's Landscape box.
+    pub fn landscape_now(&self) -> bool {
+        match self.orientation {
+            1 => false,
+            2 => true,
+            _ => self.landscape,
+        }
+    }
+
+    /// Tick or clear the Layout tab's Landscape box; a fixed Orientation
+    /// on the General tab follows it (#7024).
+    pub fn set_landscape(&mut self, landscape: bool) {
+        self.landscape = landscape;
+        if self.orientation != 0 {
+            self.orientation = if landscape { 2 } else { 1 };
+        }
+    }
+
     /// The sheet for pages like `page`: portrait or landscape as the
     /// General tab's Orientation says, or as the Layout tab's Landscape box
     /// when it matches the layout.
@@ -1406,6 +1425,19 @@ pub struct NumberForm {
     /// How the counter is written: numbers, letters or custom text around
     /// the number (#930).
     pub format: crate::print_merge::NumberFormat,
+}
+
+impl NumberForm {
+    /// Tick or clear Ending value. An end value needs the number to count
+    /// up, so ticking it ticks Continually increment value too: with that
+    /// box clear the end field stayed greyed out and could not be typed
+    /// in (#7051).
+    pub fn set_use_end(&mut self, on: bool) {
+        self.use_end = on;
+        if on {
+            self.increment = true;
+        }
+    }
 }
 
 impl Default for NumberForm {
@@ -3808,8 +3840,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             let names: Vec<String> = found
                 .iter()
                 .flat_map(|f| &f.backups)
-                .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
-                .map(|s| s.trim_start_matches("AutoBackup_of_").to_string())
+                .filter_map(|p| crate::recovery::backup_label(p))
                 .collect();
             let text = trf(
                 "dialog.recover_question",
@@ -7799,10 +7830,21 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                                     }
                                 }
                             });
-                        ui.add_enabled(
-                            st.sheet > 0,
-                            egui::Checkbox::new(&mut st.landscape, tr("print.landscape")),
-                        );
+                        // The box shows the sheet as it prints: with the
+                        // General tab's Orientation set to Portrait or
+                        // Landscape (also by the printer's own settings),
+                        // ticking it turns that setting too, else it did
+                        // nothing (#7024).
+                        let mut landscape = st.landscape_now();
+                        if ui
+                            .add_enabled(
+                                st.sheet > 0,
+                                egui::Checkbox::new(&mut landscape, tr("print.landscape")),
+                            )
+                            .changed()
+                        {
+                            st.set_landscape(landscape);
+                        }
                     });
                     ui.end_row();
                     tile_rows(app, ui, st);
@@ -9330,8 +9372,14 @@ fn print_merge_dialog(app: &mut App, ctx: &Context, st: &mut PrintMergeState, cl
                         .rich_tip_always(crate::ui::tips::keyed("merge.step"));
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut f.use_end, tr("merge.end_value"))
-                            .rich_tip(crate::ui::tips::keyed("merge.end_value"));
+                        let mut use_end = f.use_end;
+                        if ui
+                            .checkbox(&mut use_end, tr("merge.end_value"))
+                            .rich_tip(crate::ui::tips::keyed("merge.end_value"))
+                            .changed()
+                        {
+                            f.set_use_end(use_end);
+                        }
                         ui.add_enabled(
                             f.use_end && f.increment,
                             crate::ui::field::NumField::new(&mut f.end),
@@ -14226,5 +14274,51 @@ mod printer_paper_tests {
             st.sheet_size_for(Size::new(210.0, 297.0)),
             Some(Size::new(3000.0, 1067.0))
         );
+    }
+
+    #[test]
+    fn the_landscape_box_turns_the_sheet_with_a_fixed_orientation() {
+        // Portrait chosen on the General tab (or remembered from the last
+        // print): the Layout tab's Landscape box still turns the sheet.
+        let mut st = PrintState {
+            sheet: 1,
+            orientation: 1,
+            ..Default::default()
+        };
+        let upright = st.sheet_size_for(Size::new(210.0, 297.0)).unwrap();
+        assert!(!st.landscape_now());
+        st.set_landscape(true);
+        assert!(st.landscape_now());
+        assert_eq!(st.orientation, 2);
+        let turned = st.sheet_size_for(Size::new(210.0, 297.0)).unwrap();
+        assert_eq!(turned, Size::new(upright.height, upright.width));
+        st.set_landscape(false);
+        assert_eq!(st.orientation, 1);
+        // As the pages are: only the box changes.
+        let mut st = PrintState {
+            sheet: 1,
+            ..Default::default()
+        };
+        st.set_landscape(true);
+        assert_eq!((st.orientation, st.landscape_now()), (0, true));
+    }
+}
+
+#[cfg(test)]
+mod merge_number_form_tests {
+    use super::NumberForm;
+
+    /// #7051: Ending value ticked with Continually increment value clear
+    /// left the end field greyed out; ticking it now ticks the counter.
+    #[test]
+    fn ticking_ending_value_makes_the_number_count_up() {
+        let mut f = NumberForm {
+            increment: false,
+            ..Default::default()
+        };
+        f.set_use_end(true);
+        assert!(f.use_end && f.increment);
+        f.set_use_end(false);
+        assert!(!f.use_end && f.increment, "clearing it leaves the counter");
     }
 }

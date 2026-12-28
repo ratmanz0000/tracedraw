@@ -466,6 +466,9 @@ struct Level {
     display_pieces: Vec<(Key, tracedraw_core::geometry::Rect, TextureHandle)>,
     #[cfg(not(target_arch = "wasm32"))]
     pixels: Option<std::sync::Arc<ColorImage>>,
+    // Exact tile placement survives dropping the optional CPU copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    stable_tiles: bool,
     #[cfg(not(target_arch = "wasm32"))]
     committed_viewport: bool,
     bytes: u64,
@@ -591,8 +594,7 @@ const KEPT_TEXTURE_BYTES: u64 = 96 << 20;
 
 /// These count only parked textures, not the front picture or an in-flight
 /// upload. Host RAM gates retention pressure, not the amount of GPU memory.
-/// Even with plenty of RAM, both stores together cannot keep more than they
-/// could with their old separate limits.
+/// Extra capacity requires sustained headroom on a 64-bit host.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -602,6 +604,7 @@ enum RetentionBudget {
     #[default]
     Separate,
     Shared,
+    Spacious,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, windows, target_os = "linux")))]
@@ -623,9 +626,14 @@ impl RetentionPressure {
         let next = match free {
             ..=CRITICAL_RESERVE => RetentionBudget::Critical,
             ..=SAFETY_RESERVE => RetentionBudget::Reduced,
+            free if may_expand && (free >= (4 << 30)
+                || (self.budget == RetentionBudget::Spacious && free >= (3 << 30))) =>
+            {
+                RetentionBudget::Spacious
+            }
             free if may_expand
                 && (free >= (2 << 30)
-                    || (self.budget == RetentionBudget::Shared && free >= (1 << 30))) =>
+                    || (self.budget >= RetentionBudget::Shared && free >= (1 << 30))) =>
             {
                 RetentionBudget::Shared
             }
@@ -682,6 +690,7 @@ fn retained_texture_budget(_ctx: &Context) -> RetentionBudget {
     match budget {
         value if value == RetentionBudget::Critical as u8 => RetentionBudget::Critical,
         value if value == RetentionBudget::Reduced as u8 => RetentionBudget::Reduced,
+        value if value == RetentionBudget::Spacious as u8 => RetentionBudget::Spacious,
         value if value == RetentionBudget::Shared as u8 => RetentionBudget::Shared,
         _ => RetentionBudget::Separate,
     }
@@ -993,6 +1002,10 @@ pub struct Raster {
 /// screen's red, green and blue; colours between are interpolated.
 struct ProofLut {
     table: Vec<[f32; 3]>,
+    /// The greys, one for each level of a byte: a grey goes to black ink
+    /// alone with Map gray to CMYK black, so its proof is not the mix of
+    /// its colour neighbours on the grid (#6865: bands on a grey ramp).
+    greys: Vec<[f32; 3]>,
 }
 
 impl ProofLut {
@@ -1013,12 +1026,27 @@ impl ProofLut {
                 }
             }
         }
-        ProofLut { table }
+        let greys = (0..=255)
+            .map(|i| {
+                let v = i as f32 / 255.0;
+                tracedraw_core::color::proof_rgb([v, v, v])
+            })
+            .collect();
+        ProofLut { table, greys }
     }
 
     /// The proofed colour of `rgb` (0 to 1), interpolated between the
     /// eight grid colours around it.
     fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        // A grey (as the colour conversion tells one): along the greys.
+        let [r, g, b] = rgb;
+        if (r - g).abs() < 1e-4 && (g - b).abs() < 1e-4 {
+            let x = r.clamp(0.0, 1.0) * 255.0;
+            let i = (x.floor() as usize).min(254);
+            let t = x - i as f32;
+            let (lo, hi) = (self.greys[i], self.greys[i + 1]);
+            return [0, 1, 2].map(|k| lo[k] + (hi[k] - lo[k]) * t);
+        }
         let n = Self::N;
         let scale = (n - 1) as f32;
         let mut i0 = [0usize; 3];
@@ -1127,7 +1155,10 @@ fn display_rows_preserve_rgba_and_apply_proof_when_requested() {
     let rows = try_image_rows(&pixmap, 1..2, None).unwrap();
     assert_eq!(rows.pixels, full.pixels[2..]);
 
-    let lut = ProofLut { table: vec![[0.25, 0.5, 0.75]; ProofLut::N.pow(3)] };
+    let lut = ProofLut {
+        table: vec![[0.25, 0.5, 0.75]; ProofLut::N.pow(3)],
+        greys: vec![[0.25, 0.5, 0.75]; 256],
+    };
     let proof = to_image(&pixmap, Some(&lut));
     assert_eq!(
         proof.pixels,
@@ -1841,6 +1872,10 @@ struct EdgeTrace {
     last: u64,
     strict_open: Option<u64>,
     strict_first: bool,
+    viewport_hits: u64,
+    viewport_misses: u64,
+    capacity_evictions: u64,
+    fragment_evictions: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3471,6 +3506,7 @@ impl Raster {
                         "texture retention ms={} from={:?} to={budget:?}", edge_trace_ms(), self.retention_budget);
                 }
                 self.retention_budget = budget;
+                self.trim_pan_fragments();
                 self.trim_retained_textures();
             }
         }
@@ -3660,10 +3696,29 @@ impl Raster {
             if let Some(job) = self.job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            // Kept pictures of other zooms show the drawing before it.
-            self.levels.clear();
+            // moved_region has already checked both documents for nonlocal effects.
+            if let Some(old) = &self.key {
+                self.keep_outside_move(old.revision, &key, &[region]);
+            }
             if let Some(out) = self.live_frame(doc, page, region, &key, vt, screen, None) {
                 return Some(out);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((before, damage)) = self.move_damage
+            .filter(|(revision, _)| *revision == key.revision)
+            .and_then(|(revision, damage)| Some((revision.checked_sub(1)?, damage)))
+        {
+            // Only a verified single translation supplies this pair of bounds.
+            // Check the page once, before looking up parked textures. A lens
+            // can read pixels from well outside its own box.
+            if key.preview.is_none() && key.focus.is_none() && !key.wireframe && !key.draft
+                && key.pixels.is_none() && self.has_move_seed(page, before)
+                && (self.levels.iter().chain(&self.pan_regions).any(|l| l.key.revision == before)
+                    || self.pan_fragments.iter().any(|p| p.key.revision == before))
+                && tracedraw_render::page_redraws_in_parts(doc, page)
+            {
+                self.keep_outside_move(before, &key, &damage);
             }
         }
         let live = self.live_region.filter(|r| {
@@ -3726,10 +3781,21 @@ impl Raster {
         if !self.awaiting_page && self.strict_sharp && key.preview.is_none()
             && key.focus.is_none() && window.is_none()
         {
-            if let Some(picture) = self.main_viewport.and_then(|viewport|
+            let resident = self.main_viewport.and_then(|viewport|
                 self.ready_exact_pan(&key, &key_view, ppp, viewport).or_else(||
-                    self.adopt_uploaded_pan(&key, &key_view, ppp, viewport)))
-            {
+                    self.adopt_uploaded_pan(&key, &key_view, ppp, viewport)));
+            if self.main_viewport.is_some() && edge_trace_enabled() {
+                let t = &mut self.edge_trace;
+                if resident.is_some() { t.viewport_hits += 1; } else { t.viewport_misses += 1; }
+                let n = t.viewport_hits + t.viewport_misses;
+                if n == 1 || n % 60 == 0 {
+                    log::info!(target: "tracedraw::edge_trace",
+                        "viewport samples={n} hits={} misses={} capacity_evictions={} fragment_evictions={} budget={:?} zoom={} revision={}",
+                        t.viewport_hits, t.viewport_misses, t.capacity_evictions,
+                        t.fragment_evictions, self.retention_budget, key.zoom, key.revision);
+                }
+            }
+            if let Some(picture) = resident {
                 // An unchanged mosaic can bypass strict_frame on this pass.
                 self.focus_cover = None;
                 // A returning wheel targets its landing grid even while the
@@ -4911,7 +4977,7 @@ impl Raster {
                 if region.1.contains_rect(wanted) {
                     return vec![region];
                 }
-                partial(region, level.pixels.is_some() || !level.display_pieces.is_empty(), &mut regions);
+                partial(region, level.stable_tiles, &mut regions);
             }
             regions.extend(level.other_textures().filter_map(|(key, area, texture)| locate(key, area, texture)));
         }
@@ -4979,6 +5045,10 @@ impl Raster {
         if self.zoom_bands.as_ref().is_some_and(|bands| !bands.key.same_but_view(key, true)) {
             self.zoom_bands = None;
         }
+        // A wheel reversal can reuse a parked view without moving it back
+        // to the front texture. Refresh its age only on camera transitions.
+        let camera_changed = self.strict_view.is_none_or(|v|
+            v.zoom != view.zoom || v.origin != view.origin);
         if let Some(previous) = self.strict_view.replace(*view) {
             if previous.zoom != view.zoom {
                 self.strict_pan = false;
@@ -5031,6 +5101,27 @@ impl Raster {
             self.move_commit_revision = None;
             self.history_handoff = None;
             self.move_damage = None;
+            if camera_changed && !live_move {
+                for store in [&mut self.levels, &mut self.pan_regions] {
+                    let mut end = store.len();
+                    let mut i = 0;
+                    while i < end {
+                        let entry = &store[i];
+                        let used = regions.iter().any(|(id, _)|
+                            *id == entry.texture.id()
+                            || entry.other_textures().any(|(_, _, t)| t.id() == *id));
+                        if used {
+                            self.retention_clock = self.retention_clock.saturating_add(1);
+                            let mut entry = store.remove(i);
+                            entry.parked_at = self.retention_clock;
+                            store.push(entry);
+                            end -= 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
             let textures = regions.iter().filter_map(|&(id, at)| {
                 self.composite_pan.iter().flat_map(|r| r.pieces.iter().map(|p| &p.texture))
                     .chain(self.pan_fragments.iter().map(|p| &p.texture))
@@ -5631,10 +5722,85 @@ impl Raster {
         let page_rect = Some(base.rect);
         self.composite_pan = None;
         self.keep_cpu_picture(&pixels, &key, page_rect, base.stable_pan);
-        // An earlier revision cannot supply unchanged pan pixels.
-        self.pan_regions.retain(|level| level.key.zoom == key.zoom && level.key.same_but_view(&key, true));
+        // Neighbouring sheets already validated against both damage boxes
+        // can also be reused when the user returns to another zoom.
+        self.pan_regions.retain(|level| level.key.same_but_view(&key, true));
         self.finish_picture(key, page_rect);
         true
+    }
+
+    /// Only advance parked pixels that cannot include the source or destination
+    /// of the move. Never relabel the active texture or a pending upload.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_outside_move(
+        &mut self,
+        before: u64,
+        next: &Key,
+        damage: &[tracedraw_core::geometry::Rect],
+    ) {
+        if before.checked_add(1) != Some(next.revision) || damage.is_empty()
+            || next.preview.is_some() || next.focus.is_some() || next.pixels.is_some()
+            || next.wireframe || next.draft
+            || damage.iter().any(|r| !r.is_finite() || r.x0 > r.x1 || r.y0 > r.y1)
+        {
+            return;
+        }
+        let mut previous = next.clone();
+        previous.revision = before;
+        let advance = |key: &mut Key, area: tracedraw_core::geometry::Rect| {
+            if key.same_but_view(next, true) {
+                return true;
+            }
+            let scale = f64::from(key.zoom * key.ppp);
+            if !key.same_but_view(&previous, true) || !scale.is_finite() || scale <= 0.0
+                || !area.is_finite() || area.width() <= 0.0 || area.height() <= 0.0
+            {
+                return false;
+            }
+            // Match move_patches' four device pixels, at the cached zoom.
+            // A touching edge is treated as damage, including a zero-width line.
+            let guard = 4.0 / scale;
+            let padded = area.inflate(guard, guard);
+            if !padded.is_finite() || damage.iter().any(|r| {
+                r.x0 <= padded.x1 && r.x1 >= padded.x0 && r.y0 <= padded.y1 && r.y1 >= padded.y0
+            }) {
+                return false;
+            }
+            key.revision = next.revision;
+            true
+        };
+        self.pan_fragments.retain_mut(|p| advance(&mut p.key, p.area));
+        for store in [&mut self.levels, &mut self.pan_regions] {
+            store.retain_mut(|level| {
+                let count = level.pieces.len() + level.display_pieces.len();
+                level.pieces.retain_mut(|p| advance(&mut p.key, p.area));
+                level.display_pieces.retain_mut(|(key, area, _)| advance(key, *area));
+                if !advance(&mut level.key, level.page_rect) {
+                    if let Some(p) = level.pieces.pop() {
+                        level.key = p.key;
+                        level.page_rect = p.area;
+                        level.texture = p.texture;
+                        level.pixels = Some(p.pixels);
+                    } else if let Some((key, area, texture)) = level.display_pieces.pop() {
+                        level.key = key;
+                        level.page_rect = area;
+                        level.texture = texture;
+                        level.pixels = None;
+                    } else {
+                        return false;
+                    }
+                }
+                if count != level.pieces.len() + level.display_pieces.len() {
+                    level.committed_viewport = false;
+                    level.bytes = level.texture.byte_size() as u64
+                        + level.pixels.as_ref().map_or(0, |p| p.pixels.len() as u64 * 4)
+                        + level.pieces.iter().map(|p| p.texture.byte_size() as u64
+                            + p.pixels.pixels.len() as u64 * 4).sum::<u64>()
+                        + level.display_pieces.iter().map(|(_, _, t)| t.byte_size() as u64).sum::<u64>();
+                }
+                true
+            });
+        }
     }
 
     fn finish_picture(&mut self, key: Key, page_rect: Option<tracedraw_core::geometry::Rect>) {
@@ -5693,6 +5859,8 @@ impl Raster {
             #[cfg(not(target_arch = "wasm32"))]
             pixels: None,
             #[cfg(not(target_arch = "wasm32"))]
+            stable_tiles: false,
+            #[cfg(not(target_arch = "wasm32"))]
             committed_viewport: false,
             #[cfg(not(target_arch = "wasm32"))]
             parked_at: {
@@ -5721,6 +5889,7 @@ impl Raster {
             if let Some((pixels, true)) = &self.pan_pixels {
                 level.bytes += pixels.pixels.len() as u64 * 4;
                 level.pixels = Some(pixels.clone());
+                level.stable_tiles = true;
             }
             level
         };
@@ -5743,6 +5912,7 @@ impl Raster {
             let mut level = self.parked_texture(piece.key, piece.texture, piece.area);
             level.bytes += piece.pixels.pixels.len() as u64 * 4;
             level.pixels = Some(piece.pixels);
+            level.stable_tiles = true;
             level.bytes += pieces.iter().map(|p| p.texture.byte_size() as u64 + p.pixels.pixels.len() as u64 * 4).sum::<u64>();
             level.pieces = pieces;
             level.committed_viewport = true;
@@ -5752,6 +5922,22 @@ impl Raster {
     }
 
     fn trim_retained_textures(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous = self.levels.len() + self.pan_regions.len();
+        self.enforce_texture_limits();
+        #[cfg(not(target_arch = "wasm32"))]
+        if edge_trace_enabled() {
+            let removed = previous.saturating_sub(self.levels.len() + self.pan_regions.len());
+            if removed > 0 {
+                self.edge_trace.capacity_evictions += removed as u64;
+                log::info!(target: "tracedraw::edge_trace",
+                    "capacity evictions={removed} budget={:?} zoom_levels={} pan_regions={}",
+                    self.retention_budget, self.levels.len(), self.pan_regions.len());
+            }
+        }
+    }
+
+    fn enforce_texture_limits(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let max_bytes = match self.retention_budget {
@@ -5779,26 +5965,38 @@ impl Raster {
                 }
                 RetentionBudget::Reduced => KEPT_TEXTURE_BYTES / 2,
                 RetentionBudget::Shared => KEPT_TEXTURE_BYTES * 2,
+                RetentionBudget::Spacious => 320 << 20,
             };
-            // A parked 4K mosaic can fit by itself after dropping CPU seeds.
-            // Keep its exact GPU coverage even when the pressure budget is small.
-            if self.retention_budget == RetentionBudget::Reduced {
-                for level in &mut self.levels {
-                    if !level.pieces.is_empty() && level.bytes > max_bytes {
-                        let original = level.bytes;
-                        level.discard_cpu_pixels();
-                        if edge_trace_enabled() {
-                            log::info!(target: "tracedraw::edge_trace", "parked zoom dropped CPU pixels zoom={:.4} bytes_before={original} bytes_after={} budget={max_bytes}", level.key.zoom, level.bytes);
-                        }
-                    }
-                }
-            }
+            let max_count = if self.retention_budget == RetentionBudget::Spacious {
+                16
+            } else {
+                ZOOM_PICTURES_KEPT + PAN_PICTURES_KEPT
+            };
             let mut bytes: u128 = self.levels.iter().chain(&self.pan_regions)
                 .map(|level| u128::from(level.bytes))
                 .sum();
             while bytes > u128::from(max_bytes)
-                || self.levels.len() + self.pan_regions.len() > ZOOM_PICTURES_KEPT + PAN_PICTURES_KEPT
+                || self.levels.len() + self.pan_regions.len() > max_count
             {
+                // A count overflow needs an eviction anyway. Otherwise shed
+                // optional CPU seeds in park order, keeping exact GPU coverage.
+                if self.levels.len() + self.pan_regions.len()
+                    <= max_count
+                {
+                    if let Some(level) = self.levels.iter_mut().chain(&mut self.pan_regions)
+                        .filter(|l| l.pixels.is_some() || !l.pieces.is_empty())
+                        .min_by_key(|l| l.parked_at)
+                    {
+                        let before = level.bytes;
+                        level.discard_cpu_pixels();
+                        bytes -= u128::from(before - level.bytes);
+                        if edge_trace_enabled() {
+                            log::info!(target: "tracedraw::edge_trace",
+                                "released CPU pixels bytes_before={before} bytes_after={} budget={max_bytes}", level.bytes);
+                        }
+                        continue;
+                    }
+                }
                 let oldest = match (self.levels.first(), self.pan_regions.first()) {
                     (Some(zoom), Some(pan)) if zoom.parked_at <= pan.parked_at => &mut self.levels,
                     (_, Some(_)) => &mut self.pan_regions,
@@ -5815,14 +6013,15 @@ impl Raster {
     #[cfg(not(target_arch = "wasm32"))]
     fn stash_pan_region(&mut self, key: &Key) {
         let compatible = |old: &Key| old.zoom == key.zoom && old.same_cache_family(key, true);
-        self.pan_regions.retain(|level| compatible(&level.key));
+        // Other zooms can be revisited. exact_placement checks sampling on use.
+        self.pan_regions.retain(|level| level.key.same_cache_family(key, true));
         if self.picture_failed || !self.key.as_ref().is_some_and(compatible) {
             return;
         }
         if let (Some(texture), Some(key), Some(page_rect)) =
             (self.texture.take(), self.key.take(), self.page_rect)
         {
-            self.pan_regions.retain(|region| region.page_rect != page_rect
+            self.pan_regions.retain(|region| region.key.zoom != key.zoom || region.page_rect != page_rect
                 || region.key.quality != key.quality || region.key.draft != key.draft);
             let level = self.parked_front_texture(key, texture, page_rect);
             self.pan_regions.push(level);
@@ -6602,6 +6801,19 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn extra_pan_capacity_requires_stable_headroom_and_shrinks_immediately() {
+        use RetentionBudget::{Reduced, Separate, Shared, Spacious};
+        let mut p = RetentionPressure::default();
+        for expected in [Separate, Separate, Spacious] {
+            assert_eq!(p.sample(Some(5 << 30), true), expected);
+        }
+        assert_eq!(p.sample(Some(3500 << 20), true), Spacious);
+        assert_eq!(p.sample(Some(2300 << 20), true), Shared);
+        assert_eq!(p.sample(Some(700 << 20), true), Reduced);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn texture_retention_reduces_at_once_but_recovers_only_after_stable_headroom() {
         use RetentionBudget::{Critical, Reduced, Separate, Shared};
         let mut pressure = RetentionPressure::default();
@@ -6677,6 +6889,36 @@ mod tests {
         });
         assert!(output.textures_delta.set.is_empty());
         assert_eq!(raster.render_count(), count);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_budget_sheds_cpu_seeds_before_evicting_exact_textures() {
+        let ctx = Context::default();
+        let doc = Document::new("budget", Size::new(100.0, 50.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster::default();
+        pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+        let key = raster.key.clone().unwrap();
+        let page = raster.page_rect.unwrap();
+        raster.retention_budget = RetentionBudget::Shared;
+        for pan in [true, false] {
+            let pixels = std::sync::Arc::new(ColorImage::filled([1, 1], egui::Color32::WHITE));
+            let texture = ctx.load_texture("cached", pixels.clone(), CANVAS_FILTER);
+            let mut entry = raster.parked_texture(key.clone(), texture, page);
+            entry.bytes = KEPT_TEXTURE_BYTES + if pan { 4 } else { 0 };
+            entry.pixels = Some(pixels);
+            if pan {
+                raster.pan_regions.push(entry);
+            } else {
+                raster.levels.push(entry);
+            }
+        }
+        raster.trim_retained_textures();
+        assert_eq!(raster.pan_regions.len(), 1);
+        assert_eq!(raster.levels.len(), 1);
+        assert!(raster.pan_regions[0].pixels.is_none());
+        assert!(raster.levels[0].pixels.is_some());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7761,6 +8003,28 @@ mod tests {
         assert_eq!(raster.key.as_ref().map(|k| k.revision), Some(4));
     }
 
+    /// #6865: greys of a picture, which go to black ink alone with Map
+    /// gray to CMYK black, are proofed along the greys themselves: taken
+    /// between the grid's colours they mixed the grey's black-only proof
+    /// with its colour neighbours', and a smooth grey ramp showed bands.
+    #[test]
+    fn proofed_greys_follow_the_greys() {
+        use tracedraw_core::color::engine;
+        let was = engine::map_gray_to_black();
+        engine::set_map_gray_to_black(true);
+        let lut = ProofLut::new();
+        let mut worst = 0.0f32;
+        for i in 0..=255u8 {
+            let v = i as f32 / 255.0;
+            let (got, want) = (lut.apply([v, v, v]), tracedraw_core::color::proof_rgb([v, v, v]));
+            for (a, b) in got.iter().zip(want) {
+                worst = worst.max((a - b).abs());
+            }
+        }
+        engine::set_map_gray_to_black(was);
+        assert!(worst < 0.004, "a grey proofed {worst} away from its own proof");
+    }
+
     #[test]
     fn proofed_pixels_follow_the_grid_of_proofed_colours() {
         let lut = ProofLut::new();
@@ -8397,6 +8661,77 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn camera_zigzag_reuses_parked_views_without_uploads() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.25);
+        let doc = Document::new("camera", Size::new(1000.0, 800.0));
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 96.0));
+        let mut raster = Raster {
+            strict_sharp: true, cache_pan_regions: true, fixed_pan_sheet: true,
+            main_viewport: Some(rect), ..Default::default()
+        };
+        let path = [(1.0, 0.0), (1.0, -160.0), (2.0, -320.0), (2.0, -480.0)];
+        let mut ids = Vec::new();
+        for (i, (zoom, x)) in path.into_iter().enumerate() {
+            let v = View { zoom, origin: egui::pos2(x, 96.0) };
+            // A first visit may start with a draft or a pending zoom.
+            // Warm each view to exact coverage before testing fast returns.
+            let start = std::time::Instant::now();
+            while start.elapsed().as_secs() < 10 {
+                pass(&ctx, &mut raster, &doc, &v, rect, i as f64 + start.elapsed().as_secs_f64());
+                let ready = raster.strict_frame(&v, 1.25, rect).0;
+                if raster.job.is_none() && regions_cover(rect, &ready) {
+                    ids.push(ready.into_iter().map(|r| r.0).collect::<Vec<_>>());
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(ids.len(), i + 1, "cold camera step {i}, area {:?}, ppp {:?}",
+                raster.page_rect, raster.key.as_ref().map(|k| (k.ppp, k.zoom, k.size)));
+        }
+        let count = raster.render_count();
+        for (step, i) in [2, 1, 0, 1, 2, 3, 0, 3, 1, 0].into_iter().enumerate() {
+            let (zoom, x) = path[i];
+            let v = View { zoom, origin: egui::pos2(x, 96.0) };
+            let ((id, _), delta) = pass_with_delta(&ctx, &mut raster, &doc, &v, rect,
+                4.0 + step as f64 / 60.0);
+            assert!(ids[i].contains(&id), "camera step {step}");
+            let ready = raster.strict_frame(&v, 1.25, rect).0;
+            assert!(regions_cover(rect, &ready));
+            assert!(ready.iter().all(|r| ids[i].contains(&r.0)));
+            assert!(delta.set.is_empty());
+            assert_eq!(raster.render_count(), count);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pan_region_survives_a_zoom_round_trip_but_not_an_edit() {
+        let ctx = Context::default();
+        let doc = Document::new("return", Size::new(100.0, 50.0));
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut raster = Raster::default();
+        let view = View::default();
+        let (id, _) = pass(&ctx, &mut raster, &doc, &view, rect, 0.0);
+        let key = raster.key.clone().unwrap();
+        raster.stash_pan_region(&key);
+        let mut next = key.clone();
+        next.zoom *= 2.0;
+        raster.stash_pan_region(&next);
+        let saved = raster.pan_regions.first().unwrap();
+        assert_eq!(saved.texture.id(), id);
+        let mut zoomed = view;
+        zoomed.zoom = next.zoom;
+        assert!(exact_placement(&saved.key, &next, saved.page_rect, &zoomed, 1.0).is_none());
+        raster.stash_pan_region(&key);
+        assert_eq!(raster.pan_regions.len(), 1);
+        next.revision += 1;
+        raster.stash_pan_region(&next);
+        assert!(raster.pan_regions.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn visited_pan_regions_restore_without_rendering_in_both_axes() {
         let ctx = Context::default();
         let doc = Document::new("regions", Size::new(100.0, 50.0));
@@ -8631,6 +8966,58 @@ mod tests {
             assert!(row[..48].iter().all(|p| *p == egui::Color32::TRANSPARENT));
             assert!(row[48..].iter().all(|p| *p == egui::Color32::RED));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn move_keeps_only_untouched_neighbouring_textures_at_their_own_zoom() {
+        use tracedraw_core::geometry::Rect as R;
+        let ctx = Context::default();
+        let doc = Document::new("parked", Size::new(200.0, 100.0));
+        let mut raster = Raster::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        pass(&ctx, &mut raster, &doc, &View::default(), screen, 0.0);
+        let old = Key { revision: 10, zoom: 1.0, ppp: 1.0, ..raster.key.clone().unwrap() };
+        let next = Key { revision: 11, ..old.clone() };
+        let damage = [R::new(0.0, 0.0, 10.0, 10.0), R::new(80.0, 0.0, 90.0, 10.0)];
+        let pixels = std::sync::Arc::new(ColorImage::filled([8, 8], egui::Color32::WHITE));
+        let make = || ctx.load_texture("area", pixels.clone(), CANVAS_FILTER);
+        let middle = R::new(30.0, 0.0, 38.0, 8.0);
+        let edge = R::new(14.0, 0.0, 22.0, 8.0);
+        let mut level = raster.parked_texture(old.clone(), make(), damage[0]);
+        level.stable_tiles = true;
+        level.committed_viewport = true;
+        let neighbour = make();
+        let id = neighbour.id();
+        level.display_pieces.push((old.clone(), middle, neighbour));
+        level.pieces.push(PanPiece {
+            key: old.clone(), area: damage[1], pixels: pixels.clone(), texture: make(),
+        });
+        raster.levels.push(level);
+        for zoom in [1.0, 2.0] {
+            let region = raster.parked_texture(Key { zoom, ..old.clone() }, make(), edge);
+            raster.pan_regions.push(region);
+        }
+        for revision in [9, 10] {
+            raster.pan_fragments.push(PanPiece {
+                key: Key { revision, ..old.clone() }, area: middle, pixels: pixels.clone(), texture: make(),
+            });
+        }
+        raster.keep_outside_move(9, &next, &damage);
+        raster.keep_outside_move(10, &next, &[R::new(f64::NAN, 0.0, 1.0, 1.0)]);
+        assert_eq!(raster.levels[0].key.revision, 10);
+        raster.keep_outside_move(10, &next, &damage);
+        assert_eq!(raster.levels.len(), 1);
+        let kept = &raster.levels[0];
+        assert_eq!(kept.texture.id(), id);
+        assert_eq!(kept.bytes, 8 * 8 * 4);
+        assert_eq!(kept.key.revision, 11);
+        assert!(!kept.committed_viewport);
+        assert!(kept.other_textures().next().is_none());
+        assert_eq!(raster.pan_regions.len(), 1);
+        assert_eq!(raster.pan_regions[0].key.zoom, 2.0);
+        assert_eq!(raster.pan_fragments.len(), 1);
+        assert_eq!(raster.pan_fragments[0].key.revision, 11);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

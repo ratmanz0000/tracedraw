@@ -4702,6 +4702,7 @@ status.saved = "已儲存 {p}"
 status.saving = "正在儲存 {p}…" # mt
 status.saved_selection = "已將選取內容儲存至 {p}" # mt
 status.saved_mesh_as_colour = "{n} 個網格填色已各以單一顏色存入 .cdr 檔案：TraceDraw 儲存的 .cdr 檔案尚不支援網格填色。" # mt
+status.saved_fitted_text_as_curves = "{n} 個路徑文字已作為曲線存入 .cdr 檔案：TraceDraw 儲存的 .cdr 檔案尚無法保持路徑文字可編輯。" # mt
 status.saved_template = "已儲存範本 {p}"
 status.script_done = "指令碼已完成"
 status.script_error = "指令碼錯誤：{e}"

@@ -562,6 +562,18 @@ fn span_backgrounds(
 /// `None` for other shapes or without a text engine. Formats that hold no
 /// frames use it to keep the look.
 pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
+    paragraph_lines_with_align(kind, false)
+}
+
+/// Like [`paragraph_lines`], keeping `Center` and `Right` alignment on
+/// untabbed horizontal lines by placing each line's origin at its centre or
+/// right edge. Formats that fall back to artistic lines use this so
+/// centred and right-aligned text keeps its alignment in other readers.
+pub fn paragraph_lines_preserving_align(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
+    paragraph_lines_with_align(kind, true)
+}
+
+fn paragraph_lines_with_align(kind: &ShapeKind, preserve_align: bool) -> Option<Vec<ShapeKind>> {
     let ShapeKind::Text {
         spans,
         origin,
@@ -593,9 +605,28 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
     } else {
         frame.height
     };
+    let para_styles = (!para.vertical)
+        .then(|| crate::paragraphs::paragraph_styles(spans, *align, para));
+    let art_para = ParagraphStyle {
+        first_line_indent: 0.0,
+        left_indent: 0.0,
+        right_indent: 0.0,
+        bullets: false,
+        ..para.clone()
+    };
+    // The paragraphs' bullets, drawn by the frame before each paragraph's
+    // first line: a line of artistic text shows none, so each goes as a
+    // text of its own where the frame put it (#6937).
+    let bullets = para_styles
+        .as_ref()
+        .filter(|styles| styles.iter().any(|(_, ps)| ps.bullets))
+        .map(|styles| bullet_numbers(styles.iter().map(|(_, ps)| (ps.bullets, &ps.bullet))));
+    // Alignment and numbering use the same ordered paragraph ranges.
+    let para_ranges = (!para.vertical && (preserve_align || bullets.is_some()))
+        .then(|| crate::paragraphs::paragraph_ranges(spans));
     let mut out = Vec::new();
     // Each line's parts between tabs, with where each starts (#1852).
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<(Vec<TextSpan>, f64, f64, TextAlign)> = Vec::new();
     for line in &lines {
         // Below the frame: overflow, shown in the next linked frame or not
         // at all. The columns of left to right vertical text are placed
@@ -616,6 +647,42 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
             sp.paragraph = None;
         }
         piece.retain(|sp| !sp.text.is_empty());
+        let paragraph = para_ranges.as_ref().and_then(|ranges| {
+            let idx = ranges.partition_point(|&(_, end)| end < line.start_char);
+            ranges.get(idx).map(|&(start, _)| (idx, start))
+        });
+        if let (Some(styles), Some(nums)) = (&para_styles, &bullets) {
+            let first = paragraph.and_then(|(i, start)| (start == line.start_char).then_some(i));
+            if let (Some(pi), Some(span)) = (first, piece.first()) {
+                if let Some((_, ps)) = styles.get(pi).filter(|(_, ps)| ps.bullets) {
+                    let label = ps.bullet.label(&ps.bullet_char, nums.get(pi).copied().unwrap_or(1));
+                    if !label.trim().is_empty() {
+                        let mut b = span.clone();
+                        b.text = label;
+                        if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
+                            b.font_family = f.clone();
+                        }
+                        if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
+                            b.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
+                        }
+                        if ps.bullet.baseline_shift.is_finite() {
+                            b.baseline_shift_pt += ps.bullet.baseline_shift / (25.4 / 72.0);
+                        }
+                        if let Some(v) = ps.bullet.bold {
+                            b.bold = v;
+                        }
+                        if let Some(v) = ps.bullet.italic {
+                            b.italic = v;
+                        }
+                        if let Some(c) = ps.bullet.color {
+                            b.fill = Some(Fill::Solid(c));
+                        }
+                        let x = line.col_x + ps.left_indent + ps.bullet.lead();
+                        pieces.push((vec![b], x, line.baseline, TextAlign::Left));
+                    }
+                }
+            }
+        }
         // The parts between tabs, with where each starts.
         let line_chars: Vec<char> = piece.iter().flat_map(|sp| sp.text.chars()).collect();
         let mut parts = Vec::new();
@@ -634,24 +701,71 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
         if !para.vertical && parts.len() > 1 {
             let tabs = paragraph_tabs(spans, *align, para, line.start_char);
             for &(_, b) in &parts[..parts.len() - 1] {
-                if let Some(leader) = tab_leader_piece(&piece, line, b, &tabs) {
-                    pieces.push(leader);
+                if let Some((lspans, lx, lb)) = tab_leader_piece(&piece, line, b, &tabs) {
+                    pieces.push((lspans, lx, lb, TextAlign::Left));
                 }
             }
         }
+        let line_align = match (paragraph, &para_styles) {
+            (Some((idx, _)), Some(styles)) if preserve_align && parts.len() == 1 => {
+                match styles.get(idx).map(|(a, _)| *a).unwrap_or(*align) {
+                    a @ (TextAlign::Center | TextAlign::Right) => a,
+                    _ => TextAlign::Left,
+                }
+            }
+            _ => TextAlign::Left,
+        };
+        let untabbed = parts.len() == 1;
         for (a, b) in parts {
             let (_, tail) = split_spans_at(&piece, a);
             let (mut part, _) = split_spans_at(&tail, b - a);
             part.retain(|sp| !sp.text.is_empty());
-            let x = if a == 0 {
+            let left_x = if a == 0 {
                 line.x
             } else {
                 line.edges.get(a).copied().unwrap_or(line.x)
             };
-            pieces.push((part, x, line.baseline));
+            let mut part_align = if untabbed {
+                line_align
+            } else {
+                TextAlign::Left
+            };
+            let mut x = left_x;
+            if matches!(part_align, TextAlign::Center | TextAlign::Right)
+                && !part.iter().all(|sp| sp.text.trim().is_empty())
+            {
+                let dx = text_outline::lines(&text_outline::TextRequest {
+                    spans: &part,
+                    frame: None,
+                    align: part_align,
+                    para: &art_para,
+                    on_path: None,
+                })
+                .and_then(|ls| ls.first().map(|l| l.x))
+                .filter(|lx| *lx < -1e-6);
+                if let Some(lx) = dx {
+                    x = left_x - lx;
+                } else {
+                    let kept = line_chars
+                        .iter()
+                        .rposition(|c| !matches!(c, ' ' | '\u{3000}' | '\n' | '\r' | '\u{2028}'))
+                        .map_or(0, |i| i + 1);
+                    if let Some(&end_x) = line.edges.get(kept) {
+                        let width = (end_x - left_x).max(0.0);
+                        x = match part_align {
+                            TextAlign::Center => left_x + width / 2.0,
+                            TextAlign::Right => left_x + width,
+                            _ => left_x,
+                        };
+                    } else {
+                        part_align = TextAlign::Left;
+                    }
+                }
+            }
+            pieces.push((part, x, line.baseline, part_align));
         }
     }
-    for (piece, x, baseline) in pieces {
+    for (piece, x, baseline, piece_align) in pieces {
         if piece.iter().all(|sp| sp.text.trim().is_empty()) {
             continue;
         }
@@ -659,13 +773,8 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
             spans: piece,
             origin: to_local * Point::new(x, baseline),
             frame: None,
-            align: TextAlign::Left,
-            para: ParagraphStyle {
-                first_line_indent: 0.0,
-                left_indent: 0.0,
-                right_indent: 0.0,
-                ..para.clone()
-            },
+            align: piece_align,
+            para: art_para.clone(),
             on_path: None,
         });
     }
@@ -2165,6 +2274,64 @@ pub fn spans_char_count(spans: &[TextSpan]) -> usize {
     spans.iter().map(TextSpan::char_count).sum()
 }
 
+/// A paragraph text's spans with a line break (U+2028, Shift+Enter) where
+/// its frame wraps a line, so the same text out of the frame (Convert to
+/// Artistic Text) keeps its lines (#6901: it ran on in one long line).
+/// The space a line was wrapped at becomes the break. `None` for other
+/// shapes, vertical text, text on a path or without a text engine.
+pub fn spans_broken_at_wrapped_lines(kind: &ShapeKind) -> Option<Vec<TextSpan>> {
+    let ShapeKind::Text {
+        spans,
+        frame: Some(frame),
+        align,
+        para,
+        on_path: None,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    if para.vertical {
+        return None;
+    }
+    let lines = text_outline::lines(&text_outline::TextRequest {
+        spans,
+        frame: Some(*frame),
+        align: *align,
+        para,
+        on_path: None,
+    })?;
+    let chars: Vec<char> = spans.iter().flat_map(|sp| sp.text.chars()).collect();
+    // Where a wrapped line starts: not after a paragraph's end or a break.
+    let breaks: std::collections::BTreeSet<usize> = lines
+        .iter()
+        .skip(1)
+        .map(|l| l.start_char)
+        .filter(|&i| i > 0 && i < chars.len() && !matches!(chars[i - 1], '\n' | '\r' | '\u{2028}'))
+        .collect();
+    if breaks.is_empty() {
+        return Some(spans.clone());
+    }
+    let mut out = spans.clone();
+    let mut i = 0usize;
+    for sp in &mut out {
+        let mut text = String::with_capacity(sp.text.len() + 4);
+        for c in sp.text.chars() {
+            if breaks.contains(&(i + 1)) && c == ' ' {
+                text.push('\u{2028}');
+            } else {
+                if breaks.contains(&i) && i > 0 && chars[i - 1] != ' ' {
+                    text.push('\u{2028}');
+                }
+                text.push(c);
+            }
+            i += 1;
+        }
+        sp.text = text;
+    }
+    Some(out)
+}
+
 /// Split a span list at a character index of the concatenated text,
 /// keeping every span's style on both sides. A span cut in the middle
 /// becomes two spans with the same style; spans left empty by the cut are
@@ -2356,6 +2523,12 @@ pub struct ParagraphStyle {
     /// and files keep their spacing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leading_from_size: bool,
+    /// In percent of the character height, the character height is the
+    /// face's ascent and descent without its line gap, as texts read
+    /// from .cdr files measure it (#6689: 100 % of a face with a line
+    /// gap, such as Arial, set lines about 3 % too far apart there).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leading_without_gap: bool,
     /// Space added after every character, as a percentage of the width
     /// of a space (-100 to 2000).
     pub char_spacing_pct: f64,
@@ -2366,8 +2539,10 @@ pub struct ParagraphStyle {
     pub space_after: f64,
     /// The space before and after each paragraph in percent of the
     /// character height (the font's line height), as the reference
-    /// program gives them with "% of Char. height": before 100 % is no
-    /// room beyond the line spacing, after 0 % none. Set, they take the
+    /// program gives them with "% of Char. height": before is the whole
+    /// way down to the paragraph's first line from the line before, in
+    /// place of the line spacing (100 % one character height, #7029),
+    /// after 0 % none. Set, they take the
     /// place of `space_before` and `space_after` and follow the text's
     /// size (#2613). Not in older files.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2874,6 +3049,7 @@ impl Default for ParagraphStyle {
             leading_pct: 100.0,
             leading_unit: LeadingUnit::PercentCharHeight,
             leading_from_size: false,
+            leading_without_gap: false,
             char_spacing_pct: 0.0,
             word_spacing_pct: 100.0,
             space_before: 0.0,
@@ -5808,7 +5984,21 @@ impl Shape {
             for (path, closed) in parts {
                 let mut b = Shape::new(placeholder, ShapeKind::Path { path, closed });
                 b.fill = Fill::None;
-                b.stroke = Some(border.clone());
+                let mut st = border.clone();
+                // Lines ending flat left a notch at each square
+                // outer corner, where the top and the side line
+                // met only at their middles: they run on by half
+                // their width there, so the corners are whole
+                // (#7009). Rounded corners join arcs, and dashes
+                // keep their lengths.
+                if !closed
+                    && st.cap == crate::style::LineCap::Butt
+                    && st.dash.is_empty()
+                    && t.corner_radii().iter().all(|r| *r <= 0.0)
+                {
+                    st.cap = crate::style::LineCap::Square;
+                }
+                b.stroke = Some(st);
                 out.push(b);
             }
         }
@@ -7107,6 +7297,11 @@ pub struct ColorStyle {
     pub color: crate::Color,
     #[serde(default)]
     pub harmony: Option<String>,
+    /// The objects that follow the style when it changes, as when it was
+    /// made from them (Color Styles > New from Selection) or given to
+    /// them; `None`: every object of that colour (#7039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<ShapeId>>,
 }
 
 /// The data key of a clip frame whose transparency fades the frame's own
@@ -10564,8 +10759,11 @@ mod tests {
         assert!((p.line_step(15.0, 10.0) - 12.0).abs() < 1e-9);
         let old: ParagraphStyle = serde_json::from_str("{\"leading_pct\":100.0}").unwrap();
         assert!(!old.leading_from_size);
+        assert!(!old.leading_without_gap);
+        p.leading_without_gap = true;
         let back: ParagraphStyle = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert!(back.leading_from_size);
+        assert!(back.leading_without_gap);
     }
     #[test]
     fn pix_codes_are_written_as_banks_read_them() {

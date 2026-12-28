@@ -2450,8 +2450,38 @@ struct Metrics {
     win_ascent: f64,
     descent: f64,
     line_height: f64,
+    /// The face's Windows ascent plus descent (ascent plus descent
+    /// without its line gap when it has none): the character height of
+    /// a text read from a .cdr file (#6689, #6845).
+    char_height: f64,
     underline_pos: f64,
     strike_pos: f64,
+}
+
+/// A face's character height, in font units: its Windows ascent and
+/// descent, the height a .cdr file's spacing in percent of the character
+/// height is taken of (#6689). `None` when the face gives none worth
+/// having. Its typographic ascent and descent, which faces that ask for
+/// them (FreeSans, Caladea) make a sixth or so smaller, set such a text's
+/// lines that much closer, crushed at a compressed spacing (#6845).
+fn char_height(face: &ttf_parser::Face) -> Option<f64> {
+    let os2 = face.tables().os2?;
+    let h = f64::from(os2.windows_ascender()) + f64::from(os2.windows_descender()).abs();
+    let em = f64::from(face.units_per_em());
+    (os2.windows_ascender() > 0 && h >= 0.5 * em && h <= 3.0 * em).then_some(h)
+}
+
+impl Metrics {
+    /// The height that a paragraph's spacing in percent of the
+    /// character height is taken of: the face's line height, or the
+    /// Windows metrics for imported CDR paragraphs (#6689, #6845).
+    fn char_height_for(&self, ps: &ParagraphStyle) -> f64 {
+        if ps.leading_without_gap {
+            self.char_height
+        } else {
+            self.line_height
+        }
+    }
 }
 
 struct Line {
@@ -4795,6 +4825,7 @@ impl FontSystem {
                 win_ascent: s * 0.8,
                 descent: s * 0.2,
                 line_height: s * 1.2,
+                char_height: s,
                 underline_pos: -s * 0.1,
                 strike_pos: s * 0.3,
             };
@@ -4809,6 +4840,7 @@ impl FontSystem {
             win_ascent: raw.win_ascent * scale,
             descent: raw.descent * scale,
             line_height: raw.line_height * scale,
+            char_height: raw.char_height * scale,
             underline_pos: raw.underline_pos * scale,
             strike_pos: raw.strike_pos * scale,
         }
@@ -4838,6 +4870,7 @@ impl FontSystem {
             win_ascent,
             descent,
             line_height: ascent + descent + f64::from(face.line_gap()),
+            char_height: char_height(&face).unwrap_or(ascent + descent),
             underline_pos: face.underline_metrics().map_or(-descent * 0.5, |m| f64::from(m.position)),
             strike_pos: face.strikeout_metrics().map_or(ascent * 0.35, |m| f64::from(m.position)),
         };
@@ -6546,19 +6579,26 @@ impl FontSystem {
                 // each line break inside it (Shift+Enter).
                 let pieces = split_at_line_breaks(glyphs);
                 let count = pieces.len();
+                // Where the next piece starts: after the line break that
+                // ends the piece before it. The empty line a break at the
+                // text's end leaves started at the paragraph's start, so
+                // the caret on the line before it was drawn on it, and
+                // clicks and arrows there went to the wrong place (#6969).
+                let mut after = para_start;
                 for (k, piece) in pieces.into_iter().enumerate() {
                     let m = line_metrics(&piece, metrics, m_para);
                     let advance = if pi == 0 && k == 0 {
                         0.0
                     } else {
-                        ps.line_step(m.line_height, m.size)
+                        ps.line_step(m.char_height_for(ps), m.size)
                     };
                     y -= advance;
                     let start_char = if k == 0 {
                         para_start
                     } else {
-                        piece.first().map_or(para_start, |g| g.char_idx)
+                        piece.first().map_or(after, |g| g.char_idx)
                     };
+                    after = piece.last().map_or(after, |g| g.char_idx + 1);
                     lines.push(Line {
                         glyphs: piece,
                         hyphen: None,
@@ -6581,7 +6621,7 @@ impl FontSystem {
             // A drop cap takes the first glyph out of the first line and
             // narrows the lines beside it.
             let cap = glyphs.first().filter(|_| ps.drop_cap_lines > 1).map(|_| {
-                let step = ps.line_step(m_para.line_height, m_para.size);
+                let step = ps.line_step(m_para.char_height_for(ps), m_para.size);
                 let n = ps.drop_cap_lines as f64;
                 let (outline, advance) = drop_cap_outline(glyphs);
                 let below = drop_cap_room_below(step, m_para.ascent, m_para.descent);
@@ -6621,13 +6661,20 @@ impl FontSystem {
                 let Some(pp) = prev else {
                     return hang(m);
                 };
-                let mut a = ps.line_step(m.line_height, m.size);
+                let mut a = ps.line_step(m.char_height_for(ps), m.size);
                 if first {
-                    // In percent of the character height, the space
-                    // follows the line's font (#2613).
-                    a += ps.space_before_mm(m.line_height);
+                    // A percentage of the character height replaces the
+                    // line step at a paragraph boundary (#7029).
+                    match ps.space_before_pct.filter(|p| {
+                        p.is_finite()
+                            && ps.leading_unit == tracedraw_core::LeadingUnit::PercentCharHeight
+                    }) {
+                        Some(p) => a = (p / 100.0 * m.char_height_for(ps)).max(0.0),
+                        None => a += ps.space_before_mm(m.char_height_for(ps)),
+                    }
                     if pp != pi {
-                        a += style_of(pp).1.space_after_mm(m.line_height);
+                        let previous = &style_of(pp).1;
+                        a += previous.space_after_mm(m.char_height_for(previous));
                     }
                 }
                 a
@@ -6697,7 +6744,7 @@ impl FontSystem {
                     let advance = advance_of(&m_est, first, prev_para);
                     let (c0, y0) = row_at(y, col, advance, &m_est);
                     let (mut c, mut ty) = (c0, y0);
-                    let nudge = (ps.line_step(m_est.line_height, m_est.size) / 4.0).max(0.25);
+                    let nudge = (ps.line_step(m_est.char_height_for(ps), m_est.size) / 4.0).max(0.25);
                     let min_w = m_est.size.max(1.0);
                     let mut guard = 0usize;
                     // The parts of the line, the drop cap taken from the
@@ -6814,7 +6861,7 @@ impl FontSystem {
                 if let (Some(c), 0, Some(l)) = (cap, row, lines.last()) {
                     // The baseline of the cap's last line, in case the
                     // paragraph ends before it.
-                    let step = ps.line_step(m_para.line_height, m_para.size);
+                    let step = ps.line_step(m_para.char_height_for(ps), m_para.size);
                     let last = l.y - (c.lines as f64 - 1.0) * step;
                     cap_below = Some((indent + c.width, last, col, c.depth));
                 }
@@ -6948,7 +6995,7 @@ impl FontSystem {
                 // beside it was: a larger word on the first line made the
                 // letter wider than its room (#2575).
                 let mp = metrics.get(g.span).copied().unwrap_or(m);
-                let cap_step = ps.line_step(mp.line_height, mp.size);
+                let cap_step = ps.line_step(mp.char_height_for(ps), mp.size);
                 let below = drop_cap_room_below(cap_step, mp.ascent, mp.descent);
                 let (scale, baseline) =
                     drop_cap_placement(&outline, n, cap_step, line.y, mp.ascent, below);
@@ -7031,7 +7078,20 @@ impl FontSystem {
             // A centred or right-set line is placed by its letters: the
             // spaces it ends with and the character spacing after its last
             // letter take no room (#2586).
+            // So is a justified line a line break (Shift+Enter) ends: it
+            // is spread up to its last letter (#6904).
+            let broken = matches!(align, TextAlign::Justify | TextAlign::ForceJustify)
+                && glyphs.last().is_some_and(|g| g.ch == LINE_BREAK);
             let total_w = match align {
+                _ if broken => {
+                    let kept = glyphs
+                        .iter()
+                        .rposition(|g| !matches!(g.ch, ' ' | '\t' | '\u{3000}' | LINE_BREAK))
+                        .map_or(0, |i| i + 1);
+                    let trimmed = &glyphs[..kept];
+                    let w = line_width(trimmed, ps, x0 - col_start, tab_step);
+                    w - trimmed.last().map_or(0.0, |g| g.spacing)
+                }
                 TextAlign::Center | TextAlign::Right if line.hyphen.is_none() => {
                     let kept = glyphs
                         .iter()
@@ -7052,13 +7112,15 @@ impl FontSystem {
                 TextAlign::Right => ((avail.min(1e9) - total_w).max(0.0), Vec::new()),
                 TextAlign::Justify | TextAlign::ForceJustify => {
                     // Forced justification spreads the last line too.
-                    // So is a line ended by a line break (Shift+Enter).
+                    // A line ended by a line break (Shift+Enter) is not
+                    // the paragraph's last and is spread like the others
+                    // (#6904: it was left as set, like a paragraph's end).
                     // Artistic text: its lines are each a paragraph, and
                     // only the text's last line is left as it is.
                     let ends = if artistic {
                         li + 1 == lines.len()
                     } else {
-                        line.last_in_para || glyphs.iter().any(|g| g.ch == LINE_BREAK)
+                        line.last_in_para
                     };
                     let last = ends && align == TextAlign::Justify;
                     let avail = if artistic { artistic_width - x0 } else { avail };
@@ -7198,7 +7260,7 @@ impl FontSystem {
                     Some(_) => g.char_end,
                     // The spaces ending the line follow it (#4014).
                     None => match line.trailing.first() {
-                        Some(t) if !g.rtl && t.char_idx > g.char_idx => t.char_idx,
+                        Some(t) if t.char_idx > g.char_idx => t.char_idx,
                         _ => end_char,
                     },
                 }
@@ -7340,15 +7402,26 @@ impl FontSystem {
             // there moves the caret at once; it stayed put until the next
             // letter came (#4014). Where a line wraps, they stay at its
             // end, the line's width as before.
-            if glyphs.last().is_none_or(|g| !g.rtl) {
-                let mut x = pen;
-                for (k, t) in line.trailing.iter().enumerate() {
-                    let next = line
-                        .trailing
-                        .get(k + 1)
-                        .map_or(end_char, |n| n.char_idx)
-                        .max(t.char_idx + 1);
-                    let adv = if line.last_in_para { t.advance } else { 0.0 };
+            // In a right-to-left paragraph they go on to the left of the
+            // line, where its next word will come (#6930): the last letter
+            // took them in, and the caret stayed by it.
+            let rtl_line = glyphs
+                .iter()
+                .map(|g| g.level)
+                .min()
+                .is_some_and(|l| l % 2 == 1);
+            let mut x = if rtl_line { line_start } else { pen };
+            for (k, t) in line.trailing.iter().enumerate() {
+                let next = line
+                    .trailing
+                    .get(k + 1)
+                    .map_or(end_char, |n| n.char_idx)
+                    .max(t.char_idx + 1);
+                let adv = if line.last_in_para { t.advance } else { 0.0 };
+                if rtl_line {
+                    record(t.char_idx, next, x - adv, x, true);
+                    x -= adv;
+                } else {
                     record(t.char_idx, next, x, x + adv, false);
                     x += adv;
                 }
@@ -7596,6 +7669,7 @@ fn line_metrics(glyphs: &[Glyph], metrics: &[Metrics], fallback: Metrics) -> Met
         m.win_ascent = m.win_ascent.max(gm.win_ascent);
         m.descent = m.descent.max(gm.descent);
         m.line_height = m.line_height.max(gm.line_height);
+        m.char_height = m.char_height.max(gm.char_height);
         m.size = m.size.max(gm.size);
     }
     m
@@ -7822,7 +7896,12 @@ fn justify_extras(glyphs: &[Glyph], room: f64) -> Vec<f64> {
             && !b.rtl
             && ![a.ch, b.ch].iter().any(|c| *c == ' ' || *c == '\t')
     };
-    let last = glyphs.len().saturating_sub(1);
+    // Up to the last letter: spaces after it, before a line break
+    // (Shift+Enter) that ends the line, take no share (#6904).
+    let last = glyphs
+        .iter()
+        .rposition(|g| !matches!(g.ch, ' ' | LINE_BREAK))
+        .unwrap_or(0);
     let mut opportunities: Vec<usize> = (from..last)
         .filter(|&i| {
             glyphs.get(i).is_some_and(|g| g.ch == ' ')
@@ -9061,6 +9140,18 @@ mod tests {
         assert_eq!(art.lines.len(), 2);
         assert_eq!(art.lines[1].start_char, 3);
         assert!(art.baselines[1].1 < art.baselines[0].1, "under the first");
+        // An artistic text ending with a break: the empty line after it
+        // starts after the break, and the line before it keeps its own
+        // characters (#6969: it started at the paragraph's start, so the
+        // caret on the line before was drawn on the empty one).
+        for text in ["ab\ncd\u{2028}", "ab\u{2028}cd\u{2028}"] {
+            let art = lay(text, None);
+            let lines: Vec<(usize, usize)> = art.lines.iter().map(|l| (l.start_char, l.end_char)).collect();
+            assert_eq!(lines.len(), 3, "{text:?} {lines:?}");
+            assert_eq!(lines[1].0, 3, "{text:?} {lines:?}");
+            assert!(lines[1].1 >= 5, "{text:?} {lines:?}");
+            assert_eq!(lines[2].0, 6, "{text:?} {lines:?}");
+        }
     }
 
     /// Text mixing directions is cut into runs of one level, in text
@@ -9608,6 +9699,36 @@ mod tests {
             assert!(x(&spaced, 5) > x(&spaced, 4) + 0.1, "{align:?}");
             // The letters themselves sit where they did without the spaces.
             assert_eq!(spaced.lines[0].starts[..2], bare.lines[0].starts[..2]);
+        }
+    }
+
+    /// #6930: a space typed after a Hebrew word in paragraph text moves
+    /// the caret a space to the left at once, the word staying put; the
+    /// last letter took the space in and the caret stood by it.
+    #[test]
+    fn a_space_after_a_hebrew_word_moves_the_caret_left() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            let lay = |text: &str| {
+                f.layout(&TextRequest {
+                    spans: &[span(text)],
+                    frame: Some(Size::new(100.0, 40.0)),
+                    align,
+                    para: &ParagraphStyle::default(),
+                    on_path: None,
+                })
+            };
+            let word = "\u{5E9}\u{5DC}\u{5D5}\u{5DD}";
+            let bare = lay(word);
+            let spaced = lay(&format!("{word}  "));
+            let x = |l: &TextLayout, i: usize| l.caret(i).expect("caret").0;
+            assert!((x(&spaced, 4) - x(&bare, 4)).abs() < 1e-6, "{align:?}");
+            assert!(x(&spaced, 5) < x(&spaced, 4) - 0.1, "{align:?}");
+            assert!(x(&spaced, 6) < x(&spaced, 5) - 0.1, "{align:?}");
+            assert_eq!(spaced.lines[0].starts[..4], bare.lines[0].starts[..4]);
         }
     }
 
@@ -11092,6 +11213,46 @@ mod tests {
         assert!((right(last) - left(last) - widest).abs() < 0.05);
     }
 
+    /// Full justification spreads a line ended by a line break
+    /// (Shift+Enter) to the frame's width, as the paragraph's other lines
+    /// (#6904: it was left as set); the paragraph's last line stays.
+    #[test]
+    fn a_line_ended_by_a_line_break_is_justified() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let para = ParagraphStyle::default();
+        let lay = |text: &str| {
+            f.layout(&TextRequest {
+                spans: &[span(text)],
+                frame: Some(Size::new(80.0, 100.0)),
+                align: TextAlign::Justify,
+                para: &para,
+                on_path: None,
+            })
+        };
+        for text in ["aa bb cc\u{2028}dd ee", "aa bb cc \u{2028}dd ee"] {
+            let l = lay(text);
+            let chars: Vec<char> = text.chars().collect();
+            // The right end of the line's last letter.
+            let right = |l: &TextLayout, i: usize| {
+                let line = &l.lines[i];
+                (line.start_char..line.end_char)
+                    .zip(&line.ends)
+                    .filter(|(c, _)| !chars[*c].is_whitespace() && chars[*c] != LINE_BREAK)
+                    .map(|(_, e)| *e)
+                    .fold(f64::MIN, f64::max)
+            };
+            if l.glyphs == 0 {
+                return;
+            }
+            assert_eq!(l.lines.len(), 2, "{text:?}");
+            assert!((right(&l, 0) - 80.0).abs() < 0.5, "{text:?}: first line ends at {}", right(&l, 0));
+            assert!(right(&l, 1) < 40.0, "{text:?}: the last line stays as set");
+        }
+    }
+
     #[test]
     fn forced_justification_spreads_the_last_line_too() {
         if !has_fonts() {
@@ -11154,6 +11315,93 @@ mod tests {
             ..ParagraphStyle::default()
         });
         assert!((pct - 1.5 * size).abs() < 1e-6, "{pct}");
+    }
+
+    #[test]
+    fn cdr_character_height_scales_independently_of_line_gap() {
+        let metrics = Metrics {
+            size: 10.0,
+            line_height: 13.0,
+            char_height: 12.0,
+            ..Metrics::default()
+        };
+        let mut ps = ParagraphStyle { leading_pct: 80.0, ..ParagraphStyle::default() };
+        assert!((ps.line_step(metrics.char_height_for(&ps), metrics.size) - 10.4).abs() < 1e-6);
+        ps.leading_without_gap = true;
+        assert!((ps.line_step(metrics.char_height_for(&ps), metrics.size) - 9.6).abs() < 1e-6);
+    }
+
+    /// #6689: a text read from a .cdr file at 100 % of the character
+    /// height steps its lines by the face's ascent and descent alone; the
+    /// face's line gap (Arial has one) set a thousand lines about 3 %
+    /// longer than the file. Other texts keep the face's line height.
+    #[test]
+    fn a_cdr_texts_character_height_leaves_out_the_line_gap() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+
+        for family in ["Arial", "Liberation Sans", "FreeSans", "DejaVu Sans", "Inter", "Carlito", "Caladea"] {
+            let mut s = span("one\ntwo");
+            s.font_family = family.into();
+            let m = f.metrics(&s);
+            if m.line_height - m.char_height < 1e-3 {
+                continue;
+            }
+            let gap = |para: ParagraphStyle| {
+                let l = f.layout(&TextRequest {
+                    spans: std::slice::from_ref(&s),
+                    frame: Some(Size::new(100.0, 100.0)),
+                    align: TextAlign::Left,
+                    para: &para,
+                    on_path: None,
+                });
+                l.lines[0].baseline - l.lines[1].baseline
+            };
+            let ours = gap(ParagraphStyle::default());
+            assert!((ours - m.line_height).abs() < 1e-6, "{family}: {ours}");
+            let cdr = gap(ParagraphStyle {
+                leading_without_gap: true,
+                ..ParagraphStyle::default()
+            });
+            assert!((cdr - m.char_height).abs() < 1e-6, "{family}: {cdr}");
+            assert!(cdr < ours, "{family}");
+        }
+    }
+
+    /// #6845: a .cdr text's character height is the face's Windows
+    /// ascent and descent. FreeSans asks for its typographic ascent and
+    /// descent, a whole em against 1.2 em of Windows height, and a text
+    /// read at 80 % set its lines a sixth too close, the letters on top
+    /// of each other.
+    #[test]
+    fn a_cdr_texts_character_height_is_the_windows_height() {
+        if !has_fonts() || !fonts().has_exact_family("FreeSans") {
+            return;
+        }
+        let f = fonts();
+        let mut s = span("one\ntwo");
+        s.font_family = "FreeSans".into();
+        let m = f.metrics(&s);
+        if (m.ascent + m.descent - m.size).abs() > 1e-3 {
+            return; // FreeSans is not installed
+        }
+        assert!((m.char_height - 1.2 * m.size).abs() < 1e-3, "{} of {}", m.char_height, m.size);
+        let para = ParagraphStyle {
+            leading_without_gap: true,
+            leading_pct: 80.0,
+            ..ParagraphStyle::default()
+        };
+        let l = f.layout(&TextRequest {
+            spans: std::slice::from_ref(&s),
+            frame: Some(Size::new(100.0, 100.0)),
+            align: TextAlign::Left,
+            para: &para,
+            on_path: None,
+        });
+        let step = l.lines[0].baseline - l.lines[1].baseline;
+        assert!((step - 0.96 * m.size).abs() < 1e-3, "{step} of {}", m.size);
     }
 
     /// A strike line or an underline crossing the letters fills with them:
@@ -11468,6 +11716,48 @@ mod tests {
                 "{size}: {after} {plain}"
             );
         }
+    }
+
+    /// #7029: the space before a paragraph in percent of the character
+    /// height is the whole way down from the line before, in place of the
+    /// line spacing: under 200 % line spacing, before 100 % is one
+    /// character height, 50 % half of it and 0 % the same baseline.
+    #[test]
+    fn space_before_in_percent_takes_the_place_of_the_line_spacing() {
+        if !has_fonts() {
+            return;
+        }
+        let f = fonts();
+        let gap = |leading: f64, before: Option<f64>| {
+            let mut kind = tracedraw_core::ShapeKind::Text {
+                spans: vec![span("one\ntwo")],
+                origin: Point::ZERO,
+                frame: Some(Size::new(100.0, 200.0)),
+                align: TextAlign::Left,
+                para: ParagraphStyle {
+                    leading_pct: leading,
+                    leading_unit: tracedraw_core::LeadingUnit::PercentCharHeight,
+                    ..ParagraphStyle::default()
+                },
+                on_path: None,
+            };
+            tracedraw_core::paragraphs::edit_paragraph_formats(&mut kind, Some((4, 4)), |p| {
+                p.space_before_pct = before;
+            });
+            let tracedraw_core::ShapeKind::Text { spans, para, .. } = &kind else {
+                unreachable!()
+            };
+            let l = frame_layout(f, spans, para, 100.0);
+            assert_eq!(l.baselines.len(), 2);
+            l.baselines[0].1 - l.baselines[1].1
+        };
+        let single = gap(100.0, None);
+        assert!(single > 0.0);
+        assert!((gap(200.0, None) - 2.0 * single).abs() < 1e-6);
+        assert!((gap(200.0, Some(100.0)) - single).abs() < 1e-6);
+        assert!((gap(200.0, Some(50.0)) - 0.5 * single).abs() < 1e-6);
+        assert!(gap(200.0, Some(0.0)).abs() < 1e-6);
+        assert!((gap(200.0, Some(300.0)) - 3.0 * single).abs() < 1e-6);
     }
 
     fn wrap_square(
@@ -14765,6 +15055,121 @@ mod tests {
             on_path: None,
         };
         assert!(tracedraw_core::document::paragraph_lines(&artistic).is_none());
+    }
+
+    #[test]
+    fn paragraph_lines_preserving_align_keeps_center_and_right() {
+        if !has_fonts() {
+            return;
+        }
+        install();
+        for align in [TextAlign::Center, TextAlign::Right] {
+            let kind = tracedraw_core::ShapeKind::Text {
+                spans: vec![span("first centered line\nsecond shorter")],
+                origin: Point::ZERO,
+                frame: Some(Size::new(60.0, 100.0)),
+                align,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            };
+            let plain = tracedraw_core::document::paragraph_lines(&kind).expect("plain");
+            let aligned =
+                tracedraw_core::document::paragraph_lines_preserving_align(&kind).expect("aligned");
+            assert_eq!(plain.len(), aligned.len());
+            for (p, a) in plain.iter().zip(&aligned) {
+                let tracedraw_core::ShapeKind::Text { align: got, .. } = a else {
+                    panic!("expected text line");
+                };
+                assert_eq!(*got, align);
+                let bp = tracedraw_core::document::text_outline::bounds(
+                    &tracedraw_core::document::text_outline::TextRequest {
+                        spans: match p {
+                            tracedraw_core::ShapeKind::Text { spans, .. } => spans,
+                            _ => panic!("text"),
+                        },
+                        frame: None,
+                        align: TextAlign::Left,
+                        para: &ParagraphStyle::default(),
+                        on_path: None,
+                    },
+                )
+                .expect("plain bounds");
+                let op = match p {
+                    tracedraw_core::ShapeKind::Text { origin, .. } => *origin,
+                    _ => panic!("text"),
+                };
+                let ba = tracedraw_core::document::text_outline::bounds(
+                    &tracedraw_core::document::text_outline::TextRequest {
+                        spans: match a {
+                            tracedraw_core::ShapeKind::Text { spans, .. } => spans,
+                            _ => panic!("text"),
+                        },
+                        frame: None,
+                        align,
+                        para: &ParagraphStyle::default(),
+                        on_path: None,
+                    },
+                )
+                .expect("aligned bounds");
+                let oa = match a {
+                    tracedraw_core::ShapeKind::Text { origin, .. } => *origin,
+                    _ => panic!("text"),
+                };
+                assert!(
+                    ((bp.x0 + op.x) - (ba.x0 + oa.x)).abs() < 1e-4
+                        && ((bp.x1 + op.x) - (ba.x1 + oa.x)).abs() < 1e-4
+                        && (op.y - oa.y).abs() < 1e-6,
+                    "placed glyph box drifted for {align:?}: {:?} vs {:?}",
+                    (bp.x0 + op.x, bp.x1 + op.x, op.y),
+                    (ba.x0 + oa.x, ba.x1 + oa.x, oa.y),
+                );
+            }
+        }
+    }
+
+    /// #6937: paragraph text written as one artistic text a line keeps
+    /// each paragraph's bullet as a text of its own, before the line,
+    /// where the frame draws it; a line without a bullet gets none.
+    #[test]
+    fn paragraph_lines_keep_the_bullets() {
+        if !has_fonts() {
+            return;
+        }
+        install();
+        let kind = tracedraw_core::ShapeKind::Text {
+            spans: vec![span("One\nTwo")],
+            origin: Point::ZERO,
+            frame: Some(Size::new(100.0, 50.0)),
+            align: TextAlign::Left,
+            para: ParagraphStyle {
+                bullets: true,
+                bullet_indent: 6.0,
+                ..ParagraphStyle::default()
+            },
+            on_path: None,
+        };
+        let texts: Vec<(String, f64, f64)> = tracedraw_core::document::paragraph_lines(&kind)
+            .expect("lines")
+            .into_iter()
+            .filter_map(|l| match l {
+                tracedraw_core::ShapeKind::Text { spans, origin, .. } => Some((
+                    spans.iter().map(|s| s.text.as_str()).collect(),
+                    origin.x,
+                    origin.y,
+                )),
+                _ => None,
+            })
+            .collect();
+        let bullets: Vec<_> = texts.iter().filter(|(t, _, _)| t == "\u{2022}").collect();
+        assert_eq!(bullets.len(), 2, "{texts:?}");
+        for word in ["One", "Two"] {
+            let w = texts.iter().find(|(t, _, _)| t == word).expect("word");
+            let b = bullets
+                .iter()
+                .find(|(_, _, y)| (y - w.2).abs() < 1e-6)
+                .expect("a bullet on the word's line");
+            assert!(b.1 < w.1 - 1.0, "{texts:?}");
+        }
     }
 
     /// #5347: paragraph text written as one artistic text a line keeps

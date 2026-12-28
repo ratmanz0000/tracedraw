@@ -52,7 +52,156 @@ fn contours_within(path: &BezPath, tol: f64) -> Vec<Vec<[f64; 2]>> {
     if cur.len() >= 3 {
         out.push(cur);
     }
+    // A contour with a point that is no number (a coordinate left without
+    // a value, or beyond any page) has no area to work with, and the
+    // polygon operations stop the program when they meet one (#7084).
+    out.retain(|c| c.iter().all(|q| q[0].is_finite() && q[1].is_finite()));
     out
+}
+
+/// `path` with its curves as straight pieces within `tol` mm of them,
+/// no piece turning more than `max_turn` radians from the one before it
+/// along a curve. Its straight sides and the corners between its
+/// segments stay as they are. A mitred offset is made of these pieces: a
+/// smooth bend so tight that the tolerance alone gave it two or three
+/// pieces had a corner at each of them, and the mitre drew every one out
+/// into a spike or a facet where the curve only bends (#7057).
+fn turn_limited(path: &BezPath, tol: f64, max_turn: f64) -> BezPath {
+    use kurbo::{ParamCurve, ParamCurveDeriv};
+    fn angle(a: Vec2, b: Vec2) -> f64 {
+        a.cross(b).atan2(a.dot(b)).abs()
+    }
+    // The way the curve heads at `t`: its derivative, or where that
+    // vanishes (a handle of no length) the way to a point just beside.
+    fn heading(c: &kurbo::CubicBez, t: f64) -> Vec2 {
+        let d = c.deriv().eval(t).to_vec2();
+        if d.hypot2() > 1e-18 {
+            return d;
+        }
+        let e = 1e-3;
+        if t < 0.5 {
+            c.eval(t + e) - c.eval(t)
+        } else {
+            c.eval(t) - c.eval(t - e)
+        }
+    }
+    fn walk(c: &kurbo::CubicBez, t0: f64, t1: f64, depth: u32, tol: f64, max_turn: f64, out: &mut BezPath) {
+        let (p0, p1) = (c.eval(t0), c.eval(t1));
+        let chord = p1 - p0;
+        let len = chord.hypot();
+        let tm = 0.5 * (t0 + t1);
+        if depth < 16 && len > 1e-5 {
+            let off = (c.eval(tm) - p0).cross(chord).abs() / len;
+            let turn = angle(heading(c, t0), chord) + angle(chord, heading(c, t1));
+            if off > tol || turn > max_turn {
+                walk(c, t0, tm, depth + 1, tol, max_turn, out);
+                walk(c, tm, t1, depth + 1, tol, max_turn, out);
+                return;
+            }
+        } else if depth < 4 {
+            // Ends that meet (a loop): look inside before giving up.
+            walk(c, t0, tm, depth + 1, tol, max_turn, out);
+            walk(c, tm, t1, depth + 1, tol, max_turn, out);
+            return;
+        }
+        out.line_to(p1);
+    }
+    let mut out = BezPath::new();
+    let (mut start, mut at) = (Point::ZERO, Point::ZERO);
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                out.move_to(p);
+                (start, at) = (p, p);
+            }
+            PathEl::LineTo(p) => {
+                out.line_to(p);
+                at = p;
+            }
+            PathEl::QuadTo(a, p) => {
+                let c = kurbo::QuadBez::new(at, a, p).raise();
+                walk(&c, 0.0, 1.0, 0, tol, max_turn, &mut out);
+                at = p;
+            }
+            PathEl::CurveTo(a, b, p) => {
+                let c = kurbo::CubicBez::new(at, a, b, p);
+                walk(&c, 0.0, 1.0, 0, tol, max_turn, &mut out);
+                at = p;
+            }
+            PathEl::ClosePath => {
+                out.close_path();
+                at = start;
+            }
+        }
+    }
+    out
+}
+
+/// How far a piece of a mitred offset `d` mm out may turn from the one
+/// before it along a curve: the mitre at each such turn then stands no
+/// more than `tol` past the true offset of the curve.
+fn mitre_turn(d: f64, tol: f64) -> f64 {
+    (8.0 * tol / d.abs().max(1e-9)).sqrt().clamp(0.05, 0.5)
+}
+
+/// [`thin_dense_rings`] for a mitred offset: where thinning would leave
+/// a turn of more than `max_turn` at a point the ring passed smoothly,
+/// the points beside it stay, so a tight bend is not thinned into a
+/// corner for the mitre to draw out (#7057).
+fn thin_dense_rings_smoothly(rings: Vec<Vec<[f64; 2]>>, tol: f64, max_turn: f64) -> Vec<Vec<[f64; 2]>> {
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        let (u, v) = (Vec2::new(b[0] - a[0], b[1] - a[1]), Vec2::new(c[0] - b[0], c[1] - b[1]));
+        u.cross(v).atan2(u.dot(v)).abs()
+    };
+    rings
+        .into_iter()
+        .map(|ring| {
+            let n = ring.len();
+            if n <= DENSE_RING {
+                return ring;
+            }
+            let thin = thin_dense_rings(vec![ring.clone()], tol).pop().unwrap_or_default();
+            if thin.len() < 3 || thin.len() == n {
+                return ring;
+            }
+            let mut keep = vec![false; n];
+            let mut j = 0;
+            for p in &thin {
+                while j < n && ring[j] != *p {
+                    j += 1;
+                }
+                if j < n {
+                    keep[j] = true;
+                    j += 1;
+                }
+            }
+            let corner: Vec<bool> = (0..n)
+                .map(|i| turn(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]) > 1.5 * max_turn)
+                .collect();
+            for _ in 0..16 {
+                let idx: Vec<usize> = (0..n).filter(|i| keep[*i]).collect();
+                let m = idx.len();
+                let mut changed = false;
+                for k in 0..m {
+                    let (a, i, c) = (idx[(k + m - 1) % m], idx[k], idx[(k + 1) % m]);
+                    if corner[i] || turn(ring[a], ring[i], ring[c]) <= max_turn {
+                        continue;
+                    }
+                    for (from, to) in [(a, i), (i, c)] {
+                        let gap = (to + n - from) % n;
+                        if gap > 1 {
+                            keep[(from + gap / 2) % n] = true;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            (0..n).filter(|i| keep[*i]).map(|i| ring[i]).collect()
+        })
+        .collect()
 }
 
 /// Rings of more than [`DENSE_RING`] points thinned to the points that
@@ -299,6 +448,46 @@ fn open_polylines(path: &BezPath) -> Vec<Vec<[f64; 2]>> {
 /// whole, so then there is one piece. Nothing of the region is lost: the
 /// pieces' areas add up to its own.
 pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
+    let mut sources: Vec<&BezPath> = vec![region];
+    sources.extend(cutters);
+    sliced_polygons(region, cutters)
+        .into_iter()
+        .map(|s| recover_curves(&from_shapes(vec![s]), &sources))
+        .filter(|p| !p.elements().is_empty())
+        .collect()
+}
+
+/// The one piece of [`slice_open`] that holds `p`; `None` when `p` lies
+/// in none (outside the region, or on a cut). Only that piece gets its
+/// curves back: a sketch of crossing lines cuts a region into hundreds
+/// of pieces, and putting the curves back into every one of them to keep
+/// one made each look under the pointer slow (#7055).
+pub fn slice_open_at(region: &BezPath, cutters: &[BezPath], p: Point) -> Option<BezPath> {
+    let holds = |shape: &Vec<Vec<[f64; 2]>>| {
+        let mut inside = false;
+        for ring in shape {
+            let n = ring.len();
+            for i in 0..n {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                if (a[1] > p.y) != (b[1] > p.y)
+                    && p.x < a[0] + (p.y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+                {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    };
+    let shape = sliced_polygons(region, cutters).into_iter().find(holds)?;
+    let mut sources: Vec<&BezPath> = vec![region];
+    sources.extend(cutters);
+    let piece = recover_curves(&from_shapes(vec![shape]), &sources);
+    (!piece.elements().is_empty()).then_some(piece)
+}
+
+/// The polygons [`slice_open`] cuts `region` into, before their curves
+/// are put back.
+fn sliced_polygons(region: &BezPath, cutters: &[BezPath]) -> Vec<Vec<Vec<[f64; 2]>>> {
     use i_overlay::float::slice::FloatSlice;
     use kurbo::{Line, ParamCurve as _, PathSeg, Shape as _};
     let lines: Vec<Vec<[f64; 2]>> = cutters.iter().flat_map(open_polylines).collect();
@@ -310,6 +499,11 @@ pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
                 .enumerate()
                 .map(move |(i, w)| (k, i, Line::new((w[0][0], w[0][1]), (w[1][0], w[1][1]))))
         })
+        .collect();
+    // Each edge's box, a hair wider so an edge that only touches counts.
+    let edge_boxes: Vec<kurbo::Rect> = edges
+        .iter()
+        .map(|(_, _, e)| kurbo::Rect::from_points(e.p0, e.p1).inflate(1e-9, 1e-9))
         .collect();
     // Where the cutters cross the outline: put in both the region's
     // flattening and the cutter's as the same vertex, a point on the
@@ -329,7 +523,15 @@ pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
         let mut contour: Vec<[f64; 2]> = Vec::new();
         for seg in &segs {
             let mut ts: Vec<f64> = vec![0.0, 1.0];
-            for (k, i, e) in &edges {
+            // Only the cutter edges whose boxes reach the segment's: every
+            // edge against every segment was most of the time a sketch of
+            // crossing lines took (#7055).
+            let reach = seg.bounding_box();
+            for ((k, i, e), _) in edges
+                .iter()
+                .zip(&edge_boxes)
+                .filter(|(_, b)| b.overlaps(reach))
+            {
                 for hit in seg.intersect_line(*e) {
                     if (0.0..=1.0).contains(&hit.line_t) {
                         let t = hit.segment_t.clamp(0.0, 1.0);
@@ -369,9 +571,7 @@ pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
     if shape.is_empty() {
         return Vec::new();
     }
-    let mut sources: Vec<&BezPath> = vec![region];
-    sources.extend(cutters);
-    let shapes = if lines.is_empty() {
+    if lines.is_empty() {
         shape.overlay(
             &Vec::<Vec<[f64; 2]>>::new(),
             OverlayRule::Subject,
@@ -400,12 +600,7 @@ pub fn slice_open(region: &BezPath, cutters: &[BezPath]) -> Vec<BezPath> {
             })
             .collect();
         shape.slice_by(&lines, IFill::EvenOdd)
-    };
-    shapes
-        .into_iter()
-        .map(|s| recover_curves(&from_shapes(vec![s]), &sources))
-        .filter(|p| !p.elements().is_empty())
-        .collect()
+    }
 }
 
 /// Combine `subject` and `clip` as [`overlay`] does, each separate piece
@@ -1688,6 +1883,7 @@ pub fn filled_area(path: &BezPath, fill: FillRule) -> f64 {
     if cur.len() >= 3 {
         rings.push(cur);
     }
+    rings.retain(|c| c.iter().all(|q| q[0].is_finite() && q[1].is_finite()));
     let clean = rings.simplify_shape(match fill {
         FillRule::EvenOdd => IFill::EvenOdd,
         FillRule::NonZero => IFill::NonZero,
@@ -1716,6 +1912,14 @@ pub fn open_offset_band(path: &BezPath, d: f64, join: Join) -> BezPath {
     let tol = (d / 50.0).clamp(1e-4, 0.02);
     // A line of very many nodes thinned first, as a closed outline is
     // before its offset (D#5257).
+    // Mitred: a corner only where the line has one (#7057).
+    let pieces;
+    let path = if join == Join::Miter {
+        pieces = turn_limited(path, tol, mitre_turn(d, tol));
+        &pieces
+    } else {
+        path
+    };
     let lines: Vec<Vec<[f64; 2]>> = polylines(path, tol)
         .into_iter()
         .map(|(pts, _)| {
@@ -1854,7 +2058,14 @@ fn offset_polygon_within(path: &BezPath, d: f64, join: Join, fill: FillRule, tol
     if !d.is_finite() {
         return BezPath::new();
     }
-    let subj = thin_dense_rings(contours_within(path, tol), tol / 2.0);
+    // Mitred: a corner only where the outline has one (#7057).
+    let subj = if join == Join::Miter {
+        let turn = mitre_turn(d, tol);
+        let pieces = turn_limited(path, tol, turn);
+        thin_dense_rings_smoothly(contours_within(&pieces, tol), tol / 2.0, turn)
+    } else {
+        thin_dense_rings(contours_within(path, tol), tol / 2.0)
+    };
     // Simplify guarantees orientation (outer CCW, holes CW) and no self-intersections.
     let mut clean = subj.simplify_shape(match fill {
         FillRule::EvenOdd => IFill::EvenOdd,
@@ -2471,6 +2682,8 @@ fn polylines(path: &BezPath, tol: f64) -> Vec<(Vec<Point>, bool)> {
     if cur.len() >= 2 {
         lines.push((cur, false));
     }
+    // A line with a point that is no number is left out (#7084).
+    lines.retain(|(l, _)| l.iter().all(|q| q.is_finite()));
     lines
 }
 
@@ -3931,6 +4144,56 @@ fn append_piece(
                 }
             }
             s0 = s1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod not_a_number_tests {
+    use super::*;
+
+    /// #7084: an outline with a point that is no number (or one beyond
+    /// any page) stopped the program in every operation that works with
+    /// areas, again at each redraw. Such a contour is left out now: the
+    /// operations give what the rest of the outlines make.
+    #[test]
+    fn a_point_that_is_no_number_does_not_stop_the_operations() {
+        use kurbo::Shape as _;
+        let good = kurbo::Rect::new(1.0, 1.0, 5.0, 5.0).to_path(0.1);
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = BezPath::new();
+            bad.move_to((0.0, 0.0));
+            bad.line_to((10.0, v));
+            bad.line_to((10.0, 10.0));
+            bad.line_to((0.0, 10.0));
+            bad.close_path();
+            let b = &bad;
+            // With the bad contour left out, the good one is all there is.
+            let welded = overlay(b, &good, Op::Weld);
+            assert!((filled_area(&welded, FillRule::EvenOdd) - 16.0).abs() < 1e-6);
+            let whole = weld_all(&[
+                (bad.clone(), FillRule::EvenOdd),
+                (good.clone(), FillRule::EvenOdd),
+            ]);
+            assert!((filled_area(&whole, FillRule::EvenOdd) - 16.0).abs() < 1e-6);
+            assert!(overlay(&good, b, Op::Trim).elements().len() > 3);
+            assert_eq!(filled_area(b, FillRule::EvenOdd), 0.0);
+            assert!(offset(b, 1.0).elements().is_empty());
+            assert!(offset_smooth(b, 1.0, 0.5, Join::Round, FillRule::EvenOdd)
+                .elements()
+                .is_empty());
+            assert!(offset_polygon(b, 1.0).elements().is_empty());
+            assert!(open_offset_band(b, 1.0, Join::Round).elements().is_empty());
+            assert!(oriented_area(b, FillRule::EvenOdd).elements().is_empty());
+            assert!(simplify(b).elements().is_empty());
+            assert!(outer_cover(b, 0.0).elements().is_empty());
+            // These only have to come back.
+            sweep(b, Vec2::new(1.0, 1.0), FillRule::EvenOdd);
+            calligraphic_band(b, 1.0, 1.0, 30.0);
+            combine_areas(&[bad.clone(), good.clone()], CombineMode::Weld);
+            divide_pieces(&[bad.clone(), good.clone()]);
+            visible_parts(&[bad.clone(), good.clone()]);
+            overlay_parts(b, &good, Op::Intersect);
         }
     }
 }
@@ -5726,6 +5989,72 @@ mod tests {
         assert_eq!(slice_open(&rect, &[]).len(), 1);
     }
 
+    /// #7055: the piece under a point of a region that many open curves
+    /// cut into hundreds is the same piece [`slice_open`] gives there,
+    /// found without putting the curves back into all the others, so in
+    /// far less time.
+    #[test]
+    fn the_piece_under_a_point_is_found_without_the_others() {
+        use super::{slice_open, slice_open_at};
+        use crate::geometry::{BezPath, Point, Shape as _};
+        // A wavy blob of 600 curve segments.
+        let mut region = BezPath::new();
+        let n = 600;
+        let at = |k: usize| {
+            let a = std::f64::consts::TAU * k as f64 / n as f64;
+            let r = 100.0 + 4.0 * (a * 25.0).sin();
+            Point::new(r * a.cos(), r * a.sin())
+        };
+        region.move_to(at(0));
+        for k in 0..n {
+            let (p0, p3) = (at(k), at(k + 1));
+            let mid = p0.midpoint(p3);
+            let out = (mid.to_vec2() / mid.to_vec2().hypot()) * 0.3;
+            region.curve_to(p0.lerp(p3, 0.33) + out, p0.lerp(p3, 0.66) + out, p3);
+        }
+        region.close_path();
+        // Twenty curves across it each way.
+        let mut cutters = Vec::new();
+        for i in 0..20 {
+            let c = -95.0 + 10.0 * i as f64;
+            for upright in [false, true] {
+                let pt = |t: f64, bend: f64| {
+                    if upright {
+                        Point::new(c + bend, t)
+                    } else {
+                        Point::new(t, c + bend)
+                    }
+                };
+                let mut line = BezPath::new();
+                line.move_to(pt(-130.0, 0.0));
+                line.curve_to(pt(-40.0, 3.0), pt(40.0, -3.0), pt(130.0, 0.0));
+                cutters.push(line);
+            }
+        }
+        let p = Point::new(1.0, 1.5);
+        let whole = std::time::Instant::now();
+        let all = slice_open(&region, &cutters);
+        let whole = whole.elapsed();
+        assert!(all.len() > 300, "{}", all.len());
+        let expected = all
+            .iter()
+            .find(|q| q.bounding_box().contains(p) && q.winding(p) % 2 != 0)
+            .expect("a piece under the point");
+        let one = std::time::Instant::now();
+        let found = slice_open_at(&region, &cutters, p).expect("the piece");
+        let one = one.elapsed();
+        assert!(
+            (found.area().abs() - expected.area().abs()).abs() < 1e-6,
+            "{} against {}",
+            found.area(),
+            expected.area()
+        );
+        assert_eq!(found.elements().len(), expected.elements().len());
+        assert!(one * 2 < whole, "{one:?} against {whole:?} for them all");
+        // Off the region: nothing.
+        assert!(slice_open_at(&region, &cutters, Point::new(300.0, 0.0)).is_none());
+    }
+
     /// #828: an open path cut by closed regions keeps its pieces outside
     /// them (or inside), open, each a part of its own line or curve.
     #[test]
@@ -6132,6 +6461,97 @@ mod tests {
             (b.x0 - 2.0).abs() < 0.05 && (b.x1 - 8.0).abs() < 0.05,
             "{b:?}"
         );
+    }
+
+    /// A closed curve like the outline of a foot, every node smooth; the
+    /// tips of the toes bend as tightly as `tight` says (1 = evenly).
+    fn smooth_foot(tight: f64) -> BezPath {
+        let pts: [(f64, f64, bool); 21] = [
+            (20.0, 0.0, false),
+            (8.0, 5.0, false),
+            (5.0, 20.0, false),
+            (9.0, 40.0, false),
+            (4.0, 60.0, false),
+            (3.0, 75.0, false),
+            (5.0, 82.0, true),
+            (9.0, 78.0, false),
+            (12.0, 87.0, true),
+            (15.0, 81.0, false),
+            (19.0, 91.0, true),
+            (22.0, 84.0, false),
+            (26.0, 94.0, true),
+            (29.0, 86.0, false),
+            (36.0, 97.0, true),
+            (41.0, 88.0, false),
+            (40.0, 70.0, false),
+            (36.0, 50.0, false),
+            (38.0, 30.0, false),
+            (36.0, 12.0, false),
+            (30.0, 3.0, false),
+        ];
+        let n = pts.len();
+        let p = |i: usize| Point::new(pts[i % n].0, pts[i % n].1);
+        // The handles of a node lie in one line: no node is a corner.
+        let handle = |i: usize| {
+            let k = if pts[i % n].2 { tight } else { 1.0 };
+            (p(i + 1) - p(i + n - 1)) * (k / 6.0)
+        };
+        let mut path = BezPath::new();
+        path.move_to(p(0));
+        for i in 0..n {
+            path.curve_to(p(i) + handle(i), p(i + 1) - handle(i + 1), p(i + 1));
+        }
+        path.close_path();
+        path
+    }
+
+    /// How far the outline of `a` strays from the outline of `b`, mm.
+    fn strays(a: &BezPath, b: &BezPath) -> f64 {
+        use kurbo::ParamCurveNearest as _;
+        let segs: Vec<kurbo::PathSeg> = b.segments().collect();
+        let mut worst: f64 = 0.0;
+        for s in a.segments() {
+            for k in 0..=8 {
+                let q = s.eval(k as f64 / 8.0);
+                let d = segs
+                    .iter()
+                    .map(|t| t.nearest(q, 1e-6).distance_sq)
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(d.sqrt());
+            }
+        }
+        worst
+    }
+
+    /// #7057: a mitred contour has corners only where the outline has
+    /// them. Round a smooth node that bends tightly (the tip of a toe) it
+    /// goes round as a round contour does; it used to shoot out in a
+    /// spike there, millimetres past the contour, and in facets round
+    /// gentler bends.
+    #[test]
+    fn a_mitred_offset_goes_round_smooth_bends() {
+        for tight in [1.0, 0.4, 0.15, 0.05] {
+            let foot = smooth_foot(tight);
+            for d in [5.2, 2.0, -1.5] {
+                let mitred = offset_step(&foot, d, d.abs(), Join::Miter, FillRule::EvenOdd);
+                let round = offset_step(&foot, d, d.abs(), Join::Round, FillRule::EvenOdd);
+                let subpaths =
+                    |p: &BezPath| p.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+                assert_eq!(subpaths(&mitred), 1, "tips {tight}, {d} mm: loose pieces");
+                let (out, back) = (strays(&mitred, &round), strays(&round, &mitred));
+                assert!(
+                    out < 0.15 && back < 0.15,
+                    "tips {tight}, {d} mm: {out:.2} mm past the round contour, {back:.2} mm short of it"
+                );
+            }
+        }
+        // The band round an open curve alike.
+        let mut toe = BezPath::new();
+        toe.move_to((0.0, 0.0));
+        toe.curve_to((0.0, 10.0), (4.9, 20.0), (5.0, 20.0));
+        toe.curve_to((5.1, 20.0), (10.0, 10.0), (10.0, 0.0));
+        let (mitred, round) = (open_offset_band(&toe, 3.0, Join::Miter), open_offset_band(&toe, 3.0, Join::Round));
+        assert!(strays(&mitred, &round) < 0.15, "{:.2}", strays(&mitred, &round));
     }
 
     #[test]

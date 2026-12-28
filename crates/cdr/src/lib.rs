@@ -28,6 +28,7 @@ mod bitmap_effects;
 mod blend_record;
 pub mod check;
 pub mod cmx;
+pub mod cmx16;
 pub mod container;
 mod kept_blends;
 mod kept_data;
@@ -333,6 +334,9 @@ pub fn open_bytes_keeping(
     if cmx::is_cmx(bytes) {
         return cmx::open_bytes(bytes, title).map(|(d, r)| (d, r, RawTable::default()));
     }
+    if cmx16::is_cmx16(bytes) {
+        return cmx16::open_bytes(bytes, title).map(|(d, r)| (d, r, RawTable::default()));
+    }
     if wl::is_wl(bytes) {
         return wl::open_bytes(bytes, title).map(|(d, r)| (d, r, RawTable::default()));
     }
@@ -348,30 +352,37 @@ pub fn open_bytes_keeping(
     let externals = container::external_streams(bytes, &container);
     let root = riff::parse_with_externals(&riff, externals, container.version.0)?;
     let cmyk_profile = container::cmyk_profile(bytes, &container);
+    // Report a member that was present but could not be read (#7083).
+    // Check the directory before asking own_member to read a payload.
+    let mut archive = match &container.kind {
+        container::ContainerKind::Riff => None,
+        container::ContainerKind::Zip { .. } => zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok(),
+    };
+    let mut left_out = Vec::new();
+    let mut member = |name: &'static str, limit| {
+        let zip = archive.as_mut()?;
+        if !zip.file_names().flatten().any(|entry| entry == name) {
+            return None;
+        }
+        let read = container::own_member(bytes, &container, name, limit);
+        if read.is_none() {
+            left_out.push(name);
+        }
+        read
+    };
     // Blends TraceDraw saved as groups open live again (#986).
-    let kept = container::own_member(
-        bytes,
-        &container,
-        kept_blends::MEMBER,
-        kept_blends::MAX_MEMBER,
-    )
-    .map(|b| kept_blends::decode(&b))
-    .unwrap_or_default();
+    let kept = member(kept_blends::MEMBER, kept_blends::MAX_MEMBER)
+        .map(|b| kept_blends::decode(&b))
+        .unwrap_or_default();
     // Objects TraceDraw saved as what their effects and shadows draw open
     // live again too (#1031).
-    let kept_effects = container::own_member(
-        bytes,
-        &container,
-        kept_effects::MEMBER,
-        kept_effects::MAX_MEMBER,
-    )
-    .map(|b| kept_effects::decode(&b))
-    .unwrap_or_default();
+    let kept_effects = member(kept_effects::MEMBER, kept_effects::MAX_MEMBER)
+        .map(|b| kept_effects::decode(&b))
+        .unwrap_or_default();
     // Object data, a clone's link to its master among it (#2879).
-    let kept_data =
-        container::own_member(bytes, &container, kept_data::MEMBER, kept_data::MAX_MEMBER)
-            .map(|b| kept_data::decode(&b))
-            .unwrap_or_default();
+    let kept_data = member(kept_data::MEMBER, kept_data::MAX_MEMBER)
+        .map(|b| kept_data::decode(&b))
+        .unwrap_or_default();
     let mut doc_report = parse::parse_document_kept_data(
         &root,
         &riff,
@@ -435,15 +446,15 @@ pub fn open_bytes_keeping(
     // The palette, inks and styles TraceDraw keeps in a member of its
     // own, where the file gives none (after the spot inks the file
     // names take their look from its preview).
-    if let Some(k) = container::own_member(
-        bytes,
-        &container,
-        kept_document::MEMBER,
-        kept_document::MAX_MEMBER,
-    )
-    .and_then(|b| kept_document::decode(&b))
+    if let Some(k) = member(kept_document::MEMBER, kept_document::MAX_MEMBER)
+        .and_then(|b| kept_document::decode(&b))
     {
         kept_document::restore(&mut doc_report.0, k);
+    }
+    for name in left_out {
+        doc_report.1.warn(format!(
+            "{name} could not be read in full. Some effects, fills or document data may be missing."
+        ));
     }
     let (fonts, notes) = container::embedded_fonts(bytes, &container);
     doc_report.0.fonts = fonts;

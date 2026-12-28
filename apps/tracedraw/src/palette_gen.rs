@@ -1025,6 +1025,7 @@ impl App {
                 name: n,
                 color: *c,
                 harmony: Some(harmony.clone()),
+                objects: None,
             });
         }
         self.run(Command::SetColorStyles { styles });

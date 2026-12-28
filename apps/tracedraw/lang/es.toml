@@ -4702,6 +4702,7 @@ status.saved = "Guardado en {p}"
 status.saving = "Guardando {p}…" # mt
 status.saved_selection = "Selección guardada en {p}" # mt
 status.saved_mesh_as_colour = "{n} relleno(s) de malla pasaron al archivo .cdr como un solo color cada uno: los archivos .cdr que guarda TraceDraw aún no contienen rellenos de malla." # mt
+status.saved_fitted_text_as_curves = "{n} texto(s) en un trayecto pasaron al archivo .cdr como curvas: los archivos .cdr que guarda TraceDraw aún no mantienen editable el texto en un trayecto." # mt
 status.saved_template = "Plantilla guardada en {p}"
 status.script_done = "Script finalizado"
 status.script_error = "Error de script: {e}"

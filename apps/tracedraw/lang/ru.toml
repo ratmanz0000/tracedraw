@@ -4704,6 +4704,7 @@ status.saved = "Сохранено: {p}"
 status.saving = "Сохранение {p}…" # mt
 status.saved_selection = "Выделение сохранено в {p}" # mt
 status.saved_mesh_as_colour = "{n} сетчатых заливок записано в файл .cdr одним цветом каждая: файлы .cdr, сохранённые TraceDraw, пока не содержат сетчатых заливок." # mt
+status.saved_fitted_text_as_curves = "При сохранении в CDR текст на пути преобразован в кривые. Таких объектов — {n}."
 status.saved_template = "Шаблон сохранён: {p}"
 status.script_done = "Сценарий выполнен"
 status.script_error = "Ошибка скрипта: {e}"

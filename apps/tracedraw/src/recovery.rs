@@ -245,6 +245,28 @@ pub fn find(dir: &Path, now: u64, own: Option<&str>) -> Vec<Found> {
     out
 }
 
+/// A backup's name as the recovery question shows it: the drawing's
+/// name and, where it is known, when the copy was written, in local
+/// time, so it is plain how old the drawing that comes back is (#7060).
+pub fn backup_label(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy();
+    let name = stem.trim_start_matches("AutoBackup_of_");
+    Some(match crate::files::modified_secs(path).and_then(local_time) {
+        Some(at) => format!("{name} ({at})"),
+        None => name.to_string(),
+    })
+}
+
+/// `secs` since 1970 as a local date and time, to the minute.
+fn local_time(secs: u64) -> Option<String> {
+    let at = jiff::Timestamp::from_second(i64::try_from(secs).ok()?).ok()?;
+    Some(
+        at.to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string(),
+    )
+}
+
 /// The folders between `file` and `root` that are left empty (a
 /// session's folder of backups once they are gone) go; `root` stays.
 pub fn remove_empty_folders(file: &Path, root: &Path) {
@@ -302,6 +324,24 @@ mod tests {
         dismiss(&found, false);
         assert!(find(&dir, 5000, Some("b")).is_empty());
         assert!(dir.join("AutoBackup_of_x.tdraw").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #7060: the recovery question names each drawing with the time its
+    /// copy was written.
+    #[test]
+    fn a_backup_is_named_with_the_time_it_was_written() {
+        let dir = temp("label");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("AutoBackup_of_poster.tdraw");
+        std::fs::write(&file, b"x").unwrap();
+        let label = backup_label(&file).expect("a label");
+        // "poster (2026-12-26 22:10)"
+        assert!(label.starts_with("poster (2"), "{label}");
+        assert!(label.ends_with(')') && label.len() == "poster (2026-12-26 22:10)".len(), "{label}");
+        // A copy that is gone: the name alone.
+        let gone = dir.join("AutoBackup_of_gone.tdraw");
+        assert_eq!(backup_label(&gone).as_deref(), Some("gone"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

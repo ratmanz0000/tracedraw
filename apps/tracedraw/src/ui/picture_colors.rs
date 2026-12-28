@@ -285,6 +285,17 @@ impl App {
     /// yet becomes one ("Color N"), in a new harmony ("Harmony N") with
     /// `harmony`; one undo step. Returns how many were added.
     pub fn add_color_styles(&mut self, colors: &[Color], harmony: bool) -> usize {
+        self.add_color_styles_of(colors, harmony, None)
+    }
+
+    /// [`Self::add_color_styles`], the new styles following `objects`
+    /// only (`None`: every object of their colour).
+    pub fn add_color_styles_of(
+        &mut self,
+        colors: &[Color],
+        harmony: bool,
+        objects: Option<Vec<tracedraw_core::ShapeId>>,
+    ) -> usize {
         let mut st = self.doc().color_styles.clone();
         let group = harmony.then(|| {
             let mut n = 1;
@@ -308,6 +319,7 @@ impl App {
                 name: format!("Color {}", st.len() + 1),
                 color: *c,
                 harmony: group.clone(),
+                objects: objects.clone(),
             });
         }
         let added = st.len() - before;

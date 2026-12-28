@@ -1569,6 +1569,17 @@ impl App {
         if pe.tool != PixelTool::Text && pe.text_edit.is_some() {
             pe.end_text();
         }
+        // A finger's tap that moved a little is a short drag, and its
+        // release comes with the pointer gone: the Text tool takes it
+        // where the finger came down, so the tap starts a text (#6987).
+        // Without this the release was dropped and no text began.
+        let px = px.or_else(|| {
+            (pe.tool == PixelTool::Text
+                && response.drag_stopped_by(PointerButton::Primary)
+                && pe.text_drag.is_none())
+            .then_some(pe.text_press)
+            .flatten()
+        });
         let Some((x, y)) = px else {
             if response.drag_stopped() {
                 end_stroke(pe);
@@ -4036,6 +4047,53 @@ mod tests {
         pe.placement.sx = 2.0;
         pe.apply_placement(None);
         assert!(pe.active_text().is_none());
+    }
+
+    /// #6987: the same tap as the drawing window passes it on, where the
+    /// pointer of a release that comes with the finger gone is known only
+    /// for a click: the release of a short drag had no place, was dropped,
+    /// and no text began on a phone.
+    #[test]
+    fn a_tap_that_moves_a_little_starts_a_text_with_the_finger_gone() {
+        tracedraw_text::install();
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        app.pixel_edit.as_mut().unwrap().tool = PixelTool::Text;
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(area.expand(50.0)),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(area, egui::Sense::click_and_drag());
+                // As the drawing window takes it (interaction.rs).
+                let clicked = ui.input(|i| i.pointer.any_click());
+                let pos = resp
+                    .hover_pos()
+                    .or_else(|| resp.interact_pointer_pos().filter(|_| clicked));
+                let px = pos.map(|p| (p.x / 10.0, p.y / 10.0));
+                app.pixel_px_input(&resp, px, egui::Modifiers::NONE, 10.0);
+            })
+            .textures_delta
+            .clear();
+        };
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (a, b) = (egui::pos2(50.0, 50.0), egui::pos2(59.0, 51.0));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::PointerMoved(a), button(a, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(b)]);
+        frame(&mut app, vec![button(b, false), egui::Event::PointerGone]);
+        let pe = app.pixel_edit.as_ref().unwrap();
+        let e = pe.text_edit.as_ref().expect("the tap started a text");
+        assert!(e.focus, "its box takes the keys");
     }
 
     /// #4370: the Text tool's layer keeps its text: changing it draws it
