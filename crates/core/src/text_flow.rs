@@ -475,11 +475,16 @@ fn control_box(path: &BezPath) -> Rect {
 /// The flow of every paragraph frame of one stacking order, in order.
 fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<Option<FrameFlow>> {
     // The shapes texts were put into, by id.
+    let containers = std::cell::OnceCell::new();
     let container = |id: crate::id::ShapeId| -> Option<BezPath> {
-        items
-            .iter()
-            .find(|it| it.shape.id == id)
-            .map(|it| it.parent * it.shape.page_path())
+        let index = containers.get_or_init(|| {
+            let mut index = std::collections::HashMap::new();
+            for it in items {
+                index.entry(it.shape.id).or_insert(it);
+            }
+            index
+        });
+        index.get(&id).map(|it| it.parent * it.shape.page_path())
     };
     // Each obstacle with the box of its control points on the page,
     // worked out once: a frame it cannot reach is passed by that box
@@ -645,6 +650,24 @@ impl Document {
         let mut it = master.into_iter();
         for l in &mut self.master {
             store(&mut l.shapes, &mut it);
+        }
+    }
+
+    pub(crate) fn refresh_page_flow(&mut self, index: usize) {
+        #[cfg(test)]
+        refreshes_for_test_bump();
+        let start = self.metadata.grid.baseline_start;
+        let Some(page) = self.pages.get_mut(index) else { return };
+        let items = layers_items(&page.layers);
+        // store() only writes paragraph frames. No need to build obstacles
+        // or an output array for a drawing made entirely of paths.
+        if !items.iter().any(|it| matches!(&it.shape.kind,
+            ShapeKind::Text { frame: Some(_), on_path: None, .. })) {
+            return;
+        }
+        let mut it = flows(&items, Some(page.size.height), start).into_iter();
+        for layer in &mut page.layers {
+            store(&mut layer.shapes, &mut it);
         }
     }
 }

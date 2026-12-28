@@ -7417,10 +7417,9 @@ impl App {
     /// contour...) included, a blend's steps not (they lie between its
     /// start and end objects, see [`Self::own_visual_bounds`]).
     pub fn selection_bounds(&self) -> Option<Rect> {
-        self.selected_bounds()
-            .iter()
-            .copied()
-            .reduce(|a, b| a.union(b))
+        *self.from_selection("visual_bounds_union", |_| {
+            self.selected_bounds().iter().copied().reduce(|a, b| a.union(b))
+        })
     }
 
     /// The boxes ([`Self::own_visual_bounds`]) of each of
@@ -9537,10 +9536,11 @@ impl App {
     /// Checked after every frame.
     pub fn forget_duplicate_unless_selected(&mut self) {
         let copies_selected = self.last_duplicate.len() == self.selection.len()
-            && self
-                .last_duplicate
-                .iter()
-                .all(|(_, c)| self.selection.contains(c));
+            && (self.last_duplicate.iter().map(|pair| &pair.1).eq(self.selection.iter())
+                || {
+                    let selected: std::collections::HashSet<_> = self.selection.iter().copied().collect();
+                    self.last_duplicate.iter().all(|(_, c)| selected.contains(c))
+                });
         if !copies_selected && !self.last_duplicate.is_empty() {
             let pairs = std::mem::take(&mut self.last_duplicate);
             self.forgotten_duplicate =
@@ -18353,5 +18353,37 @@ mod watch_fonts_tests {
         assert!(!app.fonts_focus.1, "the reading ended");
         assert!(!app.watch_installed_fonts(false));
         assert!(app.watch_installed_fonts(true));
+    }
+}
+
+#[cfg(test)]
+mod selection_cost_tests {
+    use super::*;
+    #[test]
+    fn duplicate_membership_accepts_reordering_but_not_replacement() {
+        let mut app = App::headless();
+        app.last_duplicate = vec![(ShapeId(1), ShapeId(3)), (ShapeId(2), ShapeId(4))];
+        app.selection = vec![ShapeId(4), ShapeId(3)];
+        app.forget_duplicate_unless_selected();
+        assert_eq!(app.last_duplicate.len(), 2);
+        app.selection[0] = ShapeId(1);
+        app.forget_duplicate_unless_selected();
+        assert!(app.last_duplicate.is_empty());
+    }
+
+    #[test]
+    fn cached_union_follows_selection_changes() {
+        let mut app = App::headless();
+        let mut ids = Vec::new();
+        for x in [0., 100.] {
+            ids.push(app.new_shape(ShapeKind::Rect {
+                rect: Rect::new(x, 0., x + 10., 10.), corners: None, radius: 0.,
+            }).expect("rect"));
+        }
+        app.select(ids.clone());
+        let all = app.selection_bounds().expect("both");
+        assert_eq!(app.selection_bounds(), Some(all));
+        app.select(vec![ids[0]]);
+        assert!(app.selection_bounds().expect("first").width() < all.width());
     }
 }

@@ -461,7 +461,7 @@ impl Engine {
             return Err(e);
         }
         if isolated.is_none() {
-            self.settle_after(&before, cmd.leaves_text_alone());
+            self.settle_after(&before, std::slice::from_ref(cmd));
         }
         let id = self.next_step;
         self.next_step += 1;
@@ -482,15 +482,38 @@ impl Engine {
     /// [`Command::leaves_text_alone`]) skips the two text passes: they
     /// walk every shape, which a paint command on a heavy drawing does
     /// not deserve.
-    fn settle_after(&mut self, before: &Document, text_untouched: bool) {
+    fn settle_after(&mut self, before: &Document, cmds: &[Command]) {
+        let text_untouched = cmds.iter().all(Command::leaves_text_alone);
+        // New and replaced documents already have unique identities. Only
+        // skip repair for operations that cannot add, remove or replace nodes.
+        let stable_ids = cmds.iter().all(|c| matches!(c,
+            Command::TransformShapes { .. } | Command::SetFill { .. }
+            | Command::SetStroke { .. } | Command::SetOpacity { .. }
+            | Command::SetLink { .. }
+        ));
         self.doc_mut();
         let uid_state = &mut self.uid_state;
         let doc = Arc::make_mut(&mut self.doc);
-        if !text_untouched {
-            doc.sync_linked_text(before);
+        let linked = !text_untouched && doc.sync_links_and_report(before);
+        if !stable_ids {
+            doc.assign_uids(uid_state);
         }
-        doc.assign_uids(uid_state);
         if !text_untouched {
+            // A single top-level transform cannot change another page's
+            // flow in the absence of linked text. Unknown ownership, master
+            // layers, nested shapes and batches take the full path.
+            if !linked {
+                if let [Command::TransformShapes { shapes, .. }] = cmds {
+                    if let [id] = shapes.as_slice() {
+                        if let Ok((layer, _)) = doc.locate(*id) {
+                            if let Some(i) = doc.pages.iter().position(|p| p.layers.iter().any(|l| l.id == layer)) {
+                                doc.refresh_page_flow(i);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             doc.refresh_text_flow();
         }
     }
@@ -519,7 +542,7 @@ impl Engine {
                 return Err(e);
             }
         }
-        self.settle_after(&before, cmds.iter().all(Command::leaves_text_alone));
+        self.settle_after(&before, cmds);
         let id = self.next_step;
         self.next_step += 1;
         let bytes = self.bytes_of(&before);
@@ -1187,6 +1210,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(refreshes_for_test(true), 0, "a fill is no text change");
+        let uid = e.document().find_shape(id).unwrap().uid;
+        assert!(uid.is_some());
         e.run_batch(
             "Fill",
             &[
@@ -1208,6 +1233,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(refreshes_for_test(true), 1, "a move still refreshes");
+        assert_eq!(e.document().find_shape(id).unwrap().uid, uid);
         e.run_batch(
             "Fill and move",
             &[

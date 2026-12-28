@@ -3937,21 +3937,17 @@ fn draw_selection(app: &App, painter: &Painter, preview: Option<Affine>) {
     let view = &app.view;
     // What the objects draw (live effects included), moved by the
     // transform being previewed.
-    let bounds = app
-        .selected_bounds()
-        .iter()
-        .map(|&b| match preview {
-            Some(t) => t.transform_rect_bbox(b),
-            None => b,
-        })
-        .reduce(|a, b| a.union(b))
-        .unwrap_or(Rect::ZERO);
-    let r = view.rect_to_screen(bounds);
-
     if app.tool == Tool::Shape {
         draw_nodes(app, painter);
         return;
     }
+    // For rotation and shear, transform the individual boxes before union.
+    let bounds = match preview {
+        Some(t) => app.selected_bounds().iter().map(|&b| t.transform_rect_bbox(b))
+            .reduce(|a, b| a.union(b)),
+        None => app.selection_bounds(),
+    }.unwrap_or(Rect::ZERO);
+    let r = view.rect_to_screen(bounds);
     // The key object (#5033): a second, heavier box just outside it.
     if preview.is_none() && app.tool == Tool::Pick {
         if let Some(s) = app.key_object_in_selection().and_then(|k| app.doc().find_shape(k)) {
@@ -5637,6 +5633,8 @@ fn draw_node_outline(painter: &Painter, view: &View, path: &BezPath, t: Affine, 
 }
 
 fn draw_nodes(app: &App, painter: &Painter) {
+    // Share this index across all splines in the frame, only when needed.
+    let chosen_nodes = std::cell::OnceCell::<std::collections::HashSet<(tracedraw_core::ShapeId, usize)>>::new();
     use tracedraw_core::{
         geometry::{ParamCurve, PathSeg},
         nodes,
@@ -5775,7 +5773,13 @@ fn draw_nodes(app: &App, painter: &Painter) {
             }
             for (index, p) in poly.into_iter().enumerate() {
                 // Chosen control points are filled, as chosen nodes are.
-                let fill = if app.node_selection.contains(&(s.id, index)) {
+                let selected = if app.node_selection.len() <= 16 {
+                    app.node_selection.contains(&(s.id, index))
+                } else {
+                    chosen_nodes.get_or_init(|| app.node_selection.iter().copied().collect())
+                        .contains(&(s.id, index))
+                };
+                let fill = if selected {
                     Some(main)
                 } else {
                     prefs.unselected_filled.then_some(Color32::WHITE)

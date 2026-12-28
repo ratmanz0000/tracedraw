@@ -86,6 +86,18 @@ pub struct DocSlot {
     pub view_anchor: Option<egui::Pos2>,
 }
 
+// Only plain image documents are certified independent of the font set.
+// Unknown effects, vector patterns, symbols and generated labels stay conservative.
+fn font_sensitive(doc: &tracedraw_core::Document) -> bool {
+    !doc.master.is_empty() || !doc.symbols.is_empty() || doc.pages.iter().any(|page| {
+        page.background.is_some() || page.layers.iter().any(|layer| layer.shapes.iter().any(|s| {
+            !matches!(s.kind, tracedraw_core::ShapeKind::Bitmap { .. })
+                || s.page_number.is_some() || !s.effects.is_empty()
+                || s.stroke.is_some() || matches!(s.fill, tracedraw_core::Fill::Pattern(_))
+        }))
+    })
+}
+
 impl Default for DocSlot {
     /// A window of a drawing of its own.
     fn default() -> Self {
@@ -422,9 +434,18 @@ impl App {
         }
         self.font_generation = generation;
         self.font_families = fonts.available_families();
-        self.raster.borrow_mut().invalidate();
-        for slot in &mut self.docs {
-            slot.raster.invalidate();
+        // A window may share its engine with another slot. Test the actual
+        // drawing, never the placeholder engine left behind by swap_drawing.
+        let active = font_sensitive(self.engine.document());
+        if active {
+            self.raster.borrow_mut().invalidate();
+            self.page_rasters.get_mut().clear();
+        }
+        for i in 0..self.docs.len() {
+            if self.holder(i).map_or(active, |h| font_sensitive(self.docs[h].engine.document())) {
+                self.docs[i].raster.invalidate();
+                self.docs[i].page_rasters.clear();
+            }
         }
         self.navigator_tex = None;
         if !self.missing_fonts.is_empty() {
@@ -1626,6 +1647,12 @@ mod tests {
         }
         app.switch_document(0);
         assert_eq!(shapes(&app), 1);
+    }
+
+    #[test]
+    fn font_change_keeps_plain_pages_but_detects_nested_text() {
+        assert!(!super::font_sensitive(&Document::new("empty", Size::new(100., 50.))));
+        assert!(super::font_sensitive(&drawing_with_text_in("Example")));
     }
 
     /// A drawing whose only text, inside a group, is set in `family`.

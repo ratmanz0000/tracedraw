@@ -836,7 +836,9 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
                             }
                         }
                     }
-                    near.push((gi, si, seg));
+                    if modes.intersection {
+                        near.push((gi, si, seg));
+                    }
                 }
             }
             Geo::Nodes(ns) => {
@@ -917,8 +919,12 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
             .iter()
             .map(|(_, _, s)| chords_in(s, reach, step))
             .collect();
+        let candidates = chord_candidates(&pieces);
         for i in 0..near.len() {
-            for j in i + 1..near.len() {
+            if pieces[i].is_empty() { continue; }
+            let row = candidates.as_ref().map(|rows| &rows[i]);
+            for k in 0..row.map_or(near.len() - i - 1, Vec::len) {
+                let j = row.map_or(i + 1 + k, |indices| indices[k]);
                 let (_, _, a) = &near[i];
                 let (_, _, b) = &near[j];
                 // Segments joined end to end meet at a node, not a crossing.
@@ -947,6 +953,70 @@ struct Chord {
     line: Line,
     t0: f64,
     t1: f64,
+}
+
+// Conservative sweep over the retained chords. Preserve original pair
+// order for equal-distance snaps. Small or dense sets use the old loop.
+fn chord_candidates(pieces: &[Vec<Chord>]) -> Option<Vec<Vec<usize>>> {
+    if pieces.len() < 24 { return None; }
+    let mut boxes = Vec::new();
+    for (i, chords) in pieces.iter().enumerate() {
+        let Some(first) = chords.first() else { continue };
+        let mut b = Rect::from_points(first.line.p0, first.line.p1);
+        for chord in chords {
+            let a = chord.line.p0;
+            let z = chord.line.p1;
+            if !a.x.is_finite() || !a.y.is_finite() || !z.x.is_finite() || !z.y.is_finite() {
+                return None;
+            }
+            b = b.union(Rect::from_points(a, z));
+        }
+        // crossing() accepts parameters slightly beyond each endpoint.
+        let pad = 2e-9 * b.width().max(b.height()).max(1.0);
+        boxes.push((i, b.inflate(pad, pad)));
+    }
+    let mut rows = vec![Vec::new(); pieces.len()];
+    if boxes.is_empty() { return Some(rows); }
+    let spread = |y: bool| {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for (_, b) in &boxes {
+            let v = if y { b.y0 } else { b.x0 };
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        hi - lo
+    };
+    let y = spread(true) > spread(false);
+    let start = |b: Rect| if y { b.y0 } else { b.x0 };
+    boxes.sort_unstable_by(|a, b| start(a.1).total_cmp(&start(b.1)));
+    let mut budget = pieces.len().saturating_mul(32);
+    for (pos, &(i, a)) in boxes.iter().enumerate() {
+        let end = if y { a.y1 } else { a.x1 };
+        for &(j, b) in &boxes[pos + 1..] {
+            if start(b) > end { break; }
+            budget = budget.checked_sub(1)?;
+            if a.x1 >= b.x0 && b.x1 >= a.x0 && a.y1 >= b.y0 && b.y1 >= a.y0 {
+                rows[i.min(j)].push(i.max(j));
+            }
+        }
+    }
+    for row in &mut rows { row.sort_unstable(); }
+    Some(rows)
+}
+
+#[test]
+fn chord_sweep_keeps_crossings_in_input_order() {
+    let mut pieces: Vec<_> = (0..64).map(|i| {
+        let y = f64::from(i);
+        vec![Chord { line: Line::new(Point::new(0., y), Point::new(1., y)), t0: 0., t1: 1. }]
+    }).collect();
+    pieces.push(vec![Chord {
+        line: Line::new(Point::new(0.5, 64.), Point::new(0.5, -1.)), t0: 0., t1: 1.
+    }]);
+    let pairs = chord_candidates(&pieces).expect("sparse");
+    assert!(pairs.iter().take(64).all(|row| row.as_slice() == [64]));
+    assert!(pairs[64].is_empty());
 }
 
 /// The chords of `s`, about `step` long, that reach into `r`.

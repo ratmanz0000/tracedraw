@@ -985,7 +985,7 @@ impl App {
         // Several objects: the middle of them all too, so a move can
         // carry the selection by its centre (#2004).
         if bounds.len() > 1 {
-            if let Some(all) = bounds.iter().copied().reduce(|a, b| a.union(b)) {
+            if let Some(all) = self.selection_bounds() {
                 if all.inflate(tol, tol).contains(p) {
                     g.push(Geo::Center(all.center()));
                 }
