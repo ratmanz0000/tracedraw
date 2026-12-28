@@ -433,6 +433,9 @@ impl App {
             return;
         }
         self.font_generation = generation;
+        // Substituted glyphs can change geometry without any document edit.
+        self.selected_cache.get_mut().take();
+        self.visual_cache.get_mut().1.clear();
         self.font_families = fonts.available_families();
         // A window may share its engine with another slot. Test the actual
         // drawing, never the placeholder engine left behind by swap_drawing.
@@ -1707,6 +1710,17 @@ mod tests {
             app.missing_fonts,
             vec!["Nowhere Grotesk SemiBold".to_string()]
         );
+    }
+
+    #[test]
+    fn font_generation_expires_selected_geometry_without_an_edit() {
+        let mut app = App::headless();
+        let before = app.selected_rc();
+        let revision = app.engine.revision();
+        app.font_generation = tracedraw_text::fonts().generation().wrapping_sub(1);
+        app.sync_fonts();
+        assert_eq!(app.engine.revision(), revision);
+        assert!(!std::rc::Rc::ptr_eq(&before, &app.selected_rc()));
     }
 
     #[test]

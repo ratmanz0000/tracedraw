@@ -1756,6 +1756,8 @@ pub struct App {
     /// and the selection they were gathered for (see
     /// [`App::selected_rc`]).
     pub selected_cache: std::cell::RefCell<Option<SelectedCache>>,
+    // Only a colour drag can carry a negative lens search across revisions.
+    pub(crate) lens_free: std::cell::Cell<Option<(u64, tracedraw_core::PageId, u64)>>,
     /// Where the page's paragraph text frames and empty clip frames
     /// are, for the frames and marks drawn over the canvas, kept while
     /// the drawing and page stay the same.
@@ -4113,6 +4115,7 @@ impl App {
             pins_preview: false,
             fx_preview: Default::default(),
             selected_cache: std::cell::RefCell::new(None),
+            lens_free: std::cell::Cell::new(None),
             canvas_markers: Default::default(),
             mesh_grid_cache: Default::default(),
             canvas_outline_cache: Default::default(),
@@ -7319,6 +7322,10 @@ impl App {
         self.doc().layers_for_page(self.page).unwrap_or_default()
     }
 
+    pub(crate) fn lens_key(&self) -> (u64, tracedraw_core::PageId, u64) {
+        (self.engine.instance(), self.page, self.engine.revision())
+    }
+
     /// The selected objects, each in page space (an object inside a group
     /// with its group's transform taken in).
     pub fn selected_shapes(&self) -> Vec<Shape> {
@@ -10067,6 +10074,8 @@ impl App {
     /// the document palette only when the button is let go
     /// (`end_live_fill`).
     pub fn apply_fill_live(&mut self, fill: Fill) {
+        let lens_free = self.live_fill.is_some_and(|(rev, _)| rev == self.engine.revision())
+            && self.lens_free.get() == Some(self.lens_key());
         let mut color = match &fill {
             Fill::Solid(c) => Some(*c),
             _ => None,
@@ -10084,6 +10093,9 @@ impl App {
         self.palette_hold = false;
         let after = self.engine.revision();
         self.live_fill = (after != before).then_some((after, color));
+        if lens_free && after != before {
+            self.lens_free.set(Some(self.lens_key()));
+        }
     }
 
     /// The button is up: a fill dragged in a colour picker is done, and
@@ -10339,6 +10351,8 @@ impl App {
     /// joins the document palette only when the button is let go
     /// (`end_live_stroke`), not every shade passed over (#6030).
     pub fn apply_outline_color_live(&mut self, c: Color) {
+        let lens_free = self.live_stroke.is_some_and(|(rev, _)| rev == self.engine.revision())
+            && self.lens_free.get() == Some(self.lens_key());
         if let Some((rev, _)) = self.live_stroke {
             if rev == self.engine.revision() {
                 let _ = self.engine.undo();
@@ -10350,6 +10364,9 @@ impl App {
         self.palette_hold = false;
         let after = self.engine.revision();
         self.live_stroke = (after != before).then_some((after, Some(c)));
+        if lens_free && after != before {
+            self.lens_free.set(Some(self.lens_key()));
+        }
     }
 
     pub fn apply_outline_color(&mut self, color: Option<Color>) {

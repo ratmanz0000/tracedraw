@@ -1958,40 +1958,54 @@ fn live_colour_region(app: &App, preview: Option<Affine>) -> Option<Rect> {
     if preview.is_some() || (app.live_fill.is_none() && app.live_stroke.is_none()) {
         return None;
     }
-    let shapes = app.selected_rc();
-    if shapes.is_empty() {
-        return None;
+    // Cache page-space metrics only. Pixel padding follows the current zoom.
+    let metrics = app.from_selection("live_colour_metrics", |shapes| {
+        let mut pad = 0.0_f64;
+        let mut region: Option<Rect> = None;
+        for s in shapes.iter() {
+            if s.has_live_effects() || s.raster_fx.is_some() || holds_a_symbol(s) {
+                return None;
+            }
+            let b = app.visual_bounds(s);
+            if b.is_finite() {
+                region = Some(region.map_or(b, |r| r.union(b)));
+            }
+            if let Some(st) = &s.stroke {
+                // A mitered corner spikes past the outline by the stroke's
+                // miter ratio times its half width (#3559).
+                pad = pad.max(st.width * st.miter_ratio() / 2.0);
+            }
+            if let Some(sh) = &s.shadow {
+                pad = pad.max(sh.offset.hypot() + 4.0 * sh.blur.max(0.0));
+            }
+        }
+        Some((region?, pad))
+    });
+    let (bounds, extra) = (*metrics)?;
+    let pad = extra.max(2.0 / app.view.zoom.max(0.01) as f64);
+    let mut region = bounds.inflate(pad, pad);
+    let key = app.lens_key();
+    if app.lens_free.get() == Some(key) {
+        return Some(region);
     }
-    // Two pixels against the antialiased edge of the region's box.
-    let mut pad = 2.0 / app.view.zoom.max(0.01) as f64;
-    let mut region: Option<Rect> = None;
-    for s in shapes.iter() {
-        if s.has_live_effects() || s.raster_fx.is_some() || holds_a_symbol(s) {
-            return None;
-        }
-        let b = app.visual_bounds(s);
-        if b.is_finite() {
-            region = Some(region.map_or(b, |r| r.union(b)));
-        }
-        if let Some(st) = &s.stroke {
-            // A mitered corner spikes past the outline by the stroke's
-            // miter ratio times its half width (#3559).
-            pad = pad.max(st.width * st.miter_ratio() / 2.0);
-        }
-        if let Some(sh) = &s.shadow {
-            pad = pad.max(sh.offset.hypot() + 4.0 * sh.blur.max(0.0));
-        }
-    }
-    let mut region = region?.inflate(pad, pad);
     // A lens over the region draws what lies under it again, displaced
     // (a magnifying lens shows it larger): the whole lens is drawn anew,
     // or the colour seen through it stayed as it was (#4765).
-    for l in app.page_layers().iter().filter(|l| l.visible) {
-        for s in l.shapes.iter().filter(|s| holds_a_lens(s)) {
-            let b = app.visual_bounds(s);
-            if b.is_finite() && b.intersect(region).area() > 0.0 {
-                region = region.union(b);
+    let lenses = app.from_selection("live_colour_lenses", |_| {
+        let mut boxes = Vec::new();
+        for l in app.page_layers().iter().filter(|l| l.visible) {
+            for s in l.shapes.iter().filter(|s| holds_a_lens(s)) {
+                boxes.push(app.visual_bounds(s));
             }
+        }
+        boxes
+    });
+    if lenses.is_empty() {
+        app.lens_free.set(Some(key));
+    }
+    for &b in lenses.iter() {
+        if b.is_finite() && b.intersect(region).area() > 0.0 {
+            region = region.union(b);
         }
     }
     Some(region)
@@ -7542,6 +7556,10 @@ mod tests {
         app.live_fill = Some((0, Some(Color::rgb8(0, 0, 0))));
         app.view.zoom = 4.0;
         let region = live_colour_region(&app, None).expect("a plain selection is bounded");
+        assert_eq!(app.lens_free.get(), Some(app.lens_key()));
+        app.view.zoom = 2.0;
+        assert_eq!(live_colour_region(&app, None).unwrap().x0, -1.0);
+        app.view.zoom = 4.0;
         assert!(
             (region.x0 - -0.5).abs() < 1e-6
                 && (region.y0 - -0.5).abs() < 1e-6

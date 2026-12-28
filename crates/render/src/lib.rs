@@ -2268,6 +2268,34 @@ fn plan_lens_rows(
     Some(spans)
 }
 
+// Both normal and wireframe rendering select a mip from the size of
+// one source pixel on screen, including rotation and nonuniform scale.
+fn bitmap_pixels_to_screen(to_screen: Affine, rect: Rect, width: u32, height: u32) -> Affine {
+    to_screen * Affine::new([
+        rect.width() / f64::from(width.max(1)), 0.0,
+        0.0, -rect.height() / f64::from(height.max(1)),
+        rect.x0, rect.y1,
+    ])
+}
+
+fn pale_bitmap(img: &Pixmap, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<Pixmap> {
+    if is_cancelled(cancel) { return None; }
+    let mut data = Vec::new();
+    data.try_reserve_exact(img.data().len()).ok()?;
+    // Write greys directly, avoiding a full copy before the conversion.
+    // Premultiplied white equals the pixel's alpha.
+    for block in img.data().chunks(64 * 1024) {
+        if is_cancelled(cancel) { return None; }
+        for px in block.chunks_exact(4) {
+            let a = f32::from(px[3]);
+            let lum = 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+            let v = (a - (a - lum) * 0.4).round().clamp(0.0, a) as u8;
+            data.extend_from_slice(&[v, v, v, px[3]]);
+        }
+    }
+    Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(img.width(), img.height())?)
+}
+
 /// The reduced level of a picture to draw it from, given `m` from its
 /// pixels to the screen: each level halves its sides, and the one
 /// selected level keeps extra samples for final screen filtering.
@@ -5065,6 +5093,38 @@ impl Renderer<'_> {
         true
     }
 
+    // Plain groups only pass their opacity on to members. Carry the
+    // product through the tree without cloning whole nested groups.
+    // Isolated groups, shadows and effects still receive the actual shape
+    // with inherited opacity before entering their normal drawing path.
+    fn draw_group_members(&mut self, children: &[Shape], transform: Affine, opacity: f64) {
+        if opacity <= 0.0 { return; }
+        let sight = self.sight();
+        for c in children {
+            if is_cancelled(self.cancel) { return; }
+            if !c.visible || sight.is_some_and(|v| self.out_of_sight_in(c, transform, &v)) {
+                continue;
+            }
+            let t = self.child_transform(c, transform);
+            if opacity < 1.0 {
+                if let ShapeKind::Group { children } = &c.kind {
+                    if c.effects.is_empty() && c.raster_fx.is_none() && c.shadow.is_none()
+                        && c.group_look.is_none_or(|look| look.is_plain())
+                    {
+                        let inherited = (c.opacity * opacity).clamp(0.0, 1.0);
+                        self.draw_group_members(children, t * c.transform, inherited);
+                        continue;
+                    }
+                }
+                let mut member = c.clone();
+                member.absorb_opacity(opacity);
+                self.draw_shape(&member, t);
+            } else {
+                self.draw_shape(c, t);
+            }
+        }
+    }
+
     fn draw_shape(&mut self, shape: &Shape, parent: Affine) {
         if self
             .cancel
@@ -5073,8 +5133,10 @@ impl Renderer<'_> {
             return;
         }
         // Bitmap effects on a vector object: its picture in its place.
-        if let Some(pic) = shape.drawn_as().filter(|_| !self.flags.wireframe) {
-            return self.draw_shape(&pic, parent);
+        if !self.flags.wireframe {
+            if let Some(pic) = shape.drawn_as() {
+                return self.draw_shape(&pic, parent);
+            }
         }
         if !shape.visible {
             return;
@@ -5329,35 +5391,8 @@ impl Renderer<'_> {
             // set on each: members that overlap show through each other,
             // as files keep it (on the objects of a group) and as Ungroup
             // leaves it (#1386).
-            if shape.opacity < 1.0 && !self.flags.wireframe {
-                if shape.opacity <= 0.0 {
-                    return;
-                }
-                let sight = self.sight();
-                for c in children {
-                    if sight.is_some_and(|v| self.out_of_sight_in(c, transform, &v)) {
-                        continue;
-                    }
-                    let mut c = c.clone();
-                    c.absorb_opacity(shape.opacity);
-                    let t = self.child_transform(&c, transform);
-                    self.draw_shape(&c, t);
-                }
-                return;
-            }
-            // Only the members that can show in this picture: zoomed in on
-            // a large group (a whole design grouped, as files often keep
-            // it), every member off screen was drawn all the same, at the
-            // zoom's detail, so each zoom in took far longer to draw than
-            // the page fitted in the window (discussion #2389).
-            let sight = self.sight();
-            for c in children {
-                if sight.is_some_and(|v| self.out_of_sight_in(c, transform, &v)) {
-                    continue;
-                }
-                let t = self.child_transform(c, transform);
-                self.draw_shape(c, t);
-            }
+            let opacity = if self.flags.wireframe { 1.0 } else { shape.opacity };
+            self.draw_group_members(children, transform, opacity);
             return;
         }
         if matches!(shape.kind, ShapeKind::Table(_)) {
@@ -5668,7 +5703,9 @@ impl Renderer<'_> {
                 // The picture itself, pale and in greys, so it can be told
                 // apart and placed by what it shows (#4642); the grey box
                 // with a cross only when it cannot be read.
-                if self.draw_wireframe_bitmap(shape, transform, &sk) {
+                let drawn = self.draw_wireframe_bitmap(shape, transform, &sk);
+                if is_cancelled(self.cancel) { return; }
+                if drawn {
                     self.hairline(&sk, self.wire_ink());
                     return;
                 }
@@ -5714,16 +5751,7 @@ impl Renderer<'_> {
             } else if !self.flags.wireframe {
                 // Image pixel space (y down) to local rect (y up) to screen.
                 let (w0, h0) = ((*width_px).max(1) as f64, (*height_px).max(1) as f64);
-                let full = self.screen
-                    * transform
-                    * Affine::new([
-                        rect.width() / w0,
-                        0.0,
-                        0.0,
-                        -rect.height() / h0,
-                        rect.x0,
-                        rect.y1,
-                    ]);
+                let full = bitmap_pixels_to_screen(self.screen * transform, *rect, *width_px, *height_px);
                 if shape.stroke.is_none()
                     && shape.extra_strokes.is_empty()
                     && bitmap_misses_target(full, (w0, h0), (self.pixmap.width(), self.pixmap.height()))
@@ -6336,31 +6364,19 @@ impl Renderer<'_> {
     /// Wireframe view: a picture drawn pale and without colour inside its
     /// outline `sk` (#4642). False when its pixels cannot be read.
     fn draw_wireframe_bitmap(&mut self, shape: &Shape, transform: Affine, sk: &tiny_skia::Path) -> bool {
-        let ShapeKind::Bitmap { rect, png, .. } = &shape.kind else {
+        let ShapeKind::Bitmap { rect, png, width_px, height_px, .. } = &shape.kind else {
             return false;
         };
-        let (w, h) = (rect.width(), rect.height());
-        if w <= 0.0 || h <= 0.0 {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return false;
         }
-        let probe = self.screen * transform * Affine::new([w, 0.0, 0.0, -h, rect.x0, rect.y1]);
-        let level = bitmap_level(probe);
-        let Some(img) = image_cache::decode_level(png, level) else {
+        let screen = self.screen * transform;
+        let level = bitmap_level(bitmap_pixels_to_screen(screen, *rect, *width_px, *height_px));
+        let Some(img) = image_cache::decode_page_bitmap(png, level, *width_px, *height_px, self.cancel) else {
             return false;
         };
-        // Greys from how light each pixel is, faded 60 % towards white
-        // (premultiplied: white is the pixel's own alpha).
-        let mut pale = (*img).clone();
-        for px in pale.data_mut().chunks_exact_mut(4) {
-            let (r, g, b, a) = (px[0] as f32, px[1] as f32, px[2] as f32, px[3] as f32);
-            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            let v = (a - (a - lum) * 0.4).round().clamp(0.0, a) as u8;
-            px[0] = v;
-            px[1] = v;
-            px[2] = v;
-        }
-        let (lw, lh) = (pale.width().max(1) as f64, pale.height().max(1) as f64);
-        let m = (self.screen * transform * Affine::new([w / lw, 0.0, 0.0, -h / lh, rect.x0, rect.y1])).as_coeffs();
+        let Some(pale) = pale_bitmap(&img, self.cancel) else { return false };
+        let m = bitmap_pixels_to_screen(screen, *rect, pale.width(), pale.height()).as_coeffs();
         let t = Transform::from_row(m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32);
         let mut paint = Paint::default();
         paint.anti_alias = self.flags.anti_alias;
@@ -17349,6 +17365,20 @@ mod tests {
     /// greys, inside its hairline (#4642); one whose pixels cannot be
     /// read is a grey box crossed corner to corner (#2146).
     #[test]
+    fn wireframe_uses_source_pixels_and_can_cancel_greyscale() {
+        let rect = Rect::new(0., 0., 120., 120.);
+        let screen = Affine::scale(10.);
+        assert_eq!(bitmap_level(bitmap_pixels_to_screen(screen, rect, 12000, 12000)), 2);
+        assert_eq!(bitmap_level(bitmap_pixels_to_screen(screen, rect, 1200, 12000)), 0);
+        let mut pm = Pixmap::new(2, 1).unwrap();
+        pm.data_mut().copy_from_slice(&[0, 0, 0, 0, 128, 0, 0, 128]);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(pale_bitmap(&pm, Some(&cancel)).is_none());
+        let pale = pale_bitmap(&pm, None).unwrap();
+        assert_eq!(pale.data(), &[0, 0, 0, 0, 92, 92, 92, 128]);
+    }
+
+    #[test]
     fn wireframe_shows_pictures_pale_and_grey() {
         let mut photo = Pixmap::new(2, 2).unwrap();
         photo.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
@@ -20928,6 +20958,23 @@ mod tests {
             let p = img.pixel(x, 10).unwrap();
             assert_eq!((p.red(), p.green(), p.blue()), (255, 255, 255), "x {x}");
         }
+    }
+
+    #[test]
+    fn nested_plain_groups_preserve_transform_and_opacity() {
+        let (mut doc, page) = group_of_two_squares(0.5);
+        let shift = Affine::translate((2., 0.));
+        let id = doc.ids_mut().shape();
+        let members = std::mem::take(&mut doc.pages[0].layers[0].shapes);
+        let mut outer = Shape::new(id, ShapeKind::Group { children: members });
+        outer.opacity = 0.5;
+        outer.transform = shift;
+        doc.pages[0].layers[0].shapes.push(outer);
+        let (mut flat, other) = group_of_two_squares(0.25);
+        flat.pages[0].layers[0].shapes[0].transform = shift;
+        let nested = render_page_image(&doc, page, 25.4).unwrap();
+        let expected = render_page_image(&flat, other, 25.4).unwrap();
+        assert_eq!(nested.data(), expected.data());
     }
 
     #[test]

@@ -1478,29 +1478,7 @@ pub(crate) fn parse_document_kept_data(
     if ctx.facing_pages {
         let records = std::mem::take(&mut doc.pages);
         let n = records.len();
-        // Whether the objects' centres of a record sit left of the spine,
-        // right of it, or both.
-        // Objects are placed from the record's left edge here, so the
-        // spine is half a page in.
-        let sides = |p: &Page| {
-            let spine = p.size.width / 2.0;
-            let (mut left, mut right) = (false, false);
-            for b in p
-                .layers
-                .iter()
-                .flat_map(|l| l.shapes.iter())
-                .map(|s| s.bounds())
-                .filter(|b| b.x0.is_finite() && b.x1.is_finite())
-            {
-                if (b.x0 + b.x1) / 2.0 < spine - SPINE_SLACK_MM {
-                    left = true;
-                } else {
-                    right = true;
-                }
-            }
-            (left, right)
-        };
-        let starts_right = records.first().is_none_or(|p| !sides(p).0);
+        let mut starts_right = true;
         // The guidelines every page shows are measured from the spine too:
         // a vertical one belongs to the side of the spread it is on, and
         // goes to the own guidelines of each page on that side, moved
@@ -1523,23 +1501,31 @@ pub(crate) fn parse_document_kept_data(
             if record.name == format!("Page {}", i + 1) {
                 record.name.clear();
             }
-            let right_of_spine = sides(&record).1;
-            let (has_left, has_right) = if i == 0 {
-                (!starts_right, true)
-            } else if i + 1 == n {
-                (true, right_of_spine)
-            } else {
-                (true, true)
-            };
-            for (k, on_left) in [(0, true), (1, false)] {
-                if (on_left && !has_left) || (!on_left && !has_right) {
-                    continue;
+            let w = record.size.width;
+            let sides: Vec<_> = record.layers.iter().map(|l| layer_sides(l, w)).collect();
+            if i == 0 {
+                starts_right = !sides.iter().any(|s| s.has_left);
+            }
+            let has_left = i != 0 || !starts_right;
+            let has_right = i == 0 || i + 1 != n || sides.iter().any(|s| s.has_right);
+            // A single page retains every object, even those with invalid bounds.
+            // For a pair, copy only page and layer metadata, never the shape tree.
+            let right = if has_left && has_right {
+                let layers = std::mem::take(&mut record.layers);
+                let mut other = record.clone();
+                for (layer, side) in layers.into_iter().zip(sides) {
+                    let (l, r) = split_spread_layer(layer, side);
+                    record.layers.push(l);
+                    other.layers.push(r);
                 }
-                let first = k == 0 || !has_left;
-                let alone = !(has_left && has_right);
-                let w = record.size.width;
+                Some(other)
+            } else {
+                None
+            };
+            let pair = std::iter::once((has_left, record)).chain(right.map(|r| (false, r)));
+            for (k, (on_left, mut page)) in pair.enumerate() {
+                let first = k == 0;
                 let dx = spine_shift(w, !on_left);
-                let mut page = record.clone();
                 if !first {
                     page.id = doc.ids_mut().page();
                     page.name.clear();
@@ -1547,7 +1533,7 @@ pub(crate) fn parse_document_kept_data(
                 // The record's own guidelines: those of this side, moved
                 // onto the page, and the horizontal ones (#4443).
                 let mut own: Vec<tracedraw_core::document::Guide> = Vec::new();
-                for g in &record.guides {
+                for g in &page.guides {
                     match guide_side(g, w / 2.0) {
                         Some(left) if left != on_left => {}
                         _ => own.push(shifted_guide(g, dx)),
@@ -1563,14 +1549,6 @@ pub(crate) fn parse_document_kept_data(
                 for l in page.layers.iter_mut() {
                     if !first {
                         l.id = doc.ids_mut().layer();
-                    }
-                    // A page alone keeps everything of its record.
-                    if !alone {
-                        l.shapes.retain(|s| {
-                            let b = s.bounds();
-                            let c = (b.x0 + b.x1) / 2.0;
-                            (c.is_finite() && c < w / 2.0 - SPINE_SLACK_MM) == on_left
-                        });
                     }
                     for s in l.shapes.iter_mut() {
                         s.transform = Affine::translate((dx, 0.0)) * s.transform;
@@ -10594,6 +10572,58 @@ fn shifted_guide(g: &tracedraw_core::document::Guide, dx: f64) -> tracedraw_core
     })
 }
 
+// Each shape is measured once. Invalid bounds do not establish an outer
+// page's existence; on a real spread a non-finite centre belongs on the right.
+struct LayerSides {
+    left: Vec<bool>,
+    has_left: bool,
+    has_right: bool,
+}
+
+fn layer_sides(layer: &Layer, width: f64) -> LayerSides {
+    let limit = width / 2.0 - SPINE_SLACK_MM;
+    let mut sides = LayerSides {
+        left: Vec::with_capacity(layer.shapes.len()),
+        has_left: false,
+        has_right: false,
+    };
+    for shape in &layer.shapes {
+        let b = shape.bounds();
+        let c = (b.x0 + b.x1) / 2.0;
+        if b.x0.is_finite() && b.x1.is_finite() {
+            if c < limit {
+                sides.has_left = true;
+            } else {
+                sides.has_right = true;
+            }
+        }
+        sides.left.push(c.is_finite() && c < limit);
+    }
+    sides
+}
+
+fn split_spread_layer(mut left: Layer, sides: LayerSides) -> (Layer, Layer) {
+    let shapes = std::mem::take(&mut left.shapes);
+    let mut right = left.clone();
+    let count = sides.left.iter().filter(|&&v| v).count();
+    if count == 0 {
+        right.shapes = shapes;
+    } else if count == shapes.len() {
+        left.shapes = shapes;
+    } else {
+        left.shapes.reserve_exact(count);
+        right.shapes.reserve_exact(shapes.len() - count);
+        for (shape, on_left) in shapes.into_iter().zip(sides.left) {
+            if on_left {
+                left.shapes.push(shape);
+            } else {
+                right.shapes.push(shape);
+            }
+        }
+    }
+    (left, right)
+}
+
 /// The master layers of a book on facing pages, whose objects are
 /// measured from the spine like the pages' (a page number at the outer
 /// corner of each page of the spread): each layer shown on every page is
@@ -10622,34 +10652,22 @@ fn split_master_layers(doc: &mut Document, left: &[bool], width: f64) {
             out.push(layer);
             continue;
         }
-        let on_left = |s: &tracedraw_core::Shape| {
-            let b = s.bounds();
-            let c = (b.x0 + b.x1) / 2.0;
-            c.is_finite() && c < width / 2.0 - SPINE_SLACK_MM
-        };
-        for side in [true, false] {
-            let shapes: Vec<tracedraw_core::Shape> = layer
-                .shapes
-                .iter()
-                .filter(|s| on_left(s) == side)
-                .map(|s| {
-                    let mut s = s.clone();
-                    s.transform = Affine::translate((spine_shift(width, !side), 0.0)) * s.transform;
-                    s
-                })
-                .collect();
-            if shapes.is_empty() {
+        let sides = layer_sides(&layer, width);
+        let (l, r) = split_spread_layer(layer, sides);
+        let has_left = !l.shapes.is_empty();
+        for (side, mut part) in [(true, l), (false, r)] {
+            if part.shapes.is_empty() {
                 continue;
             }
-            let mut l = layer.clone();
-            if side || !layer.shapes.iter().any(on_left) {
-                // The first part keeps the layer's id.
-            } else {
-                l.id = doc.ids_mut().layer();
+            if !side && has_left {
+                part.id = doc.ids_mut().layer();
             }
-            l.shapes = shapes;
-            l.scope = scope(side);
-            out.push(l);
+            let shift = Affine::translate((spine_shift(width, !side), 0.0));
+            for shape in &mut part.shapes {
+                shape.transform = shift * shape.transform;
+            }
+            part.scope = scope(side);
+            out.push(part);
         }
     }
     doc.master = out;
@@ -13395,6 +13413,24 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn spread_partition_preserves_order_and_spine_slack() {
+        use tracedraw_core::ShapeId;
+        let mut layer = Document::default().pages[0].layers[0].clone();
+        layer.shapes.clear();
+        for (i, x) in [80., 12., 50. - SPINE_SLACK_MM / 2., 49., 50.].into_iter().enumerate() {
+            let rect = Rect::new(x - 1., 0., x + 1., 2.);
+            layer.shapes.push(Shape::new(ShapeId(i as u64 + 1),
+                ShapeKind::Rect { rect, radius: 0., corners: None }));
+        }
+        let sides = layer_sides(&layer, 100.);
+        assert!(sides.has_left && sides.has_right);
+        let (l, r) = split_spread_layer(layer, sides);
+        let ids = |l: &Layer| l.shapes.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(&l), vec![ShapeId(2), ShapeId(4)]);
+        assert_eq!(ids(&r), vec![ShapeId(1), ShapeId(3), ShapeId(5)]);
     }
 
     /// A book on facing pages (version 21, `mcfg` byte 26) keeps one

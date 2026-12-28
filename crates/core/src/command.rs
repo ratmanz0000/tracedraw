@@ -1478,27 +1478,10 @@ impl Command {
                 let index = *index;
                 // Every instance of the symbol, on any page or master
                 // layer, in groups and clip frames too.
-                let mut ids = Vec::new();
-                fn gather(s: &Shape, index: usize, ids: &mut Vec<ShapeId>) {
-                    match &s.kind {
-                        ShapeKind::SymbolInstance { index: i } if *i == index => ids.push(s.id),
-                        ShapeKind::Group { children } => {
-                            children.iter().for_each(|c| gather(c, index, ids));
-                        }
-                        ShapeKind::ClipFrame { frame, contents } => {
-                            gather(frame, index, ids);
-                            contents.iter().for_each(|c| gather(c, index, ids));
-                        }
-                        _ => {}
-                    }
-                }
-                for l in doc.all_layers() {
-                    for s in &l.shapes {
-                        gather(s, index, &mut ids);
-                    }
-                }
                 for layer in doc.all_layers_mut() {
-                    remove_shapes(&mut layer.shapes, &ids);
+                    remove_shapes(&mut layer.shapes, &|s| {
+                        matches!(&s.kind, ShapeKind::SymbolInstance { index: i } if *i == index)
+                    });
                 }
                 // A copy of it inside another symbol's definition goes
                 // too: left there it would draw a symbol that is not
@@ -1589,11 +1572,30 @@ impl Command {
                 doc.ids_mut().reserve(top);
             }
             Command::DeleteShapes { shapes } => {
-                for id in shapes {
-                    any(doc, *id)?;
-                }
-                for layer in doc.all_layers_mut() {
-                    remove_shapes(&mut layer.shapes, shapes);
+                // Validate before changing any layer, preserving the first missing ID.
+                if shapes.len() <= 16 {
+                    for id in shapes {
+                        any(doc, *id)?;
+                    }
+                    for layer in doc.all_layers_mut() {
+                        remove_shapes(&mut layer.shapes, &|s| shapes.contains(&s.id));
+                    }
+                } else {
+                    let mut wanted: std::collections::HashMap<_, _> =
+                        shapes.iter().map(|&id| (id, false)).collect();
+                    each_shape(doc, &mut |s| {
+                        if let Some(found) = wanted.get_mut(&s.id) {
+                            *found = true;
+                        }
+                    });
+                    for id in shapes {
+                        if !wanted[id] {
+                            return Err(Error::ShapeNotFound(*id));
+                        }
+                    }
+                    for layer in doc.all_layers_mut() {
+                        remove_shapes(&mut layer.shapes, &|s| wanted.contains_key(&s.id));
+                    }
                 }
             }
             Command::TransformShapes { shapes, transform } => {
@@ -2830,35 +2832,37 @@ fn keep_clip_frame_paint(doc: &mut Document, holder: Option<(ShapeId, crate::geo
 /// linked with one of them already, under one key; the characters of the
 /// first given to the others.
 fn link_text_content(doc: &mut Document, shapes: &[ShapeId]) -> Result<()> {
-    let mut ids: Vec<ShapeId> = Vec::new();
-    for id in shapes {
-        if !matches!(any(doc, *id)?.kind, ShapeKind::Text { .. }) {
-            return Err(Error::NotText(*id));
+    let Some(&first) = shapes.first() else { return Ok(()) };
+    // Record only requested IDs. Preserve input order for errors and the
+    // text source, while merging existing chains in a single document pass.
+    let mut ids: std::collections::HashMap<_, _> =
+        shapes.iter().map(|&id| (id, None)).collect();
+    each_shape(doc, &mut |s| {
+        if let Some(status) = ids.get_mut(&s.id) {
+            *status = Some((matches!(s.kind, ShapeKind::Text { .. }), s.content_link));
         }
-        if !ids.contains(id) {
-            ids.push(*id);
+    });
+    let mut old = std::collections::HashSet::new();
+    for id in shapes {
+        match ids[id] {
+            None => return Err(Error::ShapeNotFound(*id)),
+            Some((false, _)) => return Err(Error::NotText(*id)),
+            Some((true, Some(link))) => { old.insert(link); }
+            Some((true, None)) => {}
         }
     }
-    let Some(&first) = ids.first() else {
-        return Ok(());
-    };
-    // The links the texts are in already join the new one.
-    let old: std::collections::BTreeSet<u64> = ids
-        .iter()
-        .filter_map(|id| doc.find_shape(*id).and_then(|s| s.content_link))
-        .collect();
-    for l in &old {
-        for m in doc.content_link_members(*l) {
-            if !ids.contains(&m) {
-                ids.push(m);
+    if !old.is_empty() {
+        each_shape(doc, &mut |s| {
+            if matches!(s.kind, ShapeKind::Text { .. }) && s.content_link.is_some_and(|l| old.contains(&l)) {
+                ids.insert(s.id, Some((true, s.content_link)));
             }
-        }
+        });
     }
     if ids.len() < 2 {
         return Ok(());
     }
     let first_shape = any(doc, first)?;
-    let key = match old.iter().next() {
+    let key = match old.iter().min() {
         Some(l) => *l,
         None => {
             let seed = first_shape
@@ -2869,13 +2873,14 @@ fn link_text_content(doc: &mut Document, shapes: &[ShapeId]) -> Result<()> {
         }
     };
     let text = crate::linked_text::text_of(first_shape).unwrap_or_default();
-    for id in ids {
-        let s = any_mut(doc, id)?;
-        s.content_link = Some(key);
-        if let ShapeKind::Text { spans, .. } = &mut s.kind {
-            crate::linked_text::retext_spans(spans, &text);
+    each_shape_mut(doc, &mut |s| {
+        if ids.contains_key(&s.id) {
+            s.content_link = Some(key);
+            if let ShapeKind::Text { spans, .. } = &mut s.kind {
+                crate::linked_text::retext_spans(spans, &text);
+            }
         }
-    }
+    });
     Ok(())
 }
 
@@ -3042,32 +3047,56 @@ fn place_nested(
         }
     };
     // The target and the groups holding it cannot go inside it.
-    let mut above = doc.ancestors(target);
-    above.push(target);
-    // Bottom first, as they are drawn, each once; with its place on the
-    // page.
-    // (object, its parent's transform to the page)
-    let mut moving: Vec<(Shape, Affine)> = Vec::new();
-    let mut seen = Vec::new();
+    let mut above: std::collections::HashSet<_> = doc.ancestors(target).into_iter().collect();
+    above.insert(target);
+    // Drain a list once. A selected group either travels as a whole or
+    // contains the target and stays as a whole. In both cases skip its
+    // descendants, including when they occur first in the input.
+    let mut positions: std::collections::HashMap<ShapeId, Option<usize>> =
+        shapes.iter().map(|&id| (id, None)).collect();
+    fn gather(
+        list: &mut Vec<Shape>,
+        parent: Affine,
+        above: &std::collections::HashSet<ShapeId>,
+        positions: &mut std::collections::HashMap<ShapeId, Option<usize>>,
+        moving: &mut Vec<(Shape, Affine)>,
+    ) {
+        let mut index = moving.len();
+        let selected = list.extract_if(.., |s| {
+            if let Some(pos) = positions.get_mut(&s.id) {
+                if pos.is_none() && !above.contains(&s.id) {
+                    *pos = Some(index);
+                    index += 1;
+                    return true;
+                }
+            }
+            false
+        });
+        moving.extend(selected.map(|s| (s, parent)));
+        // Clip frame contents are not eligible for this command.
+        for s in list {
+            if let ShapeKind::Group { children } = &mut s.kind {
+                if !positions.contains_key(&s.id) {
+                    gather(children, parent * s.transform, above, positions, moving);
+                }
+            }
+        }
+    }
+    let mut moving = Vec::new();
+    for layer in doc.all_layers_mut() {
+        gather(&mut layer.shapes, Affine::IDENTITY, &above, &mut positions, &mut moving);
+    }
+    // Restore the caller's order without a second buffer of Shape records.
+    // Removing the slot also suppresses repeated IDs.
+    let mut next = 0;
     for id in shapes {
-        if above.contains(id) || seen.contains(id) {
-            continue;
+        if let Some(Some(index)) = positions.remove(id) {
+            if index != next {
+                moving.swap(next, index);
+                positions.insert(moving[index].0.id, Some(index));
+            }
+            next += 1;
         }
-        let Some((holder, _)) = holder_of(doc, *id) else {
-            continue;
-        };
-        // An object inside one that also moves goes with it.
-        if doc.ancestors(*id).iter().any(|a| shapes.contains(a)) {
-            continue;
-        }
-        let parent = doc.parent_transform(*id).unwrap_or(Affine::IDENTITY);
-        let list = holder_list(doc, holder)?;
-        let Some(i) = list.iter().position(|s| s.id == *id) else {
-            continue;
-        };
-        let s = list.remove(i);
-        seen.push(*id);
-        moving.push((s, parent));
     }
     if moving.is_empty() {
         return Ok(());
@@ -3099,35 +3128,37 @@ fn place_nested(
         }
         None => list.len(),
     };
-    for (k, (mut s, parent)) in moving.into_iter().enumerate() {
-        // From the space it was in to the one it goes into: the same
-        // place on the page, its effects carried along.
+    // The exact-size iterator lets splice shift the tail only once.
+    list.splice(at..at, moving.into_iter().map(|(mut s, parent)| {
         let change = to_local * parent;
         if change != Affine::IDENTITY {
             s.transform_by(change);
         }
-        list.insert(at + k, s);
-    }
+        s
+    }));
     for layer in doc.all_layers_mut() {
         drop_empty_groups(&mut layer.shapes);
     }
     Ok(())
 }
 
-/// Take the objects `ids` out of `shapes`, inside groups and clip frames
-/// too; a group left with nothing by it goes as well.
-fn remove_shapes(shapes: &mut Vec<Shape>, ids: &[ShapeId]) {
-    shapes.retain(|s| !ids.contains(&s.id));
-    shapes.retain_mut(|s| match &mut s.kind {
-        ShapeKind::Group { children } if !children.is_empty() => {
-            remove_shapes(children, ids);
-            !children.is_empty()
+/// Remove matches inside groups and clip frames too, including emptied groups.
+fn remove_shapes(shapes: &mut Vec<Shape>, remove: &impl Fn(&Shape) -> bool) {
+    shapes.retain_mut(|s| {
+        if remove(s) {
+            return false;
         }
-        ShapeKind::ClipFrame { contents, .. } => {
-            remove_shapes(contents, ids);
-            true
+        match &mut s.kind {
+            ShapeKind::Group { children } if !children.is_empty() => {
+                remove_shapes(children, remove);
+                !children.is_empty()
+            }
+            ShapeKind::ClipFrame { contents, .. } => {
+                remove_shapes(contents, remove);
+                true
+            }
+            _ => true,
         }
-        _ => true,
     });
 }
 
@@ -6706,6 +6737,75 @@ mod tests {
         json.as_object_mut().unwrap().remove("defaults");
         let old = Document::from_json(&json.to_string()).unwrap();
         assert_eq!(old.defaults, ObjectDefaults::default());
+    }
+
+    #[test]
+    fn bulk_delete_checks_every_id_before_pruning_groups() {
+        let mut doc = Document::default();
+        let children: Vec<_> = (0..32).map(|n| rect(&mut doc, f64::from(n))).collect();
+        let mut ids: Vec<_> = children.iter().map(|s| s.id).collect();
+        let group = Shape::new(doc.ids_mut().shape(), ShapeKind::Group { children });
+        doc.pages[0].layers[0].shapes.push(group);
+        ids.push(ids[0]);
+        let mut invalid = ids.clone();
+        invalid.extend([ShapeId(999), ShapeId(998)]);
+        let err = Command::DeleteShapes { shapes: invalid }.apply(&mut doc).unwrap_err();
+        assert!(matches!(err, Error::ShapeNotFound(ShapeId(999))));
+        assert!(doc.find_shape(ids[0]).is_some());
+        Command::DeleteShapes { shapes: ids }.apply(&mut doc).unwrap();
+        assert!(doc.pages[0].layers[0].shapes.is_empty());
+    }
+
+    #[test]
+    fn batch_placement_keeps_input_order_and_parent_space() {
+        let mut doc = Document::default();
+        let a = rect(&mut doc, 1.);
+        let b = rect(&mut doc, 2.);
+        let c = rect(&mut doc, 3.);
+        let d = rect(&mut doc, 4.);
+        let (ia, ib, ic, id) = (a.id, b.id, c.id, d.id);
+        let g = doc.ids_mut().shape();
+        let mut group = Shape::new(g, ShapeKind::Group { children: vec![b, c] });
+        group.transform = Affine::translate((50., 20.));
+        doc.pages[0].layers[0].shapes = vec![a, group, d];
+        let before = doc.shape_on_page(ic).unwrap().bounds();
+        place_nested(&mut doc, &[ic, ia, ia, ib, id], id, Some(false)).unwrap();
+        let order: Vec<_> = doc.pages[0].layers[0].shapes.iter().map(|s| s.id).collect();
+        assert_eq!(order, vec![ic, ia, ib, id]);
+        assert_eq!(doc.shape_on_page(ic).unwrap().bounds(), before);
+        let mut members = doc.pages[0].layers[0].shapes.drain(..2).collect::<Vec<_>>();
+        members.reverse();
+        doc.pages[0].layers[0].shapes.push(Shape::new(g, ShapeKind::Group { children: members }));
+        place_nested(&mut doc, &[ia, g, id], ic, Some(true)).unwrap();
+        let ShapeKind::Group { children } = &doc.find_shape(g).unwrap().kind else { panic!() };
+        assert_eq!(children.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ia, ic, id]);
+    }
+
+    #[test]
+    fn text_links_merge_chains_with_the_first_requested_text() {
+        let mut doc = Document::default();
+        let mut ids = Vec::new();
+        for (value, link) in [("a", 8), ("b", 8), ("c", 3), ("d", 3), ("e", 5)] {
+            let id = doc.ids_mut().shape();
+            let mut shape = Shape::new(id, ShapeKind::Text {
+                spans: vec![crate::TextSpan::new(value, "Any", 12.)],
+                origin: crate::geometry::Point::ZERO,
+                frame: None,
+                align: Default::default(),
+                para: Default::default(),
+                on_path: None,
+            });
+            shape.content_link = Some(link);
+            ids.push(id);
+            doc.pages[0].layers[0].shapes.push(shape);
+        }
+        link_text_content(&mut doc, &[ids[1], ids[1], ids[2]]).unwrap();
+        for id in &ids[..4] {
+            let s = doc.find_shape(*id).unwrap();
+            assert_eq!(s.content_link, Some(3));
+            assert_eq!(crate::linked_text::text_of(s).as_deref(), Some("b"));
+        }
+        assert_eq!(doc.find_shape(ids[4]).unwrap().content_link, Some(5));
     }
 
     #[test]
