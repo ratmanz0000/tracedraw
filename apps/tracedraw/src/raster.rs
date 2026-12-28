@@ -2544,6 +2544,7 @@ impl Raster {
                     }
                     let image = tracedraw_render::render_page_parts(&doc, page, std::slice::from_ref(o))
                         .and_then(|mut v| v.pop())
+                        .filter(|_| !stop.load(std::sync::atomic::Ordering::Relaxed))
                         .and_then(|pixmap| try_to_image(&pixmap, lut.as_deref()));
                     match image {
                         Some(image) => out.push(image),
@@ -2983,25 +2984,38 @@ impl Raster {
         let moved_ids = ids.to_vec();
         let started = start_worker("canvas-move-layers", move || {
             drop(stale);
+            let stopped = || gives_up.load(std::sync::atomic::Ordering::Relaxed);
+            // A parked page or a superseded drag has dropped the receiver.
+            // Avoid even the document-wide eligibility scan in that case.
+            if stopped() {
+                return;
+            }
             if !tracedraw_render::moves_as_a_layer(&shared, page, &moved_ids, visible) {
                 let _ = tx.send(None);
                 wake.request_repaint();
                 return;
             }
             let draw = |o: &RenderOptions| {
-                if gives_up.load(std::sync::atomic::Ordering::Relaxed) {
+                if stopped() {
                     return None;
                 }
-                let pixmap = render_page(&shared, page, o)?;
+                let pixmap = render_page_cancellable(&shared, page, o, &gives_up)?;
+                if stopped() {
+                    return None;
+                }
                 try_to_image(&pixmap, lut.as_deref())
             };
             let out = draw(&without).and_then(|base| {
                 let moved = draw(&alone)?;
+                if stopped() {
+                    return None;
+                }
                 let reach = painted_reach(&moved);
                 Some((base, moved, reach))
             });
-            let _ = tx.send(out);
-            wake.request_repaint();
+            if tx.send(out).is_ok() {
+                wake.request_repaint();
+            }
         });
         if started.is_err() {
             return None;
@@ -3063,6 +3077,14 @@ impl Raster {
         {
             self.job = None;
             self.backdrop_job = None;
+            // Dropping the pending handles signals their workers. Keep
+            // finished strips and layers for a return to this page.
+            if self.pan_ahead.as_ref().is_some_and(|p| p.rx.is_some()) {
+                self.pan_ahead = None;
+            }
+            if self.move_layers.as_ref().is_some_and(|l| matches!(&l.state, MoveLayersState::Drawing { .. })) {
+                self.move_layers = None;
+            }
             self.rested = None;
             self.pan_regions.clear();
             self.progressive_page = None;
@@ -4462,7 +4484,8 @@ impl Raster {
                     None => match drag_backdrop {
                         Some(cache) => cache.render(&opts, &gives_up),
                         None => render_page_cancellable(&doc, page, &opts, &gives_up),
-                    }.and_then(|pm| try_to_image(&pm, lut.as_deref())).map(JobPicture::Whole),
+                    }.filter(|_| !gives_up.load(std::sync::atomic::Ordering::Relaxed))
+                        .and_then(|pm| try_to_image(&pm, lut.as_deref())).map(JobPicture::Whole),
                 }));
                 if edge_trace_enabled() {
                     log::info!(target: "tracedraw::edge_trace",
@@ -4680,6 +4703,7 @@ impl Raster {
                     if let Err(error) = start_worker("tracedraw-backdrop", move || {
                         let image =
                             render_page_on_one_thread_cancellable(&doc, page, &opts, &gives_up)
+                                .filter(|_| !gives_up.load(std::sync::atomic::Ordering::Relaxed))
                                 .and_then(|pm| try_to_image(&pm, lut.as_deref()));
                         let _ = tx.send(image);
                         drop(doc);
@@ -11104,14 +11128,28 @@ mod tests {
                 ..Default::default()
             };
 
+            let strips = Arc::new(AtomicBool::new(false));
+            let layers = Arc::new(AtomicBool::new(false));
+            let key = raster.job.as_ref().unwrap().key.clone();
+            raster.pan_ahead = Some(PanAhead {
+                key: key.clone(), origin: (0., 0.), dir: (1, 0), parts: vec![],
+                cancel: strips.clone(), rx: Some(mpsc::channel().1), images: None,
+            });
+            raster.move_layers = Some(Box::new(MoveLayers {
+                key, ids: vec![], last_move: None,
+                state: MoveLayersState::Drawing { rx: mpsc::channel().1, cancel: layers.clone() },
+            }));
             if park {
                 raster.cancel_pending();
+                assert!(raster.pan_ahead.is_none() && raster.move_layers.is_none());
                 assert!(raster.job.is_none() && raster.backdrop_job.is_none());
             } else {
                 drop(raster);
             }
             assert!(foreground.load(Ordering::Relaxed));
             assert!(backdrop.load(Ordering::Relaxed));
+            assert!(strips.load(Ordering::Relaxed));
+            assert!(layers.load(Ordering::Relaxed));
         }
     }
 

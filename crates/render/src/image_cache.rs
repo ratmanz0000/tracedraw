@@ -612,14 +612,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
             return decode_adam7_mip(&mut reader, color, depth, level, cancel);
         }
         let (w, h) = reader.info().size();
-        let (mut ow, mut oh) = (w, h);
-        let mut stages = Vec::new();
-        for _ in 0..level {
-            if ow == 1 && oh == 1 { break; }
-            ow = ow.div_ceil(2);
-            oh = oh.div_ceil(2);
-            stages.push(MipRows::default());
-        }
+        let (ow, oh, mut stages) = mip_stages(w, h, level);
         let size = tiny_skia::IntSize::from_wh(ow, oh)?;
         let stride = (w as usize).checked_mul(4)?;
         let len = (ow as usize).checked_mul(oh as usize)?.checked_mul(4)?;
@@ -645,14 +638,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
                 append(reduced)?;
             }
         }
-        for i in 0..stages.len() {
-            let (stage, rest) = stages[i..].split_first_mut()?;
-            while let Some(reduced) = stage.finish_next() {
-                if let Some(reduced) = mip_cascade(reduced, rest) {
-                    append(reduced)?;
-                }
-            }
-        }
+        finish_mips(&mut stages, append, Some(cancel))?;
         reader.finish().ok()?;
         return (output.len() == len).then(|| Pixmap::from_vec(output, size))?;
     }
@@ -846,6 +832,34 @@ fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Option<()> {
         };
         let p = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
         dst.copy_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+    }
+    Some(())
+}
+
+fn mip_stages(mut w: u32, mut h: u32, levels: u32) -> (u32, u32, Vec<MipRows>) {
+    let mut stages = Vec::with_capacity(levels as usize);
+    for _ in 0..levels {
+        if w == 1 && h == 1 { break; }
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+        stages.push(MipRows::default());
+    }
+    (w, h, stages)
+}
+
+fn finish_mips(
+    stages: &mut [MipRows],
+    mut append: impl FnMut(&[u8]) -> Option<()>,
+    cancel: Cancel<'_>,
+) -> Option<()> {
+    for i in 0..stages.len() {
+        if crate::is_cancelled(cancel) { return None; }
+        let (stage, rest) = stages[i..].split_first_mut()?;
+        while let Some(reduced) = stage.finish_next() {
+            if let Some(reduced) = mip_cascade(reduced, rest) {
+                append(reduced)?;
+            }
+        }
     }
     Some(())
 }
@@ -1238,12 +1252,11 @@ fn decode_level_in(png: &SharedBytes, level: u32, budget: usize, cancel: Cancel<
                     Some((finer, image))
                 })
             };
-            if let Some((finer, mut image)) = cached {
-                for _ in finer..level {
-                    if image.width() == 1 && image.height() == 1 { break; }
-                    image = Arc::new(crate::edge_profile::timed(|s| &mut s.mip_us, || halve_until(&image, cancel))?);
-                }
-                return Some(image);
+            if let Some((finer, image)) = cached {
+                if image.width() == 1 && image.height() == 1 { return Some(image); }
+                return crate::edge_profile::timed(|s| &mut s.mip_us, || {
+                    reduce_cached(&image, level - finer, cancel).map(Arc::new)
+                });
             }
             static NEVER_CANCEL: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -1654,6 +1667,47 @@ impl MipRows {
 #[cfg(test)]
 pub(crate) fn halve(src: &Pixmap) -> Option<Pixmap> {
     halve_until(src, None)
+}
+
+// A warm zoom jump only publishes its final level. Stream the skipped
+// levels through the same row filters as a cold decode.
+fn reduce_cached(src: &Pixmap, levels: u32, cancel: Cancel<'_>) -> Option<Pixmap> {
+    if crate::is_cancelled(cancel) { return None; }
+    if levels == 1 { return halve_until(src, cancel); }
+    let (w, h, mut stages) = mip_stages(src.width(), src.height(), levels);
+    let mut out = try_rgba_pixmap(w, h)?;
+    let mut dest = out.data_mut().chunks_exact_mut(w as usize * 4);
+    let mut append = |row: &[u8]| {
+        dest.next()?.copy_from_slice(row);
+        Some(())
+    };
+    for row in src.data().chunks_exact(src.width() as usize * 4) {
+        if crate::is_cancelled(cancel) { return None; }
+        if let Some(reduced) = mip_cascade(row, &mut stages) { append(reduced)?; }
+    }
+    finish_mips(&mut stages, append, cancel)?;
+    if dest.next().is_some() { return None; }
+    Some(out)
+}
+
+#[test]
+fn warm_zoom_jumps_match_each_intermediate_filter() {
+    for (w, h) in [(1, 17), (19, 1), (31, 23), (64, 32)] {
+        let mut src = Pixmap::new(w, h).unwrap();
+        for (i, p) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = (i * 47) as u8;
+            p.copy_from_slice(&[a, a / 2, a / 3, a]);
+        }
+        let mut expected = src.clone();
+        for level in 1..=MAX_LEVEL {
+            expected = halve(&expected).unwrap();
+            let actual = reduce_cached(&src, level, None).unwrap();
+            assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()));
+            assert_eq!(actual.data(), expected.data(), "{w}x{h}, level {level}");
+        }
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert!(reduce_cached(&src, 3, Some(&stop)).is_none());
+    }
 }
 
 fn halve_until(src: &Pixmap, cancel: Cancel<'_>) -> Option<Pixmap> {

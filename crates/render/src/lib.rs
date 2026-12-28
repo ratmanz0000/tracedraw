@@ -1420,7 +1420,7 @@ struct PanIndex {
     flat_shadows: Option<PanNode>,
     all_flat_shadows: Vec<PaintPosition>,
     always: Vec<PaintPosition>,
-    guarded: Vec<(Rect, PaintPosition)>,
+    guarded: Option<PanNode>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1502,6 +1502,8 @@ impl PanIndex {
         let root = PanNode::new(&mut entries);
         let all_flat_shadows = flat_shadows.iter().map(|&(_, pos)| pos).collect();
         let flat_shadows = PanNode::new(&mut flat_shadows);
+        if is_cancelled(Some(cancel)) { return None; }
+        let guarded = PanNode::new(&mut guarded);
         (!is_cancelled(Some(cancel))).then_some(Self {
             layer_words: paint_order::layer_words(layers.iter().map(|l| l.shapes.len())),
             root,
@@ -1528,9 +1530,12 @@ impl PanIndex {
         } else {
             found.extend_from_slice(&self.all_flat_shadows);
         }
-        found.extend(self.guarded.iter().filter_map(|&(r, position)| {
-            (!mask_visible.is_some_and(|view| disjoint(r, view))).then_some(position)
-        }));
+        if let Some(masks) = &self.guarded {
+            // Without a safe mask viewport (wireframe or live preview),
+            // include the entire tree, just as for the former linear scan.
+            let region = mask_visible.filter(|r| r.is_finite()).unwrap_or(masks.bounds);
+            masks.query(region, &mut found);
+        }
         paint_order::sort(&mut found, &self.layer_words);
         found.into_iter().filter_map(|(l,i)| layers.get(l)?.shapes.get(i)).collect()
     }
@@ -1554,6 +1559,27 @@ pub struct BandCandidateStats {
     pub symbol_base_outside: usize,
     pub candidate_entries: usize,
     pub lists_discarded: bool,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn mask_tree_matches_linear_visibility_including_touching_edges() {
+    let mut entries: Vec<_> = (0..128).map(|i| {
+        let x = (i % 16) as f64;
+        let y = (i / 16) as f64;
+        (Rect::new(x, y, x + 1., y + 1.), (0, i))
+    }).collect();
+    let tree = PanNode::new(&mut entries).unwrap();
+    for view in [None, Some(Rect::new(3., 4., 6., 6.)), Some(Rect::new(-9., -3., -2., -1.))] {
+        let mut actual = Vec::new();
+        tree.query(view.unwrap_or(tree.bounds), &mut actual);
+        let mut expected: Vec<_> = entries.iter().filter_map(|&(r, pos)| {
+            (!view.is_some_and(|v| disjoint(r, v))).then_some(pos)
+        }).collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -9719,7 +9745,10 @@ impl Renderer<'_> {
         let mitre = f64::from(st.miter_limit).max(1.0);
         let m = half * mitre.max(std::f64::consts::SQRT_2) + 4.0;
         let view = Rect::new(-m, -m, w + m, h + m);
-        let culled = cull_segments(&(self.screen * page_path.clone()), view)?;
+        // Transform each element once as it enters the culler. No full
+        // device-space path needs to coexist with the segment buffers.
+        let elements = page_path.elements().iter().map(|&el| self.screen * el);
+        let culled = cull_elements(elements, view)?;
         to_sk_path(&culled)
     }
 
@@ -12895,9 +12924,12 @@ fn at_y(a: Point, b: Point, y: f64) -> Point {
     Point::new(a.x + (b.x - a.x) * t, y)
 }
 
-/// The part of the segment from `a` to `b` inside the square from -`m` to
-/// `m` (Liang and Barsky), and whether its start and its end were cut.
+#[cfg(test)]
 fn cull_segments(path: &BezPath, view: Rect) -> Option<BezPath> {
+    cull_elements(path.elements().iter().copied(), view)
+}
+
+fn cull_elements(elements: impl Iterator<Item = PathEl>, view: Rect) -> Option<BezPath> {
     use tracedraw_core::geometry::{ParamCurve, PathSeg};
     let meets = |pts: &[Point]| {
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -12932,8 +12964,8 @@ fn cull_segments(path: &BezPath, view: Rect) -> Option<BezPath> {
     let mut subpaths: Vec<(Vec<PathSeg>, bool)> = Vec::new();
     let mut start = Point::ZERO;
     let mut last = Point::ZERO;
-    for el in path.elements() {
-        match *el {
+    for el in elements {
+        match el {
             PathEl::MoveTo(p) => {
                 subpaths.push((Vec::new(), false));
                 start = p;
@@ -18474,6 +18506,12 @@ mod tests {
         }
         closed.close_path();
         for path in [&open, &closed] {
+            let t = Affine::translate((12., 3.)) * Affine::scale(1.25);
+            let view = Rect::new(-30., -30., 150., 120.);
+            assert_eq!(
+                cull_elements(path.elements().iter().map(|&el| t * el), view),
+                cull_segments(&(t * path.clone()), view),
+            );
             for (width, cap, join) in [
                 (3.0, LineCap::Round, tiny_skia::LineJoin::Round),
                 (9.0, LineCap::Square, tiny_skia::LineJoin::Miter),
