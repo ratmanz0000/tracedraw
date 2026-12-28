@@ -6989,12 +6989,33 @@ impl<'a> Ctx<'a> {
     /// objects of this list read from `first` (see `crate::artistic`).
     /// The objects stay as the file draws them.
     fn mark_brush_strokes(&mut self, out: &mut [Shape], first: usize, strokes: &[(usize, usize, u32)]) {
+        // Only index requested guides. The output order is stable while
+        // marking. Keep the single-stroke case allocation-free.
+        let mut guides = HashMap::new();
+        if strokes.len() > 1 {
+            for &(_, _, number) in strokes {
+                if let Some(&id) = self.links.get(&number).and_then(|g| self.spnd_shapes.get(g)) {
+                    guides.insert(id, None);
+                }
+            }
+            if guides.is_empty() { return; }
+            for (i, shape) in out.iter().enumerate().skip(first) {
+                if let Some(pos) = guides.get_mut(&shape.id) {
+                    pos.get_or_insert(i);
+                }
+            }
+        }
         for &(start, end, number) in strokes {
             let guide = self
                 .links
                 .get(&number)
                 .and_then(|g| self.spnd_shapes.get(g))
                 .and_then(|id| {
+                    if let Some(pos) = guides.get(id) {
+                        let i = (*pos)?;
+                        if i < start || i >= end { return Some(i); }
+                        // A repeated ID may still occur outside the group.
+                    }
                     out.iter()
                         .enumerate()
                         .skip(first)
@@ -7014,8 +7035,15 @@ impl<'a> Ctx<'a> {
                     out[i].uid = self.spids.get(&out[i].id).copied();
                 }
             }
-            let objects = out[start..end].to_vec();
-            if crate::artistic::mark(&mut out[gi], &objects) {
+            // The guide is outside the group, so borrow both in place.
+            let (guide, objects) = if gi < start {
+                let (left, right) = out.split_at_mut(start);
+                (&mut left[gi], &right[..end - start])
+            } else {
+                let (left, right) = out.split_at_mut(end);
+                (&mut right[gi - end], &left[start..end])
+            };
+            if crate::artistic::mark(guide, objects) {
                 log::debug!("Brush stroke of {} objects on a guide", objects.len());
             }
         }
@@ -10803,9 +10831,8 @@ fn pattern_mask(
             height_px,
             ..
         } => {
-            if let Ok(pm) = tiny_skia::Pixmap::decode_png(png) {
-                let mut rgba = pm.data().to_vec();
-                for px in rgba.chunks_exact_mut(4) {
+            if let Ok(mut pm) = tiny_skia::Pixmap::decode_png(png) {
+                for px in pm.data_mut().chunks_exact_mut(4) {
                     // Premultiplied: a clear pixel lets the background through.
                     let a = f32::from(px[3]) / 255.0;
                     let un = |v: u8| {
@@ -10822,7 +10849,7 @@ fn pattern_mask(
                     px[2] = v;
                     px[3] = 255;
                 }
-                *png = encode_png(pm.width(), pm.height(), &rgba).into();
+                *png = encode_png(pm.width(), pm.height(), pm.data()).into();
                 *width_px = pm.width();
                 *height_px = pm.height();
             }
@@ -16220,7 +16247,7 @@ pub(crate) mod tests {
         let mut guide = u32s(&[2]);
         guide.extend_from_slice(&i32s(&[0, 10_000, 500_000, 10_000]));
         guide.extend_from_slice(&[0x08, 0x40]);
-        let read = |kind: u32, linked: bool| {
+        let read = |kind: u32, linked: bool, guide_first: bool| {
             let group = list(
                 b"lnkg",
                 &[
@@ -16234,19 +16261,21 @@ pub(crate) mod tests {
             );
             let mut lnkt = u32s(&[52, 1, 12, 20, 52, 0x100, 1, 2]);
             lnkt.resize(52, 0);
+            let line = obj(2, 2, guide.clone());
+            let objects = if guide_first { [line, group] } else { [group, line] };
             let body = [
                 chunk(b"mcfg", &mcfg(v, 2_540_000, 2_540_000)),
                 if linked { chunk(b"lnkt", &lnkt) } else { Vec::new() },
                 list(
                     b"page",
-                    &list(b"layr", &[obj(2, 2, guide.clone()), group].concat()),
+                    &list(b"layr", &objects.concat()),
                 ),
             ]
             .concat();
             parse(&riff(b"CDRD", &body), v).0
         };
         let key = crate::artistic::DATA_KEY;
-        let doc = read(crate::artistic::OBJ_ARTISTIC_GROUP, true);
+        let doc = read(crate::artistic::OBJ_ARTISTIC_GROUP, true, true);
         let shapes = &doc.pages[0].layers[0].shapes;
         assert_eq!(shapes.len(), 4, "the objects stay");
         let guide = shapes
@@ -16264,8 +16293,12 @@ pub(crate) mod tests {
         let mark = &guide.data.iter().find(|(k, _)| k == key).expect("mark").1;
         let v: serde_json::Value = serde_json::from_str(mark).expect("json");
         assert_eq!(v["objects"], serde_json::json!([uid(3), uid(4), uid(5)]));
+        let reversed = read(crate::artistic::OBJ_ARTISTIC_GROUP, true, false);
+        let other = reversed.pages[0].layers[0].shapes.iter()
+            .flat_map(|s| &s.data).find(|(k, _)| k == key).expect("guide after objects");
+        assert_eq!(&other.1, mark);
         // Another linked group, or no link table: nothing marked.
-        for doc in [read(15, true), read(crate::artistic::OBJ_ARTISTIC_GROUP, false)] {
+        for doc in [read(15, true, true), read(crate::artistic::OBJ_ARTISTIC_GROUP, false, true)] {
             assert!(doc.pages[0].layers[0]
                 .shapes
                 .iter()

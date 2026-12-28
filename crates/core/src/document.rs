@@ -6142,54 +6142,45 @@ impl Shape {
     /// replaced by its symbol's objects placed as the instance places
     /// them. `None` when `self` holds no instance.
     pub fn with_symbols_drawn(&self, symbols: &[Symbol]) -> Option<Shape> {
-        fn drawn(s: &Shape, symbols: &[Symbol], depth: usize) -> Shape {
+        // Clone the input tree once. Expand already owns its output, so
+        // descend in place instead of cloning every subtree at each level.
+        fn draw(s: &mut Shape, symbols: &[Symbol], depth: usize) {
             const DEEPEST: usize = 8;
             if depth > DEEPEST {
-                return s.clone();
+                return;
             }
-            match &s.kind {
-                ShapeKind::SymbolInstance { .. } => match s.expand(symbols).into_iter().next() {
-                    Some(exp) => {
-                        let mut d = drawn(&exp, symbols, depth + 1);
-                        d.absorb(s.transform);
-                        if !s.effects.is_empty() {
-                            let mut g = s.clone();
-                            g.kind = ShapeKind::Group { children: vec![d] };
-                            g.transform = Affine::IDENTITY;
-                            g
-                        } else {
-                            d.id = s.id;
-                            d
-                        }
+            match &mut s.kind {
+                ShapeKind::SymbolInstance { .. } => {
+                    let Some(mut d) = s.expand(symbols).into_iter().next() else { return };
+                    draw(&mut d, symbols, depth + 1);
+                    d.absorb(s.transform);
+                    if !s.effects.is_empty() {
+                        s.kind = ShapeKind::Group { children: vec![d] };
+                        s.transform = Affine::IDENTITY;
+                    } else {
+                        d.id = s.id;
+                        *s = d;
                     }
-                    None => s.clone(),
-                },
+                }
                 ShapeKind::Group { children } => {
-                    let mut g = s.clone();
-                    g.kind = ShapeKind::Group {
-                        children: children
-                            .iter()
-                            .map(|c| drawn(c, symbols, depth + 1))
-                            .collect(),
-                    };
-                    g
+                    for child in children {
+                        draw(child, symbols, depth + 1);
+                    }
                 }
                 ShapeKind::ClipFrame { frame, contents } => {
-                    let mut c = s.clone();
-                    c.kind = ShapeKind::ClipFrame {
-                        frame: Box::new(drawn(frame, symbols, depth + 1)),
-                        contents: contents
-                            .iter()
-                            .map(|k| drawn(k, symbols, depth + 1))
-                            .collect(),
-                    };
-                    c
+                    draw(frame, symbols, depth + 1);
+                    for child in contents {
+                        draw(child, symbols, depth + 1);
+                    }
                 }
-                _ => s.clone(),
+                _ => {}
             }
         }
-        self.holds_symbol_instance()
-            .then(|| drawn(self, symbols, 0))
+        self.holds_symbol_instance().then(|| {
+            let mut result = self.clone();
+            draw(&mut result, symbols, 0);
+            result
+        })
     }
 
     /// Apply `t` to the object (in the space its transform maps to): its
@@ -8800,8 +8791,12 @@ fn batch_shape_lookup_matches_individual_lookup_after_tree_edits() {
     let check = |doc: &Document| {
         let individual: Vec<_> = ids.iter().filter_map(|&id| doc.shape_on_page(id)).collect();
         assert_eq!(doc.shapes_on_page(&ids), individual);
+        let mut retained = ids.clone();
+        doc.retain_existing(&mut retained);
+        assert_eq!(retained, individual.iter().map(|s| s.id).collect::<Vec<_>>());
     };
     check(&doc);
+    doc.find_hint.note_tops(doc.all_layers());
     doc.pages[0].layers[0].shapes.swap(0, 1);
     if let ShapeKind::Group { children } = &mut doc.pages[0].layers[0].shapes[1].kind {
         children.reverse();
@@ -9286,6 +9281,11 @@ impl Document {
                 }
             }
         }
+        // Reuse the positions already collected by locate_top. Always
+        // validate a cached slot since edits can reorder or remove shapes.
+        if let Some(pos) = self.cached_root(id) {
+            return Some(pos);
+        }
         for (k, layer) in self.all_layers().enumerate() {
             if let Some(i) = layer.shapes.iter().position(|s| s.id == id) {
                 self.find_hint.set(k, i);
@@ -9293,6 +9293,15 @@ impl Document {
             }
         }
         None
+    }
+
+    fn cached_root(&self, id: ShapeId) -> Option<(usize, usize)> {
+        let (k, i) = self.find_hint.top(id)?;
+        if self.nth_layer(k)?.shapes.get(i)?.id != id {
+            return None;
+        }
+        self.find_hint.set(k, i);
+        Some((k, i))
     }
 
     /// Position of a shape: (layer id, index inside the layer).
@@ -9344,15 +9353,8 @@ impl Document {
         }
         // Where it was when the drawing was last walked, if it is still
         // there.
-        if let Some((k, i)) = self.find_hint.top(id) {
-            if self
-                .nth_layer(k)
-                .and_then(|l| l.shapes.get(i))
-                .is_some_and(|s| s.id == id)
-            {
-                self.find_hint.set(k, i);
-                return Some((k, i));
-            }
+        if let Some(pos) = self.cached_root(id) {
+            return Some(pos);
         }
         for (k, layer) in self.all_layers().enumerate() {
             if let Some(i) = layer.shapes.iter().position(|s| find_in(s, id).is_some()) {
@@ -9378,22 +9380,26 @@ impl Document {
             ids.retain(|id| self.find_shape(*id).is_some());
             return;
         }
-        let mut all = std::collections::HashSet::new();
-        fn walk(s: &Shape, all: &mut std::collections::HashSet<ShapeId>, depth: usize) {
-            all.insert(s.id);
-            if depth > 512 {
+        // Track only requested IDs that are still missing. Finding the last
+        // one ends the walk without allocating entries for unrelated shapes.
+        let mut missing: std::collections::HashSet<_> = ids.iter().copied().collect();
+        fn walk(s: &Shape, missing: &mut std::collections::HashSet<ShapeId>, depth: usize) {
+            missing.remove(&s.id);
+            if depth > 512 || missing.is_empty() {
                 return;
             }
             match &s.kind {
                 ShapeKind::Group { children } => {
                     for c in children {
-                        walk(c, all, depth + 1);
+                        walk(c, missing, depth + 1);
+                        if missing.is_empty() { break; }
                     }
                 }
                 ShapeKind::ClipFrame { frame, contents } => {
-                    walk(frame, all, depth + 1);
+                    walk(frame, missing, depth + 1);
                     for c in contents {
-                        walk(c, all, depth + 1);
+                        if missing.is_empty() { break; }
+                        walk(c, missing, depth + 1);
                     }
                 }
                 _ => {}
@@ -9401,10 +9407,11 @@ impl Document {
         }
         for layer in self.all_layers() {
             for s in &layer.shapes {
-                walk(s, &mut all, 0);
+                walk(s, &mut missing, 0);
+                if missing.is_empty() { return; }
             }
         }
-        ids.retain(|id| all.contains(id));
+        ids.retain(|id| !missing.contains(id));
     }
 
     /// Find any shape to change it, including children of groups and clip
@@ -9432,15 +9439,24 @@ impl Document {
     /// for an object lying on a layer). `None` when there is no such
     /// object.
     pub fn parent_transform(&self, id: ShapeId) -> Option<Affine> {
-        fn walk(s: &Shape, id: ShapeId, above: Affine) -> Option<Affine> {
+        self.shape_with_parent(id).map(|(_, parent)| parent)
+    }
+
+    fn shape_with_parent(&self, id: ShapeId) -> Option<(&Shape, Affine)> {
+        fn walk(s: &Shape, id: ShapeId, above: Affine) -> Option<(&Shape, Affine)> {
             if s.id == id {
-                return Some(above);
+                return Some((s, above));
             }
-            let inner = above * s.transform;
             match &s.kind {
-                ShapeKind::Group { children } => children.iter().find_map(|c| walk(c, id, inner)),
-                ShapeKind::ClipFrame { frame, contents } => walk(frame, id, inner)
-                    .or_else(|| contents.iter().find_map(|c| walk(c, id, inner))),
+                ShapeKind::Group { children } => {
+                    let inner = above * s.transform;
+                    children.iter().find_map(|c| walk(c, id, inner))
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    let inner = above * s.transform;
+                    walk(frame, id, inner)
+                        .or_else(|| contents.iter().find_map(|c| walk(c, id, inner)))
+                }
                 _ => None,
             }
         }
@@ -9455,8 +9471,8 @@ impl Document {
         if let Ok((_, s)) = self.shape(id) {
             return Some(s.clone());
         }
-        let parent = self.parent_transform(id)?;
-        let mut s = self.find_shape(id)?.clone();
+        let (shape, parent) = self.shape_with_parent(id)?;
+        let mut s = shape.clone();
         // The effects stay as stored (in the parent's space): what reads
         // them here writes them back to the object.
         s.transform = parent * s.transform;

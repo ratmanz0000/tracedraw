@@ -151,6 +151,37 @@ pub fn install() {
 /// One text's shared layout, made once (see `FontSystem::laid`).
 type LaidCell = Arc<std::sync::OnceLock<Arc<TextLayout>>>;
 
+// Keep repeatedly used frames resident while other frames are edited.
+// Layout itself always runs outside the queue lock.
+fn recent_layout(cache: &mut std::collections::VecDeque<(TextKey, LaidCell)>, key: TextKey) -> LaidCell {
+    const KEPT: usize = 16;
+    if let Some((_, cell)) = cache.back().filter(|(k, _)| *k == key) {
+        return cell.clone();
+    }
+    let cell = cache.iter().rposition(|(k, _)| *k == key)
+        .and_then(|i| cache.remove(i))
+        .map(|(_, cell)| cell)
+        .unwrap_or_default();
+    if cache.len() >= KEPT {
+        cache.pop_front();
+    }
+    cache.push_back((key, cell.clone()));
+    cell
+}
+
+#[test]
+fn frequently_used_layout_survives_new_requests() {
+    let mut cache = std::collections::VecDeque::new();
+    let first = recent_layout(&mut cache, 0);
+    for i in 1..40 {
+        let _ = recent_layout(&mut cache, i);
+        assert!(Arc::ptr_eq(&first, &recent_layout(&mut cache, 0)));
+    }
+    assert_eq!(cache.len(), 16);
+    assert!(!cache.iter().any(|(k, _)| *k == 1));
+}
+
+
 /// A cached text outline, its box (`None` for an empty outline) and
 /// whether the text overflows its frame.
 type CachedOutline = (Arc<BezPath>, Option<Rect>, bool);
@@ -2696,8 +2727,12 @@ const ANDROID_FONT_DIRS: [&str; 3] = ["/system/fonts", "/product/fonts", "/vendo
 /// configuration, which is parsed in full (some milliseconds), and the
 /// font list asked for it with every family it looked at.
 pub fn system_font_roots() -> Vec<std::path::PathBuf> {
+    cached_system_font_roots().to_vec()
+}
+
+fn cached_system_font_roots() -> &'static [std::path::PathBuf] {
     static ROOTS: OnceLock<Vec<std::path::PathBuf>> = OnceLock::new();
-    ROOTS.get_or_init(read_system_font_roots).clone()
+    ROOTS.get_or_init(read_system_font_roots)
 }
 
 /// The folders of `found` that are not the system's font folders (or
@@ -3169,12 +3204,13 @@ impl FontSystem {
     /// [`FontSystem::take_font_requests`] hands the requests over and
     /// [`FontSystem::add_fonts`] brings the files in.
     pub fn offer_families(&self, families: &[String]) {
-        let installed = self.families();
+        let installed = self.families.read().unwrap_or_else(|e| e.into_inner());
         let mut offered: Vec<String> = families
             .iter()
-            .filter(|f| !f.is_empty() && !installed.contains(f))
+            .filter(|f| !f.is_empty() && installed.binary_search(*f).is_err())
             .cloned()
             .collect();
+        drop(installed);
         offered.sort();
         offered.dedup();
         *self.offered.write().unwrap_or_else(|e| e.into_inner()) = offered;
@@ -3185,13 +3221,12 @@ impl FontSystem {
     /// font list shows.
     pub fn available_families(&self) -> Vec<String> {
         let mut all = self.families();
-        all.extend(
-            self.offered
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned(),
-        );
+        let offered = self.offered.read().unwrap_or_else(|e| e.into_inner());
+        if offered.is_empty() {
+            return all;
+        }
+        all.extend_from_slice(&offered);
+        drop(offered);
         all.sort();
         all.dedup();
         all
@@ -3822,7 +3857,7 @@ impl FontSystem {
             }
             ids
         };
-        self.info_of(family, ids, &self.folder_roots())
+        self.info_of(family, &ids, &self.folder_roots())
     }
 
     /// [`FontSystem::family_info`] of each of `families`, reading the
@@ -3849,12 +3884,13 @@ impl FontSystem {
         families
             .iter()
             .map(|family| {
-                let mut ids = by_family.get(family.as_str()).cloned().unwrap_or_default();
-                if ids.is_empty() {
-                    let legacy = self.legacy.read().unwrap_or_else(|e| e.into_inner());
-                    ids = legacy.get(family).cloned().unwrap_or_default();
+                let ids = &by_family[family.as_str()];
+                if !ids.is_empty() {
+                    return self.info_of(family, ids, &roots);
                 }
-                self.info_of(family, ids, &roots)
+                let fallback = self.legacy.read().unwrap_or_else(|e| e.into_inner())
+                    .get(family).cloned().unwrap_or_default();
+                self.info_of(family, &fallback, &roots)
             })
             .collect()
     }
@@ -3864,7 +3900,7 @@ impl FontSystem {
     fn info_of(
         &self,
         family: &str,
-        ids: Vec<fontdb::ID>,
+        ids: &[fontdb::ID],
         roots: &[std::path::PathBuf],
     ) -> Option<FamilyInfo> {
         #[cfg(target_arch = "wasm32")]
@@ -3896,9 +3932,9 @@ impl FontSystem {
         let mut face_keys: Vec<String> = Vec::new();
         let mut system = false;
         #[cfg(not(target_arch = "wasm32"))]
-        let system_roots = system_font_roots();
+        let system_roots = cached_system_font_roots();
         let mut english: Option<String> = None;
-        for id in ids {
+        for &id in ids {
             let Some(info) = db.face(id) else {
                 continue;
             };
@@ -5677,22 +5713,8 @@ impl FontSystem {
 
     /// [`FontSystem::layout_shared`] for a text whose key is worked out.
     fn layout_keyed(&self, req: &TextRequest, key: TextKey) -> Arc<TextLayout> {
-        /// Texts kept: those edited and drawn around the same time.
-        const KEPT: usize = 16;
-        // The entry for this text, made empty when new: only the work for
-        // the same text waits on it, other texts lay out side by side.
         let cell = match self.laid.lock() {
-            Ok(mut c) => match c.iter().rev().find(|(k, _)| *k == key) {
-                Some((_, cell)) => cell.clone(),
-                None => {
-                    let cell = LaidCell::default();
-                    c.push_back((key, cell.clone()));
-                    while c.len() > KEPT {
-                        c.pop_front();
-                    }
-                    cell
-                }
-            },
+            Ok(mut cache) => recent_layout(&mut cache, key),
             Err(_) => return Arc::new(self.layout(req)),
         };
         cell.get_or_init(|| Arc::new(self.layout(req))).clone()

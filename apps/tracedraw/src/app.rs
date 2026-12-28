@@ -7373,16 +7373,19 @@ impl App {
         let mut shapes = self.selected_shapes();
         if self.marquee_selection.as_ref() == Some(&self.selection) {
             let doc = self.doc();
-            let layers: Vec<tracedraw_core::LayerId> =
-                self.page_layers().iter().map(|l| l.id).collect();
+            let mut layers = std::collections::HashMap::new();
+            for (i, layer) in self.page_layers().into_iter().enumerate() {
+                layers.entry(layer.id).or_insert(i);
+            }
             let key = |s: &Shape| {
-                let id = doc.ancestors(s.id).first().copied().unwrap_or(s.id);
+                let id = doc.top_level_of(s.id).unwrap_or(s.id);
                 doc.locate(id)
-                    .map(|(l, i)| (layers.iter().position(|x| *x == l).unwrap_or(0), i))
+                    .map(|(l, i)| (layers.get(&l).copied().unwrap_or(0), i))
                     .unwrap_or((0, 0))
             };
-            // Topmost first, bottom-most last.
-            shapes.sort_by_key(|s| std::cmp::Reverse(key(s)));
+            // Look up the root once per selected shape. Stable ties preserve
+            // the order of objects inside the same group.
+            shapes.sort_by_cached_key(|s| std::cmp::Reverse(key(s)));
         }
         shapes
     }
@@ -9139,7 +9142,7 @@ impl App {
         if self.selection.is_empty() {
             return;
         }
-        fn holds(s: &Shape, ids: &[ShapeId]) -> bool {
+        fn holds(s: &Shape, ids: &std::collections::HashSet<ShapeId>) -> bool {
             if ids.contains(&s.id) {
                 return true;
             }
@@ -9151,7 +9154,7 @@ impl App {
                 _ => false,
             }
         }
-        let keep = self.selection.clone();
+        let keep = self.selection.iter().copied().collect();
         let shapes: Vec<ShapeId> = self
             .doc()
             .page(self.page)
@@ -10837,16 +10840,21 @@ impl App {
         }
         // What is selected stays when it holds everything that changed, or
         // lies inside it (a member of a group that changed).
-        let tops: Vec<ShapeId> = self
+        let tops: std::collections::HashSet<ShapeId> = self
             .selection
             .iter()
             .filter_map(|s| doc.top_level_of(*s))
             .collect();
-        let holds = changed.iter().all(|c| tops.contains(c));
-        let inside = !tops.is_empty() && tops.iter().all(|t| changed.contains(t));
-        if !(holds || inside) {
-            self.select(changed);
+        if changed.iter().all(|c| tops.contains(c)) {
+            return;
         }
+        if !tops.is_empty() && tops.len() <= changed.len() {
+            let changed_ids = changed.iter().copied().collect();
+            if tops.is_subset(&changed_ids) {
+                return;
+            }
+        }
+        self.select(changed);
     }
 
     /// Where the current page stands among the drawing's pages.
@@ -12187,16 +12195,10 @@ impl App {
         // Copies of the drawings (pictures are shared, not copied) go to
         // a thread that writes them as they are made, so the window does
         // not stop while a large drawing is written.
-        let fonts = tracedraw_text::fonts();
-        let jobs: Vec<(String, (u64, u64), tracedraw_core::Document)> = self
+        let jobs: Vec<_> = self
             .backups_due(false)
             .into_iter()
-            .map(|(slot, name, state)| {
-                let doc = fonts
-                    .with_carried_fonts(self.slot_document(slot))
-                    .into_owned();
-                (name, state, doc)
-            })
+            .map(|(slot, name, state)| (name, state, self.backup_snapshot(slot)))
             .collect();
         if jobs.is_empty() {
             return false;
@@ -12230,6 +12232,16 @@ impl App {
             .auto_dir
             .clone()
             .or_else(App::auto_backup_dir_default)
+    }
+
+    // The writer keeps the original drawing alive across edits or tab closure.
+    // Only a backup that adds carried fonts needs a private document.
+    fn backup_snapshot(&self, slot: Option<usize>) -> std::sync::Arc<tracedraw_core::Document> {
+        let engine = slot.and_then(|i| self.docs.get(i)).map_or(&self.engine, |d| &d.engine);
+        match tracedraw_text::fonts().with_carried_fonts(engine.document()) {
+            std::borrow::Cow::Borrowed(_) => engine.shared_document(),
+            std::borrow::Cow::Owned(doc) => std::sync::Arc::new(doc),
+        }
     }
 
     /// The open drawing in `slot` (`None`: the active one).
@@ -17859,6 +17871,19 @@ mod tests {
         }]);
         assert_eq!(back.doc().title, "שָׁלוֹם");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_snapshot_shares_unchanged_geometry_and_survives_an_edit() {
+        let mut app = App::headless();
+        let snapshot = app.backup_snapshot(None);
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &app.engine.shared_document()));
+        let count = snapshot.pages[0].layers[0].shapes.len();
+        app.new_shape(ShapeKind::Rect {
+            rect: Rect::new(0., 0., 20., 10.), corners: None, radius: 0.,
+        }).expect("rectangle");
+        assert_eq!(snapshot.pages[0].layers[0].shapes.len(), count);
+        assert!(!std::sync::Arc::ptr_eq(&snapshot, &app.engine.shared_document()));
     }
 
     #[test]

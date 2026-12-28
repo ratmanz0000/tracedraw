@@ -249,16 +249,7 @@ impl App {
     /// unlocked layers neither locked nor holding a locked object (the
     /// contents only while a clip frame's are edited).
     pub fn selectable_ids(&self) -> Vec<ShapeId> {
-        self.page_layers()
-            .into_iter()
-            .filter(|l| !l.locked && self.layer_in_reach(l.id))
-            .flat_map(|l| &l.shapes)
-            // A locked object is never taken, nor a group holding one,
-            // which would carry it along (#2901).
-            .filter(|s| !holds_locked(s))
-            .map(|s| s.id)
-            .filter(|id| !self.outside_clip_edit(*id))
-            .collect()
+        self.selectable_shapes().map(|s| s.id).collect()
     }
 
     /// Edit > Select All > Text and a double click on the Text tool
@@ -276,37 +267,37 @@ impl App {
             Some(members) => members.iter().filter(|s| is_text(s)).map(|s| s.id).collect(),
             None => self
                 .selectable_shapes()
-                .into_iter()
                 .filter(|s| is_text(s))
                 .map(|s| s.id)
                 .collect(),
         };
         let mut ids = if add { self.selection.clone() } else { Vec::new() };
-        for id in texts {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
+        // Preserve the order of the existing selection and append each new ID once.
+        let mut seen: std::collections::HashSet<_> = ids.iter().copied().collect();
+        ids.extend(texts.into_iter().filter(|id| seen.insert(*id)));
         self.select(ids);
     }
 
     /// The top-level objects of the page Select All takes, as shapes.
-    fn selectable_shapes(&self) -> Vec<&Shape> {
+    fn selectable_shapes(&self) -> impl Iterator<Item = &Shape> + '_ {
+        // Resolve the active layer once even when the picked layer is hidden.
+        let across = self.settings.edit_across_layers;
+        let active = if across { None } else { self.active_layer() };
         self.page_layers()
             .into_iter()
-            .filter(|l| !l.locked && self.layer_in_reach(l.id))
+            .filter(move |l| !l.locked && (across || active == Some(l.id)))
             .flat_map(|l| &l.shapes)
-            .filter(|s| !holds_locked(s) && !self.outside_clip_edit(s.id))
-            .collect()
+            .filter(move |s| !self.outside_clip_edit(s.id) && !holds_locked(s))
     }
 
     /// Edit > Invert Selection: every object Select All would take that
     /// is not selected now, and none of those that are. One undo step.
     pub fn invert_selection(&mut self) {
+        let selected: std::collections::HashSet<_> = self.selection.iter().copied().collect();
         let ids: Vec<ShapeId> = self
-            .selectable_ids()
-            .into_iter()
-            .filter(|id| !self.selection.contains(id))
+            .selectable_shapes()
+            .filter(|s| !selected.contains(&s.id))
+            .map(|s| s.id)
             .collect();
         self.selection_command("menu.edit.invert_selection", ids);
     }
@@ -320,7 +311,7 @@ impl App {
         if self.selection.is_empty() {
             return;
         }
-        let selected: Vec<Shape> = self.selected_shapes();
+        let selected = self.selected_rc();
         let ids = self.similar_ids(&selected, how);
         if ids.is_empty() {
             return;
@@ -348,6 +339,13 @@ impl App {
         let mut candidates = Vec::new();
         for s in self.selectable_shapes() {
             members(s, kind, &mut candidates);
+        }
+        if kind {
+            let kinds: std::collections::HashSet<_> = refs.into_iter().map(kind_of).collect();
+            return candidates.into_iter()
+                .filter(|c| kinds.contains(&kind_of(c)))
+                .map(|c| c.id)
+                .collect();
         }
         candidates
             .into_iter()
@@ -380,7 +378,7 @@ impl App {
         };
         // What was done already: the objects of every action of the group,
         // before and after (a copy), and everything inside them.
-        let mut done: Vec<ShapeId> = Vec::new();
+        let mut done = std::collections::HashSet::new();
         for e in &entries {
             for id in e.before.iter().chain(&e.after) {
                 if let Some(s) = self.doc().find_shape(*id) {
@@ -388,7 +386,7 @@ impl App {
                     members(s, true, &mut inside);
                     done.extend(inside.iter().map(|m| m.id));
                 }
-                done.push(*id);
+                done.insert(*id);
             }
         }
         let mut group: Vec<crate::app::Repeatable> = Vec::new();
@@ -409,20 +407,18 @@ impl App {
         }
         // An object inside another target goes with it (a group's members
         // matched with the group by Object Type).
-        let targets: Vec<ShapeId> = targets
-            .iter()
-            .copied()
-            .filter(|id| {
-                !targets.iter().any(|other| {
-                    other != id
-                        && self.doc().find_shape(*other).is_some_and(|s| {
-                            let mut inside = Vec::new();
-                            members(s, true, &mut inside);
-                            inside.iter().any(|m| m.id == *id && m.id != s.id)
-                        })
-                })
-            })
-            .collect();
+        let mut covered = std::collections::HashSet::new();
+        let mut inside = Vec::new();
+        for &id in &targets {
+            if let Some(s) = self.doc().find_shape(id) {
+                if matches!(s.kind, ShapeKind::Group { .. }) {
+                    inside.clear();
+                    members(s, true, &mut inside);
+                    covered.extend(inside.iter().map(|m| m.id).filter(|&child| child != id));
+                }
+            }
+        }
+        let targets: Vec<ShapeId> = targets.into_iter().filter(|id| !covered.contains(id)).collect();
         let each = group.iter().any(|a| {
             !matches!(a, crate::app::Repeatable::Command(c)
                 if !matches!(**c, tracedraw_core::Command::TransformShapes { .. }))
@@ -746,6 +742,26 @@ mod tests {
             arial_12b,
             serif_12,
         }
+    }
+
+    #[test]
+    fn bulk_selection_preserves_page_order_and_existing_text_order() {
+        let mut app = App::headless();
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            ids.push(rect(&mut app, i as f64 * 20., red(), None));
+        }
+        let a = text(&mut app, 0., "Arial", 12.);
+        let b = text(&mut app, 20., "Arial", 12.);
+        app.select(vec![b, ids[5]]);
+        app.select_all_text(true);
+        assert_eq!(app.selection, vec![b, ids[5], a]);
+        app.invert_selection();
+        ids.remove(5);
+        assert_eq!(app.selection, ids);
+        app.select_similar(Similar::Kind);
+        assert_eq!(app.selection.len(), 20);
+        assert!(!app.selection.contains(&a) && !app.selection.contains(&b));
     }
 
     #[test]

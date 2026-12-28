@@ -601,7 +601,7 @@ impl Engine {
         }
         // The same for a curve's outline replaced (a node dragged, #4904).
         if let Some(id) = isolated_path_shape(&self.doc, cmd) {
-            cmd.apply(self.doc_mut())?;
+            self.apply_path_amendment(cmd, id)?;
             self.revision += 1;
             self.step_revision = self.revision;
             self.note_single_shape_edit(id, before_rev);
@@ -640,6 +640,33 @@ impl Engine {
         self.revision += 1;
         self.step_revision = self.revision;
         self.record_run_for(single, palette_only, before_rev);
+        Ok(())
+    }
+
+    // A transform can leave a path shared with the undo snapshot until
+    // a node edit joins the step. Recount only when sharing changes, not
+    // for each subsequent pointer move on the already detached path.
+    fn apply_path_amendment(&mut self, cmd: &Command, id: ShapeId) -> Result<()> {
+        use crate::document::ShapeKind;
+        let recount = self.max_history_bytes != usize::MAX && self.preview.is_none()
+            && self.undo.last().is_some_and(|step| {
+                let Some(old) = step.other.find_shape(id) else { return false };
+                let Some(now) = self.doc.find_shape(id) else { return false };
+                let ShapeKind::Path { path: saved, .. } = &old.kind else { return false };
+                let ShapeKind::Path { path: current, .. } = &now.kind else { return false };
+                let Command::SetShapeKind { kind: ShapeKind::Path { path: next, .. }, .. } = cmd
+                    else { return false };
+                !saved.elements().is_empty()
+                    && (std::ptr::eq(saved.elements(), current.elements())
+                        != std::ptr::eq(saved.elements(), next.elements()))
+            });
+        cmd.apply(self.doc_mut())?;
+        if recount {
+            if let Some(step) = self.undo.last_mut() {
+                step.bytes = snapshot_bytes(&step.other, &self.doc, &mut self.measure);
+            }
+            self.trim_history();
+        }
         Ok(())
     }
 
@@ -689,7 +716,11 @@ impl Engine {
             let path = isolated_path_shape(&self.doc, cmd);
             if path.is_some() || plain_move(&self.doc, cmd) {
                 let before_rev = self.revision;
-                cmd.apply(self.doc_mut())?;
+                if let Some(id) = path {
+                    self.apply_path_amendment(cmd, id)?;
+                } else {
+                    cmd.apply(self.doc_mut())?;
+                }
                 self.clear_redo();
                 self.revision += 1;
                 self.step_revision = self.revision;
@@ -2320,6 +2351,32 @@ mod tests {
         assert_eq!(e.document().find_shape(id).unwrap().transform, crate::Affine::IDENTITY);
         e.redo().unwrap();
         assert_eq!(e.document().find_shape(id).unwrap().transform, crate::Affine::translate((4., 0.)));
+    }
+
+    #[test]
+    fn path_amendment_counts_a_newly_detached_snapshot_once() {
+        let mut e = Engine::default();
+        e.set_max_history_bytes(64 * 1024 * 1024);
+        let layer = e.document().pages[0].layers[0].id;
+        let id = e.new_shape_id();
+        let mut path = crate::geometry::BezPath::new();
+        path.move_to((1., 1.));
+        path.line_to((2., 2.));
+        let kind = |path| ShapeKind::Path { path, closed: false };
+        e.run(&Command::AddShape { layer, shape: Shape::new(id, kind(path.clone())) }).unwrap();
+        e.run(&Command::SetFill { shapes: vec![id], fill: crate::Fill::Solid(crate::Color::BLACK) }).unwrap();
+        let before = e.history_bytes();
+        let bytes = std::mem::size_of_val(path.elements());
+        let mut next = path.clone();
+        next.line_to((3., 3.));
+        let cmd = Command::SetShapeKind { shape: id, kind: kind(next) };
+        e.amend(&cmd).unwrap();
+        assert_eq!(e.history_bytes(), before + bytes);
+        let count = MEASURED.with(|c| c.get());
+        e.amend_batch("Path", std::slice::from_ref(&cmd)).unwrap();
+        assert_eq!(MEASURED.with(|c| c.get()), count);
+        e.amend_batch("Path", &[Command::SetShapeKind { shape: id, kind: kind(path) }]).unwrap();
+        assert_eq!(e.history_bytes(), before);
     }
 
     #[test]
