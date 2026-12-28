@@ -239,9 +239,10 @@ impl DecodeSlot {
         let decoded = make();
         // A superseded view is not a failed image. The next live job
         // may decode the same source using the same slot.
-        if !crate::is_cancelled(cancel) {
-            let _ = self.ready.set(decoded.clone());
+        if crate::is_cancelled(cancel) {
+            return None;
         }
+        let _ = self.ready.set(decoded.clone());
         decoded
     }
 }
@@ -426,6 +427,15 @@ impl Cache {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn discard_oversized(&mut self, watched: &std::sync::Weak<DecodeSlot>) {
+        if self.oversized.as_ref().is_some_and(|(_, slot, _)| {
+            std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot))
+        }) {
+            self.oversized = None;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn oversized_wait(
         &mut self,
         watched: &std::sync::Weak<DecodeSlot>,
@@ -449,7 +459,8 @@ impl Cache {
 /// meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
-    let _ = std::thread::Builder::new()
+    let fallback = watched.clone();
+    if std::thread::Builder::new()
         .name("picture-keep".into())
         .spawn(move || loop {
             // A weak slot identifies this generation even when the same
@@ -457,7 +468,11 @@ fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
             let wait = cache().oversized_wait(&watched, std::time::Instant::now());
             let Some(wait) = wait else { return };
             std::thread::sleep(wait);
-        });
+        })
+        .is_err()
+    {
+        cache().discard_oversized(&fallback);
+    }
 }
 
 fn cache() -> std::sync::MutexGuard<'static, Cache> {
@@ -472,7 +487,10 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 /// memory goes back, #5513). A picture still being drawn keeps its own
 /// copy until it is done.
 pub(crate) fn clear() {
-    *cache() = Cache::default();
+    // Release the pixel buffers after the mutex guards have gone away.
+    let _stale = std::mem::take(&mut *cache());
+    #[cfg(not(target_arch = "wasm32"))]
+    let _handoff = HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 // Keep identity and level separate so hash collisions cannot alias images.
@@ -988,6 +1006,9 @@ fn made_once(
     retain_oversized: bool,
     make: impl FnOnce() -> Option<Arc<Pixmap>>,
 ) -> Option<Arc<Pixmap>> {
+    if crate::is_cancelled(cancel) {
+        return None;
+    }
     let slot = cache().slot(key);
     if let Some(done) = slot.get() {
         crate::edge_profile::hit();
@@ -1002,7 +1023,8 @@ fn made_once(
     };
     #[cfg(not(target_arch = "wasm32"))]
     let watched = Arc::downgrade(&slot);
-    if cache().finish_decode(key, slot, budget, headroom) {
+    let keep = cache().finish_decode(key, slot, budget, headroom);
+    if keep {
         #[cfg(not(target_arch = "wasm32"))]
         forget_oversized_later(watched);
     }
@@ -1313,7 +1335,7 @@ pub(crate) fn decode_level_shown(png: &SharedBytes, level: u32, screen: bool) ->
 pub(crate) fn decode_level_sharpened(png: &SharedBytes, level: u32, sharpened: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
     let level = level.min(MAX_LEVEL);
     if level == 0 || !sharpened {
-        return decode_level(png, level);
+        return decode_level_in(png, level, budget(), cancel);
     }
     let budget = budget();
     made_once((png.buffer_id(), MAX_LEVEL + level), budget, cancel, false, || {
@@ -1824,6 +1846,12 @@ fn cancelled_decode_does_not_poison_shared_slot() {
         None
     }).is_none());
     assert!(slot.get().is_none());
+    cancel.store(false, Ordering::Relaxed);
+    assert!(slot.load(Some(&cancel), || {
+        cancel.store(true, Ordering::Relaxed);
+        Pixmap::new(1, 1).map(Arc::new)
+    }).is_none());
+    assert!(slot.get().is_none());
     assert!(slot.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
 }
 
@@ -1940,10 +1968,15 @@ mod tests {
         };
         assert_eq!(cache.oversized_wait(&watched, now), Some(OVERSIZED_KEPT));
         cache.oversized = Some((key, replacement.clone(), now));
+        cache.discard_oversized(&watched);
+        assert!(cache.oversized.is_some());
         let expired = now + OVERSIZED_KEPT;
         assert_eq!(cache.oversized_wait(&watched, expired), None);
         assert!(cache.oversized.is_some());
         assert_eq!(cache.oversized_wait(&Arc::downgrade(&replacement), expired), None);
+        assert!(cache.oversized.is_none());
+        cache.oversized = Some((key, replacement.clone(), now));
+        cache.discard_oversized(&Arc::downgrade(&replacement));
         assert!(cache.oversized.is_none());
     }
 
@@ -2019,6 +2052,17 @@ mod tests {
         let before = decodes_of(&a);
         decode(&a).expect("decoded again");
         assert_eq!(decodes_of(&a), before + 1);
+    }
+
+    #[test]
+    fn cancelled_views_skip_cached_image_levels() {
+        let source = png(17, 19, 77);
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        for (level, sharpened) in [(0, true), (1, false), (1, true)] {
+            let live = decode_level_sharpened(&source, level, sharpened, None);
+            assert!(live.is_some());
+            assert!(decode_level_sharpened(&source, level, sharpened, Some(&cancelled)).is_none());
+        }
     }
 
     fn png(w: u32, h: u32, shade: u8) -> SharedBytes {

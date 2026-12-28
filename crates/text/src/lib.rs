@@ -4507,6 +4507,13 @@ impl FontSystem {
         Self::key_of(req, true, tracedraw_core::default_tab_step().to_bits())
     }
 
+    // A render can finish shaping with a fallback after fonts_changed
+    // cleared its shard. Keep that late write in the earlier generation.
+    // Mix once per lookup, before layout, including for keys supplied by core.
+    fn generation_key(&self, key: TextKey) -> TextKey {
+        key ^ u128::from(self.generation())
+    }
+
     /// [`FontSystem::cache_key`]; with `paint` false the spans' "only laid
     /// out" mark is left out, as it changes what is drawn, not where the
     /// letters go (#4953).
@@ -4682,6 +4689,7 @@ impl FontSystem {
     }
 
     fn measured_keyed(&self, req: &TextRequest, key: TextKey) -> Measure {
+        let key = self.generation_key(key);
         let shard = self.shard(key);
         if let Ok(c) = shard.read() {
             if let Some((_, b, o)) = c.outlines.get(&key) {
@@ -4716,6 +4724,7 @@ impl FontSystem {
     }
 
     fn cached_keyed(&self, req: &TextRequest, key: TextKey) -> CachedOutline {
+        let key = self.generation_key(key);
         let shard = self.shard(key);
         if let Ok(c) = shard.read() {
             if let Some(hit) = c.outlines.get(&key) {
@@ -5708,7 +5717,7 @@ impl FontSystem {
     /// change to the text, its formatting, its frame or path, the
     /// default tab step or the fonts makes a new one.
     pub fn layout_shared(&self, req: &TextRequest) -> Arc<TextLayout> {
-        self.layout_keyed(req, Self::cache_key(req))
+        self.layout_keyed(req, self.generation_key(Self::cache_key(req)))
     }
 
     /// [`FontSystem::layout_shared`] for a text whose key is worked out.
@@ -5723,7 +5732,7 @@ impl FontSystem {
     /// True when [`FontSystem::layout_shared`] keeps `req` laid out.
     #[cfg(test)]
     fn is_laid(&self, req: &TextRequest) -> bool {
-        let key = Self::cache_key(req);
+        let key = self.generation_key(Self::cache_key(req));
         self.laid
             .lock()
             .is_ok_and(|c| c.iter().any(|(k, cell)| *k == key && cell.get().is_some()))
@@ -9385,6 +9394,28 @@ mod tests {
         !fonts().families().is_empty()
     }
 
+    #[test]
+    fn old_outline_published_after_a_font_change_is_not_reused() {
+        let f = system_with(&[]);
+        let para = ParagraphStyle::default();
+        let spans = [span("fallback")];
+        let req = TextRequest {
+            spans: &spans, frame: None, align: TextAlign::Left, para: &para, on_path: None,
+        };
+        let input = FontSystem::cache_key(&req);
+        let old = f.generation_key(input);
+        f.fonts_changed();
+        let late = Arc::new(BezPath::new());
+        {
+            let mut shard = f.shard(old).write().unwrap();
+            assert!(f.admit(&mut shard, old, (late.clone(), None, false), true));
+        }
+        let current = f.cached_keyed(&req, input).0;
+        assert!(!Arc::ptr_eq(&current, &late));
+        assert!(Arc::ptr_eq(&current, &f.outline_cached(&req)));
+        assert!(f.is_laid(&req));
+    }
+
     /// #4172: the text drawn and the caret's layout of it are laid out
     /// once: the outline's layout is kept, asked for again it is the
     /// same one, and any change to the text makes a new one.
@@ -12219,7 +12250,7 @@ mod tests {
         }
         let kept: usize = f.cache.iter().map(|c| c.read().expect("cache").outlines.len()).sum();
         assert_eq!(kept, labels.len());
-        let key = FontSystem::cache_key(&req(&labels[0]));
+        let key = f.generation_key(FontSystem::cache_key(&req(&labels[0])));
         assert!(f.shard(key).read().expect("cache").outlines.contains_key(&key));
         assert_eq!(f.cached_points.load(Ordering::Relaxed), points);
     }
@@ -12347,7 +12378,7 @@ mod tests {
         assert_eq!(f.cached_points.load(Ordering::Relaxed), points);
         let measures: usize = f.cache.iter().map(|c| c.read().expect("cache").measures.len()).sum();
         assert_eq!(measures, measured.len());
-        let key = FontSystem::cache_key(&req(&drawn));
+        let key = f.generation_key(FontSystem::cache_key(&req(&drawn)));
         let again = f.shard(key).read().expect("cache").outlines.get(&key).map(|e| e.0.clone());
         assert!(again.is_some_and(|p| Arc::ptr_eq(&p, &kept)));
     }

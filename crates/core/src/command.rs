@@ -1522,6 +1522,12 @@ impl Command {
                 // The indices after the removed one shift down a place.
                 fn shift(s: &mut Shape, from: usize) {
                     match &mut s.kind {
+                        // A clip's frame is boxed, not a list member. Keep its
+                        // identity and contents, but never let a deleted symbol
+                        // silently refer to the next definition in the table.
+                        ShapeKind::SymbolInstance { index } if *index == from => {
+                            s.kind = ShapeKind::Group { children: Vec::new() };
+                        }
                         ShapeKind::SymbolInstance { index } if *index > from => *index -= 1,
                         ShapeKind::Group { children } => {
                             children.iter_mut().for_each(|c| shift(c, from));
@@ -3049,6 +3055,27 @@ fn place_nested(
     // The target and the groups holding it cannot go inside it.
     let mut above: std::collections::HashSet<_> = doc.ancestors(target).into_iter().collect();
     above.insert(target);
+    // Validate before draining. Direct Command::apply callers have no
+    // engine snapshot to restore if the destination is singular.
+    let into_space = match into {
+        Holder::Layer(_) => Affine::IDENTITY,
+        Holder::Group(g) => {
+            let parent = doc.parent_transform(g).unwrap_or(Affine::IDENTITY);
+            parent * doc.find_shape(g).map_or(Affine::IDENTITY, |s| s.transform)
+        }
+    };
+    let det = into_space.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        // Preserve the no-op case for an empty or fully excluded selection.
+        if !shapes.iter().any(|id| {
+            !above.contains(id) && holder_of(doc, *id).is_some()
+                && !doc.ancestors(*id).iter().any(|a| shapes.contains(a))
+        }) {
+            return Ok(());
+        }
+        return Err(Error::ShapeNotFound(target));
+    }
+    let to_local = into_space.inverse();
     // Drain a list once. A selected group either travels as a whole or
     // contains the target and stays as a whole. In both cases skip its
     // descendants, including when they occur first in the input.
@@ -3101,18 +3128,6 @@ fn place_nested(
     if moving.is_empty() {
         return Ok(());
     }
-    let into_space = match into {
-        Holder::Layer(_) => Affine::IDENTITY,
-        Holder::Group(g) => {
-            let parent = doc.parent_transform(g).unwrap_or(Affine::IDENTITY);
-            parent * doc.find_shape(g).map_or(Affine::IDENTITY, |s| s.transform)
-        }
-    };
-    let det = into_space.determinant();
-    if !det.is_finite() || det.abs() < 1e-12 {
-        return Err(Error::ShapeNotFound(target));
-    }
-    let to_local = into_space.inverse();
     let list = holder_list(doc, into)?;
     let at = match in_front {
         Some(front) => {
@@ -6754,6 +6769,47 @@ mod tests {
         assert!(doc.find_shape(ids[0]).is_some());
         Command::DeleteShapes { shapes: ids }.apply(&mut doc).unwrap();
         assert!(doc.pages[0].layers[0].shapes.is_empty());
+    }
+
+    #[test]
+    fn singular_destination_leaves_the_source_list_intact() {
+        let mut doc = Document::default();
+        let moving = rect(&mut doc, 1.);
+        let reference = rect(&mut doc, 2.);
+        let (id, target) = (moving.id, reference.id);
+        let group = doc.ids_mut().shape();
+        let mut nested = Shape::new(group, ShapeKind::Group { children: vec![reference] });
+        nested.transform = Affine::scale(0.);
+        doc.pages[0].layers[0].shapes = vec![moving, nested];
+        let before = doc.pages[0].layers[0].shapes.clone();
+        assert!(place_nested(&mut doc, &[id], group, None).is_err());
+        assert_eq!(doc.pages[0].layers[0].shapes, before);
+        assert!(place_nested(&mut doc, &[id], target, Some(true)).is_err());
+        assert_eq!(doc.pages[0].layers[0].shapes, before);
+        assert!(place_nested(&mut doc, &[target], target, Some(true)).is_ok());
+    }
+
+    #[test]
+    fn deleting_a_symbol_used_as_a_clip_frame_never_retargets_it() {
+        let mut doc = Document::default();
+        for name in ["A", "B"] {
+            let shape = rect(&mut doc, 0.);
+            doc.symbols.push(crate::Symbol { name: name.into(), shape });
+        }
+        let frame = doc.ids_mut().shape();
+        let contents = Shape::new(doc.ids_mut().shape(), ShapeKind::SymbolInstance { index: 1 });
+        let kept = contents.id;
+        let clip = Shape::new(doc.ids_mut().shape(), ShapeKind::ClipFrame {
+            frame: Box::new(Shape::new(frame, ShapeKind::SymbolInstance { index: 0 })),
+            contents: vec![contents],
+        });
+        doc.pages[0].layers[0].shapes.push(clip);
+        Command::DeleteSymbol { index: 0 }.apply(&mut doc).unwrap();
+        assert!(matches!(&doc.find_shape(frame).unwrap().kind,
+            ShapeKind::Group { children } if children.is_empty()));
+        assert!(matches!(&doc.find_shape(kept).unwrap().kind,
+            ShapeKind::SymbolInstance { index: 0 }));
+        assert_eq!(doc.symbols[0].name, "B");
     }
 
     #[test]

@@ -164,6 +164,8 @@ impl App {
         self.selection_steps.clear();
         // Measured in another window.
         *self.visual_cache.get_mut() = (u64::MAX, Default::default());
+        // Separate drawings can reuse both a revision and a shape ID.
+        *self.letters_cache.get_mut() = (u64::MAX, Default::default());
     }
 
     /// Swap the drawing part of the active fields with slot `i`.
@@ -184,6 +186,8 @@ impl App {
         std::mem::swap(&mut self.pivots, &mut slot.pivots);
         std::mem::swap(self.page_snapshot.get_mut(), &mut slot.page_snapshot);
         *self.visual_cache.get_mut() = (u64::MAX, Default::default());
+        // Separate drawings can reuse both a revision and a shape ID.
+        *self.letters_cache.get_mut() = (u64::MAX, Default::default());
     }
 
     /// The slot keeping the drawing part of window `i`'s drawing, or
@@ -436,6 +440,7 @@ impl App {
         // Substituted glyphs can change geometry without any document edit.
         self.selected_cache.get_mut().take();
         self.visual_cache.get_mut().1.clear();
+        self.letters_cache.get_mut().1.clear();
         self.font_families = fonts.available_families();
         // A window may share its engine with another slot. Test the actual
         // drawing, never the placeholder engine left behind by swap_drawing.
@@ -1717,8 +1722,10 @@ mod tests {
         let mut app = App::headless();
         let before = app.selected_rc();
         let revision = app.engine.revision();
+        app.letters_cache.get_mut().1.insert(ShapeId(7), tracedraw_core::geometry::BezPath::new());
         app.font_generation = tracedraw_text::fonts().generation().wrapping_sub(1);
         app.sync_fonts();
+        assert!(app.letters_cache.borrow().1.is_empty());
         assert_eq!(app.engine.revision(), revision);
         assert!(!std::rc::Rc::ptr_eq(&before, &app.selected_rc()));
     }

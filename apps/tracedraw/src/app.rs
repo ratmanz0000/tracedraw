@@ -12642,16 +12642,26 @@ impl App {
         // folders, `logo.tdraw` beside `logo.cdr`) get a backup each: the
         // later ones are numbered.
         let key = stem.to_lowercase();
-        let earlier = self
-            .dirty_documents()
-            .into_iter()
-            .filter(|&j| j < i && self.backup_stem(j).to_lowercase() == key)
+        let dirty = self.dirty_documents();
+        let earlier = dirty.iter()
+            .filter(|&&j| j < i && self.backup_stem(j).to_lowercase() == key)
             .count();
         if earlier == 0 {
-            format!("AutoBackup_of_{stem}.tdraw")
-        } else {
-            format!("AutoBackup_of_{stem} ({}).tdraw", earlier + 1)
+            return format!("AutoBackup_of_{stem}.tdraw");
         }
+        // A drawing literally named "logo (2)" must not overwrite the
+        // second "logo". Number duplicates only among unreserved names.
+        let reserved: std::collections::HashSet<_> = dirty.into_iter()
+            .map(|j| self.backup_stem(j).to_lowercase())
+            .collect();
+        let mut number = 1usize;
+        for _ in 0..earlier {
+            number += 1;
+            while reserved.contains(&format!("{key} ({number})")) {
+                number += 1;
+            }
+        }
+        format!("AutoBackup_of_{stem} ({number}).tdraw")
     }
 
     /// The name drawing `i`'s auto-backup is called after.
@@ -17649,6 +17659,21 @@ mod tests {
         next.end_session();
         assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_backup_suffixes_skip_real_drawing_names() {
+        let mut app = App::headless();
+        for (i, name) in ["logo", "logo", "LOGO (2)", "logo", "logo (4)"].iter().enumerate() {
+            let path = std::path::PathBuf::from(format!("/nowhere/{i}/{name}.tdraw"));
+            app.open_document(tracedraw_core::Document::default(), Some(path));
+            rect_shape(&mut app, Rect::new(0.0, 0.0, 10.0, 10.0), true);
+        }
+        let names: std::collections::HashSet<_> = app.backups_due(true).into_iter()
+            .map(|(_, name, _)| name.to_lowercase())
+            .collect();
+        assert_eq!(names.len(), 5);
+        assert!(names.contains("autobackup_of_logo (5).tdraw"));
     }
 
     /// Two open drawings of the same name get an auto-backup each: they

@@ -854,7 +854,10 @@ impl App {
                 _ => (false, false),
             }
         }
-        if curves(shape) == (true, true) {
+        // The raw outline index contains no mirrored copies.
+        if !(self.settings.snap.symmetry_copies && symmetry_of(shape).is_some())
+            && curves(shape) == (true, true)
+        {
             self.page_snap_cache.borrow_mut().object((self.engine.instance(), self.engine.revision()), shape, &text_baselines, out);
         } else {
             snap_points::object_geometry(&self.snap_shape(shape), &text_baselines, out);
@@ -911,7 +914,19 @@ impl App {
                 if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
                     continue;
                 }
-                if holders.contains(&sh.id) {
+                // Above the small-selection threshold, consult the existing
+                // exclusion set only inside nearby composite shapes. Skipping
+                // this check let a dragged member snap back to its own nodes.
+                fn contains_excluded(s: &Shape, ids: &std::collections::HashSet<ShapeId>) -> bool {
+                    ids.contains(&s.id) || match &s.kind {
+                        ShapeKind::Group { children } => children.iter().any(|c| contains_excluded(c, ids)),
+                        ShapeKind::ClipFrame { frame, .. } => contains_excluded(frame, ids),
+                        _ => false,
+                    }
+                }
+                if holders.contains(&sh.id) || (exclude.len() > 64
+                    && big.as_ref().is_some_and(|ids| contains_excluded(sh, ids)))
+                {
                     snap_points::object_geometry_but(
                         &self.snap_shape(sh),
                         &|id| excluded(&id),
@@ -3260,6 +3275,25 @@ mod tests {
         assert_eq!(p, Point::new(100.0, 100.0), "the kept object snaps");
         let p = app.snap_point_excluding(Point::new(406.0, 6.0), &excluded);
         assert_eq!(p, Point::new(406.0, 6.0), "the excluded one does not");
+    }
+
+    #[test]
+    fn large_exclusions_skip_nested_nodes_as_small_exclusions_do() {
+        let mut app = app();
+        let child = app.engine.new_shape_id();
+        let other = app.engine.new_shape_id();
+        let box_at = |id, x| Shape::new(id, ShapeKind::Rect {
+            rect: Rect::new(x, 100., x + 20., 120.), radius: 0., corners: None,
+        });
+        app.new_shape(ShapeKind::Group {
+            children: vec![box_at(child, 100.), box_at(other, 200.)],
+        }).expect("group");
+        let mut ids = vec![child];
+        ids.extend((0..64).map(|_| app.engine.new_shape_id()));
+        let p = Point::new(101., 101.);
+        assert_eq!(app.snap_point_excluding(p, &ids), app.snap_point_excluding(p, &[child]));
+        assert_eq!(app.snap_point_excluding(p, &ids), p);
+        assert_eq!(app.snap_point_excluding(Point::new(201., 101.), &ids), Point::new(200., 100.));
     }
 
     #[test]
