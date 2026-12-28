@@ -374,14 +374,29 @@ impl Turns {
 
     /// The turn for the current page (`current`) or another one, unless a
     /// job holds it or it is kept for the current page.
-    fn take(&'static self, current: bool) -> Option<Turn> {
-        let mut st = self.state();
+    /// Decide the wakeup under the same guard. A busy worker repaints on
+    /// completion, but a reserved turn has no worker to wake this window.
+    fn take_or_retry(&'static self, current: bool) -> Result<Turn, Option<std::time::Duration>> {
+        let mut st = match self.0.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // The holder may be returning the last turn. Schedule our own
+            // retry instead of relying on a repaint that may already have fired.
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(Some(std::time::Duration::from_millis(1)));
+            }
+        };
         if st.busy {
             st.current_waits |= current;
-            return None;
+            return Err(None);
         }
-        if !current && st.kept_until.is_some_and(|t| web_time::Instant::now() < t) {
-            return None;
+        if !current {
+            if let Some(t) = st.kept_until {
+                let wait = t.saturating_duration_since(web_time::Instant::now());
+                if !wait.is_zero() {
+                    return Err(Some(wait));
+                }
+            }
         }
         st.busy = true;
         #[cfg(test)]
@@ -392,21 +407,12 @@ impl Turns {
             st.current_waits = false;
             st.kept_until = None;
         }
-        Some(Turn(self))
+        Ok(Turn(self))
     }
 
-    /// How long until a refused page should ask again, or `None` when a
-    /// job holds the turn (its end repaints the window). A turn that is
-    /// only kept for the current page has no job to wake the window, so
-    /// whoever was refused must ask for a repaint of its own (#1384).
-    fn retry_after(&self) -> Option<std::time::Duration> {
-        let st = self.state();
-        if st.busy {
-            return None;
-        }
-        Some(st.kept_until.map_or(std::time::Duration::ZERO, |t| {
-            t.saturating_duration_since(web_time::Instant::now())
-        }))
+    #[cfg(test)]
+    fn take(&'static self, current: bool) -> Option<Turn> {
+        self.take_or_retry(current).ok()
     }
 }
 
@@ -1163,7 +1169,8 @@ fn start_worker(
 struct MoveLayers {
     /// The picture of the drawing as it stands they are for.
     key: Key,
-    ids: std::collections::HashSet<ShapeId>,
+    // Exact order is a conservative cache key. Allocate only on a miss.
+    ids: Vec<ShapeId>,
     state: MoveLayersState,
     /// The last move shown or named, page mm.
     last_move: Option<(f64, f64)>,
@@ -1358,7 +1365,14 @@ fn move_patches(
         (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
     }).collect();
     if let &[a, b] = areas.as_slice() {
-        if let Some([l, t, r, bottom]) = intersect_pan_bounds(a, b) {
+        // Adjacent or overlapping spans in the same row/column form one
+        // rectangle. Render and upload it once without touching extra pixels.
+        let row = a[1] == b[1] && a[3] == b[3] && a[0] <= b[2] && b[0] <= a[2];
+        let column = a[0] == b[0] && a[2] == b[2] && a[1] <= b[3] && b[1] <= a[3];
+        if row || column {
+            areas.truncate(1);
+            areas[0] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        } else if let Some([l, t, r, bottom]) = intersect_pan_bounds(a, b) {
             areas.truncate(1);
             // Keep the union disjoint without repainting the corners
             // outside both bounds on a diagonal move.
@@ -2715,7 +2729,6 @@ impl Raster {
         key: &Key,
         vt: ViewTransform,
         ids: &[ShapeId],
-        set: std::collections::HashSet<ShapeId>,
     ) -> Option<&mut MoveLayers> {
         let base_key = Key {
             preview: None,
@@ -2724,7 +2737,7 @@ impl Raster {
         let current = self
             .move_layers
             .as_ref()
-            .is_some_and(|l| l.key == base_key && l.ids == set);
+            .is_some_and(|l| l.key == base_key && l.ids.as_slice() == ids);
         if !current {
             self.move_layers = None;
             let (w, h) = key.size;
@@ -2743,7 +2756,7 @@ impl Raster {
                 .unwrap_or(MoveLayersState::Refused);
             self.move_layers = Some(Box::new(MoveLayers {
                 key: base_key,
-                ids: set,
+                ids: ids.to_vec(),
                 state,
                 last_move: None,
             }));
@@ -2781,19 +2794,20 @@ impl Raster {
             return;
         }
         let usable = no_window && key.focus.is_none() && !self.follows_zoom && !self.defer && self.texture.is_some();
-        if let Some((ids, to)) = self.move_hint.clone() {
+        if let Some((ids, to)) = self.move_hint.take() {
             let [a, b, c, d, tx, ty] = to.as_coeffs();
             let moves_only = (a - 1.0).abs() < 1e-12 && b.abs() < 1e-12 && c.abs() < 1e-12 && (d - 1.0).abs() < 1e-12;
             if !usable || !moves_only || ids.is_empty() {
+                self.move_hint = Some((ids, to));
                 return;
             }
-            let set = ids.iter().copied().collect();
-            if let Some(layers) = self.ensure_move_layers(ctx, doc, page, key, vt, &ids, set) {
+            if let Some(layers) = self.ensure_move_layers(ctx, doc, page, key, vt, &ids) {
                 layers.last_move = Some((tx, ty));
                 if matches!(layers.state, MoveLayersState::Drawing { .. }) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 }
             }
+            self.move_hint = Some((ids, to));
             return;
         }
         // The move let go: the drawing now is the one the move made.
@@ -2848,15 +2862,14 @@ impl Raster {
         preview: Option<&(Vec<ShapeId>, Affine)>,
     ) -> Option<(TextureId, Rect)> {
         let (ids, to) = preview?;
-        let (set, _) = key.preview.as_ref()?;
+        key.preview.as_ref()?;
         let [a, b, c, d, tx, ty] = to.as_coeffs();
         let moves_only = (a - 1.0).abs() < 1e-12 && b.abs() < 1e-12 && c.abs() < 1e-12 && (d - 1.0).abs() < 1e-12;
         if !no_window || !moves_only || key.focus.is_some() || self.follows_zoom || self.defer || self.texture.is_none() {
             return None;
         }
-        let set = set.clone();
         let shown_key = self.key.clone();
-        let layers = self.ensure_move_layers(ctx, doc, page, key, vt, ids, set)?;
+        let layers = self.ensure_move_layers(ctx, doc, page, key, vt, ids)?;
         layers.last_move = Some((tx, ty));
         let MoveLayersState::Ready { base, moved, reach, shown } = &mut layers.state else {
             return None;
@@ -4104,12 +4117,15 @@ impl Raster {
             // repaints when it ends. A page beside the current one
             // yields to it.
             let turns = self.turns.unwrap_or_else(program_turns);
-            let Some(turn) = turns.take(!self.follows_zoom) else {
-                if let Some(wait) = turns.retry_after() {
-                    ctx.request_repaint_after(wait);
+            let turn = match turns.take_or_retry(!self.follows_zoom) {
+                Ok(turn) => turn,
+                Err(retry) => {
+                    if let Some(wait) = retry {
+                        ctx.request_repaint_after(wait);
+                    }
+                    return fixed_view.and_then(|viewport| fixed_picture(self, viewport, &key))
+                        .or_else(|| self.shown_meanwhile(view, screen));
                 }
-                return fixed_view.and_then(|viewport| fixed_picture(self, viewport, &key))
-                    .or_else(|| self.shown_meanwhile(view, screen));
             };
             let (doc, stale) = match self.snapshot.clone() {
                 Some(shared) => (shared, None),
@@ -7042,6 +7058,20 @@ mod tests {
     /// still take turns.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn contended_render_turn_schedules_a_retry_without_waiting() {
+        static TURNS: Turns = Turns::new();
+        let held = TURNS.state();
+        assert!(matches!(TURNS.take_or_retry(true), Err(Some(wait)) if !wait.is_zero()));
+        drop(held);
+        let job = TURNS.take(true).expect("free");
+        assert!(matches!(TURNS.take_or_retry(true), Err(None)));
+        drop(job);
+        assert!(matches!(TURNS.take_or_retry(false), Err(Some(wait)) if !wait.is_zero()));
+        assert!(TURNS.take(true).is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn failed_worker_start_keeps_the_picture_and_gives_the_turn_back() {
         static TURNS: Turns = Turns::new();
         let ctx = Context::default();
@@ -8607,7 +8637,7 @@ mod tests {
         let damage = translation_damage(&old, &new, page, id, transform).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let patches = move_patches(&new, page, &opts, damage, None, &cancel, None).unwrap();
-        assert!(!patches.is_empty());
+        assert_eq!(patches.len(), 1, "aligned overlapping damage is one upload");
         let mut patched = pixels;
         apply_move_patches(&mut patched, &patches).expect("move patches");
         let full = to_image(&tracedraw_render::render_page(&new, page, &opts).unwrap(), None);

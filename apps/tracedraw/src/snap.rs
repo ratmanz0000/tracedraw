@@ -296,15 +296,34 @@ impl StillGeometry {
 }
 
 /// The snapping geometry of the page's objects, each in pieces of at most
-/// [`STILL_PIECE`] segments with their boxes, kept for one revision of
-/// one drawing (#4905). Each pointer move looks only at the pieces near
+/// [`STILL_PIECE`] segments with their boxes, kept for the current and
+/// preceding queried revision of one drawing (#4905). Each pointer move looks only at the pieces near
 /// it: an object whose box admits the pointer gave all its geometry, so
 /// a hundred long curves under the pointer rebuilt and scanned every
 /// one of their segments at every move.
 #[derive(Default)]
 pub struct SnapPieces {
-    key: Option<(u64, u64)>,
-    map: std::collections::HashMap<ShapeId, std::rc::Rc<StillGeometry>>,
+    key: Option<(u64, u64, bool)>,
+    map: std::collections::HashMap<ShapeId, PieceEntry>,
+    previous: std::collections::HashMap<ShapeId, PieceEntry>,
+}
+
+struct PieceEntry {
+    pieces: std::rc::Rc<StillGeometry>,
+    // Hold the copy-on-write path itself so its allocation cannot be recycled.
+    source: Option<(kurbo::BezPath, Affine, bool)>,
+}
+
+impl PieceEntry {
+    fn matches_path(&self, s: &Shape) -> bool {
+        match (&self.source, &s.kind) {
+            (Some((old, transform, was_closed)), ShapeKind::Path { path, closed }) => {
+                s.visible && s.effects.is_empty() && *transform == s.transform
+                    && was_closed == closed && std::ptr::eq(old.elements(), path.elements())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// An object with at least this many outline segments snaps from its
@@ -916,20 +935,40 @@ impl App {
     /// The snapping geometry of the page object `sh` in pieces, made once
     /// for the drawing's revision (#4905).
     fn snap_pieces_of(&self, sh: &Shape) -> std::rc::Rc<StillGeometry> {
-        let key = (self.engine.instance(), self.engine.revision());
+        let key = (self.engine.instance(), self.engine.revision(), self.settings.snap.symmetry_copies);
         let mut cache = self.snap_pieces.borrow_mut();
         if cache.key != Some(key) {
+            // Only reuse untouched simple paths. Groups, text and symmetry
+            // can depend on other objects, so their pieces expire as before.
+            let mut old = std::mem::take(&mut cache.map);
+            if cache.key.is_some_and(|k| k.0 == key.0 && k.2 == key.2) {
+                old.retain(|_, entry| entry.source.is_some());
+                cache.previous = old;
+            } else {
+                cache.previous = Default::default();
+            }
             cache.key = Some(key);
-            cache.map.clear();
         }
-        cache
-            .map
-            .entry(sh.id)
-            .or_insert_with(|| {
+        if let Some(entry) = cache.map.get(&sh.id) {
+            return entry.pieces.clone();
+        }
+        let entry = cache.previous.remove(&sh.id)
+            .filter(|e| e.matches_path(sh))
+            .unwrap_or_else(|| {
                 let shape = self.snap_shape(sh);
-                std::rc::Rc::new(StillGeometry::of_shapes(std::slice::from_ref(&*shape)))
-            })
-            .clone()
+                let source = match &sh.kind {
+                    ShapeKind::Path { path, closed } if sh.visible && sh.effects.is_empty() =>
+                        Some((path.clone(), sh.transform, *closed)),
+                    _ => None,
+                };
+                PieceEntry {
+                    pieces: std::rc::Rc::new(StillGeometry::of_shapes(std::slice::from_ref(&*shape))),
+                    source,
+                }
+            });
+        let pieces = entry.pieces.clone();
+        cache.map.insert(sh.id, entry);
+        pieces
     }
 
     /// The object or page point nearest `p` within the snapping radius:
@@ -2467,6 +2506,22 @@ mod tests {
         let g = app.snap_geometry(p, tol, &[]);
         assert!(g.len() < 10, "{} pieces of geometry near the pointer", g.len());
         assert_eq!(app.snap_pieces.borrow().map.len(), 1);
+        let before = app.snap_pieces_of(&curve);
+        let page_id = app.page;
+        app.run(Command::AddGuide { page: page_id, guide: GuideLine::Vertical { x: 42. }.into() });
+        let after = app.snap_pieces_of(&curve);
+        assert!(std::rc::Rc::ptr_eq(&before, &after));
+        let cache = app.snap_pieces.borrow();
+        let entry = &cache.map[&curve.id];
+        let mut changed = curve.clone();
+        changed.transform = Affine::IDENTITY;
+        assert!(!entry.matches_path(&changed));
+        changed.transform = curve.transform;
+        if let ShapeKind::Path { path, .. } = &mut changed.kind {
+            path.move_to((1., 1.));
+        }
+        assert!(!entry.matches_path(&changed));
+        drop(cache);
         let b = set(snap_points::targets(&g, p, tol, None, &modes));
         let page = set(snap_points::targets(&{
             let mut v = Vec::new();

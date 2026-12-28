@@ -786,13 +786,18 @@ pub fn targets(
 
 pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point>, modes: &SnapModes, cache: &PageSnapCache) -> Vec<(Target, f64)> {
     let mut out = Vec::new();
-    // Segments near the pointer, for edges, intersections, tangents and
-    // perpendiculars; with their outline's index.
-    let mut near: Vec<(usize, usize, PathSeg)> = Vec::new();
-    for (gi, g) in geo.iter().enumerate() {
+    // Only intersection snapping needs to keep segments beyond this loop.
+    let mut near: Vec<PathSeg> = Vec::new();
+    for g in geo {
         match g {
             Geo::Outline { path, points } => {
                 let points = *points;
+                let need_segments = modes.edge || modes.intersection
+                    || (points && modes.midpoint)
+                    || (from.is_some() && (modes.perpendicular || (points && modes.tangent)));
+                if !(need_segments || (points && modes.node)) {
+                    continue;
+                }
                 let index = cache.indices.get(&(path.elements().as_ptr() as usize));
                 if !index.map_or_else(|| path.bounding_box(), |i| i.bounds).inflate(tol, tol).contains(p) {
                     continue;
@@ -808,14 +813,16 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
                         add(&mut out, p, n, SnapMode::Node, tol);
                     }
                 }
-                let segments: Box<dyn Iterator<Item=PathSeg> + '_> = if index.is_some() { Box::new(nearby().flat_map(|b| b.segments(path))) } else { Box::new(path.segments()) };
-                for (si, seg) in segments.enumerate() {
+                if !need_segments {
+                    continue;
+                }
+                let mut visit = |seg: PathSeg| {
                     if !may_reach(&seg, p, tol) {
-                        continue;
+                        return;
                     }
                     let nearest = seg.nearest(p, 1e-6);
                     if nearest.distance_sq.sqrt() > tol {
-                        continue;
+                        return;
                     }
                     if modes.midpoint && points {
                         add(&mut out, p, midpoint(&seg), SnapMode::Midpoint, tol);
@@ -837,8 +844,13 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
                         }
                     }
                     if modes.intersection {
-                        near.push((gi, si, seg));
+                        near.push(seg);
                     }
+                };
+                if index.is_some() {
+                    nearby().flat_map(|b| b.segments(path)).for_each(&mut visit);
+                } else {
+                    path.segments().for_each(&mut visit);
                 }
             }
             Geo::Nodes(ns) => {
@@ -906,7 +918,7 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
             }
         }
     }
-    if modes.intersection {
+    if near.len() >= 2 {
         // Each segment near the pointer is cut once into short chords
         // (an eighth of the radius), keeping only those that come within
         // the radius (a crossing farther away is no target); chords that
@@ -917,7 +929,7 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
         let step = (tol / 8.0).max(1e-6);
         let pieces: Vec<Vec<Chord>> = near
             .iter()
-            .map(|(_, _, s)| chords_in(s, reach, step))
+            .map(|s| chords_in(s, reach, step))
             .collect();
         let candidates = chord_candidates(&pieces);
         for i in 0..near.len() {
@@ -925,8 +937,8 @@ pub(crate) fn targets_cached(geo: &[Geo], p: Point, tol: f64, from: Option<Point
             let row = candidates.as_ref().map(|rows| &rows[i]);
             for k in 0..row.map_or(near.len() - i - 1, Vec::len) {
                 let j = row.map_or(i + 1 + k, |indices| indices[k]);
-                let (_, _, a) = &near[i];
-                let (_, _, b) = &near[j];
+                let a = &near[i];
+                let b = &near[j];
                 // Segments joined end to end meet at a node, not a crossing.
                 let at_end = |s: &PathSeg, q: Point| {
                     (s.eval(0.0) - q).hypot() < 1e-6 || (s.eval(1.0) - q).hypot() < 1e-6
@@ -1119,6 +1131,26 @@ pub fn best(found: &[(Target, f64)], points: bool, lines: bool) -> Option<Target
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_only_and_lone_intersection_keep_only_requested_targets() {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.curve_to((1., 2.), (3., 2.), (4., 0.));
+        let geo = [Geo::Outline { path, points: true }];
+        let mut modes = SnapModes::none();
+        modes.node = true;
+        let found = targets(&geo, Point::ZERO, 0.5, None, &modes);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.mode, SnapMode::Node);
+        modes.node = false;
+        modes.intersection = true;
+        assert!(targets(&geo, Point::ZERO, 0.5, None, &modes).is_empty());
+        modes.edge = true;
+        let found = targets(&geo, Point::ZERO, 0.5, None, &modes);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.mode, SnapMode::Edge);
+    }
 
     #[test]
     fn indexed_targets_match_full_path_across_blocks_and_subpaths() {

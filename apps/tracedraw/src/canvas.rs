@@ -412,9 +412,16 @@ pub fn draw_canvas(app: &App, painter: &Painter, rect: ERect) {
     // Without the objects drawn where they go, the move still tells the
     // picture what it is, to show the objects at their new place at once
     // on release (#5757).
-    app.raster.borrow_mut().move_hint = preview
-        .filter(|_| live.is_none())
-        .map(|t| (app.selection.to_vec(), t));
+    {
+        let mut raster = app.raster.borrow_mut();
+        if let Some(t) = preview.filter(|_| live.is_none()) {
+            let (ids, transform) = raster.move_hint.get_or_insert_with(|| (Vec::new(), t));
+            ids.clone_from(&app.selection);
+            *transform = t;
+        } else {
+            raster.move_hint = None;
+        }
+    }
     let live_ready = draw_page(app, painter, rect, live);
     crate::pixel_edit_app::draw(app, painter);
     let doc: &Document = app.doc();
@@ -3643,6 +3650,11 @@ pub fn transform_outline_paths(app: &App, s: &tracedraw_core::Shape, t: Affine) 
         .then(|| app.with_symbols_drawn(s))
         .flatten();
     let s = drawn.as_ref().unwrap_or(s);
+    // A plain path has no text layout, children, warps or symmetry copies.
+    // Avoid cloning its control points into a second, unused moved shape.
+    if matches!(&s.kind, ShapeKind::Path { .. }) && s.effects.is_empty() {
+        return vec![s.page_path_after(t)];
+    }
     let mut moved = s.clone();
     moved.transform_by(t);
     let mut paths = Vec::new();
@@ -8827,6 +8839,22 @@ mod tests {
             pick_node_marks_every(&[bitmap, other]),
             vec![Point::new(-80.0, 220.0), Point::new(18.0, 56.0)]
         );
+    }
+
+    #[test]
+    fn plain_drag_outline_preserves_subpaths_and_transform_order() {
+        use tracedraw_core::{Shape, ShapeId};
+        let app = App::headless();
+        let mut path = BezPath::new();
+        path.move_to((1., 2.));
+        path.curve_to((2., 5.), (3., 8.), (5., 7.));
+        path.close_path();
+        path.move_to((9., 2.));
+        path.line_to((3., 4.));
+        let mut shape = Shape::new(ShapeId(1), ShapeKind::Path { path, closed: false });
+        shape.transform = Affine::translate((4., -2.));
+        let t = Affine::scale_non_uniform(-2., 3.);
+        assert_eq!(transform_outline_paths(&app, &shape, t), vec![t * shape.page_path()]);
     }
 
     #[test]
