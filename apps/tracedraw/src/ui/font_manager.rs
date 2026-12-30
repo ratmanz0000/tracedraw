@@ -3330,7 +3330,7 @@ mod tests {
             p
         };
         let (img, _) = draw_sample(&path, 0.6, 0.8, 0.2, 40.0).expect("a picture");
-        let max = img.pixels.iter().map(|c| c.r()).max().unwrap_or(0);
+        let max = img.pixels().iter().map(|c| c.r()).max().unwrap_or(0);
         assert_eq!(max, 255);
     }
 }

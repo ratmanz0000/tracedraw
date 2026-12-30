@@ -336,7 +336,9 @@ jobs:
           # The thumbnailer as a static library for the Quick Look
           # extension (#5501), and the system libraries it links with.
           rel="target/${{ matrix.target }}/release"
-          if cargo rustc --release --target ${{ matrix.target }} -p tracedraw-thumbnailer --lib \
+          # Plain text: with colours on, the note ends in an escape code
+          # that reached the linker as a library "m\e[0m" (#6846).
+          if cargo rustc --release --color never --target ${{ matrix.target }} -p tracedraw-thumbnailer --lib \
               --crate-type staticlib -- --print native-static-libs 2> "$RUNNER_TEMP/ql.txt"; then
             sed -n 's/.*native-static-libs: //p' "$RUNNER_TEMP/ql.txt" | tail -1 > "$rel/tracedraw_ql_libs.txt"
             ls -l "$rel/libtracedraw_thumbnailer.a"; cat "$rel/tracedraw_ql_libs.txt"

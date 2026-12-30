@@ -79,7 +79,7 @@ fn a_turned_group_opens_with_its_angle() {
     g.transform = Affine::translate((100.0, 100.0))
         * Affine::rotate(90f64.to_radians())
         * Affine::translate((-50.0, -50.0));
-    doc.pages[0].layers[0].shapes = vec![g];
+    doc.pages[0].layers[0].shapes = vec![g].into();
     doc.set_ids(ids);
     let mut before = Vec::new();
     page_boxes(

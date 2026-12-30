@@ -3467,6 +3467,9 @@ pub(crate) fn text_size_list(app: &mut App, ui: &mut Ui) -> bool {
     } else if app.live_font.as_ref().is_some_and(|l| l.owner == owner) {
         app.end_font_preview();
     }
+    if app.live_font.as_ref().is_some_and(|l| l.owner == owner) {
+        app.live_font_seen = true;
+    }
     // With no text to change, the size would be the one of new text:
     // asked first.
     let ask = |app: &mut App, s: f64| {

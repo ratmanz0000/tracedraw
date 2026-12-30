@@ -4702,6 +4702,7 @@ status.saved = "Uloženo: {p}"
 status.saving = "Ukládání {p}…" # mt
 status.saved_selection = "Výběr uložen do {p}" # mt
 status.saved_mesh_as_colour = "{n} výplní sítí šlo do souboru .cdr jako jedna barva: soubory .cdr uložené v TraceDraw zatím výplně sítí neobsahují." # mt
+status.saved_fitted_text_as_curves = "{n} textů na cestě šlo do souboru .cdr jako křivky: soubory .cdr uložené v TraceDraw zatím neuchovávají text na cestě upravitelný." # mt
 status.saved_template = "Šablona uložena: {p}"
 status.script_done = "Skript dokončen"
 status.script_error = "Chyba skriptu: {e}"

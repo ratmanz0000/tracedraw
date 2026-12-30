@@ -597,7 +597,7 @@ mod tests {
 
     fn document(shapes: Vec<Shape>) -> Document {
         let mut doc = Document::default();
-        doc.pages[0].layers[0].shapes = shapes;
+        doc.pages[0].layers[0].shapes = shapes.into();
         doc
     }
 

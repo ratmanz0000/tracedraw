@@ -1203,9 +1203,9 @@ mod tests {
         assert!(at(22)[0] > 245, "right of the step {:?}", at(22));
         let mid = at(16)[0];
         assert!(mid > 40 && mid < 215, "middle of the step {mid}");
-        for x in 0..32 {
-            let v = at(x)[0];
-            assert!(v <= 255, "brighter than white at {x}");
+        // A clipped edge can still ring if its intensity reverses.
+        for x in 1..32 {
+            assert!(at(x - 1)[0] <= at(x)[0], "step reverses at {x}");
         }
         // The step takes more than one pixel and less than eight.
         let mut change = 0;

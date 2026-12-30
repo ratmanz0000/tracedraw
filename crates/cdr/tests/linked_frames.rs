@@ -76,7 +76,7 @@ fn linked_frames_saved_as_lines_open_linked_again() {
     let lone = frame(&mut ids, "alone in its frame here", (20.0, 80.0));
     a.data.push(("text.next".into(), b.id.raw().to_string()));
     b.data.push(("text.prev".into(), a.id.raw().to_string()));
-    doc.pages[0].layers[0].shapes = vec![a, b, lone];
+    doc.pages[0].layers[0].shapes = vec![a, b, lone].into();
     doc.set_ids(ids);
     for v in [14u16, 16, 20, 27] {
         let bytes = tracedraw_cdr::write::document_to_cdr_version(&doc, v);

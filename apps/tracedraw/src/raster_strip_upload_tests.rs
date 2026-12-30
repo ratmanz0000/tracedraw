@@ -17,7 +17,7 @@ struct Preview {
 
 fn sample_image() -> ColorImage {
     let mut image = ColorImage::filled([8, 16], Color32::TRANSPARENT);
-    for (y, row) in image.pixels.chunks_exact_mut(8).enumerate() {
+    for (y, row) in image.pixels_mut().chunks_exact_mut(8).enumerate() {
         for (x, pixel) in row.iter_mut().enumerate() {
             let alpha = ((x * 13 + y * 17) % 256) as u8;
             *pixel = Color32::from_rgba_premultiplied(alpha / 2, alpha / 3, alpha / 4, alpha);
@@ -30,7 +30,7 @@ fn preview(rects: &[[u32; 4]], approximate: bool) -> Preview {
     let ctx = Context::default();
     let mut raster = Raster::default();
     let image = sample_image();
-    let [width, height] = image.size;
+    let [width, height] = image.resolution();
     let (finish, rx) = channel();
     let (send, bands) = sync_channel(rects.len() + usize::from(approximate));
     if approximate {
@@ -45,7 +45,7 @@ fn preview(rects: &[[u32; 4]], approximate: bool) -> Preview {
     for &[x0, y0, x1, y1] in rects {
         let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         let pixels = (y0..y1)
-            .flat_map(|y| &image.pixels[y * width + x0..y * width + x1])
+            .flat_map(|y| &image.pixels()[y * width + x0..y * width + x1])
             .copied()
             .collect();
         let rows = ColorImage::new([x1 - x0, y1 - y0], pixels);
@@ -77,7 +77,7 @@ fn preview(rects: &[[u32; 4]], approximate: bool) -> Preview {
         page_rect: None,
         rx,
         cancel: Default::default(),
-        bands: Some(bands),
+        bands: Some(super::PreviewInbox { regular: bands, cursor: None, expanded_landing: false }),
         incoming: None,
         arrived: Vec::new(),
         approximate: None,
@@ -102,7 +102,7 @@ fn preview(rects: &[[u32; 4]], approximate: bool) -> Preview {
     cuts.dedup();
     let rows = cuts.windows(2).map(|cut| {
         let (top, bottom) = (cut[0], cut[1]);
-        let pixels = image.pixels[top * width..bottom * width].to_vec();
+        let pixels = image.pixels()[top * width..bottom * width].to_vec();
         (top as u32, Arc::new(ColorImage::new([width, bottom - top], pixels)))
     }).collect();
     Preview {
@@ -134,12 +134,12 @@ fn replay_updates(current: &mut Option<ColorImage>, updates: &[egui::epaint::Ima
         let ImageData::Color(image) = &update.image;
         if let Some([x, y]) = update.pos {
             let current = current.as_mut().expect("whole image allocated first");
-            let [patch_width, patch_height] = image.size;
-            let [width, height] = current.size;
+            let [patch_width, patch_height] = image.resolution();
+            let [width, height] = current.resolution();
             assert!(x + patch_width <= width && y + patch_height <= height);
-            for (row, pixels) in image.pixels.chunks_exact(patch_width).enumerate() {
+            for (row, pixels) in image.pixels().chunks_exact(patch_width).enumerate() {
                 let start = (y + row) * width + x;
-                current.pixels[start..start + patch_width].copy_from_slice(pixels);
+                current.pixels_mut()[start..start + patch_width].copy_from_slice(pixels);
             }
         } else {
             *current = Some((**image).clone());
@@ -150,7 +150,7 @@ fn replay_updates(current: &mut Option<ColorImage>, updates: &[egui::epaint::Ima
 impl Preview {
     fn complete(&mut self, banded: bool, stable_pan: bool) -> Vec<egui::epaint::ImageDelta> {
         let picture = if banded {
-            JobPicture::Banded(BandedPicture::new(self.image.size, self.rows.clone()).unwrap())
+            JobPicture::Banded(BandedPicture::new(self.image.resolution(), self.rows.clone()).unwrap())
         } else {
             JobPicture::Whole(self.image.clone())
         };

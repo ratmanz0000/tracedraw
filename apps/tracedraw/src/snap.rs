@@ -296,15 +296,34 @@ impl StillGeometry {
 }
 
 /// The snapping geometry of the page's objects, each in pieces of at most
-/// [`STILL_PIECE`] segments with their boxes, kept for one revision of
-/// one drawing (#4905). Each pointer move looks only at the pieces near
+/// [`STILL_PIECE`] segments with their boxes, kept for the current and
+/// preceding queried revision of one drawing (#4905). Each pointer move looks only at the pieces near
 /// it: an object whose box admits the pointer gave all its geometry, so
 /// a hundred long curves under the pointer rebuilt and scanned every
 /// one of their segments at every move.
 #[derive(Default)]
 pub struct SnapPieces {
-    key: Option<(u64, u64)>,
-    map: std::collections::HashMap<ShapeId, std::rc::Rc<StillGeometry>>,
+    key: Option<(u64, u64, bool)>,
+    map: std::collections::HashMap<ShapeId, PieceEntry>,
+    previous: std::collections::HashMap<ShapeId, PieceEntry>,
+}
+
+struct PieceEntry {
+    pieces: std::rc::Rc<StillGeometry>,
+    // Hold the copy-on-write path itself so its allocation cannot be recycled.
+    source: Option<(kurbo::BezPath, Affine, bool)>,
+}
+
+impl PieceEntry {
+    fn matches_path(&self, s: &Shape) -> bool {
+        match (&self.source, &s.kind) {
+            (Some((old, transform, was_closed)), ShapeKind::Path { path, closed }) => {
+                s.visible && s.effects.is_empty() && *transform == s.transform
+                    && was_closed == closed && std::ptr::eq(old.elements(), path.elements())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// An object with at least this many outline segments snaps from its
@@ -372,6 +391,61 @@ impl App {
         self.snap_candidates_near(exclude, guides, bounds, None)
     }
 
+    /// During a large drag, pointer snapping and box snapping query the
+    /// same stationary objects. Store only layer positions and page-space
+    /// bounds, never clones of paths or bitmap pixels. The selected cache
+    /// accounts for engine, revision, page, symmetry edit and selected IDs.
+    fn visit_snap_objects(
+        &self,
+        exclude: &[ShapeId],
+        excluded: impl Fn(&ShapeId) -> bool,
+        accepts: impl Fn(Rect) -> bool,
+        mut visit: impl FnMut(&Shape, Rect),
+    ) {
+        let layers = self.page_layers();
+        let clean_sheet = self.symbol_edit_index().is_some();
+        if exclude.len() > 16 && !clean_sheet && exclude == self.selection.as_slice() {
+            let key = if self.settings.snap.symmetry_copies {
+                "drag_stationary_boxes_with_symmetries"
+            } else {
+                "drag_stationary_boxes"
+            };
+            let by_layer = self.from_selection(key, |_| {
+                layers.iter().map(|layer| {
+                    let mut boxes = Vec::new();
+                    if layer.visible {
+                        boxes.reserve(layer.shapes.len().saturating_sub(exclude.len()));
+                        for (i, sh) in layer.shapes.iter().enumerate() {
+                            if !excluded(&sh.id) {
+                                boxes.push((i, self.snap_bounds(sh)));
+                            }
+                        }
+                    }
+                    boxes
+                }).collect::<Vec<_>>()
+            });
+            for (layer, boxes) in layers.iter().zip(by_layer.iter()) {
+                for &(i, b) in boxes {
+                    if accepts(b) {
+                        if let Some(sh) = layer.shapes.get(i) {
+                            visit(sh, b);
+                        }
+                    }
+                }
+            }
+        } else {
+            for sh in layers.into_iter().filter(|l| l.visible).flat_map(|l| &l.shapes) {
+                if excluded(&sh.id) || (clean_sheet && self.outside_clip_edit(sh.id)) {
+                    continue;
+                }
+                let b = self.snap_bounds(sh);
+                if accepts(b) {
+                    visit(sh, b);
+                }
+            }
+        }
+    }
+
     /// [`App::snap_candidates`] for a box being moved to `near`: an
     /// object's box edges and centre attract it only where the two boxes
     /// face each other, its x values where their heights overlap (or
@@ -419,23 +493,12 @@ impl App {
             }
         }
         if s.objects && bounds {
-            let big: Option<std::collections::HashSet<ShapeId>> =
-                (exclude.len() > 16).then(|| exclude.iter().copied().collect());
-            let excluded = |id: &ShapeId| match &big {
-                Some(s) => s.contains(id),
-                None => exclude.contains(id),
-            };
-            for sh in self
-                .page_layers()
-                .into_iter()
-                .filter(|l| l.visible)
-                .flat_map(|l| &l.shapes)
-            {
-                if excluded(&sh.id) || (clean_sheet && self.outside_clip_edit(sh.id)) {
-                    continue;
-                }
-                let b = self.snap_bounds(sh);
-                let faces = |lo: f64, hi: f64, a: f64, z: f64| lo <= z + tol && a <= hi + tol;
+            let excluded = crate::app::id_membership(exclude);
+            let faces = |lo: f64, hi: f64, a: f64, z: f64| lo <= z + tol && a <= hi + tol;
+            let nearby = |b: Rect| near.is_none_or(|m| {
+                faces(b.y0, b.y1, m.y0, m.y1) || faces(b.x0, b.x1, m.x0, m.x1)
+            });
+            self.visit_snap_objects(exclude, excluded, nearby, |sh, b| {
                 let faces_y = near.is_none_or(|m| faces(b.y0, b.y1, m.y0, m.y1));
                 let faces_x = near.is_none_or(|m| faces(b.x0, b.x1, m.x0, m.x1));
                 if faces_y {
@@ -450,10 +513,7 @@ impl App {
                 // Its inner sides lie within its box: a box that faces
                 // the moved one on neither axis has none that could take
                 // it, so its outline is not walked (#4520).
-                let faces_any = near.is_none_or(|m| {
-                    faces(b.y0, b.y1, m.y0, m.y1) || faces(b.x0, b.x1, m.x0, m.x1)
-                });
-                if faces_any && matches!(sh.kind, ShapeKind::Path { .. }) {
+                if matches!(sh.kind, ShapeKind::Path { .. }) {
                     inner_sides(sh, b, &mut |upright, at, lo, hi| {
                         if upright {
                             if near.is_none_or(|m| faces(lo, hi, m.y0, m.y1)) {
@@ -464,7 +524,7 @@ impl App {
                         }
                     });
                 }
-            }
+            });
         }
         (xs, ys)
     }
@@ -647,6 +707,7 @@ impl App {
         // Each object's stops and how far the pointer is from the object
         // along the line (0 over it or within the snapping radius).
         let mut stops: Vec<(f64, (f64, Point, snap_points::SnapMode))> = Vec::new();
+        let excluded = crate::app::id_membership(exclude);
         let clean_sheet = self.symbol_edit_index().is_some();
         for sh in self
             .page_layers()
@@ -655,7 +716,7 @@ impl App {
             .flat_map(|l| &l.shapes)
         {
             if !sh.visible
-                || exclude.contains(&sh.id)
+                || excluded(&sh.id)
                 || (clean_sheet && self.outside_clip_edit(sh.id))
             {
                 continue;
@@ -835,7 +896,10 @@ impl App {
                 _ => (false, false),
             }
         }
-        if curves(shape) == (true, true) {
+        // The raw outline index contains no mirrored copies.
+        if !(self.settings.snap.symmetry_copies && symmetry_of(shape).is_some())
+            && curves(shape) == (true, true)
+        {
             self.page_snap_cache.borrow_mut().object((self.engine.instance(), self.engine.revision()), shape, &text_baselines, out);
         } else {
             snap_points::object_geometry(&self.snap_shape(shape), &text_baselines, out);
@@ -862,7 +926,6 @@ impl App {
                 Some(s) => s.contains(id),
                 None => exclude.contains(id),
             };
-            let clean_sheet = self.symbol_edit_index().is_some();
             // The groups and symmetries that hold an excluded object:
             // they give what else they hold. Left whole, the node
             // dragged of a curve inside one was its own nearest point at
@@ -879,27 +942,31 @@ impl App {
             } else {
                 Vec::new()
             };
-            for sh in self
-                .page_layers()
-                .into_iter()
-                .filter(|l| l.visible)
-                .flat_map(|l| &l.shapes)
-            {
-                if excluded(&sh.id) || !sh.visible || (clean_sheet && self.outside_clip_edit(sh.id))
+            let nearby = |b: Rect| b.inflate(tol, tol).contains(p);
+            self.visit_snap_objects(exclude, &excluded, nearby, |sh, _| {
+                if !sh.visible {
+                    return;
+                }
+                // Above the small-selection threshold, consult the existing
+                // exclusion set only inside nearby composite shapes. Skipping
+                // this check let a dragged member snap back to its own nodes.
+                fn contains_excluded(s: &Shape, ids: &std::collections::HashSet<ShapeId>) -> bool {
+                    ids.contains(&s.id) || match &s.kind {
+                        ShapeKind::Group { children } => children.iter().any(|c| contains_excluded(c, ids)),
+                        ShapeKind::ClipFrame { frame, .. } => contains_excluded(frame, ids),
+                        _ => false,
+                    }
+                }
+                if holders.contains(&sh.id) || (exclude.len() > 64
+                    && big.as_ref().is_some_and(|ids| contains_excluded(sh, ids)))
                 {
-                    continue;
-                }
-                if !self.snap_bounds(sh).inflate(tol, tol).contains(p) {
-                    continue;
-                }
-                if holders.contains(&sh.id) {
                     snap_points::object_geometry_but(
                         &self.snap_shape(sh),
                         &|id| excluded(&id),
                         &text_baselines,
                         &mut g,
                     );
-                    continue;
+                    return;
                 }
                 if long_outline(sh) {
                     let pieces = self.snap_pieces_of(sh);
@@ -908,7 +975,7 @@ impl App {
                 } else {
                     self.page_target_geometry(sh, &mut g);
                 }
-            }
+            });
         }
         g
     }
@@ -916,20 +983,40 @@ impl App {
     /// The snapping geometry of the page object `sh` in pieces, made once
     /// for the drawing's revision (#4905).
     fn snap_pieces_of(&self, sh: &Shape) -> std::rc::Rc<StillGeometry> {
-        let key = (self.engine.instance(), self.engine.revision());
+        let key = (self.engine.instance(), self.engine.revision(), self.settings.snap.symmetry_copies);
         let mut cache = self.snap_pieces.borrow_mut();
         if cache.key != Some(key) {
+            // Only reuse untouched simple paths. Groups, text and symmetry
+            // can depend on other objects, so their pieces expire as before.
+            let mut old = std::mem::take(&mut cache.map);
+            if cache.key.is_some_and(|k| k.0 == key.0 && k.2 == key.2) {
+                old.retain(|_, entry| entry.source.is_some());
+                cache.previous = old;
+            } else {
+                cache.previous = Default::default();
+            }
             cache.key = Some(key);
-            cache.map.clear();
         }
-        cache
-            .map
-            .entry(sh.id)
-            .or_insert_with(|| {
+        if let Some(entry) = cache.map.get(&sh.id) {
+            return entry.pieces.clone();
+        }
+        let entry = cache.previous.remove(&sh.id)
+            .filter(|e| e.matches_path(sh))
+            .unwrap_or_else(|| {
                 let shape = self.snap_shape(sh);
-                std::rc::Rc::new(StillGeometry::of_shapes(std::slice::from_ref(&*shape)))
-            })
-            .clone()
+                let source = match &sh.kind {
+                    ShapeKind::Path { path, closed } if sh.visible && sh.effects.is_empty() =>
+                        Some((path.clone(), sh.transform, *closed)),
+                    _ => None,
+                };
+                PieceEntry {
+                    pieces: std::rc::Rc::new(StillGeometry::of_shapes(std::slice::from_ref(&*shape))),
+                    source,
+                }
+            });
+        let pieces = entry.pieces.clone();
+        cache.map.insert(sh.id, entry);
+        pieces
     }
 
     /// The object or page point nearest `p` within the snapping radius:
@@ -985,7 +1072,7 @@ impl App {
         // Several objects: the middle of them all too, so a move can
         // carry the selection by its centre (#2004).
         if bounds.len() > 1 {
-            if let Some(all) = bounds.iter().copied().reduce(|a, b| a.union(b)) {
+            if let Some(all) = self.selection_bounds() {
                 if all.inflate(tol, tol).contains(p) {
                     g.push(Geo::Center(all.center()));
                 }
@@ -1676,17 +1763,17 @@ impl App {
         let tol = self.snap_tolerance();
         let mut out = snapped;
         let mut aligned = false;
-        let moving: Vec<Rect> = if o.each_object {
-            self.selected_shapes()
-                .iter()
-                .map(|s| self.visual_bounds(s))
-                .collect()
-        } else {
-            vec![bounds]
-        };
+        // Avoid cloning the selected paths, groups and bitmap metadata
+        // every frame, especially when alignment guides are turned off.
+        let boxes = (o.each_object && self.alignment_guides_on()).then(|| {
+            self.from_selection("drag_alignment_boxes", |shapes| {
+                shapes.iter().map(|s| self.visual_bounds(s)).collect::<Vec<_>>()
+            })
+        });
+        let moving = boxes.as_deref().map_or(std::slice::from_ref(&bounds), Vec::as_slice);
         if self.alignment_guides_on() && !moving.is_empty() {
             let t = self.align_targets(&self.selection);
-            let m = live_guides::align_move(&moving, d, &t, o, tol);
+            let m = live_guides::align_move(moving, d, &t, o, tol);
             if let Some(dx) = m.dx {
                 out.x = d.x + dx;
                 aligned = true;
@@ -1806,6 +1893,7 @@ impl App {
         }
         let mut boxes = Vec::new();
         let doc = self.doc();
+        let excluded = crate::app::id_membership(exclude);
         'pages: for (id, r) in &pages {
             let shift = if *id == self.page {
                 Vec2::ZERO
@@ -1818,7 +1906,7 @@ impl App {
                 .filter(|l| l.visible)
                 .flat_map(|l| &l.shapes)
             {
-                if !sh.visible || exclude.contains(&sh.id) {
+                if !sh.visible || excluded(&sh.id) {
                     continue;
                 }
                 let b = self.visual_bounds(sh) + shift;
@@ -2467,6 +2555,22 @@ mod tests {
         let g = app.snap_geometry(p, tol, &[]);
         assert!(g.len() < 10, "{} pieces of geometry near the pointer", g.len());
         assert_eq!(app.snap_pieces.borrow().map.len(), 1);
+        let before = app.snap_pieces_of(&curve);
+        let page_id = app.page;
+        app.run(Command::AddGuide { page: page_id, guide: GuideLine::Vertical { x: 42. }.into() });
+        let after = app.snap_pieces_of(&curve);
+        assert!(std::rc::Rc::ptr_eq(&before, &after));
+        let cache = app.snap_pieces.borrow();
+        let entry = &cache.map[&curve.id];
+        let mut changed = curve.clone();
+        changed.transform = Affine::IDENTITY;
+        assert!(!entry.matches_path(&changed));
+        changed.transform = curve.transform;
+        if let ShapeKind::Path { path, .. } = &mut changed.kind {
+            path.move_to((1., 1.));
+        }
+        assert!(!entry.matches_path(&changed));
+        drop(cache);
         let b = set(snap_points::targets(&g, p, tol, None, &modes));
         let page = set(snap_points::targets(&{
             let mut v = Vec::new();
@@ -3205,6 +3309,54 @@ mod tests {
         assert_eq!(p, Point::new(100.0, 100.0), "the kept object snaps");
         let p = app.snap_point_excluding(Point::new(406.0, 6.0), &excluded);
         assert_eq!(p, Point::new(406.0, 6.0), "the excluded one does not");
+    }
+
+    #[test]
+    fn bulk_drag_snap_cache_tracks_selection_and_undo() {
+        let mut app = app();
+        app.settings.snap.threshold_px = 3.0;
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            let x = 400.0 + f64::from(i) * 15.0;
+            ids.push(rect(&mut app, x, 0.0, x + 10.0, 10.0));
+        }
+        let target = rect(&mut app, 100.0, 100.0, 110.0, 110.0);
+        let p = Point::new(101.0, 101.0);
+        let bounds = Rect::new(81.0, 101.0, 99.0, 111.0);
+        let uncached = app.snap_candidates_near(&ids, true, true, Some(bounds));
+        app.select(ids.clone());
+        assert_eq!(app.snap_candidates_near(&ids, true, true, Some(bounds)), uncached);
+        let hit = Point::new(100.0, 100.0);
+        assert_eq!(app.snap_point_excluding(p, &ids), hit);
+        ids.push(target);
+        app.select(ids.clone());
+        assert_eq!(app.snap_point_excluding(p, &ids), p);
+        ids.pop();
+        app.select(ids.clone());
+        assert_eq!(app.snap_point_excluding(p, &ids), hit);
+        app.run(Command::DeleteShapes { shapes: vec![target] });
+        assert_eq!(app.snap_point_excluding(p, &ids), p);
+        app.engine.undo().expect("restore target");
+        assert_eq!(app.snap_point_excluding(p, &ids), hit);
+    }
+
+    #[test]
+    fn large_exclusions_skip_nested_nodes_as_small_exclusions_do() {
+        let mut app = app();
+        let child = app.engine.new_shape_id();
+        let other = app.engine.new_shape_id();
+        let box_at = |id, x| Shape::new(id, ShapeKind::Rect {
+            rect: Rect::new(x, 100., x + 20., 120.), radius: 0., corners: None,
+        });
+        app.new_shape(ShapeKind::Group {
+            children: vec![box_at(child, 100.), box_at(other, 200.)],
+        }).expect("group");
+        let mut ids = vec![child];
+        ids.extend((0..64).map(|_| app.engine.new_shape_id()));
+        let p = Point::new(101., 101.);
+        assert_eq!(app.snap_point_excluding(p, &ids), app.snap_point_excluding(p, &[child]));
+        assert_eq!(app.snap_point_excluding(p, &ids), p);
+        assert_eq!(app.snap_point_excluding(Point::new(201., 101.), &ids), Point::new(200., 100.));
     }
 
     #[test]

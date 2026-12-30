@@ -86,6 +86,18 @@ pub struct DocSlot {
     pub view_anchor: Option<egui::Pos2>,
 }
 
+// Only plain image documents are certified independent of the font set.
+// Unknown effects, vector patterns, symbols and generated labels stay conservative.
+fn font_sensitive(doc: &tracedraw_core::Document) -> bool {
+    !doc.master.is_empty() || !doc.symbols.is_empty() || doc.pages.iter().any(|page| {
+        page.background.is_some() || page.layers.iter().any(|layer| layer.shapes.iter().any(|s| {
+            !matches!(s.kind, tracedraw_core::ShapeKind::Bitmap { .. })
+                || s.page_number.is_some() || !s.effects.is_empty()
+                || s.stroke.is_some() || matches!(s.fill, tracedraw_core::Fill::Pattern(_))
+        }))
+    })
+}
+
 impl Default for DocSlot {
     /// A window of a drawing of its own.
     fn default() -> Self {
@@ -152,6 +164,8 @@ impl App {
         self.selection_steps.clear();
         // Measured in another window.
         *self.visual_cache.get_mut() = (u64::MAX, Default::default());
+        // Separate drawings can reuse both a revision and a shape ID.
+        *self.letters_cache.get_mut() = (u64::MAX, Default::default());
     }
 
     /// Swap the drawing part of the active fields with slot `i`.
@@ -172,6 +186,8 @@ impl App {
         std::mem::swap(&mut self.pivots, &mut slot.pivots);
         std::mem::swap(self.page_snapshot.get_mut(), &mut slot.page_snapshot);
         *self.visual_cache.get_mut() = (u64::MAX, Default::default());
+        // Separate drawings can reuse both a revision and a shape ID.
+        *self.letters_cache.get_mut() = (u64::MAX, Default::default());
     }
 
     /// The slot keeping the drawing part of window `i`'s drawing, or
@@ -284,6 +300,7 @@ impl App {
             self.finish_clip_frame_edit();
         }
         self.clip_edit_outer.clear();
+        self.symbol_edit_outer = None;
         // Editing a symmetry ends with the drawing it is in; it stayed on,
         // its message in the status bar over the next drawing (#442).
         if self.symmetry_edit.is_some() {
@@ -421,10 +438,23 @@ impl App {
             return;
         }
         self.font_generation = generation;
+        // Substituted glyphs can change geometry without any document edit.
+        self.selected_cache.get_mut().take();
+        self.visual_cache.get_mut().1.clear();
+        self.letters_cache.get_mut().1.clear();
         self.font_families = fonts.available_families();
-        self.raster.borrow_mut().invalidate();
-        for slot in &mut self.docs {
-            slot.raster.invalidate();
+        // A window may share its engine with another slot. Test the actual
+        // drawing, never the placeholder engine left behind by swap_drawing.
+        let active = font_sensitive(self.engine.document());
+        if active {
+            self.raster.borrow_mut().invalidate();
+            self.page_rasters.get_mut().clear();
+        }
+        for i in 0..self.docs.len() {
+            if self.holder(i).map_or(active, |h| font_sensitive(self.docs[h].engine.document())) {
+                self.docs[i].raster.invalidate();
+                self.docs[i].page_rasters.clear();
+            }
         }
         self.navigator_tex = None;
         if !self.missing_fonts.is_empty() {
@@ -1628,6 +1658,12 @@ mod tests {
         assert_eq!(shapes(&app), 1);
     }
 
+    #[test]
+    fn font_change_keeps_plain_pages_but_detects_nested_text() {
+        assert!(!super::font_sensitive(&Document::new("empty", Size::new(100., 50.))));
+        assert!(super::font_sensitive(&drawing_with_text_in("Example")));
+    }
+
     /// A drawing whose only text, inside a group, is set in `family`.
     fn drawing_with_text_in(family: &str) -> Document {
         let mut doc = Document::new(family, Size::new(100.0, 50.0));
@@ -1680,6 +1716,19 @@ mod tests {
             app.missing_fonts,
             vec!["Nowhere Grotesk SemiBold".to_string()]
         );
+    }
+
+    #[test]
+    fn font_generation_expires_selected_geometry_without_an_edit() {
+        let mut app = App::headless();
+        let before = app.selected_rc();
+        let revision = app.engine.revision();
+        app.letters_cache.get_mut().1.insert(ShapeId(7), tracedraw_core::geometry::BezPath::new());
+        app.font_generation = tracedraw_text::fonts().generation().wrapping_sub(1);
+        app.sync_fonts();
+        assert!(app.letters_cache.borrow().1.is_empty());
+        assert_eq!(app.engine.revision(), revision);
+        assert!(!std::rc::Rc::ptr_eq(&before, &app.selected_rc()));
     }
 
     #[test]

@@ -521,7 +521,7 @@ pub fn to_document(imp: Imported, title: &str) -> Document {
     let page = doc.pages[0].id;
     if let Ok(p) = doc.page_mut(page) {
         if let Some(layer) = p.layers.first_mut() {
-            layer.shapes = imp.shapes;
+            layer.shapes = imp.shapes.into();
         }
     }
     doc

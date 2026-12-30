@@ -3,15 +3,13 @@
 //! History is snapshot-based: each step keeps one copy of the drawing, the
 //! state on the other side of it (on the undo stack the drawing before the
 //! step, on the redo stack the drawing after it). Undo and Redo swap that
-//! copy with the drawing, so they copy nothing, and an edit copies the
-//! drawing once (#345: two or three copies per edit made every change of
-//! a large drawing slow). A delta-based history can replace it later
-//! without changing this API.
+//! copy with the drawing. Each snapshot shares unchanged layers; editing
+//! a shape detaches its owning layer on the first write.
 //!
 //! The drawing and the copies are shared ([`Arc`]): a render on another
 //! thread takes the drawing as it stands for nothing
 //! ([`Engine::shared_document`]) instead of copying it on the window's
-//! thread, and the edit that follows copies it once, as it did (#3440).
+//! thread. Further changes use copy-on-write (#3440).
 
 use crate::command::Command;
 use crate::id::ShapeId;
@@ -78,12 +76,62 @@ pub struct Engine {
     measure: Measure,
 }
 
-/// Picture addresses gathered while measuring a step (see
+/// Picture and path buffer addresses gathered while measuring a step (see
 /// [`snapshot_bytes`]).
 #[derive(Debug, Default)]
 struct Measure {
     shared: Vec<usize>,
     own: Vec<(usize, usize)>,
+    layers: std::collections::HashSet<usize>,
+    edits: std::collections::HashSet<usize>,
+    overrides: std::collections::HashSet<usize>,
+}
+
+/// Private, unmodified working document prepared off the UI thread.
+/// A weak source identity also detects in-place edits via Arc::make_mut.
+pub struct PreparedTextStep {
+    source: std::sync::Weak<Document>,
+    working: Arc<Document>,
+}
+
+impl PreparedTextStep {
+    /// Materialize only the target layer. The other layers remain shared
+    /// with the original snapshot even while the worker is preparing this edit.
+    pub fn prepare_for_shape(
+        source: &Arc<Document>, headroom: usize, shape: ShapeId,
+    ) -> Option<Self> {
+        let (layer, _) = source.locate(shape).ok()?;
+        let shapes = &source.layer(layer).ok()?.shapes;
+        let mut prepared = Self::prepare_layers(source, headroom, shapes.iter())?;
+        Arc::make_mut(&mut prepared.working).find_shape_mut(shape)?;
+        Some(prepared)
+    }
+
+    /// Skip speculative work under memory pressure. Allow margin for allocations
+    /// outside the history estimate and a foreground edit racing the worker.
+    pub fn prepare(source: &Arc<Document>, headroom: usize) -> Option<Self> {
+        Self::prepare_layers(source, headroom, source.all_layers().flat_map(|l| &l.shapes))
+    }
+
+    fn prepare_layers<'a>(
+        source: &'a Arc<Document>,
+        headroom: usize,
+        shapes: impl Iterator<Item = &'a crate::document::Shape>,
+    ) -> Option<Self> {
+        const GIB: usize = 1 << 30;
+        if headroom < GIB {
+            return None;
+        }
+        let bytes: usize = shapes.chain(source.symbols.iter().map(|s| &s.shape))
+            .map(objects).sum();
+        if bytes > GIB + GIB / 2 || bytes > headroom / 4 {
+            return None;
+        }
+        Some(Self {
+            source: Arc::downgrade(source),
+            working: Arc::new((**source).clone()),
+        })
+    }
 }
 
 /// How the history stood when a preview began, to put it back.
@@ -238,6 +286,18 @@ fn isolated_path_shape(doc: &Document, cmd: &Command) -> Option<ShapeId> {
         return None;
     }
     Some(*shape)
+}
+
+/// A single top-level transform is validated before mutation. In a flat
+/// drawing without text there are no linked baselines or frames to settle.
+fn plain_move(doc: &Document, cmd: &Command) -> bool {
+    use crate::document::ShapeKind;
+    let Command::TransformShapes { shapes, .. } = cmd else { return false };
+    let [id] = shapes.as_slice() else { return false };
+    doc.shape(*id).is_ok() && doc.all_layers().flat_map(|l| &l.shapes).all(|s| {
+        !matches!(s.kind, ShapeKind::Text { .. } | ShapeKind::Group { .. }
+            | ShapeKind::ClipFrame { .. })
+    })
 }
 
 /// When `cmd` only alters the paint, opacity or hyperlink of a single
@@ -426,6 +486,17 @@ impl Engine {
 
     /// Like [`run`](Self::run) with a custom history label.
     pub fn run_with_label(&mut self, cmd: &Command, label: &'static str) -> Result<()> {
+        self.run_with_prepared_text(cmd, label, &mut None)
+    }
+
+    /// Use a speculative working copy only for an isolated edit of its exact source.
+    /// A stale copy stays with the caller for off-thread disposal.
+    pub fn run_with_prepared_text(
+        &mut self,
+        cmd: &Command,
+        label: &'static str,
+        prepared: &mut Option<PreparedTextStep>,
+    ) -> Result<()> {
         self.selection_result = None;
         if let Command::SelectSame {
             page,
@@ -453,6 +524,15 @@ impl Engine {
         let single = isolated.or_else(|| single_shape_paint_or_link(&self.doc, cmd));
         let palette_only = matches!(cmd, Command::SetDocumentPalette { .. });
         let before = Arc::clone(&self.doc);
+        if let Command::DeleteLayer { layer } = cmd {
+            self.doc = Arc::new(before.clone_for_layer_delete(&[*layer]));
+        } else if isolated.is_some()
+            && prepared.as_ref().is_some_and(|p| p.source.ptr_eq(&Arc::downgrade(&before)))
+        {
+            if let Some(copy) = prepared.take() {
+                self.doc = copy.working;
+            }
+        }
         if let Err(e) = cmd.apply(self.doc_mut()) {
             // A command that fails part-way leaves nothing behind (but
             // ids never rewind).
@@ -461,7 +541,7 @@ impl Engine {
             return Err(e);
         }
         if isolated.is_none() {
-            self.settle_after(&before, cmd.leaves_text_alone());
+            self.settle_after(&before, std::slice::from_ref(cmd));
         }
         let id = self.next_step;
         self.next_step += 1;
@@ -482,15 +562,38 @@ impl Engine {
     /// [`Command::leaves_text_alone`]) skips the two text passes: they
     /// walk every shape, which a paint command on a heavy drawing does
     /// not deserve.
-    fn settle_after(&mut self, before: &Document, text_untouched: bool) {
+    fn settle_after(&mut self, before: &Document, cmds: &[Command]) {
+        let text_untouched = cmds.iter().all(Command::leaves_text_alone);
+        // New and replaced documents already have unique identities. Only
+        // skip repair for operations that cannot introduce duplicate or unassigned ids.
+        let stable_ids = cmds.iter().all(|c| matches!(c,
+            Command::TransformShapes { .. } | Command::SetFill { .. }
+            | Command::SetStroke { .. } | Command::SetOpacity { .. }
+            | Command::SetLink { .. } | Command::DeleteLayer { .. } | Command::DeleteShapes { .. }
+        ));
         self.doc_mut();
         let uid_state = &mut self.uid_state;
         let doc = Arc::make_mut(&mut self.doc);
-        if !text_untouched {
-            doc.sync_linked_text(before);
+        let linked = !text_untouched && doc.sync_links_and_report(before);
+        if !stable_ids {
+            doc.assign_uids(uid_state);
         }
-        doc.assign_uids(uid_state);
         if !text_untouched {
+            // A single top-level transform cannot change another page's
+            // flow in the absence of linked text. Unknown ownership, master
+            // layers, nested shapes and batches take the full path.
+            if !linked {
+                if let [Command::TransformShapes { shapes, .. }] = cmds {
+                    if let [id] = shapes.as_slice() {
+                        if let Ok((layer, _)) = doc.locate(*id) {
+                            if let Some(i) = doc.pages.iter().position(|p| p.layers.iter().any(|l| l.id == layer)) {
+                                doc.refresh_page_flow(i);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             doc.refresh_text_flow();
         }
     }
@@ -512,6 +615,14 @@ impl Engine {
             return Err(Error::SelectionQueryInBatch);
         }
         let before = Arc::clone(&self.doc);
+        // A mixed batch may read or move shapes out of a layer before deleting it.
+        if !cmds.is_empty() && cmds.iter().all(|c| matches!(c, Command::DeleteLayer { .. })) {
+            let layers: Vec<_> = cmds.iter().filter_map(|c| match c {
+                Command::DeleteLayer { layer } => Some(*layer),
+                _ => None,
+            }).collect();
+            self.doc = Arc::new(before.clone_for_layer_delete(&layers));
+        }
         for c in cmds {
             if let Err(e) = c.apply(self.doc_mut()) {
                 self.ids_ahead = Some(self.doc.ids().clone());
@@ -519,7 +630,7 @@ impl Engine {
                 return Err(e);
             }
         }
-        self.settle_after(&before, cmds.iter().all(Command::leaves_text_alone));
+        self.settle_after(&before, cmds);
         let id = self.next_step;
         self.next_step += 1;
         let bytes = self.bytes_of(&before);
@@ -566,7 +677,7 @@ impl Engine {
         }
         // The same for a curve's outline replaced (a node dragged, #4904).
         if let Some(id) = isolated_path_shape(&self.doc, cmd) {
-            cmd.apply(self.doc_mut())?;
+            self.apply_path_amendment(cmd, id)?;
             self.revision += 1;
             self.step_revision = self.revision;
             self.note_single_shape_edit(id, before_rev);
@@ -574,6 +685,19 @@ impl Engine {
         }
         let single = single_shape_paint_or_link(&self.doc, cmd);
         let palette_only = matches!(cmd, Command::SetDocumentPalette { .. });
+        // These amendments neither replace objects nor allocate IDs.
+        // A render holding a snapshot still gets copy-on-write isolation.
+        if plain_move(&self.doc, cmd) || matches!(cmd,
+            Command::SetDocumentPalette { .. }
+            | Command::SetDocumentPaletteNames { .. }
+            | Command::SetInks { .. }
+        ) {
+            cmd.apply(self.doc_mut())?;
+            self.revision += 1;
+            self.step_revision = self.revision;
+            self.record_run_for(single, palette_only, before_rev);
+            return Ok(());
+        }
         // The step keeps the drawing from before it; the change joins it.
         let mut doc = Document::clone(&self.doc);
         if let Some(ids) = self.ids_ahead.clone() {
@@ -592,6 +716,33 @@ impl Engine {
         self.revision += 1;
         self.step_revision = self.revision;
         self.record_run_for(single, palette_only, before_rev);
+        Ok(())
+    }
+
+    // A transform can leave a path shared with the undo snapshot until
+    // a node edit joins the step. Recount only when sharing changes, not
+    // for each subsequent pointer move on the already detached path.
+    fn apply_path_amendment(&mut self, cmd: &Command, id: ShapeId) -> Result<()> {
+        use crate::document::ShapeKind;
+        let recount = self.max_history_bytes != usize::MAX && self.preview.is_none()
+            && self.undo.last().is_some_and(|step| {
+                let Some(old) = step.other.find_shape(id) else { return false };
+                let Some(now) = self.doc.find_shape(id) else { return false };
+                let ShapeKind::Path { path: saved, .. } = &old.kind else { return false };
+                let ShapeKind::Path { path: current, .. } = &now.kind else { return false };
+                let Command::SetShapeKind { kind: ShapeKind::Path { path: next, .. }, .. } = cmd
+                    else { return false };
+                !saved.elements().is_empty()
+                    && (std::ptr::eq(saved.elements(), current.elements())
+                        != std::ptr::eq(saved.elements(), next.elements()))
+            });
+        cmd.apply(self.doc_mut())?;
+        if recount {
+            if let Some(step) = self.undo.last_mut() {
+                step.bytes = snapshot_bytes(&step.other, &self.doc, &mut self.measure);
+            }
+            self.trim_history();
+        }
         Ok(())
     }
 
@@ -636,21 +787,20 @@ impl Engine {
         if self.revision != self.step_revision || self.undo.is_empty() {
             return self.run_batch(label, cmds);
         }
+        // Keep the batch redo semantics and validate each fast path once.
         if let [cmd] = cmds {
-            if isolated_path_shape(&self.doc, cmd).is_some() {
-                return self.amend(cmd);
-            }
-        }
-        // One curve's outline replaced: changed in place, as in
-        // [`Self::amend`] (#4904).
-        if let [cmd] = cmds {
-            if let Some(id) = isolated_path_shape(&self.doc, cmd) {
+            let path = isolated_path_shape(&self.doc, cmd);
+            if path.is_some() || plain_move(&self.doc, cmd) {
                 let before_rev = self.revision;
-                cmd.apply(self.doc_mut())?;
+                if let Some(id) = path {
+                    self.apply_path_amendment(cmd, id)?;
+                } else {
+                    cmd.apply(self.doc_mut())?;
+                }
                 self.clear_redo();
                 self.revision += 1;
                 self.step_revision = self.revision;
-                self.note_single_shape_edit(id, before_rev);
+                self.record_run_for(path, false, before_rev);
                 return Ok(());
             }
         }
@@ -704,8 +854,13 @@ impl Engine {
         };
         if let Some(first) = first.filter(|&i| i < self.undo.len()) {
             let last = self.undo.last().map(|e| e.id).unwrap_or(0);
+            let multiple = first + 1 < self.undo.len();
             self.undo.truncate(first + 1);
             if let Some(e) = self.undo.last_mut() {
+                // A later operation in the group can have detached other layers.
+                if multiple && self.max_history_bytes != usize::MAX && self.preview.is_none() {
+                    e.bytes = snapshot_bytes(&e.other, &self.doc, &mut self.measure);
+                }
                 e.label = label;
                 e.id = last;
             }
@@ -738,13 +893,21 @@ impl Engine {
     fn swap_slot(&mut self, slot: &mut Arc<Document>) {
         self.selection_result = None;
         let ids = self.ids_ahead.take().unwrap_or_else(|| self.doc.ids().clone());
-        let tracker = self.doc.time_tracker.clone();
-        let saved_view = self.doc.saved_view;
         std::mem::swap(&mut self.doc, slot);
-        let doc = self.doc_mut();
-        doc.set_ids(ids);
-        doc.time_tracker = tracker;
-        doc.saved_view = saved_view;
+        // A shared render snapshot may have older counters. Keep the high
+        // water mark on the engine until the next real write (#6622).
+        if self.doc.time_tracker != slot.time_tracker || self.doc.saved_view != slot.saved_view {
+            let doc = self.doc_mut();
+            doc.set_ids(ids);
+            doc.time_tracker.clone_from(&slot.time_tracker);
+            doc.saved_view = slot.saved_view;
+        } else if self.doc.ids() != &ids {
+            if let Some(doc) = Arc::get_mut(&mut self.doc) {
+                doc.set_ids(ids);
+            } else {
+                self.ids_ahead = Some(ids);
+            }
+        }
         // The copy kept for the other stack needs neither (they are put
         // back from the drawing when it returns); one a render still
         // shares is left as it is rather than copied for that.
@@ -1016,7 +1179,23 @@ impl Engine {
             return 0;
         }
         if let Some(bytes) = undone {
-            return bytes;
+            // A live drag repeatedly detaches the same layers. A different
+            // command after Undo may detach a much larger layer instead.
+            if let Some(redo) = self.redo.last() {
+                let mut old = redo.other.all_layers();
+                let mut new = self.doc.all_layers();
+                let same_layers = snapshot.all_layers().all(|layer| {
+                    let (Some(a), Some(b)) = (old.next(), new.next()) else { return false };
+                    a.id == layer.id && b.id == layer.id && a.shapes.len() == b.shapes.len()
+                        && layer.shapes.edit_ptr().is_none()
+                        && a.shapes.edit_ptr().is_none() && b.shapes.edit_ptr().is_none()
+                        && layer.shapes.shares_storage_with(&a.shapes)
+                            == layer.shapes.shares_storage_with(&b.shapes)
+                });
+                if same_layers && old.next().is_none() && new.next().is_none() {
+                    return bytes;
+                }
+            }
         }
         snapshot_bytes(snapshot, &self.doc, &mut self.measure)
     }
@@ -1052,87 +1231,130 @@ impl Engine {
     }
 }
 
+fn objects(s: &crate::document::Shape) -> usize {
+    use crate::document::{Shape, ShapeKind};
+    use crate::style::{Fill, Pattern};
+    let own = std::mem::size_of::<Shape>();
+    let kids = match &s.kind {
+        ShapeKind::Group { children } => children.iter().map(objects).sum(),
+        ShapeKind::ClipFrame { frame, contents } => {
+            objects(frame) + contents.iter().map(objects).sum::<usize>()
+        }
+        _ => 0,
+    };
+    let fill = match &s.fill {
+        Fill::Pattern(Pattern::Vector { shapes, .. }) => shapes.iter().map(objects).sum(),
+        _ => 0,
+    };
+    own + kids + fill
+}
+
 /// About how much memory `snapshot` holds of its own, next to `current`:
-/// each object and its path points, and the pictures that `current` does
-/// not share with it (pictures are shared between copies of a drawing
-/// until one is changed). Text, tables, node types and effect settings
-/// are left out; they are small next to paths and pictures. Two walks
-/// over the objects, into buffers kept between calls.
+/// each object, plus the path buffers and pictures that `current` does
+/// not share with it. Text, tables, node types and effect settings
+/// are left out; they are small next to paths and pictures. Walk only
+/// detached layers, then check buffer sharing if they held any buffers.
 fn snapshot_bytes(snapshot: &Document, current: &Document, m: &mut Measure) -> usize {
     use crate::document::{Shape, ShapeKind};
     use crate::style::{Fill, Pattern};
     #[cfg(test)]
     MEASURED.with(|c| c.set(c.get() + 1));
-    fn fill_pictures<'a>(fill: &'a Fill, f: &mut dyn FnMut(&'a crate::SharedBytes)) {
+    fn fill_buffers(fill: &Fill, f: &mut dyn FnMut(usize, usize)) {
         match fill {
-            Fill::Pattern(Pattern::Bitmap { png, .. }) => f(png),
+            Fill::Pattern(Pattern::Bitmap { png, .. }) => f(png.addr(), png.len()),
             Fill::Pattern(Pattern::Vector { shapes, .. }) => {
-                shapes.iter().for_each(|c| pictures(c, f))
+                shapes.iter().for_each(|c| buffers(c, f))
             }
             _ => {}
         }
     }
-    fn pictures<'a>(s: &'a Shape, f: &mut dyn FnMut(&'a crate::SharedBytes)) {
+    fn buffers(s: &Shape, f: &mut dyn FnMut(usize, usize)) {
         if let Some(source) = &s.original_tiff {
-            f(&source.file);
-            f(&source.preview);
+            f(source.file.addr(), source.file.len());
+            f(source.preview.addr(), source.preview.len());
         }
         match &s.kind {
+            ShapeKind::Path { path, .. } if !path.elements().is_empty() => {
+                let elements = path.elements();
+                f(elements.as_ptr() as usize, std::mem::size_of_val(elements));
+            }
             ShapeKind::Bitmap { png, fx, .. } => {
-                f(png);
+                f(png.addr(), png.len());
                 if let Some(fx) = fx {
-                    f(&fx.png);
+                    f(fx.png.addr(), fx.png.len());
                 }
             }
-            ShapeKind::Group { children } => children.iter().for_each(|c| pictures(c, f)),
+            ShapeKind::Group { children } => children.iter().for_each(|c| buffers(c, f)),
             ShapeKind::ClipFrame { frame, contents } => {
-                pictures(frame, f);
-                contents.iter().for_each(|c| pictures(c, f));
+                buffers(frame, f);
+                contents.iter().for_each(|c| buffers(c, f));
             }
             _ => {}
         }
         if let Some(r) = &s.raster_fx {
-            f(&r.png);
+            f(r.png.addr(), r.png.len());
         }
-        fill_pictures(&s.fill, f);
-        s.extra_fills.iter().for_each(|x| fill_pictures(x, f));
+        fill_buffers(&s.fill, f);
+        s.extra_fills.iter().for_each(|x| fill_buffers(x, f));
         if let Some(fill) = s.stroke.as_ref().and_then(|st| st.fill.as_deref()) {
-            fill_pictures(fill, f);
+            fill_buffers(fill, f);
         }
-    }
-    fn objects(s: &Shape) -> usize {
-        let own = std::mem::size_of::<Shape>();
-        let kids = match &s.kind {
-            ShapeKind::Path { path, .. } => std::mem::size_of_val(path.elements()),
-            ShapeKind::Group { children } => children.iter().map(objects).sum(),
-            ShapeKind::ClipFrame { frame, contents } => {
-                objects(frame) + contents.iter().map(objects).sum::<usize>()
-            }
-            _ => 0,
-        };
-        let fill = match &s.fill {
-            Fill::Pattern(Pattern::Vector { shapes, .. }) => shapes.iter().map(objects).sum(),
-            _ => 0,
-        };
-        own + kids + fill
     }
     fn every(d: &Document) -> impl Iterator<Item = &Shape> {
         d.pages
             .iter()
             .flat_map(|p| &p.layers)
             .chain(&d.master)
-            .flat_map(|l| &l.shapes)
+            .flat_map(|l| l.shapes.base_iter().chain(l.shapes.override_blocks().flatten()))
             .chain(d.symbols.iter().map(|s| &s.shape))
     }
     m.shared.clear();
     m.own.clear();
-    for s in every(current) {
-        pictures(s, &mut |b| m.shared.push(b.addr()));
+    // A nonempty Vec's live allocation identifies its layer across moves
+    // and renames. Shared layers cost no additional shape storage.
+    m.layers.clear();
+    m.edits.clear();
+    m.overrides.clear();
+    for layer in current.all_layers() {
+        if !layer.shapes.is_empty() {
+            m.layers.insert(layer.shapes.base_ptr() as usize);
+        }
+        m.edits.extend(layer.shapes.edit_ptr());
+        m.overrides.extend(layer.shapes.override_blocks().map(|b| b.as_ptr() as usize));
     }
     let mut total = 0usize;
-    for s in every(snapshot) {
+    // A one-object edit shares the entire backing vector. Count a detached
+    // replacement separately, even if another layer still shares its base.
+    for layer in snapshot.all_layers() {
+        let shapes = &layer.shapes;
+        if !shapes.is_empty() && m.layers.insert(shapes.base_ptr() as usize) {
+            for s in shapes.base_iter() {
+                total += objects(s);
+                buffers(s, &mut |addr, len| m.own.push((addr, len)));
+            }
+        }
+        if shapes.edit_ptr().is_some_and(|ptr| m.edits.insert(ptr)) {
+            total += shapes.cached_shape_bytes() + shapes.edit_table_bytes();
+            for block in shapes.override_blocks() {
+                if m.overrides.insert(block.as_ptr() as usize) {
+                    for s in block {
+                        total += objects(s);
+                        buffers(s, &mut |addr, len| m.own.push((addr, len)));
+                    }
+                }
+            }
+        }
+    }
+    for s in snapshot.symbols.iter().map(|s| &s.shape) {
         total += objects(s);
-        pictures(s, &mut |b| m.own.push((b.addr(), b.len())));
+        buffers(s, &mut |addr, len| m.own.push((addr, len)));
+    }
+    if m.own.is_empty() {
+        return total;
+    }
+    // A detached layer may share picture/path buffers with any current layer.
+    for s in every(current) {
+        buffers(s, &mut |addr, _| m.shared.push(addr));
     }
     m.shared.sort_unstable();
     m.own.sort_unstable();
@@ -1187,6 +1409,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(refreshes_for_test(true), 0, "a fill is no text change");
+        let uid = e.document().find_shape(id).unwrap().uid;
+        assert!(uid.is_some());
         e.run_batch(
             "Fill",
             &[
@@ -1208,6 +1432,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(refreshes_for_test(true), 1, "a move still refreshes");
+        assert_eq!(e.document().find_shape(id).unwrap().uid, uid);
         e.run_batch(
             "Fill and move",
             &[
@@ -1228,6 +1453,23 @@ mod tests {
     /// #3440: the drawing a render takes is shared, not copied, and an
     /// edit, an undo and a redo leave it as it was taken.
     #[test]
+    fn undo_with_new_ids_reuses_render_snapshot_and_preserves_high_water_mark() {
+        let mut e = Engine::new(Document::default());
+        let old = e.shared_document();
+        let first = e.new_shape_id();
+        e.run(&Command::SetTitle { title: "edit".into() }).unwrap();
+        let edited = e.shared_document();
+        e.undo().unwrap();
+        assert!(Arc::ptr_eq(&old, &e.shared_document()));
+        let second = e.new_shape_id();
+        e.redo().unwrap();
+        assert!(Arc::ptr_eq(&edited, &e.shared_document()));
+        e.undo().unwrap();
+        e.run(&Command::SetTitle { title: "branch".into() }).unwrap();
+        assert!(first.0 < second.0 && second.0 < e.new_shape_id().0);
+    }
+
+    #[test]
     fn shared_drawing_is_not_copied_and_never_changes() {
         let mut e = Engine::new(Document::default());
         let a = e.shared_document();
@@ -1237,9 +1479,11 @@ mod tests {
         assert_eq!(e.document().title, "one");
         assert_ne!(a.title, "one", "the shared drawing stays as taken");
         e.undo().unwrap();
+        assert!(Arc::ptr_eq(&a, &e.shared_document()), "undo reuses the rendered snapshot");
         assert_eq!(e.document().title, a.title);
         assert_eq!(b.title, "one");
         e.redo().unwrap();
+        assert!(Arc::ptr_eq(&b, &e.shared_document()), "redo reuses the rendered snapshot");
         assert_eq!(e.document().title, "one");
         assert_ne!(a.title, "one");
         // Ids minted while shared: no copy for them, and never minted
@@ -2249,6 +2493,58 @@ mod tests {
     }
 
     #[test]
+    fn flat_move_amendments_reuse_the_drawing_and_isolate_renderers() {
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let id = e.new_shape_id();
+        let shape = Shape::new(id, ShapeKind::Rect {
+            rect: Rect::new(0., 0., 10., 10.), radius: 0., corners: None,
+        });
+        e.run(&Command::AddShape { layer, shape }).unwrap();
+        let mv = Command::TransformShapes {
+            shapes: vec![id], transform: crate::Affine::translate((1., 0.)),
+        };
+        e.run(&mv).unwrap();
+        let before = Arc::as_ptr(&e.doc);
+        e.amend(&mv).unwrap();
+        e.amend_batch("Move", std::slice::from_ref(&mv)).unwrap();
+        assert_eq!(before, Arc::as_ptr(&e.doc));
+        let render = e.shared_document();
+        e.amend(&mv).unwrap();
+        assert_eq!(render.find_shape(id).unwrap().transform, crate::Affine::translate((3., 0.)));
+        e.undo().unwrap();
+        assert_eq!(e.document().find_shape(id).unwrap().transform, crate::Affine::IDENTITY);
+        e.redo().unwrap();
+        assert_eq!(e.document().find_shape(id).unwrap().transform, crate::Affine::translate((4., 0.)));
+    }
+
+    #[test]
+    fn path_amendment_counts_a_newly_detached_snapshot_once() {
+        let mut e = Engine::default();
+        e.set_max_history_bytes(64 * 1024 * 1024);
+        let layer = e.document().pages[0].layers[0].id;
+        let id = e.new_shape_id();
+        let mut path = crate::geometry::BezPath::new();
+        path.move_to((1., 1.));
+        path.line_to((2., 2.));
+        let kind = |path| ShapeKind::Path { path, closed: false };
+        e.run(&Command::AddShape { layer, shape: Shape::new(id, kind(path.clone())) }).unwrap();
+        e.run(&Command::SetFill { shapes: vec![id], fill: crate::Fill::Solid(crate::Color::BLACK) }).unwrap();
+        let before = e.history_bytes();
+        let bytes = std::mem::size_of_val(path.elements());
+        let mut next = path.clone();
+        next.line_to((3., 3.));
+        let cmd = Command::SetShapeKind { shape: id, kind: kind(next) };
+        e.amend(&cmd).unwrap();
+        assert_eq!(e.history_bytes(), before + bytes);
+        let count = MEASURED.with(|c| c.get());
+        e.amend_batch("Path", std::slice::from_ref(&cmd)).unwrap();
+        assert_eq!(MEASURED.with(|c| c.get()), count);
+        e.amend_batch("Path", &[Command::SetShapeKind { shape: id, kind: kind(path) }]).unwrap();
+        assert_eq!(e.history_bytes(), before);
+    }
+
+    #[test]
     fn path_amends_share_geometry_and_preserve_snapshots() {
         use crate::geometry::BezPath;
         let mut e = Engine::default();
@@ -2265,11 +2561,16 @@ mod tests {
         let cloned = Document::clone(&snapshot);
         let ShapeKind::Path { path, .. } = &cloned.find_shape(id).unwrap().kind else { unreachable!() };
         assert_eq!(path.elements().as_ptr(), original.elements().as_ptr());
+        let mut measure = Measure::default();
+        let shared = snapshot_bytes(&snapshot, &cloned, &mut measure);
+        assert_eq!(shared, 0, "the layer itself is shared");
         let mut edited = path.clone();
         edited.line_to((10_000., 2.));
         assert_ne!(edited.elements().as_ptr(), original.elements().as_ptr());
         let cmd = Command::SetShapeKind { shape: id, kind: kind(edited) };
         e.run(&cmd).unwrap();
+        assert_eq!(snapshot_bytes(&snapshot, e.document(), &mut measure),
+            std::mem::size_of::<Shape>() + std::mem::size_of_val(original.elements()));
         let before = Arc::as_ptr(&e.doc);
         e.amend(&cmd).unwrap();
         e.amend_batch("Path", &[cmd]).unwrap();
@@ -2277,6 +2578,148 @@ mod tests {
         e.undo().unwrap();
         assert_eq!(e.document().find_shape(id).unwrap().kind, kind(original.clone()));
         assert_eq!(snapshot.find_shape(id).unwrap().kind, kind(original));
+    }
+
+    #[test]
+    fn cow_layers_stay_shared_through_edit_delete_and_branch_after_undo() {
+        use crate::document::Layer;
+
+        let mut doc = Document::default();
+        let base = doc.pages[0].layers[0].id;
+        let overlay = doc.ids_mut().layer();
+        doc.pages[0].layers.push(Layer::new(overlay, "Overlay"));
+        for index in 0..5 {
+            let id = doc.ids_mut().shape();
+            doc.pages[0].layers[usize::from(index == 4)].shapes.push(Shape::new(
+                id,
+                ShapeKind::Rect {
+                    rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+                    radius: 0.0,
+                    corners: None,
+                },
+            ));
+        }
+        let mut engine = Engine::new(doc);
+        engine.set_max_history_bytes(1 << 20);
+        let before = engine.shared_document();
+        let overlay_id = before.layer(overlay).unwrap().shapes[0].id;
+        let shares = |a: &Document, b: &Document, id| {
+            a.layer(id).unwrap().shapes.shares_storage_with(&b.layer(id).unwrap().shapes)
+        };
+        engine.run(&Command::TransformShapes {
+            shapes: vec![overlay_id],
+            transform: crate::Affine::translate((1.0, 0.0)),
+        }).unwrap();
+        let after = engine.shared_document();
+        assert!(shares(&before, &after, base));
+        assert!(!shares(&before, &after, overlay));
+        assert_eq!(engine.history_bytes(), std::mem::size_of::<Shape>());
+        engine.undo().unwrap();
+        assert!(shares(&before, engine.document(), overlay));
+        engine.redo().unwrap();
+        assert!(shares(&after, engine.document(), overlay));
+        engine.undo().unwrap();
+        engine.run(&Command::DeleteLayer { layer: base }).unwrap();
+        assert!(shares(&before, engine.document(), overlay));
+        assert_eq!(engine.history_bytes(), 4 * std::mem::size_of::<Shape>());
+        engine.undo().unwrap();
+        assert!(shares(&before, engine.document(), base));
+        engine.redo().unwrap();
+        assert!(engine.document().layer(base).is_err());
+    }
+
+    #[test]
+    fn large_text_edit_preserves_base_through_amend_undo_redo_and_branch() {
+        use crate::document::{ParagraphStyle, TextAlign, TextSpan};
+        use crate::geometry::Point;
+
+        let mut e = Engine::default();
+        let kind = |content: &str| ShapeKind::Text {
+            spans: vec![TextSpan::new(content, "Sans", 12.0)],
+            origin: Point::new(5.0, 50.0),
+            frame: None,
+            align: TextAlign::Left,
+            para: ParagraphStyle::default(),
+            on_path: None,
+        };
+        let mut doc = Document::default();
+        for _ in 0..5000 {
+            let id = doc.ids_mut().shape();
+            doc.pages[0].layers[0].shapes.push(Shape::new(id, ShapeKind::Rect {
+                rect: Rect::new(1.0, 1.0, 2.0, 2.0), radius: 0.0, corners: None,
+            }));
+        }
+        let text = doc.ids_mut().shape();
+        doc.pages[0].layers[0].shapes.push(Shape::new(text, kind("before")));
+        e.replace(doc);
+        e.set_max_history_bytes(1 << 20);
+        let original = e.shared_document();
+        let base = &original.pages[0].layers[0].shapes;
+        let edit = |content: &str| Command::SetShapeKind { shape: text, kind: kind(content) };
+        e.run(&edit("first")).unwrap();
+        let intermediate = e.shared_document();
+        e.amend(&edit("second")).unwrap();
+        assert_eq!(intermediate.find_shape(text).unwrap().kind, kind("first"));
+        assert_eq!(original.find_shape(text).unwrap().kind, kind("before"));
+        let after = e.shared_document();
+        let layer = &after.pages[0].layers[0].shapes;
+        assert!(layer.shares_base_with(base));
+        assert_eq!(layer.cached_shape_bytes(), 0);
+        e.undo().unwrap();
+        assert_eq!(e.document().find_shape(text).unwrap().kind, kind("before"));
+        e.redo().unwrap();
+        assert_eq!(e.document().find_shape(text).unwrap().kind, kind("second"));
+        e.run(&edit("third")).unwrap();
+        assert!(e.history_bytes() < 3 * std::mem::size_of::<Shape>());
+        e.undo().unwrap();
+        e.run(&edit("branch")).unwrap();
+        assert!(e.redo().is_err());
+        assert_eq!(after.find_shape(text).unwrap().kind, kind("second"));
+        assert_eq!(e.document().find_shape(text).unwrap().kind, kind("branch"));
+        assert!(e.document().pages[0].layers[0].shapes.shares_base_with(base));
+    }
+
+    #[test]
+    fn prepared_text_copy_preserves_history_and_rejects_stale_sources() {
+        use crate::document::{ParagraphStyle, TextAlign, TextSpan};
+        use crate::geometry::Point;
+
+        let mut e = Engine::default();
+        let layer = e.document().pages[0].layers[0].id;
+        let text = e.new_shape_id();
+        let kind = |content: &str| ShapeKind::Text {
+            spans: vec![TextSpan::new(content, "Sans", 12.0)],
+            origin: Point::new(5.0, 50.0),
+            frame: None,
+            align: TextAlign::Left,
+            para: ParagraphStyle::default(),
+            on_path: None,
+        };
+        let edit = |content: &str| Command::SetShapeKind { shape: text, kind: kind(content) };
+        e.run(&Command::AddShape { layer, shape: Shape::new(text, kind("before")) }).unwrap();
+        let original = e.shared_document();
+        assert!(PreparedTextStep::prepare(&original, 0).is_none());
+        let mut slot = PreparedTextStep::prepare_for_shape(&original, usize::MAX, text);
+        assert!(!slot.as_ref().unwrap().working.pages[0].layers[0].shapes
+            .shares_storage_with(&original.pages[0].layers[0].shapes));
+        let ptr = Arc::as_ptr(&slot.as_ref().unwrap().working);
+        e.run_with_prepared_text(&edit("first"), "Typing", &mut slot).unwrap();
+        assert!(slot.is_none());
+        assert_eq!(Arc::as_ptr(&e.doc), ptr);
+        e.amend(&edit("second")).unwrap();
+        assert_eq!(original.find_shape(text).unwrap().kind, kind("before"));
+        e.undo().unwrap();
+        assert_eq!(e.document().find_shape(text).unwrap().kind, kind("before"));
+        e.redo().unwrap();
+        assert_eq!(e.document().find_shape(text).unwrap().kind, kind("second"));
+
+        let mut stale = PreparedTextStep::prepare(&e.doc, usize::MAX);
+        let extra = e.new_shape_id();
+        e.run(&Command::AddShape { layer, shape: Shape::new(extra, kind("extra")) }).unwrap();
+        e.run_with_prepared_text(&edit("third"), "Typing", &mut stale).unwrap();
+        assert!(stale.is_some());
+        assert!(e.document().find_shape(extra).is_some());
+        assert_eq!(e.document().find_shape(text).unwrap().kind, kind("third"));
     }
 
     #[test]

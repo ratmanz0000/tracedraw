@@ -425,7 +425,7 @@ mod tests {
             let mut g = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![b] });
             g.fill = Fill::None;
             g.stroke = None;
-            doc.pages[0].layers[0].shapes = vec![a, g];
+            doc.pages[0].layers[0].shapes = vec![a, g].into();
             doc
         };
         let fill_of = |s: &Shape| match &s.fill {
@@ -482,7 +482,7 @@ mod tests {
         let mut g = Shape::new(ShapeId(3), ShapeKind::Group { children: vec![b] });
         g.fill = Fill::None;
         g.stroke = None;
-        doc.pages[0].layers[0].shapes = vec![a, g];
+        doc.pages[0].layers[0].shapes = vec![a, g].into();
         doc.pages[0].background = Some(Fill::Solid(Color::rgb8(250, 250, 240)));
         let n = convert_document(&mut doc, &[], ColorTarget::Cmyk, false);
         assert_eq!(n, 4, "two stops, the blue outline, the background");
@@ -578,7 +578,7 @@ mod tests {
         let mut g = Shape::new(ShapeId(2), ShapeKind::Group { children: vec![bm] });
         g.fill = Fill::None;
         g.stroke = None;
-        doc.pages[0].layers[0].shapes = vec![g];
+        doc.pages[0].layers[0].shapes = vec![g].into();
         assert_eq!(
             bitmaps_changing_mode(&doc, &[], ColorTarget::Cmyk),
             vec![ShapeId(1)]

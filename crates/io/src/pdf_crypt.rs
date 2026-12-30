@@ -14,7 +14,7 @@
 //! password, usually the empty one of a file that opens without asking.
 
 use aes::cipher::{
-    block_padding::NoPadding, block_padding::Pkcs7, BlockDecryptMut, BlockEncrypt, BlockEncryptMut,
+    block_padding::NoPadding, block_padding::Pkcs7, BlockModeDecrypt, BlockCipherEncrypt, BlockModeEncrypt,
     KeyInit, KeyIvInit,
 };
 use lopdf::{Dictionary, Object, ObjectId};
@@ -110,7 +110,7 @@ fn aes128_cbc_nopad(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut buf = data.to_vec();
     let len = buf.len();
     match cbc::Encryptor::<aes::Aes128>::new_from_slices(key, iv) {
-        Ok(enc) => match enc.encrypt_padded_mut::<NoPadding>(&mut buf, len) {
+        Ok(enc) => match enc.encrypt_padded::<NoPadding>(&mut buf, len) {
             Ok(out) => out.to_vec(),
             Err(_) => Vec::new(),
         },
@@ -122,7 +122,7 @@ fn aes256_cbc_nopad(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut buf = data.to_vec();
     let len = buf.len();
     match cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv) {
-        Ok(enc) => match enc.encrypt_padded_mut::<NoPadding>(&mut buf, len) {
+        Ok(enc) => match enc.encrypt_padded::<NoPadding>(&mut buf, len) {
             Ok(out) => out.to_vec(),
             Err(_) => Vec::new(),
         },
@@ -228,7 +228,7 @@ impl Encryptor {
         perms[8] = b'T';
         perms[9..12].copy_from_slice(b"adb");
         random(&mut perms[12..16]);
-        let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(&perms);
+        let mut block = aes::Block::from(perms);
         if let Ok(cipher) = aes::Aes256::new_from_slice(&key) {
             cipher.encrypt_block(&mut block);
         }
@@ -258,7 +258,7 @@ impl Encryptor {
         let len = buf.len();
         buf.resize(len + 16, 0);
         let body = match cbc::Encryptor::<aes::Aes256>::new_from_slices(&self.key, &iv) {
-            Ok(enc) => match enc.encrypt_padded_mut::<Pkcs7>(&mut buf, len) {
+            Ok(enc) => match enc.encrypt_padded::<Pkcs7>(&mut buf, len) {
                 Ok(out) => out.to_vec(),
                 Err(_) => Vec::new(),
             },
@@ -482,7 +482,7 @@ pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// after its IV comes back as it was, the best a damaged file allows.
 fn aes_cbc_decrypt<C>(key: &[u8], data: &[u8]) -> Vec<u8>
 where
-    C: aes::cipher::BlockCipher + aes::cipher::BlockDecrypt + aes::cipher::KeyInit,
+    C: aes::cipher::BlockCipherDecrypt + aes::cipher::KeyInit,
 {
     if data.len() < 16 {
         return Vec::new();
@@ -496,13 +496,13 @@ where
         return data.to_vec();
     };
     let mut buf = body.to_vec();
-    if let Ok(out) = dec.decrypt_padded_mut::<Pkcs7>(&mut buf) {
+    if let Ok(out) = dec.decrypt_padded::<Pkcs7>(&mut buf) {
         return out.to_vec();
     }
     // Wrong padding: keep every block.
     let mut buf = body.to_vec();
     match decryptor().map(|d| {
-        d.decrypt_padded_mut::<NoPadding>(&mut buf)
+        d.decrypt_padded::<NoPadding>(&mut buf)
             .map(<[u8]>::to_vec)
     }) {
         Some(Ok(out)) => out,
@@ -515,7 +515,7 @@ where
 fn aes256_unwrap(key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     let dec = cbc::Decryptor::<aes::Aes256>::new_from_slices(key, &[0u8; 16]).ok()?;
     let mut buf = data.to_vec();
-    dec.decrypt_padded_mut::<NoPadding>(&mut buf)
+    dec.decrypt_padded::<NoPadding>(&mut buf)
         .ok()
         .map(<[u8]>::to_vec)
 }

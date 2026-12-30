@@ -145,7 +145,7 @@ fn drawing(w: f64, h: f64, build: impl FnOnce(&mut IdSource) -> Vec<Shape>) -> D
     let mut doc = Document::new("conformance", Size::new(w, h));
     let mut ids = doc.ids().clone();
     doc.pages[0].layers[0].name = "Ink".into();
-    doc.pages[0].layers[0].shapes = build(&mut ids);
+    doc.pages[0].layers[0].shapes = build(&mut ids).into();
     doc.set_ids(ids);
     doc
 }
@@ -1565,7 +1565,7 @@ fn pages_layers_hidden_objects_and_backgrounds() {
     let mut doc = Document::new("conformance", Size::new(200.0, 100.0));
     let mut ids = doc.ids().clone();
     doc.pages[0].layers[0].name = "Back".into();
-    doc.pages[0].layers[0].shapes = vec![rect(&mut ids, Rect::new(10.0, 10.0, 50.0, 50.0), 0.0)];
+    doc.pages[0].layers[0].shapes = vec![rect(&mut ids, Rect::new(10.0, 10.0, 50.0, 50.0), 0.0)].into();
     let mut front = tracedraw_core::Layer::new(ids.layer(), "Front");
     let mut hidden = rect(&mut ids, Rect::new(60.0, 10.0, 100.0, 50.0), 0.0);
     hidden.visible = false;
@@ -1573,7 +1573,7 @@ fn pages_layers_hidden_objects_and_backgrounds() {
     front.shapes = vec![
         ellipse(&mut ids, Rect::new(110.0, 10.0, 150.0, 50.0), None),
         hidden,
-    ];
+    ].into();
     doc.pages[0].layers.push(front);
     doc.pages[0].background = Some(Fill::Solid(Color::rgb8(255, 250, 200)));
     doc.pages[0].name = "厨房拐角".into();
@@ -1594,7 +1594,7 @@ fn pages_layers_hidden_objects_and_backgrounds() {
         );
         t.name = Some("label".into());
         t
-    }];
+    }].into();
     doc.pages.push(second);
     doc.set_ids(ids);
     every_version(&doc, |r| {
@@ -1667,7 +1667,7 @@ fn page_names_survive_two_round_trips() {
     let mut ids = doc.ids().clone();
     for name in ["Page 1", "Kitchen corner", "Page 3", "Page 1"] {
         let mut layer = tracedraw_core::Layer::new(ids.layer(), "Layer 1");
-        layer.shapes = vec![rect(&mut ids, Rect::new(10.0, 10.0, 50.0, 50.0), 0.0)];
+        layer.shapes = vec![rect(&mut ids, Rect::new(10.0, 10.0, 50.0, 50.0), 0.0)].into();
         doc.pages.push(tracedraw_core::Page {
             id: ids.page(),
             name: name.into(),

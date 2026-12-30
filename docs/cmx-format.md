@@ -105,4 +105,36 @@ images; other depths are reported and left out.
 ## Not read yet
 
 The rest of the text stream (instructions 98 to 100), lenses, the fills named above,
-16-bit coordinate files and big-endian files.
+big-endian files, and in 16-bit files anything but curves, layers and groups.
+
+## Files with 16-bit coordinates
+
+Read by `crates/cdr/src/cmx16.rs` (#7025). Seen under the `.cdr` name,
+written on "Windows 3.1". Confirmed on two sample files a user attached
+to a bug report, each checked against another program's view of it.
+
+- A RIFF form `CDRX` (not `CMX1`): `cont`, `ccmm`, `DISP`, `pack`, then
+  `LIST INFO`. `cont` is laid out as in 32-bit files with `2` at byte 52.
+  Confirmed.
+- The unit: the u16 at byte 62 is 64 and the f64 at bytes 64 to 72 is
+  0.001, read as 0.001 inch per coordinate step. The drawings come out at
+  the size the other program shows. Confirmed.
+- `pack`: the unpacked size (u32), `CPng`, the u16 values 1 and 4, then a
+  zlib stream holding chunks: `page`, `rlst`, the tables and a `LIST indx`.
+  Confirmed.
+- Tables carry no field tags: a u16 count, then the values. `rclr`: a u8
+  model and a u8 palette, then 4 bytes (model 2, CMYK in percent) or 3
+  (model 5, red, green, blue); `rotl`: six u16 as in 32-bit files; `rott`:
+  flags and caps/join, a u8 each; `rpen`: width, aspect, angle (u16 each)
+  and 4 bytes; `rdot`: a u16 count and the lengths. Confirmed for `rclr`
+  and `rotl`; the others from one entry each.
+- Instructions: a u16 size (the whole instruction, made even), then the
+  code as a negative i16, then the values without tags. -9 and -10 begin
+  and end the page, -11 and -12 a layer (page and layer number u16, flags
+  and object count u32, a u16 length and the 8-bit name), -13 and -14 a
+  group. -67 a curve: a u8 mask (1 a fill follows: its type u16, and for
+  type 1 the colour and screen, u16 each; 2 the outline, u16), a u16
+  count, the points (i16 x, y), one node byte each as in 32-bit files and
+  the bounding box (four i16). Confirmed.
+- No page size was found; the drawing is centred on an A4 page, as the
+  other program shows it. Assumed.

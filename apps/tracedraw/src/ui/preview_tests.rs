@@ -525,7 +525,7 @@ fn fullscreen_reveals_nearby_objects_outside_the_editor_without_fitting_distant_
     let egui::ImageData::Color(image) = image;
     let x = ((230.0 - bounds.x0) * 4.0) as usize;
     let y = ((bounds.y1 - 190.0) * 4.0) as usize;
-    let color = image.pixels[y * image.size[0] + x];
+    let color = image.pixels()[y * image.resolution()[0] + x];
     assert!(
         color.r() > 200 && color.g() < 50 && color.b() < 50,
         "nearby object appears at the original scale: {color:?}"

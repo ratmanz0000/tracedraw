@@ -16,7 +16,7 @@ use crate::tools::Tool;
 use crate::ui::icons::Action;
 use crate::ui::menu_glyphs::Glyph;
 use crate::ui::propbar::Pic;
-use egui::{epaint, Atom, Color32, Id, Painter, Pos2, Rect, Response, Stroke, Ui, Vec2, Widget};
+use egui::{epaint, Atom, Color32, IdSalt, Painter, Pos2, Rect, Response, Stroke, Ui, Vec2, Widget};
 
 /// The pictures drawn here for buttons that had none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,8 +848,8 @@ pub fn extra_width(ui: &Ui, key: &str) -> f32 {
     }
 }
 
-fn icon_id(key: &str) -> Id {
-    Id::new(("btn_icon", key))
+fn icon_id(key: &str) -> IdSalt {
+    IdSalt::new(("btn_icon", key))
 }
 
 /// An `egui::Button` with the picture of its key before its text.

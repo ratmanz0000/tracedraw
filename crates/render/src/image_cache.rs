@@ -230,7 +230,25 @@ impl DecodeSlot {
             crate::edge_profile::hit();
             return done.clone();
         }
-        let _build = crate::edge_profile::timed(|s| &mut s.wait_us, || self.build.lock()).ok()?;
+        let _build = crate::edge_profile::timed(|s| &mut s.wait_us, || {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(stop) = cancel {
+                // Do not pin a cancelled frame behind another view's large PNG.
+                loop {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return None;
+                    }
+                    match self.build.try_lock() {
+                        Ok(guard) => return Some(guard),
+                        Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                }
+            }
+            self.build.lock().ok()
+        })?;
         if crate::is_cancelled(cancel) { return None; }
         if let Some(done) = self.get() {
             crate::edge_profile::hit();
@@ -239,9 +257,10 @@ impl DecodeSlot {
         let decoded = make();
         // A superseded view is not a failed image. The next live job
         // may decode the same source using the same slot.
-        if !crate::is_cancelled(cancel) {
-            let _ = self.ready.set(decoded.clone());
+        if crate::is_cancelled(cancel) {
+            return None;
         }
+        let _ = self.ready.set(decoded.clone());
         decoded
     }
 }
@@ -426,6 +445,15 @@ impl Cache {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn discard_oversized(&mut self, watched: &std::sync::Weak<DecodeSlot>) {
+        if self.oversized.as_ref().is_some_and(|(_, slot, _)| {
+            std::ptr::eq(watched.as_ptr(), Arc::as_ptr(slot))
+        }) {
+            self.oversized = None;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn oversized_wait(
         &mut self,
         watched: &std::sync::Weak<DecodeSlot>,
@@ -449,7 +477,8 @@ impl Cache {
 /// meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
-    let _ = std::thread::Builder::new()
+    let fallback = watched.clone();
+    if std::thread::Builder::new()
         .name("picture-keep".into())
         .spawn(move || loop {
             // A weak slot identifies this generation even when the same
@@ -457,7 +486,84 @@ fn forget_oversized_later(watched: std::sync::Weak<DecodeSlot>) {
             let wait = cache().oversized_wait(&watched, std::time::Instant::now());
             let Some(wait) = wait else { return };
             std::thread::sleep(wait);
-        });
+        })
+        .is_err()
+    {
+        cache().discard_oversized(&fallback);
+    }
+}
+
+// A camera change invalidates the output pixels, but not a source shared
+// by the next view. Never retain the document or a private copy of the image.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(super) struct PanSource {
+    started: std::sync::atomic::AtomicBool,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PanSource {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn can_prepare_source(pixels: u64, limit: usize, free: usize) -> bool {
+    (64_000_000..=192 * 1024 * 1024).contains(&pixels)
+        && pixels <= limit as u64 / 4
+        && pixels <= free.saturating_sub(256 << 20) as u64 / 16
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PanSource {
+    pub(super) fn prepare(&self, png: &SharedBytes, w: u32, h: u32) {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                BUSY.store(false, Relaxed);
+            }
+        }
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels < 64_000_000 || self.started.load(Relaxed)
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+            || png.get(16..20) != Some(w.to_be_bytes().as_slice())
+            || png.get(20..24) != Some(h.to_be_bytes().as_slice())
+        {
+            return;
+        }
+        let Some((phys, commit, _)) = system_budget_recent() else { return };
+        let limit = budget();
+        if !can_prepare_source(pixels, limit, phys.min(commit)) || BUSY.swap(true, Relaxed) {
+            return;
+        }
+        let guard = Guard;
+        if self.started.swap(true, Relaxed) {
+            return;
+        }
+        if cache().map.get(&(png.buffer_id(), 0)).is_some_and(|e| e.slot.get().is_some()) {
+            return;
+        }
+        let source = png.clone();
+        let stop = Arc::clone(&self.stop);
+        if std::thread::Builder::new().name("pan-source".into()).spawn(move || {
+            let _permit = guard;
+            let start = std::time::Instant::now();
+            let ready = decode_in_with_handoff(&source, limit, Some(&stop), false).is_some();
+            log::info!(target: "tracedraw::edge_trace",
+                "pan source={} ready={ready} elapsed_us={}", source.buffer_id(), start.elapsed().as_micros());
+        }).is_err() {
+            self.started.store(false, Relaxed);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn prefer_full_source(png: &SharedBytes, pixels: u64) -> bool {
+    pixels <= budget() as u64 / 4 || cache().map.contains_key(&(png.buffer_id(), 0))
 }
 
 fn cache() -> std::sync::MutexGuard<'static, Cache> {
@@ -472,7 +578,10 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 /// memory goes back, #5513). A picture still being drawn keeps its own
 /// copy until it is done.
 pub(crate) fn clear() {
-    *cache() = Cache::default();
+    // Release the pixel buffers after the mutex guards have gone away.
+    let _stale = std::mem::take(&mut *cache());
+    #[cfg(not(target_arch = "wasm32"))]
+    let _handoff = HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 // Keep identity and level separate so hash collisions cannot alias images.
@@ -612,14 +721,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
             return decode_adam7_mip(&mut reader, color, depth, level, cancel);
         }
         let (w, h) = reader.info().size();
-        let (mut ow, mut oh) = (w, h);
-        let mut stages = Vec::new();
-        for _ in 0..level {
-            if ow == 1 && oh == 1 { break; }
-            ow = ow.div_ceil(2);
-            oh = oh.div_ceil(2);
-            stages.push(MipRows::default());
-        }
+        let (ow, oh, mut stages) = mip_stages(w, h, level);
         let size = tiny_skia::IntSize::from_wh(ow, oh)?;
         let stride = (w as usize).checked_mul(4)?;
         let len = (ow as usize).checked_mul(oh as usize)?.checked_mul(4)?;
@@ -645,14 +747,7 @@ fn decode_png_at_level(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool, lev
                 append(reduced)?;
             }
         }
-        for i in 0..stages.len() {
-            let (stage, rest) = stages[i..].split_first_mut()?;
-            while let Some(reduced) = stage.finish_next() {
-                if let Some(reduced) = mip_cascade(reduced, rest) {
-                    append(reduced)?;
-                }
-            }
-        }
+        finish_mips(&mut stages, append, Some(cancel))?;
         reader.finish().ok()?;
         return (output.len() == len).then(|| Pixmap::from_vec(output, size))?;
     }
@@ -850,6 +945,34 @@ fn rgba8_row(src: &[u8], dst: &mut [u8], color: png::ColorType) -> Option<()> {
     Some(())
 }
 
+fn mip_stages(mut w: u32, mut h: u32, levels: u32) -> (u32, u32, Vec<MipRows>) {
+    let mut stages = Vec::with_capacity(levels as usize);
+    for _ in 0..levels {
+        if w == 1 && h == 1 { break; }
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+        stages.push(MipRows::default());
+    }
+    (w, h, stages)
+}
+
+fn finish_mips(
+    stages: &mut [MipRows],
+    mut append: impl FnMut(&[u8]) -> Option<()>,
+    cancel: Cancel<'_>,
+) -> Option<()> {
+    for i in 0..stages.len() {
+        if crate::is_cancelled(cancel) { return None; }
+        let (stage, rest) = stages[i..].split_first_mut()?;
+        while let Some(reduced) = stage.finish_next() {
+            if let Some(reduced) = mip_cascade(reduced, rest) {
+                append(reduced)?;
+            }
+        }
+    }
+    Some(())
+}
+
 /// Pass a row of pixels through the mip stages that are still taking input.
 /// The final row borrows the last stage's work buffer (or the input at level 0).
 pub(crate) fn mip_cascade<'a>(mut row: &'a [u8], stages: &'a mut [MipRows]) -> Option<&'a [u8]> {
@@ -974,6 +1097,9 @@ fn made_once(
     retain_oversized: bool,
     make: impl FnOnce() -> Option<Arc<Pixmap>>,
 ) -> Option<Arc<Pixmap>> {
+    if crate::is_cancelled(cancel) {
+        return None;
+    }
     let slot = cache().slot(key);
     if let Some(done) = slot.get() {
         crate::edge_profile::hit();
@@ -988,7 +1114,8 @@ fn made_once(
     };
     #[cfg(not(target_arch = "wasm32"))]
     let watched = Arc::downgrade(&slot);
-    if cache().finish_decode(key, slot, budget, headroom) {
+    let keep = cache().finish_decode(key, slot, budget, headroom);
+    if keep {
         #[cfg(not(target_arch = "wasm32"))]
         forget_oversized_later(watched);
     }
@@ -1238,12 +1365,11 @@ fn decode_level_in(png: &SharedBytes, level: u32, budget: usize, cancel: Cancel<
                     Some((finer, image))
                 })
             };
-            if let Some((finer, mut image)) = cached {
-                for _ in finer..level {
-                    if image.width() == 1 && image.height() == 1 { break; }
-                    image = Arc::new(crate::edge_profile::timed(|s| &mut s.mip_us, || halve_until(&image, cancel))?);
-                }
-                return Some(image);
+            if let Some((finer, image)) = cached {
+                if image.width() == 1 && image.height() == 1 { return Some(image); }
+                return crate::edge_profile::timed(|s| &mut s.mip_us, || {
+                    reduce_cached(&image, level - finer, cancel).map(Arc::new)
+                });
             }
             static NEVER_CANCEL: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -1300,7 +1426,7 @@ pub(crate) fn decode_level_shown(png: &SharedBytes, level: u32, screen: bool) ->
 pub(crate) fn decode_level_sharpened(png: &SharedBytes, level: u32, sharpened: bool, cancel: Cancel<'_>) -> Option<Arc<Pixmap>> {
     let level = level.min(MAX_LEVEL);
     if level == 0 || !sharpened {
-        return decode_level(png, level);
+        return decode_level_in(png, level, budget(), cancel);
     }
     let budget = budget();
     made_once((png.buffer_id(), MAX_LEVEL + level), budget, cancel, false, || {
@@ -1656,6 +1782,47 @@ pub(crate) fn halve(src: &Pixmap) -> Option<Pixmap> {
     halve_until(src, None)
 }
 
+// A warm zoom jump only publishes its final level. Stream the skipped
+// levels through the same row filters as a cold decode.
+fn reduce_cached(src: &Pixmap, levels: u32, cancel: Cancel<'_>) -> Option<Pixmap> {
+    if crate::is_cancelled(cancel) { return None; }
+    if levels == 1 { return halve_until(src, cancel); }
+    let (w, h, mut stages) = mip_stages(src.width(), src.height(), levels);
+    let mut out = try_rgba_pixmap(w, h)?;
+    let mut dest = out.data_mut().chunks_exact_mut(w as usize * 4);
+    let mut append = |row: &[u8]| {
+        dest.next()?.copy_from_slice(row);
+        Some(())
+    };
+    for row in src.data().chunks_exact(src.width() as usize * 4) {
+        if crate::is_cancelled(cancel) { return None; }
+        if let Some(reduced) = mip_cascade(row, &mut stages) { append(reduced)?; }
+    }
+    finish_mips(&mut stages, append, cancel)?;
+    if dest.next().is_some() { return None; }
+    Some(out)
+}
+
+#[test]
+fn warm_zoom_jumps_match_each_intermediate_filter() {
+    for (w, h) in [(1, 17), (19, 1), (31, 23), (64, 32)] {
+        let mut src = Pixmap::new(w, h).unwrap();
+        for (i, p) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = (i * 47) as u8;
+            p.copy_from_slice(&[a, a / 2, a / 3, a]);
+        }
+        let mut expected = src.clone();
+        for level in 1..=MAX_LEVEL {
+            expected = halve(&expected).unwrap();
+            let actual = reduce_cached(&src, level, None).unwrap();
+            assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()));
+            assert_eq!(actual.data(), expected.data(), "{w}x{h}, level {level}");
+        }
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert!(reduce_cached(&src, 3, Some(&stop)).is_none());
+    }
+}
+
 fn halve_until(src: &Pixmap, cancel: Cancel<'_>) -> Option<Pixmap> {
     let mut out = try_rgba_pixmap(src.width().div_ceil(2), src.height().div_ceil(2))?;
     let stride = out.width() as usize * 4;
@@ -1761,6 +1928,45 @@ fn cancellable_png_matches_normal_rgba_and_can_stop() {
 
 #[cfg(test)]
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn pan_source_obeys_headroom_and_lives_until_page_drop() {
+    let pixels = 144_000_000;
+    assert!(can_prepare_source(pixels, 600 << 20, 3000 << 20));
+    assert!(!can_prepare_source(pixels, 512 << 20, 3000 << 20));
+    assert!(!can_prepare_source(pixels, 600 << 20, 2048 << 20));
+    assert!(!can_prepare_source(u64::MAX, usize::MAX, usize::MAX));
+    let page = PanSource::default();
+    let stop = page.stop.clone();
+    assert!(!crate::is_cancelled(Some(&stop)));
+    drop(page);
+    assert!(crate::is_cancelled(Some(&stop)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cancelled_waiter_leaves_the_source_builder_alone() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let slot = Arc::new(DecodeSlot::default());
+    let guard = slot.build.lock().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = slot.clone();
+    let cancel = stop.clone();
+    let thread = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        assert!(other.load(Some(&cancel), || panic!("should not build")).is_none());
+        tx.send(()).unwrap();
+    });
+    rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    stop.store(true, Ordering::Relaxed);
+    rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    drop(guard);
+    thread.join().unwrap();
+    assert!(slot.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
+}
+
+#[test]
 fn cancelled_decode_does_not_poison_shared_slot() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let cancel = AtomicBool::new(false);
@@ -1768,6 +1974,12 @@ fn cancelled_decode_does_not_poison_shared_slot() {
     assert!(slot.load(Some(&cancel), || {
         cancel.store(true, Ordering::Relaxed);
         None
+    }).is_none());
+    assert!(slot.get().is_none());
+    cancel.store(false, Ordering::Relaxed);
+    assert!(slot.load(Some(&cancel), || {
+        cancel.store(true, Ordering::Relaxed);
+        Pixmap::new(1, 1).map(Arc::new)
     }).is_none());
     assert!(slot.get().is_none());
     assert!(slot.load(None, || Pixmap::new(1, 1).map(Arc::new)).is_some());
@@ -1886,10 +2098,15 @@ mod tests {
         };
         assert_eq!(cache.oversized_wait(&watched, now), Some(OVERSIZED_KEPT));
         cache.oversized = Some((key, replacement.clone(), now));
+        cache.discard_oversized(&watched);
+        assert!(cache.oversized.is_some());
         let expired = now + OVERSIZED_KEPT;
         assert_eq!(cache.oversized_wait(&watched, expired), None);
         assert!(cache.oversized.is_some());
         assert_eq!(cache.oversized_wait(&Arc::downgrade(&replacement), expired), None);
+        assert!(cache.oversized.is_none());
+        cache.oversized = Some((key, replacement.clone(), now));
+        cache.discard_oversized(&Arc::downgrade(&replacement));
         assert!(cache.oversized.is_none());
     }
 
@@ -1965,6 +2182,17 @@ mod tests {
         let before = decodes_of(&a);
         decode(&a).expect("decoded again");
         assert_eq!(decodes_of(&a), before + 1);
+    }
+
+    #[test]
+    fn cancelled_views_skip_cached_image_levels() {
+        let source = png(17, 19, 77);
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        for (level, sharpened) in [(0, true), (1, false), (1, true)] {
+            let live = decode_level_sharpened(&source, level, sharpened, None);
+            assert!(live.is_some());
+            assert!(decode_level_sharpened(&source, level, sharpened, Some(&cancelled)).is_none());
+        }
     }
 
     fn png(w: u32, h: u32, shade: u8) -> SharedBytes {

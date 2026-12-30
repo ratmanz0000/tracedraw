@@ -9,7 +9,7 @@ mod page_range_tests;
 fn doc_with(shapes: Vec<Shape>) -> Document {
     let mut doc = Document::new("w", Size::new(200.0, 100.0));
     doc.pages[0].layers[0].name = "Ink".into();
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc
 }
 
@@ -81,7 +81,7 @@ fn rectangle_ellipse_curve_and_text_round_trip() {
     t.fill = Fill::Solid(Color::rgb8(0, 128, 0));
     t.stroke = None;
     doc.pages[0].layers[0].name = "Ink".into();
-    doc.pages[0].layers[0].shapes = vec![r, e, c, t];
+    doc.pages[0].layers[0].shapes = vec![r, e, c, t].into();
     doc.set_ids(ids);
     for v in versions() {
         shapes_round_trip(&doc, v);
@@ -117,10 +117,13 @@ fn shapes_round_trip(doc: &Document, v: u16) {
         let page = shapes[0].page_corners().expect("corners");
         assert!(page.radii.iter().all(|r| (r - 2.0).abs() < 0.01), "{v}: {page:?}");
     } else {
-        // Versions 15 to 20 write rectangles as the curve they draw.
+        // Versions 15 to 20 write rectangles as the curve they draw; the
+        // package's own member names it as the rectangle it was (#7117).
+        // Its corners can be rounded again: it knows their radius.
         assert!(
-            matches!(shapes[0].kind, ShapeKind::Path { closed: true, .. }),
-            "{v}"
+            matches!(shapes[0].kind, ShapeKind::Rect { radius, .. } if (radius - 2.0).abs() < 0.01),
+            "{v}: {:?}",
+            shapes[0].kind
         );
         let area = shapes[0].page_path().area().abs();
         let rounded = 50.0 * 30.0 - (4.0 - std::f64::consts::PI) * 4.0;
@@ -235,7 +238,7 @@ fn groups_bitmaps_and_several_pages_round_trip() {
     );
     bm.fill = Fill::None;
     bm.stroke = None;
-    doc.pages[0].layers[0].shapes = vec![g, bm];
+    doc.pages[0].layers[0].shapes = vec![g, bm].into();
     let pid = ids.page();
     let lid = ids.layer();
     let mut second = Page {
@@ -371,7 +374,7 @@ fn a_clipped_bitmap_round_trips_as_a_crop_path() {
     );
     pc.fill = Fill::None;
     pc.stroke = None;
-    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.pages[0].layers[0].shapes = vec![pc].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -494,7 +497,7 @@ fn triangle_container_survives_saving(filled: bool) {
             contents: vec![bm],
         },
     );
-    doc.pages[0].layers[0].shapes = vec![before, pc];
+    doc.pages[0].layers[0].shapes = vec![before, pc].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -595,7 +598,7 @@ fn a_scaled_picture_in_a_frame_agrees_with_its_image() {
             contents: vec![bm],
         },
     );
-    doc.pages[0].layers[0].shapes = vec![label, pc];
+    doc.pages[0].layers[0].shapes = vec![label, pc].into();
     doc.set_ids(ids);
     for v in versions() {
         // The checker runs on every file written here, with the pixel
@@ -650,7 +653,7 @@ fn written_files_survive_mutation() {
         },
     );
     r.fill = Fill::Solid(Color::BLACK);
-    doc.pages[0].layers[0].shapes = vec![r];
+    doc.pages[0].layers[0].shapes = vec![r].into();
     doc.set_ids(ids);
     for v in [7, 12, 13, 15, 21] {
         let bytes = document_to_cdr_version(&doc, v);
@@ -687,7 +690,7 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
         s.fill = Fill::Solid(Color::BLACK);
         shapes.push(s);
     }
-    doc.pages[0].layers[0].shapes = shapes.clone();
+    doc.pages[0].layers[0].shapes = shapes.clone().into();
     doc.set_ids(ids);
     for v in versions() {
         let (back, rep) =
@@ -714,6 +717,11 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
             let page = read[1].page_corners().expect("corners");
             assert!((page.radii[Corners::TOP_LEFT] - 8.0).abs() < 0.01, "{v}: {page:?}");
             assert!((page.radii[Corners::BOTTOM_RIGHT] - 2.0).abs() < 0.01, "{v}: {page:?}");
+        } else if v >= 14 {
+            // The package's own member names the curves as the
+            // rectangles they were (#7117).
+            assert!(matches!(read[0].kind, ShapeKind::Rect { .. }), "{v}");
+            assert!(matches!(read[1].kind, ShapeKind::Rect { .. }), "{v}");
         } else {
             assert!(matches!(read[0].kind, ShapeKind::Path { closed: true, .. }));
             assert!(matches!(read[1].kind, ShapeKind::Path { closed: true, .. }));
@@ -739,7 +747,9 @@ fn corners_one_radius_cannot_hold_are_written_as_curves_and_stretched_fixed_ones
             let page = read[3].page_corners().expect("corners");
             assert!(page.radii.iter().all(|r| (r - 3.0).abs() < 0.01), "{v}");
         } else {
-            assert!(matches!(read[2].kind, ShapeKind::Path { closed: true, .. }));
+            // A curve in the file; the package's own member names it as
+            // the rectangle it was (#7117).
+            assert!(matches!(read[2].kind, ShapeKind::Rect { .. }), "{v}");
             if v >= 21 {
                 // Fixed corners on an evenly scaled rectangle: 3 mm on the page.
                 let page = read[3].page_corners().expect("corners");
@@ -773,7 +783,7 @@ fn corners_past_half_the_shorter_side_are_written_as_drawn() {
         s.fill = Fill::Solid(Color::BLACK);
         shapes.push(s);
     }
-    doc.pages[0].layers[0].shapes = shapes.clone();
+    doc.pages[0].layers[0].shapes = shapes.clone().into();
     doc.set_ids(ids);
     let pi = std::f64::consts::PI;
     let tab_area = 8000.0 - (4.0 - pi) / 4.0 * (100.0 + 6400.0);
@@ -826,7 +836,7 @@ fn complex_stars_are_written_as_curves() {
         },
     );
     star.fill = Fill::Solid(Color::BLACK);
-    doc.pages[0].layers[0].shapes = vec![star.clone()];
+    doc.pages[0].layers[0].shapes = vec![star.clone()].into();
     doc.set_ids(ids);
     for v in [7, 12, 16, 22] {
         complex_star_reads_back(&doc, &star, v);
@@ -852,7 +862,7 @@ fn inverted_stars_are_written_as_the_curves_they_draw() {
         },
     );
     star.fill = Fill::Solid(Color::BLACK);
-    doc.pages[0].layers[0].shapes = vec![star.clone()];
+    doc.pages[0].layers[0].shapes = vec![star.clone()].into();
     doc.set_ids(ids);
     let points = |s: &Shape| -> Vec<Point> {
         s.page_path()
@@ -949,7 +959,7 @@ fn runs_lines_and_alignment_round_trip() {
             TextAlign::Right,
         ),
     ];
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     for v in versions() {
         let (back, rep) =
@@ -992,7 +1002,7 @@ fn range_kerning_and_capitals_round_trip() {
     let mut small = TextSpan::new("small", "Arial", 20.0);
     small.set_feature("smcp", Some(true));
     doc.pages[0].layers[0].shapes =
-        vec![text_shape(&mut ids, vec![tight, caps, small], TextAlign::Left)];
+        vec![text_shape(&mut ids, vec![tight, caps, small], TextAlign::Left)].into();
     doc.set_ids(ids);
     for v in versions().into_iter().filter(|v| *v >= 16) {
         let (back, rep) =
@@ -1029,7 +1039,7 @@ fn a_line_break_inside_a_paragraph_round_trips() {
         &mut ids,
         vec![TextSpan::new("oné\u{2028}two\nthree", "Arial", 12.0)],
         TextAlign::Left,
-    )];
+    )].into();
     doc.set_ids(ids);
     for v in versions() {
         let (back, rep) =
@@ -1044,6 +1054,48 @@ fn a_line_break_inside_a_paragraph_round_trips() {
             "oné\ntwo\nthree"
         };
         assert_eq!(text, want, "{v}: {spans:?}");
+    }
+}
+
+/// A run's baseline shift, horizontal shift and angle, and the text's
+/// character and word spacing, survive saving from version 16: they went
+/// out as 0 and as the defaults (#6940, #6942, #6938).
+#[test]
+fn character_shifts_angles_and_spacings_round_trip_from_version_16() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut raised = TextSpan::new(".99", "Arial", 12.0);
+    raised.baseline_shift_pt = 4.5;
+    let mut turned = TextSpan::new("x", "Arial", 12.0);
+    turned.angle_deg = 10.0;
+    turned.offset_x_pct = 20.0;
+    let mut t = text_shape(
+        &mut ids,
+        vec![TextSpan::new("Price $18", "Arial", 12.0), raised, turned],
+        TextAlign::Left,
+    );
+    if let ShapeKind::Text { para, .. } = &mut t.kind {
+        para.char_spacing_pct = 12.0;
+        para.word_spacing_pct = 130.0;
+    }
+    doc.pages[0].layers[0].shapes = vec![t].into();
+    doc.set_ids(ids);
+    for v in versions().filter(|v| *v >= 16) {
+        let (back, rep) =
+            crate::open_bytes(&document_to_cdr_version(&doc, v), "back").expect("reads back");
+        let ShapeKind::Text { spans, para, .. } = &back.pages[0].layers[0].shapes[0].kind else {
+            panic!("{v}: {:?}", rep.warnings);
+        };
+        let of = |text: &str| spans.iter().find(|s| s.text == text).cloned();
+        let raised = of(".99").unwrap_or_else(|| panic!("{v}: {spans:?}"));
+        assert!((raised.baseline_shift_pt - 4.5).abs() < 0.1, "{v}: {raised:?}");
+        let turned = of("x").unwrap_or_else(|| panic!("{v}: {spans:?}"));
+        assert!((turned.angle_deg - 10.0).abs() < 1e-3, "{v}: {turned:?}");
+        assert!((turned.offset_x_pct - 20.0).abs() < 1e-6, "{v}: {turned:?}");
+        let plain = of("Price $18").unwrap_or_else(|| panic!("{v}: {spans:?}"));
+        assert!(plain.baseline_shift_pt.abs() < 1e-9 && plain.angle_deg.abs() < 1e-9);
+        assert!((para.char_spacing_pct - 12.0).abs() < 1e-6, "{v}: {para:?}");
+        assert!((para.word_spacing_pct - 130.0).abs() < 1e-6, "{v}: {para:?}");
     }
 }
 
@@ -1064,7 +1116,7 @@ fn paragraph_alignments_round_trip() {
     tracedraw_core::paragraphs::edit_paragraph_formats(&mut t.kind, Some((14, 14)), |f| {
         f.align = TextAlign::Right
     });
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     for v in versions() {
         let (back, rep) =
@@ -1104,7 +1156,7 @@ fn paragraph_line_spacing_round_trips_from_version_16() {
     tracedraw_core::paragraphs::edit_paragraph_formats(&mut t.kind, Some((5, 5)), |f| {
         f.leading_pct = 150.0
     });
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     for v in versions().filter(|v| *v >= 16) {
         let (back, _) =
@@ -1155,7 +1207,7 @@ fn line_spacing_goes_out_as_the_distance_between_baselines() {
         para.leading_unit = LeadingUnit::PercentCharHeight;
         para.leading_pct = 88.0;
     }
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     let previews = Previews {
         fonts: vec![FontFace {
@@ -1218,7 +1270,7 @@ fn text_on_a_path_is_written_as_its_outline() {
             ..Default::default()
         });
     }
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     for v in [7, 15, 21] {
         let mut bytes = document_to_cdr_version(&doc, v);
@@ -1286,7 +1338,7 @@ fn files_are_laid_out_as_the_versions_have_them() {
         vec![TextSpan::new("Hi", "Arial", 12.0)],
         TextAlign::Left,
     );
-    doc.pages[0].layers[0].shapes = vec![r, t];
+    doc.pages[0].layers[0].shapes = vec![r, t].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -1306,14 +1358,21 @@ fn files_are_laid_out_as_the_versions_have_them() {
             if v < 16 {
                 // The RIFF stream first and stored; without pictures the
                 // summary, names and link list follow.
+                // Version 15 names its rectangle, written as a curve, in
+                // the member of its own (#7117).
+                let own: &[&str] = if v == 15 { &[crate::kept_effects::MEMBER] } else { &[] };
                 assert_eq!(
                     names,
                     [
-                        "content/riffData.cdr",
-                        "metadata/metadata.xml",
-                        "metadata/textinfo.xml",
-                        "links.xml"
-                    ],
+                        &[
+                            "content/riffData.cdr",
+                            "metadata/metadata.xml",
+                            "metadata/textinfo.xml",
+                            "links.xml"
+                        ][..],
+                        own
+                    ]
+                    .concat(),
                     "{v}"
                 );
             } else {
@@ -1962,7 +2021,7 @@ fn objects_of_versions_7_to_15_carry_argument_19170() {
         vec![TextSpan::new("Hi", "Arial", 12.0)],
         TextAlign::Left,
     );
-    doc.pages[0].layers[0].shapes = vec![r, t];
+    doc.pages[0].layers[0].shapes = vec![r, t].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2073,7 +2132,7 @@ fn chosen_node_types_round_trip_in_the_continuity_bits() {
     );
     assert_eq!(nodes::node_type(&p, 1), NodeType::Symmetrical);
     c.node_types = [(1, NodeType::Cusp), (2, NodeType::Smooth)].into();
-    doc.pages[0].layers[0].shapes = vec![c];
+    doc.pages[0].layers[0].shapes = vec![c].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2125,7 +2184,7 @@ fn a_nonzero_curve_without_overlaps_keeps_its_node_types() {
     c.fill = Fill::Solid(Color::BLACK);
     c.fill_rule = FillRule::NonZero;
     c.node_types = [(1, NodeType::Smooth)].into();
-    doc.pages[0].layers[0].shapes = vec![c];
+    doc.pages[0].layers[0].shapes = vec![c].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2154,7 +2213,7 @@ fn version_16_and_later_files_are_a_complete_package() {
         },
     );
     r.name = Some("Logo <main>".into());
-    doc.pages[0].layers[0].shapes = vec![r];
+    doc.pages[0].layers[0].shapes = vec![r].into();
     doc.set_ids(ids);
     let png = Png {
         data: vec![0x89, b'P', b'N', b'G'],
@@ -2251,7 +2310,7 @@ fn fills_of_turned_objects_keep_their_angle_on_the_page() {
         s.stroke = None;
         shapes.push(s);
     }
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     let want = [59.5, -30.5, 10.0, 120.0];
     for v in versions() {
@@ -2321,7 +2380,7 @@ fn every_version_writes_what_files_of_that_version_hold() {
             corners: None,
         },
     );
-    doc.pages[0].layers[0].shapes = vec![r];
+    doc.pages[0].layers[0].shapes = vec![r].into();
     doc.set_ids(ids);
     // A 2 x 1 picture: red then blue.
     let mut pm = tiny_skia::Pixmap::new(2, 1).expect("pixmap");
@@ -2428,7 +2487,7 @@ fn riff_streams_are_compressed_and_end_with_a_summary() {
             corners: None,
         },
     );
-    doc.pages[0].layers[0].shapes = vec![r];
+    doc.pages[0].layers[0].shapes = vec![r].into();
     doc.set_ids(ids);
     for v in versions().into_iter().filter(|v| *v < 16) {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2606,7 +2665,7 @@ fn an_rgb_drawing_is_saved_as_an_rgb_document() {
             contents: vec![inside],
         },
     );
-    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.pages[0].layers[0].shapes = vec![pc].into();
     doc.set_ids(ids);
     for (mode, model) in [
         (PrimaryColorMode::Rgb, "<ColorModel>Rgb</ColorModel>"),
@@ -2766,7 +2825,7 @@ fn a_line_of_no_length_alone_is_kept() {
         },
     );
     line.stroke = Some(Stroke::new(Color::BLACK, 0.2));
-    doc.pages[0].layers[0].shapes = vec![dot, line];
+    doc.pages[0].layers[0].shapes = vec![dot, line].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2835,7 +2894,7 @@ fn subpaths_back_at_their_start_close_on_their_last_node() {
             closed: true,
         },
     );
-    doc.pages[0].layers[0].shapes = vec![c];
+    doc.pages[0].layers[0].shapes = vec![c].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2933,7 +2992,7 @@ fn gradient_options_are_written_as_the_closest_plain_gradient() {
         shape_with(shaped),
         shape_with(plain.clone()),
     ];
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     for v in [7u16, 13, 17] {
         let bytes = document_to_cdr_version(&doc, v);
@@ -2985,6 +3044,38 @@ fn records_of_versions_13_to_20_are_the_version_21_one_with_two_blocks() {
         assert_eq!(&r[877..890], &r21[869..882], "{v}");
         assert_eq!(&r[1261..], &r21[882..], "{v}");
     }
+}
+
+/// #6868: a drawing in inches names inches as its ruler units in the
+/// configuration record of every version, where the record of a metric
+/// drawing names millimetres, and changes nothing else but the version
+/// 13 to 20 scales of an inch drawing.
+#[test]
+fn a_drawing_in_inches_names_inches_as_its_ruler_units() {
+    let u16_at = |r: &[u8], at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
+    for v in 7u16..=NEWEST_VERSION {
+        let mm = mcfg_with_units(Ver(v), 215.9, 279.4, false);
+        let inch = mcfg_with_units(Ver(v), 215.9, 279.4, true);
+        assert_eq!(mm, mcfg(Ver(v), 215.9, 279.4), "{v}");
+        assert_eq!(mm.len(), inch.len(), "{v}");
+        let at = match v {
+            7 => 64,
+            8 => 48,
+            9..=11 => 416,
+            _ => 704,
+        };
+        assert_eq!((u16_at(&mm, at), u16_at(&mm, at + 2)), (2, 2), "{v}: millimetres");
+        assert_eq!((u16_at(&inch, at), u16_at(&inch, at + 2)), (1, 1), "{v}: inches");
+        let changed: Vec<usize> = (0..mm.len()).filter(|&i| mm[i] != inch[i]).collect();
+        let scales = changed.iter().filter(|&&i| i != at && i != at + 2).count();
+        match v {
+            // The two scales: 1000 (e8 03) becomes 2540 (ec 09).
+            13..=20 => assert_eq!(scales, 4, "{v}: {changed:?}"),
+            _ => assert_eq!(scales, 0, "{v}: {changed:?}"),
+        }
+    }
+    let r13 = mcfg_with_units(Ver(13), 215.9, 279.4, true);
+    assert_eq!(&r13[869..877], &[0xec, 9, 0, 0, 0xec, 9, 0, 0]);
 }
 
 #[test]
@@ -3085,7 +3176,7 @@ fn graded_transparency_is_written_as_a_gradient_from_16() {
         merge: tracedraw_core::live::MergeMode::Normal,
         target: 2,
     });
-    doc.pages[0].layers[0].shapes = vec![r];
+    doc.pages[0].layers[0].shapes = vec![r].into();
     doc.set_ids(ids);
     // Before version 13 the mean opacity; from 16 the gradient itself.
     let bytes = document_to_cdr_version(&doc, 12);
@@ -3146,7 +3237,7 @@ fn a_clip_frame_keeps_its_fill_under_and_outline_over_the_contents() {
             contents: vec![inside],
         },
     );
-    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.pages[0].layers[0].shapes = vec![pc].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -3235,7 +3326,7 @@ fn clip_frames_go_out_as_clip_containers_from_version_11() {
     );
     pc.name = Some("photo".into());
     pc.transform = Affine::translate((5.0, 0.0));
-    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.pages[0].layers[0].shapes = vec![pc].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -3401,7 +3492,7 @@ fn clip_groups_hold_their_number_plus_one_after_text_and_other_clips() {
             },
         ));
     }
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     for v in versions().into_iter().filter(|v| *v >= 11) {
         let bytes = document_to_cdr_version(&doc, v);
@@ -3692,16 +3783,16 @@ fn layer_state_and_hidden_layer_objects_are_kept_from_version_16() {
         r.fill = Fill::Solid(Color::rgb8(255, 0, 0));
         r
     };
-    doc.pages[0].layers[0].shapes = vec![shape(&mut ids, 10.0)];
+    doc.pages[0].layers[0].shapes = vec![shape(&mut ids, 10.0)].into();
     let mut hidden = Layer::new(ids.layer(), "Hidden");
     hidden.visible = false;
-    hidden.shapes = vec![shape(&mut ids, 40.0), shape(&mut ids, 70.0)];
+    hidden.shapes = vec![shape(&mut ids, 40.0), shape(&mut ids, 70.0)].into();
     let mut locked = Layer::new(ids.layer(), "Locked");
     locked.locked = true;
-    locked.shapes = vec![shape(&mut ids, 100.0)];
+    locked.shapes = vec![shape(&mut ids, 100.0)].into();
     let mut no_print = Layer::new(ids.layer(), "No print");
     no_print.printable = false;
-    no_print.shapes = vec![shape(&mut ids, 130.0)];
+    no_print.shapes = vec![shape(&mut ids, 130.0)].into();
     doc.pages[0].layers.extend([hidden, locked, no_print]);
     doc.set_ids(ids);
     for v in versions() {
@@ -4920,7 +5011,7 @@ fn version_8_style_tables_have_no_set11() {
         vec![TextSpan::new("Plain ", "Arial", 18.0), red],
         TextAlign::Left,
     )];
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     let bytes = document_to_cdr_version(&doc, 8);
     let (_, tree, riff) = chunk_ids(&bytes);
@@ -4988,7 +5079,7 @@ fn faces_named_with_their_weight_round_trip() {
         text_shape(&mut ids, vec![semi], TextAlign::Left),
         text_shape(&mut ids, vec![black], TextAlign::Left),
     ];
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     // Written as the family at the weight's code, as the version 19
     // file of #624 has it; bold text and plain families keep theirs.
@@ -5267,11 +5358,11 @@ fn text_blend(steps: u32, end_below: bool) -> Document {
             ..Default::default()
         },
     });
-    doc.pages[0].layers[0].shapes = if end_below {
+    doc.pages[0].layers[0].shapes = (if end_below {
         vec![end, start]
     } else {
         vec![start, end]
-    };
+    }).into();
     doc.set_ids(ids);
     doc
 }
@@ -5612,7 +5703,7 @@ fn a_blend_whose_end_is_its_own_goes_out_live_with_the_end_as_an_object() {
         end_id: None,
         options: Default::default(),
     });
-    doc.pages[0].layers[0].shapes = vec![start];
+    doc.pages[0].layers[0].shapes = vec![start].into();
     doc.set_ids(ids);
     for v in versions() {
         let (back, rep) =
@@ -5895,7 +5986,7 @@ fn single_run_colours_round_trip() {
     doc.pages[0].layers[0].shapes = vec![
         text_shape(&mut ids, vec![one], TextAlign::Left),
         text_shape(&mut ids, vec![a, b], TextAlign::Left),
-    ];
+    ].into();
     doc.set_ids(ids);
     let colour = |s: &Shape, i: usize| {
         let ShapeKind::Text { spans, .. } = &s.kind else {
@@ -5942,7 +6033,7 @@ fn character_outlines_round_trip() {
     doc.pages[0].layers[0].shapes = vec![
         text_shape(&mut ids, vec![whole], TextAlign::Left),
         text_shape(&mut ids, vec![plain, rimmed], TextAlign::Left),
-    ];
+    ].into();
     doc.set_ids(ids);
     let outline_at = |s: &Shape, i: usize| {
         let ShapeKind::Text { spans, .. } = &s.kind else {
@@ -6003,7 +6094,7 @@ fn object_text_outline_is_written_in_character_styles() {
     };
     *size = Some(Size::new(85.0, 35.0));
     frame.stroke = Some(Stroke::hairline(orange));
-    doc.pages[0].layers[0].shapes = vec![artist, frame];
+    doc.pages[0].layers[0].shapes = vec![artist, frame].into();
     doc.set_ids(ids);
     let previews = Previews { paragraph_frames: true, ..Default::default() };
 
@@ -6076,7 +6167,7 @@ fn character_outline_places_round_trip() {
         rim.position = place;
         let mut span = TextSpan::new("Outlined", "Arial", 40.0);
         span.outline = Some(rim.clone());
-        doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![span], TextAlign::Left)];
+        doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![span], TextAlign::Left)].into();
         doc.set_ids(ids);
         let code = crate::text::outline_position_code(place);
         let json = character_outline_json(Ver(24), Some(&rim));
@@ -6139,7 +6230,7 @@ fn runs_of_their_own_colour_name_their_font_as_the_paragraph_does() {
     a.fill = Some(red.clone());
     let mut b = TextSpan::new("Blue", "Selawik", 24.0);
     b.fill = Some(blue.clone());
-    doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![a, b], TextAlign::Left)];
+    doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![a, b], TextAlign::Left)].into();
     doc.set_ids(ids);
     let previews = Previews {
         fonts: vec![FontFace {
@@ -6382,7 +6473,7 @@ fn runs_of_their_own_colour_are_a_table_of_looks_marked_as_applying() {
             vec![TextSpan::new("One", "Arial", 24.0)],
             TextAlign::Left,
         ),
-    ];
+    ].into();
     doc.set_ids(ids);
     for v in OLDEST_VERSION..=NEWEST_VERSION {
         let bytes = document_to_cdr_version(&doc, v);
@@ -6496,7 +6587,7 @@ fn two_colours_name_the_embedded_font_as_one_colour_does() {
                 sp
             })
             .collect();
-        doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, spans, TextAlign::Left)];
+        doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, spans, TextAlign::Left)].into();
         doc.set_ids(ids);
         doc
     };
@@ -6565,7 +6656,7 @@ fn a_line_of_more_looks_than_records_stays_readable() {
             sp
         })
         .collect();
-    doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, spans, TextAlign::Left)];
+    doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, spans, TextAlign::Left)].into();
     doc.set_ids(ids);
     for v in [16, 21, 27] {
         let bytes = document_to_cdr_version(&doc, v);
@@ -6643,7 +6734,7 @@ fn check_reports_run_styles_marked_as_not_applying() {
     a.fill = Some(Fill::Solid(Color::rgb8(255, 0, 0)));
     let mut b = TextSpan::new("cd", "Arial", 24.0);
     b.fill = Some(Fill::Solid(Color::rgb8(0, 0, 255)));
-    doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![a, b], TextAlign::Left)];
+    doc.pages[0].layers[0].shapes = vec![text_shape(&mut ids, vec![a, b], TextAlign::Left)].into();
     doc.set_ids(ids);
     let bytes = document_to_cdr_version(&doc, 21);
     assert!(crate::check::check_bytes(&bytes)
@@ -6678,7 +6769,7 @@ fn a_run_record_of_no_marks_is_read_with_its_style_string() {
         &mut ids,
         vec![TextSpan::new("dkd", "Arial", 24.0)],
         TextAlign::Left,
-    )];
+    )].into();
     doc.set_ids(ids);
     let bytes = document_to_cdr_version(&doc, 21);
     let rec = txsm_records(&bytes).remove(0);
@@ -7140,7 +7231,7 @@ fn interop_document() -> Document {
         16.0,
         TextAlign::Center,
     ));
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     doc
 }
@@ -7569,7 +7660,7 @@ fn effect_rect(effects: Vec<tracedraw_core::live::Effect>) -> Document {
     r.fill = Fill::Solid(Color::rgb8(255, 0, 0));
     r.stroke = None;
     r.effects = effects;
-    doc.pages[0].layers[0].shapes = vec![r];
+    doc.pages[0].layers[0].shapes = vec![r].into();
     doc.set_ids(ids);
     doc
 }
@@ -7863,7 +7954,7 @@ fn a_kept_effect_in_a_group_comes_back_and_a_moved_one_stays_drawn() {
         },
     );
     group.transform = Affine::translate((5.0, 5.0));
-    doc.pages[0].layers[0].shapes = vec![group];
+    doc.pages[0].layers[0].shapes = vec![group].into();
     doc.set_ids(ids);
     let bytes = document_to_cdr_version(&doc, 27);
     let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
@@ -7972,7 +8063,7 @@ fn drop_shadows_survive_saving_in_every_version() {
     );
     ellipse.fill = Fill::Solid(Color::rgb8(0, 160, 0));
     ellipse.shadow = Some(shadow);
-    doc.pages[0].layers[0].shapes = vec![group, ellipse];
+    doc.pages[0].layers[0].shapes = vec![group, ellipse].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -8050,7 +8141,7 @@ fn master_layer_objects_are_written_on_every_page_in_their_order() {
     };
     let mut doc = doc_with(Vec::new());
     let mut ids = doc.ids().clone();
-    doc.pages[0].layers[0].shapes = vec![square(&mut ids, 0.0)];
+    doc.pages[0].layers[0].shapes = vec![square(&mut ids, 0.0)].into();
     let mut second = Page {
         id: ids.page(),
         name: "Two".into(),
@@ -8059,12 +8150,12 @@ fn master_layer_objects_are_written_on_every_page_in_their_order() {
         guides: Vec::new(),
         background: None,
     };
-    second.layers[0].shapes = vec![square(&mut ids, 20.0)];
+    second.layers[0].shapes = vec![square(&mut ids, 20.0)].into();
     doc.pages.push(second);
     let mut under = Layer::master(ids.layer(), "Under", tracedraw_core::MasterScope::All);
-    under.shapes = vec![square(&mut ids, 40.0)];
+    under.shapes = vec![square(&mut ids, 40.0)].into();
     let mut over = Layer::master(ids.layer(), "Over", tracedraw_core::MasterScope::All);
-    over.shapes = vec![square(&mut ids, 60.0)];
+    over.shapes = vec![square(&mut ids, 60.0)].into();
     over.in_front = true;
     doc.master = vec![under, over];
     doc.set_ids(ids);
@@ -9689,7 +9780,7 @@ fn text_fitted_to_a_path_goes_out_filling_nonzero() {
         });
     }
     assert!(!t.local_path().elements().is_empty(), "letters drawn");
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     for v in versions().filter(|v| *v >= 16) {
         let bytes = without_own_members(&document_to_cdr_version(&doc, v));
@@ -9733,7 +9824,7 @@ fn a_nonzero_curve_goes_out_as_the_area_it_fills() {
     c.fill = Fill::Solid(Color::BLACK);
     c.fill_rule = FillRule::NonZero;
     c.transform = Affine::translate((50.0, 30.0));
-    doc.pages[0].layers[0].shapes = vec![c];
+    doc.pages[0].layers[0].shapes = vec![c].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -10112,7 +10203,7 @@ fn locked_objects_stay_locked() {
     let mut free = rect(&mut ids, 60.0);
     free.name = Some("free".into());
     doc.set_ids(ids);
-    doc.pages[0].layers[0].shapes = vec![locked, free];
+    doc.pages[0].layers[0].shapes = vec![locked, free].into();
     for v in [7u16, 9, 13, 15, 16, 19, 21, 27] {
         let bytes = document_to_cdr_version(&doc, v);
         let (_, tree, riff) = chunk_ids(&bytes);
@@ -10173,7 +10264,7 @@ fn enveloped_artistic_text_is_written_as_enveloped_text() {
         tracedraw_core::envelope::Mapping::Putty,
     );
     t.effects = vec![envelope.clone()];
-    doc.pages[0].layers[0].shapes = vec![t.clone()];
+    doc.pages[0].layers[0].shapes = vec![t.clone()].into();
     doc.set_ids(ids);
     let bent = t.bounds();
     let page_frame = frame.transformed(t.transform);
@@ -10310,7 +10401,7 @@ fn a_picture_in_a_frame_keeps_its_transparency() {
         } else {
             pc.opacity = 0.3;
         }
-        doc.pages[0].layers[0].shapes = vec![pc];
+        doc.pages[0].layers[0].shapes = vec![pc].into();
         doc.set_ids(ids);
         doc
     };
@@ -10384,7 +10475,7 @@ fn radial_transparency_keeps_its_reach_through_a_file() {
             merge: tracedraw_core::live::MergeMode::Normal,
             target: 2,
         });
-        doc.pages[0].layers[0].shapes = vec![r];
+        doc.pages[0].layers[0].shapes = vec![r].into();
         doc.set_ids(ids);
         let bytes = document_to_cdr_version(&doc, 21);
         let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
@@ -10469,7 +10560,7 @@ fn a_reversed_radial_transparency_reads_reversed() {
             merge: tracedraw_core::live::MergeMode::Normal,
             target: 2,
         });
-        doc.pages[0].layers[0].shapes = vec![s];
+        doc.pages[0].layers[0].shapes = vec![s].into();
         doc.set_ids(ids);
         doc
     };
@@ -10850,7 +10941,7 @@ fn arrowheads_go_out_as_curves_and_open_again_on_the_line() {
         .map(|h| h.bounding_box())
         .collect();
     assert_eq!(heads.len(), 2);
-    doc.pages[0].layers[0].shapes = vec![line.clone()];
+    doc.pages[0].layers[0].shapes = vec![line.clone()].into();
     doc.set_ids(ids);
     for v in versions() {
         let bytes = document_to_cdr_version(&doc, v);
@@ -11134,7 +11225,7 @@ fn symbolize_similar_symbols_are_saved_with_their_instances() {
         group(&mut ids, 80.0, 10.0, Vec::new()),
         group(&mut ids, 140.0, 10.0, vec![label]),
         in_clip,
-    ];
+    ].into();
     // The plan and the shapes the app's Symbolize Similar runs.
     let sample = doc.pages[0].layers[0].shapes[0].clone();
     let (graphics, _) = symbols::split_group(&sample).expect("a group");
@@ -11417,6 +11508,7 @@ fn palette_inks_and_styles_open_again() {
         name: "Brand red".into(),
         color: Color::rgb8(200, 30, 30),
         harmony: None,
+        objects: None,
     }];
     doc.object_styles = vec![ObjectStyle {
         name: "Card".into(),
@@ -11579,7 +11671,7 @@ fn a_clipped_object_s_graded_transparency_opens_as_saved() {
             contents: vec![inside],
         },
     );
-    doc.pages[0].layers[0].shapes = vec![pc];
+    doc.pages[0].layers[0].shapes = vec![pc].into();
     doc.set_ids(ids);
     for v in [16u16, 21, 25] {
         let bytes = document_to_cdr_version(&doc, v);
@@ -11723,7 +11815,7 @@ fn transparencies_go_into_the_record_and_fill_alphas_from_16() {
         },
     );
     faded.fill = Fill::Fountain(f);
-    doc.pages[0].layers[0].shapes = vec![graded, half, faded];
+    doc.pages[0].layers[0].shapes = vec![graded, half, faded].into();
     doc.set_ids(ids);
     for v in [16u16, 17, 23, 27] {
         let bytes = document_to_cdr_version(&doc, v);
@@ -11838,7 +11930,7 @@ fn a_graded_transparency_record_names_the_object_fill() {
     half.fill = Fill::Solid(Color::rgb8(200, 0, 0));
     half.opacity = 0.5;
     half.transform = Affine::new([0.4686, 0.0, 0.0, 0.4686, 9.81, 10.58]);
-    doc.pages[0].layers[0].shapes = vec![graded, half];
+    doc.pages[0].layers[0].shapes = vec![graded, half].into();
     doc.set_ids(ids);
     let i32_at = |r: &[u8], at: usize| i32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("i32"));
     let u32_at = |r: &[u8], at: usize| u32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("u32"));
@@ -12001,7 +12093,7 @@ fn transparencies_are_written_in_versions_13_to_15() {
     let mut mirrored = graded.clone();
     mirrored.id = ids.shape();
     mirrored.transform = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
-    doc.pages[0].layers[0].shapes = vec![half, graded, mirrored];
+    doc.pages[0].layers[0].shapes = vec![half, graded, mirrored].into();
     let mut masks = Vec::new();
     doc.set_ids(ids);
     for v in [13u16, 14, 15] {
@@ -12077,7 +12169,7 @@ fn a_group_s_transparency_reaches_its_objects() {
         } else {
             g.opacity = 0.4;
         }
-        doc.pages[0].layers[0].shapes = vec![g];
+        doc.pages[0].layers[0].shapes = vec![g].into();
         doc.set_ids(ids);
         for v in [16u16, 23, 27] {
             let bytes = without_own_members(&document_to_cdr_version(&doc, v));
@@ -12169,7 +12261,7 @@ fn transparency_merge_modes_are_written_from_16() {
         });
         shapes.push(r);
     }
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     for v in [16u16, 23, 27] {
         let bytes = without_own_members(&document_to_cdr_version(&doc, v));
@@ -12214,7 +12306,7 @@ fn a_scaled_objects_run_lies_in_its_records_box_from_13_to_15() {
         merge: MergeMode::Normal,
         target: 2,
     });
-    doc.pages[0].layers[0].shapes = vec![s];
+    doc.pages[0].layers[0].shapes = vec![s].into();
     doc.set_ids(ids);
     let i32_at =
         |r: &[u8], at: usize| i32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("i32"));
@@ -12273,7 +12365,7 @@ fn a_uniform_transparency_names_a_black_fill_from_16() {
     );
     s.fill = Fill::Solid(Color::WHITE);
     s.opacity = 0.4;
-    doc.pages[0].layers[0].shapes = vec![s];
+    doc.pages[0].layers[0].shapes = vec![s].into();
     doc.set_ids(ids);
     let u32_at =
         |r: &[u8], at: usize| u32::from_le_bytes(r[8 + at..8 + at + 4].try_into().expect("u32"));
@@ -12313,6 +12405,73 @@ fn a_uniform_transparency_names_a_black_fill_from_16() {
     }
 }
 
+/// #6409: a combined curve with a uniform transparency inside a clip
+/// frame, sent to the back of its contents, carries the transparency
+/// flag as an object on the page does (#6681).
+#[test]
+fn a_transparent_curve_inside_a_clip_frame_sets_the_transparency_flag() {
+    let mut doc = doc_with(Vec::new());
+    let mut ids = doc.ids().clone();
+    let mut path = BezPath::new();
+    for x in [30.0, 50.0] {
+        path.move_to((x, 30.0));
+        path.line_to((x + 10.0, 30.0));
+        path.line_to((x + 10.0, 40.0));
+        path.close_path();
+    }
+    let mut curve = Shape::new(ids.shape(), ShapeKind::Path { path, closed: true });
+    curve.fill = Fill::Solid(Color::rgb8(200, 0, 0));
+    curve.opacity = 0.49;
+    let mut other = Shape::new(
+        ids.shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(25.0, 25.0, 70.0, 50.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    other.fill = Fill::Solid(Color::WHITE);
+    let mut frame = Shape::new(
+        ids.shape(),
+        ShapeKind::Rect {
+            rect: Rect::new(20.0, 20.0, 80.0, 60.0),
+            radius: 0.0,
+            corners: None,
+        },
+    );
+    frame.fill = Fill::None;
+    let pc = Shape::new(
+        ids.shape(),
+        ShapeKind::ClipFrame {
+            frame: Box::new(frame),
+            contents: vec![curve, other],
+        },
+    );
+    doc.pages[0].layers[0].shapes = vec![pc].into();
+    doc.set_ids(ids);
+    for v in [16u16, 20, 23, 27] {
+        let bytes = without_own_members(&document_to_cdr_version(&doc, v));
+        let (_, tree, riff) = chunk_ids(&bytes);
+        let mut flags = Vec::new();
+        tree.root.walk(&mut |c, _| {
+            if c.is(b"obj ") {
+                if let Some(f) = c.find(b"flgs") {
+                    flags.push(tree.data(&riff, f).to_vec());
+                }
+            }
+        });
+        assert!(flags.iter().any(|f| f.len() == 4 && f[2] & 8 != 0), "{v}: {flags:?}");
+        let (back, _) = crate::open_bytes(&bytes, "back").expect("reads back");
+        let mut all = Vec::new();
+        shapes_on_page(&back.pages[0].layers[0].shapes, Affine::IDENTITY, &mut all);
+        assert!(
+            all.iter().any(|(_, s)| (s.opacity - 0.49).abs() < 1e-2),
+            "{v}: {:?}",
+            all.iter().map(|(_, s)| s.opacity).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// #6055: from version 16 a fountain's angle is in its object's own
 /// space, mirror and all: on an object flipped upside down a fill
 /// running down the page is written running up (90 degrees), as the
@@ -12337,7 +12496,7 @@ fn a_mirrored_objects_fountain_angle_is_its_own_from_16() {
         -90.0,
     ));
     s.transform = Affine::new([1.0, 0.0, 0.0, -1.0, 50.0, 50.0]);
-    doc.pages[0].layers[0].shapes = vec![s];
+    doc.pages[0].layers[0].shapes = vec![s].into();
     doc.set_ids(ids);
     let up = 90_000_000i32.to_le_bytes();
     let down = (-90_000_000i32).to_le_bytes();
@@ -12390,7 +12549,7 @@ fn transparency_merge_modes_read_back_from_13_to_15() {
         });
         shapes.push(r);
     }
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     doc.set_ids(ids);
     for v in [13u16, 14, 15] {
         // Version 13 is a bare RIFF file, with no place for own members.
@@ -12485,7 +12644,7 @@ fn one_letter_width_for_a_text_goes_out_as_its_stretch() {
         _ => unreachable!(),
     };
     let at = t.transform * origin;
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     for v in versions() {
         let (back, rep) =
@@ -12674,7 +12833,7 @@ fn a_fountain_with_clear_colours_holds_their_alphas_in_its_record() {
     );
     f.stops[1].opacity = 0.0;
     e.fill = Fill::Fountain(f);
-    doc.pages[0].layers[0].shapes = vec![e];
+    doc.pages[0].layers[0].shapes = vec![e].into();
     doc.set_ids(ids);
     let block = |bytes: &[u8]| {
         let (_, tree, riff) = chunk_ids(bytes);
@@ -12713,4 +12872,62 @@ fn a_fountain_with_clear_colours_holds_their_alphas_in_its_record() {
         f.stops[1].opacity = 1.0;
     }
     assert!(block(&document_to_cdr_version(&doc, 23)).is_none());
+}
+
+/// #7083, #7085: a drawing whose kept objects hold large pictures (a
+/// pattern made of a photo, on many objects) opens again as it was
+/// saved. The package's member with the objects was left out when it
+/// came to more than 64 MiB, without a word: every pattern fill opened
+/// as one grey, every effect as the loose objects it was drawn as.
+#[test]
+fn kept_objects_with_large_pictures_open_again_as_saved() {
+    use tracedraw_core::style::{Pattern, PatternPlacement};
+    // A picture that does not compress: about 1.2 MB as PNG.
+    let mut pm = tiny_skia::Pixmap::new(600, 600).unwrap();
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    for p in pm.data_mut().chunks_exact_mut(4) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        p.copy_from_slice(&[x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
+    }
+    let png: tracedraw_core::SharedBytes = pm.encode_png().unwrap().into();
+    assert!(png.len() > 1_000_000, "{}", png.len());
+    let mut doc = Document::new("w", Size::new(200.0, 100.0));
+    let mut ids = doc.ids().clone();
+    let tile = Shape::new(
+        ids.shape(),
+        ShapeKind::Bitmap {
+            rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+            width_px: 600,
+            height_px: 600,
+            png: png.clone(),
+            fx: None,
+        },
+    );
+    let fill = Fill::Pattern(Pattern::Vector {
+        shapes: vec![tile],
+        tile: Size::new(50.0, 50.0),
+        placement: PatternPlacement::default(),
+    });
+    let n = 60;
+    for i in 0..n {
+        let mut r = Shape::new(
+            ids.shape(),
+            ShapeKind::Rect {
+                rect: Rect::new(i as f64, 10.0, i as f64 + 30.0, 40.0),
+                radius: 0.0,
+                corners: None,
+            },
+        );
+        r.fill = fill.clone();
+        doc.pages[0].layers[0].shapes.push(r);
+    }
+    doc.set_ids(ids);
+    let bytes = document_to_cdr_version(&doc, 20);
+    let (back, rep) = crate::open_bytes(&bytes, "back").expect("reads back");
+    assert_eq!(rep.skipped_objects, 0, "{:?}", rep.warnings);
+    let read = &back.pages[0].layers[0].shapes;
+    assert_eq!(read.len(), n);
+    assert!(read.iter().all(|s| s.fill == fill), "the pattern fills are back");
 }

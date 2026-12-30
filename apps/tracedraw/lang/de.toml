@@ -4702,6 +4702,7 @@ status.saved = "Gespeichert: {p}"
 status.saving = "{p} wird gespeichert…" # mt
 status.saved_selection = "Auswahl gespeichert in {p}" # mt
 status.saved_mesh_as_colour = "{n} Gitterfüllung(en) kamen als je eine Farbe in die .cdr-Datei: Von TraceDraw gespeicherte .cdr-Dateien enthalten noch keine Gitterfüllungen." # mt
+status.saved_fitted_text_as_curves = "{n} Text(e) auf einem Pfad kamen als Kurven in die .cdr-Datei: Von TraceDraw gespeicherte .cdr-Dateien halten Text auf einem Pfad noch nicht bearbeitbar." # mt
 status.saved_template = "Vorlage gespeichert: {p}"
 status.script_done = "Skript beendet"
 status.script_error = "Skriptfehler: {e}"

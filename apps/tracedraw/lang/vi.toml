@@ -4844,6 +4844,7 @@ status.saved = "Đã lưu {p}"
 status.saving = "Đang lưu {p}…" # mt
 status.saved_selection = "Đã lưu lựa chọn vào {p}"
 status.saved_mesh_as_colour = "{n} (các) phần tô lưới được đưa vào tệp .cdr dưới dạng mỗi màu một màu: các tệp .cdr được lưu bởi TraceDraw chưa chứa các phần tô lưới."
+status.saved_fitted_text_as_curves = "{n} văn bản trên đường dẫn được đưa vào tệp .cdr dưới dạng đường cong: các tệp .cdr được lưu bởi TraceDraw chưa giữ văn bản trên đường dẫn ở dạng chỉnh sửa được." # mt
 status.saved_template = "Mẫu đã lưu {p}"
 status.script_done = "Kịch bản đã hoàn thành"
 status.script_error = "Lỗi tập lệnh: {e}"

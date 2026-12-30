@@ -67,6 +67,44 @@ fn shows_other_than_its_fill(s: &tracedraw_core::Shape) -> bool {
     (several && !matches!(s.kind, ShapeKind::Bitmap { .. })) || s.opacity < 1.0 || effects
 }
 
+/// The outermost group or clip frame of `root` that holds the object
+/// `leaf` and is drawn as the picture its bitmap effects make of it, on
+/// the page (`root` is on the page already). What shows at a point of
+/// such an object is that picture, not the parts inside it (#7021: a
+/// cropped photo made lighter with Image Adjustments gave the colours of
+/// the photo as it was before, too dark beside what the page showed).
+fn part_drawn_as_picture(
+    root: &tracedraw_core::Shape,
+    leaf: tracedraw_core::ShapeId,
+) -> Option<tracedraw_core::Shape> {
+    fn holds(s: &tracedraw_core::Shape, id: tracedraw_core::ShapeId) -> bool {
+        s.id == id
+            || match &s.kind {
+                ShapeKind::Group { children } => children.iter().any(|c| holds(c, id)),
+                ShapeKind::ClipFrame { frame, contents } => {
+                    frame.id == id || contents.iter().any(|c| holds(c, id))
+                }
+                _ => false,
+            }
+    }
+    let inner: &[tracedraw_core::Shape] = match &root.kind {
+        ShapeKind::Group { children } => children,
+        ShapeKind::ClipFrame { contents, .. } => contents,
+        _ => return None,
+    };
+    if !holds(root, leaf) || root.id == leaf {
+        return None;
+    }
+    if root.raster_fx.as_deref().is_some_and(|fx| !fx.png.is_empty()) {
+        return Some(root.clone());
+    }
+    inner.iter().find_map(|c| {
+        let mut c = c.clone();
+        c.transform_by(root.transform);
+        part_drawn_as_picture(&c, leaf)
+    })
+}
+
 /// Whether a transparency is all that makes `s` show other than its own
 /// colour: one plain fill (or a picture) seen through, no gradient and
 /// no other effect. Its own colour is then known, and is what the
@@ -827,12 +865,30 @@ impl App {
                         c
                     })
                 }
-                ShapeKind::Group { children } => children.iter().rev().find_map(|c| walk(c, t, p)),
+                ShapeKind::Group { children } => {
+                    as_drawn(s, t, children.iter().rev().find_map(|c| walk(c, t, p)))
+                }
                 ShapeKind::ClipFrame { contents, .. } => {
-                    contents.iter().rev().find_map(|c| walk(c, t, p))
+                    as_drawn(s, t, contents.iter().rev().find_map(|c| walk(c, t, p)))
                 }
                 _ => None,
             }
+        }
+        // A group or a clip frame drawn as the picture of its bitmap
+        // effects gives that picture, not the photo inside it as it was
+        // before them (#7021).
+        fn as_drawn(
+            s: &tracedraw_core::Shape,
+            t: Affine,
+            found: Option<tracedraw_core::Shape>,
+        ) -> Option<tracedraw_core::Shape> {
+            let found = found?;
+            if s.raster_fx.as_deref().is_some_and(|fx| !fx.png.is_empty()) {
+                let mut c = s.clone();
+                c.transform = t;
+                return Some(c);
+            }
+            Some(found)
         }
         let leaf = self
             .page_layers()
@@ -1039,6 +1095,19 @@ impl App {
                     });
                 }
             }
+        };
+        // Inside a group or a clip frame drawn as the picture of its
+        // bitmap effects, that picture is what shows (#7021).
+        let s = if beneath {
+            s
+        } else {
+            self.page_layers()
+                .into_iter()
+                .filter(|l| l.visible)
+                .flat_map(|l| l.shapes.iter())
+                .filter(|r| r.visible)
+                .find_map(|r| part_drawn_as_picture(r, s.id))
+                .unwrap_or(s)
         };
         let s = &s;
         // With the option on, an object that is only see-through gives
@@ -3088,6 +3157,56 @@ mod tests {
         app.select(Vec::new());
         assert_eq!(app.sample_color_at(p, false), Some(Color::rgb8(255, 0, 0)));
         assert_eq!(app.sample_picture_beneath(p), Some(green));
+    }
+
+    /// #7021: a photo cropped in a clip frame and made lighter with Image
+    /// Adjustments on the frame gives the colour the page shows, with a
+    /// click and with Alt+click from under what is drawn on it. It gave
+    /// the photo's pixels as they were before the adjustment, so every
+    /// colour picked came out too dark.
+    #[test]
+    fn a_cropped_photo_with_adjustments_gives_the_colour_it_shows() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([100, 90, 80, 255]));
+        let id = app.place_image_at(img, None, None).expect("picture");
+        let b = app.doc().find_shape(id).unwrap().bounds();
+        let frame = rect(&mut app, b.inflate(-2.0, -2.0));
+        app.run(Command::PlaceInside {
+            contents: vec![id],
+            frame,
+        });
+        let p = b.center();
+        assert_eq!(app.sample_color_at(p, false), Some(Color::rgb8(100, 90, 80)));
+        let mut lighter = crate::fx::new_effect("image_adjustments");
+        lighter.params.insert("brightness".into(), 40.0);
+        app.select(vec![frame]);
+        app.add_bitmap_effect(lighter);
+        let made = app.doc().find_shape(frame).expect("frame").raster_fx.clone();
+        assert!(made.is_some_and(|fx| !fx.png.is_empty()), "{}", app.status);
+        app.select(Vec::new());
+        let shown = app.shown_color_at(p).expect("shown").to_rgb8();
+        assert!(shown[0] > 120, "the adjustment shows: {shown:?}");
+        let near = |c: Option<Color>, what: &str| {
+            let c = c.unwrap_or_else(|| panic!("{what}: a colour")).to_rgb8();
+            for i in 0..3 {
+                assert!(
+                    (i32::from(c[i]) - i32::from(shown[i])).abs() <= 3,
+                    "{what}: {c:?}, the page shows {shown:?}"
+                );
+            }
+        };
+        near(app.sample_color_at(p, false), "click");
+        near(app.sample_picture_beneath(p), "Alt+click");
+        // A shape drawn over the photo: Alt+click still reads the photo
+        // as it shows.
+        let over = rect(&mut app, Rect::new(p.x - 1.0, p.y - 1.0, p.x + 1.0, p.y + 1.0));
+        app.run(Command::SetFill {
+            shapes: vec![over],
+            fill: Fill::Solid(Color::rgb8(0, 0, 255)),
+        });
+        app.select(Vec::new());
+        near(app.sample_picture_beneath(p), "Alt+click under a shape");
     }
 
     /// Pictures give their pixels: placed alone, in a group, inside a clip

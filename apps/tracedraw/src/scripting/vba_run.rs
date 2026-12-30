@@ -10,7 +10,7 @@ use super::{dispatch, vg, Host, HostInner, Trust, COMMON};
 use crate::app::App;
 use crate::macro_forms::{kind_name, Forms};
 use boa_engine::{
-    js_string, native_function::NativeFunction, Context, JsData, JsResult, JsString, JsValue,
+    js_string, native_function::NativeFunction, Context, JsResult, JsString, JsValue,
     Source,
 };
 use serde_json::{json, Value};
@@ -201,13 +201,6 @@ struct RunState {
     /// The macros folder (settings, paths).
     folder: Option<std::path::PathBuf>,
 }
-
-impl boa_engine::gc::Finalize for RunState {}
-// The run state holds no garbage-collected values.
-unsafe impl boa_engine::gc::Trace for RunState {
-    boa_engine::gc::empty_trace!();
-}
-impl JsData for RunState {}
 
 fn arg_str(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
     match args.get(i) {

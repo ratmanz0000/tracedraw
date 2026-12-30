@@ -702,11 +702,11 @@ pub fn page_sorter(app: &mut App, ui: &mut Ui) {
     let mut offset: Option<egui::Vec2> = None;
     let scroll_id = egui::Id::new("page_overview_scroll");
     if let Some(state) = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(scroll_id)) {
-        let mut o = state.offset;
+        let mut o = state.clamped_offset();
         if pan {
             o -= delta;
         }
-        if o != state.offset {
+        if o != state.clamped_offset() {
             offset = Some(o.max(egui::Vec2::ZERO));
         }
     }

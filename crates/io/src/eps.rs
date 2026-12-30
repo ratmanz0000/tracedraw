@@ -3,6 +3,7 @@
 //! `colorimage`, text as outlines. One page per EPS file; PostScript files
 //! (`.ps`, and `.prn` print files, which are the same) hold every page.
 
+use crate::on_white::on_white;
 use std::fmt::Write as _;
 use tracedraw_core::{
     document::{Shape, ShapeKind},
@@ -36,24 +37,6 @@ fn color_op(c: Color) -> String {
                 f(b as f64 / 255.0)
             )
         }
-    }
-}
-
-/// The colour `c` shows on white paper when `opacity` of it is laid
-/// there, in its own model where that has a white.
-fn on_white(c: Color, opacity: f32) -> Color {
-    let o = opacity.clamp(0.0, 1.0);
-    match c {
-        Color::Cmyk { c, m, y, k } => Color::Cmyk {
-            c: c * o,
-            m: m * o,
-            y: y * o,
-            k: k * o,
-        },
-        Color::Gray { v } => Color::Gray {
-            v: 1.0 - (1.0 - v) * o,
-        },
-        other => tracedraw_core::style::lerp_color(other, Color::WHITE, 1.0 - o),
     }
 }
 

@@ -491,6 +491,7 @@ pub(crate) fn add_color_style(app: &mut App, c: Color) {
         name: format!("Color {}", st.len() + 1),
         color: c,
         harmony: None,
+        objects: None,
     });
     app.run(Command::SetColorStyles { styles: st });
 }

@@ -2379,6 +2379,10 @@ impl App {
     }
 }
 
+/// From this many selected objects on, a shaping command is given a
+/// recovery copy of the drawing first (#7060).
+const HEAVY_SELECTION: usize = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shaping {
     Weld,
@@ -2647,7 +2651,7 @@ pub(crate) fn shaping_area(s: &Shape) -> tracedraw_core::BezPath {
 /// Open curves read as areas came out as a broken object that would not
 /// fill (#2548).
 fn boundary_area(s: &Shape) -> (tracedraw_core::BezPath, bool) {
-    use tracedraw_core::shaping::{overlay, Op};
+    use tracedraw_core::shaping::FillRule;
     let open = |s: &Shape| matches!(s.kind, ShapeKind::Path { closed: false, .. });
     let mut leaves = group_leaves(s);
     if leaves.is_empty() {
@@ -2679,8 +2683,11 @@ fn boundary_area(s: &Shape) -> (tracedraw_core::BezPath, bool) {
         return (shaping_area(s), false);
     }
     let any_open = leaves.iter().any(open);
-    let empty = tracedraw_core::BezPath::new();
-    let mut all = tracedraw_core::BezPath::new();
+    // All of them in one pass: welded one by one into a growing area,
+    // each weld left slivers where edges ran along each other, the next
+    // one cut those again, and a sketch of 70 crossing lines never came
+    // back (#7053).
+    let mut parts = Vec::new();
     for leaf in &leaves {
         let area = if open(leaf) {
             let mut lined = leaf.clone();
@@ -2691,17 +2698,11 @@ fn boundary_area(s: &Shape) -> (tracedraw_core::BezPath, bool) {
         } else {
             shaping_area(leaf)
         };
-        if area.elements().is_empty() {
-            continue;
+        if !area.elements().is_empty() {
+            parts.push((area, FillRule::EvenOdd));
         }
-        let clean = overlay(&area, &empty, Op::Weld);
-        all = if all.elements().is_empty() {
-            clean
-        } else {
-            overlay(&all, &clean, Op::Weld)
-        };
     }
-    (all, any_open)
+    (tracedraw_core::shaping::weld_all(&parts), any_open)
 }
 
 /// What a picture target shows, for a shaping result to hold: the picture
@@ -2824,6 +2825,10 @@ impl App {
             self.status = crate::i18n::tr("status.click_shaping_target");
             return;
         }
+        // Many objects can take a while: a recovery copy first (#7060).
+        if self.selection.len() >= HEAVY_SELECTION {
+            self.backup_before_heavy();
+        }
         self.shaping_with(op, leave_source, leave_target);
     }
 
@@ -2857,7 +2862,19 @@ impl App {
     /// target stays (Weld, Trim and Intersect; Boundary keeps them all,
     /// the others replace them).
     pub fn shaping_with(&mut self, op: Shaping, leave_source: bool, leave_target: bool) {
-        use tracedraw_core::shaping::{overlay, simplify, Op};
+        use tracedraw_core::shaping::{overlay, simplify, weld_all, FillRule, Op};
+        // Areas already read with the even-odd rule, for one weld of all.
+        let even_odd = |paths: &[tracedraw_core::BezPath]| -> Vec<_> {
+            paths.iter().map(|p| (p.clone(), FillRule::EvenOdd)).collect()
+        };
+        // An area less all the cutters together: they are welded once and
+        // cut once, as one cut after another has the same trouble as one
+        // weld after another.
+        let minus = |area: &tracedraw_core::BezPath, cutters: &[tracedraw_core::BezPath]| match cutters {
+            [] => area.clone(),
+            [one] => overlay(area, one, Op::Trim),
+            many => overlay(area, &weld_all(&even_odd(many)), Op::Trim),
+        };
         let shapes = self.selected_shapes_target_last();
         if shapes.is_empty()
             || (shapes.len() < 2 && !matches!(op, Shaping::Simplify | Shaping::Boundary))
@@ -2979,10 +2996,7 @@ impl App {
                 Shaping::Weld => {
                     // The closed objects welded, with the curve's parts
                     // outside them, as one open curve.
-                    let mut welded = regions
-                        .iter()
-                        .skip(1)
-                        .fold(regions[0].clone(), |acc, p| overlay(&acc, p, Op::Weld));
+                    let mut welded = weld_all(&even_odd(&regions));
                     // Not the pieces that only run along the edges of
                     // the welded objects (#4207).
                     let outside = cut_open(&line, &regions, Keep::Outside);
@@ -2998,10 +3012,9 @@ impl App {
             r
         } else {
             match op {
-                Shaping::Weld => paths
-                    .iter()
-                    .skip(1)
-                    .fold(paths[0].clone(), |acc, p| overlay(&acc, p, Op::Weld)),
+                // One pass for them all, not one weld after another
+                // (#7054).
+                Shaping::Weld => weld_all(&even_odd(&paths)),
                 // The outer edge of everything selected, open curves by
                 // the band their outline draws; where open curves close
                 // round an area, it is filled: one solid object (#2548).
@@ -3009,17 +3022,12 @@ impl App {
                     let areas: Vec<(tracedraw_core::BezPath, bool)> =
                         ordered.iter().map(boundary_area).collect();
                     let any_open = areas.iter().any(|(_, o)| *o);
-                    let welded = areas
-                        .iter()
-                        .map(|(p, _)| p)
-                        .filter(|p| !p.elements().is_empty())
-                        .fold(tracedraw_core::BezPath::new(), |acc, p| {
-                            if acc.elements().is_empty() {
-                                overlay(p, &tracedraw_core::BezPath::new(), Op::Weld)
-                            } else {
-                                overlay(&acc, p, Op::Weld)
-                            }
-                        });
+                    let parts: Vec<_> = areas
+                        .into_iter()
+                        .filter(|(p, _)| !p.elements().is_empty())
+                        .map(|(p, _)| (p, FillRule::EvenOdd))
+                        .collect();
+                    let welded = weld_all(&parts);
                     if any_open && !welded.elements().is_empty() {
                         tracedraw_core::shaping::outer_cover(&welded, 0.0)
                     } else {
@@ -3084,25 +3092,19 @@ impl App {
                     return;
                 }
                 Shaping::Trim => {
-                    let mut p = shaping_area(&target);
-                    for (s, cut) in ordered.iter().zip(&paths) {
-                        if s.id != target.id {
-                            p = overlay(&p, cut, Op::Trim);
-                        }
-                    }
-                    p
+                    let cutters: Vec<tracedraw_core::BezPath> = ordered
+                        .iter()
+                        .zip(&paths)
+                        .filter(|(s, _)| s.id != target.id)
+                        .map(|(_, cut)| cut.clone())
+                        .collect();
+                    minus(&shaping_area(&target), &cutters)
                 }
                 Shaping::FrontMinusBack => {
                     let front = paths.last().cloned().unwrap_or_default();
-                    paths
-                        .iter()
-                        .take(paths.len() - 1)
-                        .fold(front, |acc, p| overlay(&acc, p, Op::Trim))
+                    minus(&front, &paths[..paths.len() - 1])
                 }
-                Shaping::BackMinusFront => paths
-                    .iter()
-                    .skip(1)
-                    .fold(paths[0].clone(), |acc, p| overlay(&acc, p, Op::Trim)),
+                Shaping::BackMinusFront => minus(&paths[0], &paths[1..]),
             }
         };
         if result.elements().is_empty() {
@@ -4262,9 +4264,13 @@ mod curves_and_target_tests {
         // Four cell fills, one text, one border.
         let fills = pieces.iter().filter(|s| s.fill == red).count();
         assert_eq!(fills, 4);
+        // The lines end square, so the curve looks as the table did
+        // (#7009).
+        let mut squared = border.clone();
+        squared.cap = tracedraw_core::style::LineCap::Square;
         let borders: Vec<_> = pieces
             .iter()
-            .filter(|s| s.stroke.as_ref() == Some(&border))
+            .filter(|s| s.stroke.as_ref() == Some(&squared))
             .collect();
         assert_eq!(borders.len(), 1);
         assert_eq!(borders[0].fill, Fill::None);

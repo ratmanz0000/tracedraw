@@ -102,8 +102,8 @@ Open it with `Ctrl+T`, **Text Properties** on the property bar, or
 
 ## Work with paragraph frames
 
-- Frames show as dashed lines. **Text > Show Text Frames** shows every
-  frame, or only the selected one.
+- Frames show as dashed lines. **Tools > Options > Text > Paragraph
+  Text > Show Text Frames** shows every frame, or only the selected one.
 - A frame turns **red** when the text does not fit. Make the frame
   larger, or link it to another frame so the text flows on.
 - Resizing a frame with the Pick tool's handles reflows the text; the

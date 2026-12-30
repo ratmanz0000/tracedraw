@@ -1259,6 +1259,7 @@ mod tests {
         let before = bar.rect(3);
         bar.frame(vec![egui::Event::PointerMoved(before.center())]);
         bar.frame(vec![egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, -60.0),
             phase: egui::TouchPhase::Move,

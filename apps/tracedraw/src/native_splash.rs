@@ -413,7 +413,7 @@ mod imp {
                         "dialog.about_copyright",
                         &[("name", env!("CARGO_PKG_AUTHORS"))],
                     ),
-                    version: format!("v{}", env!("CARGO_PKG_VERSION")),
+                    version: format!("v{}", crate::EXTREME_VERSION),
                 });
             }
         }

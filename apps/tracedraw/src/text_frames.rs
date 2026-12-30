@@ -4,7 +4,7 @@
 //! slanting, mirroring and moving act on the whole text as before. While
 //! a handle is dragged the text flows anew in the frame it would get, so
 //! the outline shows the lines the release makes (#1327). Frames show as
-//! dashed lines (Text > Show Text Frames). See docs/behavior/text.md.
+//! dashed lines (Options > Text > Show Text Frames). See docs/behavior/text.md.
 
 use crate::app::App;
 use std::collections::{HashMap, HashSet};
@@ -426,8 +426,12 @@ fn resized_fitted_text(s: &Shape, t: Affine) -> Option<ShapeKind> {
     if !(ok(sx) && ok(sy)) || ((sx - 1.0).abs() < 1e-9 && (sy - 1.0).abs() < 1e-9) {
         return None;
     }
+    // The distance changes the baseline's length (round a circle, with
+    // its radius): the offset goes with it, so the text keeps its place
+    // along the path instead of drifting round it (#6760).
     let mut on_path = on_path.clone();
-    on_path.distance *= sy;
+    let distance = on_path.distance * sy;
+    on_path.set_distance(distance);
     Some(ShapeKind::Text {
         spans: scale_letters(spans, sx, sy),
         origin: *origin,
@@ -573,6 +577,11 @@ impl App {
     /// `shapes` (a curve scaled along with its text takes the text with
     /// it, as before).
     pub fn resizes_fitted_text(&self, id: ShapeId, t: Affine, shapes: &[ShapeId]) -> bool {
+        // Pure translations never resize text. Reject before looking up
+        // every selected object in the preview and checking its peers.
+        if t.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] {
+            return false;
+        }
         let fitted = |id: &ShapeId| {
             self.doc().shape(*id).ok().is_some_and(|(_, s)| {
                 matches!(
@@ -598,6 +607,9 @@ impl App {
     /// their letters, the rest are transformed. Returns false when none of
     /// these was involved (the caller transforms as usual).
     pub(crate) fn transform_with_frames(&mut self, shapes: &[ShapeId], t: Affine) -> bool {
+        if t.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] {
+            return false;
+        }
         let frames: Vec<ShapeId> = shapes
             .iter()
             .copied()
@@ -849,7 +861,7 @@ impl App {
 
     /// The paragraph text frames to show, in page space, each with whether
     /// it is chosen (selected or edited): every frame on the page with
-    /// Text > Show Text Frames, else those of the selected texts and the
+    /// Options > Text > Show Text Frames, else those of the selected texts and the
     /// text being edited; the selected frames being dragged take `preview`
     /// (resized for a scale, else moved, turned or slanted with the
     /// selection).

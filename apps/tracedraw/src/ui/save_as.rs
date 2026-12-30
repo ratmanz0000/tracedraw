@@ -372,10 +372,14 @@ impl SaveAsState {
 
     /// Start renaming an entry of the list.
     pub fn start_rename(&mut self, path: PathBuf) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        // A shortcut to a folder is renamed by the name it lists under.
+        let name = match self.entries.iter().find(|e| e.path == path) {
+            Some(e) if e.leads_to.is_some() => e.name.clone(),
+            _ => path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        };
         self.selected = Some(path.clone());
         self.renaming = Some((path, name));
     }
@@ -388,15 +392,23 @@ impl SaveAsState {
             return true;
         };
         let name = typed.trim();
+        let shortcut = self
+            .entries
+            .iter()
+            .any(|e| e.path == from && e.leads_to.is_some());
         let old = from.file_name().map(|n| n.to_string_lossy().to_string());
-        if old.as_deref() == Some(name) {
+        if old.as_deref() == Some(name) || (shortcut && old == Some(format!("{name}.lnk"))) {
             return true;
         }
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
             self.note = Some(tr("dialog.bad_name"));
             return false;
         }
-        let to = self.dir.join(name);
+        let to = if shortcut {
+            self.dir.join(format!("{name}.lnk"))
+        } else {
+            self.dir.join(name)
+        };
         match files::rename(&from, &to) {
             Ok(()) => {
                 let dir = self.dir.clone();
@@ -481,7 +493,7 @@ impl SaveAsState {
         self.entries
             .iter()
             .find(|e| &e.path == path && e.is_dir)
-            .map(|e| e.path.clone())
+            .map(|e| e.opens().to_path_buf())
     }
 
     /// The type changed: the name takes its extension.
@@ -886,6 +898,7 @@ impl App {
                 }
                 let mut previews = crate::app::cdr_previews(&doc);
                 previews.embed_fonts = self.cdr_embed_fonts;
+                previews.inches = self.units == crate::app::Units::Inches;
                 let bytes = tracedraw_cdr::write::document_to_cdr_version_with(
                     &doc,
                     crate::app::writable_cdr_version(version),
@@ -1342,7 +1355,7 @@ fn listing(
                                     r.scroll_to_me(None);
                                 }
                                 if r.double_clicked() && e.is_dir {
-                                    open = Some(e.path.clone());
+                                    open = Some(e.opens().to_path_buf());
                                 } else if r.clicked() || r.secondary_clicked() {
                                     pick = Some(e.path.clone());
                                 }
@@ -1350,7 +1363,7 @@ fn listing(
                                     egui::Popup::context_menu(&r),
                                     context_menu_prefs,
                                     e.is_dir,
-                                    st.bookmarks.contains(&e.path),
+                                    st.bookmarks.iter().any(|b| b == e.opens()),
                                 )
                                 .show(|ui| {
                                     let _menu = crate::ui::context_menus::Scope::new(
@@ -1366,7 +1379,7 @@ fn listing(
                                                 )
                                                 && ui.ibutton("dialog.open_entry").clicked()
                                             {
-                                                open = Some(e.path.clone());
+                                                open = Some(e.opens().to_path_buf());
                                                 ui.close();
                                             }
                                         },
@@ -1382,14 +1395,14 @@ fn listing(
                                         },
                                         "dialog.add_bookmark" => {
                                             if e.is_dir
-                                                && !st.bookmarks.contains(&e.path)
+                                                && !st.bookmarks.iter().any(|b| b == e.opens())
                                                 && crate::ui::context_menus::show_item(
                                                     ui,
                                                     "dialog.add_bookmark",
                                                 )
                                                 && ui.ibutton("dialog.add_bookmark").clicked()
                                             {
-                                                bookmark = Some(e.path.clone());
+                                                bookmark = Some(e.opens().to_path_buf());
                                                 ui.close();
                                             }
                                         }
@@ -2336,6 +2349,123 @@ mod tests {
             st.name = typed.into();
             assert_eq!(st.file_name(), saved);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Windows shortcut file: `base` as the local path it keeps (the
+    /// bytes as given) and `relative` as its path from its own folder.
+    fn shortcut(base: Option<&[u8]>, relative: Option<&str>) -> Vec<u8> {
+        let mut flags = 0x80u32;
+        if base.is_some() {
+            flags |= 2;
+        }
+        if relative.is_some() {
+            flags |= 8;
+        }
+        let mut out = vec![0u8; 76];
+        out[0] = 0x4C;
+        out[4..20].copy_from_slice(&[1, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        out[20..24].copy_from_slice(&flags.to_le_bytes());
+        if let Some(base) = base {
+            let size = 0x1C + base.len() as u32 + 2;
+            for v in [size, 0x1C, 1, 0, 0x1C, 0, 0x1C + base.len() as u32 + 1] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(base);
+            out.extend_from_slice(&[0, 0]);
+        }
+        if let Some(relative) = relative {
+            let units: Vec<u16> = relative.encode_utf16().collect();
+            out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            for u in units {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_relative_shortcut_keeps_unicode_folder_names() {
+        let dir = PathBuf::from("Desktop");
+        let name = "\u{41a}\u{430}\u{440}\u{442}\u{44b}";
+        let link = shortcut(None, Some(name));
+        assert_eq!(crate::files::shortcut_targets(&link, &dir), vec![dir.join(name)]);
+        assert!(crate::files::shortcut_targets(&link[..link.len() - 1], &dir).is_empty());
+    }
+
+    /// #7095: a shortcut to a folder (a `.lnk` file, as on the Windows
+    /// desktop) lists as a folder under its own name and opens the folder
+    /// it leads to. The list showed real folders only, so the folders
+    /// kept as shortcuts on the desktop could not be reached.
+    #[test]
+    fn a_shortcut_to_a_folder_lists_and_opens_as_a_folder() {
+        let dir = temp_dir("save-as-shortcuts");
+        let desktop = dir.join("Desktop");
+        let jobs = dir.join("Work").join("Jobs");
+        let area = dir.join("Work").join("\u{c1}rea");
+        for d in [&desktop, &jobs, &area, &desktop.join("Real")] {
+            std::fs::create_dir_all(d).expect("folder");
+        }
+        let program = dir.join("Work").join("program.exe");
+        std::fs::write(&program, b"x").expect("file");
+        let bytes = |p: &Path| p.to_string_lossy().as_bytes().to_vec();
+        // The path kept whole, in ASCII.
+        std::fs::write(desktop.join("My jobs.lnk"), shortcut(Some(&bytes(&jobs)), Some("..\\Work\\Jobs"))).expect("lnk");
+        // Only the path from the shortcut's own folder.
+        std::fs::write(
+            desktop.join("Nearby.LNK"),
+            shortcut(None, Some("..\\Work\\Jobs")),
+        )
+        .expect("lnk");
+        // A name outside ASCII, kept in the Western European code page.
+        let mut western = bytes(&dir.join("Work"));
+        western.extend_from_slice(b"/\xC1rea");
+        std::fs::write(desktop.join("Area.lnk"), shortcut(Some(&western), Some("..\\Work\\\u{c1}rea"))).expect("lnk");
+        // Shortcuts to a program and to a folder that is gone, and a
+        // file that is no shortcut: not folders.
+        std::fs::write(desktop.join("Program.lnk"), shortcut(Some(&bytes(&program)), None)).expect("lnk");
+        std::fs::write(
+            desktop.join("Gone.lnk"),
+            shortcut(Some(&bytes(&dir.join("gone"))), Some("..\\gone")),
+        )
+        .expect("lnk");
+        std::fs::write(desktop.join("Text.lnk"), b"not a shortcut").expect("lnk");
+
+        let mut app = drawing();
+        app.save_as_dialog();
+        let st = state(&mut app);
+        st.open_dir(desktop.clone());
+        let folders: Vec<(String, PathBuf)> = st
+            .shown()
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| (e.name.clone(), e.opens().to_path_buf()))
+            .collect();
+        assert_eq!(
+            folders,
+            vec![
+                ("Area".to_string(), area.clone()),
+                ("My jobs".to_string(), jobs.clone()),
+                ("Nearby".to_string(), jobs.clone()),
+                ("Real".to_string(), desktop.join("Real")),
+            ]
+        );
+        assert!(st.shown().iter().all(|e| e.is_dir), "no other shortcut shows");
+        // Renamed by the name shown, it stays a shortcut.
+        st.start_rename(desktop.join("My jobs.lnk"));
+        assert_eq!(st.renaming.as_ref().map(|r| r.1.as_str()), Some("My jobs"));
+        st.renaming = Some((desktop.join("My jobs.lnk"), "Orders".into()));
+        assert!(st.finish_rename());
+        assert!(desktop.join("Orders.lnk").is_file());
+        assert!(jobs.is_dir(), "the folder itself keeps its name");
+        // Enter on the picked shortcut opens the folder it leads to.
+        st.select(desktop.join("Orders.lnk"));
+        assert_eq!(st.selected_folder(), Some(jobs.clone()));
+        let ctx = crate::theme::ui_context();
+        state(&mut app).list_keys = true;
+        frame(&ctx, &mut app, false);
+        frame(&ctx, &mut app, true);
+        assert_eq!(state(&mut app).dir, jobs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

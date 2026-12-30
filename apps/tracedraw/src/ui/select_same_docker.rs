@@ -636,7 +636,7 @@ mod tests {
                     ));
                 }
                 let reference = shapes[0].id;
-                document.pages[0].layers[0].shapes = shapes;
+                document.pages[0].layers[0].shapes = shapes.into();
                 let mut app = App::headless();
                 app.open_document(document, None);
                 app.select(vec![reference]);

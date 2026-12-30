@@ -10,9 +10,8 @@
 //! Slow frames are always logged (d#2729, d#2670): a frame that took
 //! [`SLOW`] or more to build names its slowest steps (the menus, the
 //! bars, the dockers, the drawing, the dialogs, the work before and after
-//! the interface), and a frame asked for at once that came [`SLOW`] or
-//! more after the one before tells how long that one took to reach the
-//! screen (drawing it on the graphics card and showing it). At most one
+//! the interface). The gap between UI calls includes any wait for a worker
+//! to request a repaint. It cannot measure GPU presentation. At most one
 //! line every [`REPORT_EVERY`], which counts the slow frames in between.
 
 use std::cell::RefCell;
@@ -110,8 +109,7 @@ impl Stats {
     }
 }
 
-/// A frame this long or longer to build, or to reach the screen, is
-/// logged.
+/// Threshold for a long UI build or a gap before an immediate repaint.
 pub const SLOW: Duration = Duration::from_millis(250);
 
 /// The slow-frame lines come at most this often.
@@ -127,9 +125,8 @@ pub struct Slow {
 
 impl Slow {
     /// A frame built in `built` through `steps` (each step's name and
-    /// time, in order), which came `waited` after the frame before when
-    /// that one asked for it at once (the time the frame before took to
-    /// be drawn and shown), seen at `now`. The line for the log when it
+    /// time, in order), which came `waited` after the prior UI call when
+    /// an immediate repaint was requested, seen at `now`. The line for the log when it
     /// was slow and none was written in the last [`REPORT_EVERY`].
     pub fn frame(
         &mut self,
@@ -139,8 +136,8 @@ impl Slow {
         steps: &[(&'static str, Duration)],
         renderer: &str,
     ) -> Option<String> {
-        let screen = waited.filter(|w| *w >= SLOW);
-        if built < SLOW && screen.is_none() {
+        let gap = waited.filter(|w| *w >= SLOW);
+        if built < SLOW && gap.is_none() {
             return None;
         }
         self.unreported += 1;
@@ -168,9 +165,9 @@ impl Slow {
                 format!("built in {:.0} ms ({})", ms(built), named.join(", "))
             });
         }
-        if let Some(w) = screen {
+        if let Some(w) = gap {
             parts.push(format!(
-                "the frame before took {:.0} ms to reach the screen ({renderer})",
+                "gap between UI calls {:.0} ms ({renderer}, includes event-loop wait)",
                 ms(w)
             ));
         }
@@ -195,11 +192,9 @@ thread_local! {
     static SLOW_FRAMES: RefCell<Slow> = RefCell::new(Slow::default());
     /// The steps of the frame being built: where each one ended.
     static MARKS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
-    /// When the last frame was built, and whether it asked for the next
-    /// at once.
+    /// When the last frame was built.
     static LAST_END: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    /// How long after the frame before this frame came, when that one
-    /// asked for it at once.
+    /// Gap since the last frame when egui reports an immediate repaint.
     static WAITED: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     /// Whether frames are measured (the debug level is on for this
     /// module), found at the first frame; none yet before it.
@@ -263,6 +258,9 @@ pub fn end(ctx: &egui::Context, began: Instant) {
         let line = SLOW_FRAMES.with(|s| s.borrow_mut().frame(now, built, waited, &steps, renderer));
         if let Some(line) = line {
             log::info!("{line}");
+            if waited.is_some_and(|w| w >= SLOW) && log::log_enabled!(log::Level::Debug) {
+                log::debug!("repaint requests before this frame: {:?}", ctx.repaint_causes());
+            }
         }
     }
     if ON.with(|on| on.get()) != Some(true) {
@@ -358,8 +356,8 @@ mod tests {
         );
     }
 
-    /// A slow frame is logged with its slowest steps, or with how long the
-    /// frame before took to reach the screen; quick frames are not, and
+    /// A slow frame is logged with its slowest steps, or the gap since
+    /// the previous UI call. Quick frames are skipped, and
     /// the slow ones within 5 s of a line are counted in the next one
     /// (d#2729, d#2670).
     #[test]
@@ -397,7 +395,7 @@ mod tests {
             .expect("logged");
         assert_eq!(
             line,
-            "slow frame: the frame before took 1800 ms to reach the screen (gl); 2 more slow frame(s) since the last report"
+            "slow frame: gap between UI calls 1800 ms (gl, includes event-loop wait); 2 more slow frame(s) since the last report"
         );
         // The steps between the marks, the rest after the last one.
         let marks = [("menus", t0 + ms(5)), ("the drawing", t0 + ms(25))];

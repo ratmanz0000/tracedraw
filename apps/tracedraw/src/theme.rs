@@ -789,7 +789,7 @@ pub fn visuals() -> Visuals {
     v.window_fill = Tokens::panel();
     v.extreme_bg_color = Tokens::field();
     v.faint_bg_color = Tokens::panel_dark();
-    v.code_bg_color = Tokens::panel_dark();
+    v.code.bg_color = Tokens::panel_dark();
     v.override_text_color = None;
     v.widgets.noninteractive.bg_fill = Tokens::panel();
     v.widgets.noninteractive.weak_bg_fill = Tokens::panel();
@@ -1774,7 +1774,7 @@ mod glyph_tests {
             defs.families.get(family).is_some_and(|names| {
                 names.iter().any(|n| {
                     defs.font_data.get(n).is_some_and(|d| {
-                        ttf_parser::Face::parse(&d.font, d.index)
+                        ttf_parser::Face::parse(d.font.as_ref().as_ref(), d.index)
                             .is_ok_and(|f| f.glyph_index(c).is_some())
                     })
                 })

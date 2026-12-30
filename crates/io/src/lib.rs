@@ -622,15 +622,11 @@ pub fn page_pictures(doc: &Document, max_side: u32) -> Vec<(Vec<u8>, u32, u32)> 
             break;
         };
         let (w, h) = (pm.width(), pm.height());
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for p in pm.pixels() {
-            let c = p.demultiply();
-            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-        }
-        let png = svg::encode_png(w, h, &rgba);
-        if png.is_empty() {
+        // Encoded from the picture as rendered: two more copies of its
+        // pixels were made on the way (#6599).
+        let Ok(png) = pm.encode_png() else {
             break;
-        }
+        };
         out.push((png, w, h));
     }
     out
@@ -643,13 +639,8 @@ pub fn whole_page_picture(doc: &Document, max_side: u32) -> Option<(Vec<u8>, u32
     let page = doc.pages.first()?;
     let pm = tracedraw_render::render_whole_page_image(doc, page.id, f64::from(max_side.max(1)))?;
     let (w, h) = (pm.width(), pm.height());
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for p in pm.pixels() {
-        let c = p.demultiply();
-        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-    }
-    let png = svg::encode_png(w, h, &rgba);
-    (!png.is_empty()).then_some((png, w, h))
+    let png = pm.encode_png().ok()?;
+    Some((png, w, h))
 }
 
 /// The resolution of the drop shadow pictures [`shadow_pictures`] makes
@@ -751,13 +742,14 @@ pub fn shadow_pictures(
                 on_page.absorb(parent);
                 if let Some((rect, pm)) = tracedraw_render::render_shadow_image(&on_page, dpi) {
                     let (w, h) = (pm.width(), pm.height());
-                    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                    for p in pm.pixels() {
-                        let c = p.demultiply();
-                        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-                    }
-                    let png = svg::encode_png(w, h, &rgba);
-                    if !png.is_empty() {
+                    // Consume the shadow buffer instead of copying the entire pixmap
+                    // while the blur scratch storage is still resident.
+                    use image::ImageEncoder;
+                    let mut png = Vec::new();
+                    if image::codecs::png::PngEncoder::new(&mut png)
+                        .write_image(&pm.take_demultiplied(), w, h, image::ExtendedColorType::Rgba8)
+                        .is_ok()
+                    {
                         out.push((s.id, rect, png, w, h));
                     }
                 }
@@ -1849,7 +1841,7 @@ mod shadow_picture_tests {
             },
         );
         group.transform = Affine::translate((100.0, 50.0));
-        doc.pages[0].layers[0].shapes = vec![a, group];
+        doc.pages[0].layers[0].shapes = vec![a, group].into();
         doc.set_ids(ids);
         let pictures = shadow_pictures(&doc, 150.0);
         assert_eq!(pictures.len(), 2, "{pictures:?}");

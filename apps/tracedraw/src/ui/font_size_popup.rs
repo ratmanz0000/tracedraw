@@ -165,6 +165,9 @@ pub fn show(app: &mut App, ctx: &Context) {
     // The text shows the size typed, or the one pointed at in the list.
     let want = hovered.or_else(|| typed_pt(app, &st.text));
     app.preview_text(OWNER, want.map(crate::ui::font_list::LiveText::Size));
+    if app.live_font.as_ref().is_some_and(|l| l.owner == OWNER) {
+        app.live_font_seen = true;
+    }
     ctx.data_mut(|d| d.insert_temp(state_id(), st));
 }
 

@@ -276,6 +276,11 @@ impl FixedFunctionPainter {
             primitive,
         } in clipped_primitives
         {
+            // TraceDraw: egui 0.38 clears a sub-rectangle for embedded views.
+            let clip_rect = match primitive {
+                Primitive::Clear(rect) => clip_rect.intersect(*rect),
+                _ => *clip_rect,
+            };
             let [x, y, width, height] = scissor_box(
                 screen_size_px,
                 pixels_per_point,
@@ -293,6 +298,13 @@ impl FixedFunctionPainter {
                     meshes += 1;
                     vertices += mesh.vertices.len();
                     self.paint_mesh(mesh);
+                }
+                Primitive::Clear(_) => {
+                    // SAFETY: the current context has scissor testing enabled.
+                    unsafe {
+                        self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                        self.gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
                 }
                 Primitive::Callback(_) => {
                     if !self.callback_warned {
@@ -429,11 +441,11 @@ impl FixedFunctionPainter {
         unsafe { self.gl.bind_texture(glow::TEXTURE_2D, Some(texture)) };
         match &delta.image {
             egui::ImageData::Color(image) => {
-                if image.width() * image.height() != image.pixels.len() {
+                if image.width() * image.height() != image.pixels().len() {
                     log::warn!("a texture's size and its pixel count disagree; not uploaded");
                     return;
                 }
-                self.upload_texture(delta.pos, image.size, delta.options, image.as_raw());
+                self.upload_texture(delta.pos, image.resolution(), delta.options, image.as_raw());
             }
         }
     }

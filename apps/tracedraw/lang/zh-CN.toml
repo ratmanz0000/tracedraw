@@ -4702,6 +4702,7 @@ status.saved = "已保存 {p}"
 status.saving = "正在保存 {p}…" # mt
 status.saved_selection = "已将选定内容保存到 {p}" # mt
 status.saved_mesh_as_colour = "{n} 个网格填充已各以单一颜色存入 .cdr 文件：TraceDraw 保存的 .cdr 文件尚不支持网格填充。" # mt
+status.saved_fitted_text_as_curves = "{n} 个路径文本已作为曲线存入 .cdr 文件：TraceDraw 保存的 .cdr 文件尚不能保持路径文本可编辑。" # mt
 status.saved_template = "已保存模板 {p}"
 status.script_done = "脚本已完成"
 status.script_error = "脚本错误：{e}"

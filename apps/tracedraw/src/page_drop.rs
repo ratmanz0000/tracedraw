@@ -111,8 +111,9 @@ impl App {
             return;
         }
         let mut to: Vec<(LayerId, Vec<ShapeId>)> = Vec::new();
+        let selected = crate::app::id_membership(&self.selection);
         for l in self.doc().all_layers() {
-            for s in l.shapes.iter().filter(|s| self.selection.contains(&s.id)) {
+            for s in l.shapes.iter().filter(|s| selected(&s.id)) {
                 let goes = self.layer_beside_page(l.id, s.bounds());
                 if goes == l.id {
                     continue;
@@ -123,6 +124,7 @@ impl App {
                 }
             }
         }
+        drop(selected);
         let cmds: Vec<Command> = to
             .iter()
             .flat_map(|(layer, ids)| crate::ui::objects_docker::move_commands(self, ids, *layer))

@@ -146,6 +146,11 @@ impl Document {
     /// gives them, else the first. Also update text guides attached to
     /// edited outlines. Cheap when nothing is linked.
     pub fn sync_linked_text(&mut self, before: &Document) {
+        self.sync_links_and_report(before);
+    }
+
+    /// Whether links may have carried a change across page boundaries.
+    pub(crate) fn sync_links_and_report(&mut self, before: &Document) -> bool {
         let mut paths = Vec::new();
         let mut links: BTreeMap<u64, Vec<(ShapeId, String)>> = BTreeMap::new();
         each_text(self, &mut |s| {
@@ -158,6 +163,7 @@ impl Document {
                 }
             }
         });
+        let linked = !paths.is_empty() || !links.is_empty();
         for (id, source) in paths {
             self.sync_text_path(before, id, source);
         }
@@ -194,6 +200,7 @@ impl Document {
                 }
             }
         }
+        linked
     }
 
     /// A key no link of the drawing uses yet, made from `seed` (an
@@ -241,7 +248,7 @@ mod tests {
     fn doc_with(shapes: Vec<Shape>) -> Document {
         let mut doc = Document::default();
         let layer: &mut Layer = &mut doc.pages[0].layers[0];
-        layer.shapes = shapes;
+        layer.shapes = shapes.into();
         doc
     }
 

@@ -404,7 +404,7 @@ impl Document {
                 .map(|c| c.with_fresh_ids(&mut || ids.shape()))
                 .collect();
             let mut layer = Layer::new(ids.layer(), "Facing page");
-            layer.shapes = copies;
+            layer.shapes = copies.into();
             if let Some(p) = out.pages.get_mut(index) {
                 p.layers.insert(0, layer);
             }
@@ -885,7 +885,7 @@ mod tests {
             title: "Contents".into(),
             ..Default::default()
         });
-        doc.master[1].shapes = vec![number, contents];
+        doc.master[1].shapes = vec![number, contents].into();
         let mut heading = text(doc.ids_mut().shape(), "Chapter");
         heading.toc_level = Some(1);
         doc.pages[1].layers[0].shapes.push(heading);
@@ -937,7 +937,7 @@ mod tests {
                 children: vec![start, end],
             },
         );
-        doc.master[1].shapes = vec![group];
+        doc.master[1].shapes = vec![group].into();
         let out = doc.with_master_layers_on_pages(&[1, 2]);
         let mut previous = None;
         for page in &out.pages {
@@ -998,8 +998,8 @@ mod tests {
         let mut follower = start.with_fresh_ids(&mut || doc.ids_mut().shape());
         follower.effects.clear();
         follower.data = vec![("clone.master".into(), start.id.raw().to_string())];
-        doc.master[1].shapes = vec![start.clone(), follower];
-        doc.master[3].shapes = vec![end];
+        doc.master[1].shapes = vec![start.clone(), follower].into();
+        doc.master[3].shapes = vec![end].into();
         let out = doc.with_master_layers_on_pages(&[2]);
         let range = out.pages[0]
             .layers
@@ -1084,8 +1084,8 @@ mod tests {
                 pins: Vec::new(),
             },
         ];
-        doc.master[1].shapes = vec![start.clone()];
-        doc.master[3].shapes = vec![end];
+        doc.master[1].shapes = vec![start.clone()].into();
+        doc.master[3].shapes = vec![end].into();
         let source = doc.clone();
         let out = doc.with_master_layers_on_pages(&[2]);
         let range = out.pages[0]

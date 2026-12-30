@@ -1,0 +1,30 @@
+[package]
+name = "gif"
+license = "MIT OR Apache-2.0"
+version = "0.14.2"
+description = "GIF de- and encoder"
+authors = ["The image-rs Developers"]
+readme = "README.md"
+repository = "https://github.com/image-rs/image-gif"
+documentation = "https://docs.rs/gif"
+edition = "2021"
+include = ["src/**", "LICENSE-*", "README.md"]
+rust-version = "1.88"
+publish = false
+
+[lib]
+bench = false
+
+[dependencies]
+# TraceDraw: share the LZW engine used by TIFF and PDF.
+weezl = "0.2.1"
+color_quant = { version = "1.1", optional = true }
+
+[features]
+default = ["raii_no_panic", "std", "color_quant"]
+# The `Encoder` finishes writing in `Drop`, and if the write fails, it either ignores the error (`raii_no_panic`) or panics.
+# Use `Encoder::into_inner` to avoid the issue entirely
+raii_no_panic = []
+color_quant = ["dep:color_quant"]
+# Reservation for a feature turning off std
+std = []

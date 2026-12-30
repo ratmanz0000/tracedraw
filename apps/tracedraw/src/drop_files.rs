@@ -170,6 +170,11 @@ impl App {
             self.drop_queue.push_back((path.to_path_buf(), on, at));
             return;
         }
+        self.drop_in_turn(path, on, at, kind);
+    }
+
+    /// Open or import one dropped file whose turn has come.
+    fn drop_in_turn(&mut self, path: &Path, on: DropOn, at: Option<Point>, kind: Dropped) {
         match kind {
             Dropped::Import => {
                 if let Some(at) = at {
@@ -217,7 +222,12 @@ impl App {
             let Some((path, on, at)) = self.drop_queue.pop_front() else {
                 return;
             };
-            self.drop_file(&path, on, at);
+            // In its turn now: going through `drop_file` put it back at
+            // the end while others waited, and with three files or more
+            // dropped this went round for ever and the program hung
+            // (#7017).
+            let kind = self.dropped_kind(&path, on);
+            self.drop_in_turn(&path, on, at, kind);
         }
     }
 
@@ -846,6 +856,52 @@ mod tests {
         let (ba, bb) = (shapes[0].bounds(), shapes[1].bounds());
         assert!(close(ba.center(), at), "{ba:?}");
         assert!((bb.x0 - (ba.x1 + DROP_ROW_GAP)).abs() < 0.01, "{ba:?} {bb:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three PDFs dropped together, each asking how to read its text:
+    /// once the first is answered, the second asks, then the third, and
+    /// all three come in (#7017: the files waiting went back to the end
+    /// of the line in turn for ever, and the program hung).
+    #[test]
+    fn three_pdfs_dropped_together_each_ask_in_turn() {
+        use crate::ui::dialogs::Dialog;
+        let dir = dir("three-pdf");
+        let svg = dir.join("one.svg");
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm" viewBox="0 0 200 200"><rect x="10" y="10" width="30" height="10" fill="red"/></svg>"#,
+        )
+        .expect("svg");
+        let mut source = App::headless();
+        source.import_path(&svg);
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let path = dir.join(format!("{i}.pdf"));
+                std::fs::write(&path, tracedraw_io::pdf::document_to_pdf(source.doc())).expect("pdf");
+                path
+            })
+            .collect();
+        let at = tracedraw_core::geometry::Point::new(60.0, 80.0);
+        let mut app = App::headless();
+        app.settings.formats.pdf_ask_text = true;
+        for p in &paths {
+            app.drop_file(p, DropOn::Drawing, Some(at));
+        }
+        for p in &paths {
+            let Dialog::PdfText(st) = &app.dialog else {
+                panic!("asks: {:?}", app.dialog);
+            };
+            assert_eq!(&st.path, p);
+            app.pdf_text_chosen = true;
+            app.dialog = Dialog::None;
+            app.import_pdf(p);
+            app.finish_waiting_import_placement();
+            app.advance_drop_queue();
+        }
+        assert!(app.drop_queue.is_empty());
+        assert!(matches!(app.dialog, Dialog::None));
+        assert_eq!(shape_count(&app), 3, "one rectangle a file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

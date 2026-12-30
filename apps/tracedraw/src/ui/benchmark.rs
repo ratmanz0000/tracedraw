@@ -73,8 +73,6 @@ pub struct Bench {
     phase: Phase,
     /// The run just finished.
     pub done: Option<Measured>,
-    /// Light zoom was turned on because the score is low.
-    pub light_zoom_turned_on: bool,
     /// The score is low, but the run used another renderer than a normal
     /// start does (Test Without / With the Graphics Card): Light zoom was
     /// left as it is (#3664).
@@ -94,7 +92,7 @@ fn test_image(odd: bool) -> ColorImage {
         [w as usize, h as usize],
         vec![Color32::WHITE; (w * h) as usize],
     );
-    for (i, p) in img.pixels.iter_mut().enumerate() {
+    for (i, p) in img.pixels_mut().iter_mut().enumerate() {
         let x = (i % w as usize) as u32;
         let y = (i / w as usize) as u32;
         let v = ((x / 16 + y / 16 + odd as u32) % 2) as u8;
@@ -180,7 +178,6 @@ fn measure(
 /// Start a run.
 pub fn start(app: &mut App, level: Level) {
     app.benchmark.done = None;
-    app.benchmark.light_zoom_turned_on = false;
     app.benchmark.light_zoom_left_alone = false;
     let card = level == Level::Advanced && card_blurs();
     #[cfg(not(target_arch = "wasm32"))]
@@ -349,11 +346,7 @@ fn step(app: &mut App, ui: &mut Ui) {
     ctx.request_repaint();
 }
 
-/// A run measured: kept, and Light zoom turned on when the computer is
-/// slow for large drawings. A run made with another renderer than a
-/// normal start uses (Test Without the Graphics Card) only compares: it
-/// changes no option, or the software renderer's low score turned Light
-/// zoom on for everyday use with the card (#3664).
+/// Record timings. Only an explicit selection in the zoom controls changes navigation.
 pub fn finish(app: &mut App, m: Measured) {
     let usual = usual_renderer(&app.settings);
     finish_with(app, m, usual);
@@ -365,14 +358,7 @@ fn finish_with(app: &mut App, m: Measured, usual: bool) {
         "benchmark: {}",
         bench::report(&m, env!("CARGO_PKG_VERSION")).replace('\n', "; ")
     );
-    if m.slow() && !app.settings.light_zoom {
-        if usual {
-            app.settings.light_zoom = true;
-            app.benchmark.light_zoom_turned_on = true;
-        } else {
-            app.benchmark.light_zoom_left_alone = true;
-        }
-    }
+    app.benchmark.light_zoom_left_alone = !usual && m.slow() && !app.settings.light_zoom;
     bench::remember(&mut app.settings.benchmarks, m.clone());
     app.settings.save();
     app.benchmark.done = Some(m);
@@ -517,15 +503,10 @@ fn group(n: u64) -> String {
 
 /// The results of the run just finished.
 fn results(app: &App, ui: &mut Ui, m: &Measured) {
-    let comfortable = m.comfortable_objects();
-    if comfortable > 0 {
-        let color = if m.slow() { WARN } else { GOOD };
-        ui.label(
-            RichText::new(trf("benchmark.comfortable", &[("n", &group(comfortable))]))
-                .size(16.0)
-                .strong()
-                .color(color),
-        );
+    if let Some((n, seconds)) = m.measured_redraw() {
+        ui.label(RichText::new(trf("benchmark.measured_redraw", &[
+            ("n", &group(n as u64)), ("ms", &format!("{:.1}", seconds * 1000.0)),
+        ])).size(16.0).strong());
         ui.add_space(4.0);
     }
     scores(ui, m);
@@ -547,9 +528,6 @@ fn results(app: &App, ui: &mut Ui, m: &Measured) {
         }
     } else {
         ui.label(tr("benchmark.fast"));
-    }
-    if app.benchmark.light_zoom_turned_on {
-        ui.label(RichText::new(tr("benchmark.light_zoom_turned_on")).strong());
     }
     if app.benchmark.light_zoom_left_alone {
         ui.label(tr("benchmark.light_zoom_left_alone"));
@@ -835,12 +813,12 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_computer_turns_light_zoom_on() {
+    fn a_slow_run_preserves_the_chosen_zoom() {
         let mut app = App::headless();
         app.settings.light_zoom = false;
         finish(&mut app, slow_run());
-        assert!(app.settings.light_zoom);
-        assert!(app.benchmark.light_zoom_turned_on);
+        assert!(!app.settings.light_zoom);
+        assert!(!app.benchmark.light_zoom_left_alone);
         assert_eq!(app.settings.benchmarks.len(), 1);
         // A fast one leaves the choice alone.
         let mut app = App::headless();
@@ -853,7 +831,6 @@ mod tests {
         assert!(!fast.slow());
         finish(&mut app, fast);
         assert!(!app.settings.light_zoom);
-        assert!(!app.benchmark.light_zoom_turned_on);
     }
 
     /// #3664: a slow run made with another renderer than a normal start
@@ -865,7 +842,6 @@ mod tests {
         app.settings.light_zoom = false;
         finish_with(&mut app, slow_run(), false);
         assert!(!app.settings.light_zoom);
-        assert!(!app.benchmark.light_zoom_turned_on);
         assert!(app.benchmark.light_zoom_left_alone);
         assert_eq!(app.settings.benchmarks.len(), 1);
     }
@@ -959,8 +935,7 @@ mod tests {
         assert_eq!(m.all_cores(), 6.0);
         assert_eq!(m.level, Level::Advanced);
         assert_eq!(m.tasks, tasks);
-        // 50 000 objects in 2.5 s: 5 000 in a quarter of a second.
-        assert_eq!(m.comfortable_objects(), 5_000);
+        assert_eq!(m.measured_redraw(), Some((50_000, 2.5)));
         run(&mut app, &ctx, 2);
     }
 

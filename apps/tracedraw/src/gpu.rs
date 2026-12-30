@@ -288,14 +288,14 @@ fn bright(c: egui::Color32) -> bool {
 /// drew right, #616) fewer than one pixel in [`BLIND_ONE_IN`] is bright.
 /// A frame too small to judge passes.
 pub fn frame_looks_blind(image: &egui::ColorImage) -> bool {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     if w < 64 || h < 64 {
         return false;
     }
     let (mut bright_count, mut total) = (0_usize, 0_usize);
     for y in (h / 4..h).step_by(4) {
         for x in (0..w).step_by(4) {
-            let Some(c) = image.pixels.get(y * w + x) else {
+            let Some(c) = image.pixels().get(y * w + x) else {
                 continue;
             };
             total += 1;
@@ -311,11 +311,11 @@ pub fn frame_looks_blind(image: &egui::ColorImage) -> bool {
 /// `PROBE_SIDE`) is in `image` around the pixel `[x, y]` its centre lands
 /// on: at least five of the nine pixels there are bright.
 pub fn probe_drawn(image: &egui::ColorImage, [x, y]: [usize; 2]) -> bool {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let mut bright_count = 0;
     for py in y.saturating_sub(1)..=y + 1 {
         for px in x.saturating_sub(1)..=x + 1 {
-            if px < w && py < h && image.pixels.get(py * w + px).is_some_and(|c| bright(*c)) {
+            if px < w && py < h && image.pixels().get(py * w + px).is_some_and(|c| bright(*c)) {
                 bright_count += 1;
             }
         }

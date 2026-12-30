@@ -39,7 +39,7 @@ fn indexed_bands_cull_distant_flat_shadows_and_keep_a_visible_cast() {
     });
     let mut doc = Document::new("Shadow bands", Size::new(400.0, 200.0));
     let page = doc.pages[0].id;
-    doc.pages[0].layers[0].shapes = vec![visible_cast, distant];
+    doc.pages[0].layers[0].shapes = vec![visible_cast, distant].into();
     let opts = RenderOptions {
         width: 128,
         height: 128,

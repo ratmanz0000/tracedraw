@@ -8,28 +8,27 @@
 //! goes where a sampled colour goes (`App::took_sampled_color`). See
 //! `docs/behavior/eyedroppers.md`.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::app::App;
 use tracedraw_core::Color;
 
-/// The tag of the window read-back asked for a sample.
-pub const TAG: &str = "eyedropper_screen_sample";
-
 /// A sample of the window's pixels on its way.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ScreenSample {
     /// The click, interface points in the window.
     pub at: egui::Pos2,
     /// Shift was held: the colour is for the outline.
     pub outline: bool,
-    /// The read-back was asked for.
-    pub asked: bool,
+    /// Only retain the sampled colour. A late reply cannot fill a later request.
+    result: Option<Arc<OnceLock<Option<Color>>>>,
 }
 
 /// The colour of `image` (the window read back, `ppp` pixels a point)
 /// under `at`, averaged over a box of `n` x `n` pixels anchored at the
 /// pixel under it and clipped to the image; `None` outside it.
 pub fn pixel_average(image: &egui::ColorImage, at: egui::Pos2, ppp: f32, n: u32) -> Option<Color> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let x = (at.x * ppp).floor();
     let y = (at.y * ppp).floor();
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
@@ -43,7 +42,7 @@ pub fn pixel_average(image: &egui::ColorImage, at: egui::Pos2, ppp: f32, n: u32)
     let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
     for yy in y..(y + n).min(h) {
         for xx in x..(x + n).min(w) {
-            let c = image.pixels[yy * w + xx];
+            let c = image.pixels()[yy * w + xx];
             r += c.r() as u32;
             g += c.g() as u32;
             b += c.b() as u32;
@@ -138,7 +137,7 @@ impl App {
         self.screen_sample = Some(ScreenSample {
             at,
             outline,
-            asked: false,
+            result: None,
         });
     }
 
@@ -147,33 +146,23 @@ impl App {
     /// the sample; a read-back that never comes (a renderer that cannot
     /// read back) is given up after a few frames, saying so.
     pub fn screen_sample_frame(&mut self, ctx: &egui::Context) {
-        let Some(mut s) = self.screen_sample else {
+        let Some(s) = self.screen_sample.as_mut() else {
             return;
         };
-        if !s.asked {
-            s.asked = true;
-            self.screen_sample = Some(s);
+        let Some(result) = &s.result else {
+            let result = Arc::new(OnceLock::new());
+            s.result = Some(Arc::clone(&result));
             self.screen_sample_frames = 0;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(TAG)));
+            let at = s.at;
+            let ppp = ctx.pixels_per_point();
+            let size = self.eyedropper_sample;
+            ctx.request_screenshot(move |image| {
+                let _ = result.set(pixel_average(&image, at, ppp, size));
+            });
             ctx.request_repaint();
             return;
-        }
-        let image = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot {
-                    user_data, image, ..
-                } if user_data
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.downcast_ref::<&str>())
-                    .is_some_and(|tag| *tag == TAG) =>
-                {
-                    Some(image.clone())
-                }
-                _ => None,
-            })
-        });
-        let Some(image) = image else {
+        };
+        let Some(color) = result.get().cloned() else {
             self.screen_sample_frames += 1;
             if self.screen_sample_frames > 30 {
                 self.screen_sample = None;
@@ -184,11 +173,11 @@ impl App {
             }
             return;
         };
+        let outline = s.outline;
         self.screen_sample = None;
         self.eyedropper_screen = false;
-        let ppp = ctx.pixels_per_point();
-        match pixel_average(&image, s.at, ppp, self.eyedropper_sample) {
-            Some(c) => self.took_sampled_color(c, s.outline),
+        match color {
+            Some(c) => self.took_sampled_color(c, outline),
             None => self.status = crate::i18n::tr("status.screen_sample_failed"),
         }
     }
@@ -208,7 +197,7 @@ impl App {
             return;
         }
         let rect = ctx.viewport_rect();
-        egui::Area::new(egui::Id::new("screen_sample_cover"))
+        egui::Area::new(egui::Id::unique("screen_sample_cover"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
             .show(ctx, |ui| {
@@ -237,7 +226,7 @@ mod tests {
         let mut img = egui::ColorImage::new([w, h], vec![egui::Color32::BLACK; w * h]);
         for y in 0..h {
             for x in 0..w {
-                img.pixels[y * w + x] = f(x, y);
+                img[(x, y)] = f(x, y);
             }
         }
         img
@@ -278,16 +267,17 @@ mod tests {
         assert!(app.eyedropper_wants_screen(desk, false, false));
         app.ask_screen_sample(egui::pos2(3.0, 4.0), false);
         let ctx = crate::theme::ui_context();
-        let run = |app: &mut App, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| app.screen_sample_frame(ui.ctx()));
+        let run = |app: &mut App| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.screen_sample_frame(ui.ctx()));
             out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].commands.iter().find_map(|command| {
+                match command {
+                    egui::ViewportCommand::Screenshot(callback) => Some(callback.clone()),
+                    _ => None,
+                }
+            })
         };
-        run(&mut app, Vec::new());
-        assert!(app.screen_sample.is_some_and(|s| s.asked), "the read-back asked for");
+        let shot = run(&mut app).expect("the read-back was requested");
         let img = image(10, 10, |x, y| {
             if (x, y) == (3, 4) {
                 egui::Color32::from_rgb(10, 120, 230)
@@ -295,22 +285,28 @@ mod tests {
                 egui::Color32::GRAY
             }
         });
-        let shot = egui::Event::Screenshot {
-            viewport_id: egui::ViewportId::ROOT,
-            user_data: egui::UserData::new(TAG),
-            image: std::sync::Arc::new(img),
-        };
-        run(&mut app, vec![shot]);
+        shot.complete(Arc::new(img));
+        assert!(run(&mut app).is_none());
         assert!(app.screen_sample.is_none());
         assert_eq!(app.eyedropper_color, Some(Color::rgb8(10, 120, 230)));
         assert!(app.eyedropper_apply, "on to Apply, as any sample");
         // A read-back that never comes is given up, saying so.
         app.eyedropper_apply = false;
         app.ask_screen_sample(egui::pos2(1.0, 1.0), false);
+        let late = run(&mut app).expect("the second read-back was requested");
         for _ in 0..40 {
-            run(&mut app, Vec::new());
+            assert!(run(&mut app).is_none());
         }
         assert!(app.screen_sample.is_none());
         assert!(!app.status.is_empty());
+        // A late response must not be used by a new sample.
+        app.ask_screen_sample(egui::pos2(1.0, 1.0), false);
+        let fresh = run(&mut app).expect("a new read-back was requested");
+        late.complete(Arc::new(egui::ColorImage::filled([10, 10], egui::Color32::RED)));
+        assert!(run(&mut app).is_none());
+        assert!(app.screen_sample.is_some());
+        fresh.complete(Arc::new(egui::ColorImage::filled([10, 10], egui::Color32::BLUE)));
+        assert!(run(&mut app).is_none());
+        assert_eq!(app.eyedropper_color, Some(Color::rgb8(0, 0, 255)));
     }
 }

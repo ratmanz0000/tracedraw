@@ -1845,11 +1845,16 @@ impl MaskStroke {
 
 /// A mask shown over the picture: red where it hides (or leaves out),
 /// clear where it shows.
+pub fn mask_color(v: u8) -> [u8; 4] {
+    [255, 0, 0, ((255 - v) as u16 * 128 / 255) as u8]
+}
+
+#[cfg(test)]
 pub fn mask_overlay(m: &GrayImage) -> RgbaImage {
     let (w, h) = m.dimensions();
     RgbaImage::from_fn(w, h, |x, y| {
         let v = m.get_pixel(x, y)[0];
-        Rgba([255, 0, 0, ((255 - v) as u16 * 128 / 255) as u8])
+        Rgba(mask_color(v))
     })
 }
 

@@ -31,13 +31,13 @@ impl PanTexture {
         dy: i64,
         edges: &[(u32, u32, u32, u32)],
     ) {
-        let [w, h] = image.size;
+        let [w, h] = image.resolution();
         let [x, y] = self.origin;
         self.origin = [
             (x as i64 - dx).rem_euclid(w as i64) as usize,
             (y as i64 - dy).rem_euclid(h as i64) as usize,
         ];
-        self.size = image.size;
+        self.size = image.resolution();
         self.id = Some(texture.id());
         // If the exposed columns straddle x = 0, splitting them again at
         // the horizontal strip would produce four narrow uploads. Give
@@ -50,7 +50,7 @@ impl PanTexture {
                 let head = width - tail;
                 for (src, dst, cols) in [(left, tx, tail), (left + tail, 0, head)] {
                     let mut patch = image.region_by_pixels([src, 0], [cols, h]);
-                    patch.pixels.rotate_right(self.origin[1] * cols);
+                    patch.pixels_mut().rotate_right(self.origin[1] * cols);
                     texture.set_partial([dst, 0], patch, TextureOptions::LINEAR_REPEAT);
                 }
                 let mut row = top as usize;
@@ -79,8 +79,8 @@ impl PanTexture {
                     let mut pixels = Vec::with_capacity(w * rows);
                     for y in row..row + rows {
                         let start = y * w;
-                        pixels.extend_from_slice(&image.pixels[start + split..start + w]);
-                        pixels.extend_from_slice(&image.pixels[start..start + split]);
+                        pixels.extend_from_slice(&image.pixels()[start + split..start + w]);
+                        pixels.extend_from_slice(&image.pixels()[start..start + split]);
                     }
                     texture.set_partial(
                         [0, ty],
@@ -169,7 +169,7 @@ mod tests {
                 let [x, y] = update.pos.expect("partial upload");
                 assert_eq!(update.options, TextureOptions::LINEAR_REPEAT);
                 let egui::ImageData::Color(patch) = &update.image;
-                let [pw, ph] = patch.size;
+                let [pw, ph] = patch.resolution();
                 count += pw * ph;
                 for j in 0..ph {
                     for i in 0..pw {

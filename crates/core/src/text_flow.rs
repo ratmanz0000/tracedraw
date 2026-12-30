@@ -396,7 +396,7 @@ struct Item<'a> {
     visible: bool,
 }
 
-fn collect<'a>(shapes: &'a [Shape], parent: Affine, visible: bool, out: &mut Vec<Item<'a>>) {
+fn collect<'a>(shapes: impl IntoIterator<Item = &'a Shape>, parent: Affine, visible: bool, out: &mut Vec<Item<'a>>) {
     for s in shapes {
         let visible = visible && s.visible;
         out.push(Item {
@@ -475,11 +475,16 @@ fn control_box(path: &BezPath) -> Rect {
 /// The flow of every paragraph frame of one stacking order, in order.
 fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<Option<FrameFlow>> {
     // The shapes texts were put into, by id.
+    let containers = std::cell::OnceCell::new();
     let container = |id: crate::id::ShapeId| -> Option<BezPath> {
-        items
-            .iter()
-            .find(|it| it.shape.id == id)
-            .map(|it| it.parent * it.shape.page_path())
+        let index = containers.get_or_init(|| {
+            let mut index = std::collections::HashMap::new();
+            for it in items {
+                index.entry(it.shape.id).or_insert(it);
+            }
+            index
+        });
+        index.get(&id).map(|it| it.parent * it.shape.page_path())
     };
     // Each obstacle with the box of its control points on the page,
     // worked out once: a frame it cannot reach is passed by that box
@@ -573,6 +578,35 @@ fn flows(items: &[Item], page_height: Option<f64>, baseline_start: f64) -> Vec<O
         .collect()
 }
 
+/// Consume the same preorder slots as store(), without detaching an
+/// unchanged layer. Group descendants participate in the flow stream.
+fn store_layer(layer: &mut Layer, flows: &mut std::vec::IntoIter<Option<FrameFlow>>) {
+    fn changed<'a>(shapes: impl IntoIterator<Item = &'a Shape>, pending: &mut std::slice::Iter<'_, Option<FrameFlow>>) -> bool {
+        for s in shapes {
+            let flow = pending.next().and_then(Option::as_ref);
+            match &s.kind {
+                ShapeKind::Text { frame: Some(_), on_path: None, para, .. } => {
+                    if flow.map_or_else(|| para.flow != FrameFlow::default(), |f| &para.flow != f) {
+                        return true;
+                    }
+                }
+                ShapeKind::Group { children } if changed(children, pending) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    let mut pending = flows.as_slice().iter();
+    if changed(&layer.shapes, &mut pending) {
+        store(&mut layer.shapes, flows);
+    } else {
+        let consumed = flows.len() - pending.len();
+        if consumed > 0 {
+            flows.nth(consumed - 1);
+        }
+    }
+}
+
 fn store(shapes: &mut [Shape], flows: &mut std::vec::IntoIter<Option<FrameFlow>>) {
     for s in shapes {
         let flow = flows.next().flatten();
@@ -639,12 +673,30 @@ impl Document {
         for (page, f) in self.pages.iter_mut().zip(all) {
             let mut it = f.into_iter();
             for l in &mut page.layers {
-                store(&mut l.shapes, &mut it);
+                store_layer(l, &mut it);
             }
         }
         let mut it = master.into_iter();
         for l in &mut self.master {
-            store(&mut l.shapes, &mut it);
+            store_layer(l, &mut it);
+        }
+    }
+
+    pub(crate) fn refresh_page_flow(&mut self, index: usize) {
+        #[cfg(test)]
+        refreshes_for_test_bump();
+        let start = self.metadata.grid.baseline_start;
+        let Some(page) = self.pages.get_mut(index) else { return };
+        let items = layers_items(&page.layers);
+        // store() only writes paragraph frames. No need to build obstacles
+        // or an output array for a drawing made entirely of paths.
+        if !items.iter().any(|it| matches!(&it.shape.kind,
+            ShapeKind::Text { frame: Some(_), on_path: None, .. })) {
+            return;
+        }
+        let mut it = flows(&items, Some(page.size.height), start).into_iter();
+        for layer in &mut page.layers {
+            store_layer(layer, &mut it);
         }
     }
 }
@@ -900,7 +952,7 @@ mod tests {
             }
         }
         assert!(want > 3 && want < 200, "{want}");
-        doc.pages[0].layers[0].shapes = shapes;
+        doc.pages[0].layers[0].shapes = shapes.into();
         doc.refresh_text_flow();
         let ShapeKind::Text { para, .. } = &doc.pages[0].layers[0].shapes[0].kind else {
             unreachable!()

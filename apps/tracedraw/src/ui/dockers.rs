@@ -5757,7 +5757,7 @@ fn drawn_head_row(ui: &mut Ui, selected: bool, head: &Arrowhead, name: &str) -> 
             );
         }
     }
-    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
     r.on_hover_text(name)
 }
 
@@ -7848,6 +7848,7 @@ pub(crate) mod tests {
                 vec![
                     egui::Event::PointerMoved(over),
                     egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Unknown,
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -200.0),
                         modifiers: egui::Modifiers::NONE,
@@ -10027,7 +10028,7 @@ pub(crate) mod tests {
 
         let offset = || {
             egui::scroll_area::State::load(&ctx, scroll_id.get())
-                .map(|s| s.offset.y)
+                .map(|s| s.clamped_offset().y)
                 .unwrap_or(0.0)
         };
         for _ in 0..3 {

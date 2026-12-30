@@ -1100,7 +1100,7 @@ impl App {
         tmp.symbols = self.doc().symbols.clone();
         let layer = tmp.pages[0].layers[0].id;
         if let Ok(l) = tmp.layer_mut(layer) {
-            l.shapes = shapes;
+            l.shapes = shapes.into();
         }
         Some(tracedraw_io::svg::page_to_svg(&tmp, 0))
     }
@@ -1658,15 +1658,38 @@ impl App {
         self.paste_with_event_text_at(None, at);
     }
 
+    // The insert, translation and final placement may each advance the
+    // revision. Hand off the last visible picture once, at the final one.
+    pub(crate) fn with_paste_frame<T>(&mut self, paste: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(not(target_arch = "wasm32"))]
+        let before = (!self.editing_text())
+            .then(|| (self.engine.instance(), self.page, self.engine.revision()));
+        let result = paste(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((instance, page, revision)) = before {
+            let after = self.engine.revision();
+            if revision != after && instance == self.engine.instance() && page == self.page
+                && !self.editing_text()
+            {
+                self.raster.borrow_mut().retain_across_history(revision, after);
+            }
+        }
+        result
+    }
+
     /// Edit > Paste Above Selection: paste, then lay what came just in
     /// front of the topmost selected object, in its layer or group,
     /// instead of at the top of the active layer (#3673). One Undo takes
     /// the paste back. With nothing selected it pastes as Paste does.
     pub fn paste_above_selection(&mut self) {
+        self.with_paste_frame(Self::paste_above_selection_inner);
+    }
+
+    fn paste_above_selection_inner(&mut self) {
         let reference = self.topmost_selected();
         let before = self.selection.clone();
         let was_pending = self.clipboard_paste.is_some();
-        self.paste_with_event_text(None);
+        self.paste_with_event_text_inner(None, None);
         let Some(reference) = reference else {
             return;
         };
@@ -1835,6 +1858,10 @@ impl App {
 
     /// Paste at a destination captured when the shortcut or menu was used.
     pub fn paste_with_event_text_at(&mut self, text: Option<String>, at: Option<Point>) {
+        self.with_paste_frame(|app| app.paste_with_event_text_inner(text, at));
+    }
+
+    fn paste_with_event_text_inner(&mut self, text: Option<String>, at: Option<Point>) {
         // While a text is being edited: into the text at the caret
         // (#1377).
         if self.editing_text() {
@@ -1868,8 +1895,9 @@ impl App {
                 .is_some_and(|cb| seq.is_some() && cb.system.seq == seq)
             {
                 let before = self.selection.clone();
-                self.paste();
+                self.paste_internal();
                 self.move_pasted_to(&before, at);
+                self.place_pasted_in_focus(&before);
                 return;
             }
             let mark = self.clipboard.as_ref().map(|cb| cb.system);
@@ -1892,6 +1920,27 @@ impl App {
                 );
             }
             self.move_pasted_to(&before, at);
+            self.place_pasted_in_focus(&before);
+        }
+    }
+
+    /// The object a paste goes just in front of while a group is in
+    /// focus: the group's topmost object, so what is pasted joins the
+    /// group being edited (#6856). It went on the layer, outside the
+    /// group, faded behind it and out of reach until focus mode was
+    /// left, as copies made with Duplicate did before #5105.
+    fn focus_paste_reference(&self) -> Option<ShapeId> {
+        let id = self.focus_target()?;
+        match &self.doc().find_shape(id)?.kind {
+            ShapeKind::Group { children } => children.last().map(|c| c.id),
+            _ => None,
+        }
+    }
+
+    /// [`App::focus_paste_reference`] applied to what a paste selected.
+    fn place_pasted_in_focus(&mut self, before: &[ShapeId]) {
+        if let Some(reference) = self.focus_paste_reference() {
+            self.place_pasted_above(before, reference);
         }
     }
 
@@ -1913,8 +1962,17 @@ impl App {
             at,
             center: at.unwrap_or_else(|| self.page_rect().center()),
             mark: self.clipboard.as_ref().map(|cb| cb.system),
-            above: None,
+            above: self.focus_paste_reference(),
         };
+        // A simulated internal paste must not start a system clipboard reader.
+        // Replacing its receiver later would leave that thread running.
+        #[cfg(test)]
+        if self.internal_paste_for_test {
+            send.send(Ok(PreparedPaste::Internal)).expect("paste result");
+            self.clipboard_paste = Some(pending);
+            self.status = tr("status.pasting");
+            return;
+        }
         match std::thread::Builder::new()
             .name("clipboard-paste".into())
             .spawn(move || {
@@ -1983,12 +2041,8 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn complete_internal_paste_for_test(&mut self) {
-        if let Some(pending) = self.clipboard_paste.as_mut() {
-            // Keep the request's destination, but make the result independent
-            // of the desktop clipboard available to a test runner.
-            let (send, ready) = std::sync::mpsc::channel();
-            pending.ready = ready;
-            send.send(Ok(PreparedPaste::Internal)).expect("paste result");
+        assert!(self.internal_paste_for_test);
+        if self.clipboard_paste.is_some() {
             self.poll_clipboard_paste();
         }
     }
@@ -2021,6 +2075,14 @@ impl App {
         {
             return false;
         }
+        self.with_paste_frame(|app| app.finish_clipboard_paste(pending, result))
+    }
+
+    fn finish_clipboard_paste(
+        &mut self,
+        pending: PendingPaste,
+        result: Result<PreparedPaste, String>,
+    ) -> bool {
         let result = match result {
             Ok(PreparedPaste::Layers(doc)) => {
                 let before = self.selection.clone();
@@ -2063,7 +2125,7 @@ impl App {
                 // A copy made while the worker was reading must not replace the
                 // snapshot that this request decided to paste.
                 if self.clipboard.as_ref().map(|cb| cb.system) == pending.mark {
-                    self.paste();
+                    self.paste_internal();
                     self.move_pasted_to(&before, pending.at);
                 }
             }
@@ -2111,7 +2173,7 @@ impl App {
             .as_ref()
             .is_some_and(|cb| seq.is_some() && cb.system.seq == seq)
         {
-            self.paste();
+            self.paste_internal();
             return;
         }
         let mut content = read();
@@ -2125,7 +2187,7 @@ impl App {
                     content.image.as_ref().map(image_sample)
                 });
             if held {
-                self.paste();
+                self.paste_internal();
                 return;
             }
         }
@@ -2199,7 +2261,7 @@ impl App {
     /// nothing.
     fn paste_from_unmarked(&mut self, content: ClipboardContent) {
         if content.is_empty() && self.clipboard.is_some() {
-            self.paste();
+            self.paste_internal();
             return;
         }
         // Characters copied while editing a text, where the clipboard
@@ -3279,6 +3341,7 @@ mod tests {
     #[test]
     fn paste_above_selection_lands_in_front_of_the_selection() {
         let mut app = App::headless();
+        app.internal_paste_for_test = true;
         let rect = |app: &mut App, x: f64| {
             app.new_shape(ShapeKind::Rect {
                 rect: tracedraw_core::geometry::Rect::new(x, 10.0, x + 20.0, 30.0),
@@ -3330,6 +3393,7 @@ mod tests {
     #[test]
     fn paste_above_selection_inside_a_group_lands_beside_the_object() {
         let mut app = App::headless();
+        app.internal_paste_for_test = true;
         let rect = |app: &mut App, x: f64| {
             app.new_shape(ShapeKind::Rect {
                 rect: tracedraw_core::geometry::Rect::new(x, 10.0, x + 20.0, 30.0),
@@ -3618,6 +3682,48 @@ mod tests {
             above: None,
         });
         send
+    }
+
+    /// #6856: with a group in focus a paste joins the group, in front of
+    /// its other objects, as one undo step with the paste; out of focus
+    /// mode it goes on the layer as before.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn a_paste_while_a_group_is_in_focus_joins_the_group() {
+        let mut app = App::headless();
+        let mut rect = |x| {
+            app.new_shape(ShapeKind::Rect {
+                rect: tracedraw_core::geometry::Rect::new(x, 0.0, x + 10.0, 10.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rectangle")
+        };
+        let (a, b, outside) = (rect(0.0), rect(20.0), rect(40.0));
+        app.select(vec![a, b]);
+        app.group_selection();
+        let group = app.selection[0];
+        let shape = app.doc().find_shape(outside).expect("source").clone();
+        app.select(vec![group]);
+        app.bring_into_focus();
+        assert_eq!(app.focus_paste_reference(), Some(b));
+        let send = pending_paste(&mut app, None);
+        app.clipboard_paste.as_mut().expect("pending").above = app.focus_paste_reference();
+        let steps = app.engine.history_labels().0.len();
+        send.send(Ok(PreparedPaste::Vector(vec![shape.clone()])))
+            .expect("finished paste");
+        assert!(!app.poll_clipboard_paste());
+        let pasted = app.selection[0];
+        assert_eq!(app.doc().ancestors(pasted), vec![group]);
+        let ShapeKind::Group { children } = &app.doc().find_shape(group).expect("group").kind else {
+            panic!("a group");
+        };
+        let order: Vec<_> = children.iter().map(|c| c.id).collect();
+        assert_eq!(order, vec![a, b, pasted]);
+        assert_eq!(app.engine.history_labels().0.len(), steps + 1, "one step");
+        // Out of focus mode: nothing to go in front of.
+        app.exit_focus();
+        assert_eq!(app.focus_paste_reference(), None);
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

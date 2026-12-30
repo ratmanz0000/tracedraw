@@ -4702,6 +4702,7 @@ status.saved = "Enregistré : {p}"
 status.saving = "Enregistrement de {p}…" # mt
 status.saved_selection = "Sélection enregistrée dans {p}" # mt
 status.saved_mesh_as_colour = "{n} remplissage(s) de maillage enregistré(s) dans le fichier .cdr avec une seule couleur chacun : les fichiers .cdr enregistrés par TraceDraw ne contiennent pas encore de remplissages de maillage." # mt
+status.saved_fitted_text_as_curves = "{n} texte(s) sur un tracé enregistré(s) dans le fichier .cdr en courbes : les fichiers .cdr enregistrés par TraceDraw ne gardent pas encore le texte sur un tracé modifiable." # mt
 status.saved_template = "Modèle enregistré : {p}"
 status.script_done = "Script terminé"
 status.script_error = "Erreur de script : {e}"

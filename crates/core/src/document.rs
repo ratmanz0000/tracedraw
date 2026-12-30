@@ -562,6 +562,18 @@ fn span_backgrounds(
 /// `None` for other shapes or without a text engine. Formats that hold no
 /// frames use it to keep the look.
 pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
+    paragraph_lines_with_align(kind, false)
+}
+
+/// Like [`paragraph_lines`], keeping `Center` and `Right` alignment on
+/// untabbed horizontal lines by placing each line's origin at its centre or
+/// right edge. Formats that fall back to artistic lines use this so
+/// centred and right-aligned text keeps its alignment in other readers.
+pub fn paragraph_lines_preserving_align(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
+    paragraph_lines_with_align(kind, true)
+}
+
+fn paragraph_lines_with_align(kind: &ShapeKind, preserve_align: bool) -> Option<Vec<ShapeKind>> {
     let ShapeKind::Text {
         spans,
         origin,
@@ -593,9 +605,28 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
     } else {
         frame.height
     };
+    let para_styles = (!para.vertical)
+        .then(|| crate::paragraphs::paragraph_styles(spans, *align, para));
+    let art_para = ParagraphStyle {
+        first_line_indent: 0.0,
+        left_indent: 0.0,
+        right_indent: 0.0,
+        bullets: false,
+        ..para.clone()
+    };
+    // The paragraphs' bullets, drawn by the frame before each paragraph's
+    // first line: a line of artistic text shows none, so each goes as a
+    // text of its own where the frame put it (#6937).
+    let bullets = para_styles
+        .as_ref()
+        .filter(|styles| styles.iter().any(|(_, ps)| ps.bullets))
+        .map(|styles| bullet_numbers(styles.iter().map(|(_, ps)| (ps.bullets, &ps.bullet))));
+    // Alignment and numbering use the same ordered paragraph ranges.
+    let para_ranges = (!para.vertical && (preserve_align || bullets.is_some()))
+        .then(|| crate::paragraphs::paragraph_ranges(spans));
     let mut out = Vec::new();
     // Each line's parts between tabs, with where each starts (#1852).
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<(Vec<TextSpan>, f64, f64, TextAlign)> = Vec::new();
     for line in &lines {
         // Below the frame: overflow, shown in the next linked frame or not
         // at all. The columns of left to right vertical text are placed
@@ -616,6 +647,42 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
             sp.paragraph = None;
         }
         piece.retain(|sp| !sp.text.is_empty());
+        let paragraph = para_ranges.as_ref().and_then(|ranges| {
+            let idx = ranges.partition_point(|&(_, end)| end < line.start_char);
+            ranges.get(idx).map(|&(start, _)| (idx, start))
+        });
+        if let (Some(styles), Some(nums)) = (&para_styles, &bullets) {
+            let first = paragraph.and_then(|(i, start)| (start == line.start_char).then_some(i));
+            if let (Some(pi), Some(span)) = (first, piece.first()) {
+                if let Some((_, ps)) = styles.get(pi).filter(|(_, ps)| ps.bullets) {
+                    let label = ps.bullet.label(&ps.bullet_char, nums.get(pi).copied().unwrap_or(1));
+                    if !label.trim().is_empty() {
+                        let mut b = span.clone();
+                        b.text = label;
+                        if let Some(f) = ps.bullet.font.as_ref().filter(|f| !f.is_empty()) {
+                            b.font_family = f.clone();
+                        }
+                        if ps.bullet.size_pct.is_finite() && ps.bullet.size_pct > 0.0 {
+                            b.size_pt *= (ps.bullet.size_pct / 100.0).clamp(0.01, 100.0);
+                        }
+                        if ps.bullet.baseline_shift.is_finite() {
+                            b.baseline_shift_pt += ps.bullet.baseline_shift / (25.4 / 72.0);
+                        }
+                        if let Some(v) = ps.bullet.bold {
+                            b.bold = v;
+                        }
+                        if let Some(v) = ps.bullet.italic {
+                            b.italic = v;
+                        }
+                        if let Some(c) = ps.bullet.color {
+                            b.fill = Some(Fill::Solid(c));
+                        }
+                        let x = line.col_x + ps.left_indent + ps.bullet.lead();
+                        pieces.push((vec![b], x, line.baseline, TextAlign::Left));
+                    }
+                }
+            }
+        }
         // The parts between tabs, with where each starts.
         let line_chars: Vec<char> = piece.iter().flat_map(|sp| sp.text.chars()).collect();
         let mut parts = Vec::new();
@@ -634,24 +701,71 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
         if !para.vertical && parts.len() > 1 {
             let tabs = paragraph_tabs(spans, *align, para, line.start_char);
             for &(_, b) in &parts[..parts.len() - 1] {
-                if let Some(leader) = tab_leader_piece(&piece, line, b, &tabs) {
-                    pieces.push(leader);
+                if let Some((lspans, lx, lb)) = tab_leader_piece(&piece, line, b, &tabs) {
+                    pieces.push((lspans, lx, lb, TextAlign::Left));
                 }
             }
         }
+        let line_align = match (paragraph, &para_styles) {
+            (Some((idx, _)), Some(styles)) if preserve_align && parts.len() == 1 => {
+                match styles.get(idx).map(|(a, _)| *a).unwrap_or(*align) {
+                    a @ (TextAlign::Center | TextAlign::Right) => a,
+                    _ => TextAlign::Left,
+                }
+            }
+            _ => TextAlign::Left,
+        };
+        let untabbed = parts.len() == 1;
         for (a, b) in parts {
             let (_, tail) = split_spans_at(&piece, a);
             let (mut part, _) = split_spans_at(&tail, b - a);
             part.retain(|sp| !sp.text.is_empty());
-            let x = if a == 0 {
+            let left_x = if a == 0 {
                 line.x
             } else {
                 line.edges.get(a).copied().unwrap_or(line.x)
             };
-            pieces.push((part, x, line.baseline));
+            let mut part_align = if untabbed {
+                line_align
+            } else {
+                TextAlign::Left
+            };
+            let mut x = left_x;
+            if matches!(part_align, TextAlign::Center | TextAlign::Right)
+                && !part.iter().all(|sp| sp.text.trim().is_empty())
+            {
+                let dx = text_outline::lines(&text_outline::TextRequest {
+                    spans: &part,
+                    frame: None,
+                    align: part_align,
+                    para: &art_para,
+                    on_path: None,
+                })
+                .and_then(|ls| ls.first().map(|l| l.x))
+                .filter(|lx| *lx < -1e-6);
+                if let Some(lx) = dx {
+                    x = left_x - lx;
+                } else {
+                    let kept = line_chars
+                        .iter()
+                        .rposition(|c| !matches!(c, ' ' | '\u{3000}' | '\n' | '\r' | '\u{2028}'))
+                        .map_or(0, |i| i + 1);
+                    if let Some(&end_x) = line.edges.get(kept) {
+                        let width = (end_x - left_x).max(0.0);
+                        x = match part_align {
+                            TextAlign::Center => left_x + width / 2.0,
+                            TextAlign::Right => left_x + width,
+                            _ => left_x,
+                        };
+                    } else {
+                        part_align = TextAlign::Left;
+                    }
+                }
+            }
+            pieces.push((part, x, line.baseline, part_align));
         }
     }
-    for (piece, x, baseline) in pieces {
+    for (piece, x, baseline, piece_align) in pieces {
         if piece.iter().all(|sp| sp.text.trim().is_empty()) {
             continue;
         }
@@ -659,13 +773,8 @@ pub fn paragraph_lines(kind: &ShapeKind) -> Option<Vec<ShapeKind>> {
             spans: piece,
             origin: to_local * Point::new(x, baseline),
             frame: None,
-            align: TextAlign::Left,
-            para: ParagraphStyle {
-                first_line_indent: 0.0,
-                left_indent: 0.0,
-                right_indent: 0.0,
-                ..para.clone()
-            },
+            align: piece_align,
+            para: art_para.clone(),
             on_path: None,
         });
     }
@@ -2165,6 +2274,64 @@ pub fn spans_char_count(spans: &[TextSpan]) -> usize {
     spans.iter().map(TextSpan::char_count).sum()
 }
 
+/// A paragraph text's spans with a line break (U+2028, Shift+Enter) where
+/// its frame wraps a line, so the same text out of the frame (Convert to
+/// Artistic Text) keeps its lines (#6901: it ran on in one long line).
+/// The space a line was wrapped at becomes the break. `None` for other
+/// shapes, vertical text, text on a path or without a text engine.
+pub fn spans_broken_at_wrapped_lines(kind: &ShapeKind) -> Option<Vec<TextSpan>> {
+    let ShapeKind::Text {
+        spans,
+        frame: Some(frame),
+        align,
+        para,
+        on_path: None,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    if para.vertical {
+        return None;
+    }
+    let lines = text_outline::lines(&text_outline::TextRequest {
+        spans,
+        frame: Some(*frame),
+        align: *align,
+        para,
+        on_path: None,
+    })?;
+    let chars: Vec<char> = spans.iter().flat_map(|sp| sp.text.chars()).collect();
+    // Where a wrapped line starts: not after a paragraph's end or a break.
+    let breaks: std::collections::BTreeSet<usize> = lines
+        .iter()
+        .skip(1)
+        .map(|l| l.start_char)
+        .filter(|&i| i > 0 && i < chars.len() && !matches!(chars[i - 1], '\n' | '\r' | '\u{2028}'))
+        .collect();
+    if breaks.is_empty() {
+        return Some(spans.clone());
+    }
+    let mut out = spans.clone();
+    let mut i = 0usize;
+    for sp in &mut out {
+        let mut text = String::with_capacity(sp.text.len() + 4);
+        for c in sp.text.chars() {
+            if breaks.contains(&(i + 1)) && c == ' ' {
+                text.push('\u{2028}');
+            } else {
+                if breaks.contains(&i) && i > 0 && chars[i - 1] != ' ' {
+                    text.push('\u{2028}');
+                }
+                text.push(c);
+            }
+            i += 1;
+        }
+        sp.text = text;
+    }
+    Some(out)
+}
+
 /// Split a span list at a character index of the concatenated text,
 /// keeping every span's style on both sides. A span cut in the middle
 /// becomes two spans with the same style; spans left empty by the cut are
@@ -2356,6 +2523,12 @@ pub struct ParagraphStyle {
     /// and files keep their spacing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leading_from_size: bool,
+    /// In percent of the character height, the character height is the
+    /// face's ascent and descent without its line gap, as texts read
+    /// from .cdr files measure it (#6689: 100 % of a face with a line
+    /// gap, such as Arial, set lines about 3 % too far apart there).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leading_without_gap: bool,
     /// Space added after every character, as a percentage of the width
     /// of a space (-100 to 2000).
     pub char_spacing_pct: f64,
@@ -2366,8 +2539,10 @@ pub struct ParagraphStyle {
     pub space_after: f64,
     /// The space before and after each paragraph in percent of the
     /// character height (the font's line height), as the reference
-    /// program gives them with "% of Char. height": before 100 % is no
-    /// room beyond the line spacing, after 0 % none. Set, they take the
+    /// program gives them with "% of Char. height": before is the whole
+    /// way down to the paragraph's first line from the line before, in
+    /// place of the line spacing (100 % one character height, #7029),
+    /// after 0 % none. Set, they take the
     /// place of `space_before` and `space_after` and follow the text's
     /// size (#2613). Not in older files.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2874,6 +3049,7 @@ impl Default for ParagraphStyle {
             leading_pct: 100.0,
             leading_unit: LeadingUnit::PercentCharHeight,
             leading_from_size: false,
+            leading_without_gap: false,
             char_spacing_pct: 0.0,
             word_spacing_pct: 100.0,
             space_before: 0.0,
@@ -5808,7 +5984,21 @@ impl Shape {
             for (path, closed) in parts {
                 let mut b = Shape::new(placeholder, ShapeKind::Path { path, closed });
                 b.fill = Fill::None;
-                b.stroke = Some(border.clone());
+                let mut st = border.clone();
+                // Lines ending flat left a notch at each square
+                // outer corner, where the top and the side line
+                // met only at their middles: they run on by half
+                // their width there, so the corners are whole
+                // (#7009). Rounded corners join arcs, and dashes
+                // keep their lengths.
+                if !closed
+                    && st.cap == crate::style::LineCap::Butt
+                    && st.dash.is_empty()
+                    && t.corner_radii().iter().all(|r| *r <= 0.0)
+                {
+                    st.cap = crate::style::LineCap::Square;
+                }
+                b.stroke = Some(st);
                 out.push(b);
             }
         }
@@ -6142,54 +6332,45 @@ impl Shape {
     /// replaced by its symbol's objects placed as the instance places
     /// them. `None` when `self` holds no instance.
     pub fn with_symbols_drawn(&self, symbols: &[Symbol]) -> Option<Shape> {
-        fn drawn(s: &Shape, symbols: &[Symbol], depth: usize) -> Shape {
+        // Clone the input tree once. Expand already owns its output, so
+        // descend in place instead of cloning every subtree at each level.
+        fn draw(s: &mut Shape, symbols: &[Symbol], depth: usize) {
             const DEEPEST: usize = 8;
             if depth > DEEPEST {
-                return s.clone();
+                return;
             }
-            match &s.kind {
-                ShapeKind::SymbolInstance { .. } => match s.expand(symbols).into_iter().next() {
-                    Some(exp) => {
-                        let mut d = drawn(&exp, symbols, depth + 1);
-                        d.absorb(s.transform);
-                        if !s.effects.is_empty() {
-                            let mut g = s.clone();
-                            g.kind = ShapeKind::Group { children: vec![d] };
-                            g.transform = Affine::IDENTITY;
-                            g
-                        } else {
-                            d.id = s.id;
-                            d
-                        }
+            match &mut s.kind {
+                ShapeKind::SymbolInstance { .. } => {
+                    let Some(mut d) = s.expand(symbols).into_iter().next() else { return };
+                    draw(&mut d, symbols, depth + 1);
+                    d.absorb(s.transform);
+                    if !s.effects.is_empty() {
+                        s.kind = ShapeKind::Group { children: vec![d] };
+                        s.transform = Affine::IDENTITY;
+                    } else {
+                        d.id = s.id;
+                        *s = d;
                     }
-                    None => s.clone(),
-                },
+                }
                 ShapeKind::Group { children } => {
-                    let mut g = s.clone();
-                    g.kind = ShapeKind::Group {
-                        children: children
-                            .iter()
-                            .map(|c| drawn(c, symbols, depth + 1))
-                            .collect(),
-                    };
-                    g
+                    for child in children {
+                        draw(child, symbols, depth + 1);
+                    }
                 }
                 ShapeKind::ClipFrame { frame, contents } => {
-                    let mut c = s.clone();
-                    c.kind = ShapeKind::ClipFrame {
-                        frame: Box::new(drawn(frame, symbols, depth + 1)),
-                        contents: contents
-                            .iter()
-                            .map(|k| drawn(k, symbols, depth + 1))
-                            .collect(),
-                    };
-                    c
+                    draw(frame, symbols, depth + 1);
+                    for child in contents {
+                        draw(child, symbols, depth + 1);
+                    }
                 }
-                _ => s.clone(),
+                _ => {}
             }
         }
-        self.holds_symbol_instance()
-            .then(|| drawn(self, symbols, 0))
+        self.holds_symbol_instance().then(|| {
+            let mut result = self.clone();
+            draw(&mut result, symbols, 0);
+            result
+        })
     }
 
     /// Apply `t` to the object (in the space its transform maps to): its
@@ -6606,6 +6787,648 @@ fn path_bounds_under(path: &BezPath, t: Affine) -> Rect {
         .unwrap_or_default()
 }
 
+/// One isolated edit stays sparse. A second edit promotes it to a table
+/// of shared runs, detaching only changed objects until a block is dense. Slices
+/// still materialize the logical sequence once, for legacy contiguous APIs.
+#[derive(Clone, Default)]
+pub struct LayerShapes(std::sync::Arc<Vec<Shape>>, Option<std::sync::Arc<LayerEdit>>);
+
+const LAYER_BLOCK: usize = 256;
+const SHARED_LAYER_MIN: usize = 4096;
+
+/// Each block covers at most 256 shapes. Sub-runs keep an isolated write
+/// from copying all 255 neighbours. Removing a shape can split a shared
+/// range in two without copying either side.
+#[derive(Clone)]
+struct LayerBlock {
+    start: usize,
+    runs: Vec<LayerRun>,
+}
+
+#[derive(Clone)]
+struct LayerRun {
+    // Relative to the block, so deleting from an earlier block moves
+    // just the block header, even when it contains many short runs.
+    offset: usize,
+    source: BlockSource,
+}
+
+#[derive(Clone)]
+enum BlockSource {
+    Base(std::ops::Range<usize>),
+    Owned(std::sync::Arc<Vec<Shape>>),
+}
+
+impl LayerRun {
+    fn read<'a>(&'a self, base: &'a [Shape]) -> &'a [Shape] {
+        match &self.source {
+            BlockSource::Base(range) => &base[range.clone()],
+            BlockSource::Owned(block) => block,
+        }
+    }
+
+    fn owned_mut(&mut self, offset: usize) -> Option<&mut Shape> {
+        let BlockSource::Owned(items) = &mut self.source else { return None };
+        std::sync::Arc::make_mut(items).get_mut(offset.checked_sub(self.offset)?)
+    }
+}
+
+impl LayerBlock {
+    fn runs(&self) -> std::slice::Iter<'_, LayerRun> { self.runs.iter() }
+
+    fn run_index(&self, offset: usize) -> usize {
+        self.runs.partition_point(|run| run.offset <= offset).saturating_sub(1)
+    }
+
+    fn get<'a>(&'a self, base: &'a [Shape], offset: usize) -> Option<&'a Shape> {
+        let run = self.runs.get(self.run_index(offset))?;
+        run.read(base).get(offset.checked_sub(run.offset)?)
+    }
+
+    fn edit(&mut self, base: &[Shape], offset: usize) -> Option<&mut Shape> {
+        use std::sync::Arc;
+        let i = self.run_index(offset);
+        let run = self.runs.get(i)?;
+        let start = run.offset;
+        let range = match &run.source {
+            BlockSource::Owned(_) => return self.runs.get_mut(i)?.owned_mut(offset),
+            BlockSource::Base(r) => r.clone(),
+        };
+        let at = range.start.checked_add(offset.checked_sub(start)?)?;
+        if at >= range.end { return None; }
+
+        // Promote a densely edited block, never a merely fragmented block
+        // (a lot of holes left by deletion need not own a single shape).
+        if self.runs.len() >= 32 {
+            let detached: usize = self.runs.iter().map(|r| match &r.source {
+                BlockSource::Owned(v) => v.len(),
+                BlockSource::Base(_) => 0,
+            }).sum();
+            if detached >= LAYER_BLOCK / 4 {
+                let values = self.runs.iter().flat_map(|r| r.read(base)).cloned().collect();
+                self.runs = vec![LayerRun { offset: 0, source: BlockSource::Owned(Arc::new(values)) }];
+                return self.runs.first_mut()?.owned_mut(offset);
+            }
+        }
+
+        // Bulk edits arrive in layer order. Extend a freshly detached run
+        // in place, but never clone a previous snapshot just to append.
+        if at == range.start && i > 0 {
+            let previous = self.runs.get_mut(i - 1)?;
+            if let BlockSource::Owned(items) = &mut previous.source {
+                if let Some(items) = Arc::get_mut(items) {
+                    items.push(base.get(at)?.clone());
+                    if at + 1 == range.end {
+                        self.runs.remove(i);
+                    } else {
+                        self.runs[i] = LayerRun {
+                            offset: offset + 1,
+                            source: BlockSource::Base(at + 1..range.end),
+                        };
+                    }
+                    return self.runs.get_mut(i - 1)?.owned_mut(offset);
+                }
+            }
+        }
+
+        let left = (range.start < at).then_some(LayerRun {
+            offset: start,
+            source: BlockSource::Base(range.start..at),
+        });
+        let value = LayerRun {
+            offset,
+            source: BlockSource::Owned(Arc::new(vec![base.get(at)?.clone()])),
+        };
+        let right = (at + 1 < range.end).then_some(LayerRun {
+            offset: offset + 1,
+            source: BlockSource::Base(at + 1..range.end),
+        });
+        let slot = i + usize::from(left.is_some());
+        self.runs.splice(i..=i, [left, Some(value), right].into_iter().flatten());
+        self.runs.get_mut(slot)?.owned_mut(offset)
+    }
+
+    fn retain_mask(&mut self, base: &[Shape], mask: &[bool]) {
+        use std::sync::Arc;
+        let mut runs = Vec::new();
+        let mut offset = 0;
+        for run in &self.runs {
+            let slice = run.read(base);
+            let keep = &mask[run.offset..run.offset + slice.len()];
+            match &run.source {
+                BlockSource::Base(range) => {
+                    let mut i = 0;
+                    while i < keep.len() {
+                        if !keep[i] {
+                            i += 1;
+                            continue;
+                        }
+                        let start = i;
+                        while i < keep.len() && keep[i] { i += 1; }
+                        runs.push(LayerRun {
+                            offset,
+                            source: BlockSource::Base(range.start + start..range.start + i),
+                        });
+                        offset += i - start;
+                    }
+                }
+                BlockSource::Owned(items) => {
+                    let count = keep.iter().filter(|&&b| b).count();
+                    if count == 0 { continue; }
+                    let kept = if count == keep.len() {
+                        items.clone()
+                    } else {
+                        let mut v = Vec::with_capacity(count);
+                        v.extend(slice.iter().zip(keep).filter_map(|(s, &yes)| yes.then(|| s.clone())));
+                        Arc::new(v)
+                    };
+                    runs.push(LayerRun { offset, source: BlockSource::Owned(kept) });
+                    offset += count;
+                }
+            }
+        }
+        self.runs = runs;
+    }
+}
+
+type LayerRuns<'a> = std::iter::FlatMap<
+    std::slice::Iter<'a, LayerBlock>,
+    std::slice::Iter<'a, LayerRun>,
+    fn(&'a LayerBlock) -> std::slice::Iter<'a, LayerRun>,
+>;
+
+fn layer_runs<'a>(blocks: &'a [LayerBlock]) -> LayerRuns<'a> {
+    blocks.iter().flat_map(LayerBlock::runs as fn(&'a LayerBlock) -> std::slice::Iter<'a, LayerRun>)
+}
+
+#[derive(Clone)]
+struct LayerTable {
+    blocks: Vec<LayerBlock>,
+    len: usize,
+    filtered: bool,
+}
+
+impl LayerTable {
+    fn new(len: usize) -> Self {
+        let blocks = (0..len).step_by(LAYER_BLOCK).map(|start| LayerBlock {
+            start,
+            runs: vec![LayerRun {
+                offset: 0,
+                source: BlockSource::Base(start..(start + LAYER_BLOCK).min(len)),
+            }],
+        }).collect();
+        Self { blocks, len, filtered: false }
+    }
+
+    #[inline]
+    fn block_index(&self, index: usize) -> usize {
+        if self.filtered {
+            self.blocks.partition_point(|b| b.start <= index).saturating_sub(1)
+        } else {
+            index / LAYER_BLOCK
+        }
+    }
+
+    fn edit(&mut self, base: &[Shape], index: usize) -> Option<&mut Shape> {
+        let k = self.block_index(index);
+        let block = self.blocks.get_mut(k)?;
+        let offset = index.checked_sub(block.start)?;
+        block.edit(base, offset)
+    }
+}
+
+#[derive(Clone)]
+enum LayerChanges {
+    One(usize, Box<Shape>),
+    Table(LayerTable),
+}
+
+struct LayerEdit {
+    changes: LayerChanges,
+    flat: std::sync::OnceLock<Vec<Shape>>,
+}
+
+impl Clone for LayerEdit {
+    fn clone(&self) -> Self {
+        Self { changes: self.changes.clone(), flat: Default::default() }
+    }
+}
+
+impl LayerEdit {
+    fn promote(&mut self, base: &[Shape]) {
+        if let LayerChanges::One(index, shape) = &self.changes {
+            let mut table = LayerTable::new(base.len());
+            if let Some(slot) = table.edit(base, *index) {
+                *slot = (**shape).clone();
+                self.changes = LayerChanges::Table(table);
+            }
+        }
+    }
+}
+
+/// Single-object reads never flatten an edit. A slice request requires
+/// contiguous data and uses the same cache as Deref.
+pub trait LayerReadIndex: std::slice::SliceIndex<[Shape]> {
+    fn read(self, layer: &LayerShapes) -> Option<&Self::Output>;
+}
+
+impl LayerReadIndex for usize {
+    #[inline]
+    fn read(self, layer: &LayerShapes) -> Option<&Shape> {
+        if let Some(edit) = &layer.1 {
+            match &edit.changes {
+                LayerChanges::One(index, shape) if self == *index => return Some(shape),
+                LayerChanges::Table(t) => {
+                    let block = t.blocks.get(t.block_index(self))?;
+                    return block.get(&layer.0, self.checked_sub(block.start)?);
+                }
+                _ => {}
+            }
+        }
+        layer.0.get(self)
+    }
+}
+
+macro_rules! layer_ranges {
+    ($($range:ty),*) => { $(
+        impl LayerReadIndex for $range {
+            fn read(self, layer: &LayerShapes) -> Option<&[Shape]> {
+                layer.as_slice().get(self)
+            }
+        }
+        impl std::ops::Index<$range> for LayerShapes {
+            type Output = [Shape];
+            fn index(&self, range: $range) -> &[Shape] { &self.as_slice()[range] }
+        }
+        impl std::ops::IndexMut<$range> for LayerShapes {
+            fn index_mut(&mut self, range: $range) -> &mut [Shape] { &mut self.as_mut_slice()[range] }
+        }
+    )* };
+}
+layer_ranges!(
+    std::ops::Range<usize>, std::ops::RangeFull, std::ops::RangeFrom<usize>,
+    std::ops::RangeTo<usize>, std::ops::RangeToInclusive<usize>, std::ops::RangeInclusive<usize>
+);
+
+impl LayerShapes {
+    pub fn shares_base_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        self.shares_base_with(other) && match (&self.1, &other.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub fn base_iter(&self) -> std::slice::Iter<'_, Shape> { self.0.iter() }
+
+    pub fn base_ptr(&self) -> *const Shape {
+        self.0.as_ptr()
+    }
+
+    pub fn edit_ptr(&self) -> Option<usize> {
+        self.1.as_ref().map(|edit| std::sync::Arc::as_ptr(edit) as usize)
+    }
+
+    pub fn edit_table_bytes(&self) -> usize {
+        match self.1.as_ref().map(|e| &e.changes) {
+            Some(LayerChanges::Table(t)) => {
+                let headers = t.blocks.capacity() * std::mem::size_of::<LayerBlock>();
+                headers + t.blocks.iter().map(|b| {
+                    b.runs.capacity() * std::mem::size_of::<LayerRun>()
+                }).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Physical allocations for undo accounting, excluding the shared base.
+    pub fn override_blocks(&self) -> impl Iterator<Item = &[Shape]> {
+        let (one, blocks) = match self.1.as_ref().map(|e| &e.changes) {
+            Some(LayerChanges::One(_, shape)) => (Some(std::slice::from_ref(shape.as_ref())), &[][..]),
+            Some(LayerChanges::Table(t)) => (None, t.blocks.as_slice()),
+            None => (None, &[][..]),
+        };
+        one.into_iter().chain(layer_runs(blocks).filter_map(|b| match &b.source {
+            BlockSource::Owned(block) => Some(block.as_slice()),
+            BlockSource::Base(_) => None,
+        }))
+    }
+
+    pub fn override_shape(&self) -> Option<&Shape> {
+        self.override_blocks().next()?.first()
+    }
+
+    pub fn cached_shape_bytes(&self) -> usize {
+        self.1.as_ref().and_then(|edit| edit.flat.get())
+            .map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<Shape>()))
+    }
+
+    pub fn len(&self) -> usize {
+        match self.1.as_ref().map(|e| &e.changes) {
+            Some(LayerChanges::Table(t)) => t.len,
+            _ => self.0.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn first(&self) -> Option<&Shape> { self.get(0) }
+    pub fn last(&self) -> Option<&Shape> { self.get(self.len().checked_sub(1)?) }
+
+    #[inline]
+    pub fn get<I: LayerReadIndex>(&self, index: I) -> Option<&I::Output> {
+        index.read(self)
+    }
+
+    pub fn iter(&self) -> LayerShapeIter<'_> {
+        let mut iter = LayerShapeIter {
+            base: &self.0,
+            prefix: [].iter(),
+            one: None,
+            blocks: layer_runs(&[]),
+            suffix: [].iter(),
+            remaining: self.len(),
+        };
+        match self.1.as_ref().map(|e| &e.changes) {
+            Some(LayerChanges::One(index, shape)) => {
+                iter.prefix = self.0[..*index].iter();
+                iter.one = Some(shape);
+                iter.suffix = self.0[*index + 1..].iter();
+            }
+            Some(LayerChanges::Table(t)) => iter.blocks = layer_runs(&t.blocks),
+            None => iter.prefix = self.0.iter(),
+        }
+        iter
+    }
+
+    fn edit_one(&mut self, index: usize) -> Option<&mut Shape> {
+        use std::sync::Arc;
+        if index >= self.len() {
+            return None;
+        }
+        if self.1.is_none() {
+            if self.len() < SHARED_LAYER_MIN || Arc::strong_count(&self.0) == 1 {
+                return Arc::make_mut(&mut self.0).get_mut(index);
+            }
+            self.1 = Some(Arc::new(LayerEdit {
+                changes: LayerChanges::One(index, Box::new(self.0[index].clone())),
+                flat: Default::default(),
+            }));
+        }
+        let edit = Arc::make_mut(self.1.as_mut()?);
+        edit.flat.take();
+        if matches!(&edit.changes, LayerChanges::One(i, _) if *i != index) {
+            edit.promote(&self.0);
+        }
+        match &mut edit.changes {
+            LayerChanges::One(_, shape) => Some(shape),
+            LayerChanges::Table(t) => t.edit(&self.0, index),
+        }
+    }
+
+    /// Preserve unaffected blocks when removing objects, including after
+    /// earlier deletions. The predicate runs once per shape in document order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Shape) -> bool) {
+        use std::sync::Arc;
+        if self.1.is_none() && Arc::strong_count(&self.0) == 1 {
+            Arc::make_mut(&mut self.0).retain(keep);
+            return;
+        }
+        let Some(first) = self.iter().position(|shape| !keep(shape)) else { return };
+        if self.1.is_none() && self.len() < SHARED_LAYER_MIN {
+            let mut index = 0;
+            Arc::make_mut(&mut self.0).retain(|s| {
+                let yes = index < first || (index > first && keep(s));
+                index += 1;
+                yes
+            });
+            return;
+        }
+        let base = self.0.as_slice();
+        let edit = Arc::make_mut(self.1.get_or_insert_with(|| Arc::new(LayerEdit {
+            changes: LayerChanges::Table(LayerTable::new(base.len())),
+            flat: Default::default(),
+        })));
+        edit.flat.take();
+        edit.promote(base);
+        let LayerChanges::Table(t) = &mut edit.changes else { return };
+        let mut len = 0;
+        t.blocks.retain_mut(|block| {
+            let mut retained = [true; LAYER_BLOCK];
+            let mut count = 0;
+            let mut old_len = 0;
+            for (i, shape) in block.runs.iter().flat_map(|run| run.read(base)).enumerate() {
+                let idx = block.start + i;
+                retained[i] = idx < first || (idx > first && keep(shape));
+                count += usize::from(retained[i]);
+                old_len += 1;
+            }
+            if count == 0 {
+                return false;
+            }
+            if count < old_len {
+                block.retain_mask(base, &retained[..old_len]);
+            }
+            block.start = len;
+            len += count;
+            true
+        });
+        t.filtered = true;
+        t.len = len;
+        // Don't pin the original allocation after a large cumulative deletion.
+        if len <= base.len() / 2 {
+            *self = self.iter().cloned().collect();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.1 = None;
+        if let Some(shapes) = std::sync::Arc::get_mut(&mut self.0) {
+            shapes.clear();
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<Shape> {
+        use std::sync::Arc;
+        if self.1.is_none() {
+            return Arc::unwrap_or_clone(self.0);
+        }
+        let mut this = self;
+        if let Some(flat) = this.1.as_mut().and_then(Arc::get_mut).and_then(|e| e.flat.take()) {
+            return flat;
+        }
+        this.iter().cloned().collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct LayerShapeIter<'a> {
+    base: &'a [Shape],
+    prefix: std::slice::Iter<'a, Shape>,
+    one: Option<&'a Shape>,
+    blocks: LayerRuns<'a>,
+    suffix: std::slice::Iter<'a, Shape>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for LayerShapeIter<'a> {
+    type Item = &'a Shape;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        self.remaining -= 1;
+        if let Some(s) = self.prefix.next() { return Some(s); }
+        if let Some(s) = self.one.take() { return Some(s); }
+        if let Some(block) = self.blocks.next() {
+            self.prefix = block.read(self.base).iter();
+            return self.prefix.next();
+        }
+        self.suffix.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        if n >= self.remaining {
+            self.remaining = 0;
+            return None;
+        }
+        self.remaining -= n + 1;
+        loop {
+            if n < self.prefix.len() { return self.prefix.nth(n); }
+            n -= self.prefix.len();
+            self.prefix = [].iter();
+            if let Some(s) = self.one.take() {
+                if n == 0 { return Some(s); }
+                n -= 1;
+            }
+            let Some(block) = self.blocks.next() else { return self.suffix.nth(n) };
+            self.prefix = block.read(self.base).iter();
+        }
+    }
+}
+
+impl DoubleEndedIterator for LayerShapeIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        self.remaining -= 1;
+        if let Some(s) = self.suffix.next_back() { return Some(s); }
+        if let Some(s) = self.one.take() { return Some(s); }
+        if let Some(block) = self.blocks.next_back() {
+            self.suffix = block.read(self.base).iter();
+            return self.suffix.next_back();
+        }
+        self.prefix.next_back()
+    }
+}
+
+impl ExactSizeIterator for LayerShapeIter<'_> {}
+impl std::iter::FusedIterator for LayerShapeIter<'_> {}
+
+impl std::fmt::Debug for LayerShapes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self).finish()
+    }
+}
+
+impl PartialEq for LayerShapes {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other)
+    }
+}
+
+impl std::ops::Index<usize> for LayerShapes {
+    type Output = Shape;
+    fn index(&self, index: usize) -> &Shape {
+        self.get(index).expect("layer shape index out of bounds")
+    }
+}
+
+impl std::ops::IndexMut<usize> for LayerShapes {
+    fn index_mut(&mut self, index: usize) -> &mut Shape {
+        self.edit_one(index).expect("layer shape index out of bounds")
+    }
+}
+
+impl std::ops::Deref for LayerShapes {
+    type Target = Vec<Shape>;
+    fn deref(&self) -> &Self::Target {
+        if let Some(edit) = &self.1 {
+            edit.flat.get_or_init(|| self.iter().cloned().collect())
+        } else {
+            &self.0
+        }
+    }
+}
+
+impl std::ops::DerefMut for LayerShapes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.1.is_some() {
+            *self = std::mem::take(self).into_vec().into();
+        }
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Shape>> for LayerShapes {
+    fn from(shapes: Vec<Shape>) -> Self {
+        Self(std::sync::Arc::new(shapes), None)
+    }
+}
+
+impl From<LayerShapes> for Vec<Shape> {
+    fn from(shapes: LayerShapes) -> Self {
+        shapes.into_vec()
+    }
+}
+
+impl FromIterator<Shape> for LayerShapes {
+    fn from_iter<I: IntoIterator<Item = Shape>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl IntoIterator for LayerShapes {
+    type Item = Shape;
+    type IntoIter = std::vec::IntoIter<Shape>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a LayerShapes {
+    type Item = &'a Shape;
+    type IntoIter = LayerShapeIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut LayerShapes {
+    type Item = &'a mut Shape;
+    type IntoIter = std::slice::IterMut<'a, Shape>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl Serialize for LayerShapes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for LayerShapes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Vec::<Shape>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: LayerId,
@@ -6614,7 +7437,7 @@ pub struct Layer {
     pub printable: bool,
     pub locked: bool,
     /// Bottom to top drawing order.
-    pub shapes: Vec<Shape>,
+    pub shapes: LayerShapes,
     /// For master layers: which pages show this layer.
     #[serde(default)]
     pub scope: MasterScope,
@@ -7116,6 +7939,11 @@ pub struct ColorStyle {
     pub color: crate::Color,
     #[serde(default)]
     pub harmony: Option<String>,
+    /// The objects that follow the style when it changes, as when it was
+    /// made from them (Color Styles > New from Selection) or given to
+    /// them; `None`: every object of that colour (#7039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<ShapeId>>,
 }
 
 /// The data key of a clip frame whose transparency fades the frame's own
@@ -7736,7 +8564,7 @@ impl Layer {
             visible: true,
             printable: true,
             locked: false,
-            shapes: Vec::new(),
+            shapes: LayerShapes::default(),
             scope: MasterScope::All,
             page_range: None,
             in_front: false,
@@ -8776,6 +9604,237 @@ impl Default for Document {
 }
 
 #[test]
+fn sparse_layer_reads_and_mutations_preserve_snapshots() {
+    let mut doc = Document::default();
+    let shapes: LayerShapes = (0..4096).map(|_| Shape::new(doc.ids_mut().shape(), ShapeKind::Rect {
+        rect: Rect::new(1.0, 2.0, 10.0, 30.0), radius: 0.0, corners: None,
+    })).collect();
+    let id = shapes[2048].id;
+    doc.pages[0].layers[0].shapes = shapes.clone();
+    doc.find_shape_mut(id).unwrap().visible = false;
+    let edited = &doc.pages[0].layers[0].shapes;
+    assert!(edited.shares_base_with(&shapes));
+    assert!(!edited.shares_storage_with(&shapes));
+    assert!(shapes[2048].visible);
+    assert!(!edited.get(2048).unwrap().visible);
+    assert!(!edited.iter().rev().nth(2047).unwrap().visible);
+    assert_eq!(edited.iter().filter(|s| !s.visible).count(), 1);
+    let bytes = serde_json::to_vec(edited).unwrap();
+    let decoded: LayerShapes = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(&decoded, edited);
+    assert_eq!(edited.cached_shape_bytes(), 0);
+    assert!(!edited.get(2048..2049).unwrap()[0].visible);
+    assert!(edited.cached_shape_bytes() > 0);
+    let saved = edited.clone();
+    let mut changed = saved.clone();
+    changed[2048].visible = true;
+    assert!(changed.shares_base_with(&saved));
+    assert!(!saved.as_slice()[2048].visible);
+    assert!(changed.as_slice()[2048].visible);
+    changed[0].visible = false;
+    assert!(changed.shares_base_with(&saved));
+    assert_eq!(changed.override_blocks().count(), 2);
+    assert!(changed[2048].visible);
+    assert!(!changed[0].visible);
+    assert!(saved[0].visible);
+    let mut reordered = saved.clone();
+    reordered.remove(0);
+    assert!(!reordered[2047].visible);
+    assert!(!saved.clone().into_vec()[2048].visible);
+    let mut empty = saved.clone();
+    empty.clear();
+    assert!(empty.is_empty());
+    assert_eq!(saved.len(), 4096);
+}
+
+#[test]
+fn hybrid_blocks_detach_only_sparse_edits_and_coalesce_dense_writes() {
+    let mut doc = Document::default();
+    let base: LayerShapes = (0..4096).map(|_| Shape::new(doc.ids_mut().shape(), ShapeKind::Rect {
+        rect: Rect::new(1.0, 2.0, 10.0, 30.0), radius: 0.0, corners: None,
+    })).collect();
+    let mut sparse = base.clone();
+    for i in (0..base.len()).step_by(256) {
+        sparse[i + 111].visible = false;
+    }
+    assert_eq!(sparse.override_blocks().map(<[Shape]>::len).sum::<usize>(), 16);
+    let mut n = 0;
+    sparse.retain(|_| {
+        let keep = n % 256 != 111;
+        n += 1;
+        keep
+    });
+    assert_eq!(n, base.len());
+    assert_eq!(sparse.len(), base.len() - 16);
+    assert_eq!(sparse.override_blocks().count(), 0);
+    for i in 0..16 {
+        assert!(std::ptr::eq(&sparse[255 * i + 111], &base[256 * i + 112]));
+    }
+    let old = sparse.clone();
+    for i in (0..255).step_by(2) {
+        sparse[i].visible = false;
+    }
+    assert_eq!(sparse.override_blocks().count(), 1);
+    assert_eq!(sparse.override_blocks().next().unwrap().len(), 255);
+    assert!(old.iter().all(|s| s.visible));
+    for (i, shape) in sparse.iter().enumerate() {
+        assert_eq!(shape.visible, i >= 255 || i % 2 == 1);
+        assert_eq!(shape.id, old[i].id);
+    }
+    let saved = sparse.clone();
+    for i in 255..510 {
+        sparse[i].visible = false;
+    }
+    assert_eq!(sparse.override_blocks().count(), 2);
+    assert!(std::ptr::eq(&saved[254], &sparse[254]));
+    assert!(saved[255].visible);
+    assert_eq!(sparse.cached_shape_bytes(), 0);
+}
+
+#[test]
+fn layer_blocks_share_untouched_shapes_across_edits_and_repeated_removals() {
+    let mut doc = Document::default();
+    let base: LayerShapes = (0..4101).map(|_| Shape::new(doc.ids_mut().shape(), ShapeKind::Rect {
+        rect: Rect::new(1.0, 2.0, 10.0, 30.0), radius: 0.0, corners: None,
+    })).collect();
+    let mut edited = base.clone();
+    edited[255].visible = false;
+    edited[256].visible = false;
+    edited[511].visible = false;
+    edited[4100].visible = false;
+    assert_eq!(edited.override_blocks().map(<[Shape]>::len).sum::<usize>(), 4);
+    assert!(std::ptr::eq(&edited[512], &base[512]));
+    let saved = edited.clone();
+    edited[256].visible = true;
+    assert!(!saved[256].visible);
+    assert!(std::ptr::eq(&edited[255], &saved[255]));
+    assert!(std::ptr::eq(&edited[511], &saved[511]));
+    edited.retain(|_| true);
+    let unchanged = edited.clone();
+    edited.retain(|_| true);
+    assert!(edited.shares_storage_with(&unchanged));
+
+    let mut expected = edited.iter().cloned().collect::<Vec<_>>();
+    let mut i = 0;
+    edited.retain(|_| {
+        let keep = !(255..513).contains(&i);
+        i += 1;
+        keep
+    });
+    assert_eq!(i, base.len());
+    expected.drain(255..513);
+    assert!(std::ptr::eq(&edited[510], &base[768]));
+    let omitted = expected[255].id;
+    edited.retain(|s| s.id != omitted);
+    expected.remove(255);
+    let before = edited.clone();
+    edited[255].visible = false;
+    expected[255].visible = false;
+    assert!(before[255].visible);
+    assert_eq!(edited.len(), expected.len());
+    assert!(edited.get(edited.len()).is_none());
+    assert!(edited.iter().eq(&expected));
+    assert!(edited.iter().rev().eq(expected.iter().rev()));
+    let mut mixed = edited.iter();
+    assert_eq!(mixed.next_back(), expected.last());
+    assert_eq!(mixed.nth(256), expected.get(256));
+    assert_eq!(mixed.len(), expected.len() - 258);
+    assert!(mixed.eq(&expected[257..expected.len() - 1]));
+    assert_eq!(serde_json::to_vec(&edited).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(edited.cached_shape_bytes(), 0);
+    assert_eq!(edited.as_slice(), expected.as_slice());
+    edited[255].visible = true;
+    assert_eq!(edited.cached_shape_bytes(), 0);
+    assert!(edited.as_slice()[255].visible);
+    edited.retain(|_| false);
+    assert!(edited.is_empty());
+    assert!(!edited.shares_base_with(&base));
+    assert!(!saved.last().unwrap().visible);
+}
+
+#[test]
+fn layer_shapes_detach_only_for_edits_and_preserve_wire_format() {
+    let mut doc = Document::default();
+    let mut state = 123;
+    let rect = |id| Shape::new(id, ShapeKind::Rect {
+        rect: Rect::new(1.0, 2.0, 10.0, 30.0), radius: 0.0, corners: None,
+    });
+    let a = doc.ids_mut().shape();
+    let b = doc.ids_mut().shape();
+    doc.pages[0].layers[0].shapes.push(rect(a));
+    let mut layer = Layer::new(doc.ids_mut().layer(), "Edit");
+    layer.shapes.push(rect(b));
+    doc.pages[0].layers.push(layer);
+    doc.assign_uids(&mut state);
+    let before = doc.clone();
+    let saved = &before.pages[0].layers;
+    assert!(doc.pages[0].layers[1].shapes.shares_storage_with(&saved[1].shapes));
+    doc.shape_mut(b).unwrap().uid = None;
+    assert!(!doc.pages[0].layers[1].shapes.shares_storage_with(&saved[1].shapes));
+    assert!(saved[1].shapes[0].uid.is_some());
+    let missing = doc.clone();
+    assert_eq!(doc.assign_uids(&mut state), 1);
+    assert!(missing.pages[0].layers[1].shapes[0].uid.is_none());
+    assert!(doc.pages[0].layers[0].shapes.shares_storage_with(&saved[0].shapes));
+    let bytes = serde_json::to_vec(&saved[0].shapes).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(saved[0].shapes.as_slice()).unwrap());
+    assert_eq!(serde_json::from_slice::<LayerShapes>(&bytes).unwrap(), saved[0].shapes);
+}
+
+#[test]
+fn layer_delete_copy_preserves_undo_redo_and_failed_batches() {
+    use crate::{Command, Engine};
+    let mut doc = Document::default();
+    let keep = doc.pages[0].layers[0].id;
+    let id = doc.ids_mut().layer();
+    let master = doc.ids_mut().layer();
+    let mut layer = Layer::new(id, "Remove");
+    layer.shapes.push(Shape::new(doc.ids_mut().shape(), ShapeKind::Rect {
+        rect: Rect::new(1.0, 2.0, 10.0, 30.0), radius: 0.0, corners: None,
+    }));
+    doc.pages[0].layers.push(layer);
+    doc.master.push(Layer::master(master, "Master", MasterScope::All));
+    doc.data.push(("test".into(), "kept".into()));
+    let mut engine = Engine::new(doc);
+    let before = engine.shared_document();
+    let working = before.clone_for_layer_delete(&[id]);
+    assert!(working.layer(id).unwrap().shapes.is_empty());
+    assert_eq!(before.layer(id).unwrap().shapes.len(), 1);
+    let remove = Command::DeleteLayer { layer: id };
+    let mut expected = (*before).clone();
+    remove.apply(&mut expected).unwrap();
+    engine.run(&remove).unwrap();
+    assert_eq!(engine.document(), &expected);
+    engine.undo().unwrap();
+    assert_eq!(engine.document(), before.as_ref());
+    // The second command now targets the last page layer. Undo and redo
+    // must both remain as they were before the rejected batch.
+    let rev = engine.revision();
+    assert!(engine.run_batch("Bad", &[remove.clone(), Command::DeleteLayer { layer: keep }]).is_err());
+    assert_eq!(engine.revision(), rev);
+    assert_eq!(engine.document(), before.as_ref());
+    engine.redo().unwrap();
+    assert_eq!(engine.document(), &expected);
+    engine.undo().unwrap();
+    let remove_master = Command::DeleteLayer { layer: master };
+    remove_master.apply(&mut expected).unwrap();
+    engine.run_batch("Layers", &[remove, remove_master]).unwrap();
+    assert_eq!(engine.document(), &expected);
+    engine.undo().unwrap();
+    assert_eq!(engine.document(), before.as_ref());
+    engine.redo().unwrap();
+    assert_eq!(engine.document(), &expected);
+}
+
+#[test]
+fn layer_delete_copy_falls_back_when_layer_ids_collide() {
+    let mut doc = Document::default();
+    let id = doc.pages[0].layers[0].id;
+    doc.master.push(Layer::new(id, "Duplicate"));
+    assert_eq!(doc.clone_for_layer_delete(&[id]), doc);
+}
+
+#[test]
 fn batch_shape_lookup_matches_individual_lookup_after_tree_edits() {
     let mut doc = Document::default();
     let make = |id| Shape::new(ShapeId(id), ShapeKind::Rect {
@@ -8794,14 +9853,18 @@ fn batch_shape_lookup_matches_individual_lookup_after_tree_edits() {
     children.extend((10..510).map(make));
     let mut group = Shape::new(ShapeId(5), ShapeKind::Group { children });
     group.transform = Affine::translate((5.0, 9.0));
-    doc.pages[0].layers[0].shapes = vec![group, make(1)];
+    doc.pages[0].layers[0].shapes = vec![group, make(1)].into();
     let mut ids: Vec<_> = (10..510).rev().map(ShapeId).collect();
     ids.extend([1, 2, 3, 4, 5, 999, 2].map(ShapeId));
     let check = |doc: &Document| {
         let individual: Vec<_> = ids.iter().filter_map(|&id| doc.shape_on_page(id)).collect();
         assert_eq!(doc.shapes_on_page(&ids), individual);
+        let mut retained = ids.clone();
+        doc.retain_existing(&mut retained);
+        assert_eq!(retained, individual.iter().map(|s| s.id).collect::<Vec<_>>());
     };
     check(&doc);
+    doc.find_hint.note_tops(doc.all_layers());
     doc.pages[0].layers[0].shapes.swap(0, 1);
     if let ShapeKind::Group { children } = &mut doc.pages[0].layers[0].shapes[1].kind {
         children.reverse();
@@ -8850,6 +9913,63 @@ impl Document {
             gk42: None,
             data: Vec::new(),
             layer_colors: Vec::new(),
+            find_hint: FindHint::default(),
+        }
+    }
+
+    /// Working copy for an atomic step consisting exclusively of DeleteLayer
+    /// commands. Keep the layer slots so the commands still validate existence,
+    /// order and the last layer. Their shapes are needed only by the untouched
+    /// undo snapshot. A failed step must discard this working copy.
+    pub(crate) fn clone_for_layer_delete(&self, targets: &[LayerId]) -> Self {
+        let omitted: std::collections::HashSet<_> = targets.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        // A malformed document can repeat an id on another page. Deleting the
+        // first match must not empty a layer that survives on another page.
+        if self.all_layers().any(|l| omitted.contains(&l.id) && !seen.insert(l.id)) {
+            return self.clone();
+        }
+        let layers = |source: &[Layer]| {
+            source.iter().map(|l| {
+                if omitted.contains(&l.id) {
+                    Layer::new(l.id, "")
+                } else {
+                    l.clone()
+                }
+            }).collect()
+        };
+        Self {
+            title: self.title.clone(),
+            pages: self.pages.iter().map(|p| Page {
+                id: p.id,
+                name: p.name.clone(),
+                size: p.size,
+                layers: layers(&p.layers),
+                guides: p.guides.clone(),
+                background: p.background.clone(),
+            }).collect(),
+            ids: self.ids.clone(),
+            master: layers(&self.master),
+            master_guides: self.master_guides.clone(),
+            master_guides_hidden: self.master_guides_hidden,
+            page_guides_hidden: self.page_guides_hidden.clone(),
+            object_styles: self.object_styles.clone(),
+            defaults: self.defaults.clone(),
+            color_styles: self.color_styles.clone(),
+            symbols: self.symbols.clone(),
+            metadata: self.metadata.clone(),
+            palette: self.palette.clone(),
+            palette_names: self.palette_names.clone(),
+            time_tracker: self.time_tracker.clone(),
+            saved_view: self.saved_view,
+            selection_groups: self.selection_groups.clone(),
+            fonts: self.fonts.clone(),
+            cmyk_profile: self.cmyk_profile.clone(),
+            inks: self.inks.clone(),
+            comments: self.comments.clone(),
+            gk42: self.gk42.clone(),
+            data: self.data.clone(),
+            layer_colors: self.layer_colors.clone(),
             find_hint: FindHint::default(),
         }
     }
@@ -9163,6 +10283,9 @@ impl Document {
                 {
                     return None;
                 }
+                if w.shapes.shares_storage_with(shapes) {
+                    continue;
+                }
                 for (a, b) in w.shapes.iter().zip(shapes) {
                     if a.id != b.id {
                         return None;
@@ -9269,7 +10392,7 @@ impl Document {
     pub fn shape_mut(&mut self, id: ShapeId) -> Result<&mut Shape> {
         let (k, i) = self.locate_on_layer(id).ok_or(Error::ShapeNotFound(id))?;
         self.nth_layer_mut(k)
-            .and_then(|l| l.shapes.get_mut(i))
+            .and_then(|l| l.shapes.edit_one(i))
             .ok_or(Error::ShapeNotFound(id))
     }
 
@@ -9286,6 +10409,11 @@ impl Document {
                 }
             }
         }
+        // Reuse the positions already collected by locate_top. Always
+        // validate a cached slot since edits can reorder or remove shapes.
+        if let Some(pos) = self.cached_root(id) {
+            return Some(pos);
+        }
         for (k, layer) in self.all_layers().enumerate() {
             if let Some(i) = layer.shapes.iter().position(|s| s.id == id) {
                 self.find_hint.set(k, i);
@@ -9293,6 +10421,15 @@ impl Document {
             }
         }
         None
+    }
+
+    fn cached_root(&self, id: ShapeId) -> Option<(usize, usize)> {
+        let (k, i) = self.find_hint.top(id)?;
+        if self.nth_layer(k)?.shapes.get(i)?.id != id {
+            return None;
+        }
+        self.find_hint.set(k, i);
+        Some((k, i))
     }
 
     /// Position of a shape: (layer id, index inside the layer).
@@ -9344,15 +10481,8 @@ impl Document {
         }
         // Where it was when the drawing was last walked, if it is still
         // there.
-        if let Some((k, i)) = self.find_hint.top(id) {
-            if self
-                .nth_layer(k)
-                .and_then(|l| l.shapes.get(i))
-                .is_some_and(|s| s.id == id)
-            {
-                self.find_hint.set(k, i);
-                return Some((k, i));
-            }
+        if let Some(pos) = self.cached_root(id) {
+            return Some(pos);
         }
         for (k, layer) in self.all_layers().enumerate() {
             if let Some(i) = layer.shapes.iter().position(|s| find_in(s, id).is_some()) {
@@ -9378,22 +10508,26 @@ impl Document {
             ids.retain(|id| self.find_shape(*id).is_some());
             return;
         }
-        let mut all = std::collections::HashSet::new();
-        fn walk(s: &Shape, all: &mut std::collections::HashSet<ShapeId>, depth: usize) {
-            all.insert(s.id);
-            if depth > 512 {
+        // Track only requested IDs that are still missing. Finding the last
+        // one ends the walk without allocating entries for unrelated shapes.
+        let mut missing: std::collections::HashSet<_> = ids.iter().copied().collect();
+        fn walk(s: &Shape, missing: &mut std::collections::HashSet<ShapeId>, depth: usize) {
+            missing.remove(&s.id);
+            if depth > 512 || missing.is_empty() {
                 return;
             }
             match &s.kind {
                 ShapeKind::Group { children } => {
                     for c in children {
-                        walk(c, all, depth + 1);
+                        walk(c, missing, depth + 1);
+                        if missing.is_empty() { break; }
                     }
                 }
                 ShapeKind::ClipFrame { frame, contents } => {
-                    walk(frame, all, depth + 1);
+                    walk(frame, missing, depth + 1);
                     for c in contents {
-                        walk(c, all, depth + 1);
+                        if missing.is_empty() { break; }
+                        walk(c, missing, depth + 1);
                     }
                 }
                 _ => {}
@@ -9401,10 +10535,11 @@ impl Document {
         }
         for layer in self.all_layers() {
             for s in &layer.shapes {
-                walk(s, &mut all, 0);
+                walk(s, &mut missing, 0);
+                if missing.is_empty() { return; }
             }
         }
-        ids.retain(|id| all.contains(id));
+        ids.retain(|id| !missing.contains(id));
     }
 
     /// Find any shape to change it, including children of groups and clip
@@ -9423,7 +10558,7 @@ impl Document {
             }
         }
         let (k, i) = self.locate_top(id)?;
-        let top = self.nth_layer_mut(k)?.shapes.get_mut(i)?;
+        let top = self.nth_layer_mut(k)?.shapes.edit_one(i)?;
         walk(top, id)
     }
 
@@ -9432,15 +10567,24 @@ impl Document {
     /// for an object lying on a layer). `None` when there is no such
     /// object.
     pub fn parent_transform(&self, id: ShapeId) -> Option<Affine> {
-        fn walk(s: &Shape, id: ShapeId, above: Affine) -> Option<Affine> {
+        self.shape_with_parent(id).map(|(_, parent)| parent)
+    }
+
+    fn shape_with_parent(&self, id: ShapeId) -> Option<(&Shape, Affine)> {
+        fn walk(s: &Shape, id: ShapeId, above: Affine) -> Option<(&Shape, Affine)> {
             if s.id == id {
-                return Some(above);
+                return Some((s, above));
             }
-            let inner = above * s.transform;
             match &s.kind {
-                ShapeKind::Group { children } => children.iter().find_map(|c| walk(c, id, inner)),
-                ShapeKind::ClipFrame { frame, contents } => walk(frame, id, inner)
-                    .or_else(|| contents.iter().find_map(|c| walk(c, id, inner))),
+                ShapeKind::Group { children } => {
+                    let inner = above * s.transform;
+                    children.iter().find_map(|c| walk(c, id, inner))
+                }
+                ShapeKind::ClipFrame { frame, contents } => {
+                    let inner = above * s.transform;
+                    walk(frame, id, inner)
+                        .or_else(|| contents.iter().find_map(|c| walk(c, id, inner)))
+                }
                 _ => None,
             }
         }
@@ -9455,8 +10599,8 @@ impl Document {
         if let Ok((_, s)) = self.shape(id) {
             return Some(s.clone());
         }
-        let parent = self.parent_transform(id)?;
-        let mut s = self.find_shape(id)?.clone();
+        let (shape, parent) = self.shape_with_parent(id)?;
+        let mut s = shape.clone();
         // The effects stay as stored (in the parent's space): what reads
         // them here writes them back to the object.
         s.transform = parent * s.transform;
@@ -9691,7 +10835,7 @@ impl Document {
                 .flat_map(|p| &p.layers)
                 .chain(&self.master)
             {
-                visit(&l.shapes, &mut note);
+                for s in &l.shapes { visit(std::slice::from_ref(s), &mut note); }
             }
             for sym in &self.symbols {
                 visit(std::slice::from_ref(&sym.shape), &mut note);
@@ -9704,27 +10848,57 @@ impl Document {
         let mut seen: std::collections::HashSet<Uid, UidHash> =
             std::collections::HashSet::with_capacity_and_hasher(owner.len(), UidHash::default());
         let mut given = 0;
-        let mut fix = |s: &mut Shape| {
+        let mut replacement = |s: &Shape| {
             let keep = s
                 .uid
                 .is_some_and(|u| owner.get(&u) == Some(&s.id) && seen.insert(u));
-            if !keep {
-                let mut u = Uid::next(state);
-                while owner.contains_key(&u) || !seen.insert(u) {
-                    u = Uid::next(state);
-                }
-                s.uid = Some(u);
-                given += 1;
+            if keep {
+                return None;
             }
+            let mut u = Uid::next(state);
+            while owner.contains_key(&u) || !seen.insert(u) {
+                u = Uid::next(state);
+            }
+            given += 1;
+            Some(u)
         };
-        for l in self.pages.iter_mut().flat_map(|p| &mut p.layers) {
-            visit_mut(&mut l.shapes, &mut fix);
-        }
-        for l in &mut self.master {
-            visit_mut(&mut l.shapes, &mut fix);
+        let mut changes = Vec::new();
+        for l in self.pages.iter_mut().flat_map(|p| &mut p.layers).chain(&mut self.master) {
+            if l.shapes.1.is_none() && std::sync::Arc::strong_count(&l.shapes.0) == 1 {
+                visit_mut(&mut l.shapes, &mut |s| {
+                    if let Some(u) = replacement(s) {
+                        s.uid = Some(u);
+                    }
+                });
+                continue;
+            }
+            // Even a single new object can require a document-wide UID pass.
+            // Plan repairs in preorder before requesting mutable storage.
+            let mut index = 0usize;
+            let mut plan = |s: &Shape| {
+                if let Some(u) = replacement(s) {
+                    changes.push((index, u));
+                }
+                index += 1;
+            };
+            for s in &l.shapes { visit(std::slice::from_ref(s), &mut plan); }
+            if !changes.is_empty() {
+                let mut pending = changes.drain(..).peekable();
+                let mut index = 0usize;
+                visit_mut(&mut l.shapes, &mut |s| {
+                    if let Some((_, uid)) = pending.next_if(|(at, _)| *at == index) {
+                        s.uid = Some(uid);
+                    }
+                    index += 1;
+                });
+            }
         }
         for sym in &mut self.symbols {
-            visit_mut(std::slice::from_mut(&mut sym.shape), &mut fix);
+            visit_mut(std::slice::from_mut(&mut sym.shape), &mut |s| {
+                if let Some(u) = replacement(s) {
+                    s.uid = Some(u);
+                }
+            });
         }
         given
     }
@@ -10548,8 +11722,11 @@ mod tests {
         assert!((p.line_step(15.0, 10.0) - 12.0).abs() < 1e-9);
         let old: ParagraphStyle = serde_json::from_str("{\"leading_pct\":100.0}").unwrap();
         assert!(!old.leading_from_size);
+        assert!(!old.leading_without_gap);
+        p.leading_without_gap = true;
         let back: ParagraphStyle = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert!(back.leading_from_size);
+        assert!(back.leading_without_gap);
     }
     #[test]
     fn pix_codes_are_written_as_banks_read_them() {
@@ -10679,7 +11856,7 @@ mod tests {
         );
         group.transform = Affine::translate((5.0, 7.0));
         let group_id = group.id;
-        doc.pages[0].layers[0].shapes = flat;
+        doc.pages[0].layers[0].shapes = flat.into();
         doc.pages.push(Page {
             id: ids.page(),
             name: "2".into(),
@@ -11363,7 +12540,7 @@ mod tests {
             },
         );
         let mut doc = Document::default();
-        doc.pages[0].layers[0].shapes = vec![curve, group];
+        doc.pages[0].layers[0].shapes = vec![curve, group].into();
         let json = doc.to_json().expect("json");
         let back = Document::from_json(&json).expect("opens again");
         let shapes = &back.pages[0].layers[0].shapes;
@@ -11424,7 +12601,7 @@ mod tests {
             },
         );
         let mut doc = Document::default();
-        doc.pages[0].layers[0].shapes = vec![cc, group, past];
+        doc.pages[0].layers[0].shapes = vec![cc, group, past].into();
         let json = doc.to_json().expect("json");
         let back = Document::from_json(&json).expect("opens");
         let shapes = &back.pages[0].layers[0].shapes;
@@ -11503,7 +12680,7 @@ mod tests {
                 g: 0.5,
                 b: 0.0,
             });
-            doc.pages[0].layers[0].shapes = vec![rect, text];
+            doc.pages[0].layers[0].shapes = vec![rect, text].into();
             doc.pages[0].size = crate::geometry::Size::new(100.0, v);
             for version in [TDRAW_FORMAT_VERSION, 0] {
                 let json = doc.to_json_version(version).expect("json");
@@ -11589,7 +12766,7 @@ mod tests {
                 g: 0.5,
                 b: 0.0,
             });
-            doc.pages[0].layers[0].shapes = vec![rect, text];
+            doc.pages[0].layers[0].shapes = vec![rect, text].into();
             doc.pages[0].size = crate::geometry::Size::new(100.0, v);
             let json = doc.to_json().expect("json");
             assert!(json.contains("null"), "written as null");
@@ -11660,7 +12837,7 @@ mod tests {
                     ShapeKind::Group { children: shapes },
                 )];
             }
-            doc.pages[0].layers[0].shapes = shapes;
+            doc.pages[0].layers[0].shapes = shapes.into();
             let json = doc.to_json().expect("json");
             let back = Document::from_json(&json).expect("opens");
             let nodes = |d: &Document| {
@@ -11761,7 +12938,7 @@ mod tests {
             )
         };
         let mut doc = Document::default();
-        doc.pages[0].layers[0].shapes = vec![text(sp.clone())];
+        doc.pages[0].layers[0].shapes = vec![text(sp.clone())].into();
         let json = doc.to_json().expect("json");
         assert!(json.contains("\"wght\""));
         let back = Document::from_json(&json).expect("opens again");
@@ -11770,7 +12947,7 @@ mod tests {
         };
         assert_eq!(spans[0].variations, sp.variations);
 
-        doc.pages[0].layers[0].shapes = vec![text(TextSpan::new("Hello", "Quicksand", 24.0))];
+        doc.pages[0].layers[0].shapes = vec![text(TextSpan::new("Hello", "Quicksand", 24.0))].into();
         let json = doc.to_json().expect("json");
         assert!(!json.contains("variations"));
         // Files written before keep opening.
@@ -13681,7 +14858,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        doc.pages[0].layers[0].shapes = vec![inst(9, 3)];
+        doc.pages[0].layers[0].shapes = vec![inst(9, 3)].into();
         let back = Document::from_json(&doc.to_json().expect("json")).expect("load");
         let ShapeKind::Group { children } = &back.symbols[0].shape.kind else {
             panic!()
@@ -13801,7 +14978,7 @@ mod tests {
                 children: vec![text(11, "Inner"), text(12, "Top")],
             },
         );
-        doc.pages[0].layers[0].shapes = vec![text(1, "Top"), group];
+        doc.pages[0].layers[0].shapes = vec![text(1, "Top"), group].into();
         doc.symbols.push(Symbol {
             name: "s".into(),
             shape: text(20, "In Symbol"),

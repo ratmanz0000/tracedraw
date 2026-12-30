@@ -1246,6 +1246,39 @@ fn rotate_mode_skews_with_the_sides_and_turns_about_the_moved_centre() {
     assert!(close(b.width(), 30.0) && close(b.height(), 50.0), "{b:?}");
 }
 
+/// A corner of a low box (a line of text) dragged inward, the pointer
+/// slipping just below the bottom side while it is still well inside
+/// the width, makes the box smaller and keeps it upright: it is not
+/// mirrored on one axis (#6847). Past the anchor along the diagonal it
+/// is mirrored both ways.
+#[test]
+fn a_corner_slipping_past_one_side_does_not_mirror_one_axis() {
+    let app = App::headless();
+    let b = Rect::new(0.0, 0.0, 100.0, 10.0);
+    let scale = |current: Point| {
+        app.preview_transform_of(&Drag::Scale {
+            handle: Handle::NE,
+            anchor: Point::new(0.0, 0.0),
+            start_bounds: b,
+            current,
+            grab: tracedraw_core::geometry::Vec2::ZERO,
+            mods: HandleMods::default(),
+            snapped: (false, false),
+            flat: (false, false),
+            start_geometry: None,
+            frame: None,
+        })
+        .expect("transform")
+    };
+    let t = scale(Point::new(60.0, -2.0));
+    let [a, _, _, d, _, _] = t.as_coeffs();
+    assert!(a > 0.0 && d > 0.0, "upright: {t:?}");
+    assert!(close(a, d) && a < 1.0, "smaller, in proportion: {t:?}");
+    let t = scale(Point::new(-50.0, -5.0));
+    let [a, _, _, d, _, _] = t.as_coeffs();
+    assert!(a < 0.0 && d < 0.0 && close(a, d), "mirrored both ways: {t:?}");
+}
+
 #[test]
 fn handle_modifiers_shape_the_scale() {
     let app = App::headless();
@@ -1706,11 +1739,8 @@ fn every_palette_shown_gets_a_strip() {
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
-    let strip = |ctx: &egui::Context, which: Row| {
-        egui::PanelState::load(ctx, egui::Id::new(("palette_extra", which))).map(|s| s.outer_rect)
-    };
-    let third = strip(&ctx, Row::Extra(1)).expect("the third palette shows");
-    assert!(strip(&ctx, Row::Extra(0)).is_some());
+    let third = palette_bounds(&app, Row::Extra(1)).expect("the third palette shows");
+    assert!(palette_bounds(&app, Row::Extra(0)).is_some());
     assert!(
         third.height() >= crate::ui::palette::ROW_H - 1.0,
         "{third:?}"
@@ -1759,8 +1789,7 @@ fn every_palette_bar_applies_its_colours_docked_or_floating() {
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
-    let column = egui::PanelState::load(&ctx, egui::Id::new(("palette_extra", Row::Extra(0))))
-        .map(|s| s.outer_rect)
+    let column = palette_bounds(&app, Row::Extra(0))
         .expect("the column shows");
     assert!(column.right() >= 1599.0, "{column:?} at the right edge");
     assert!(column.height() > column.width(), "{column:?} is a column");
@@ -3983,6 +4012,16 @@ fn delete_removes_a_clicked_segment_and_keeps_its_nodes() {
     // One undo step puts the side back.
     app.undo();
     assert_eq!(path_of(&app), before);
+    // Edit > Delete, which a key of the user's own for Delete runs, takes
+    // the segment too, not its end node (#6829).
+    click_at(&ctx, &mut app, at, Modifiers::NONE);
+    assert!(app.chosen_segment().is_some());
+    assert!(crate::ui::menus::run_command(&mut app, &ctx, "menu.edit.delete"));
+    let after = path_of(&app);
+    assert!(!has_close(&after), "{after:?}");
+    let mut a = corners(&after);
+    a.sort_by_key(key_of);
+    assert_eq!(a, b, "every corner stays");
 }
 
 #[test]
@@ -4269,6 +4308,7 @@ fn a_moved_centre_of_rotation_is_kept_with_the_object() {
 #[test]
 fn copy_cut_and_paste_events_work_on_objects() {
     let (ctx, mut app, id) = setup();
+    app.internal_paste_for_test = true;
     let n = shape_count(&app);
     frame(&ctx, &mut app, vec![Event::Copy], Modifiers::COMMAND);
     assert!(app.clipboard.is_some());
@@ -4329,6 +4369,7 @@ fn copy_cut_and_paste_events_work_on_objects() {
 #[test]
 fn ctrl_shift_v_pastes_into_view_even_with_ctrl_missing_from_the_key_itself() {
     let (ctx, mut app, _) = setup();
+    app.internal_paste_for_test = true;
     let n = shape_count(&app);
     frame(&ctx, &mut app, vec![Event::Copy], Modifiers::COMMAND);
     assert!(app.clipboard.is_some());
@@ -4351,6 +4392,7 @@ fn ctrl_shift_v_pastes_into_view_even_with_ctrl_missing_from_the_key_itself() {
 #[test]
 fn ctrl_v_pastes_when_only_its_release_comes_through() {
     let (ctx, mut app, _) = setup();
+    app.internal_paste_for_test = true;
     let n = shape_count(&app);
     let v_up = |mods: Modifiers| Event::Key {
         key: egui::Key::V,
@@ -6877,6 +6919,22 @@ fn a_three_point_curve_continues_and_closes_the_selected_curve() {
     );
     click_page(&ctx, &mut app, Point::new(220.0, 220.0));
     assert_eq!(shape_count(&app), before + 2);
+}
+
+/// #7032: a 3-point curve of its own takes the fill of new objects, as
+/// the curves of the other curve tools do; it was always left unfilled.
+#[test]
+fn a_three_point_curve_takes_the_default_fill() {
+    let (ctx, mut app, first) = setup();
+    app.select(vec![first]);
+    app.delete_selection();
+    let blue = tracedraw_core::Fill::Solid(tracedraw_core::Color::rgb8(0, 0, 255));
+    app.change_defaults(&crate::defaults::DefaultChange::Fill(blue.clone()), [true, false, false]);
+    app.set_tool(Tool::ThreePointCurve);
+    pull(&ctx, &mut app, Point::new(100.0, 150.0), Point::new(160.0, 150.0));
+    click_page(&ctx, &mut app, Point::new(130.0, 170.0));
+    let id = app.selection[0];
+    assert_eq!(app.doc().find_shape(id).expect("curve").fill, blue);
 }
 
 /// Options > Tools > Curves > Join at either end of the chord (#5342):
@@ -11067,6 +11125,46 @@ fn converting_text_keeps_its_letters_in_place() {
     assert!((back - before).hypot() < 0.01, "{back:?} for {before:?}");
 }
 
+/// Paragraph text whose frame wraps it over several lines, converted to
+/// artistic text, keeps those lines, each line's first letter where it
+/// was (#6901: the text ran on in one long line).
+#[test]
+fn paragraph_text_made_artistic_keeps_its_lines() {
+    tracedraw_text::install();
+    let (_ctx, mut app, _rect) = setup();
+    app.select(Vec::new());
+    app.text_size_pt = 12.0;
+    app.start_text(Point::new(80.0, 80.0), Some(tracedraw_core::geometry::Size::new(40.0, 60.0)));
+    app.text_insert("one two three four five six seven eight nine ten eleven twelve");
+    app.finish_text();
+    let id = app.selection[0];
+    let lines = |app: &App| {
+        let s = app.doc().find_shape(id).expect("text").clone();
+        let l = tracedraw_core::document::text_glyph_layout(&s.kind).expect("a text engine");
+        let mut ys: Vec<f64> = Vec::new();
+        for g in &l.glyphs {
+            let y = (s.transform * (g.transform * Point::ZERO)).y;
+            if !ys.iter().any(|v| (v - y).abs() < 0.01) {
+                ys.push(y);
+            }
+        }
+        ys
+    };
+    let before = lines(&app);
+    assert!(before.len() > 2, "wrapped: {before:?}");
+    app.toggle_text_kind();
+    let s = app.doc().find_shape(id).expect("text").clone();
+    let ShapeKind::Text { frame: None, spans, .. } = &s.kind else {
+        panic!("artistic: {:?}", s.kind);
+    };
+    let text: String = spans.iter().map(|sp| sp.text.as_str()).collect();
+    assert_eq!(text.split('\u{2028}').count(), before.len(), "{text:?}");
+    assert!(!text.contains(" \u{2028}"), "the wrap's space is the break: {text:?}");
+    let after = lines(&app);
+    assert_eq!(after.len(), before.len(), "{after:?} for {before:?}");
+    assert!((after[0] - before[0]).abs() < 0.01, "{after:?} {before:?}");
+}
+
 /// Artistic text converted to paragraph text gets a frame as tall as its
 /// line: from the top of the line to its descent, with no empty band under
 /// the letters, and the text still fits it.
@@ -12936,6 +13034,7 @@ fn the_cdr_version_chosen_in_options_survives_a_restart_and_starts_save_as() {
             vec![
                 Event::PointerMoved(over),
                 Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, -3.0),
                     phase: egui::TouchPhase::Move,
@@ -16341,6 +16440,7 @@ fn page_tabs_slide_to_the_current_page_of_a_long_drawing() {
             vec![
                 Event::PointerMoved(at),
                 Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, 1.0),
                     modifiers: Modifiers::NONE,
@@ -16437,6 +16537,7 @@ fn a_wheel_notch_zooms_in_a_glide() {
     step(
         &mut app,
         vec![Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 1.0),
             phase: egui::TouchPhase::Move,
@@ -16478,6 +16579,7 @@ fn wheel_frame(ctx: &egui::Context, app: &mut App, t: f64, events: Vec<Event>) {
 
 fn notch() -> Event {
     Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, 1.0),
         phase: egui::TouchPhase::Move,
@@ -16505,6 +16607,7 @@ fn smooth_scrolling_pans_while_notches_zoom() {
         let z0 = app.view.zoom;
         let o0 = app.view.origin;
         let fine = Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 4.0),
             phase: egui::TouchPhase::Move,
@@ -16532,6 +16635,7 @@ fn a_short_touchpad_scroll_moves_the_view_and_preserves_zoom() {
     wheel_frame(&ctx, &mut app, 10.02, vec![Event::PointerMoved(at)]);
     let before = app.view;
     let scroll = |phase, delta| Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Point,
         delta,
         phase,
@@ -16697,6 +16801,7 @@ fn smooth_zoom_off_zooms_the_fixed_step_at_once() {
         &mut app,
         10.06,
         vec![Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, -1.0),
             phase: egui::TouchPhase::Move,
@@ -16704,7 +16809,9 @@ fn smooth_zoom_off_zooms_the_fixed_step_at_once() {
         }],
     );
     assert!((app.view.zoom / z0 - 1.0).abs() < 1e-3);
-    // Smooth again: the same step, in a glide.
+    // A cached target lands immediately. Exercise the glide on a cold
+    // target so this assertion does not depend on worker completion.
+    app.raster.replace(Default::default());
     app.settings.smooth_zoom = true;
     wheel_frame(&ctx, &mut app, 10.5, Vec::new());
     wheel_frame(&ctx, &mut app, 10.52, Vec::new());
@@ -21535,6 +21642,7 @@ fn the_wheel_over_a_trace_slider_steps_it() {
         Modifiers::NONE,
     );
     let notch = |up: bool| Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, if up { 1.0 } else { -1.0 }),
         modifiers: Modifiers::NONE,
@@ -22995,6 +23103,7 @@ fn remove_background_adds_and_removes_colours() {
         vec![
             Event::PointerMoved(field.center()),
             Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 delta: egui::vec2(0.0, 1.0),
                 phase: egui::TouchPhase::Move,
@@ -25321,6 +25430,7 @@ fn wheel_notch(ctx: &egui::Context, app: &mut App, at: Pos2, mods: Modifiers) {
         ctx,
         app,
         vec![Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 1.0),
             modifiers: mods,
@@ -25368,6 +25478,7 @@ fn quick_notches_keep_the_centred_spot_before_the_pointer_moves() {
     let at = center + egui::vec2(-150.0, -100.0);
     let spot = app.view.to_page(at);
     let notch = Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, 1.0),
         modifiers: Modifiers::NONE,
@@ -26398,9 +26509,10 @@ fn drag_between(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) {
     }
 }
 
-/// The rect of the docked panel `id` in the last frame.
-fn panel_rect(ctx: &egui::Context, id: egui::Id) -> Option<egui::Rect> {
-    egui::PanelState::load(ctx, id).map(|s| s.outer_rect)
+// egui scopes panel ids to their parent UI. Use the same on-screen
+// rectangles as the drag code, including after redocking.
+fn palette_bounds(app: &App, which: crate::ui::palette::Row) -> Option<egui::Rect> {
+    app.palette_strip_rects.iter().find(|(row, _)| *row == which).map(|(_, rect)| *rect)
 }
 
 /// The grip at the start of a docked palette row.
@@ -26418,8 +26530,8 @@ fn dragging_the_document_palette_out_floats_it_alone() {
     let (ctx, mut app, _) = setup();
     assert!(app.settings.palette.show_document);
     assert_eq!(app.settings.bars.dock(Bar::Palette), Dock::Bottom);
-    let row = panel_rect(&ctx, egui::Id::new("document_palette")).expect("the document row");
-    let main = panel_rect(&ctx, egui::Id::new("palette")).expect("the default palette");
+    let row = app.doc_palette_rect.expect("the document row");
+    let main = palette_bounds(&app, crate::ui::palette::Row::Main).expect("the default palette");
     assert!(row.top() >= main.bottom() - 1.0, "{row:?} under {main:?}");
     drag_between(&ctx, &mut app, grip_of(row), Pos2::new(800.0, 450.0));
     assert_eq!(
@@ -26430,7 +26542,7 @@ fn dragging_the_document_palette_out_floats_it_alone() {
     assert_eq!(app.extra_palettes.len(), 1);
     assert!(app.extra_palettes[0].document);
     assert_eq!(app.settings.palette_bars[0].dock, Dock::Floating);
-    assert!(panel_rect(&ctx, egui::Id::new("palette")).is_some());
+    assert!(palette_bounds(&app, crate::ui::palette::Row::Main).is_some());
     let window = ctx
         .memory(|m| m.area_rect(crate::ui::palette_bars::window_id(Row::Extra(0))))
         .expect("the document palette's window");
@@ -26442,7 +26554,7 @@ fn dragging_the_document_palette_out_floats_it_alone() {
     assert!(app.settings.palette_bars.is_empty());
     assert!(app.settings.palette.show_document);
     assert_eq!(app.settings.bars.dock(Bar::Palette), Dock::Bottom);
-    let row = panel_rect(&ctx, egui::Id::new("document_palette")).expect("the row is back");
+    let row = app.doc_palette_rect.expect("the row is back");
     let window = ctx.memory(|m| m.area_rect(crate::ui::palette_bars::window_id(Row::Extra(0))));
     assert!(window.is_none_or(|w| !w.intersects(row)), "{window:?}");
 }
@@ -26453,12 +26565,12 @@ fn dragging_the_document_palette_out_floats_it_alone() {
 fn dragging_the_default_palette_out_floats_it_alone() {
     use crate::ui::bars::{Bar, Dock};
     let (ctx, mut app, _) = setup();
-    let main = panel_rect(&ctx, egui::Id::new("palette")).expect("the default palette");
+    let main = palette_bounds(&app, crate::ui::palette::Row::Main).expect("the default palette");
     drag_between(&ctx, &mut app, grip_of(main), Pos2::new(800.0, 450.0));
     assert_eq!(app.settings.bars.dock(Bar::Palette), Dock::Floating);
     assert!(app.settings.palette_bars.is_empty());
     assert!(app.settings.palette.show_document);
-    assert!(panel_rect(&ctx, egui::Id::new("document_palette")).is_some());
+    assert!(app.doc_palette_rect.is_some());
     let window = ctx
         .memory(|m| {
             m.area_rect(crate::ui::palette_bars::window_id(
@@ -26490,12 +26602,12 @@ fn dragging_a_further_palette_bar_out_floats_it_alone() {
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
-    let bar = panel_rect(&ctx, egui::Id::new(("palette_extra", Row::Extra(0)))).expect("the bar");
+    let bar = palette_bounds(&app, Row::Extra(0)).expect("the bar");
     drag_between(&ctx, &mut app, grip_of(bar), Pos2::new(800.0, 450.0));
     assert_eq!(app.settings.palette_bars[0].dock, Dock::Floating);
     assert_eq!(app.settings.bars.dock(Bar::Palette), Dock::Bottom);
     assert!(app.settings.palette.show_document);
-    assert!(panel_rect(&ctx, egui::Id::new("document_palette")).is_some());
+    assert!(app.doc_palette_rect.is_some());
     let window = ctx
         .memory(|m| m.area_rect(crate::ui::palette_bars::window_id(Row::Extra(0))))
         .expect("the bar's window");
@@ -26523,11 +26635,9 @@ fn a_colour_dropped_on_a_new_palette_s_bar_joins_it() {
         .iter()
         .position(|r| r.index == i)
         .expect("its bar");
-    let bar = egui::PanelState::load(&ctx, egui::Id::new(("palette_extra", Row::Extra(k))))
-        .map(|s| s.outer_rect)
+    let bar = palette_bounds(&app, Row::Extra(k))
         .expect("the bar shows");
-    let main = egui::PanelState::load(&ctx, egui::Id::new("palette"))
-        .map(|s| s.outer_rect)
+    let main = palette_bounds(&app, crate::ui::palette::Row::Main)
         .expect("the default palette");
     assert!(app.palettes[i].colors.is_empty());
     let fill_before = app.doc().find_shape(id).map(|s| s.fill.clone());
@@ -26573,8 +26683,7 @@ fn bottom_palette_bars_stack_in_their_order() {
     }
     let tops: Vec<f32> = (0..4)
         .map(|k| {
-            egui::PanelState::load(&ctx, egui::Id::new(("palette_extra", Row::Extra(k))))
-                .map(|s| s.outer_rect.top())
+            palette_bounds(&app, Row::Extra(k)).map(|r| r.top())
                 .expect("each bar shows")
         })
         .collect();
@@ -28895,6 +29004,7 @@ fn the_wheel_zooms_the_drawing_under_edit_fill_and_outline_pen() {
             .expect("some of the drawing shows beside the dialog");
         let on_dialog = c.center();
         let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 1.0),
             phase: egui::TouchPhase::Move,
@@ -29031,6 +29141,7 @@ fn shift_drag_and_the_wheel_size_the_brush_nib() {
     );
     assert_eq!(app.brush_radius, crate::brushes::MIN_RADIUS);
     let wheel = |mods: Modifiers| Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, 1.0),
         phase: egui::TouchPhase::Move,
@@ -29141,16 +29252,12 @@ fn a_palette_bar_docks_between_the_toolbars_at_the_top() {
     assert!(app.palette_bar_drag.is_none(), "dropped");
     let bar = &app.settings.palette_bars[0];
     assert_eq!((bar.dock, bar.toolbar_row), (Dock::Top, Some(1)));
-    let band = |ctx: &egui::Context| {
-        egui::PanelState::load(ctx, egui::Id::new(("palette_extra", Row::Extra(0))))
-            .map(|s| s.outer_rect)
-            .expect("the bar shows")
-    };
+    let band = |app: &App| palette_bounds(app, Row::Extra(0)).expect("the bar shows");
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
     let rows = top_rows(&app);
-    let b = band(&ctx);
+    let b = band(&app);
     assert!(
         b.top() >= rows[0].bottom() - 1.0 && b.bottom() <= rows[1].top() + 1.0,
         "{b:?} between {rows:?}"
@@ -29164,7 +29271,7 @@ fn a_palette_bar_docks_between_the_toolbars_at_the_top() {
     }
     let rows = top_rows(&app);
     let last = rows.last().expect("rows").bottom();
-    let b = band(&ctx);
+    let b = band(&app);
     assert!(b.top() >= last - 1.0 && b.width() < 1590.0, "{b:?}");
     assert!(app.palette_bands.is_empty());
     // Among the Toolbars: under every toolbar, across the window.
@@ -29174,7 +29281,7 @@ fn a_palette_bar_docks_between_the_toolbars_at_the_top() {
     }
     let rows = top_rows(&app);
     let last = rows.last().expect("rows").bottom();
-    let b = band(&ctx);
+    let b = band(&app);
     assert!(b.top() >= last - 1.0 && b.width() >= 1599.0, "{b:?}");
 }
 
@@ -29200,17 +29307,14 @@ fn a_palette_bar_docks_beside_the_toolbox_and_beside_another_bar() {
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
-    let panel = |ctx: &egui::Context, id: egui::Id| {
-        egui::PanelState::load(ctx, id)
-            .map(|s| s.outer_rect)
-            .expect("drawn")
-    };
-    let toolbox = |ctx: &egui::Context| panel(ctx, egui::Id::new("toolbox"));
-    let bar =
-        |ctx: &egui::Context, k: usize| panel(ctx, egui::Id::new(("palette_extra", Row::Extra(k))));
-    let tb = toolbox(&ctx);
+    let toolbox = |app: &App| app.side_marks.iter().find_map(|mark| match mark {
+        crate::ui::palette_bars::SideMark::Bar { dock: Dock::Left, rect, bar: None } => Some(*rect),
+        _ => None,
+    }).expect("toolbox on the left");
+    let bar = |app: &App, k: usize| palette_bounds(app, Row::Extra(k)).expect("drawn");
+    let tb = toolbox(&app);
     assert!(
-        bar(&ctx, 0).right() <= tb.left() + 1.0,
+        bar(&app, 0).right() <= tb.left() + 1.0,
         "at the edge at first"
     );
     // Bar 0 onto the toolbox's inner half.
@@ -29260,7 +29364,7 @@ fn a_palette_bar_docks_beside_the_toolbox_and_beside_another_bar() {
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
-    let (tb, first) = (toolbox(&ctx), bar(&ctx, index(&app, 0)));
+    let (tb, first) = (toolbox(&app), bar(&app, index(&app, 0)));
     assert!(
         (first.left() - tb.right()).abs() <= 1.0,
         "{first:?} just inside {tb:?}"
@@ -29278,8 +29382,8 @@ fn a_palette_bar_docks_beside_the_toolbox_and_beside_another_bar() {
     for _ in 0..3 {
         frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     }
-    let tb = toolbox(&ctx);
-    let (first, second) = (bar(&ctx, index(&app, 0)), bar(&ctx, index(&app, 1)));
+    let tb = toolbox(&app);
+    let (first, second) = (bar(&app, index(&app, 0)), bar(&app, index(&app, 1)));
     assert!((first.left() - tb.right()).abs() <= 1.0, "{first:?} {tb:?}");
     assert!(
         (second.left() - first.right()).abs() <= 1.0,
@@ -30024,6 +30128,7 @@ fn every_shaping_brush_is_sized_by_shift_drag_and_the_wheel() {
             &ctx,
             &mut app,
             vec![Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 delta: egui::vec2(0.0, 1.0),
                 phase: egui::TouchPhase::Move,
@@ -32006,8 +32111,7 @@ fn drag_over_tab_onto(
 #[test]
 fn a_palette_colour_rested_on_a_page_tab_opens_the_page_and_fills_there() {
     let (ctx, mut app, _, target, tab) = two_pages_with_a_target();
-    let main = egui::PanelState::load(&ctx, egui::Id::new("palette"))
-        .map(|s| s.outer_rect)
+    let main = palette_bounds(&app, crate::ui::palette::Row::Main)
         .expect("the default palette");
     let grey = app.doc().find_shape(target).map(|s| s.fill.clone());
     // The fourth swatch of the default palette.
@@ -33275,6 +33379,7 @@ fn ctrl_and_shift_wheel_scroll_sideways_alt_wheel_up_and_down() {
         let zoom = app.view.zoom;
         let origin = app.view.origin;
         let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, -1.0),
             phase: egui::TouchPhase::Move,
@@ -33305,6 +33410,7 @@ fn ctrl_and_shift_wheel_scroll_sideways_alt_wheel_up_and_down() {
     // The plain wheel still zooms.
     let zoom = app.view.zoom;
     let wheel = Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, 1.0),
         phase: egui::TouchPhase::Move,
@@ -33348,6 +33454,7 @@ fn shift_wheel_scrolls_sideways_when_the_wheel_scrolls() {
         let zoom = app.view.zoom;
         let origin = app.view.origin;
         let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta,
             phase: egui::TouchPhase::Move,
@@ -33397,6 +33504,7 @@ fn ctrl_wheel_zooms_when_the_option_is_ticked() {
     let zoom = app.view.zoom;
     let under = app.view.to_page(at);
     let wheel = Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, 1.0),
         phase: egui::TouchPhase::Move,
@@ -33448,6 +33556,7 @@ fn a_ctrl_wheel_notch_zooms_by_the_notch_step() {
         step(&mut app, vec![Event::PointerMoved(at)], Modifiers::NONE);
         let zoom = app.view.zoom;
         let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 1.0),
             phase: egui::TouchPhase::Move,
@@ -33939,7 +34048,7 @@ fn symbolize_similar_in_place() {
             .find(|l| l.id == layer)
             .expect("layer")
             .shapes
-            .clone()
+            .to_vec()
     };
     let now = shapes(&app);
     assert_eq!(now.len(), 3, "the layer keeps its three slots");
@@ -35468,6 +35577,7 @@ fn a_number_of_colours_typed_is_kept() {
     let at = trace_rect(&ctx, "number_of_colors").center();
     frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)], Modifiers::NONE);
     let wheel = egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0.0, -3.0),
         phase: egui::TouchPhase::Move,
@@ -35912,4 +36022,93 @@ fn the_navigator_shows_every_page_of_the_multipage_view() {
     frame(&ctx, &mut app, Vec::new(), none);
     let after = app.view.to_page(app.canvas_rect.center());
     assert!((after.x - c.x).abs() < 10.0, "it stays there: {after:?}");
+}
+
+/// The Shape tool in Wireframe too: a curve's segment is found only near
+/// its thin line, not out to the width its outline has when shown
+/// normally (#6818).
+#[test]
+fn in_wireframe_the_shape_tool_finds_a_segment_only_on_its_line() {
+    let (ctx, mut app, _) = setup();
+    app.apply_outline_width(10.0);
+    app.convert_to_curves();
+    app.set_tool(Tool::Shape);
+    frame(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    // 4 mm below the bottom side at y = 10: inside the 10 mm outline.
+    let near = Point::new(35.0, 6.0);
+    assert!(app.segment_at(near).is_some(), "the outline shows there");
+    app.wireframe = true;
+    assert!(app.segment_at(near).is_none(), "in Wireframe nothing shows there");
+    assert!(app.segment_at(Point::new(35.0, 10.0)).is_some());
+}
+
+/// Extract Contents selects the extracted objects. Previously,
+/// an arrow key moved the frame and left the contents behind (#6944).
+#[test]
+fn extracted_contents_come_out_selected() {
+    let (_ctx, mut app, first) = setup();
+    app.select(vec![first]);
+    app.delete_selection();
+    let (rect, text) = text_and_frame(&mut app, true, false);
+    app.place_inside(vec![text], rect);
+    let clip = app.doc().top_level_of(text).expect("clip frame");
+    app.select(vec![clip]);
+    app.extract_clip_contents();
+    assert_eq!(app.selection, vec![text], "the contents are picked");
+    assert!(app.clip_frame_is_empty(clip));
+}
+
+#[test]
+#[ignore = "Set BIGPNG to a 12000 by 12000 PNG for the large drag workload"]
+fn large_move_with_bitmap_pointer_frames() {
+    use tracedraw_core::{Shape, Engine, Fill, Color};
+    let (ctx, mut app, _) = setup();
+    let mut doc = tracedraw_core::Document::default();
+    let count = std::env::var("COUNT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50_000);
+    let mut ids = Vec::new();
+    let background = Shape::new(doc.ids_mut().shape(), ShapeKind::Bitmap {
+        rect: Rect::new(0., 0., 210., 210.), width_px: 12000, height_px: 12000,
+        png: std::fs::read(std::env::var("BIGPNG").unwrap()).unwrap().into(), fx: None,
+    });
+    let items = std::iter::once(background).chain((0..count).map(|i| {
+        let id = doc.ids_mut().shape();
+        if i % (count / 1000) == 0 { ids.push(id); }
+        let x = 70.0 + (i % 500) as f64 * 0.25;
+        let y = 50.0 + (i / 500) as f64 * 0.08;
+        let rect = if i == 0 { Rect::new(10.,10.,60.,40.) } else { Rect::new(x,y,x+0.1,y+0.06) };
+        let mut item = Shape::new(id, ShapeKind::Rect { rect, radius:0., corners:None });
+        item.fill = Fill::Solid(Color::BLACK);
+        item.stroke = None;
+        item
+    })).collect();
+    doc.pages[0].layers[0].shapes = items;
+    app.page = doc.pages[0].id;
+    app.engine = Engine::new(doc);
+    app.select(ids.clone());
+    app.settings.live_transform_preview = true;
+    let mods = Modifiers::NONE;
+    for _ in 0..3 { frame(&ctx, &mut app, vec![], mods); }
+    app.zoom_to_page();
+    for _ in 0..3 { frame(&ctx, &mut app, vec![], mods); }
+    let from = app.view.to_screen(Point::new(35.,25.));
+    let end = from + egui::vec2(36.,-24.);
+    let before = app.engine.shared_document();
+    let mut events = vec![Event::PointerMoved(from), button(from,true,PointerButton::Primary,mods)];
+    for i in 1..=6 { events.push(Event::PointerMoved(from + (end-from)*(i as f32/6.))); }
+    events.push(button(end,false,PointerButton::Primary,mods));
+    for (i,event) in events.into_iter().enumerate() {
+        let t = std::time::Instant::now();
+        frame(&ctx,&mut app,vec![event],mods);
+        println!("pointer {count} {i} {} us", t.elapsed().as_micros());
+        if i == 7 {
+            assert!(matches!(app.drag, Drag::Move { .. }));
+            assert_eq!(app.selection.len(),1000);
+        }
+    }
+    let id = ids[999];
+    assert_ne!(before.find_shape(id), app.doc().find_shape(id));
+    app.engine.undo().unwrap();
+    assert_eq!(before.find_shape(id), app.doc().find_shape(id));
+    app.engine.redo().unwrap();
+    assert_ne!(before.find_shape(id), app.doc().find_shape(id));
 }

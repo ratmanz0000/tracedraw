@@ -100,8 +100,17 @@ pub struct ZoomGlide {
     applied: Option<View>,
     /// Input time of the last notch read for the wheel's speed (#1648).
     last_boost: Option<f64>,
-    // Keep only scales. The current pointer and any intervening pan determine placement.
+    // Scale matches remain valid across pans. Origins are reusable only
+    // during an uninterrupted sequence about the same pointer.
     recent_scales: [f32; 12],
+    wheel_run: Option<WheelRun>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WheelRun {
+    anchor: Pos2,
+    start: View,
+    last: View,
 }
 
 impl ZoomGlide {
@@ -148,6 +157,12 @@ impl ZoomGlide {
         self.last_notch = Some(now);
         self.remember_scale(self.target.as_ref().unwrap_or(view).zoom);
         self.left += notches * step.ln();
+        if self.left == 0.0 {
+            // Opposite notches can cancel before advance/land runs.
+            // Do not leave an inactive target suppressing exact frames.
+            self.stop();
+            return;
+        }
         self.anchor = anchor;
         self.aim_from(view);
         self.applied = Some(*view);
@@ -171,11 +186,17 @@ impl ZoomGlide {
     }
 
     fn remember_scale(&mut self, zoom: f32) {
-        self.recent_scales.rotate_right(1);
-        self.recent_scales[0] = zoom;
+        // Backtracking should not evict the earlier levels on the way.
+        let mut carry = zoom;
+        for slot in &mut self.recent_scales {
+            std::mem::swap(slot, &mut carry);
+            if carry == zoom || carry == 0.0 {
+                break;
+            }
+        }
     }
 
-    fn apply_scale(&self, view: &mut View, anchor: Pos2, factor: f32) {
+    fn apply_scale(&mut self, view: &mut View, anchor: Pos2, factor: f32) {
         let zoom = view.zoom * factor;
         // Reciprocal wheel steps can miss a cached pixel grid by a few ULPs.
         // Never round an intentional fine movement back to its starting scale.
@@ -183,7 +204,21 @@ impl ZoomGlide {
             old > 0.0 && old != view.zoom && old.to_bits().abs_diff(zoom.to_bits()) <= 6
                 && (old - zoom).abs() < (view.zoom - zoom).abs()
         });
-        view.zoom_to_at(anchor, exact.unwrap_or(zoom));
+        // Repeated conversions through page space can move the origin
+        // enough to miss a cached viewport even with a bit-exact zoom.
+        // Calculate each landing from the same reference until a pan or
+        // a different pointer position changes the point under the mouse.
+        let start = self.wheel_run.filter(|run| {
+            run.anchor == anchor && run.last.zoom == view.zoom && run.last.origin == view.origin
+        }).map_or(*view, |run| run.start);
+        let next = exact.unwrap_or(zoom).clamp(0.05, 400.0);
+        if next != view.zoom {
+            *view = start;
+            if next != start.zoom {
+                view.zoom_to_at(anchor, next);
+            }
+        }
+        self.wheel_run = Some(WheelRun { anchor, start, last: *view });
     }
 
     pub fn jump(&mut self, view: &mut View, anchor: Pos2, factor: f32) {
@@ -205,12 +240,30 @@ impl ZoomGlide {
         if !self.active() {
             return;
         }
-        let unmoved = self
-            .applied
-            .is_some_and(|a| a.zoom == view.zoom && a.origin == view.origin);
-        if !unmoved {
-            self.aim_from(view);
+        if let (Some(previous), Some(aim)) = (self.applied, self.target) {
+            if previous.zoom == view.zoom {
+                if previous.origin == view.origin {
+                    return;
+                }
+                // A pan changes only the anchor's page point. Recomputing
+                // zoom from the remaining logarithmic step can lose a few
+                // bits and invalidate an otherwise reusable raster scale.
+                let mut target = *view;
+                if target.zoom != aim.zoom {
+                    target.zoom_to_at(self.anchor, aim.zoom);
+                }
+                self.target = Some(target);
+                self.wheel_run = Some(WheelRun {
+                    anchor: self.anchor,
+                    start: *view,
+                    last: target,
+                });
+                self.applied = Some(*view);
+                return;
+            }
         }
+        self.aim_from(view);
+        self.applied = Some(*view);
     }
 
     /// The glide has used its last bit (advance left nothing): the view
@@ -562,6 +615,51 @@ mod tests {
     }
 
     #[test]
+    fn wheel_round_trip_reuses_the_exact_viewport() {
+        let mut g = ZoomGlide::default();
+        let start = View { zoom: 1.375, origin: Pos2::new(-10237.15, 2350.65) };
+        let mut view = start;
+        let anchor = Pos2::new(785.25, 512.375);
+        let mut levels = Vec::new();
+        for _ in 0..8 {
+            levels.push(view);
+            g.jump(&mut view, anchor, 1.15);
+        }
+        for old in levels.into_iter().rev() {
+            g.jump(&mut view, anchor, 1.0 / 1.15);
+            assert_eq!(view.zoom, old.zoom);
+            assert_eq!(view.origin, old.origin);
+        }
+    }
+
+    #[test]
+    fn returning_to_a_scale_respects_a_pan_or_new_pointer() {
+        let anchor = Pos2::new(300.0, 400.0);
+        for (pan, at) in [(Vec2::new(137.0, -89.0), anchor), (Vec2::ZERO, Pos2::ZERO)] {
+            let mut g = ZoomGlide::default();
+            let mut view = View::default();
+            let initial = view;
+            g.jump(&mut view, anchor, 1.15);
+            view.pan(pan);
+            let mut expected = view;
+            expected.zoom_to_at(at, initial.zoom);
+            g.jump(&mut view, at, 1.0 / 1.15);
+            assert_eq!(view.zoom, initial.zoom);
+            assert_eq!(view.origin, expected.origin);
+        }
+    }
+
+    #[test]
+    fn cancelling_notches_leave_no_target_picture() {
+        let mut g = ZoomGlide::default();
+        let view = View::default();
+        g.add(1.0, 1.15, Pos2::ZERO, 1.0, &view);
+        g.add(-1.0, 1.15, Pos2::ZERO, 1.01, &view);
+        assert!(!g.active());
+        assert!(g.target_view().is_none());
+    }
+
+    #[test]
     fn faster_wheel_turns_glide_shorter() {
         assert_eq!(glide_time(0.0), GLIDE_SLOW);
         assert_eq!(glide_time(SLOW_NOTCHES_PER_SECOND), GLIDE_SLOW);
@@ -642,6 +740,28 @@ mod tests {
         assert!((view.zoom / z0 - 1.15).abs() < 1e-3, "a notch in all");
         // A landed glide aims at nothing more.
         assert!(g.target_view().is_none());
+    }
+
+    #[test]
+    fn diagonal_pans_preserve_the_exact_landing_scale_before_paint() {
+        let mut view = View::default();
+        let at = Pos2::new(1867.5, 1031.0);
+        let mut g = ZoomGlide::default();
+        g.add(3.0, 1.15, at, 1.0, &view);
+        let zoom = g.target_view().unwrap().zoom;
+        for _ in 0..6 {
+            view.zoom_at(at, g.advance(1.0 / 120.0));
+            g.land(&mut view);
+            view.pan(Vec2::new(43.5, -27.25));
+            g.follow(&view);
+            let mut expected = view;
+            expected.zoom_to_at(at, zoom);
+            let aim = g.target_view().unwrap();
+            assert_eq!(aim.zoom, zoom);
+            assert_eq!(aim.origin, expected.origin);
+            g.follow(&view);
+            assert_eq!(g.target_view().unwrap().origin, aim.origin);
+        }
     }
 
     /// A pan while the glide goes: the glide lands from where the pan

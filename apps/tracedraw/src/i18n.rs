@@ -567,6 +567,59 @@ pub fn english(key: &str) -> Option<String> {
     state().read().ok().and_then(|st| st.english.get(key).cloned())
 }
 
+/// The English text of a text the interface shows, whatever key it is
+/// under: a menu row written without Latin letters (Chinese, Japanese,
+/// Korean) takes its access key from it (#7034). Of two keys showing the
+/// same text, the first in key order counts.
+pub fn english_of(shown: &str) -> Option<String> {
+    #[cfg(test)]
+    fn find(table: &HashMap<String, String>, english: &HashMap<String, String>, shown: &str) -> Option<String> {
+        table
+            .iter()
+            .filter(|(_, v)| v.as_str() == shown)
+            .map(|(k, _)| k)
+            .min()
+            .and_then(|k| english.get(k).cloned())
+    }
+    #[cfg(test)]
+    if let Some(found) = THREAD_TABLE.with(|t| {
+        t.borrow().as_ref().map(|m| {
+            state()
+                .read()
+                .ok()
+                .and_then(|st| find(m, &st.english, shown))
+        })
+    }) {
+        return found;
+    }
+    static SEEN: OnceLock<RwLock<(String, usize, HashMap<String, String>)>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| RwLock::new((String::new(), 0, HashMap::new())));
+    let st = state().read().ok()?;
+    if st.shown == "en" {
+        return None;
+    }
+    let stamp = (st.shown.clone(), st.table.len());
+    if let Ok(r) = seen.read() {
+        if (r.0.as_str(), r.1) == (stamp.0.as_str(), stamp.1) {
+            return r.2.get(shown).cloned();
+        }
+    }
+    // Every shown text to its English, built once a language.
+    let mut keys: Vec<&String> = st.table.keys().collect();
+    keys.sort();
+    let mut map = HashMap::new();
+    for k in keys {
+        if let (Some(v), Some(e)) = (st.table.get(k), st.english.get(k)) {
+            map.entry(v.clone()).or_insert_with(|| e.clone());
+        }
+    }
+    let found = map.get(shown).cloned();
+    if let Ok(mut w) = seen.write() {
+        *w = (stamp.0, stamp.1, map);
+    }
+    found
+}
+
 /// Whether the English table has `key` (generated keys, optional texts).
 pub fn has_english(key: &str) -> bool {
     state()

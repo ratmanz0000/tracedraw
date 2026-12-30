@@ -1816,6 +1816,7 @@ pub(crate) mod tests {
             rows
         };
         let notch = |up: bool| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: Vec2::new(0.0, if up { 1.0 } else { -1.0 }),
             modifiers: egui::Modifiers::NONE,

@@ -775,6 +775,64 @@ mod tests {
         id
     }
 
+    /// #7081: an object with a block shadow or an extrusion mirrors in
+    /// place: all it draws is the mirror image, in the same box. The
+    /// shadow and the body stayed on their old side of the mirrored
+    /// object, so the whole moved aside (left, or down) by their reach.
+    #[test]
+    fn mirror_keeps_an_extruded_or_block_shadowed_object_in_place() {
+        let shadow = Effect::BlockShadow {
+            offset: Vec2::new(6.0, -4.0),
+            color: Color::BLACK,
+            gap: 0.0,
+            expand: 0.0,
+        };
+        let body = Effect::Extrude {
+            depth: Vec2::new(6.0, -4.0),
+            vanishing: None,
+            amount: 0.0,
+            shade_from: None,
+            shade_to: None,
+            light_angle: 135.0,
+            light_intensity: 50.0,
+            bevel: 0.0,
+            kind: Some(ExtrudeKind::BackParallel),
+            on_object: false,
+            solid: None,
+            space: Default::default(),
+        };
+        for effect in [shadow, body] {
+            for horizontal in [true, false] {
+                let mut app = App::headless();
+                let id = square(&mut app);
+                app.run(Command::SetEffects {
+                    shape: id,
+                    effects: vec![effect.clone()],
+                });
+                app.select(vec![id]);
+                let before = app.selection_bounds().expect("box");
+                assert!(before.width() > 25.0, "the effect counts: {before:?}");
+                app.mirror(horizontal);
+                let after = app.selection_bounds().expect("box");
+                for (x, y) in [
+                    (before.x0, after.x0),
+                    (before.y0, after.y0),
+                    (before.x1, after.x1),
+                    (before.y1, after.y1),
+                ] {
+                    assert!((x - y).abs() < 1e-6, "{horizontal}: {before:?} -> {after:?}");
+                }
+                // The object itself is on the other side of the box now.
+                let own = app.doc().find_shape(id).unwrap().bounds();
+                if horizontal {
+                    assert!((own.x1 - before.x1).abs() < 1e-6, "{own:?} in {before:?}");
+                } else {
+                    assert!((own.y0 - before.y0).abs() < 1e-6, "{own:?} in {before:?}");
+                }
+            }
+        }
+    }
+
     /// #1281: Area Fill in a side of a front body takes the whole side:
     /// the object behind it is hidden and its outline cuts nothing. An
     /// object without a fill shows its wire frame, and every line counts.

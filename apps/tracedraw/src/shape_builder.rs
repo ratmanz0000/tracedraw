@@ -274,9 +274,7 @@ fn cut_by_open(area: BezPath, open: &[BezPath], p: Point) -> Option<BezPath> {
     if runs.is_empty() {
         return Some(piece);
     }
-    tracedraw_core::shaping::slice_open(&piece, &runs)
-        .into_iter()
-        .find(|q| inside(q, p))
+    tracedraw_core::shaping::slice_open_at(&piece, &runs, p)
 }
 
 /// The runs of the open curves `open`, those that meet end to end joined
@@ -3416,7 +3414,7 @@ mod lines_merge_tests {
         );
         assert!(!found.is_empty());
         assert!(app.builder_segment_add(found));
-        let shapes: Vec<Shape> = app.doc().layer(layer).map(|l| l.shapes.clone()).unwrap_or_default();
+        let shapes: Vec<Shape> = app.doc().layer(layer).map(|l| l.shapes.to_vec()).unwrap_or_default();
         assert_eq!(shapes.len(), before + 1, "one new line");
         let line = shapes.iter().find(|s| !ids.contains(&s.id)).expect("line");
         assert!(matches!(line.kind, ShapeKind::Path { closed: false, .. }));

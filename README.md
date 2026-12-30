@@ -10,6 +10,18 @@ Use three reference points to [calibrate a map against the GK-42 grid](docs/help
 
 ### Windows x64
 
+**TraceDraw Maps 0.64 Extreme, Release 39** is an experimental Windows x64 build.
+[Download the ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-r39/TraceDraw-Maps-39-Windows-x64.zip)
+or read the [release notes and checksums](https://github.com/ratmanz0000/tracedraw/releases/tag/maps-r39).
+Extract the ZIP and run tracedraw.exe. Keep a backup of the drawing.
+The executable is unsigned.
+
+Release 39 retains compatible previews when the canvas changes size, prioritizes
+visible regions during diagonal movement and batches adjacent texture uploads.
+Rapid motion in dense drawings can still show temporary blur.
+
+### Previous Windows builds
+
 | Download | Contents |
 | --- | --- |
 | [Public ZIP](https://github.com/ratmanz0000/tracedraw/releases/download/maps-windows/TraceDraw-maps-windows-x86_64.zip) | Published build. Check the [source commit and SHA-256](https://github.com/ratmanz0000/tracedraw/releases/tag/maps-windows) before comparing versions. |

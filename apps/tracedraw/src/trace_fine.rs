@@ -10,6 +10,7 @@
 //! before any curve is fitted, so no smoothing has to melt them away.
 
 use crate::trace::{cancelled, fit_cubics, Cancel, Settings};
+use crate::trace_smooth::eased;
 use tracedraw_core::geometry::{BezPath, Point, Vec2};
 
 /// The most pixels the finer grid may have.
@@ -757,36 +758,7 @@ fn unit(v: Vec2) -> Vec2 {
     }
 }
 
-/// `pts` blurred along the border by `passes` rounds of quarter, half,
-/// quarter; an open border keeps its two ends.
-fn smooth(pts: &[Point], passes: usize, closed: bool) -> Vec<Point> {
-    let n = pts.len();
-    let mut cur = pts.to_vec();
-    if n < 3 {
-        return cur;
-    }
-    let mut prev = cur.clone();
-    for _ in 0..passes {
-        std::mem::swap(&mut cur, &mut prev);
-        for i in 0..n {
-            let (a, c) = if closed {
-                (prev[(i + n - 1) % n], prev[(i + 1) % n])
-            } else if i == 0 || i == n - 1 {
-                cur[i] = prev[i];
-                continue;
-            } else {
-                (prev[i - 1], prev[i + 1])
-            };
-            cur[i] = Point::new(
-                (a.x + 2.0 * prev[i].x + c.x) / 4.0,
-                (a.y + 2.0 * prev[i].y + c.y) / 4.0,
-            );
-        }
-    }
-    cur
-}
-
-/// Smoothed without drawing the shape in: each pass of [`smooth`] is
+/// Smoothed without drawing the shape in: each pass of [`eased`] is
 /// followed by one that pushes every point back out by a little more
 /// than half of what a pass pulls in, so a round shape keeps its size
 /// while its ripples go.
@@ -797,8 +769,8 @@ fn smooth_kept(pts: &[Point], passes: usize, closed: bool) -> Vec<Point> {
         return cur;
     }
     for _ in 0..passes {
-        let pulled = smooth(&cur, 1, closed);
-        let again = smooth(&pulled, 1, closed);
+        let pulled = eased(&cur, 1, closed);
+        let again = eased(&pulled, 1, closed);
         for i in 0..n {
             cur[i] = pulled[i] + (pulled[i] - again[i]) * PUSH_BACK;
         }
@@ -1628,7 +1600,7 @@ pub(crate) fn fit_seen(
     let n = mids.len();
     // Lightly smoothed: the steps of the finer grid go, corners stay
     // within a fraction of a pixel.
-    let light = smooth(&mids, passes_for((f.light * f.k).max(1.0)), closed);
+    let light = eased(&mids, passes_for((f.light * f.k).max(1.0)), closed);
     let mut found = corners_of(&light, closed, f);
     if f.even {
         // The sharp corners of a large drawing, which the search above

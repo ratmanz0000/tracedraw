@@ -1819,7 +1819,7 @@ pub(crate) mod tests {
             group,
             rect(20, Some("#page=2")),
             rect(21, Some("mailto:a@b.c")),
-        ];
+        ].into();
         let svg = page_to_svg(&doc, 0);
         assert!(
             svg.contains("<a href=\"https://example.com/?a=1&amp;b=2\">"),

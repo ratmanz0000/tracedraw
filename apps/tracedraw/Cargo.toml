@@ -47,9 +47,9 @@ bytemuck = "1"
 serde.workspace = true
 serde_json.workspace = true
 encoding_rs.workspace = true
-boa_engine = "0.20"
-sha2 = "0.10"
-base64 = "0.22"
+boa_engine = { version = "0.22", default-features = false }
+sha2 = "0.11"
+base64 = "0.23"
 qrcode = { version = "0.14", default-features = false }
 rqrr = "0.11"
 datamatrix = "0.3"
@@ -84,7 +84,7 @@ zip.workspace = true
 web-time = "1"
 # The Unicode names of characters, for the Glyphs docker's search by
 # name (#1328).
-unicode_names2 = "2"
+unicode_names2 = "4"
 # Local dates and times (Time Tracker), with the system time zone.
 jiff = "0.2"
 
@@ -100,7 +100,7 @@ libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The window can use OpenGL or the wgpu adapter chosen in Options (#445, #439).
-pollster = "0.4"
+pollster = "1"
 # AI Drawing: HTTPS requests to the AI service the user sets up.
 ureq = { version = "3", features = ["platform-verifier"] }
 # Lossy WebP export (libwebp, BSD licence): the pure-Rust encoder writes
@@ -114,7 +114,7 @@ matrixmultiply = "0.3"
 # a browser hands over clipboard contents in paste events only and
 # Android reaches the system's clipboard service through JNI.
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 
 # The X11 clipboard's picture read with its list of types and time for a
 # picture sent in parts (#1488, x11_clipboard.rs): the X11 library the
@@ -175,7 +175,7 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "Location", "Storage", "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "Response", "Request", "RequestInit", "RequestMode", "Headers", "BeforeUnloadEvent", "PageTransitionEvent", "IdbFactory", "IdbOpenDbRequest", "IdbRequest", "IdbDatabase", "IdbObjectStore", "IdbTransaction", "IdbTransactionMode", "Navigator", "Clipboard", "ClipboardItem", "ClipboardEvent", "DataTransfer", "FileList", "File", "MediaQueryList", "CssStyleDeclaration"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
-boa_engine = { version = "0.20", features = ["js"] }
+boa_engine = { version = "0.22", default-features = false, features = ["js"] }
 jiff = { version = "0.2", features = ["js"] }
 # Lossy WebP export in the browser (#592): a pure-Rust VP8 encoder (MIT OR
 # Apache-2.0); libwebp, which the desktop uses, is C.

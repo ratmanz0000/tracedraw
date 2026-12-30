@@ -1876,6 +1876,7 @@ mod tests {
         let at = Pos2::new(canvas.left() + 120.0, canvas.center().y);
         frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
         let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             phase: egui::TouchPhase::Move,
             delta: Vec2::new(0.0, 1.0),

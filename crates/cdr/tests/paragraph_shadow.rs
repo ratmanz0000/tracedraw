@@ -112,7 +112,7 @@ fn a_paragraph_text_casts_one_shadow_picture() {
         .expect("lines")
         .len();
     assert_eq!(lines, 4);
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     for v in [8u16, 13, 14, 16, 21, 27] {
         let bytes = tracedraw_cdr::write::document_to_cdr_version(&doc, v);

@@ -186,6 +186,56 @@ mod tests {
         assert_eq!(app.selection, vec![group]);
     }
 
+    /// #6985: Select All with a group in focus takes the group's own
+    /// members, as a selection box there does, and nothing outside it.
+    #[test]
+    fn select_all_in_a_group_in_focus_takes_its_members() {
+        let mut app = App::headless();
+        let a = rect_at(&mut app, 10.0);
+        let b = rect_at(&mut app, 30.0);
+        let outside = rect_at(&mut app, 60.0);
+        app.select(vec![a, b]);
+        app.group_selection();
+        app.bring_into_focus();
+        app.select_all();
+        assert_eq!(app.selection, vec![a, b]);
+        app.exit_focus();
+        app.select_all();
+        assert_eq!(app.selection.len(), 2);
+        assert!(app.selection.contains(&outside));
+    }
+
+    /// #6981: Ungroup on a group inside the group in focus brings its
+    /// objects out into the outer group, in its place.
+    #[test]
+    fn ungroup_in_focus_takes_apart_an_inner_group() {
+        let mut app = App::headless();
+        let a = rect_at(&mut app, 10.0);
+        let b = rect_at(&mut app, 30.0);
+        let c = rect_at(&mut app, 60.0);
+        app.select(vec![a, b]);
+        app.group_selection();
+        let inner = app.selection[0];
+        app.select(vec![inner, c]);
+        app.group_selection();
+        let outer = app.selection[0];
+        app.bring_into_focus();
+        app.select(vec![inner]);
+        app.ungroup_selection();
+        assert!(app.doc().find_shape(inner).is_none(), "the inner group is gone");
+        let ShapeKind::Group { children } = &app.doc().find_shape(outer).expect("outer").kind else {
+            panic!("outer is a group");
+        };
+        let ids: Vec<ShapeId> = children.iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert!(ids.contains(&a) && ids.contains(&b) && ids.contains(&c));
+        let mut sel = app.selection.clone();
+        sel.sort();
+        let mut ab = vec![a, b];
+        ab.sort();
+        assert_eq!(sel, ab);
+    }
+
     /// #5105: a copy made with Duplicate of an object of the group in
     /// focus stays in that group, so it can be picked and edited without
     /// leaving focus mode.

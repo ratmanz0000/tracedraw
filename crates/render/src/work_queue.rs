@@ -18,6 +18,11 @@ pub(super) fn limit() -> usize {
     })
 }
 
+// Advisory snapshot only. Admission below still enforces the hard limit.
+pub(super) fn available() -> usize {
+    SLOTS.0.lock().map_or(1, |held| limit().saturating_sub(*held).max(1))
+}
+
 pub(super) struct Slots(usize);
 
 impl Slots {
@@ -69,6 +74,7 @@ pub(super) fn try_admit(wanted: usize) -> Option<Slots> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Start {
+    Near([u32; 2]),
     Parallel,
     FirstInline,
 }

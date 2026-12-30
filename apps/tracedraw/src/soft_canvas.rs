@@ -28,7 +28,7 @@ impl Textures {
         for (id, ds) in &delta.set {
             for d in ds.iter() {
                 let egui::ImageData::Color(img) = &d.image;
-                let [w, h] = img.size;
+                let [w, h] = img.resolution();
                 match d.pos {
                     None => {
                         self.0.insert(
@@ -36,7 +36,7 @@ impl Textures {
                             Texture {
                                 w,
                                 h,
-                                px: img.pixels.clone(),
+                                px: img.pixels().to_vec(),
                             },
                         );
                     }
@@ -45,7 +45,7 @@ impl Textures {
                             for y in 0..h {
                                 for x in 0..w {
                                     if x0 + x < t.w && y0 + y < t.h {
-                                        t.px[(y0 + y) * t.w + x0 + x] = img.pixels[y * w + x];
+                                        t.px[(y0 + y) * t.w + x0 + x] = img.pixels()[y * w + x];
                                     }
                                 }
                             }

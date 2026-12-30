@@ -24,10 +24,10 @@ pub struct TextEdit {
     pub anchor: usize,
     /// Horizontal position remembered across Up/Down moves (layout space).
     pub goal_x: Option<f64>,
-    /// How deep the undo list was right after this editing session's own
+    /// Stable ID of this editing session's own undo
     /// step: typing on folds into that step only while it is still the
     /// last one (never into a step of another text, #373).
-    pub step: Option<usize>,
+    pub step: Option<u64>,
     /// The undo steps around this text's creation, when it was started
     /// here (a click with the Text tool): what is done to it before its
     /// first characters and those characters join the step that created
@@ -217,17 +217,21 @@ impl App {
 
     /// The spans of the text being edited.
     pub fn edit_spans(&self) -> Option<Vec<TextSpan>> {
+        self.edit_span_slice().map(<[TextSpan]>::to_vec)
+    }
+
+    fn edit_span_slice(&self) -> Option<&[TextSpan]> {
         let te = self.text_edit.as_ref()?;
         match self.doc().find_shape(te.shape).map(|s| &s.kind) {
-            Some(ShapeKind::Text { spans, .. }) => Some(spans.clone()),
+            Some(ShapeKind::Text { spans, .. }) => Some(spans),
             _ => None,
         }
     }
 
     /// The text being edited, concatenated.
     pub fn edit_text(&self) -> String {
-        self.edit_spans()
-            .map(|s| spans_text(&s))
+        self.edit_span_slice()
+            .map(|s| spans_text(s))
             .unwrap_or_default()
     }
 
@@ -431,22 +435,22 @@ impl App {
         let Some(te) = self.text_edit.clone() else {
             return;
         };
-        let Some(s) = self.doc().find_shape(te.shape).cloned() else {
+        let Some(s) = self.doc().find_shape(te.shape) else {
             return;
         };
-        let was_empty = matches!(&s.kind, ShapeKind::Text { spans, .. }
-            if spans_char_count(spans) == 0);
         let ShapeKind::Text {
             origin,
             frame,
-            mut align,
+            align,
             para,
             on_path,
-            ..
-        } = s.kind
+            spans: old,
+        } = &s.kind
         else {
             return;
         };
+        let was_empty = old.iter().all(|span| span.text.is_empty());
+        let (origin, frame, mut align) = (*origin, *frame, *align);
         // A text begun in Hebrew or Arabic runs from right to left: its
         // first letters typed into an empty text left aligned (the
         // default) align it to the right, so artistic text grows to the
@@ -470,7 +474,7 @@ impl App {
                 if self.settings.text_frames_grow
                     && !self.is_linked_frame(te.shape) =>
             {
-                crate::text_frames::grown_frame(&spans, origin, f, align, &para)
+                crate::text_frames::grown_frame(&spans, origin, f, align, para)
                     .map_or((origin, frame), |(o, f)| (o, Some(f)))
             }
             _ => (origin, frame),
@@ -482,8 +486,8 @@ impl App {
             origin,
             frame,
             align,
-            para,
-            on_path,
+            para: para.clone(),
+            on_path: on_path.clone(),
         };
         let cmd = Command::SetShapeKind {
             shape: te.shape,
@@ -496,20 +500,30 @@ impl App {
         // that created it, and the typing after them while nothing else
         // happened: one Undo takes the whole new text back, never leaving
         // an empty one behind (#1481).
-        let depth = self.engine.history_labels().0.len();
-        let own_step = te.step == Some(depth)
+        let own_step = te.step.is_some()
+            && te.step == self.engine.last_step_id()
             && (self.engine.undo_label() == Some(label) || self.fresh_text_step());
         let _ = if merge && own_step {
             self.engine.amend(&cmd)
         } else {
-            self.engine.run_with_label(&cmd, label)
+            #[cfg(not(target_arch = "wasm32"))]
+            let warm = self.text_edit_overlay.borrow_mut().session.as_mut()
+                .filter(|s| s.shape == te.shape)
+                .and_then(|s| s.warm.take());
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut slot = warm.as_ref().and_then(|w| w.slot.try_lock().ok());
+            #[cfg(not(target_arch = "wasm32"))]
+            let prepared = slot.as_deref_mut();
+            #[cfg(target_arch = "wasm32")]
+            let prepared = None;
+            self.engine.run_with_prepared_text(&cmd, label, prepared.unwrap_or(&mut None))
         };
         if was_empty {
             self.join_new_text_steps();
         }
-        let depth = self.engine.history_labels().0.len();
+        let step = self.engine.last_step_id();
         if let Some(t) = self.text_edit.as_mut() {
-            t.step = Some(depth);
+            t.step = step;
         }
         if self.is_linked_frame(te.shape) {
             self.text_flow_prefix = Some(self.chain_chars_before(te.shape));
@@ -794,7 +808,7 @@ impl App {
 
     /// A text is being edited: Cut, Copy and Paste act on its characters.
     pub fn editing_text(&self) -> bool {
-        self.edit_spans().is_some()
+        self.edit_span_slice().is_some()
     }
 
     /// Copy the selected characters: with their formatting for a paste
@@ -985,7 +999,7 @@ impl App {
             Some(prefix) if !extend => self.caret_through_chain(prefix, caret),
             _ => caret,
         };
-        let len = spans_char_count(&self.edit_spans().unwrap_or_default());
+        let len = spans_char_count(self.edit_span_slice().unwrap_or_default());
         if let Some(te) = self.text_edit.as_mut() {
             te.typing = None;
             te.caret = caret.min(len);
@@ -1034,7 +1048,7 @@ impl App {
         // Letters typed in a font with another script at the places of
         // Latin ones (older Tamil fonts) are that script's: capitals and
         // quotes would change them into other letters (#1358).
-        let legacy_font = {
+        let legacy_font = self.settings.autocorrect.enabled && {
             let mut seen = 0usize;
             spans
                 .iter()
@@ -1064,10 +1078,8 @@ impl App {
                 String::new()
             };
             let skip = before.chars().count();
-            let typed: String = before
-                .chars()
-                .chain(spans_text(&spans).chars().take(caret))
-                .collect();
+            let mut typed = before;
+            typed.extend(spans.iter().flat_map(|span| span.text.chars()).take(caret));
             if self.settings.autocorrect.auto_hyperlinks {
                 web_link = crate::autocorrect::typed_web_address(&typed);
             }
@@ -1288,7 +1300,7 @@ impl App {
     }
 
     pub fn text_select_all(&mut self) {
-        let len = spans_char_count(&self.edit_spans().unwrap_or_default());
+        let len = spans_char_count(self.edit_span_slice().unwrap_or_default());
         if let Some(te) = self.text_edit.as_mut() {
             te.anchor = 0;
             te.caret = len;
@@ -1387,7 +1399,7 @@ impl App {
     /// (a palette swatch, the Properties fill, the Color docker) goes to
     /// them instead of the whole object.
     pub fn text_selection_active(&self) -> bool {
-        self.text_edit.as_ref().is_some_and(|te| te.has_selection()) && self.edit_spans().is_some()
+        self.text_edit.as_ref().is_some_and(|te| te.has_selection()) && self.edit_span_slice().is_some()
     }
 
     /// The selected characters get their own fill, as an undo step of its
@@ -2889,6 +2901,48 @@ mod tests {
     }
 
     #[test]
+    fn finishing_empty_text_after_history_trim_preserves_intervening_step() {
+        let mut app = App::headless();
+        app.start_text(Point::new(10.0, 10.0), None);
+        app.text_insert("abc");
+        let id = app.text_edit.as_ref().unwrap().shape;
+        app.finish_text();
+        app.begin_text_edit(id);
+        app.engine.set_max_history(1);
+        app.set_edit_spans(Vec::new());
+        app.engine
+            .run(&tracedraw_core::Command::SetTitle {
+                title: "intervening".into(),
+            })
+            .unwrap();
+        app.finish_text();
+        assert!(app.doc().find_shape(id).is_none());
+        app.engine.undo().unwrap();
+        assert_eq!(app.doc().title, "intervening");
+        assert!(app.doc().find_shape(id).is_some());
+    }
+
+    #[test]
+    fn typing_keeps_its_step_when_older_history_is_trimmed() {
+        let mut app = App::headless();
+        app.settings.autocorrect.enabled = false;
+        app.start_text(Point::new(10.0, 10.0), None);
+        app.text_insert("abc");
+        let id = app.text_edit.as_ref().unwrap().shape;
+        app.finish_text();
+        app.begin_text_edit(id);
+        app.text_insert("x");
+        let step = app.engine.last_step_id().unwrap();
+        app.engine.set_max_history(1);
+        app.text_insert("y");
+        assert_eq!(app.engine.last_step_id(), Some(step));
+        app.finish_text();
+        app.engine.undo().unwrap();
+        app.begin_text_edit(id);
+        assert_eq!(app.edit_text(), "abc");
+    }
+
+    #[test]
     fn typing_moves_the_caret_and_edits_at_it() {
         let mut app = App::headless();
         app.settings.autocorrect.enabled = false;
@@ -3752,6 +3806,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overlay_above_runs_check_exact_boxes_including_the_partial_tail() {
+        let boxes: Vec<_> = (0..130).map(|i| {
+            let x = f64::from(i * 10);
+            Rect::new(x, 0.0, x + 1.0, 1.0)
+        }).collect();
+        let index = AboveBoxes::new(boxes);
+        for x in [0., 4., 630., 635., 640., 1280., 1290., 1293.] {
+            let area = Rect::new(x, 0.0, x + 2.0, 2.0);
+            assert_eq!(index.overlaps(area), index.boxes.iter().any(|b| b.overlaps(area)));
+        }
+        assert!(!AboveBoxes::new(Vec::new()).overlaps(Rect::new(0., 0., 1., 1.)));
+    }
+
     /// #3904: typing into a new text on the canvas keeps the already-rendered
     /// page texture untouched across keystrokes (zero full-page renders) while
     /// updating only the edited text overlay, and falls back to full-page
@@ -3925,7 +3993,7 @@ mod tests {
         };
         let (id, first) = cached(&app);
         let mut mirror = (*first).clone();
-        let [w, h] = mirror.size;
+        let [w, h] = mirror.resolution();
         let mut partial = 0;
         for step in 0..4 {
             if step < 2 {
@@ -3944,11 +4012,11 @@ mod tests {
                         None => mirror = (**img).clone(),
                         Some([x, y]) => {
                             partial += 1;
-                            let [sw, sh] = img.size;
+                            let [sw, sh] = img.resolution();
                             assert!(sw * sh < w * h / 4, "a small part: {sw}x{sh} of {w}x{h}");
                             for row in 0..sh {
                                 let at = (y + row) * w + x;
-                                mirror.pixels[at..at + sw].copy_from_slice(&img.pixels[row * sw..(row + 1) * sw]);
+                                mirror.pixels_mut()[at..at + sw].copy_from_slice(&img.pixels()[row * sw..(row + 1) * sw]);
                             }
                         }
                     }
@@ -3957,12 +4025,12 @@ mod tests {
             delta.clear();
             let (now_id, now) = cached(&app);
             assert_eq!(now_id, id);
-            assert_eq!(mirror.size, now.size);
-            assert!(mirror.pixels == now.pixels, "step {step}: the patched texture matches the render");
+            assert_eq!(mirror.resolution(), now.resolution());
+            assert!(mirror.pixels() == now.pixels(), "step {step}: the patched texture matches the render");
         }
         assert!(partial >= 3, "typing and erasing sent parts, not whole images ({partial})");
         // Two letters typed, two erased: back to the first picture.
-        assert!(mirror.pixels == first.pixels);
+        assert!(mirror.pixels() == first.pixels());
     }
 
     #[test]
@@ -3970,7 +4038,7 @@ mod tests {
         let img = |px: &[(usize, usize)]| {
             let mut i = egui::ColorImage::new([8, 6], vec![egui::Color32::TRANSPARENT; 48]);
             for &(x, y) in px {
-                i.pixels[y * 8 + x] = egui::Color32::RED;
+                i.pixels_mut()[y * 8 + x] = egui::Color32::RED;
             }
             i
         };
@@ -4058,6 +4126,143 @@ mod tests {
         (bg, text)
     }
 
+    #[test]
+    fn idle_text_round_trip_reuses_only_an_unchanged_background() {
+        if !fonts_available() { return; }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (bg, text) = finished_text_over_backdrop(&mut app, &ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512., 512.));
+        app.begin_text_edit(text);
+        assert!(app.prepare_edited_text_bg(&ctx, rect).is_none());
+        let hidden = without_edited_text(app.doc(), text).unwrap();
+        {
+            let mut ov = app.text_edit_overlay.borrow_mut();
+            let session = ov.session.as_mut().unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            { session.preparing = None; }
+            session.hidden_doc = Some(hidden.clone());
+        }
+        app.finish_text();
+        assert!(app.prepare_edited_text_bg(&ctx, rect).is_none());
+        app.begin_text_edit(text);
+        assert!(app.prepare_edited_text_bg(&ctx, rect).is_none());
+        assert!(std::sync::Arc::ptr_eq(&hidden, app.text_edit_overlay.borrow()
+            .session.as_ref().unwrap().hidden_doc.as_ref().unwrap()));
+        app.finish_text();
+        app.run(Command::SetOpacity { shapes: vec![bg], opacity: 0.5 });
+        assert!(app.prepare_edited_text_bg(&ctx, rect).is_none());
+        assert!(app.text_edit_overlay.borrow().parked.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_text_background_keeps_original_then_switches_to_hidden_copy() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        app.begin_text_edit(text);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512.0, 512.0));
+        assert!(app.prepare_edited_text_bg(&ctx, rect).is_none());
+        let background = app.text_edit_overlay.borrow().session.as_ref().unwrap().bg_revision;
+        let original = app.engine.shared_document();
+        let revision = app.engine.revision();
+        let (send, ready) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut ov = app.text_edit_overlay.borrow_mut();
+            let session = ov.session.as_mut().expect("editing");
+            session.hidden_doc = None;
+            session.preparing = Some(PreparingTextBackground { original: original.clone(), ready });
+        }
+        app.text_insert("!");
+        let (held, rev) = app.prepare_edited_text_bg(&ctx, rect).expect("pending");
+        assert_eq!(rev, revision);
+        assert!(std::sync::Arc::ptr_eq(&held.expect("original"), &original));
+        let hidden = without_edited_text(&original, text).expect("hidden copy");
+        assert!(send.send(Some(hidden.clone())).is_ok());
+        let (shown, rev) = app.prepare_edited_text_bg(&ctx, rect).expect("ready");
+        assert_eq!(rev, background);
+        assert!(std::sync::Arc::ptr_eq(&shown.expect("hidden"), &hidden));
+        assert!(!hidden.find_shape(text).expect("copy").visible);
+        assert!(original.find_shape(text).expect("original").visible);
+        assert!(app.doc().find_shape(text).expect("edited").visible);
+        assert!(app.edit_text().contains('!'));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_text_reuses_the_clean_box_but_not_after_a_view_change() {
+        if !fonts_available() {
+            return;
+        }
+        let mut app = App::headless();
+        let mut doc = app.doc().clone();
+        for _ in 0..1024 {
+            let id = doc.ids_mut().shape();
+            let mut s = Shape::new(id, ShapeKind::Rect {
+                rect: Rect::new(0.0, 0.0, 1.0, 1.0), radius: 0.0, corners: None,
+            });
+            s.visible = false;
+            doc.pages[0].layers[0].shapes.push(s);
+        }
+        app.engine.replace(doc);
+        let ctx = crate::theme::ui_context();
+        let (_, text) = finished_text_over_backdrop(&mut app, &ctx);
+        app.begin_text_edit(text);
+        let original = app.engine.shared_document();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        assert!(app.prepare_edited_text_bg(&ctx, rect).is_none());
+        let paint = |app: &App| {
+            let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.paint_edited_text_overlay(ui.painter(), rect));
+            out.textures_delta.clear();
+        };
+        // Seed the same clean box that a ready spatial index would supply.
+        {
+            let mut ov = app.text_edit_overlay.borrow_mut();
+            let s = ov.session.as_mut().unwrap();
+            s.preparing = None;
+            s.text_scene = None;
+            s.hidden_doc = without_edited_text(&original, text);
+        }
+        paint(&app);
+        assert!(app.text_edit_overlay.borrow().session.as_ref().unwrap().underlay.is_none());
+        app.text_insert("a");
+        app.prepare_edited_text_bg(&ctx, rect).expect("editing");
+        paint(&app);
+        assert!(app.text_edit_overlay.borrow().cached.is_some());
+        let start = std::time::Instant::now();
+        while app.text_edit_overlay.borrow().session.as_ref().unwrap().underlay.is_none() {
+            assert!(start.elapsed().as_secs() < 30, "underlay worker did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            paint(&app);
+        }
+        let (_send, ready) = std::sync::mpsc::sync_channel(1);
+        let texture = {
+            let mut ov = app.text_edit_overlay.borrow_mut();
+            let s = ov.session.as_mut().unwrap();
+            s.hidden_doc = None;
+            s.preparing = Some(PreparingTextBackground { original, ready });
+            s.underlay.as_ref().unwrap().texture.id()
+        };
+        app.text_insert("!");
+        app.prepare_edited_text_bg(&ctx, rect).expect("pending");
+        paint(&app);
+        {
+            let ov = app.text_edit_overlay.borrow();
+            assert_eq!(ov.session.as_ref().unwrap().underlay.as_ref().unwrap().texture.id(), texture);
+            assert!(!ov.cached.as_ref().unwrap().key.interim);
+        }
+        app.view.zoom *= 1.25;
+        paint(&app);
+        let ov = app.text_edit_overlay.borrow();
+        assert!(ov.session.as_ref().unwrap().underlay.as_ref()
+            .is_none_or(|c| c.texture.id() != texture));
+    }
+
     /// #4156: a text inside a group (a button, a card) is typed in with
     /// the overlay too, placed where its group puts it; the page is not
     /// drawn again for each letter.
@@ -4081,11 +4286,14 @@ mod tests {
         overlay_frame(&ctx, &mut app);
         app.begin_text_edit(text);
         overlay_frame(&ctx, &mut app);
-        // The page without the text, once.
+        // The first actual edit starts the single page without text.
+        app.text_insert(".");
         overlay_frame(&ctx, &mut app);
         // Start counting only after the asynchronous background is ready.
         let start = std::time::Instant::now();
-        while app.raster.borrow().drawing() {
+        while app.raster.borrow().drawing() ||
+            app.raster.borrow().shown_revision() != app.text_edit_overlay.borrow()
+                .session.as_ref().map(|s| s.bg_revision) {
             assert!(start.elapsed().as_secs() < 30, "background did not settle");
             std::thread::sleep(std::time::Duration::from_millis(5));
             overlay_frame(&ctx, &mut app);
@@ -4170,7 +4378,7 @@ mod tests {
                 assert!(app.raster.borrow().text_edit_backdrop(&app.view).is_some());
             }
             let c = ov.cached.as_ref().expect("the typed text is drawn at once");
-            assert!(c.key.interim, "drawn with all in its box");
+            assert!(c.key.interim || sess.underlay.is_some(), "old letters must be covered");
         }
         drop(held);
     }
@@ -4217,6 +4425,8 @@ mod tests {
         .expect("an object beside the text, above it");
         overlay_frame(&ctx, &mut app);
         app.begin_text_edit(text);
+        overlay_frame(&ctx, &mut app);
+        app.text_insert("i");
         let bg = |app: &App| {
             app.text_edit_overlay
                 .borrow()
@@ -4298,7 +4508,11 @@ const TEXT_EDIT_BG_TAG: u64 = 1u64 << 59;
 /// the same frame as the caret (#3904).
 #[derive(Default)]
 pub struct TextEditOverlay {
+    // At most one rejected object. Don't rescan the entire page on each
+    // caret blink while an overlapping object prevents an overlay.
+    rejected: Option<(u64, tracedraw_core::PageId, ShapeId, u64)>,
     session: Option<OverlaySession>,
+    parked: Option<OverlaySession>,
     cached: Option<CachedOverlay>,
     #[cfg(test)]
     overlay_renders: u64,
@@ -4311,13 +4525,187 @@ struct OverlaySession {
     initial_rev: u64,
     bg_revision: u64,
     fresh: bool,
-    above_boxes: Vec<Rect>,
+    above_boxes: AboveBoxes,
     hidden_doc: Option<std::sync::Arc<tracedraw_core::Document>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    preparing: Option<PreparingTextBackground>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warm: Option<TextWarm>,
+    #[cfg(not(target_arch = "wasm32"))]
+    queued: Option<std::sync::Arc<tracedraw_core::Document>>,
+    idle: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_box: Option<PendingBox>,
+    underlay: Option<CachedOverlay>,
+    // Retain just the matching scene until the hidden background arrives.
+    // Entering an existing block must not synchronously repaint the old text.
+    #[cfg(not(target_arch = "wasm32"))]
+    text_scene: Option<(std::sync::Arc<tracedraw_core::Document>,
+        std::sync::Arc<tracedraw_render::ProgressivePage>)>,
     checked_rev: Option<(u64, Option<Rect>)>,
     /// Where the text stood when the session began (`None` once known
     /// to be empty or not known yet): the picture shown until the page
     /// without the text is drawn still has its letters there (#4156).
     first_region: Option<Option<Rect>>,
+}
+
+fn without_edited_text(
+    doc: &tracedraw_core::Document,
+    shape: ShapeId,
+) -> Option<std::sync::Arc<tracedraw_core::Document>> {
+    let mut copy = doc.clone();
+    copy.find_shape_mut(shape)?.visible = false;
+    Some(std::sync::Arc::new(copy))
+}
+
+/// Only one speculative working copy across all tabs. The worker owns the
+/// slot until cancellation or timeout, so closing the editor never joins it
+/// or destroys a large unused document on the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+struct TextWarm {
+    slot: std::sync::Arc<std::sync::Mutex<Option<tracedraw_core::engine::PreparedTextStep>>>,
+    _cancel: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TextWarm {
+    fn start(source: std::sync::Arc<tracedraw_core::Document>, shape: tracedraw_core::ShapeId) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                BUSY.store(false, Ordering::Release);
+            }
+        }
+        let permit = Permit;
+        let (cancel, rx) = mpsc::channel::<()>();
+        let slot = Arc::new(Mutex::new(None));
+        let ready = Arc::clone(&slot);
+        std::thread::Builder::new().name("text-working-copy".into()).spawn(move || {
+            let _permit = permit;
+            if rx.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                return;
+            }
+            let Some(headroom) = tracedraw_render::render_memory_headroom() else { return };
+            let Some(copy) = tracedraw_core::engine::PreparedTextStep::prepare_for_shape(&source, headroom, shape)
+                else { return };
+            drop(source);
+            if let Ok(mut pending) = ready.lock() {
+                *pending = Some(copy);
+            }
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+            if let Ok(mut pending) = ready.lock() {
+                pending.take();
+            }
+        }).ok()?;
+        Some(Self { slot, _cancel: cancel })
+    }
+}
+
+/// Keep drawing the original revision while the hidden copy is prepared.
+/// The channel belongs to one session, so switching tabs or ending the edit
+/// drops its receiver and a late copy cannot replace another drawing.
+#[cfg(not(target_arch = "wasm32"))]
+struct PreparingTextBackground {
+    original: std::sync::Arc<tracedraw_core::Document>,
+    ready: std::sync::mpsc::Receiver<Option<std::sync::Arc<tracedraw_core::Document>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparingTextBackground {
+    fn start(original: std::sync::Arc<tracedraw_core::Document>, id: ShapeId) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Bound transient memory even when rapidly switching between large documents.
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                BUSY.store(false, Ordering::Release);
+            }
+        }
+        let permit = Permit;
+        let (send, ready) = std::sync::mpsc::sync_channel(1);
+        let doc = original.clone();
+        std::thread::Builder::new()
+            .name("text-background".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = send.send(without_edited_text(&doc, id));
+            })
+            .ok()?;
+        Some(Self { original, ready })
+    }
+}
+
+// A small crop can still decode a whole source bitmap. Keep one such
+// render in flight globally, and accept its pixels only for the exact view.
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingBox {
+    key: OverlayKey,
+    ready: std::sync::mpsc::Receiver<Option<egui::ColorImage>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OverlaySession {
+    fn clean_box(&mut self, ctx: &egui::Context, key: &OverlayKey,
+        opts: tracedraw_render::RenderOptions) -> Option<egui::ColorImage>
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        if let Some(task) = &self.pending_box {
+            match task.ready.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return None;
+                }
+                Ok(image) if task.key == *key => {
+                    self.pending_box = None;
+                    return image;
+                }
+                _ => self.pending_box = None,
+            }
+        }
+        let hidden = self.hidden_doc.clone();
+        let indexed = self.text_scene.clone();
+        if hidden.is_none() && indexed.is_none() {
+            return None;
+        }
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                BUSY.store(false, Ordering::Release);
+            }
+        }
+        let permit = Permit;
+        let (send, ready) = mpsc::sync_channel(1);
+        let (page, shape) = (self.page, self.shape);
+        std::thread::Builder::new().name("text-underlay".into()).spawn(move || {
+            let _permit = permit;
+            let clean = indexed.and_then(|(doc, scene)|
+                scene.render_text_underlay(&doc, page, &opts, shape))
+                .or_else(|| hidden.and_then(|doc| tracedraw_render::render_page(&doc, page, &opts)));
+            let _ = send.send(clean.map(|p| {
+                let pixels = p.pixels().iter().map(|v| egui::Color32::from_rgba_premultiplied(
+                    v.red(), v.green(), v.blue(), v.alpha())).collect();
+                egui::ColorImage::new([p.width() as usize, p.height() as usize], pixels)
+            }));
+        }).ok()?;
+        self.pending_box = Some(PendingBox { key: key.clone(), ready });
+        None
+    }
 }
 
 #[derive(PartialEq, Clone)]
@@ -4338,11 +4726,11 @@ struct OverlayKey {
 /// The smallest box `[x0, y0, x1, y1)` holding every pixel that differs
 /// between two images of the same size, `None` when none does (#6079).
 fn changed_box(old: &egui::ColorImage, new: &egui::ColorImage) -> Option<[usize; 4]> {
-    let [w, h] = new.size;
-    if old.size != new.size || w == 0 {
+    let [w, h] = new.resolution();
+    if old.resolution() != new.resolution() || w == 0 {
         return (w > 0 && h > 0).then_some([0, 0, w, h]);
     }
-    let rows = |y: usize| (&old.pixels[y * w..(y + 1) * w], &new.pixels[y * w..(y + 1) * w]);
+    let rows = |y: usize| (&old.pixels()[y * w..(y + 1) * w], &new.pixels()[y * w..(y + 1) * w]);
     let y0 = (0..h).find(|&y| rows(y).0 != rows(y).1)?;
     let y1 = (y0..h).rev().find(|&y| rows(y).0 != rows(y).1)? + 1;
     let (mut x0, mut x1) = (w, 0);
@@ -4361,7 +4749,7 @@ fn changed_box(old: &egui::ColorImage, new: &egui::ColorImage) -> Option<[usize;
 /// The overlay's pixels kept to compare the next render with, up to
 /// 16 MiB; a larger overlay keeps none and is sent whole each time.
 fn kept_snapshot(image: std::sync::Arc<egui::ColorImage>) -> std::sync::Arc<egui::ColorImage> {
-    if image.pixels.len() * 4 <= 16 << 20 {
+    if image.pixels().len() * 4 <= 16 << 20 {
         image
     } else {
         std::sync::Arc::new(egui::ColorImage::new([0, 0], Vec::new()))
@@ -4383,7 +4771,9 @@ impl TextEditOverlay {
     /// stays visible over `bg_revision` until the final background render of
     /// the page catches up.
     pub fn suspend(&mut self) {
+        self.rejected = None;
         self.session = None;
+        self.parked = None;
     }
 }
 
@@ -4408,12 +4798,36 @@ fn shape_links_blend_to(s: &tracedraw_core::Shape, id: ShapeId) -> bool {
     }
 }
 
+/// Preserve draw order but reject whole runs of distant objects in a
+/// single test. Keep exact boxes for the runs touching the edited text.
+struct AboveBoxes {
+    boxes: Vec<Rect>,
+    extents: Vec<Rect>,
+}
+
+impl AboveBoxes {
+    const RUN: usize = 64;
+
+    fn new(boxes: Vec<Rect>) -> Self {
+        let extents = boxes.chunks(Self::RUN)
+            .map(|run| run.iter().skip(1).fold(run[0], |r, b| r.union(*b)))
+            .collect();
+        Self { boxes, extents }
+    }
+
+    fn overlaps(&self, area: Rect) -> bool {
+        self.extents.iter().zip(self.boxes.chunks(Self::RUN)).any(|(bounds, run)| {
+            bounds.overlaps(area) && run.iter().any(|b| b.overlaps(area))
+        })
+    }
+}
+
 /// Check that `id` is a shape on a visible layer of `app.page`, at the
 /// top or inside plain groups (#4156), with no blend targeting it,
 /// returning the visual bounds on the page of every visible shape drawn
 /// above `id`: the later objects of each group holding it, then the later
 /// objects of the page.
-fn scan_page_for_text_overlay(app: &App, id: ShapeId) -> Option<Vec<Rect>> {
+fn scan_page_for_text_overlay(app: &App, id: ShapeId) -> Option<AboveBoxes> {
     let layers = app.doc().layers_for_page(app.page).ok()?;
     let mut seen = false;
     let mut above = Vec::new();
@@ -4428,7 +4842,7 @@ fn scan_page_for_text_overlay(app: &App, id: ShapeId) -> Option<Vec<Rect>> {
             scan_shape_for_text_overlay(s, Affine::IDENTITY, id, &mut seen, &mut above)?;
         }
     }
-    seen.then_some(above)
+    seen.then(|| AboveBoxes::new(above))
 }
 
 /// One object of [`scan_page_for_text_overlay`] inside `parent`: the
@@ -4536,11 +4950,20 @@ fn text_overlay_bounds(s: &tracedraw_core::Shape) -> Option<Rect> {
 fn shape_bounds_for_overlay(
     doc: &tracedraw_core::Document,
     id: ShapeId,
-    above_boxes: &[Rect],
+    above_boxes: &AboveBoxes,
 ) -> Option<Option<Rect>> {
     // As placed on the page: a text in a group is padded and tested
     // where the groups around it put it (#4156).
-    let s = &doc.shape_on_page(id)?;
+    let shape = doc.find_shape(id)?;
+    let parent = doc.parent_transform(id)?;
+    let mut placed;
+    let s = if parent == Affine::IDENTITY {
+        shape
+    } else {
+        placed = shape.clone();
+        placed.transform = parent * placed.transform;
+        &placed
+    };
     let ShapeKind::Text { spans, .. } = &s.kind else {
         return None;
     };
@@ -4558,11 +4981,11 @@ fn shape_bounds_for_overlay(
     {
         return None;
     }
-    if spans_char_count(spans) == 0 || s.is_empty_path() {
+    if spans.iter().all(|span| span.text.is_empty()) || s.is_empty_path() {
         return Some(None);
     }
     let padded = text_overlay_bounds(s)?;
-    if above_boxes.iter().any(|b| b.overlaps(padded)) {
+    if above_boxes.overlaps(padded) {
         return None;
     }
     Some(Some(padded))
@@ -4587,6 +5010,18 @@ impl App {
             fresh: true,
             above_boxes,
             hidden_doc: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            preparing: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            warm: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            queued: None,
+            idle: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_box: None,
+            underlay: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            text_scene: None,
             checked_rev: Some((rev, None)),
             first_region: Some(None),
         });
@@ -4602,7 +5037,19 @@ impl App {
         rect: egui::Rect,
     ) -> Option<(Option<std::sync::Arc<tracedraw_core::Document>>, u64)> {
         let Some(te) = &self.text_edit else {
-            self.text_edit_overlay.borrow_mut().suspend();
+            let mut ov = self.text_edit_overlay.borrow_mut();
+            ov.rejected = None;
+            if let Some(session) = ov.session.take() {
+                ov.parked = Some(session);
+            }
+            // Only reuse a checked, unchanged scene. Another document,
+            // page or revision invalidates even a completed worker result.
+            if ov.parked.as_ref().is_some_and(|s| !s.idle
+                || s.instance != self.engine.instance() || s.page != self.page
+                || s.initial_rev != self.engine.revision())
+            {
+                ov.parked = None;
+            }
             return None;
         };
         if self.wireframe
@@ -4617,8 +5064,19 @@ impl App {
         }
         let instance = self.engine.instance();
         let rev = self.engine.revision();
+        let candidate = (instance, self.page, te.shape, rev);
         let need_init = {
-            let ov = self.text_edit_overlay.borrow();
+            let mut ov = self.text_edit_overlay.borrow_mut();
+            if let Some(saved) = ov.parked.take() {
+                if ov.session.is_none() && saved.idle &&
+                    (saved.instance, saved.page, saved.shape, saved.initial_rev) == candidate
+                {
+                    ov.session = Some(saved);
+                }
+            }
+            if ov.session.is_none() && ov.rejected == Some(candidate) {
+                return None;
+            }
             !ov.session.as_ref().is_some_and(|s| {
                 s.instance == instance
                     && s.page == self.page
@@ -4628,7 +5086,9 @@ impl App {
         };
         if need_init {
             let Some(above_boxes) = scan_page_for_text_overlay(self, te.shape) else {
-                self.text_edit_overlay.borrow_mut().suspend();
+                let mut ov = self.text_edit_overlay.borrow_mut();
+                ov.suspend();
+                ov.rejected = Some(candidate);
                 return None;
             };
             let mut ov = self.text_edit_overlay.borrow_mut();
@@ -4641,6 +5101,18 @@ impl App {
                 fresh: false,
                 above_boxes,
                 hidden_doc: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                preparing: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                warm: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                queued: None,
+                idle: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_box: None,
+                underlay: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                text_scene: None,
                 checked_rev: None,
                 first_region: None,
             });
@@ -4656,10 +5128,12 @@ impl App {
                     }
                     None => {
                         ov.suspend();
+                        ov.rejected = Some(candidate);
                         return None;
                     }
                 }
             }
+            sess.idle = !sess.fresh && rev == sess.initial_rev && te.step.is_none();
             sess.bg_revision
         };
         let ppp = ctx.pixels_per_point();
@@ -4672,18 +5146,54 @@ impl App {
             self.rasterize_complex_effects,
         );
         if exact_hit {
+            if self.text_edit_overlay.borrow().session.as_ref()?.idle { return None; }
             return Some((None, bg_rev));
         }
         let mut ov = self.text_edit_overlay.borrow_mut();
         let sess = ov.session.as_mut()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !sess.fresh && sess.hidden_doc.is_none() && sess.preparing.is_none() {
+                // Keep the original Arc paired with its revision even if a
+                // different tab still owns the worker when the user types.
+                let original = sess.queued.take().unwrap_or_else(|| self.engine.shared_document());
+                sess.text_scene = self.raster.borrow().text_scene(&original, self.page)
+                    .map(|scene| (original.clone(), scene));
+                sess.preparing = PreparingTextBackground::start(original.clone(), te.shape);
+                if sess.preparing.is_none() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    sess.queued = Some(original.clone());
+                    if sess.idle { return None; }
+                    return Some((Some(original), sess.initial_rev));
+                }
+            }
+            if let Some(task) = &sess.preparing {
+                match task.ready.try_recv() {
+                    Ok(doc) => {
+                        if doc.is_some() && rev == sess.initial_rev
+                            && std::sync::Arc::ptr_eq(&task.original, &self.engine.shared_document())
+                        {
+                            sess.warm = TextWarm::start(task.original.clone(), sess.shape);
+                        }
+                        sess.hidden_doc = doc;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        if sess.idle { return None; }
+                        return Some((Some(task.original.clone()), sess.initial_rev));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+                sess.preparing = None;
+            }
+        }
+        if sess.idle { return None; }
         if sess.hidden_doc.is_none() {
-            let mut d = self.doc().clone();
-            let Some(s) = d.find_shape_mut(te.shape) else {
+            sess.hidden_doc = without_edited_text(self.doc(), te.shape);
+            if sess.hidden_doc.is_none() {
                 ov.suspend();
                 return None;
-            };
-            s.visible = false;
-            sess.hidden_doc = Some(std::sync::Arc::new(d));
+            }
         }
         Some((sess.hidden_doc.clone(), bg_rev))
     }
@@ -4724,7 +5234,7 @@ impl App {
     ) {
         let shown_rev = self.raster.borrow().shown_revision();
         let mut ov = self.text_edit_overlay.borrow_mut();
-        let Some(sess) = ov.session.as_ref() else {
+        let Some(sess) = ov.session.as_mut().filter(|s| !s.idle) else {
             let keep = !self.wireframe
                 && !self.simulate_overprints
                 && !self.proof_colors
@@ -4756,11 +5266,8 @@ impl App {
             }
             return;
         };
-        // The page without the text is not drawn yet (it is started when
-        // the editing starts and takes a while on a full page): the text
-        // still shows at once, drawn with what lies under and over it in
-        // its box over the paper, its old letters covered, so typing never
-        // waits for the whole page (#4156).
+        // The first mutation starts the hidden page. Draw letters immediately
+        // and cover the old ones until its clean crop or page arrives (#4156).
         let interim = !sess.fresh && shown_rev != Some(sess.bg_revision);
         let Some((_, now)) = sess.checked_rev else {
             ov.cached = None;
@@ -4818,6 +5325,63 @@ impl App {
             (x1 as f64 - vt.origin_x) / vt.zoom,
             (vt.origin_y - y0 as f64) / vt.zoom,
         );
+        // Until the full background arrives only the original letters need
+        // erasing. Cache their clean box once; new letters can extend beyond
+        // it because the rest of the original page has not changed.
+        let mut interim = interim;
+        if !interim {
+            sess.underlay = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            { sess.text_scene = None; sess.pending_box = None; }
+        } else if let Some(original) = first {
+            let left = ((vt.zoom * original.x0 + vt.origin_x).floor() - 2.).clamp(0., canvas_w as f64) as u32;
+            let right = ((vt.zoom * original.x1 + vt.origin_x).ceil() + 2.).clamp(0., canvas_w as f64) as u32;
+            let top = ((vt.origin_y - vt.zoom * original.y1).floor() - 2.).clamp(0., canvas_h as f64) as u32;
+            let bottom = ((vt.origin_y - vt.zoom * original.y0).ceil() + 2.).clamp(0., canvas_h as f64) as u32;
+            let w = right.saturating_sub(left);
+            let h = bottom.saturating_sub(top);
+            if w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 1_048_576 {
+                let view = tracedraw_render::ViewTransform {
+                    origin_x: vt.origin_x - f64::from(left),
+                    origin_y: vt.origin_y - f64::from(top),
+                    ..vt
+                };
+                let key = OverlayKey {
+                    instance, shape, page: self.page, revision: bg_revision,
+                    zoom_bits: view.zoom.to_bits(),
+                    origin_bits: (view.origin_x.to_bits(), view.origin_y.to_bits()),
+                    size: (w, h), complex_effects: self.rasterize_complex_effects, interim: true,
+                };
+                if !sess.underlay.as_ref().is_some_and(|c| c.key == key) {
+                    let opts = tracedraw_render::RenderOptions {
+                        width: w, height: h, view, draft: true, anti_alias: true,
+                        complex_effects: self.rasterize_complex_effects, paper: false,
+                        smooth_bitmaps: tracedraw_render::smooth_bitmaps(), ..Default::default()
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let clean = sess.clean_box(painter.ctx(), &key, opts);
+                    #[cfg(target_arch = "wasm32")]
+                    let clean = sess.hidden_doc.as_ref().and_then(|doc|
+                        tracedraw_render::render_page(doc, self.page, &opts)).map(|p| {
+                            let pixels = p.pixels().iter().map(|v| egui::Color32::from_rgba_premultiplied(
+                                v.red(), v.green(), v.blue(), v.alpha())).collect();
+                            egui::ColorImage::new([w as usize, h as usize], pixels)
+                        });
+                    sess.underlay = clean.map(|p| {
+                        let image = std::sync::Arc::new(p);
+                        let texture = painter.ctx().load_texture("text-underlay", image.clone(), egui::TextureOptions::LINEAR);
+                        let page_rect = Rect::new(-view.origin_x / view.zoom,
+                            (view.origin_y - f64::from(h)) / view.zoom,
+                            (f64::from(w) - view.origin_x) / view.zoom, view.origin_y / view.zoom);
+                        CachedOverlay { key, texture, image, page_rect, bg_revision }
+                    });
+                }
+                if let Some(c) = &sess.underlay {
+                    self.paint_overlay_texture(painter, canvas_rect, c);
+                    interim = false;
+                }
+            }
+        }
         let okey = OverlayKey {
             instance,
             shape,
@@ -4847,12 +5411,20 @@ impl App {
             complex_effects: self.rasterize_complex_effects,
             anti_alias: true,
             draft: true,
-            focus: (!interim).then(|| (vec![shape], 0.0)),
+            focus: (!interim || cfg!(not(target_arch = "wasm32"))).then(|| (vec![shape], 0.0)),
             paper: false,
             smooth_bitmaps: tracedraw_render::smooth_bitmaps(),
             ..Default::default()
         };
-        let Some(pixmap) = tracedraw_render::render_page(self.doc(), self.page, &opts) else {
+        // A large focused frame must not trigger the band renderer's page-wide
+        // bounds and effect passes on each keystroke. Native interim text
+        // also stays focused while its clean backdrop renders off-thread.
+        let pixmap = if interim && cfg!(target_arch = "wasm32") {
+            tracedraw_render::render_page(self.doc(), self.page, &opts)
+        } else {
+            tracedraw_render::render_page_on_one_thread(self.doc(), self.page, &opts)
+        };
+        let Some(pixmap) = pixmap else {
             return;
         };
         let (pw, ph) = (pixmap.width() as usize, pixmap.height() as usize);
@@ -4863,11 +5435,7 @@ impl App {
                 egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha())
             })
             .collect();
-        let image = egui::ColorImage {
-            size: [pw, ph],
-            source_size: egui::vec2(pw as f32, ph as f32),
-            pixels,
-        };
+        let image = egui::ColorImage::new([pw, ph], pixels);
         #[cfg(test)]
         {
             ov.overlay_renders += 1;
@@ -4875,11 +5443,11 @@ impl App {
         let image = std::sync::Arc::new(image);
         match &mut ov.cached {
             Some(c) => {
-                if c.image.size == image.size {
+                if c.image.resolution() == image.resolution() {
                     // The same size: only the pixels that changed go up,
                     // erased letters included; none when nothing did.
                     if let Some([x0, y0, x1, y1]) = changed_box(&c.image, &image) {
-                        if [x1 - x0, y1 - y0] == image.size {
+                        if [x1 - x0, y1 - y0] == image.resolution() {
                             c.texture.set(std::sync::Arc::clone(&image), egui::TextureOptions::LINEAR);
                         } else {
                             c.texture.set_partial(

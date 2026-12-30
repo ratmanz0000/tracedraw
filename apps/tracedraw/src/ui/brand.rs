@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn the_embedded_icon_decodes() {
         let img = icon_image().expect("icon decodes");
-        assert_eq!(img.size, [128, 128]);
+        assert_eq!(img.resolution(), [128, 128]);
     }
 
     #[test]

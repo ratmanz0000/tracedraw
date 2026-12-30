@@ -60,7 +60,7 @@ impl MosaicMove {
             ];
             for patch in &patches {
                 let [x, y] = patch.at.map(|v| v as u32);
-                let [w, h] = patch.pixels.size.map(|v| v as u32);
+                let [w, h] = patch.pixels.resolution().map(|v| v as u32);
                 if let Some([l, t, r, b]) = intersect_pan_bounds(bounds, [x, y, x + w, y + h]) {
                     let part = MovePatch {
                         at: [(l - ax) as usize, (t - ay) as usize],
@@ -242,7 +242,7 @@ mod tests {
         let _ = crate::raster::test_frame(&ctx, egui::RawInput::default(), |_| {
             pieces.clear();
             for ([x, y], tile) in render(&doc) {
-                let [w, h] = tile.size.map(|v| v as u32);
+                let [w, h] = tile.resolution().map(|v| v as u32);
                 let (piece_key, rect) =
                     pan_viewport_geometry(&key, area, [x, y, x + w, y + h], 1.0).unwrap();
                 let pixels = Arc::new(tile);

@@ -49,7 +49,7 @@ fn band_options(opts: &RenderOptions, start: u32, end: u32) -> RenderOptions {
 fn scene(shapes: Vec<Shape>) -> (Document, PageId) {
     let mut doc = Document::new("Masks", Size::new(800.0, 800.0));
     let page = doc.pages[0].id;
-    doc.pages[0].layers[0].shapes = shapes;
+    doc.pages[0].layers[0].shapes = shapes.into();
     (doc, page)
 }
 

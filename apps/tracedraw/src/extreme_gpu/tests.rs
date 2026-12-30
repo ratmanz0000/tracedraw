@@ -209,7 +209,6 @@ fn map_presentation() {
         queue: q.clone(),
         target_format: output.format(),
         renderer: Arc::new(egui::epaint::mutex::RwLock::new(painter)),
-        surface_config: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
     };
     install(&ctx, &state);
     let mut canvas = Canvas::default();

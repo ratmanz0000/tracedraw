@@ -172,7 +172,7 @@ pub fn note_menu_row(ctx: &Context, id: Id, submenu: bool) {
 pub fn name_illustrated_row(response: &egui::Response, label: String, selected: bool) {
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
+            egui::Role::Button,
             response.enabled(),
             selected,
             &label,
@@ -1132,14 +1132,14 @@ fn row_labels(
 /// chosen row highlighted.
 #[must_use = "You should call .show*"]
 pub struct ComboBox {
-    inner: egui::ComboBox,
+    inner: egui::ComboBox<'static>,
     shown: String,
 }
 
 impl ComboBox {
     pub fn from_label(label: impl Into<egui::WidgetText>) -> Self {
         Self {
-            inner: egui::ComboBox::from_label(label).popup_style(list_style()),
+            inner: egui::ComboBox::from_label(label.into()).popup_style(list_style()),
             shown: String::new(),
         }
     }
@@ -1221,7 +1221,7 @@ impl ComboBox {
         let response = &ir.response;
         response.widget_info(|| {
             let mut info =
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), label);
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, response.enabled(), label);
             info.current_text_value = Some(shown.clone());
             info
         });

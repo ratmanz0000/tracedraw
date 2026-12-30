@@ -79,8 +79,9 @@ Tool.Place.__params = ["x", "y", "label"];
 Sub Main()
     Debug.Print Tool.Place(label:="L", y:=2, x:=1)
     Debug.Print Tool.Place(5, , "M")
-    On Error Resume Next
     Debug.Print Tool.Bare(a:=1)
+    On Error Resume Next
+    Debug.Print Tool.Bare(unknown:=2)
     Debug.Print Err.Number
 End Sub
 "##;
@@ -91,7 +92,9 @@ End Sub
         js,
     );
     r.result.unwrap();
-    assert_eq!(r.lines, vec!["L@1,2", "M@5,undefined", "448"]);
+    // Boa preserves the method source, so paramNames can infer Bare(a)
+    // without __params. Only the unknown argument should raise error 448.
+    assert_eq!(r.lines, vec!["L@1,2", "M@5,undefined", "1", "448"]);
 }
 
 #[test]

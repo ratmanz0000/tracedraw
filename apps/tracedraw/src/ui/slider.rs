@@ -935,6 +935,7 @@ mod tests {
     /// One notch of the wheel with `modifiers`, down when `down`.
     fn wheel(down: bool, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             phase: egui::TouchPhase::Move,
             delta: egui::vec2(0.0, if down { -1.0 } else { 1.0 }),
@@ -1023,6 +1024,7 @@ mod tests {
             &ctx,
             &mut v,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 phase: egui::TouchPhase::Move,
                 delta: egui::vec2(0.0, -1.0),
@@ -1035,6 +1037,7 @@ mod tests {
             &ctx,
             &mut v,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 phase: egui::TouchPhase::Move,
                 delta: egui::vec2(0.0, -1.0),
@@ -1286,6 +1289,7 @@ mod tests {
             &ctx,
             &mut v,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 phase: egui::TouchPhase::Move,
                 delta: egui::vec2(0.0, -1.0),

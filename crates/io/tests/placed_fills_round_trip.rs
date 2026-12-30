@@ -103,7 +103,7 @@ fn came_back(doc: &Document, format: &str) -> Vec<Shape> {
             let imp = tracedraw_io::pdf_import::parse(&pdf, &mut ids).expect("pdf reads");
             tracedraw_io::pdf_import::to_document(imp, "t").pages[0].layers[0]
                 .shapes
-                .clone()
+                .to_vec()
         }
         _ => {
             let eps = tracedraw_io::eps::page_to_eps(doc, 0);

@@ -340,7 +340,7 @@ mod tests {
             })
             .to_string(),
         ));
-        doc.pages[0].layers[0].shapes = vec![target, dimension];
+        doc.pages[0].layers[0].shapes = vec![target, dimension].into();
         doc.set_ids(next);
         let old_target = doc.pages[0].layers[0].shapes[0].id;
         (doc, old_target, dimension_id)
@@ -374,7 +374,7 @@ mod tests {
         let new_dimension = Shape::new(next.shape(), ShapeKind::Group { children: vec![] });
         let new_target_id = new_target.id;
         let new_dimension_id = new_dimension.id;
-        imported.pages[0].layers[0].shapes = vec![_unrelated, new_target, new_dimension];
+        imported.pages[0].layers[0].shapes = vec![_unrelated, new_target, new_dimension].into();
         imported.set_ids(next);
         restore(
             &mut imported,
@@ -415,7 +415,7 @@ mod tests {
         );
         let dimension = Shape::new(next.shape(), ShapeKind::Group { children: vec![] });
         let dimension_id = dimension.id;
-        imported.pages[0].layers[0].shapes = vec![target, dimension];
+        imported.pages[0].layers[0].shapes = vec![target, dimension].into();
         imported.set_ids(next);
         restore(&mut imported, &kept, &HashMap::from([(22, dimension_id)]));
 

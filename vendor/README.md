@@ -7,16 +7,15 @@ members (`exclude` in the root `Cargo.toml`) and are wired in with
 crates.io, licence and authors unchanged (see `ATTRIBUTION.md`), with the
 change marked `TraceDraw:` in a comment.
 
-## eframe 0.36.2
+## eframe 0.38.1
 
-- Change: `native/glow_integration.rs` creates the OpenGL context with
+- Upstream `native/glow_integration.rs` creates the OpenGL context with
   three attempts in turn, glutin's default (OpenGL 3.3 core), OpenGL ES,
   then a compatibility profile of any version (`context_attributes_to_try`,
-  `create_first_context` and their tests), backported unchanged from
-  eframe 0.37.0. 0.36.2 stopped after OpenGL ES, which WGL cannot make on
+  `create_first_context` and their tests), as introduced in eframe 0.37.0. 0.36.2 stopped after OpenGL ES, which WGL cannot make on
   older Intel drivers, so a card with OpenGL 2.1 only (Intel HD Graphics
   Ironlake, #616) could not open the window with `--renderer=gl`.
-- `create_first_context` sits in `native/first_context.rs` (0.37 has it in
+- `create_first_context` sits in `native/first_context.rs` (upstream has it in
   `glow_integration.rs`) with its tests, so that TraceDraw's tests include
   and run it (`gpu::eframe_context_fallback::tests`); the copy's own tests
   run in no gate. The licence texts, which the published crate leaves
@@ -53,8 +52,8 @@ change marked `TraceDraw:` in a comment.
   normal size for a moment and maximized again: TraceDraw started without
   the splash screen opened at its normal size and then grew to the
   screen (#787). TraceDraw's tests include and run it
-  (`splash::eframe_window_start::tests`). Check whether egui 0.37 still
-  needs it before dropping the copy.
+  (`splash::eframe_window_start::tests`). Upstream still reapplies the builder
+  in 0.38.1.
 - `native/wgpu_integration.rs` and `native/glow_integration.rs`
   wait for the first Resumed when a window event arrives before app
   creation. Android can send focus or configuration events at that point,
@@ -186,11 +185,11 @@ change marked `TraceDraw:` in a comment.
   nobody used it; the failed call had also consumed the context. A
   refused switch now skips that frame (its textures kept) and asks for
   the next one; the resize and immediate-viewport paths skip theirs.
-- Drop the copy and the `[patch.crates-io]` entry when the workspace moves
-  to egui/eframe 0.37 or later: what holds that back is the egui 0.37
-  API migration across the app. The fixed-function painter has no
-  upstream counterpart: carry it over, or drop it once no supported card
-  needs it.
+- Keep the patched copy for these changes. The 0.38.1 migration keeps
+  upstream's current-viewport check, screenshot commands, and embedded
+  views. The fixed-function painter clips `Primitive::Clear` to the
+  requested rectangle. Upstream now handles `beforeunload` and the
+  compatibility context fallback itself.
 
 ## winit 0.30.13
 
@@ -536,6 +535,16 @@ change marked `TraceDraw:` in a comment.
   (#5889). The character comes as a key event with an unknown key and
   only its text, so it types and never runs a shortcut; surrogate pairs
   are joined and control characters left out.
+- Change: Windows, a `WM_CHAR` of a backspace (0x08) that no key press
+  came before is a press and release of Backspace
+  (`platform_impl/windows/keyboard.rs`, `orphan_backspace`), as a system
+  edit box takes it. The typing programs of #5889 take a letter back so
+  to put a vowel sign or half letter in its place; it was left out as a
+  control character and the letters stayed in keyed order (#6427).
+- Change: Windows, such a backspace character that comes within 50 ms
+  of a press of Backspace is that press's own translation, come in after
+  one the typing program posted for it: it is left out, so the press
+  takes back one letter, not two (`back_down` in `keyboard.rs`, #6894).
 
 ## Kurbo Extreme 0.13.1
 
@@ -561,3 +570,22 @@ See [source notes](tiff-extreme/README.md) and [license](tiff-extreme/LICENSE).
 MIT OR Apache-2.0, https://github.com/ratmanz0000/png-extreme at 5c81c9593b5637cadc65df5177e3019ebd7f2817.
 The workspace patch selects png 0.18.1 for compatible dependencies.
 See [source notes](png-extreme/README.md) and licenses in that directory.
+
+## Unicode names 4.0.0
+
+[unicode_names2-extreme](unicode_names2-extreme/README.md) includes the
+generator and Unicode 17 data. Both packages use the same phf 0.14 and
+rand 0.10 families as the scripting engine. Keep the data and its licence
+together when updating the generator.
+
+## Font subsetting 0.2.6
+
+[subsetter-extreme](subsetter-extreme/) uses skrifa 0.49 and write-fonts
+0.55 to share read-fonts 0.46 and font-types 0.12 with the UI. The
+variable-font path serializes each glyph once. Its regression test uses
+the existing Quicksand fixture in crates/text/testdata.
+
+## GIF 0.14.2
+
+[gif-extreme](gif-extreme/) shares weezl 0.2 with TIFF and PDF. Its tests
+cover LZW bit order, invalid code sizes and dictionary resets across frames.

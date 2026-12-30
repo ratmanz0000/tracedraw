@@ -180,6 +180,7 @@ fn frame_times_of_complex_curves() {
                         Motion::Hover => Event::PointerMoved(pointer + vec2(delta * 2.0, 0.0)),
                         Motion::Pan => Event::PointerMoved(pointer + vec2(delta * 10.0, 0.0)),
                         Motion::Zoom => Event::MouseWheel {
+                            source: egui::MouseWheelSource::Wheel,
                             unit: egui::MouseWheelUnit::Line,
                             delta: vec2(0.0, delta),
                             phase: egui::TouchPhase::Move,

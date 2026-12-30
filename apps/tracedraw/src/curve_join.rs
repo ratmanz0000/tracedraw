@@ -237,9 +237,18 @@ impl App {
             .filter(|l| l.visible && !l.locked)
             .flat_map(|l| l.shapes.iter().rev())
             .filter(|s| s.visible && !s.locked && Some(s.id) != selected.as_ref().map(|c| c.id));
+        // Both the badge and the canvas ask on pointer movement. Reject
+        // distant page paths before copying and splitting their geometry.
+        let nearby = others.filter(|s| {
+            matches!(s.kind, ShapeKind::Path { .. })
+                && self.plain_bounds_cached(s).is_none_or(|r| {
+                    p.x >= r.x0 - tol && p.x <= r.x1 + tol
+                        && p.y >= r.y0 - tol && p.y <= r.y1 + tol
+                })
+        });
         selected
             .iter()
-            .chain(others)
+            .chain(nearby)
             .filter(|s| matches!(s.kind, ShapeKind::Path { .. }))
             .filter(|s| s.transform.determinant().abs() > 1e-12)
             .find_map(|s| {
@@ -249,6 +258,18 @@ impl App {
                 let node = if at_end { sub.end() } else { sub.start };
                 Some((s.id, node, mirrored_handle(sub, at_end)))
             })
+    }
+
+    /// The end node (page) of the open curve a press of the Pen, Bezier
+    /// or Curvature Pen tool at `p` would go on from, while no curve is
+    /// being drawn: the pointer shows the join sign there and the canvas
+    /// marks the node, whether the curve is selected or not (#7059).
+    pub(crate) fn open_end_taken_up_at(&self, p: Point) -> Option<Point> {
+        let takes_up = matches!(self.tool, crate::tools::Tool::Bezier | crate::tools::Tool::Pen | crate::tools::Tool::CurvaturePen);
+        if !takes_up || self.curve.is_some() || self.pen_editing {
+            return None;
+        }
+        self.open_end_at(p).map(|(_, end, _)| end)
     }
 
     /// The open B-spline a B-Spline tool press at `p` (page) takes up

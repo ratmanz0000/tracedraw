@@ -253,7 +253,7 @@ mod tests {
                 children: vec![curve, rect],
             },
         );
-        doc.pages[0].layers[0].shapes = vec![group, text];
+        doc.pages[0].layers[0].shapes = vec![group, text].into();
         let st = stats(&doc);
         assert_eq!(st.objects, 3);
         assert_eq!(st.groups, 1);

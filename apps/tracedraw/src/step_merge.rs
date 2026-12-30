@@ -223,6 +223,7 @@ mod tests {
             self.frame(vec![click(false)]);
             for _ in 0..n {
                 self.frame(vec![egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, 1.0),
                     phase: egui::TouchPhase::Move,

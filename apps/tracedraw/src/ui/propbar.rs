@@ -4946,6 +4946,7 @@ mod tests {
         run(
             &mut app,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 delta: egui::vec2(0.0, -1.0),
                 phase: egui::TouchPhase::Move,
@@ -5507,6 +5508,7 @@ mod tests {
             run(
                 &mut app,
                 vec![egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     // Down: the bar slides forward with it.
                     delta: egui::vec2(0.0, -1.0),
@@ -5738,6 +5740,7 @@ mod tests {
             run(
                 app,
                 vec![egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, dy),
                     phase: egui::TouchPhase::Move,
@@ -5768,6 +5771,7 @@ mod tests {
         run(
             &mut app,
             vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, 100.0),
                 phase: egui::TouchPhase::Move,

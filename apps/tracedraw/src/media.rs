@@ -219,7 +219,7 @@ impl App {
             .page(self.page)
             .ok()
             .and_then(|p| p.layers.iter().find(|l| l.id == layer))
-            .map(|l| l.shapes.clone())
+            .map(|l| l.shapes.to_vec())
             .unwrap_or_default();
         for (i, s) in shapes.iter().enumerate() {
             // The same colour as it shows (a black in CMYK and one in

@@ -112,7 +112,7 @@ fn menu() -> Document {
     t.transform = Affine::translate((20.0, 80.0));
     t.fill = Fill::Solid(Color::BLACK);
     t.stroke = None;
-    doc.pages[0].layers[0].shapes = vec![t];
+    doc.pages[0].layers[0].shapes = vec![t].into();
     doc.set_ids(ids);
     doc
 }

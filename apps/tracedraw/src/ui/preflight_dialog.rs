@@ -350,13 +350,13 @@ fn issue_table(app: &mut App, ui: &mut Ui, st: &mut PreflightState) {
         .stroke(Stroke::new(1.0, crate::theme::Tokens::control_border()))
         .show(ui, |ui| {
             ui.set_width(width - 2.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt("preflight_issues")
                 .max_height(list_h)
                 .min_scrolled_height(list_h)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                .show_rows(ui, ROW_H, rows.len().max(1), |ui, range| {
                     if rows.is_empty() {
                         let (r, _) =
                             ui.allocate_exact_size(vec2(width - 2.0, ROW_H * 2.0), Sense::hover());
@@ -368,7 +368,7 @@ fn issue_table(app: &mut App, ui: &mut Ui, st: &mut PreflightState) {
                             Tokens::text_dim(),
                         );
                     }
-                    for row in &rows {
+                    for row in rows.get(range).unwrap_or_default() {
                         let (r, resp) =
                             ui.allocate_exact_size(vec2(width - 2.0, ROW_H), Sense::click());
                         let p = ui.painter();

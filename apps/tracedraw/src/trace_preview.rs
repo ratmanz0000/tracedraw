@@ -734,8 +734,8 @@ mod tests {
             vec![Stage::Quick, Stage::Full]
         );
         for o in &got {
-            assert_eq!(o.after.size, [400, 400], "{:?}", o.stage);
-            assert_eq!(o.wire.size, [400, 400]);
+            assert_eq!(o.after.resolution(), [400, 400], "{:?}", o.stage);
+            assert_eq!(o.wire.resolution(), [400, 400]);
             assert_eq!(o.stats.curves, 1);
         }
         assert_eq!(
@@ -772,10 +772,10 @@ mod tests {
         assert_eq!(got.len(), 1);
         let o = &got[0];
         assert_eq!(o.stage, Stage::Quick);
-        assert_eq!(o.after.size, [300, 300]);
+        assert_eq!(o.after.resolution(), [300, 300]);
         assert_eq!(o.stats.curves, 1);
         // The disc's middle, at a quarter of the picture: (225, 75).
-        let at = |x: usize, y: usize| o.after.pixels[y * 300 + x].a();
+        let at = |x: usize, y: usize| o.after.pixels()[y * 300 + x].a();
         assert!(at(225, 75) > 200 && at(150, 150) == 0 && at(225, 90) == 0);
         // The art, 60 pixels across, fits the copy as it is: traced at
         // its own size, where the whole picture shrunk to 360 pixels had

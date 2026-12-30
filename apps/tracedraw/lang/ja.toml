@@ -4702,6 +4702,7 @@ status.saved = "保存しました: {p}"
 status.saving = "{p} を保存中…" # mt
 status.saved_selection = "選択範囲を {p} に保存しました" # mt
 status.saved_mesh_as_colour = "{n} 個のメッシュ塗りつぶしは .cdr ファイルにそれぞれ単色で保存されました。TraceDraw が保存する .cdr ファイルはまだメッシュ塗りつぶしを保持しません。" # mt
+status.saved_fitted_text_as_curves = "パス上のテキスト {n} 個は .cdr ファイルにカーブとして保存されました。TraceDraw が保存する .cdr ファイルはまだパス上のテキストを編集可能なまま保持しません。" # mt
 status.saved_template = "テンプレートを保存しました: {p}"
 status.script_done = "スクリプトが終了しました"
 status.script_error = "スクリプトエラー: {e}"

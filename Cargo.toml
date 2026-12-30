@@ -18,13 +18,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.60.2"
+version = "0.64.0+extreme.39"
 edition = "2021"
 authors = ["TraceDraw members and contributors"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tracedraw/tracedraw"
 homepage = "https://github.com/tracedraw/tracedraw"
-rust-version = "1.89"
+rust-version = "1.95"
 
 [workspace.dependencies]
 tracedraw-core = { path = "crates/core" }
@@ -39,7 +39,6 @@ tracedraw-tracecut = { path = "crates/tracecut" }
 
 kurbo = { version = "0.13", features = ["serde"] }
 tiny-skia = "0.12"
-fontdb = "0.24"
 ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 rustybuzz = "0.20"
 unicode-general-category = "1.1"
@@ -52,8 +51,8 @@ log = "0.4"
 env_logger = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 encoding_rs = "0.8"
-eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.36"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "clipboard", "glow", "wayland", "x11"] }
+egui = "0.38.1"
 rfd = "0.17"
 
 [profile.release]
@@ -72,10 +71,11 @@ codegen-units = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-# eframe 0.36.2 with the OpenGL context fallback of eframe 0.37 (an
-# OpenGL 2.1 driver gets a compatibility context, #616); see
-# vendor/README.md. Drop it when moving to egui 0.37 or later.
+# Local patches are documented in vendor/README.md.
 [patch.crates-io]
+unicode_names2 = { path = "vendor/unicode_names2-extreme" }
+gif = { path = "vendor/gif-extreme" }
+subsetter = { path = "vendor/subsetter-extreme" }
 png = { path = "vendor/png-extreme" }
 tiff = { path = "vendor/tiff-extreme" }
 kurbo = { path = "vendor/kurbo" }

@@ -620,7 +620,11 @@ fn curve_mark(app: &App, pos: Option<Pos2>) -> Option<CurveMark> {
         // No adding or deleting while a curve is drawn (#1143).
         return None;
     }
-    if app.on_join_end(p) {
+    // An end node of the selected open curve, or for the tools that go
+    // on from any open curve, of an unselected one too: the sign used to
+    // show only once the curve had been selected with another tool
+    // (#7059).
+    if app.on_join_end(p) || app.open_end_taken_up_at(p).is_some() {
         return Some(CurveMark::Join);
     }
     match app.pen_edit_at(p) {
@@ -2416,6 +2420,52 @@ mod tests {
         let [h, v] = cross_hair_lines(Pos2::new(10.2, 20.7), 1.0);
         assert_eq!((h[0].y, v[0].x), (20.5, 10.5));
         assert_eq!(h[1].x - 10.5, 10.5 - h[0].x);
+    }
+
+    /// #7059: over the open end of a curve that is not selected, the
+    /// Pen shows the join sign and the end node is the one a press goes
+    /// on from. It showed only over the selected curve's ends, so the
+    /// curve had to be selected with another tool first to see it.
+    #[test]
+    fn the_pen_shows_the_open_end_of_an_unselected_curve() {
+        use tracedraw_core::geometry::{BezPath, Point};
+        let mut app = App::headless();
+        app.tool = Tool::Bezier;
+        app.add_drawn_line({
+            let mut l = BezPath::new();
+            l.move_to((10.0, 10.0));
+            l.line_to((60.0, 10.0));
+            l
+        });
+        app.select(Vec::new());
+        let end = Point::new(60.0, 10.0);
+        let (on, beside) = (app.view.to_screen(end), app.view.to_screen(Point::new(60.0, 40.0)));
+        app.tool = Tool::Pen;
+        assert_eq!(for_tool(&app, false, false, false, Some(on)), ToolCursor::PenNib(Some(CurveMark::Join)));
+        assert_eq!(for_tool(&app, false, false, false, Some(beside)), ToolCursor::PenNib(None));
+        assert_eq!(app.open_end_taken_up_at(end), Some(end));
+        assert_eq!(app.open_end_taken_up_at(Point::new(60.0, 40.0)), None);
+        app.tool = Tool::Bezier;
+        assert_eq!(
+            for_tool(&app, false, false, false, Some(on)),
+            ToolCursor::CurveBadge(Tool::Bezier, CurveMark::Join)
+        );
+        // A tool that starts a curve of its own there shows no join.
+        app.tool = Tool::Polyline;
+        assert_eq!(for_tool(&app, false, false, false, Some(on)), ToolCursor::Badge(Tool::Polyline));
+        assert_eq!(app.open_end_taken_up_at(end), None);
+        // A closed curve has no end to go on from.
+        app.tool = Tool::Pen;
+        app.add_drawn_line({
+            let mut l = BezPath::new();
+            l.move_to((100.0, 100.0));
+            l.line_to((150.0, 100.0));
+            l.line_to((150.0, 150.0));
+            l.close_path();
+            l
+        });
+        app.select(Vec::new());
+        assert_eq!(app.open_end_taken_up_at(Point::new(100.0, 100.0)), None);
     }
 
     /// The tool's icon sits close to the cross hair's middle, in its lower

@@ -369,7 +369,7 @@ fn batch<'a>(r: &Renderer<'_>, shapes: impl Iterator<Item = &'a Shape>) -> Optio
         .map(|(layer, _)| layer)
 }
 
-pub(super) fn paint(r: &mut Renderer<'_>, shapes: &[Shape]) -> bool {
+pub(super) fn paint(r: &mut Renderer<'_>, shapes: &tracedraw_core::document::LayerShapes) -> bool {
     paint_run(r, shapes.iter())
 }
 

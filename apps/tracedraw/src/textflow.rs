@@ -844,9 +844,22 @@ impl App {
     /// run after the deletion, in its step, so one Undo brings the frame
     /// and the flow back together. Empty when no frame of a chain goes.
     pub fn flow_around_deleted(&self, shapes: &[ShapeId]) -> Vec<Command> {
+        self.flow_around_deleted_shapes(shapes.iter().filter_map(|&id| self.doc().find_shape(id)))
+    }
+
+    /// A layer already owns the shapes to inspect. Avoid manufacturing a list
+    /// of ids and resolving every object again just to find linked frames.
+    pub(crate) fn flow_around_deleted_shapes<'a>(
+        &self,
+        shapes: impl IntoIterator<Item = &'a Shape>,
+    ) -> Vec<Command> {
         fn frames_in(s: &Shape, out: &mut Vec<ShapeId>) {
             match &s.kind {
-                ShapeKind::Text { frame: Some(_), .. } => out.push(s.id),
+                ShapeKind::Text { frame: Some(_), .. }
+                    if data_id(&s.data, NEXT).is_some() || data_id(&s.data, PREV).is_some() =>
+                {
+                    out.push(s.id);
+                }
                 ShapeKind::Group { children } => {
                     for c in children {
                         frames_in(c, out);
@@ -862,19 +875,19 @@ impl App {
             }
         }
         let mut gone = Vec::new();
-        for id in shapes {
-            if let Some(s) = self.doc().find_shape(*id) {
-                frames_in(s, &mut gone);
-            }
+        for s in shapes {
+            frames_in(s, &mut gone);
         }
         gone.retain(|id| self.is_linked_frame(*id));
         let mut heads: Vec<ShapeId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for id in &gone {
             let head = self.chain_head(*id);
-            if !heads.contains(&head) {
+            if seen.insert(head) {
                 heads.push(head);
             }
         }
+        let gone: std::collections::HashSet<_> = gone.into_iter().collect();
         let mut cmds = Vec::new();
         for head in heads {
             let chain = self.chain_of(head);
@@ -1839,6 +1852,10 @@ mod tests {
         delete_current(&mut app);
         assert!(app.doc().layer(layer).is_err(), "the layer is gone");
         kept(&app);
+        back(&mut app);
+        app.redo();
+        kept(&app);
+        assert!(app.doc().layer(layer).is_err());
         back(&mut app);
     }
 

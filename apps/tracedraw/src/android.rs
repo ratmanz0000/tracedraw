@@ -841,6 +841,24 @@ pub mod ending {
         }
     }
 
+    /// File > Exit (#7031): the activity finishes and leaves the list of
+    /// recent apps; its end (`onDestroy`) backs the drawings up and ends
+    /// the process. Closing the window alone did nothing on Android: the
+    /// Welcome Screen stayed, and the app went on in the background.
+    pub fn finish() -> bool {
+        use jni::jni_sig;
+        with_activity("finish the activity", |env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("finishAndRemoveTask"),
+                jni_sig!("()V"),
+                &[],
+            )
+            .map(|_| ())
+        })
+        .is_some()
+    }
+
     /// Bind the native method of the activity's end.
     pub fn register_natives() {
         let done = with_activity("register end natives", |env, activity| {

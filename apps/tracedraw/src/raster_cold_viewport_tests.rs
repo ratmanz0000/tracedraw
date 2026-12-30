@@ -228,10 +228,19 @@ fn cold_viewport_queues_exact_visible_tiles_without_a_reserve_surface() {
     assert_eq!(job.size, (400, 200));
     let bands = job.bands.as_ref().expect("cold exact tile channel");
     drop(gate);
-    let (at, first, approximate) = bands.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (at, first, approximate) = {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(tile) = bands.try_recv() {
+                break tile;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "missing cold tile");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
     assert!(!approximate);
-    assert!(first.pixels.len() < 400 * 200);
-    assert!(at[0] as usize + first.size[0] <= 400 && at[1] as usize + first.size[1] <= 200);
+    assert!(first.pixels().len() < 400 * 200);
+    assert!(at[0] as usize + first.resolution()[0] <= 400 && at[1] as usize + first.resolution()[1] <= 200);
 }
 
 #[test]
@@ -272,13 +281,13 @@ fn first_pan_shares_cold_page_preparation_and_exact_overlapping_rgba() {
         raster.progressive_page.as_ref().unwrap()
     ));
     assert_eq!(raster.render_count(), 2);
-    assert_eq!(cold.size, [400, 200]);
-    assert_eq!(panned.size, cold.size);
+    assert_eq!(cold.resolution(), [400, 200]);
+    assert_eq!(panned.resolution(), cold.resolution());
     let mut nonuniform = false;
     for (old, new) in cold
-        .pixels
+        .pixels()
         .chunks_exact(400)
-        .zip(panned.pixels.chunks_exact(400))
+        .zip(panned.pixels().chunks_exact(400))
     {
         assert_eq!(&old[200..], &new[..200]);
         nonuniform |= old[200..].windows(2).any(|p| p[0] != p[1]);

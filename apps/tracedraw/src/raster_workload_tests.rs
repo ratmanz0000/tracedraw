@@ -253,13 +253,13 @@ fn run_viewport_workload(workload: Workload) {
                 for update in updates {
                     let egui::ImageData::Color(image) = update.image;
                     uploads += 1;
-                    pixels += image.pixels.len();
+                    pixels += image.pixels().len();
                     first_update.get_or_insert(start.elapsed());
                     if let Some([x, y]) = update.pos {
                         let target = textures.get_mut(&id).expect("resident texture");
-                        for (row, src) in image.pixels.chunks_exact(image.size[0]).enumerate() {
-                            let pos = (row + y) * target.size[0] + x;
-                            target.pixels[pos..pos + src.len()].copy_from_slice(src);
+                        for (row, src) in image.pixels().chunks_exact(image.resolution()[0]).enumerate() {
+                            let pos = (row + y) * target.resolution()[0] + x;
+                            target.pixels_mut()[pos..pos + src.len()].copy_from_slice(src);
                         }
                     } else {
                         textures.insert(id, (*image).clone());
@@ -285,19 +285,19 @@ fn run_viewport_workload(workload: Workload) {
                     let source = &textures[&id];
                     let x0 = (at.left() * ppp).round() as isize;
                     let y0 = (at.top() * ppp).round() as isize;
-                    assert_eq!((at.width() * ppp).round() as usize, source.size[0]);
-                    assert_eq!((at.height() * ppp).round() as usize, source.size[1]);
+                    assert_eq!((at.width() * ppp).round() as usize, source.resolution()[0]);
+                    assert_eq!((at.height() * ppp).round() as usize, source.resolution()[1]);
                     let left = x0.max(0);
-                    let right = (x0 + source.size[0] as isize).min(width as isize);
+                    let right = (x0 + source.resolution()[0] as isize).min(width as isize);
                     if left >= right {
                         continue;
                     }
-                    for y in y0.max(0)..(y0 + source.size[1] as isize).min(height as isize) {
-                        let src = (y - y0) as usize * source.size[0] + (left - x0) as usize;
+                    for y in y0.max(0)..(y0 + source.resolution()[1] as isize).min(height as isize) {
+                        let src = (y - y0) as usize * source.resolution()[0] + (left - x0) as usize;
                         let dst = y as usize * width + left as usize;
                         let count = (right - left) as usize;
-                        composed.pixels[dst..dst + count]
-                            .copy_from_slice(&source.pixels[src..src + count]);
+                        composed.pixels_mut()[dst..dst + count]
+                            .copy_from_slice(&source.pixels()[src..src + count]);
                     }
                 }
                 let jobs = raster.render_count() - old_jobs;
@@ -314,7 +314,7 @@ fn run_viewport_workload(workload: Workload) {
                     assert_eq!(uploads, 0, "{name}: a resident texture was uploaded again");
                 }
                 if let Some(dir) = std::env::var_os("TRACEDRAW_CAPTURE_RGBA") {
-                    let bytes: Vec<u8> = composed.pixels.iter().flat_map(|p| p.to_array()).collect();
+                    let bytes: Vec<u8> = composed.pixels().iter().flat_map(|p| p.to_array()).collect();
                     std::fs::write(std::path::PathBuf::from(dir).join(format!("{name}.rgba")), bytes).unwrap();
                 }
                 return (Some(composed), jobs, pixels);
@@ -352,7 +352,7 @@ fn run_viewport_workload(workload: Workload) {
             assert_eq!(jobs, 1);
             let (returned, jobs, pixels) = drive(&mut raster, "4k-critical-return-a", a, false);
             assert_eq!((jobs, pixels), (0, 0));
-            assert!(returned.unwrap().pixels == initial.pixels);
+            assert!(returned.unwrap().pixels() == initial.pixels());
             println!("stage=4k-critical-return-a matching_rgba_bytes={}", width * height * 4);
             return;
         }
@@ -367,12 +367,12 @@ fn run_viewport_workload(workload: Workload) {
             set(true);
             let (shown, jobs, pixels) = drive(&mut raster, name, b, false);
             assert_eq!((jobs, pixels), (0, 0), "{name}");
-            assert!(shown.unwrap().pixels == reference_b.pixels, "{name}: changed RGBA");
+            assert!(shown.unwrap().pixels() == reference_b.pixels(), "{name}: changed RGBA");
             println!("stage={name} resident_hit=1 matching_rgba_bytes={}", width * height * 4);
         }
         let (returned, jobs, pixels) = drive(&mut raster, "4k-return-a", a, false);
         assert_eq!((jobs, pixels), (0, 0));
-        assert!(returned.unwrap().pixels == initial.pixels);
+        assert!(returned.unwrap().pixels() == initial.pixels());
         println!("stage=4k-return-a resident_hit=1 matching_rgba_bytes={}", width * height * 4);
 
         tracedraw_render::set_smooth_bitmaps(false);
@@ -380,17 +380,17 @@ fn run_viewport_workload(workload: Workload) {
         assert_eq!(jobs, 1);
         assert!(pixels > 0);
         let nearest = nearest.unwrap();
-        assert!(nearest.pixels != initial.pixels, "smoothing did not change any sample");
+        assert!(nearest.pixels() != initial.pixels(), "smoothing did not change any sample");
         let mut fresh = make_raster();
         let (fresh_nearest, jobs, _) = drive(&mut fresh, "4k-smooth-off-cold-reference", a, false);
         assert_eq!(jobs, 1);
-        assert!(fresh_nearest.unwrap().pixels == nearest.pixels, "cached tiles used the wrong smoothing");
+        assert!(fresh_nearest.unwrap().pixels() == nearest.pixels(), "cached tiles used the wrong smoothing");
         println!("stage=4k-smooth-off matching_cold_rgba_bytes={}", width * height * 4);
 
         tracedraw_render::set_smooth_bitmaps(true);
         let (restored, jobs, pixels) = drive(&mut raster, "4k-smooth-restored", a, false);
         assert_eq!((jobs, pixels), (0, 0));
-        assert!(restored.unwrap().pixels == initial.pixels);
+        assert!(restored.unwrap().pixels() == initial.pixels());
         println!("stage=4k-smooth-restored resident_hit=1 matching_rgba_bytes={}", width * height * 4);
         return;
     }
@@ -408,9 +408,9 @@ fn run_viewport_workload(workload: Workload) {
     let moved = moved.unwrap();
     assert_eq!((jobs, pixels), (1, shift * height));
     for (old, new) in initial
-        .pixels
+        .pixels()
         .chunks_exact(width)
-        .zip(moved.pixels.chunks_exact(width))
+        .zip(moved.pixels().chunks_exact(width))
     {
         assert!(
             old[shift..] == new[..width - shift],
@@ -419,14 +419,14 @@ fn run_viewport_workload(workload: Workload) {
     }
     let (returned, jobs, pixels) = drive(&mut raster, "reverse", a, false);
     assert_eq!((jobs, pixels), (0, 0));
-    assert!(initial.pixels == returned.unwrap().pixels);
+    assert!(initial.pixels() == returned.unwrap().pixels());
     let mut b = a;
     b.zoom_at(viewport.center(), 0.5);
     let (_, jobs, _) = drive(&mut raster, "zoom-out", b, false);
     assert_eq!(jobs, 1);
     let (returned, jobs, pixels) = drive(&mut raster, "zoom-back", a, false);
     assert_eq!((jobs, pixels), (0, 0));
-    assert!(initial.pixels == returned.unwrap().pixels);
+    assert!(initial.pixels() == returned.unwrap().pixels());
 
     // The newly uncovered half now intersects the dense right half of the page.
     let zoom = width as f32 / (ppp * 1350.0);
@@ -448,7 +448,7 @@ fn run_viewport_workload(workload: Workload) {
     assert_eq!(jobs, 1);
     let (back, jobs, pixels) = drive(&mut raster, "reverse-in-flight", wide, false);
     assert_eq!((jobs, pixels), (0, 0));
-    assert!(back.unwrap().pixels == left.unwrap().pixels);
+    assert!(back.unwrap().pixels() == left.unwrap().pixels());
     let (_, jobs, pixels) = drive(&mut raster, "back-to-close", close, false);
     assert_eq!((jobs, pixels), (0, 0));
 }

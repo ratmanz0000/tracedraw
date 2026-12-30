@@ -9,6 +9,7 @@ description = "Experimental spatial caching and curve LOD for Vello Hybrid map r
 repository = "https://github.com/ratmanz0000/vello-extreme"
 
 [features]
+tracedraw-gpu = ["wgpu30", "wgpu30/vulkan", "wgpu30/gles"]
 default = ["wgpu29", "vulkan", "gles"]
 wgpu29 = ["dep:wgpu29", "dep:vello_hybrid", "dep:vello_common"]
 wgpu30 = ["dep:wgpu30", "dep:vello_gpu", "dep:vello_common30"]

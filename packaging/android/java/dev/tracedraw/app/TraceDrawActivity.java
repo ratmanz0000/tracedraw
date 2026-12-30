@@ -458,7 +458,7 @@ public class TraceDrawActivity extends NativeActivity {
                 try {
                     Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    intent.setType(mime == null || mime.isEmpty() ? "application/octet-stream" : mime);
+                    intent.setType(saveType(mime, name));
                     intent.putExtra(Intent.EXTRA_TITLE, name);
                     startActivityForResult(intent, request);
                 } catch (Exception e) {
@@ -467,6 +467,30 @@ public class TraceDrawActivity extends NativeActivity {
                 }
             }
         });
+    }
+
+    /**
+     * The type the save picker is told for a document called `name`:
+     * `mime` when the editor knows one, else the type the system gives
+     * the name's extension (#7047). Told a plain byte stream for a .cdr
+     * the system knows another type for, the document provider takes the
+     * whole name as the stem and saves "Nota.cdr (1)" beside "Nota.cdr";
+     * with the system's own type a new name keeps the extension at the
+     * end.
+     */
+    private static String saveType(String mime, String name) {
+        if (mime != null && !mime.isEmpty() && !"application/octet-stream".equals(mime)) {
+            return mime;
+        }
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < name.length()) {
+            String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+            String known = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (known != null && !known.isEmpty()) {
+                return known;
+            }
+        }
+        return "application/octet-stream";
     }
 
     @Override

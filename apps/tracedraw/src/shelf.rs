@@ -1076,6 +1076,7 @@ mod tests {
                 name: "Brand".into(),
                 color: Color::rgb8(0, 0, 255),
                 harmony: None,
+                objects: None,
             }],
         });
         assert!(app.shelf_add_colors());

@@ -3305,6 +3305,7 @@ mod tests {
             run(
                 &mut app,
                 vec![egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -400.0),
                     modifiers: egui::Modifiers::NONE,
@@ -3735,6 +3736,7 @@ mod tests {
             vec![
                 egui::Event::PointerMoved(over),
                 egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, dy),
                     phase: egui::TouchPhase::Move,
@@ -3798,6 +3800,7 @@ mod tests {
             vec![
                 egui::Event::PointerMoved(over),
                 egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, dy),
                     phase: egui::TouchPhase::Move,
@@ -3868,6 +3871,7 @@ mod tests {
             vec![
                 egui::Event::PointerMoved(over),
                 egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit,
                     delta: egui::vec2(0.0, dy),
                     phase: egui::TouchPhase::Move,

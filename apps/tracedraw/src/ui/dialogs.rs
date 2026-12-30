@@ -876,7 +876,7 @@ pub struct PrintState {
     /// The booklet read right to left (#5592).
     pub booklet_rtl: bool,
     /// What the preflight found when the dialog opened.
-    pub preflight: Option<Vec<crate::preflight::Issue>>,
+    pub preflight: Option<std::sync::Arc<PrintFindings>>,
     /// The dialog's tab: 0 General, 1 Color, 2 Composite, 3 Layout,
     /// 4 Prepress, 5 PostScript, 6 Issues.
     pub tab: usize,
@@ -1089,6 +1089,25 @@ impl PrintState {
             },
             top_bound: self.booklet_top,
             right_to_left: self.booklet_rtl,
+        }
+    }
+
+    /// Whether the sheet prints turned: the General tab's Orientation when
+    /// it is Portrait or Landscape, else the Layout tab's Landscape box.
+    pub fn landscape_now(&self) -> bool {
+        match self.orientation {
+            1 => false,
+            2 => true,
+            _ => self.landscape,
+        }
+    }
+
+    /// Tick or clear the Layout tab's Landscape box; a fixed Orientation
+    /// on the General tab follows it (#7024).
+    pub fn set_landscape(&mut self, landscape: bool) {
+        self.landscape = landscape;
+        if self.orientation != 0 {
+            self.orientation = if landscape { 2 } else { 1 };
         }
     }
 
@@ -1406,6 +1425,19 @@ pub struct NumberForm {
     /// How the counter is written: numbers, letters or custom text around
     /// the number (#930).
     pub format: crate::print_merge::NumberFormat,
+}
+
+impl NumberForm {
+    /// Tick or clear Ending value. An end value needs the number to count
+    /// up, so ticking it ticks Continually increment value too: with that
+    /// box clear the end field stayed greyed out and could not be typed
+    /// in (#7051).
+    pub fn set_use_end(&mut self, on: bool) {
+        self.use_end = on;
+        if on {
+            self.increment = true;
+        }
+    }
 }
 
 impl Default for NumberForm {
@@ -3808,8 +3840,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             let names: Vec<String> = found
                 .iter()
                 .flat_map(|f| &f.backups)
-                .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
-                .map(|s| s.trim_start_matches("AutoBackup_of_").to_string())
+                .filter_map(|p| crate::recovery::backup_label(p))
                 .collect();
             let text = trf(
                 "dialog.recover_question",
@@ -5921,11 +5952,10 @@ fn export_preview_box(app: &App, ui: &mut Ui, st: &ExportState, size: egui::Vec2
                         )
                     })
                     .collect();
-                let image = egui::ColorImage {
-                    size: [pm.width() as usize, pm.height() as usize],
-                    source_size: egui::vec2(pm.width() as f32, pm.height() as f32),
+                let image = egui::ColorImage::new(
+                    [pm.width() as usize, pm.height() as usize],
                     pixels,
-                };
+                );
                 ui.ctx()
                     .load_texture("export_preview", image, egui::TextureOptions::LINEAR)
             });
@@ -7781,7 +7811,7 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                         let name = sheet_name;
                         crate::ui::keynav::ComboBox::from_id_salt("print_sheet")
                             .selected_text(name(st.sheet))
-                            .width(120.0)
+                            .width(185.0)
                             .show_ui(ui, |ui| {
                                 for i in 0..=CUSTOM_SHEET {
                                     ui.selectable_value(&mut st.sheet, i, name(i));
@@ -7799,10 +7829,21 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
                                     }
                                 }
                             });
-                        ui.add_enabled(
-                            st.sheet > 0,
-                            egui::Checkbox::new(&mut st.landscape, tr("print.landscape")),
-                        );
+                        // The box shows the sheet as it prints: with the
+                        // General tab's Orientation set to Portrait or
+                        // Landscape (also by the printer's own settings),
+                        // ticking it turns that setting too, else it did
+                        // nothing (#7024).
+                        let mut landscape = st.landscape_now();
+                        if ui
+                            .add_enabled(
+                                st.sheet > 0,
+                                egui::Checkbox::new(&mut landscape, tr("print.landscape")),
+                            )
+                            .changed()
+                        {
+                            st.set_landscape(landscape);
+                        }
                     });
                     ui.end_row();
                     tile_rows(app, ui, st);
@@ -7955,7 +7996,7 @@ pub(crate) fn print_layout_fields(app: &App, ui: &mut Ui, st: &mut PrintState) {
             None => plan.len(),
         };
         ui.vertical_centered(|ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(220.0, 180.0), egui::Sense::hover());
+            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().clamp(180.0, 440.0), 205.0), egui::Sense::hover());
             if let Some(sheet) = plan.first() {
                 let k = (r.width() / sheet.size.width as f32)
                     .min(r.height() / sheet.size.height as f32);
@@ -8299,13 +8340,12 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
     }
     let preview_was = app.settings.printing.inline_preview;
     window(ctx, tr("dialog.print")).show(ctx, |ui| {
-        let issues = if app.settings.printing.preflight {
-            st.preflight
-                .get_or_insert_with(|| crate::ui::preflight_dialog::issues_of(app))
-                .clone()
-        } else {
-            Vec::new()
-        };
+        let report = app.settings.printing.preflight.then(|| {
+            st.preflight.get_or_insert_with(|| std::sync::Arc::new(
+                PrintFindings::new(crate::ui::preflight_dialog::issues_of(app))
+            )).clone()
+        });
+        let issues = report.as_ref().map_or(&[][..], |r| r.items.as_slice());
         let issues_tab = if issues.is_empty() {
             tr("print.tab_no_issues")
         } else {
@@ -8329,7 +8369,7 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
             "print.tab_postscript_desc",
             "print.tab_issues_desc",
         ];
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (i, t) in tabs.iter().enumerate() {
                 if i == 6 && !app.settings.printing.preflight {
                     continue;
@@ -8350,7 +8390,9 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
                     3 => print_tab_layout(app, ui, st),
                     4 => print_tab_prepress(app, ui, st),
                     5 => print_tab_postscript(app, ui, st),
-                    6 => print_tab_issues(app, ui, &issues, close),
+                    6 if report.is_some() => {
+                        if let Some(r) = &report { print_tab_issues(app, ui, r, close); }
+                    },
                     _ => {
                         if let Some(p) = print_tab_general(app, ui, st) {
                             if let Err(e) = crate::printers::open_properties(&p) {
@@ -8369,7 +8411,7 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
             }
         });
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .ibutton("menu.file.print_preview")
                 .rich_tip(crate::ui::tips::pair(
@@ -8396,6 +8438,8 @@ fn print_dialog(app: &mut App, ctx: &Context, st: &mut PrintState, close: &mut b
             {
                 app.settings.save();
             }
+        });
+        ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .ibutton("print.apply")
@@ -9055,31 +9099,103 @@ fn print_tab_postscript(app: &App, ui: &mut Ui, st: &mut PrintState) {
     });
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintFindings {
+    items: Vec<crate::preflight::Issue>,
+    groups: Vec<Vec<usize>>,
+    summary: String,
+}
+
+impl PrintFindings {
+    fn new(items: Vec<crate::preflight::Issue>) -> Self {
+        let mut keys = std::collections::HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, issue) in items.iter().enumerate() {
+            let group = *keys.entry((issue.check, issue.detail.as_str())).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[group].push(i);
+        }
+        let summary = crate::ui::preflight_dialog::summary(&items);
+        Self { items, groups, summary }
+    }
+
+    // Only one group expands at a time. Map visible rows without rebuilding a flat list.
+    fn row(&self, row: usize, open: Option<usize>) -> (usize, Option<usize>) {
+        if let Some(g) = open.filter(|&g| g < self.groups.len() && row > g) {
+            let members = &self.groups[g];
+            if let Some(&i) = members.get(row - g - 1) {
+                return (g, Some(i));
+            }
+            return (row - members.len(), None);
+        }
+        (row, None)
+    }
+}
+
+#[test]
+fn print_warnings_keep_distinct_values_and_expanded_row_targets() {
+    let list = [75, 100, 75].into_iter().enumerate().map(|(page, dpi)| crate::preflight::Issue {
+        check: crate::preflight::Check::LowResBitmap,
+        detail: format!("{dpi} dpi"), shape: None, inner: vec![], page: Some(page),
+    }).collect();
+    let report = PrintFindings::new(list);
+    assert_eq!(report.groups, vec![vec![0, 2], vec![1]]);
+    assert_eq!(report.row(0, Some(0)), (0, None));
+    assert_eq!(report.row(2, Some(0)), (0, Some(2)));
+    assert_eq!(report.row(3, Some(0)), (1, None));
+    assert_eq!(report.row(1, None), (1, None));
+}
+
 fn print_tab_issues(
     app: &mut App,
     ui: &mut Ui,
-    issues: &[crate::preflight::Issue],
+    report: &PrintFindings,
     close: &mut bool,
 ) {
-    ui.label(crate::ui::preflight_dialog::summary(issues));
+    ui.label(&report.summary);
     ui.add_space(4.0);
+    let id = ui.make_persistent_id("expanded_print_check");
+    let open = ui.data(|d| d.get_temp::<usize>(id))
+        .filter(|&g| report.groups.get(g).is_some_and(|group| group.len() > 1));
+    let rows = report.groups.len() + open.map_or(0, |g| report.groups[g].len());
+    let height = ui.spacing().interact_size.y.max(20.0);
     egui::ScrollArea::vertical()
         .max_height(300.0)
-        .show(ui, |ui| {
-            for issue in issues {
+        .show_rows(ui, height, rows, |ui, range| {
+            for row in range {
+                let (g, child) = report.row(row, open);
+                let members = &report.groups[g];
+                let issue = &report.items[child.unwrap_or(members[0])];
+                let expandable = child.is_none() && members.len() > 1;
                 ui.horizontal(|ui| {
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                    crate::ui::preflight_dialog::paint_icon(
-                        ui.painter(),
-                        r.center(),
-                        issue.check.severity(),
-                    );
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, height), egui::Sense::hover());
+                    crate::ui::preflight_dialog::paint_icon(ui.painter(), r.center(), issue.check.severity());
                     let mut text = tr(&issue.check.key());
                     if !issue.detail.is_empty() {
                         text = format!("{text}: {}", issue.detail);
                     }
-                    ui.label(text);
+                    if expandable {
+                        text = format!("{}  {text}   × {}", if open == Some(g) { "−" } else { "+" }, members.len());
+                    } else if child.is_some() {
+                        let page = issue.page.map_or_else(|| "—".to_string(), |p| (p+1).to_string());
+                        let object = issue.inner.last().copied().or(issue.shape)
+                            .map_or_else(|| "—".to_string(), |s| s.raw().to_string());
+                        text = format!("    {page}  ·  #{object}   {text}");
+                    }
+                    let response = ui.add_sized([ui.available_width(), height],
+                        egui::Label::new(text).truncate().sense(egui::Sense::click()));
+                    if response.clicked() {
+                        if expandable {
+                            ui.data_mut(|d| {
+                                if open == Some(g) { d.remove::<usize>(id); }
+                                else { d.insert_temp(id, g); }
+                            });
+                        } else if issue.shape.is_some() && crate::ui::preflight_dialog::locate_issue(app, issue) {
+                            *close = true;
+                        }
+                    }
                 });
             }
         });
@@ -9330,8 +9446,14 @@ fn print_merge_dialog(app: &mut App, ctx: &Context, st: &mut PrintMergeState, cl
                         .rich_tip_always(crate::ui::tips::keyed("merge.step"));
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut f.use_end, tr("merge.end_value"))
-                            .rich_tip(crate::ui::tips::keyed("merge.end_value"));
+                        let mut use_end = f.use_end;
+                        if ui
+                            .checkbox(&mut use_end, tr("merge.end_value"))
+                            .rich_tip(crate::ui::tips::keyed("merge.end_value"))
+                            .changed()
+                        {
+                            f.set_use_end(use_end);
+                        }
                         ui.add_enabled(
                             f.use_end && f.increment,
                             crate::ui::field::NumField::new(&mut f.end),
@@ -13623,6 +13745,7 @@ fn edit_text_job_zoomed(
                 text.push_str(run);
                 sections.push(egui::text::LayoutSection {
                     leading_space: 0.0,
+                    wrap_indent: 0.0,
                     byte_range: egui::text::ByteIndex(start)..egui::text::ByteIndex(text.len()),
                     format: fmt.clone(),
                 });
@@ -14226,5 +14349,51 @@ mod printer_paper_tests {
             st.sheet_size_for(Size::new(210.0, 297.0)),
             Some(Size::new(3000.0, 1067.0))
         );
+    }
+
+    #[test]
+    fn the_landscape_box_turns_the_sheet_with_a_fixed_orientation() {
+        // Portrait chosen on the General tab (or remembered from the last
+        // print): the Layout tab's Landscape box still turns the sheet.
+        let mut st = PrintState {
+            sheet: 1,
+            orientation: 1,
+            ..Default::default()
+        };
+        let upright = st.sheet_size_for(Size::new(210.0, 297.0)).unwrap();
+        assert!(!st.landscape_now());
+        st.set_landscape(true);
+        assert!(st.landscape_now());
+        assert_eq!(st.orientation, 2);
+        let turned = st.sheet_size_for(Size::new(210.0, 297.0)).unwrap();
+        assert_eq!(turned, Size::new(upright.height, upright.width));
+        st.set_landscape(false);
+        assert_eq!(st.orientation, 1);
+        // As the pages are: only the box changes.
+        let mut st = PrintState {
+            sheet: 1,
+            ..Default::default()
+        };
+        st.set_landscape(true);
+        assert_eq!((st.orientation, st.landscape_now()), (0, true));
+    }
+}
+
+#[cfg(test)]
+mod merge_number_form_tests {
+    use super::NumberForm;
+
+    /// #7051: Ending value ticked with Continually increment value clear
+    /// left the end field greyed out; ticking it now ticks the counter.
+    #[test]
+    fn ticking_ending_value_makes_the_number_count_up() {
+        let mut f = NumberForm {
+            increment: false,
+            ..Default::default()
+        };
+        f.set_use_end(true);
+        assert!(f.use_end && f.increment);
+        f.set_use_end(false);
+        assert!(!f.use_end && f.increment, "clearing it leaves the counter");
     }
 }

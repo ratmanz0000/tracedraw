@@ -4775,6 +4775,7 @@ status.saved = "Konservita en {p}" # mt
 status.saving = "Konservado de {p}…" # mt
 status.saved_selection = "Konservis la elekton al {p}" # mt
 status.saved_mesh_as_colour = "{n} maŝplenigo(j) estis konservitaj en la .cdr-dosiero po unu koloro: .cdr-dosieroj konservitaj per TraceDraw ankoraŭ ne konservas maŝplenigojn." # mt
+status.saved_fitted_text_as_curves = "{n} teksto(j) sur vojo estis konservitaj en la .cdr-dosiero kiel kurboj: .cdr-dosieroj konservitaj per TraceDraw ankoraŭ ne tenas tekston sur vojo redaktebla." # mt
 status.saved_template = "Ŝablono konservita en {p}" # mt
 status.script_done = "Skripto plenumita" # mt
 status.script_error = "Skripta eraro: {e}" # mt

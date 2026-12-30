@@ -274,7 +274,7 @@ fn atom_name(n: &str) -> Option<Op> {
         "pi" | "π" => Op::Num(std::f64::consts::PI),
         "e" => Op::Num(std::f64::consts::E),
         "tau" | "τ" => Op::Num(std::f64::consts::TAU),
-        "phi" | "φ" => Op::Num(1.618_033_988_749_895),
+        "phi" | "φ" => Op::Num((1.0 + 5.0_f64.sqrt()) * 0.5),
         _ => return None,
     })
 }

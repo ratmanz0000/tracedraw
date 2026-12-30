@@ -616,7 +616,21 @@ impl App {
         // The distance the pointer went away from the middle (toward it,
         // negative), added to the contour there was: a second drag moves
         // the contour on from where the first left it (#4364).
-        let moved = (p - c).hypot() - (dd.start - c).hypot();
+        //
+        // Text and outlines of several pieces (letters turned to curves)
+        // go by the side of their box instead (#7012): on a long line the
+        // middle lies far to one side, so a drag down from the top edge
+        // that drifted a little sideways moved away from it and went out.
+        let pieces = matches!(s.kind, ShapeKind::Text { .. })
+            || s.page_path().elements().iter().filter(|e| {
+                matches!(e, tracedraw_core::geometry::PathEl::MoveTo(_))
+            }).count()
+                > 1;
+        let moved = if pieces {
+            box_side_distance(b, p) - box_side_distance(b, dd.start)
+        } else {
+            (p - c).hypot() - (dd.start - c).hypot()
+        };
         let mut signed = dd.base + moved * if fine { 0.1 } else { 1.0 };
         // Near the edge of another object the contour reaches exactly to
         // it, as far from the object's outline as that edge lies (#4084:
@@ -691,6 +705,18 @@ impl App {
                 None => self.select(Vec::new()),
             }
         }
+    }
+}
+
+/// How far `p` lies outside the box `b`, or, inside it, the distance to
+/// its nearest side, negative.
+fn box_side_distance(b: tracedraw_core::geometry::Rect, p: Point) -> f64 {
+    let dx = (b.x0 - p.x).max(p.x - b.x1);
+    let dy = (b.y0 - p.y).max(p.y - b.y1);
+    if dx <= 0.0 && dy <= 0.0 {
+        dx.max(dy)
+    } else {
+        dx.max(0.0).hypot(dy.max(0.0))
     }
 }
 
@@ -913,6 +939,61 @@ mod tests {
             Some(Effect::Contour { outside: false, .. })
         ));
         assert!(!app.begin_contour(Point::new(500.0, 500.0)));
+    }
+
+    /// #7012: on a long line of text a drag from its top edge down into
+    /// it makes an inside contour, even when the pointer drifts sideways:
+    /// the middle of the whole line is far off to one side, so the
+    /// distance to it said little about in or out.
+    #[test]
+    fn a_drag_into_a_long_text_goes_inside() {
+        use tracedraw_core::document::{ParagraphStyle, TextAlign};
+        tracedraw_text::install();
+        if tracedraw_text::fonts().families().is_empty() {
+            return;
+        }
+        let mut app = App::headless();
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![tracedraw_core::TextSpan::new(
+                    "HEAVY TEXT LINE",
+                    "DejaVu Sans",
+                    36.0,
+                )],
+                origin: Point::ZERO,
+                frame: None,
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: None,
+            })
+            .expect("a text");
+        let b = app.doc().find_shape(id).expect("text").bounds();
+        assert!(b.width() > 3.0 * b.height(), "a long line: {b:?}");
+        // Near the left end, just inside the top edge, then down into the
+        // text and a little to the left.
+        let start = Point::new(b.x0 + 0.1 * b.width(), b.y0 + 0.1 * b.height());
+        let top_down = if b.y0 < b.center().y { 1.0 } else { -1.0 };
+        assert!(app.begin_contour(start));
+        app.drag_contour(Point::new(
+            start.x - 0.06 * b.width(),
+            start.y + top_down * 0.25 * b.height(),
+        ));
+        app.contour_drag = None;
+        assert!(matches!(
+            contour_of(&app, id),
+            Some(Effect::Contour { outside: false, .. })
+        ));
+        // And up out of it: outside.
+        assert!(app.begin_contour(start));
+        app.drag_contour(Point::new(
+            start.x + 0.06 * b.width(),
+            start.y - top_down * 0.4 * b.height(),
+        ));
+        app.contour_drag = None;
+        assert!(matches!(
+            contour_of(&app, id),
+            Some(Effect::Contour { outside: true, .. })
+        ));
     }
 
     /// #4364: a second drag moves the contour on from where the first

@@ -978,6 +978,7 @@ mod tests {
                 &ctx,
                 &mut app,
                 vec![egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, -10.0),
                     phase: egui::TouchPhase::Move,
@@ -1025,6 +1026,7 @@ mod tests {
                     ctx,
                     app,
                     vec![egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Wheel,
                         unit: egui::MouseWheelUnit::Line,
                         delta: egui::vec2(0.0, -10.0),
                         phase: egui::TouchPhase::Move,

@@ -916,7 +916,7 @@ impl Ctx {
             }
         }
         let mut layer = Layer::new(doc.ids_mut().layer(), name);
-        layer.shapes = lists.pop().unwrap_or_default();
+        layer.shapes = lists.pop().unwrap_or_default().into();
         page.layers.push(layer);
     }
 

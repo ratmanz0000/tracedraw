@@ -169,10 +169,6 @@ pub const ADVANCED_SIZES: [usize; 2] = [10_000, 50_000];
 /// Objects of the quick test's sample drawing.
 pub const SAMPLE_OBJECTS: usize = 1501;
 
-/// A redraw of the whole view that takes no longer than this feels at
-/// once: what "comfortable" means in [`Measured::comfortable_objects`].
-pub const COMFORT_SECONDS: f64 = 0.25;
-
 /// The zoom that suits a computer (Options > Tools > Zoom/Pan).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoomStyle {
@@ -218,19 +214,6 @@ impl ZoomStyle {
     }
 }
 
-/// Round `n` down to a round number of objects (500, 1 000, 2 000,
-/// 5 000, 10 000...); 0 under 500.
-fn round_objects(n: f64) -> u64 {
-    let mut best = 0;
-    let mut step = 500u64;
-    while (step as f64) <= n && step <= 10_000_000 {
-        best = step;
-        let lead = step.to_string().as_bytes()[0];
-        step = if lead == b'2' { step / 2 * 5 } else { step * 2 };
-    }
-    best
-}
-
 impl Measured {
     pub fn all_cores(&self) -> f32 {
         time_score(REF_ALL_CORES, self.all_cores_seconds)
@@ -256,24 +239,15 @@ impl Measured {
         .into_iter()
         .fold(MAX_SCORE, f32::min)
     }
-    /// About how many objects a drawing can have before a redraw of the
-    /// whole view takes longer than [`COMFORT_SECONDS`] here, from the
-    /// largest drawing timed (the advanced test's, else the sample
-    /// drawing), rounded down; 0 when nothing was timed.
-    pub fn comfortable_objects(&self) -> u64 {
-        let largest = self
-            .tasks
-            .iter()
-            .filter(|t| t.key == TASK_REDRAW && t.seconds > 0.0 && t.objects > 0)
+    /// Largest measured redraw, never an extrapolated document limit.
+    pub fn measured_redraw(&self) -> Option<(usize, f64)> {
+        self.tasks.iter()
+            .filter(|t| t.key == TASK_REDRAW && t.objects > 0
+                && t.seconds.is_finite() && t.seconds > 0.0)
             .max_by_key(|t| t.objects)
-            .map(|t| t.seconds / t.objects as f64);
-        let per_object = largest.or_else(|| {
-            (self.all_cores_seconds > 0.0).then(|| self.all_cores_seconds / SAMPLE_OBJECTS as f64)
-        });
-        match per_object {
-            Some(p) if p > 0.0 => round_objects(COMFORT_SECONDS / p),
-            _ => 0,
-        }
+            .map(|t| (t.objects, t.seconds))
+            .or_else(|| (self.all_cores_seconds.is_finite() && self.all_cores_seconds > 0.0)
+                .then_some((SAMPLE_OBJECTS, self.all_cores_seconds)))
     }
 
     /// The zoom to suggest: Light on a slow computer; else Instant,
@@ -348,9 +322,8 @@ pub fn report(m: &Measured, version: &str) -> String {
 /// The advanced test's lines of the report, in English.
 fn tasks_report(m: &Measured) -> String {
     let mut out = String::new();
-    let comfortable = m.comfortable_objects();
-    if comfortable > 0 {
-        out.push_str(&format!("\nComfortable up to about {comfortable} objects"));
+    if let Some((n, seconds)) = m.measured_redraw() {
+        out.push_str(&format!("\nFull redraw: {n} test objects in {:.1} ms (not a document limit)", seconds * 1000.0));
     }
     for t in &m.tasks {
         let name = t
@@ -787,20 +760,17 @@ mod tests {
     }
 
     #[test]
-    fn tasks_are_rated_and_objects_rounded() {
+    fn tasks_are_rated_and_redraw_is_measured() {
         assert_eq!(rating(TASK_REDRAW, 0.2), Rating::Good);
         assert_eq!(rating(TASK_REDRAW, 0.6), Rating::Fair);
         assert_eq!(rating(TASK_REDRAW, 1.5), Rating::Slow);
         assert_eq!(rating(TASK_PDF, 1.5), Rating::Fair);
         assert_eq!(rating(TASK_SAVE, 0.9), Rating::Good);
-        assert_eq!(round_objects(400.0), 0);
-        assert_eq!(round_objects(999.0), 500);
-        assert_eq!(round_objects(4_800.0), 2_000);
-        assert_eq!(round_objects(5_000.0), 5_000);
-        assert_eq!(round_objects(73_000.0), 50_000);
-        // The quick test's drawing: 1501 objects in 0.1 s, 3 750 in 0.25 s.
-        let m = sample(60.0);
-        assert_eq!(m.comfortable_objects(), 2_000);
+        let mut m = sample(60.0);
+        assert_eq!(m.measured_redraw(), Some((SAMPLE_OBJECTS, 0.1)));
+        assert!(tasks_report(&m).contains("1501 test objects in 100.0 ms"));
+        m.all_cores_seconds = f64::NAN;
+        assert_eq!(m.measured_redraw(), None);
     }
 
     /// The advanced test's tasks on a small drawing: every task, in

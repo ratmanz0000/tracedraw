@@ -802,9 +802,6 @@ impl App {
                     continue;
                 }
             }
-            if skip(s.id) {
-                continue;
-            }
             // The cheap reject first, from boxes measured once per change
             // of the drawing (#3559): `shape_hit` starts with the same
             // ask but works the box out per object per pointer move. Not
@@ -818,7 +815,9 @@ impl App {
                     }
                 }
             }
-            if self.shape_hit(s, p, tol) {
+            // A drop target may need an ancestor lookup to exclude the
+            // selection. Only ask for objects whose box reached the pointer.
+            if !skip(s.id) && self.shape_hit(s, p, tol) {
                 return Some(self.blend_end_under_steps(s, p, tol, &skip).unwrap_or(s.id));
             }
         }
@@ -1232,8 +1231,9 @@ impl App {
     /// already, or off a clip frame; then `false` (#982).
     pub fn ctrl_click_edits_clip_frame(&mut self, p: Point) -> bool {
         // While a clip frame's contents are edited, a clip frame among
-        // them is edited inside it (#4110).
-        if self.clip_frame_edit.is_some() && !self.editing_clip_contents() {
+        // them is edited inside it (#4110), as one among a symbol's
+        // objects is (#6916).
+        if self.clip_frame_edit.is_some() && !self.editing_clip_contents() && self.symbol_edit.is_none() {
             return false;
         }
         let chain = self.hit_chain(p);
@@ -3885,8 +3885,8 @@ impl App {
                 // With Alt (Alt+Shift) held: the object that would take
                 // the fill (outline), looked for only then.
                 self.drop_colour_target = if self.drop_colour.is_some() {
-                    let moving = self.selection.clone();
-                    self.hit_test_where(p, |id| moving.contains(&id))
+                    let moving = crate::app::id_membership(&self.selection);
+                    self.hit_test_where(p, |id| moving(&id))
                 } else {
                     None
                 };
@@ -5776,14 +5776,19 @@ impl App {
                     // a guideline, a line, another object's side) scales
                     // by that axis, so it stays on what it snapped to
                     // whichever way the pointer drifts along it (#2004).
+                    // The sign comes from the same diagonal: the image
+                    // mirrors (both ways) only once the pointer crosses
+                    // the anchor along it, not when it slips past one
+                    // side of a low box, which turned a line of text
+                    // upside down while it was made smaller (#6847).
                     let (w2, h2) = (w * w, h * h);
                     let s = match snapped {
-                        (true, false) => sx.abs(),
-                        (false, true) => sy.abs(),
-                        _ => (sx.abs() * w2 + sy.abs() * h2) / (w2 + h2),
+                        (true, false) => sx,
+                        (false, true) => sy,
+                        _ => (sx * w2 + sy * h2) / (w2 + h2),
                     };
-                    sx = s * sx.signum();
-                    sy = s * sy.signum();
+                    sx = s;
+                    sy = s;
                 }
                 if mods.steps && !even {
                     // Ctrl: whole steps of 100 %, so crossing the other
@@ -6067,7 +6072,11 @@ impl App {
         } else {
             self.engine.undo_label()
         } == Some(crate::text_editing::AUTOCORRECT_STEP);
-        self.finish_text();
+        if redo {
+            self.finish_text();
+        } else {
+            self.leave_text_for_undo();
+        }
         if self.doc().find_shape(te.shape).is_none() {
             return;
         }
@@ -6176,6 +6185,9 @@ impl App {
     }
 
     pub fn keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)) {
+            crate::ui::objects_docker::clear_layer_delete(ctx);
+        }
         // The pen's pressure, which the raw input hook read from this
         // frame's touch events, before the tools see the pointer (#850).
         self.pen_pressure = crate::pen::pressure(ctx);
@@ -7064,7 +7076,11 @@ impl App {
                 // the repeats of a key held down: the press that took the
                 // chosen nodes (or the last node of a curve being drawn)
                 // must not run on into the drawing itself (#1982).
-                self.delete_selection();
+                if !first_pressed(Key::Delete, Modifiers::NONE)
+                    || !crate::ui::objects_docker::delete_clicked_layers(self, ctx)
+                {
+                    self.delete_selection();
+                }
             }
         }
         if first_pressed(Key::Delete, cmd)

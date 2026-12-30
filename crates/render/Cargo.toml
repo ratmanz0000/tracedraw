@@ -19,5 +19,5 @@ png = "0.18"
 flate2 = "1.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-vello-extreme = { path = "../../vendor/vello-extreme", default-features = false, features = ["wgpu30", "vulkan", "gles"], optional = true }
-pollster = { version = "0.4", optional = true }
+vello-extreme = { path = "../../vendor/vello-extreme", default-features = false, features = ["tracedraw-gpu"], optional = true }
+pollster = { version = "1", optional = true }

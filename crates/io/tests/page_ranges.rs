@@ -105,7 +105,7 @@ fn range_output_keeps_missing_blend_endpoints_out_of_svg_and_pdf() {
 
     fn pixels(size: Size, shapes: Vec<Shape>) -> Vec<u8> {
         let mut page = Document::new("readback", size);
-        page.pages[0].layers[0].shapes = shapes;
+        page.pages[0].layers[0].shapes = shapes.into();
         tracedraw_render::render_page_image(&page, page.pages[0].id, 50.8)
             .expect("readback image")
             .data()

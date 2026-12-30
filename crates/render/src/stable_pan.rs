@@ -5,6 +5,35 @@ use lru::LruCache;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use tiny_skia::IntRect;
 
+fn tile_workers(visible: bool, jobs: usize, available: usize) -> usize {
+    if !visible {
+        // Only use spare capacity for speculative strips.
+        return jobs.div_ceil(6).clamp(1, 3).min((available / 3).max(1));
+    }
+    if jobs < 3 { return 1; }
+    // Leave space for UI and compositing. The shared admission controller
+    // and scratch-memory reservation can further reduce this request.
+    let cap = available.saturating_sub(1).clamp(2, 12).min(available.max(1));
+    // One exposed 4K edge is typically 8-16 tiles. Split the
+    // latency-sensitive first row across workers before the next
+    // camera sample arrives. Speculative work uses a smaller cap.
+    jobs.div_ceil(2).min(8).max(jobs.div_ceil(3)).min(cap)
+}
+
+fn tile_order(start: work_queue::Start, jobs: usize, columns: i64, base: [i64; 2]) -> Vec<usize> {
+    let work_queue::Start::Near([x, y]) = start else { return Vec::new() };
+    if jobs > 4096 { return Vec::new(); }
+    let mut order: Vec<_> = (0..jobs).collect();
+    let cx = (i64::from(x) - base[0]).div_euclid(SIDE);
+    let cy = (i64::from(y) - base[1]).div_euclid(SIDE);
+    order.sort_unstable_by_key(|&i| {
+        let dx = i as i64 % columns - cx;
+        let dy = i as i64 / columns - cy;
+        (dx * dx + dy * dy, i)
+    });
+    order
+}
+
 const SIDE: i64 = 256;
 const KEEP: usize = 64;
 const MAX_REQUEST_PIXELS: u64 = 8 * 1024 * 1024;
@@ -42,22 +71,25 @@ struct Tile {
     reserve: bool,
 }
 
-pub(super) struct Cache(Mutex<LruCache<Key, Tile>>);
+pub(super) struct Cache(Mutex<LruCache<Key, Tile>>, pub(super) std::sync::atomic::AtomicBool);
 
 impl Default for Cache {
     fn default() -> Self {
-        Self(Mutex::new(LruCache::unbounded()))
+        Self(Mutex::new(LruCache::unbounded()), Default::default())
     }
 }
 
-// Up to four visible grids. Spend at most 1/32 of available memory on
-// extra tiles, bounded to another 16 MiB per prepared page.
+// Leave space for the incoming edge even on a single large grid.
+// Extra storage is bounded by 1/32 of available memory and 32 MiB.
 fn tile_limit(visible: usize, multiple_scales: bool, available: Option<usize>) -> usize {
-    if !multiple_scales || !cfg!(target_pointer_width = "64") {
+    if (!multiple_scales && visible < KEEP / 2) || !cfg!(target_pointer_width = "64") {
         return KEEP;
     }
     let extra = available.unwrap_or(0) / 32 / (SIDE as usize * SIDE as usize * 4);
-    visible.saturating_mul(4).clamp(KEEP, KEEP + extra.min(KEEP))
+    let target = visible.saturating_add(32).max(if multiple_scales {
+        visible.saturating_mul(4).min(2 * KEEP)
+    } else { KEEP });
+    target.clamp(KEEP, KEEP + extra.min(2 * KEEP))
 }
 
 impl Cache {
@@ -199,25 +231,34 @@ impl Cache {
         let rows = (bottom - ys + SIDE - 1) / SIDE;
         let jobs = usize::try_from(columns.checked_mul(rows)?).ok()?;
         let visible = viewport.is_some_and(|[l, t, r, b]| left < r && right > l && top < b && bottom > t);
-        let key_at = |i: usize| Key {
-            x: xs + (i as i64 % columns) * SIDE,
-            y: ys + (i as i64 / columns) * SIDE,
-            zoom: v.zoom.to_bits(),
-            margin,
-            flags,
-            quality,
-            smooth_bitmaps: opts.smooth_bitmaps,
+        let order = tile_order(start, jobs, columns, [xs + origin[0], ys + origin[1]]);
+        let key_at = |index: usize| {
+            let i = order.get(index).copied().unwrap_or(index);
+            Key {
+                x: xs + (i as i64 % columns) * SIDE,
+                y: ys + (i as i64 / columns) * SIDE,
+                zoom: v.zoom.to_bits(),
+                margin,
+                flags,
+                quality,
+                smooth_bitmaps: opts.smooth_bitmaps,
+            }
         };
         let limit = if let Some([l, t, r, b]) = viewport {
             let span = |a: i64, b: i64| (b - 1).div_euclid(SIDE) - a.div_euclid(SIDE) + 1;
             let count = usize::try_from(span(l, r) * span(t, b)).ok()?;
             let multiple = self.0.lock().ok()?.iter().any(|(k, _)| k.zoom != v.zoom.to_bits());
-            let available = if multiple && count > KEEP / 4 {
+            let expanded = self.1.load(std::sync::atomic::Ordering::Relaxed);
+            let available = if (expanded && count >= KEEP / 2) || (multiple && count > KEEP / 4) {
                 super::image_cache::system_budget_recent().map(|(ram, commit, _)| ram.min(commit))
             } else {
                 None
             };
-            tile_limit(count, multiple, available)
+            if expanded {
+                tile_limit(count, multiple, available)
+            } else {
+                tile_limit(count.min(KEEP / 2), multiple, available).min(2 * KEEP)
+            }
         } else {
             KEEP
         };
@@ -295,9 +336,8 @@ impl Cache {
         if jobs == 0 {
             return (!super::is_cancelled(Some(cancel))).then_some(());
         }
-        // Leave SMT siblings available for the interface. A small window or
-        // an offscreen reserve does not need a second worker.
-        let workers = if visible && jobs >= 4 { work_queue::limit().min(2) } else { 1 };
+        // Leave SMT siblings available for the interface. Adjust the batch to free CPU slots.
+        let workers = tile_workers(visible, jobs, work_queue::available());
         let side = SIDE as u32 + 2 * margin;
         let scratch = super::render_memory::surface_bytes(side, side)?
             .checked_mul(2)?;
@@ -324,7 +364,12 @@ impl Cache {
                 let painted = paint(&tile)?;
                 let tile = Arc::new(if margin == 0 { painted } else { painted.clone_rect(center)? });
                 let mut entries = self.0.lock().ok()?;
+                // A finished tile remains valid for this prepared page even
+                // if the camera moved. Never evict newer work for it.
                 if super::is_cancelled(Some(cancel)) {
+                    if entries.len() < limit && !entries.contains(&key) {
+                        entries.put(key, Tile { pixels: tile, reserve: true });
+                    }
                     return None;
                 }
                 let reserve = viewport.is_some() && !protected(&key);
@@ -375,7 +420,7 @@ mod tests {
         if cfg!(target_pointer_width = "64") {
             assert_eq!(tile_limit(24, true, Some(128 << 20)), 80);
             assert_eq!(tile_limit(24, true, Some(512 << 20)), 96);
-            assert_eq!(tile_limit(200, true, Some(usize::MAX)), 128);
+            assert_eq!(tile_limit(200, true, Some(usize::MAX)), 192);
         }
     }
 
@@ -428,6 +473,39 @@ mod tests {
 
     fn paint(opts: &RenderOptions) -> Option<Pixmap> {
         Pixmap::new(opts.width, opts.height)
+    }
+
+    #[test]
+    fn camera_cancel_keeps_completed_pixels_without_publishing_the_old_view() {
+        let opts = sheet(1);
+        let cache = Cache::default();
+        let cancel = AtomicBool::new(false);
+        let viewport = [0, 0, opts.width, opts.height];
+        let result = cache.visit(&opts, viewport, 0, &cancel, Some(viewport),
+            work_queue::Start::Parallel, |tile| {
+                let image = paint(tile)?;
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(image)
+            }, |_, _, _| panic!("cancelled view was published"));
+        assert!(result.is_none());
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut hits = 0;
+        cache.visit(&opts, viewport, 0, &cancel, Some(viewport),
+            work_queue::Start::Parallel, |_| panic!("duplicate paint"),
+            |_, _, _| { hits += 1; Some(()) }).unwrap();
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn speculative_work_stays_below_the_free_worker_count() {
+        for free in 1..=16 {
+            for jobs in 1..=128 {
+                let warm = tile_workers(false, jobs, free);
+                assert!((1..=3).contains(&warm));
+                assert!(warm <= (free / 3).max(1));
+                assert!(tile_workers(true, jobs, free) <= free);
+            }
+        }
     }
 
     #[test]
@@ -616,5 +694,35 @@ mod tests {
         assert!(cache.contains_at(&opts, [0, 0], 0));
         assert!(cache.contains_at(&opts, [viewport[2] - 1, 0], 0));
         assert!(!cache.contains_at(&opts, [viewport[2], 0], 0));
+    }
+}
+
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    #[test]
+    fn cursor_first_keeps_every_tile_once() {
+        let mut order = tile_order(work_queue::Start::Near([510, 270]), 12, 4, [-10, 0]);
+        assert_eq!(order[0], 6);
+        order.sort_unstable();
+        assert_eq!(order, (0..12).collect::<Vec<_>>());
+    }
+    #[test]
+    fn viewport_parallelism_is_bounded() {
+        assert_eq!(tile_workers(false, 128, 16), 3);
+        assert_eq!(tile_workers(false, 24, 2), 1);
+        assert_eq!(tile_workers(true, 3, 4), 2);
+        assert_eq!(tile_limit(135, false, None), KEEP);
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(tile_limit(135, false, Some(1 << 30)), 167);
+        }
+        assert_eq!(tile_workers(true, 128, 1), 1);
+        assert_eq!(tile_workers(true, 128, 8), 7);
+        assert_eq!(tile_workers(true, 128, 16), 12);
+        assert_eq!(tile_workers(true, 4, 8), 2);
+        assert_eq!(tile_workers(true, 12, 8), 6);
+        assert_eq!(tile_workers(true, 24, 8), 7);
+        assert_eq!(tile_workers(false, 24, 8), 2);
     }
 }

@@ -437,6 +437,13 @@ pub fn root(app: &mut App, ui: &mut Ui) {
     app.advance_drop_queue();
     keynav::end_frame(ui.ctx());
     tab_focus::end(ui.ctx());
+    // A font or size previewed by a list that was not drawn this frame
+    // (the bar showing it went away) goes back; it stayed on the text
+    // and the next steps went into the preview (#7035).
+    if app.live_font.is_some() && !std::mem::take(&mut app.live_font_seen) {
+        app.end_font_preview();
+    }
+    app.live_font_seen = false;
     // The steps a number field made one after another are one undo step.
     let time = ui.ctx().input(|i| i.time);
     app.step_merge_end(steps, time);
@@ -612,6 +619,12 @@ fn root_frame(app: &mut App, ui: &mut Ui) {
             app.request_exit();
         }
         if app.quit_now {
+            // On Android the window does not close: the activity
+            // finishes instead, once (#7031).
+            #[cfg(target_os = "android")]
+            if !std::mem::replace(&mut app.quit_sent, true) {
+                crate::android::ending::finish();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -1507,7 +1520,7 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     // Smooth zoom off (or Light zoom on) a notch zooms at
                     // once.
                     if zoom_now_notches != 0.0 {
-                        app.view.zoom_at(anchor, step.powf(zoom_now_notches));
+                        app.zoom_glide.jump(&mut app.view, anchor, step.powf(zoom_now_notches));
                     }
                     if zoom_glide_notches != 0.0 {
                         // Light zoom: no glide, one jump a notch.
@@ -1522,7 +1535,8 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
                     }
                 }
             } else if mods.ctrl && notches != 0.0 {
-                app.view.zoom_at(anchor, zoom_factor);
+                app.zoom_glide.stop();
+                app.zoom_glide.jump(&mut app.view, anchor, zoom_factor);
             } else if scroll != egui::Vec2::ZERO {
                 // Shift+wheel sideways; a system (Windows) that sends it
                 // sideways already is not turned back up and down (#4114).
@@ -1538,6 +1552,16 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     if app.zoom_glide.active() {
         let dt = ui.input(|i| i.stable_dt);
         app.zoom_glide.follow(&app.view);
+        // A complete, pixel-aligned cached landing needs no scaled frames.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(target) = app.zoom_glide.target_view() {
+            if app.text_edit.is_none() && app.raster.borrow().exact_zoom_ready(
+                &target, app.page, app.engine.revision(), ui.ctx().pixels_per_point(),
+            ) {
+                app.view = target;
+                app.zoom_glide.stop();
+            }
+        }
         let f = app.zoom_glide.advance(dt);
         if f != 1.0 {
             app.view.zoom_at(app.zoom_glide.anchor(), f);
@@ -1547,6 +1571,10 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     }
     // A flick's slide (Pan inertia, #831).
     app.pan_inertia_tick(ui.ctx());
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::pan_bench::enabled() {
+        crate::pan_bench::drive(ui.ctx(), canvas_rect, app.page_rect(), &mut app.view);
+    }
     let mods = ui.input(|i| i.modifiers);
 
     // Two fingers on a touch screen pan (and pinch zooms, above):
@@ -1608,6 +1636,9 @@ pub(crate) fn drawing_window(app: &mut App, ui: &mut Ui, full: egui::Rect) {
     }
     app.perspective_tick();
 
+    // Drag, touch and inertia can all pan after the wheel advanced.
+    // Submit the landing for this camera, not last frame's viewport.
+    app.zoom_glide.follow(&app.view);
     canvas::draw_canvas(app, &painter, canvas_rect);
     crate::plugins::draw_canvas_tool(app, &painter, &response);
     canvas::draw_guides(app, &painter, canvas_rect);

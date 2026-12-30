@@ -1714,7 +1714,7 @@ pub struct Settings {
     /// Options > Tools > Curves.
     #[serde(default)]
     pub curves: crate::prefs::CurvePrefs,
-    /// Text > Show Text Frames: paragraph text frames show as dashed
+    /// Options > Text > Show Text Frames: paragraph text frames show as dashed
     /// lines (else only the selected ones).
     #[serde(default = "default_true")]
     pub show_text_frames: bool,

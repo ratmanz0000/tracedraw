@@ -71,7 +71,7 @@ fn doc_with(pages: usize, per_page: usize, nest: usize) -> tracedraw_core::Docum
             let g = Shape::new(ids.shape(), ShapeKind::Group { children: shapes });
             shapes = vec![g];
         }
-        doc.pages[p].layers[0].shapes = shapes;
+        doc.pages[p].layers[0].shapes = shapes.into();
     }
     doc.set_ids(ids);
     doc

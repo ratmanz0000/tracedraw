@@ -1420,6 +1420,7 @@ impl App {
             let reach = self
                 .doc()
                 .find_shape(*id)
+                .filter(|_| !self.wireframe)
                 .map(|s| crate::interaction::outline_reach(s, t))
                 .unwrap_or(0.0);
             // Measured on the page, as the nodes are.
@@ -1454,7 +1455,11 @@ impl App {
             else {
                 continue;
             };
-            let reach = crate::interaction::outline_reach(s, parent * s.transform);
+            let reach = if self.wireframe {
+                0.0
+            } else {
+                crate::interaction::outline_reach(s, parent * s.transform)
+            };
             if let Some((_, _, d)) = nodes::nearest_segment(&((parent * s.transform) * path), p) {
                 if d <= tol + reach {
                     return Some(id);

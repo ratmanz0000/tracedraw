@@ -8,7 +8,7 @@ use crate::i18n::tr;
 use crate::tracecut::{ToolId, TraceCutState, WeedClick};
 use crate::tracecut_send::{Destination, CAN_SEND};
 use crate::ui::tips::RichTip;
-use crate::ui::tracecut::{length, row};
+use crate::ui::tracecut::{choice, length, number, row};
 use egui::Ui;
 use tracedraw_tracecut::cnc::{self, CncSpec, Lead, Milling, Ramp, Side, Zero};
 use tracedraw_tracecut::laser::{self, Firmware, GroupBy, Mode};
@@ -30,46 +30,11 @@ pub enum Action {
     LaserDxf,
 }
 
-/// A plain number field.
-fn number(ui: &mut Ui, v: &mut f64, range: (f64, f64), decimals: usize, tip: &str) {
-    let mut x = *v;
-    let r = ui
-        .add_sized(
-            [110.0, 22.0],
-            crate::ui::field::NumField::new(&mut x)
-                .range(range.0..=range.1)
-                .max_decimals(decimals),
-        )
-        .rich_tip(crate::ui::tips::keyed(tip));
-    if r.changed() && x.is_finite() {
-        *v = x.clamp(range.0, range.1);
-    }
-}
-
 /// A whole-number field.
 fn count(ui: &mut Ui, v: &mut u32, range: (u32, u32), tip: &str) {
     let mut x = f64::from(*v);
     number(ui, &mut x, (f64::from(range.0), f64::from(range.1)), 0, tip);
     *v = x.round().clamp(f64::from(range.0), f64::from(range.1)) as u32;
-}
-
-/// A list of `options`, each named by its i18n key.
-fn choice<T: PartialEq + Copy>(ui: &mut Ui, id: &str, v: &mut T, options: &[(T, &str)], tip: &str) {
-    let shown = options
-        .iter()
-        .find(|(o, _)| o == v)
-        .map(|(_, k)| tr(k))
-        .unwrap_or_default();
-    crate::ui::keynav::ComboBox::from_id_salt(("tracecut", id))
-        .selected_text(shown)
-        .width(200.0)
-        .show_ui(ui, |ui| {
-            for (o, k) in options {
-                ui.selectable_value(v, *o, tr(k));
-            }
-        })
-        .response
-        .rich_tip(crate::ui::tips::keyed(tip));
 }
 
 /// A check box with its tip.

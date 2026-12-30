@@ -14,6 +14,7 @@
 //! it was made from, both ways, and a border whose curves stray is fitted
 //! again more strictly, until it does not.
 
+use crate::trace_smooth::eased;
 use tracedraw_core::geometry::{BezPath, CubicBez, ParamCurve, ParamCurveDeriv, Point, Vec2};
 
 /// How a border is fitted faithfully. Lengths are in pixels of the
@@ -98,7 +99,7 @@ fn refine(mids: &[Point], closed: bool, pic: &Picture, k: f64) -> Vec<Point> {
     if n < 6 || pic.w < 2 || pic.h < 2 || pic.colors.len() != pic.w * pic.h {
         return mids.to_vec();
     }
-    let light = smooth(mids, 2, closed);
+    let light = eased(mids, 2, closed);
     // The way across the border at each point, towards its `b` side.
     let across: Vec<Vec2> = (0..n)
         .map(|i| {
@@ -323,35 +324,6 @@ fn unit(v: Vec2) -> Vec2 {
 
 fn angle(a: Vec2, b: Vec2) -> f64 {
     a.cross(b).atan2(a.dot(b))
-}
-
-/// `pts` blurred along the border by `passes` rounds of quarter, half,
-/// quarter; an open border keeps its two ends.
-fn smooth(pts: &[Point], passes: usize, closed: bool) -> Vec<Point> {
-    let n = pts.len();
-    let mut cur = pts.to_vec();
-    if n < 3 {
-        return cur;
-    }
-    let mut prev = cur.clone();
-    for _ in 0..passes {
-        std::mem::swap(&mut cur, &mut prev);
-        for i in 0..n {
-            let (a, c) = if closed {
-                (prev[(i + n - 1) % n], prev[(i + 1) % n])
-            } else if i == 0 || i == n - 1 {
-                cur[i] = prev[i];
-                continue;
-            } else {
-                (prev[i - 1], prev[i + 1])
-            };
-            cur[i] = Point::new(
-                (a.x + 2.0 * prev[i].x + c.x) / 4.0,
-                (a.y + 2.0 * prev[i].y + c.y) / 4.0,
-            );
-        }
-    }
-    cur
 }
 
 /// The points of a border and the walks along it.
@@ -2141,7 +2113,7 @@ fn attempt(mids: &[Point], closed: bool, f: &Faithful) -> Option<(BezPath, u8, f
     let n = mids.len();
     let sigma = (0.5 * f.k).max(0.7);
     let passes = ((2.0 * sigma * sigma).round() as usize).max(1);
-    let light = smooth(mids, passes, closed);
+    let light = eased(mids, passes, closed);
     let mut total = 0.0;
     for i in 1..n {
         total += (light[i] - light[i - 1]).hypot();
@@ -2486,7 +2458,7 @@ pub(crate) fn fit(
     }
     // The border itself: its points, lightly smoothed, joined by the
     // straight pieces that stay within a third of a point of them.
-    let mut light = smooth(&mids, 1, closed);
+    let mut light = eased(&mids, 1, closed);
     if closed {
         light.push(light[0]);
     } else {

@@ -300,6 +300,8 @@ mod printers;
 mod win_print;
 mod qr;
 mod quick_commands;
+#[cfg(not(target_arch = "wasm32"))]
+mod pan_bench;
 mod raster;
 mod recognize;
 mod recovery;
@@ -324,6 +326,8 @@ mod shadow_tool;
 mod shadow_split_tests;
 mod shape_builder;
 mod shape_tool;
+#[cfg(test)]
+mod crossing_curves_tests;
 #[cfg(test)]
 mod shaping_tests;
 mod shelf;
@@ -1520,3 +1524,11 @@ impl eframe::App for Shell {
         }
     }
 }
+
+/// Fork label shared by the native and egui splash screens and About.
+pub(crate) const EXTREME_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR"),
+    " Экстрим / 39",
+);

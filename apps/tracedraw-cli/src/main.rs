@@ -410,11 +410,11 @@ fn read_document(
         let mut ids = doc.ids().clone();
         for (i, (shapes, size)) in pages.into_iter().enumerate() {
             if i == 0 {
-                doc.pages[0].layers[0].shapes = shapes;
+                doc.pages[0].layers[0].shapes = shapes.into();
                 continue;
             }
             let mut layer = tracedraw_core::Layer::new(ids.layer(), "Layer 1");
-            layer.shapes = shapes;
+            layer.shapes = shapes.into();
             doc.pages.push(tracedraw_core::Page {
                 id: ids.page(),
                 name: format!("Page {}", i + 1),
@@ -434,7 +434,7 @@ fn read_document(
             eprintln!("warning: {w}");
         }
         let mut doc = tracedraw_core::Document::new("psd", imported.size);
-        doc.pages[0].layers[0].shapes = imported.shapes;
+        doc.pages[0].layers[0].shapes = imported.shapes.into();
         Ok((doc, None))
     } else if lower.ends_with(".emf") || lower.ends_with(".wmf") {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -509,7 +509,7 @@ fn read_document(
         let imported =
             tracedraw_io::svg_import::parse(&text, &mut tracedraw_core::id::IdSource::default())?;
         let mut doc = tracedraw_core::Document::new("svg", imported.size);
-        doc.pages[0].layers[0].shapes = imported.shapes;
+        doc.pages[0].layers[0].shapes = imported.shapes.into();
         Ok((doc, None))
     } else {
         tracedraw_io::load_native(path)
@@ -1001,6 +1001,10 @@ fn main() -> ExitCode {
                             // text as paragraph frames, off by default (#1698).
                             paragraph_frames: std::env::var("TRACEDRAW_CDR_PARAGRAPH_FRAMES")
                                 .is_ok_and(|v| v.trim() == "1"),
+                            // TRACEDRAW_CDR_UNITS=in names inches as the
+                            // drawing's units (#6868); millimetres otherwise.
+                            inches: std::env::var("TRACEDRAW_CDR_UNITS")
+                                .is_ok_and(|v| v.trim() == "in"),
                             inner_shadow_picture: Some(tracedraw_io::inner_shadow_picture),
                             // Drop shadows go out as pictures beneath
                             // their objects (#1031).

@@ -58,7 +58,7 @@ fn check_outline(gradient: bool, arrowheads: bool) {
 
     let mut doc = Document::new("Outline path", Size::new(80.0, 80.0));
     let page = doc.pages[0].id;
-    doc.pages[0].layers[0].shapes = vec![shape];
+    doc.pages[0].layers[0].shapes = vec![shape].into();
 
     for anti_alias in [false, true] {
         for (start, end) in [(0, 80), (0, 40), (40, 80)] {

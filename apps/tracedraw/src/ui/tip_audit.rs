@@ -9,7 +9,7 @@
 use super::root;
 use crate::app::{App, DockerTab};
 use crate::tools::Tool;
-use egui::{Context, Event, Id, Order, Pos2, RawInput, Rect, WidgetType};
+use egui::{Context, Event, Id, Order, Pos2, RawInput, Rect, Role};
 use std::collections::BTreeSet;
 use tracedraw_core::geometry::{Point, Rect as MmRect};
 use tracedraw_core::ShapeKind;
@@ -123,7 +123,7 @@ fn controls(
             for r in rects {
                 let info = w.info(r.id);
                 let label = info.and_then(|i| i.label.clone()).unwrap_or_default();
-                let kind = info.map(|i| i.typ).unwrap_or(WidgetType::Other);
+                let kind = info.map(|i| i.role).unwrap_or(Role::Unknown);
                 if !label.is_empty() {
                     texts.push((r.rect, label.clone()));
                 }
@@ -144,13 +144,13 @@ fn controls(
                 }
                 // A link or other text that reads as what it does, and
                 // the menu bar's titles, name themselves.
-                if kind == WidgetType::Label && !label.is_empty() {
+                if kind == Role::Label && !label.is_empty() {
                     continue;
                 }
                 // A window's title bar and resize corner are not controls,
                 // and its close cross is the toolkit's own.
-                if matches!(kind, WidgetType::Window | WidgetType::ResizeHandle)
-                    || (kind == WidgetType::Button && label == "Close window")
+                if matches!(kind, Role::Window | Role::Splitter)
+                    || (kind == Role::Button && label == "Close window")
                 {
                     continue;
                 }

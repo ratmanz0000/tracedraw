@@ -24,8 +24,7 @@ pub mod vg_catalog;
 
 use crate::app::App;
 use boa_engine::{
-    js_string, native_function::NativeFunction, object::ObjectInitializer, Context, JsData,
-    JsResult, JsValue, Source,
+    js_string, native_function::NativeFunction, Context, JsResult, JsValue, Source,
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -132,13 +131,6 @@ fn renumber_children(s: &mut Shape, next: &mut dyn FnMut() -> ShapeId) {
         _ => {}
     }
 }
-
-impl boa_engine::gc::Finalize for Host {}
-// The host holds no garbage-collected values.
-unsafe impl boa_engine::gc::Trace for Host {
-    boa_engine::gc::empty_trace!();
-}
-impl JsData for Host {}
 
 /// What both object models share: the call into the host and printing.
 const COMMON: &str = r#"
@@ -625,8 +617,6 @@ fn evaluate_with(
     }
     ctx.insert_data(Host(RefCell::new(inner)));
     let dispatcher = NativeFunction::from_fn_ptr(dispatch);
-    let global = ObjectInitializer::new(&mut ctx).build();
-    let _ = global;
     ctx.register_global_callable(js_string!("__td"), 2, dispatcher)
         .map_err(|e| e.to_string())?;
     if let Some(input) = input {
@@ -948,7 +938,7 @@ impl PointerFormatter {
             .map_err(|e| e.to_string())?;
         let wrapper = format!("((tool) => {{ if (typeof tool.onPointer !== 'function') throw Error('Missing onPointer'); return event => tool.onPointer(event, __pointerState); }})({PLUGIN_CANVAS_TOOLS}[{index}])");
         let callback = ctx.eval(Source::from_bytes(&wrapper)).map_err(|e| e.to_string())?
-            .as_callable().cloned().ok_or("invalid pointer formatter")?;
+            .as_callable().ok_or("invalid pointer formatter")?;
         Ok(Self { callback, context: RefCell::new(ctx) })
     }
 
@@ -1210,12 +1200,6 @@ struct DebugState {
 }
 
 struct DebugHandle(std::rc::Rc<DebugState>);
-impl boa_engine::gc::Finalize for DebugHandle {}
-// The debugger state holds no garbage-collected values.
-unsafe impl boa_engine::gc::Trace for DebugHandle {
-    boa_engine::gc::empty_trace!();
-}
-impl JsData for DebugHandle {}
 
 fn debug_state(ctx: &Context) -> Option<std::rc::Rc<DebugState>> {
     ctx.get_data::<DebugHandle>().map(|h| h.0.clone())
@@ -1251,7 +1235,7 @@ fn debug_pause(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         return Ok(JsValue::undefined());
     };
     let line = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
-    let evaluate = args.get(1).and_then(|v| v.as_callable()).cloned();
+    let evaluate = args.get(1).and_then(JsValue::as_callable);
     let output = ctx
         .get_data::<Host>()
         .map(|h| h.0.borrow_mut().output.drain(..).collect())

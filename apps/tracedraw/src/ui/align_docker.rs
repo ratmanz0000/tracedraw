@@ -1156,6 +1156,7 @@ mod tests {
         let notch = |app: &mut App, at: Pos2| {
             frame(app, vec![Event::PointerMoved(at)], true);
             let turn = Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Line,
                 delta: Vec2::new(0.0, 1.0),
                 phase: egui::TouchPhase::Move,

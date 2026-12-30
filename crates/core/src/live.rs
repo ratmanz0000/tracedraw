@@ -3889,9 +3889,35 @@ fn group_area(shape: &Shape) -> BezPath {
     let ShapeKind::Group { children } = &shape.kind else {
         return shape.local_path();
     };
-    let parts: Vec<(BezPath, crate::shaping::FillRule)> =
-        children.iter().map(|c| (opaque_or_page_path(c), area_rule(c))).collect();
+    let parts: Vec<(BezPath, crate::shaping::FillRule)> = children
+        .iter()
+        .filter(|c| !is_open_curve(c))
+        .map(|c| (opaque_or_page_path(c), area_rule(c)))
+        .collect();
     crate::shaping::weld_all(&parts)
+}
+
+/// A curve left open, with an end that meets no other: it covers no
+/// area, and its contour is a band round its line (#2577).
+fn is_open_curve(shape: &Shape) -> bool {
+    matches!(shape.kind, ShapeKind::Path { closed: false, .. }) && {
+        let path = shape.local_path();
+        !path.elements().iter().any(|e| matches!(e, PathEl::ClosePath)) && has_loose_end(&path)
+    }
+}
+
+/// The open curves among a group's objects, in the group's space. In a
+/// group they were read as areas, each closed by a straight line from
+/// end to end, and the group's contour ran along those lines (#7058).
+fn group_open_curves(shape: &Shape) -> Vec<BezPath> {
+    let ShapeKind::Group { children } = &shape.kind else {
+        return Vec::new();
+    };
+    children
+        .iter()
+        .filter(|c| is_open_curve(c))
+        .map(Shape::page_path)
+        .collect()
 }
 
 /// The outline of a picture with transparency: round its opaque pixels
@@ -3921,8 +3947,9 @@ fn contour_paths(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParam
         return Vec::new();
     };
     // A group's objects supply one even-odd area (#3245).
+    let group = matches!(shape.kind, ShapeKind::Group { .. });
     let alpha = opaque_area(shape);
-    let (base, rule) = if matches!(shape.kind, ShapeKind::Group { .. }) {
+    let (base, rule) = if group {
         (to_page * group_area(shape), crate::shaping::FillRule::EvenOdd)
     } else if let Some(a) = alpha {
         (to_page * a, crate::shaping::FillRule::EvenOdd)
@@ -3949,9 +3976,31 @@ fn contour_paths(shape: &Shape, rule: crate::shaping::FillRule, p: &ContourParam
         && has_loose_end(&base);
     // Each step is kept within a tenth of its distance from the step
     // before it, so close steps don't waver into each other (#5351).
-    let step_path = |d: f64, gap: f64| {
+    // A group's open curves each give their band, welded with the step
+    // round what its closed objects cover (#7058).
+    let lines: Vec<BezPath> = if group {
+        group_open_curves(shape)
+            .into_iter()
+            .map(|line| to_page * line)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let step_path = |d: f64, gap: f64| -> BezPath {
         if open {
             crate::shaping::open_offset_band(&base, d, p.corners)
+        } else if !lines.is_empty() {
+            let even_odd = crate::shaping::FillRule::EvenOdd;
+            let mut parts: Vec<(BezPath, crate::shaping::FillRule)> = lines
+                .iter()
+                .map(|l| (crate::shaping::open_offset_band(l, d, p.corners), even_odd))
+                .collect();
+            if !base.elements().is_empty() {
+                let area = crate::shaping::offset_step(&base, sign * d, gap, p.corners, rule);
+                parts.push((area, even_odd));
+            }
+            parts.retain(|(q, _)| !q.elements().is_empty());
+            crate::shaping::weld_all(&parts)
         } else {
             crate::shaping::offset_step(&base, sign * d, gap, p.corners, rule)
         }
@@ -5012,7 +5061,51 @@ pub fn carry_effects<'a>(effects: impl IntoIterator<Item = &'a mut Effect>, t: A
     // A turn and an even scale, or that and a mirror.
     let similar = (near(a, d) && near(b, -c)) || (near(a, -d) && near(b, c));
     let mirrors = a * d - b * c < 0.0;
+    // The way a mirror turns a direction on the page: mirrored as the
+    // object is, its length kept. An even mirror (with a turn or not)
+    // takes it along whole; a stretch through a mirror flips the sides
+    // it flips.
+    let mirrored = |v: Vec2| -> Vec2 {
+        if !mirrors {
+            return v;
+        }
+        let w = if similar {
+            Vec2::new(a * v.x + c * v.y, b * v.x + d * v.y) / scale
+        } else if near(b, 0.0) && near(c, 0.0) {
+            Vec2::new(v.x * a.signum(), v.y * d.signum())
+        } else {
+            v
+        };
+        if w.x.is_finite() && w.y.is_finite() {
+            w
+        } else {
+            v
+        }
+    };
     for e in effects {
+        match e {
+            // A mirrored object casts its block shadow, and runs its
+            // extrusion, the mirrored way: the whole of what it draws is
+            // the mirror image, in the same place. Left as they were, the
+            // body stayed on its old side of the mirrored object, so the
+            // whole moved aside by the body's reach (#7081).
+            Effect::BlockShadow { offset, .. } => *offset = mirrored(*offset),
+            Effect::Extrude {
+                depth,
+                vanishing,
+                on_object,
+                ..
+            } => {
+                *depth = mirrored(*depth);
+                if let (true, false, Some(v)) = (mirrors, *on_object, vanishing.as_mut()) {
+                    let p = t * *v;
+                    if p.x.is_finite() && p.y.is_finite() {
+                        *v = p;
+                    }
+                }
+            }
+            _ => {}
+        }
         if let Effect::Symmetry { center, angle, .. } = e {
             let p = t * *center;
             if !(p.x.is_finite() && p.y.is_finite()) {
@@ -7430,6 +7523,66 @@ mod tests {
         // Cut straight at the ends: nothing past the start along the
         // curve's way out of it.
         assert!(!winds(Point::new(-1.5, -3.0)));
+    }
+
+    /// #7058: the contour of a group of open curves is a band round each
+    /// curve, as for one open curve, with no straight line from one open
+    /// end to the other.
+    #[test]
+    fn a_group_of_open_curves_contours_into_bands() {
+        use crate::geometry::Shape as _;
+        // The two halves of a face: arcs that bulge left and right.
+        let half = |id: u64, side: f64| {
+            let mut path = BezPath::new();
+            path.move_to((side * 2.0, 0.0));
+            path.curve_to((side * 30.0, 10.0), (side * 30.0, 50.0), (side * 2.0, 60.0));
+            let mut s = Shape::new(
+                crate::ShapeId(id),
+                ShapeKind::Path {
+                    path,
+                    closed: false,
+                },
+            );
+            s.fill = Fill::None;
+            s
+        };
+        let mut group = Shape::new(
+            crate::ShapeId(3),
+            ShapeKind::Group {
+                children: vec![half(1, -1.0), half(2, 1.0)],
+            },
+        );
+        group.effects.push(Effect::Contour {
+            steps: 1,
+            offset: 3.0,
+            outside: true,
+            to_center: false,
+            both: false,
+            fill_to: Color::WHITE,
+            outline_to: None,
+            fill_end_to: None,
+            color_blend: 0,
+            corners: Some(crate::shaping::Join::Round),
+            accel_objects: 0.0,
+            accel_colors: 0.0,
+        });
+        let ev = evaluate(&group);
+        assert_eq!(ev.below.len(), 1);
+        let step = ev.below[0].local_path();
+        let winds = |q: Point| step.winding(q) % 2 != 0;
+        // Round each curve: 3 mm to either side of where it bulges most.
+        for side in [-1.0, 1.0] {
+            let on = Point::new(side * 23.0, 30.0);
+            assert!(winds(on), "on the curve");
+            assert!(winds(on + Vec2::new(2.0, 0.0)) && winds(on - Vec2::new(2.0, 0.0)));
+            assert!(!winds(on + Vec2::new(side * 5.0, 0.0)), "past the band");
+            // Not the area between the curve and the line from end to
+            // end: halfway to that line is outside.
+            assert!(!winds(Point::new(side * 12.0, 30.0)), "inside the bulge");
+        }
+        // The bands and nothing else: far less than the two half faces.
+        let area = crate::shaping::filled_area(&step, crate::shaping::FillRule::EvenOdd);
+        assert!(area > 500.0 && area < 1100.0, "{area}");
     }
 
     /// A fountain-filled object's contour steps keep the fountain (#1265):

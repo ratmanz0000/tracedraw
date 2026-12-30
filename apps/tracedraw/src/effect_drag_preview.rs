@@ -25,6 +25,7 @@ const PREVIEW_MAX_PIXELS: f64 = 1_200_000.0;
 /// pixel size, and the part of the page (mm) it covers.
 pub struct EffectPreview {
     key: (u64, ShapeId, u64),
+    source: (u64, PageId, u64),
     texture: TextureHandle,
     area: Rect,
     /// The part of the page the object and its effect covered since the
@@ -78,7 +79,7 @@ pub fn render_area(doc: &Document, page: PageId, area: Rect, zoom: f64) -> Optio
             ..tracedraw_render::RenderOptions::default()
         },
     )?;
-    Some((pm.data().to_vec(), w, h))
+    Some((pm.take(), w, h))
 }
 
 /// The part of `area` (page mm) the drag picture draws, the part of it
@@ -109,21 +110,26 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
     if shown == Some(revision) {
         return;
     }
-    let Some(shape) = app.doc().shape_on_page(id) else {
-        return;
-    };
-    let mut area = drawn_area(app.doc(), &shape);
-    let longest = area.width().max(area.height());
-    if !(longest.is_finite() && longest > 0.0) {
-        return;
-    }
-    let pad = longest * 0.02;
-    area = area.inflate(pad, pad);
+    let source = (app.engine.instance(), app.page, app.engine.revision());
     let mut cached = app.effect_preview.borrow_mut();
-    // Where the object was before, the page's picture may still have it.
-    if let Some(c) = cached.as_ref().filter(|c| c.key.1 == id) {
-        area = area.union(c.covered);
-    }
+    let previous = cached.as_ref().filter(|c| {
+        c.source.0 == source.0 && c.source.1 == source.1 && c.key.1 == id
+    });
+    // The covered union is in page coordinates, independent of pan and zoom.
+    // A repaint of the same drag step needs no shape clone or effect evaluation.
+    let area = if let Some(c) = previous.filter(|c| c.source == source && c.key.0 == revision) {
+        c.covered
+    } else {
+        let Some(shape) = app.doc().shape_on_page(id) else { return };
+        let bounds = drawn_area(app.doc(), &shape);
+        let longest = bounds.width().max(bounds.height());
+        if !(longest.is_finite() && longest > 0.0) {
+            return;
+        }
+        let pad = longest * 0.02;
+        let padded = bounds.inflate(pad, pad);
+        previous.map_or(padded, |c| padded.union(c.covered))
+    };
     let covered = area;
     // Only the part in the window is drawn: what lies outside it is not
     // seen, and leaving it out keeps the picture at the screen's
@@ -135,7 +141,7 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
         return;
     };
     let key = (revision, id, zoom.to_bits());
-    if cached.as_ref().is_none_or(|c| c.key != key || c.area != area) {
+    if cached.as_ref().is_none_or(|c| c.source != source || c.key != key || c.area != area) {
         let Some((rgba, w, h)) = render_area(app.doc(), app.page, area, zoom) else {
             return;
         };
@@ -149,7 +155,7 @@ pub fn paint(app: &App, painter: &Painter, revision: u64, shown: Option<u64>) {
                 .ctx()
                 .load_texture("effect_drag_preview", image, egui::TextureOptions::LINEAR),
         };
-        *cached = Some(EffectPreview { key, texture, area, covered });
+        *cached = Some(EffectPreview { key, source, texture, area, covered });
     }
     if let Some(c) = cached.as_mut() {
         c.covered = covered;

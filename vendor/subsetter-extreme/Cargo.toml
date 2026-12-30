@@ -1,0 +1,67 @@
+# TraceDraw: share the fontations stack used by egui 0.38.1.
+[package]
+publish = false
+edition = "2021"
+rust-version = "1.85"
+name = "subsetter"
+version = "0.2.6"
+authors = [
+    "Laurenz Mädje <laurmaedje@gmail.com>",
+    "Laurenz Stampfl <laurenz.stampfl@gmail.com>",
+]
+build = false
+exclude = [
+    "fonts/*",
+    "tests/*",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Reduces the size and coverage of OpenType fonts."
+readme = "README.md"
+keywords = [
+    "subsetting",
+    "OpenType",
+    "PDF",
+]
+categories = [
+    "compression",
+    "encoding",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typst/subsetter"
+
+[features]
+default = ["variable-fonts"]
+variable-fonts = [
+    "dep:skrifa",
+    "dep:write-fonts",
+    "dep:kurbo",
+]
+
+[lib]
+name = "subsetter"
+path = "src/lib.rs"
+
+[dependencies.kurbo]
+version = "0.13.0"
+optional = true
+
+[dependencies.rustc-hash]
+version = "2.1"
+
+[dependencies.skrifa]
+version = "0.49.0"
+optional = true
+
+[dependencies.write-fonts]
+version = "0.55.0"
+optional = true
+
+[dev-dependencies.skrifa]
+version = "0.49.0"
+
+[dev-dependencies.ttf-parser]
+version = "0.25.1"

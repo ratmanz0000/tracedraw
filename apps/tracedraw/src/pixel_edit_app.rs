@@ -1569,6 +1569,17 @@ impl App {
         if pe.tool != PixelTool::Text && pe.text_edit.is_some() {
             pe.end_text();
         }
+        // A finger's tap that moved a little is a short drag, and its
+        // release comes with the pointer gone: the Text tool takes it
+        // where the finger came down, so the tap starts a text (#6987).
+        // Without this the release was dropped and no text began.
+        let px = px.or_else(|| {
+            (pe.tool == PixelTool::Text
+                && response.drag_stopped_by(PointerButton::Primary)
+                && pe.text_drag.is_none())
+            .then_some(pe.text_press)
+            .flatten()
+        });
         let Some((x, y)) = px else {
             if response.drag_stopped() {
                 end_stroke(pe);
@@ -2664,28 +2675,18 @@ pub fn draw_mapped(
         let (x0, y0) = (b[0].min(w), b[1].min(h));
         let (x1, y1) = (b[2].min(w), b[3].min(h));
         if x1 > x0 && y1 > y0 {
-            let mut part = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
-            if layered {
-                if let Some(m) = pe.pi.composite_region([x0, y0, x1, y1], None) {
-                    part = m.into_raw();
-                }
+            let size = [(x1 - x0) as usize, (y1 - y0) as usize];
+            let image = if layered {
+                pe.pi.composite_region([x0, y0, x1, y1], None)
+                    .filter(|m| m.dimensions() == (x1 - x0, y1 - y0))
+                    .map(|m| egui::ColorImage::from_rgba_unmultiplied(size, m.as_raw()))
+            } else if x1 <= shown.width() && y1 <= shown.height() {
+                Some(upload_region([x0, y0, x1, y1], |x, y| shown.get_pixel(x, y).0))
             } else {
-                for y in y0..y1 {
-                    let row = (y * w + x0) as usize * 4;
-                    let end = (y * w + x1) as usize * 4;
-                    if let Some(px) = shown.as_raw().get(row..end) {
-                        part.extend_from_slice(px);
-                    }
-                }
-            }
-            if part.len() == ((x1 - x0) * (y1 - y0) * 4) as usize {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [(x1 - x0) as usize, (y1 - y0) as usize],
-                    &part,
-                );
-                if let Some(t) = v.tex.as_mut() {
-                    t.set_partial([x0 as usize, y0 as usize], img, opts);
-                }
+                None
+            };
+            if let (Some(t), Some(img)) = (v.tex.as_mut(), image) {
+                t.set_partial([x0 as usize, y0 as usize], img, opts);
             }
         }
     }
@@ -2767,8 +2768,8 @@ pub fn draw_mapped(
             let size = [m.width() as usize, m.height() as usize];
             let whole = full_now || sel_now || v.overlay.as_ref().is_none_or(|t| t.size() != size);
             if whole {
-                let o = pixel_edit::mask_overlay(m);
-                let img = egui::ColorImage::from_rgba_unmultiplied(size, o.as_raw());
+                let img = upload_region([0, 0, m.width(), m.height()],
+                    |x, y| pixel_edit::mask_color(m.get_pixel(x, y)[0]));
                 match v.overlay.as_mut() {
                     Some(t) if t.size() == size => t.set(img, opts),
                     _ => v.overlay = Some(ctx.load_texture("pixel_edit_mask", img, opts)),
@@ -2777,12 +2778,8 @@ pub fn draw_mapped(
                 let (x0, y0) = (b[0].min(m.width()), b[1].min(m.height()));
                 let (x1, y1) = (b[2].min(m.width()), b[3].min(m.height()));
                 if x1 > x0 && y1 > y0 {
-                    let part = image::imageops::crop_imm(m, x0, y0, x1 - x0, y1 - y0).to_image();
-                    let o = pixel_edit::mask_overlay(&part);
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [(x1 - x0) as usize, (y1 - y0) as usize],
-                        o.as_raw(),
-                    );
+                    let img = upload_region([x0, y0, x1, y1],
+                        |x, y| pixel_edit::mask_color(m.get_pixel(x, y)[0]));
                     if let Some(t) = v.overlay.as_mut() {
                         t.set_partial([x0 as usize, y0 as usize], img, opts);
                     }
@@ -4052,6 +4049,53 @@ mod tests {
         assert!(pe.active_text().is_none());
     }
 
+    /// #6987: the same tap as the drawing window passes it on, where the
+    /// pointer of a release that comes with the finger gone is known only
+    /// for a click: the release of a short drag had no place, was dropped,
+    /// and no text began on a phone.
+    #[test]
+    fn a_tap_that_moves_a_little_starts_a_text_with_the_finger_gone() {
+        tracedraw_text::install();
+        let (mut app, id) = app_with_picture();
+        app.edit_bitmap_inside(id);
+        app.pixel_edit.as_mut().unwrap().tool = PixelTool::Text;
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(area.expand(50.0)),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(area, egui::Sense::click_and_drag());
+                // As the drawing window takes it (interaction.rs).
+                let clicked = ui.input(|i| i.pointer.any_click());
+                let pos = resp
+                    .hover_pos()
+                    .or_else(|| resp.interact_pointer_pos().filter(|_| clicked));
+                let px = pos.map(|p| (p.x / 10.0, p.y / 10.0));
+                app.pixel_px_input(&resp, px, egui::Modifiers::NONE, 10.0);
+            })
+            .textures_delta
+            .clear();
+        };
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (a, b) = (egui::pos2(50.0, 50.0), egui::pos2(59.0, 51.0));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::PointerMoved(a), button(a, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(b)]);
+        frame(&mut app, vec![button(b, false), egui::Event::PointerGone]);
+        let pe = app.pixel_edit.as_ref().unwrap();
+        let e = pe.text_edit.as_ref().expect("the tap started a text");
+        assert!(e.focus, "its box takes the keys");
+    }
+
     /// #4370: the Text tool's layer keeps its text: changing it draws it
     /// again, painting on it makes it pixels, an empty one goes when the
     /// typing ends, and it is saved with the layers.
@@ -4171,4 +4215,28 @@ mod tests {
         let v = pe.pi.sel.as_ref().unwrap().get_pixel(6, 5)[0];
         assert!(v > 0 && v < 255, "{v}");
     }
+}
+
+
+// Convert directly into the texture update without a cropped image or RGBA staging buffer.
+fn upload_region([x0, y0, x1, y1]: [u32; 4], rgba: impl Fn(u32, u32) -> [u8; 4]) -> egui::ColorImage {
+    let size = [(x1 - x0) as usize, (y1 - y0) as usize];
+    let mut pixels = Vec::with_capacity(size[0] * size[1]);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let [r, g, b, a] = rgba(x, y);
+            pixels.push(egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+    }
+    egui::ColorImage::new(size, pixels)
+}
+
+#[test]
+fn mask_region_matches_cropped_overlay() {
+    let m = image::GrayImage::from_fn(17, 17, |x, y| image::Luma([(x + 16 * y) as u8]));
+    let got = upload_region([1, 1, 17, 17], |x, y| pixel_edit::mask_color(m.get_pixel(x, y)[0]));
+    let crop = image::imageops::crop_imm(&m, 1, 1, 16, 16).to_image();
+    let old = pixel_edit::mask_overlay(&crop);
+    let expected = egui::ColorImage::from_rgba_unmultiplied([16, 16], old.as_raw());
+    assert_eq!(got.pixels(), expected.pixels());
 }

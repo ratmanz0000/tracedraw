@@ -299,10 +299,11 @@ impl App {
     /// reach past them (#2891: the backdrop shown while the view moves
     /// cut a shadow cast past the page off at the page's edge).
     pub fn drawing_reach_bounds(&self) -> Option<tracedraw_core::geometry::Rect> {
-        let doc = self.doc();
-        let page = doc.page(self.page).ok()?;
-        page.layers
-            .iter()
+        // Match the layers the renderer sees. Hidden off-page artwork can
+        // otherwise consume most of the backdrop's fixed texel budget.
+        self.doc().layers_for_page(self.page).ok()?
+            .into_iter()
+            .filter(|layer| layer.visible)
             .flat_map(|l| l.shapes.iter())
             .filter(|s| s.visible)
             .map(|s| {
@@ -511,6 +512,42 @@ impl App {
                     shapes,
                     transform: Affine::translate(shift),
                 });
+            }
+            // The guidelines move with the objects, so each stays where
+            // it was on the drawing (#6852): they stayed in their place on
+            // the page, and with the drawing past the left or bottom edge
+            // they no longer met what they were placed on. Margin and
+            // bleed guidelines keep following the page edges.
+            if shift.hypot() > 1e-9 {
+                let size = Size::new(b.width(), b.height());
+                let moved = |guides: &[tracedraw_core::document::Guide]| -> Vec<tracedraw_core::document::Guide> {
+                    guides
+                        .iter()
+                        .map(|g| {
+                            let mut g = g.clone();
+                            if g.anchor.is_some() {
+                                g.refit(size);
+                            } else {
+                                g.line = shifted_guide(g.line, shift);
+                            }
+                            g
+                        })
+                        .collect()
+                };
+                if let Ok(p) = self.doc().page(page) {
+                    if !p.guides.is_empty() {
+                        cmds.push(Command::SetGuides {
+                            page,
+                            guides: moved(&p.guides),
+                        });
+                    }
+                }
+                // Those every page shows, when this is the only page.
+                if self.doc().pages.len() == 1 && !self.doc().master_guides.is_empty() {
+                    cmds.push(Command::SetMasterGuides {
+                        guides: moved(&self.doc().master_guides),
+                    });
+                }
             }
         }
         if cmds.is_empty() {
@@ -1756,10 +1793,18 @@ impl App {
         // A clip frame among the contents of the one being edited: it is
         // edited inside that one, which is edited again when it finishes
         // (#4110: the outer one's editing was dropped, its contents left
-        // loose on the page). Not from a symbol's objects.
+        // loose on the page). A clip frame among a symbol's objects is
+        // edited the same way, the symbol's editing waiting (#6916).
         if let Some((edited, _)) = &self.clip_frame_edit {
-            if !self.editing_clip_contents() || *edited == clip.id || self.outside_clip_edit(clip.id) {
+            let in_symbol = self.symbol_edit.is_some() && self.symbol_edit_index().is_some();
+            if !(self.editing_clip_contents() || in_symbol)
+                || *edited == clip.id
+                || self.outside_clip_edit(clip.id)
+            {
                 return;
+            }
+            if in_symbol {
+                self.symbol_edit_outer = self.symbol_edit.take();
             }
             if let Some((f, o)) = self.clip_frame_edit.take() {
                 let shell = self.clip_edit_shell.take();
@@ -1881,9 +1926,14 @@ impl App {
                     }
                 }
             }
-            // Back into a clip frame inside the one being edited (#4110).
-            if mark.symbol.is_none() && self.editing_clip_contents() {
+            // Back into a clip frame inside the one being edited (#4110),
+            // or among the objects of the symbol being edited (#6916).
+            let in_symbol = self.symbol_edit.is_some();
+            if mark.symbol.is_none() && (self.editing_clip_contents() || in_symbol) {
                 if let Some((f, o)) = self.clip_frame_edit.take().filter(|(f, _)| *f != mark.frame) {
+                    if in_symbol {
+                        self.symbol_edit_outer = self.symbol_edit.take();
+                    }
                     self.clip_edit_outer.push((f, o, None));
                 }
             }
@@ -1902,17 +1952,9 @@ impl App {
             self.clip_frame_edit = None;
             // Out of a clip frame inside another: editing the one round it
             // again (#4110).
-            if mark.symbol.is_none() && prev.is_none() {
-                if let Some((f, o, shell)) = self.clip_edit_outer.pop() {
-                    if self.doc().find_shape(f).is_some() {
-                        self.clip_frame_edit = Some((f, o));
-                        self.clip_edit_shell = shell;
-                        self.select(vec![mark.frame]);
-                        self.status = tr("status.editing_clip_frame");
-                        return;
-                    }
-                    self.clip_edit_outer.clear();
-                }
+            if mark.symbol.is_none() && prev.is_none() && self.resume_outer_edit() {
+                self.select(vec![mark.frame]);
+                return;
             }
             if let Some(se) = mark.symbol.or(prev) {
                 self.restore_symbol_edit_view(&se);
@@ -1953,8 +1995,28 @@ impl App {
             .filter(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
             .map(|s| s.id)
             .collect();
+        // The contents come out selected, ready to move or edit; the
+        // empty frame kept the selection, so an arrow key moved it and
+        // left the contents behind (#6944).
+        let contents: Vec<ShapeId> = clips
+            .iter()
+            .filter_map(|c| match self.doc().find_shape(*c).map(|s| &s.kind) {
+                Some(ShapeKind::ClipFrame { contents, .. }) => {
+                    Some(contents.iter().map(|s| s.id).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
         for clip in clips {
             self.extract_keeping_frame(clip);
+        }
+        let out: Vec<ShapeId> = contents
+            .into_iter()
+            .filter(|id| self.doc().find_shape(*id).is_some())
+            .collect();
+        if !out.is_empty() {
+            self.select(out);
         }
     }
 
@@ -2001,7 +2063,8 @@ impl App {
             } else {
                 self.finish_clip_frame_edit();
             }
-        } else if self.clip_frame_edit.is_none() {
+        } else if self.clip_frame_edit.is_none() || self.symbol_edit.is_some() {
+            // A clip frame among a symbol's objects: into it (#6916).
             self.edit_clip_frame();
         }
     }
@@ -2012,19 +2075,39 @@ impl App {
     pub fn finish_clip_frame_edit(&mut self) {
         let nested = self.editing_clip_contents() && !self.clip_edit_outer.is_empty();
         self.finish_clip_frame_edit_level();
-        if !nested {
-            return;
+        if nested {
+            self.resume_outer_edit();
         }
+    }
+
+    /// Back to editing the level round the clip frame just left (#4110):
+    /// the clip frame round it, or the symbol among whose objects it is
+    /// (#6916). `false` when there is none to go back to.
+    fn resume_outer_edit(&mut self) -> bool {
         let Some((frame, outside, shell)) = self.clip_edit_outer.pop() else {
-            return;
+            self.symbol_edit_outer = None;
+            return false;
         };
-        if self.doc().find_shape(frame).is_none() {
+        let symbol = if self.clip_edit_outer.is_empty() {
+            self.symbol_edit_outer.take()
+        } else {
+            None
+        };
+        // A symbol's own level has no frame on the page.
+        if symbol.is_none() && self.doc().find_shape(frame).is_none() {
             self.clip_edit_outer.clear();
-            return;
+            self.symbol_edit_outer = None;
+            return false;
         }
         self.clip_frame_edit = Some((frame, outside));
         self.clip_edit_shell = shell;
-        self.status = tr("status.editing_clip_frame");
+        if let Some(se) = symbol {
+            self.symbol_edit = Some(se);
+            self.status = tr("status.editing_symbol");
+        } else {
+            self.status = tr("status.editing_clip_frame");
+        }
+        true
     }
 
     fn finish_clip_frame_edit_level(&mut self) {
@@ -2199,6 +2282,12 @@ impl App {
     /// other object, #981).
     pub fn render_focus(&self) -> Option<(Vec<ShapeId>, f32)> {
         if self.clip_frame_edit.is_some() {
+            // A clip frame among a symbol's objects: on the symbol's clean
+            // sheet the drawing stays hidden (#6916).
+            if let Some(se) = &self.symbol_edit_outer {
+                let shown = if se.in_place { self.focus_visibility() } else { 0.0 };
+                return Some((self.clip_edit_contents(), shown));
+            }
             // A symbol edited in place shows the drawing around it as it
             // is (#5088).
             if self.symbol_edit_in_place() {
@@ -2222,20 +2311,26 @@ impl App {
         // Without a clip frame on the page there is nothing to drop on;
         // this runs every frame of a move, so the hit test below (which
         // asks each object for its top-level object) is skipped.
-        let frames = self
-            .page_layers()
-            .iter()
-            .flat_map(|l| &l.shapes)
-            .any(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }));
+        let has_frames = || {
+            self.page_layers()
+                .iter()
+                .flat_map(|l| &l.shapes)
+                .any(|s| matches!(s.kind, ShapeKind::ClipFrame { .. }))
+        };
+        // Large drags already hold a revision- and page-keyed selection.
+        // Do not walk every layer again for each pointer update.
+        let frames = if self.selection.len() > 16 {
+            *self.from_selection("drag_page_has_clip_frames", |_| has_frames())
+        } else {
+            has_frames()
+        };
         if !frames && !self.drop_new_frame {
             return None;
         }
         let doc = self.doc();
+        let selected = crate::app::id_membership(&self.selection);
         let moved = |id: ShapeId| {
-            self.selection.contains(&id)
-                || doc
-                    .top_level_of(id)
-                    .is_some_and(|t| self.selection.contains(&t))
+            selected(&id) || doc.top_level_of(id).is_some_and(|t| selected(&t))
         };
         let hit = self.hit_test_where(p, moved)?;
         let top = doc.top_level_of(hit)?;
@@ -2558,7 +2653,6 @@ impl App {
     pub fn copy_properties_from_shape(&mut self, source: ShapeId, src: &Shape) {
         use crate::copy_props::{
             clear_character_outlines, fill_commands, kind_after, shown_fill, shown_stroke,
-            with_character_format,
         };
         let c = self.copy_properties_choice;
         let targets: Vec<Shape> = self
@@ -2617,9 +2711,11 @@ impl App {
                         // characters' own colours let go).
                         let now = kind_after(&cmds, t);
                         let mut kind = now.clone();
+                        // The size as it shows (#7036).
+                        let ratio = self.text_scale(src.id) / self.text_scale(t.id);
                         if let ShapeKind::Text { spans, .. } = &mut kind {
                             for sp in spans.iter_mut() {
-                                *sp = with_character_format(sp, f);
+                                *sp = crate::copy_props::with_shown_character_format(sp, f, ratio);
                             }
                             if kind != now {
                                 cmds.push(Command::SetShapeKind { shape: t.id, kind });
@@ -3532,7 +3628,7 @@ impl App {
                 })
                 .collect();
             all.append(&mut tl.shapes);
-            tl.shapes = all;
+            tl.shapes = all.into();
         }
         let Some((whole, w, h)) = render_alone_png(&tmp, dpi, false, true) else {
             return;
@@ -4095,6 +4191,13 @@ impl App {
             } = s.kind.clone()
             else {
                 continue;
+            };
+            // Out of its frame a paragraph text keeps the lines the frame
+            // gave it (#6901): it ran on in one long line.
+            let spans = match frame {
+                Some(_) => tracedraw_core::document::spans_broken_at_wrapped_lines(&s.kind)
+                    .unwrap_or(spans),
+                None => spans,
             };
             let local = s.local_path().bounding_box();
             let local = if local.width().is_finite() && local.height().is_finite() {
@@ -8712,6 +8815,79 @@ mod tests {
         assert!((copy.y0 - orig.y0 + 20.0).abs() < 1e-9);
     }
 
+    /// #6916: a clip frame among a symbol's objects is edited inside the
+    /// symbol's editing (Edit Contents did nothing there); finishing it
+    /// goes back to the symbol, whose Finish then keeps the change. Undo
+    /// and redo cross the two levels the same way.
+    #[test]
+    fn a_clip_frame_in_a_symbol_is_edited_inside_the_symbol() {
+        let mut app = App::headless();
+        let rect = |r: kurbo::Rect| ShapeKind::Rect {
+            rect: r,
+            radius: 0.0,
+            corners: None,
+        };
+        let frame = app
+            .new_shape(rect(kurbo::Rect::new(0.0, 0.0, 40.0, 40.0)))
+            .expect("frame");
+        let inner = app
+            .new_shape(rect(kurbo::Rect::new(10.0, 10.0, 60.0, 30.0)))
+            .expect("inner");
+        app.place_inside(vec![inner], frame);
+        app.select(vec![frame]);
+        app.create_symbol_from_selection();
+        let instance = app.selection[0];
+        let content_width = |app: &App| {
+            let s = app.doc().find_shape(instance).expect("instance");
+            let mut w = 0.0;
+            for part in s.expand(&app.doc().symbols) {
+                if let ShapeKind::ClipFrame { contents, .. } = &part.kind {
+                    w += contents.iter().map(|c| c.bounds().width()).sum::<f64>();
+                }
+            }
+            w
+        };
+        assert!((content_width(&app) - 50.0).abs() < 1e-9);
+        app.edit_symbol_instance(instance);
+        assert_eq!(app.symbol_edit_index(), Some(0));
+        let clip = app.selection[0];
+        assert!(matches!(
+            app.doc().find_shape(clip).map(|s| &s.kind),
+            Some(ShapeKind::ClipFrame { .. })
+        ));
+        app.toggle_clip_frame_edit();
+        assert!(app.editing_clip_contents(), "into the clip frame");
+        assert_eq!(app.clip_edit_outer.len(), 1, "the symbol waits");
+        assert_eq!(app.selection.len(), 1);
+        let content = app.selection[0];
+        assert_ne!(content, clip);
+        app.run(Command::TransformShapes {
+            shapes: vec![content],
+            transform: Affine::scale_non_uniform(0.5, 1.0),
+        });
+        // Undo the change and the entering, then redo both: still inside.
+        app.undo();
+        app.undo();
+        assert_eq!(app.symbol_edit_index(), Some(0), "back in the symbol");
+        assert!(app.clip_edit_outer.is_empty());
+        app.redo();
+        assert!(app.editing_clip_contents());
+        assert_eq!(app.clip_edit_outer.len(), 1);
+        app.redo();
+        app.finish_clip_frame_edit();
+        assert_eq!(app.symbol_edit_index(), Some(0), "the symbol again");
+        assert!(app.clip_edit_outer.is_empty());
+        assert!(app.symbol_edit_outer.is_none());
+        app.finish_clip_frame_edit();
+        assert!(app.clip_frame_edit.is_none());
+        assert!(app.symbol_edit.is_none());
+        assert!(
+            (content_width(&app) - 25.0).abs() < 1e-6,
+            "{}",
+            content_width(&app)
+        );
+    }
+
     /// Edit Symbol (#1980): the symbol's objects come onto the page where
     /// the instance shows them; changed and finished, every instance
     /// shows the change. Undo goes back into the edit, then out of it
@@ -8815,6 +8991,58 @@ mod tests {
         app.edit_symbol_instance(a);
         assert!(app.symbol_clean_sheet());
         app.cancel_symbol_edit();
+    }
+
+    /// #6815: with more outline points selected than Mask Outside Page
+    /// draws, the objects in the window come first, wherever they are in
+    /// the selection.
+    #[test]
+    fn selected_outlines_take_the_objects_in_the_window_first() {
+        let mut app = App::headless();
+        app.canvas_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+        let here = app.view.to_page(egui::pos2(400.0, 300.0));
+        let window = app.view.visible_page_rect(app.canvas_rect);
+        // Far from the window: zigzags of 6,000 points each, more points
+        // together than the limit.
+        let far = window.width() * 20.0;
+        let mut ids = Vec::new();
+        for n in 0..(crate::app::SELECTED_OUTLINE_POINTS / 6000 + 2) {
+            let mut path = tracedraw_core::geometry::BezPath::new();
+            let y = here.y + n as f64;
+            path.move_to((here.x + far, y));
+            for i in 1..6000 {
+                path.line_to((here.x + far + f64::from(i) * 0.01, y + f64::from(i % 2)));
+            }
+            ids.push(app.new_shape(ShapeKind::Path { path, closed: false }).expect("path"));
+        }
+        // In the window, and last in the selection.
+        let seen = app
+            .new_shape(ShapeKind::Rect {
+                rect: kurbo::Rect::new(here.x - 5.0, here.y - 5.0, here.x + 5.0, here.y + 5.0),
+                radius: 0.0,
+                corners: None,
+            })
+            .expect("rect");
+        ids.push(seen);
+        app.select(ids);
+        let in_window = |lines: &Vec<Vec<Point>>| {
+            lines
+                .iter()
+                .flatten()
+                .filter(|p| (p.x - here.x).abs() < 6.0 && (p.y - here.y).abs() < 6.0)
+                .count()
+        };
+        let lines = app.selected_outlines();
+        assert_eq!(in_window(&lines), 5, "the rectangle in the window is outlined");
+        // A short pan: the same lines, nothing made again.
+        app.view.pan(egui::vec2(100.0, 0.0));
+        assert!(std::rc::Rc::ptr_eq(&lines, &app.selected_outlines()));
+        // The window over the far objects: their lines, made for there.
+        app.view.pan(egui::vec2(-100.0, 0.0));
+        app.view.pan(egui::vec2(-(far as f32) * app.view.zoom, 0.0));
+        let there = app.selected_outlines();
+        assert!(!std::rc::Rc::ptr_eq(&lines, &there));
+        assert!(there.iter().flatten().any(|p| p.x > here.x + far - 1.0));
     }
 
     /// #3437: a selected instance is outlined by its symbol's objects,
@@ -9166,6 +9394,29 @@ mod tests {
         let layer = app.doc().master.last().expect("range layer").id;
         app.picked_layer = Some(layer);
         (app, layer)
+    }
+
+    #[test]
+    fn backdrop_extent_tracks_hidden_artwork_and_master_page_ranges() {
+        let (mut app, layer) = app_with_first_page_range();
+        let page = app.page_rect();
+        let rect = kurbo::Rect::new(page.x1 + 10., 20., page.x1 + 30., 40.);
+        app.new_shape(ShapeKind::Rect { rect, radius: 0., corners: None }).unwrap();
+        assert!(app.backdrop_area(app.engine.revision()).x1 >= rect.x1);
+        app.goto_page(1);
+        assert_eq!(app.backdrop_area(app.engine.revision()), app.page_rect());
+        app.goto_page(0);
+        app.run(Command::SetLayerVisible { layer, visible: false });
+        assert_eq!(app.backdrop_area(app.engine.revision()), page);
+        app.undo();
+        assert!(app.backdrop_area(app.engine.revision()).x1 >= rect.x1);
+
+        let mut app = crate::ui::objects_docker::tests::without_desktop();
+        let layer = app.active_layer().unwrap();
+        app.new_shape(ShapeKind::Rect { rect, radius: 0., corners: None }).unwrap();
+        assert!(app.backdrop_area(app.engine.revision()).x1 >= rect.x1);
+        app.run(Command::SetLayerVisible { layer, visible: false });
+        assert_eq!(app.backdrop_area(app.engine.revision()), app.page_rect());
     }
 
     #[test]
@@ -12444,6 +12695,37 @@ mod fit_page_tests {
         .expect("rect")
     }
 
+    /// #6852: Fit Page to Drawing moves the guidelines with the drawing,
+    /// so a guideline placed on an object's edge is still on it after,
+    /// also with the drawing past the page's left and bottom edges; the
+    /// page's own and those every page shows; one undo step.
+    #[test]
+    fn fit_page_to_drawing_keeps_the_guidelines_on_the_drawing() {
+        use tracedraw_core::document::{Guide, GuideLine};
+        let mut app = App::headless();
+        let a = rect(&mut app, Rect::new(-30.0, -20.0, 40.0, 50.0));
+        let page = app.page;
+        let own = vec![Guide::vertical(-30.0), Guide::horizontal(50.0)];
+        app.run(tracedraw_core::Command::SetGuides { page, guides: own });
+        app.run(tracedraw_core::Command::SetMasterGuides {
+            guides: vec![Guide::angled(40.0, -20.0, 45.0)],
+        });
+        app.select(Vec::new());
+        app.fit_page_to_drawing();
+        let b = app.doc().shape_on_page(a).expect("shape").bounds();
+        assert!(b.x0.abs() < 1e-9 && b.y0.abs() < 1e-9, "{b:?}");
+        let p = app.doc().page(page).expect("page").clone();
+        assert_eq!(p.guides[0].line, GuideLine::Vertical { x: 0.0 });
+        assert_eq!(p.guides[1].line, GuideLine::Horizontal { y: 70.0 });
+        assert_eq!(
+            app.doc().master_guides[0].line,
+            GuideLine::Angled { x: 70.0, y: 0.0, angle: 45.0 }
+        );
+        app.undo();
+        let p = app.doc().page(page).expect("page").clone();
+        assert_eq!(p.guides[0].line, GuideLine::Vertical { x: -30.0 });
+    }
+
     /// Fit Page to Selection sizes the page to the selection and moves
     /// the page's objects so the selection sits on it from the corner;
     /// Fit Page to Drawing does the same for everything on the page. One
@@ -12908,4 +13190,21 @@ fn smooth_silhouette(png: &[u8], rect: tracedraw_core::geometry::Rect) -> Option
         }
     }
     (!path.elements().is_empty()).then_some(path)
+}
+
+/// Guideline `line` moved by `d`.
+fn shifted_guide(
+    line: tracedraw_core::document::GuideLine,
+    d: tracedraw_core::geometry::Vec2,
+) -> tracedraw_core::document::GuideLine {
+    use tracedraw_core::document::GuideLine;
+    match line {
+        GuideLine::Horizontal { y } => GuideLine::Horizontal { y: y + d.y },
+        GuideLine::Vertical { x } => GuideLine::Vertical { x: x + d.x },
+        GuideLine::Angled { x, y, angle } => GuideLine::Angled {
+            x: x + d.x,
+            y: y + d.y,
+            angle,
+        },
+    }
 }

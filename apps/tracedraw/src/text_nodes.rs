@@ -12,7 +12,10 @@ use std::collections::HashSet;
 use crate::app::App;
 use tracedraw_core::{
     document::{spans_apply, spans_char_count, spans_text, ShapeKind, TextSpan},
-    geometry::{Affine, Point, Vec2},
+    geometry::{
+        Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveNearest, PathEl,
+        Point, Vec2,
+    },
     Color, Command, Fill, Shape, ShapeId, Stroke,
 };
 
@@ -147,6 +150,76 @@ fn glyph_frames(
     }
     out.sort_by_key(|(c, _, _)| *c);
     out
+}
+
+/// Where `p` (layout space) lies about a path: the length of the path up
+/// to its nearest point, its distance off the path (to the left of the
+/// path's direction) and the path's direction there.
+fn path_spot(path: &BezPath, p: Point) -> Option<(f64, f64, Vec2)> {
+    let mut run = 0.0;
+    let mut best: Option<(f64, f64, f64, Vec2)> = None;
+    for seg in path.segments() {
+        let near = seg.nearest(p, 1e-6);
+        let q = seg.eval(near.t);
+        let (a, b) = ((near.t - 1e-4).max(0.0), (near.t + 1e-4).min(1.0));
+        let mut dir = seg.eval(b) - seg.eval(a);
+        if dir.hypot() < 1e-12 {
+            dir = seg.end() - seg.start();
+        }
+        if dir.hypot() < 1e-12 {
+            run += seg.arclen(1e-6);
+            continue;
+        }
+        let dir = dir / dir.hypot();
+        if best.as_ref().is_none_or(|b| near.distance_sq < b.0) {
+            let to = run + seg.subsegment(0.0..near.t).arclen(1e-6);
+            // Off the path to the left of its direction (`left` below).
+            let off = (p - q).cross(dir);
+            best = Some((near.distance_sq, to, off, dir));
+        }
+        run += seg.arclen(1e-6);
+    }
+    best.map(|(_, to, off, dir)| (to, off, dir))
+}
+
+/// The move `l` (layout space) of a letter of text fitted to a path,
+/// standing at `at`, as its offset along the path and away from it: the
+/// path's length between the letter and the point of the path nearest
+/// to where the move takes it, and the change of its distance from the
+/// path. `along` and `up` are the letter's own directions (for the side
+/// it reads to and stands on).
+fn path_move(start: &Shape, at: Point, l: Vec2, along: Vec2, up: Vec2) -> Option<Vec2> {
+    let ShapeKind::Text {
+        origin,
+        frame,
+        on_path: Some(on),
+        para,
+        ..
+    } = &start.kind
+    else {
+        return None;
+    };
+    let shift = tracedraw_core::document::text_layout_shift(
+        *origin,
+        *frame,
+        true,
+        para.columns_from_right(),
+    );
+    let path = shift * on.path.clone();
+    let (from, off_from, dir) = path_spot(&path, at)?;
+    let (to, off_to, _) = path_spot(&path, at + l)?;
+    let mut run = to - from;
+    // Round a closed path the shorter way.
+    if matches!(path.elements().last(), Some(PathEl::ClosePath)) {
+        let total = path.segments().map(|s| s.arclen(1e-6)).sum::<f64>();
+        if total > 0.0 && run.abs() > total / 2.0 {
+            run -= total * run.signum();
+        }
+    }
+    let left = Vec2::new(dir.y, -dir.x);
+    let run_sign = if along.dot(dir) < 0.0 { -1.0 } else { 1.0 };
+    let off_sign = if up.dot(left) < 0.0 { -1.0 } else { 1.0 };
+    Some(Vec2::new(run * run_sign, (off_to - off_from) * off_sign))
 }
 
 /// The linear part of the layout-to-page transform: page moves become
@@ -519,11 +592,17 @@ impl App {
         // chosen letter stands (#3252).
         if on_path(start) {
             let first = chars.iter().min().copied().unwrap_or(0);
-            if let Some((_, _, (along, up))) = path_glyph_frames(start)
+            if let Some((_, at, (along, up))) = path_glyph_frames(start)
                 .into_iter()
                 .find(|(c, _, _)| *c >= first)
             {
-                l = Vec2::new(l.dot(along), l.dot(up));
+                // The letter follows the pointer round the path's bends:
+                // the move along it is the run of the path between the
+                // letter and where the pointer is (#6996), not the drag
+                // laid on the letter's own direction, which left a letter
+                // dragged round a curve off the path.
+                l = path_move(start, at, l, along, up)
+                    .unwrap_or_else(|| Vec2::new(l.dot(along), l.dot(up)));
             }
         }
         let spans = apply_to_chars(spans, chars, |sp| {
@@ -1371,6 +1450,7 @@ mod tests {
     /// the path runs there (#3252).
     #[test]
     fn text_on_a_path_has_character_nodes_that_move_along_it() {
+        tracedraw_text::install();
         if !has_fonts() {
             return;
         }
@@ -1430,6 +1510,57 @@ mod tests {
         // No vertical arrow on a path (#193).
         let (_, v) = app.spacing_arrow_spots(&now);
         assert_eq!(app.text_arrow_at(app.view.to_page(v)), None);
+    }
+
+    /// A letter of text fitted to a curved path, dragged to a point
+    /// further round the path, goes there and stays on the path, turned
+    /// with it: the drag laid on the letter's own direction left it off
+    /// the curve (#6996).
+    #[test]
+    fn a_letter_dragged_round_a_curved_path_stays_on_it() {
+        tracedraw_text::install();
+        if !has_fonts() {
+            return;
+        }
+        let mut app = App::headless();
+        // Half a circle of radius 100 about (100, 0), through (100, 100).
+        let k = 0.5523 * 100.0;
+        let mut path = tracedraw_core::BezPath::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.curve_to(Point::new(0.0, k), Point::new(100.0 - k, 100.0), Point::new(100.0, 100.0));
+        path.curve_to(Point::new(100.0 + k, 100.0), Point::new(200.0, k), Point::new(200.0, 0.0));
+        let id = app
+            .new_shape(ShapeKind::Text {
+                spans: vec![TextSpan::new("COINS", "DejaVu Sans", 24.0)],
+                origin: Point::ZERO,
+                frame: None,
+                align: TextAlign::Left,
+                para: ParagraphStyle::default(),
+                on_path: Some(tracedraw_core::TextOnPath {
+                    path,
+                    ..Default::default()
+                }),
+            })
+            .expect("a text");
+        app.select(vec![id]);
+        app.tool = crate::tools::Tool::Shape;
+        let s = app.doc().find_shape(id).cloned().expect("text");
+        let nodes = char_nodes(&s);
+        let Some(&(_, first)) = nodes.first() else {
+            return;
+        };
+        let target = s.transform * Point::new(100.0, 100.0);
+        app.move_text_chars(&s, &[0], target - first, false);
+        let now = app.doc().find_shape(id).cloned().expect("text");
+        let after = char_nodes(&now);
+        assert!((after[0].1 - target).hypot() < 0.5, "{:?} vs {target:?}", after[0]);
+        let ShapeKind::Text { spans, .. } = &now.kind else {
+            panic!();
+        };
+        let moved = span_at(spans, 0).expect("span");
+        assert!(moved.baseline_shift_pt.abs() < 1.0, "{}", moved.baseline_shift_pt);
+        // The other letters stay where they were.
+        assert!((after[1].1 - nodes[1].1).hypot() < 1e-6);
     }
 
     #[test]

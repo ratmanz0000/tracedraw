@@ -107,7 +107,7 @@ fn pick_wmf_charset(spans: &[TextSpan]) -> Option<(u8, &'static encoding_rs::Enc
 pub fn to_document(imp: Imported, title: &str) -> tracedraw_core::Document {
     let mut doc = tracedraw_core::Document::new(title, imp.size);
     if let Some(layer) = doc.pages[0].layers.first_mut() {
-        layer.shapes = imp.shapes;
+        layer.shapes = imp.shapes.into();
     }
     doc
 }
@@ -3601,7 +3601,7 @@ mod export_tests {
             ],
             ..Default::default()
         });
-        doc.pages[0].layers[0].shapes = vec![clipped, graded];
+        doc.pages[0].layers[0].shapes = vec![clipped, graded].into();
         doc.set_ids(ids);
         let bytes = page_to_emf(&doc, 0);
         let u32_at =

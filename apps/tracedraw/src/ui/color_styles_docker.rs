@@ -755,6 +755,7 @@ mod tests {
             name: n.into(),
             color: c,
             harmony: h.map(|s| s.to_string()),
+            objects: None,
         };
         let styles = vec![
             style("A", Color::rgb8(200, 0, 0), None),

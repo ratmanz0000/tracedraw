@@ -85,7 +85,8 @@ impl Build {
         let layer = self.layer;
         let id = self.doc.ids_mut().shape();
         if let Ok(l) = self.doc.layer_mut(layer) {
-            let children = l.shapes.split_off(l.shapes.len().saturating_sub(n));
+            let start = l.shapes.len().saturating_sub(n);
+            let children = l.shapes.split_off(start);
             let mut g = Shape::new(id, ShapeKind::Group { children });
             g.name = Some(name.into());
             l.shapes.push(g);
